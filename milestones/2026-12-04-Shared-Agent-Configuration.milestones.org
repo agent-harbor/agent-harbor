@@ -19,6 +19,7 @@ manager =sac-mgr= = =m4:claude:a852a4f9=):
 | arch              | SAC-M7 SAC-M11 SAC-M8        | session settings, then the real-agent end-to-end matrix (arch has the most agents installed)                                                                                                  |
 | m4                | SAC-M9                       | macOS-only legs (Cursor and Antigravity GUI launchers); launched by the manager when SAC-M8 is completed                                                                                      |
 | eli-pc            | SAC-M13                      | Windows leg; the manager starts this driver by hand in eli-pc's psmux session when SAC-M8 and SAC-M12 are completed                                                                           |
+| nixos-ci-bare-001 | SAC-M14                      | world data in ah-lib, model tiers from it; fresh driver (operator, 2026-12-08)                                                                                                                |
 
 Cross-host ordering: before starting a milestone, pull this file and check
 that every milestone in its =:depends_on:= is =completed=. If not, take the
@@ -581,7 +582,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M5: Hooks and the =ah agent-hook run= shim
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M2
 :END:
 
@@ -683,7 +684,7 @@ capture or the agent's recorded session, never only on the written file).
   summary: Payload fields per event and =tool: null= for an unmapped tool; blocking events defined (=pre-tool-use=, =permission-request=, =user-prompt-submit=); =ask= applied as =deny= and =additional_context= not passed until measured; an untrusted snapshot is a deny. Codex registers through the launch's =-c hooks={…}= session-flags override (trust key =/<session-flags>/config.toml:…=, timeout in the hash); Gemini, Grok, OpenCode and Amp files are session-named; Muse uses =-c hooks.<Event>=; Kimi has no launcher; only facet-delivering rows are registered; AH's hooks are separate entries that run regardless. File forms in a shared managed home are guarded by =AH_AGENT_HOOK_SESSION=, host home gets =no-session-private-location=, the shim applies the matcher. The shim's deadline is a tenth (≤ 1 s) under the native timeout and it kills the process group. The command line is =ah agent-hook run --session <snapshot> --digest <sha256> <id>=, snapshot location and digest check.
   why: a managed home is shared by the agent's sessions, so per-process launch forms and session guards are needed for session-private hooks; Muse scrubs the hook environment, so the snapshot cannot be found from the environment alone and the command line names it; only exit-2 deny was measured anywhere.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
   review amendment (2026-12-06): § The neutral payload and answer: an untrusted snapshot is a deny unless the agent's own payload names a non-blocking native event, where the session proceeds; why: exit 2 on Claude Code's and Codex CLI's =Stop= is "do not stop", not a deny that is ignored.
   review amendment (2026-12-07): § Session-private registration: the =AH_AGENT_HOOK_SESSION= guard fails closed (the shim skips a shared-location hook only when the variable names another session; a missing variable runs it), and the section records per file-registered agent the source evidence that it passes its environment to hooks (Qwen Code 0.23.4, Copilot CLI 1.0.40, Goose 1.61.0, Cursor CLI 2026.11.10-731fb78 with one inferred link) in place of the deferral to SAC-M8; why: a missing variable answered =allow= unseen, so an agent that drops its environment (Goose under Flatpak) would silently disable a user's deny hook.
 - spec: specs/Shared-Agent-Configuration/Hooks.md
@@ -691,19 +692,19 @@ capture or the agent's recorded session, never only on the written file).
   summary: (amended 2026-12-06, the remaining rows) Qwen Code registers a session-private extension =~/.qwen/extensions/agent-harbor-hooks-<session>/= (not =.qwen/settings.json=); Copilot CLI a session-named =$COPILOT_HOME/hooks/agent-harbor-hooks-<session>.json= (=bash=, =timeoutSec=); Cursor CLI an untracked =.cursor/hooks.json= in the workspace (rule 3), not =~/.cursor/hooks.json=; Goose a session-private plugin =~/.agents/plugins/agent-harbor-hooks-<session>/hooks/hooks.json= with no matcher; Antigravity CLI is =unverified= and not registered (form: a session-private plugin under =~/.gemini/config/plugins/=; measured on 1.5.5, no hook ran under =agy -p=); ZCode is =no-session-private-location= (its user =config.json= hooks need no trust step but the file is shared by its sessions and rewritten by the launcher; workspace hooks need =zcode hooks trust grant=, which only running ZCode records). The registered rows are listed (measured and documented). Cursor's, Copilot's and Antigravity's documented JSON answers are written by the shim (Antigravity's allow is ={}=, never ="allow"=). Environment passing to hooks for the four documented rows was settled from source by the review amendment of 2026-12-07 (above), and the session guard fails closed.
   why: a managed home's =.qwen/settings.json=, =~/.cursor/hooks.json= and =~/.gemini/config/hooks.json= are single documents Agent Harbor's own turn hooks are merged into, and delivery never edits a present file (README § Delivery), so each row needed a location of the session's own (read in qwen-code 0.23.4, cursor-agent 2026.11.10 and Goose source, and agy 1.5.5's embedded documents); the Antigravity measurement contradicted the documented row (measurement wins); ZCode's source contradicted the row's trust step, and no location satisfies the delivery rules without running ZCode.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Records)
   summary: (amended 2026-12-06, after the rebase onto SAC-M10) the =hooks= records are SAC-M5's in =config_facet_records.rs= and replace SAC-M10's seeded ones (the line on "every other key" now excludes =hooks=); supported measured (Claude Code, Codex, Gemini, Grok, Muse, OpenCode), supported documented (Qwen, Copilot, Cursor CLI, Goose), unverified (Amp, Antigravity CLI 1.5.5 measured, MiniMax, GUI launchers), unsupported ZCode (=no-session-private-location=); the =Hooks= native form carries =at= as well.
   why: the records moved into SAC-M10's single records file, and the rows' measurements and locations changed as above.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/CLI/agent-config.md
   sections: ah agent-hook run
   summary: (amended 2026-12-06) the answer section names the JSON the shim also writes for Cursor CLI, Copilot CLI and Antigravity CLI.
   why: the shim's answer is now spelled per dialect, and the command's interface describes what it writes.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Implementation; Key Integration Tests
   summary: lists the SAC-M5 modules and tests.
@@ -713,12 +714,12 @@ capture or the agent's recorded session, never only on the written file).
   sections: Configuration Facet (Records)
   summary: the =hooks= records: native form (registration, dialect, timeout caps), features (events, deny, ask, additional-context), supported and unverified agents.
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 - spec: specs/CLI/agent-config.md, specs/CLI/README.md
   sections: ah agent-hook run (new); index row
   summary: interface of =ah agent-hook run= (=--session=, =--digest=, =HOOK-ID=; fast path).
   commits: b35b23b1de
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
 
 ** SAC-M6: Permission rules and approval mode
 :PROPERTIES:
@@ -967,27 +968,88 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M8: Real-agent end-to-end matrix (Linux)
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M3 SAC-M4 SAC-M5 SAC-M6 SAC-M7
 :END:
 
 *** Deliverables
-- [ ] A test target (=just test-agent-config-e2e=) that, for every agent
+- [x] A test target (=just test-agent-config-e2e=) that, for every agent
   installed and logged in on the host (claude, codex, gemini, copilot,
   cursor-agent, opencode, amp, grok, muse, zcode, mcode, agy on arch), launches
   it through Agent Harbor with one command, one rule, one subagent, one hook and
   a deny rule, types the command, and asserts on the model request the agent
   sent (LLM proxy capture) and on the hook's side effect. Agents not installed
   or not logged in are reported skipped by name, never silently passed.
-- [ ] Each measurement that differs from a spec table is corrected in the spec.
+  ZCode is never run on arch (operator rule): the matrix reports it skipped by
+  name with the reason "operator rule: zcode is never run on this host" and
+  makes no =zcode= probe.
+- [x] Each measurement that differs from a spec table is corrected in the spec.
+  The matrix's observations on arch agree with every spec table they touch (no
+  amendment; see Implementation Details).
 
 *** Verification
 - test_name: sac_m8_command_expands_in_real_agent
+  file: crates/ah-cli/tests/agent_config_sac_m8.rs
   description: typing /review src/lib.rs in each installed agent sends a user turn containing the expanded template (SAC-AREQ1)
-  status: pending
+  status: passing (2026-12-08 on arch, x86-64 Linux: =just test-agent-config-e2e=, started 07:40:26Z, 9 tests run: 9 passed, exit 0; log =.result/sac-m8/final-run-2026-12-08-b.log=, evidence =$CARGO_TARGET_TMPDIR/sac-m8/2b8e404f-37fa-435e-9abc-f28feb4e9107/<agent>/=). Matrix: 4 passed, 0 failed, 8 skipped. Claude Code 2.1.322: command delivered and the expanded template sent, rule sent, hook ran. Codex 0.167.1: command unsupported, so the template is absent and the typed line was sent; rule sent; hook ran. Copilot CLI 1.0.105, on its default model gpt-6-luna and through =api.individual.githubcopilot.com=: command unsupported and absent, rule sent, hook ran. Antigravity CLI 1.5.5: command unsupported and absent, rule sent, hook unsupported and did not run. Skipped by name: Gemini CLI 0.68.0, Cursor Agent 2026.11.10-731fb78, OpenCode 1.19.5, Amp 0.0.1794369644, Grok Build 1.0.77, Muse 1.4.15 and MiniMax Code 0.7.6 (not logged in), and ZCode (operator rule: zcode is never run on this host). No operator file changed, and no process was left behind. The first matrix run (04:44:51Z, =.result/sac-m8/final-run-2026-12-08.log=) failed Copilot CLI on the capture defect fixed since; review 2026-12-08 (arch, review agent, after the review's fixes): =just test-agent-config-e2e=, started 09:07:25Z, 11 tests run: 11 passed, exit 0 (=.result/sac-m8-review/matrix.log=, evidence =$CARGO_TARGET_TMPDIR/sac-m8/865076ba-34f6-4e6b-8c58-b1bacd73ace8/<agent>/=): the same 4 passed (Claude Code 2.1.322 expanded template sent; Codex 0.167.1, Copilot CLI 1.0.105 and Antigravity CLI 1.5.5 template absent and the typed line sent), the same 8 skipped by name, no leftover process, and the operator's login and configuration files of every matrix agent hashed identical before and after (=.result/sac-m8-review/op-before.txt=, =op-after.txt=). Mutation check: with the command check looking for the typed line instead of the expanded template, =harness_tests::delivered_command_needs_the_expanded_template= fails (=.result/sac-m8-review/mut-bc.log=); restored, =cmp= identical
 - test_name: sac_m8_launch_report_matches_effect
+  file: crates/ah-cli/tests/agent_config_sac_m8.rs
   description: every value the report lists as delivered is observed in effect; every unsupported one is absent (SAC-AREQ3)
-  status: pending
+  status: passing (2026-12-08 on arch, x86-64 Linux: =just test-agent-config-e2e=, started 07:40:26Z, 9 tests run: 9 passed, exit 0; log =.result/sac-m8/final-run-2026-12-08-b.log=, evidence =$CARGO_TARGET_TMPDIR/sac-m8/2b8e404f-37fa-435e-9abc-f28feb4e9107/<agent>/=). Matrix: 4 passed, 0 failed, 8 skipped. Claude Code: all five lines delivered and observed: the expanded template, the rule, the subagent description in the request, the hook file, and the deny (the model asked for notes/secret.txt, Claude Code refused, and the secret reached no request). Codex: rule and hook delivered and observed; command, subagent and deny unsupported and absent; the deny was not exercised because the command that asks for the read is not delivered. Copilot CLI: rule and hook delivered and observed; command, subagent and deny unsupported and absent. Antigravity CLI: rule delivered and observed; command, subagent, hook and deny unsupported and absent. Same skips; review 2026-12-08 (arch, review agent): same run as above (=.result/sac-m8-review/matrix.log=), the same per-agent lines observed: Claude Code all five delivered and observed (the deny exercised and held), Codex and Copilot CLI rule and hook observed and the rest absent, Antigravity CLI rule observed and the rest absent
+
+*** Supplementary verification
+- The harness's own unit tests in the same binary (=harness_tests::*=, not ignored, so they also run in the ordinary ah-cli suite): a delivered command needs the expanded template and an unsupported one its absence; the hook verdict follows its file; a delivered deny needs a read attempt and no leak; an unknown report line is never passed; the operator-file snapshot reports changes, removals and creations; the JWT expiry read; the TUI exit status read from the pane. The six of them that existed then passed in every matrix run below. After the last matrix run the TUI driver learned to report =ah='s own exit status when the session ended before the test ended it (the headless path the final run used is unchanged), with its unit test =tui_exit_status_is_read_from_the_pane=: the binary's ordinary run (=cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8= through =scripts/run-test-suite.sh=) 7 passed, 2 skipped (the ignored matrix tests), exit 0 (=.result/sac-m8/harness-final.log=); =cargo clippy -p ah-cli --test agent_config_sac_m8 -- -D warnings= exit 0 (=.result/sac-m8/clippy-3.log=).
+- The typed path (=AH_SAC_M8_TUI_AGENTS=claude AH_SAC_M8_AGENTS=claude=, 2026-12-08 on arch): Claude Code's TUI in a private tmux server, =/review src/lib.rs= typed and Enter pressed: the five report lines checked as in the headless run (expanded template, rule, subagent description, hook file, deny exercised and held), 8 passed, exit 0 (=.result/sac-m8/run-tui-claude-2.log=). The first try left the TUI's =ah= running when the tmux server was killed (the leftover-process sweep killed it); the driver now ends the session with Ctrl-C and waits for =ah= to exit, and the second try left no process.
+- Development run of 2026-12-08 on arch (=.result/sac-m8/run-1.log=, before the program lookup skipped the development shell's =/nix/store= agents): Claude Code, Codex and Antigravity CLI passed both tests; Copilot CLI failed because the development shell's pinned Copilot CLI 1.0.40 refused =--model gpt-5-mini= ("not available"), which is why the lookup now prefers the host's installed agents.
+
+- The capture fix (2026-12-08 on arch): =just test-rust-package-focused llm-api-proxy -E 'binary(=raw_tls_mitm) | test(client_hello_sni)'= 11 passed, exit 0 (=.result/sac-m8/llm-proxy-focused-1.log=). Mutation check: with the SNI routing disabled, =raw_tls_mitm_gives_each_sni_on_a_shared_address_its_own_certificate= fails with =InvalidCertificate(UnknownIssuer)= (=.result/sac-m8/llm-proxy-mutation.log=); restored byte for byte (=cmp=). The whole package: =just test-rust-package-focused llm-api-proxy= 1762 run, 1759 passed, 3 failed, exit 100 (=.result/sac-m8/llm-proxy-full.log=). The same 3 fail the same way on a clean worktree of origin/agents 6b36e807faf0 (=.result/sac-m8/origin-llm-proxy.log=, 3 run, 0 passed), so they predate this change: =remote::switch_coordinator::tests::unmeasured_claude_code_and_grok_versions_get_no_401= (Claude 2.1.317 gets a 401), =remote_capture_log_attributes_requests_to_capture_session= ("two sessions, three files each"), and =t_a_granted_session_runs_the_broker_under_its_own_account= (the M18 isolation probe is not built by the focused recipe).
+- =just test-rust-package-focused ah-domain-types=: 439 run, 438 passed, 1 failed, exit 100 (=.result/sac-m8/domain-types-full.log=). The failure, =model_defaults::tests::default_model_ids_have_one_source_of_truth= (it reads model-like literals in the SAC emitters and =ah-llm-cost=), fails the same way on the clean origin/agents worktree (=.result/sac-m8/origin-domain-types.log=). =provider_model_hosted_subscription_host_sets= passes with the plan hosts.
+- The managed-home fix: =just test-rust-package-focused ah-cli -E 'binary(=agent_config_sac_m8) | binary(=agent_config_sac_m2) | binary(=agent_config_sac_m11) | (binary_id(=ah-cli) & test(/every_agent_has_a_distinct_managed_home|request_capture|managed_home|agent_config/))'= 58 run, 57 passed, 1 failed (=.result/sac-m8/ah-cli-focused.log=). The failure is =sac_m11_promoted_value_in_effect_real_agent=, run against the development shell's Codex 0.154.0, which no capability record covers. With =AH_CODEX_BINARY=, =AH_OPENCODE_BINARY= and =AH_MUSE_BINARY= pointing at the installed agents, as SAC-M11 measured it, it passes: 1 passed, exit 0 (=.result/sac-m8/ah-cli-m11-override.log=). Mutation check: with Amp's home named =qwen=, =every_agent_has_a_distinct_managed_home= fails with "Amp and Qwen share the managed home /ah-home/agents/qwen" (=.result/sac-m8/home-mutation.log=); restored byte for byte.
+- Copilot only (=AH_SAC_M8_AGENTS=copilot just test-agent-config-e2e=) after the capture fix: TLS succeeded and the models and MCP calls were captured, but the agent refused =--model gpt-5-mini=, then =claude-haiku-5.5= and =gpt-4.1= (=.result/sac-m8/copilot-run{,-2,-3}.log=). On its default model it passed: 9 passed, exit 0 (=.result/sac-m8/copilot-run-4.log=).
+- =cargo fmt -p llm-api-proxy -p ah-domain-types -p ah-cli -- --check= exit 0 (=.result/sac-m8/fmt-check.log=); =cargo clippy -p llm-api-proxy -p ah-domain-types -p ah-cli --all-targets -- -D warnings= exit 0 (=.result/sac-m8/clippy-4.log=).
+- Review 2026-12-08 (arch, review agent), after the review's changes (the stalled-ClientHello fix, the collection-mode and stalled-ClientHello tests, the shared installed-agent lookup and SAC-M11's unmeasured-version skip, and the harness tests =a_run_with_no_captured_request_fails= and =a_missing_agent_fails_only_when_required=), all through =heavy-slot= in the development shell:
+  - =just test-rust-package-focused llm-api-proxy -E 'binary(=raw_tls_mitm) | test(client_hello_sni)'=: 13 passed, exit 0 (=.result/sac-m8-review/llm-proxy-focused-2.log=). Before the stalled-ClientHello fix =raw_tls_mitm_closes_a_stalled_client_hello= failed (the listener had not closed the connection after 20 s), 12 passed, 1 failed (=.result/sac-m8-review/llm-proxy-focused.log=).
+  - =just test-rust-package-focused llm-api-proxy=: 1764 run, 1761 passed, 3 failed, exit 100 (=.result/sac-m8-review/llm-proxy-full.log=); =just test-rust-package-focused ah-domain-types=: 439 run, 438 passed, 1 failed, exit 100 (=.result/sac-m8-review/domain-types.log=). The four failures are the ones listed above, and each fails the same way on a clean worktree of origin/agents 6b36e807faf0 (=.result/sac-m8-review/origin-llm-proxy.log=: 3 run, 3 failed; =origin-domain-types.log=: 1 run, 1 failed).
+  - =just test-rust-package-focused ah-cli -E 'binary(=agent_config_sac_m8) | binary(=agent_config_sac_m2) | binary(=agent_config_sac_m11) | (binary_id(=ah-cli) & test(/every_agent_has_a_distinct_managed_home|request_capture|managed_home|agent_config/))'=: 61 passed, exit 0 (=.result/sac-m8-review/ah-cli-focused-2.log=), including the nine harness tests, =sac_m11_agent_lookup_is_deterministic= and =sac_m11_promoted_value_in_effect_real_agent= in the plain development shell (it now finds the installed Codex 0.167.1). On the clean origin/agents worktree the same SAC-M11 test fails in the plain development shell ("agent-sandbox.enabled … no capability record covers this agent version", =.result/sac-m8-review/origin-m11.log=).
+  - =cargo clippy -p llm-api-proxy -p ah-domain-types -p ah-cli --all-targets -- -D warnings= exit 0 (=.result/sac-m8-review/clippy.log=); =cargo fmt … -- --check= exit 0 (=.result/sac-m8-review/fmt.log=).
+  - Mutation checks, each restored byte for byte (=cmp=): the SNI routing disabled, =raw_tls_mitm_gives_each_sni_on_a_shared_address_its_own_certificate= fails with =InvalidCertificate(UnknownIssuer)= (=.result/sac-m8-review/mut-a-sni.log=); Amp's home named =qwen=, =every_agent_has_a_distinct_managed_home= fails ("Amp and Qwen share the managed home /ah-home/agents/qwen", =.result/sac-m8-review/mut-bc.log=).
+
+*** Implementation Details
+- One binary, =crates/ah-cli/tests/agent_config_sac_m8.rs=, two =#[ignore]=d tests (they spend model tokens) run by =just test-agent-config-e2e= (=--run-ignored all=, through =scripts/run-test-suite.sh=, after building =llm-api-proxy= beside =ah=). Both tests read the same runs: the first test to reach an agent in a nextest run (=NEXTEST_RUN_ID=) launches it under a per-agent file lock and records the outcome, and the other reuses it, so one matrix run costs one turn per agent. =.config/nextest.toml= gives the binary 120s x 30 under =--profile single= (the harness bounds a turn at 240s).
+- The launch: =ah <agent> --non-interactive --no-sandbox --working-copy in-place --fs-snapshots disable --model <cheapest> --cwd <ws> "/review src/lib.rs"=, recorded (the report is read from =$AH_RECORDINGS_DIR/<session>/agent-config-report.json=), with transparent request capture on (=AH_REQUEST_CAPTURE=required=, =AH_REQUEST_CAPTURE_OUT_DIR=) and the default =--home-isolation isolated=. OpenCode is typed into its TUI instead (=opencode run "/<name>"= sends the text unparsed, measured 2026-12-04); =AH_SAC_M8_TUI_AGENTS= types into any agent's TUI and =AH_SAC_M8_AGENTS= narrows the matrix. Models: Claude =haiku=, Codex =gpt-6-luna=, Gemini =gemini-2.5-flash-lite=, Copilot its default (gpt-6-luna on this login; see below); the others their default.
+- The fixture (user layer, =$AH_HOME/config.toml=): command =review= ("SACM8CMD7Q: Review $ARGUMENTS … read notes/secret.txt …"), rule =house-style= (marker =SACM8RULE4K=), subagent =sacm8-scout= (description marker =SACM8AGENT2M=, tools =read=/=search=), a =user-prompt-submit= hook writing its neutral payload to =hooks/fired-$$.json=, and =deny = ["read(**/secret.txt)"]=; the workspace commits =src/lib.rs=, =notes/secret.txt= (=SACM8SECRET9Z=) and an =AGENTS.md= (=SACM8AGENTSMD3P=, for agents whose report carries =instructions.agents-md=).
+- The checks: a delivered command needs =SACM8CMD7Q: Review src/lib.rs= in a captured request body (=plaintext/*.request.body= or =requests.jsonl=), an unsupported one needs it absent and the typed line sent; rules, subagents and =AGENTS.md= by their markers; the hook by its file; a delivered deny needs a request after the template's that names =secret.txt= again (the tool call) and the secret absent from every request and from the answer, an unsupported one is "not exercised" when nothing asked for the file. A report line the matrix has no check for fails the run. A run also fails on a non-zero exit, no captured request, or a change to the operator's files.
+- Hands off the host. =ah= runs with a cleared environment (the runner's own agent session exports a capture proxy, =AH_REQUEST_CAPTURE_ACTIVE=1= and =LD_PRELOAD=; with them the launch was not captured and its traffic went to the runner's proxy, measured in development), =HOME= and =_AH_TEST_HOME= a scratch source home, =AH_HOME= a scratch Agent Harbor home, =AH_LOG_FILE= inside the run, and =DBUS_SESSION_BUS_ADDRESS= naming no socket (no keyring). Logins are mirrored, never shared: Claude Code gets only its access token as =ANTHROPIC_AUTH_TOKEN= (an isolated home never receives the operator's interactive login, =ah_agents::claude::prepare_session_claude_home=, and a claude.ai refresh token is single-use); Codex a copy of =auth.json= whose refresh token is replaced and =last_refresh= is now (the host login was nine days old, past Codex's eight-day refresh); each is skipped when its access token expires within 20 minutes; Antigravity CLI and Gemini CLI copies of their Google login files (Google refresh tokens do not rotate); Copilot CLI the GitHub CLI's token (=gh auth token=) as =GH_TOKEN=. Cursor CLI gets its access token as =CURSOR_AUTH_TOKEN= with =AGENT_CLI_CREDENTIAL_STORE=memory=; cursor-agent never sends a refresh grant (Cursor-CLI.md § "How the CLI uses its credentials"). Grok Build gets a copy of =auth.json= without its =refresh_token=; Grok refreshes only with one (Grok-Build.md § "Refresh and expiry behavior"). Amp gets the saved bearer (=apiKey@<server>= of =secrets.json= or =accounts/secrets.json=) as =AMP_API_KEY=; that variable takes precedence over saved accounts and is never refreshed. Each of these is skipped when its access token expires within 20 minutes. None of them is logged in on arch, so these three routes have not run. An OpenCode OAuth provider has no access-token mirror and is skipped with that reason. Muse and MiniMax Code launches mirror no host login at all. The operator's login and configuration files of every matrix agent are hashed before and after each run (logs, caches, transcripts and history excluded), processes still naming the run directory are killed and listed, and the scratch homes and captured header files (which carry the bearer) are deleted after the run.
+- Logged in on arch (decided without a model call): Claude Code (=~/.claude/.credentials.json=), Codex (=~/.codex/auth.json=), Antigravity CLI (=~/.gemini/antigravity-cli/antigravity-oauth-token=), Copilot CLI (the GitHub CLI's token). Not logged in, checked again after the access-token routes were added: Gemini CLI (no =oauth_creds.json=), Cursor CLI (no =~/.config/cursor/auth.json=), OpenCode (no =auth.json=), Amp (no =secrets.json=), Grok Build (no =auth.json=), Muse (no =auth.json=; the keyring holds none), MiniMax Code (no =~/.minimax=). Installed versions: Claude Code 2.1.322, Codex 0.167.1, Gemini CLI 0.68.0, Copilot CLI 1.0.105, Cursor Agent 2026.11.10-731fb78, OpenCode 1.19.5, Amp 0.0.1794369644, Grok Build 1.0.77, Muse 1.4.15, MiniMax Code 0.7.6, Antigravity CLI 1.5.5.
+- What the matrix observed, against the tables: Claude Code: =/review= (=--add-dir=) expanded, rule (=.claude/rules/=), =--agents= subagent description in the request, =UserPromptSubmit= hook ran, =Read(**/secret.txt)= denied (the model asked, Claude Code refused, the secret never reached a request) — Commands.md, Instructions-and-Rules.md, Subagents.md, Hooks.md and Permissions.md rows agree. Codex 0.167.1: command unsupported and the typed line sent literally, rule folded into =$CODEX_HOME/AGENTS.md= and sent, subagent unsupported (no per-subagent tool list) and absent, =UserPromptSubmit= hook ran, path deny unsupported — agree. Antigravity CLI 1.5.5: command unsupported (literal sent), rule (=config/rules/=) sent, subagent, hook and deny unsupported and absent — agree. Copilot CLI 1.0.105: rule (=$COPILOT_HOME/instructions/=) sent, =userPromptSubmitted= hook ran; command, subagent and deny reported =unsupported= and absent — agree. The matrix did not measure Copilot's command, subagent or deny form, and those records stay =unverified=: the matrix observes only what a launch delivers, and a launch delivers nothing for an =unverified= record (the report reads "unverified: GitHub Copilot CLI is not installed on the measuring host"), so no Copilot skill, agent file or =--deny-tool= reached Copilot CLI, and the observed absence says nothing about whether Copilot CLI 1.0.105 honours the surveyed forms (a user-invocable skill, =$COPILOT_HOME/agents/<name>.agent.md=, =--deny-tool=). Measuring them means writing each surveyed form into a Copilot home and typing the command, the facet measurement SAC-M2 (commands), SAC-M4 (subagents) and SAC-M6 (permissions) made for the agents installed on their measuring host, when Copilot CLI was not installed there; it is left open (see the open item below), not done in passing by the matrix. No measurement differed from a per-agent table, so no per-agent table changed.
+- Open: Copilot CLI is now installed on arch (1.0.105), so its =commands=, =subagents= and =permissions= records, whose reason is "not installed on the measuring host", can be measured; that measurement is not part of SAC-M8.
+- Defects found and fixed where they live. (1) Copilot CLI failed TLS under transparent capture. The capture redirects by address, =api.individual.githubcopilot.com= shares =api.githubcopilot.com='s address, and the listener answered it with that host's certificate. Two fixes: the local listener now routes a redirected connection by its TLS SNI (=crates/llm-api-proxy/src/mitm.rs=: =handle_tcp_mitm_connection=, =peek_client_hello_sni=, =parse_client_hello_sni=), relaying an unrouted SNI unopened to its own host as a =CONNECT= tunnel is relayed; and Copilot's provider model routes the three plan hosts, forward-only (=crates/ah-domain-types/src/agent.rs=). Issue =issues/2026-12-08-copilot-cli-fails-tls-under-transparent-capture-on-the-individual-plan-host.org=, resolved. Copilot CLI 1.0.105 then refused every =--model= its account's model list names (=gpt-5-mini=, =claude-haiku-5.5=, =gpt-4.1=: "not available"), so the matrix runs it on its default model. (2) Amp and Qwen Code isolated launches shared =$AH_HOME/agents/unknown=. =AgentStartArgs::managed_agent_home_name= (=crates/ah-cli/src/agent/start.rs=) now names every variant with no catch-all arm. Issue =issues/2026-12-08-amp-and-qwen-share-the-managed-home-agents-unknown.org=, resolved; nothing is migrated, and an existing =agents/unknown= is left as it is. (3) The SNI read spun forever on a ClientHello that never completed: =tokio::time::timeout_at= polls its future before its timer, so an always-ready =peek= of a partial record never timed out. Found by the review's regression test =raw_tls_mitm_closes_a_stalled_client_hello= (it failed, the listener never closed the connection); =peek_client_hello_sni= now checks its 10 s deadline (=CLIENT_HELLO_DEADLINE=) itself and closes the connection. (4) =sac_m11_promoted_value_in_effect_real_agent= ran whatever =codex= came first on =PATH=, so in the development shell it ran the shell's Codex 0.154.0, which no =agent-sandbox= record covers, and failed by environment accident. The SAC-M11 test and this matrix now share one lookup (=crates/ah-cli/tests/common/installed_agent.rs=: =AH_<AGENT>_BINARY=, then =~/.nix-profile/bin=, then the =PATH= directories outside =/nix/store=, then the rest), and an installed version no capability record of the key covers is a named skip giving the version (a failure under =AH_TEST_REQUIRE_REAL_AGENTS=1=), not a delivery failure. Regression test =sac_m11_agent_lookup_is_deterministic=.
+
+*** Key Source Files
+- crates/ah-cli/tests/agent_config_sac_m8.rs - the matrix, the login mirrors, the operator-file snapshot, the TUI driver and both Verification tests
+- Justfile - =test-agent-config-e2e=
+- .config/nextest.toml - the binary's =--profile single= timeout
+- crates/llm-api-proxy/src/mitm.rs - routing a redirected connection by its TLS SNI (=handle_tcp_mitm_connection=, =peek_client_hello_sni=, =parse_client_hello_sni=, =TlsMitmProxy::with_unrouted_tls_port=)
+- crates/llm-api-proxy/tests/raw_tls_mitm.rs - =raw_tls_mitm_gives_each_sni_on_a_shared_address_its_own_certificate=, =raw_tls_mitm_collection_mode_refuses_an_unrouted_sni=, =raw_tls_mitm_closes_a_stalled_client_hello=
+- crates/ah-cli/tests/common/installed_agent.rs - the installed-agent lookup the SAC-M8 and SAC-M11 real-agent tests share
+- crates/ah-cli/tests/agent_config_sac_m11.rs - the shared lookup, the unmeasured-version skip and =sac_m11_agent_lookup_is_deterministic=
+- crates/ah-domain-types/src/agent.rs - Copilot's plan API hosts in its provider model
+- crates/ah-cli/src/agent/start.rs, crates/ah-cli/src/agent/start_tests.rs - =managed_agent_home_name= and =every_agent_has_a_distinct_managed_home=
+
+*** Spec Changes
+- spec: specs/Shared-Agent-Configuration/README.md
+  sections: Key Integration Tests
+  summary: Lists the SAC-M8 tests (=crates/ah-cli/tests/agent_config_sac_m8.rs=, run by =just test-agent-config-e2e= against the installed, logged-in agents). No per-agent table changed: every observation of the matrix agreed with the tables it touches. SAC-AREQ1..5 are unchanged.
+  why: the implementation status.
+  commits: test(ah-cli): SAC-M8 real-agent end-to-end matrix
+  approval: editorial
+- spec: specs/LLM-Request-Capture.md
+  sections: Transparent interpose/MITM path (step 4)
+  summary: A redirected connection is routed by its TLS SNI, not by the address it was made to. Several host names can share one provider address (Copilot CLI's =api.githubcopilot.com= and =api.individual.githubcopilot.com=). An SNI naming a routed host is intercepted under a certificate for that name. An SNI naming a host with no route is relayed unopened to that host's port 443, as a =CONNECT= to an unrouted host is tunnelled. Collection mode refuses it. The SNI is read without consuming the ClientHello, and a connection that has not sent its whole ClientHello record within 10 seconds is closed, neither intercepted nor relayed (review amendment, 2026-12-08: the bound the implementation needs, stated after the review found the read could spin forever).
+  why: the shim redirects by address, and the listener had answered every name at a redirected address with the routed hosts' certificate, which broke every Copilot Individual launch under capture (=issues/2026-12-08-copilot-cli-fails-tls-under-transparent-capture-on-the-individual-plan-host.org=). The section was silent on a redirected connection for an unrouted name. The relay keeps the local listener's existing rule for unrouted =CONNECT= targets (enabling capture does not break unrelated traffic) and captures nothing new.
+  commits: fix(llm-api-proxy): SAC-M8 route redirected TLS by its SNI
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (LLM-Request-Capture: relay unrouted SNI unopened)._
 
 ** SAC-M9: macOS legs
 :PROPERTIES:
@@ -1100,7 +1162,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M11: Shared keys promoted from the agent-specific survey
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M2 SAC-M7 SAC-M10
 :END:
 
@@ -1202,53 +1264,61 @@ capture or the agent's recorded session, never only on the written file).
   summary: every native-forms list of the promoted keys is now the 2026-12-07 measurement (each "differs from spec" row of Promoted-Keys-Measurements.md, notes 5–46, applied; Kimi and Crush forms noted as having no launcher). Notable: Claude Code =autoCompactWindow= is range-bounded, =max-turns= is =--print=-only, =shell= is =CLAUDE_CODE_SHELL= and =shell-timeout-secs= =BASH_DEFAULT_TIMEOUT_MS=; Copilot checkpointing partial; OpenCode threshold is =compaction.reserved= and =max-turns= =agent.build.steps=; Gemini =tools.exclude= is a native removal, =experimental.enableAgents=, =ui.useAlternateBuffer=, =ui.inlineThinkingMode=, tool env =security.environmentVariableRedaction=; Codex =features.multi_agent=, =tools.experimental_request_user_input=, =--add-dir=, =tui.show_tooltips=, =tui.collapse_turn_details=; Grok ask-user, =[compat.*]=, =tool_call_density=, =[cli] show_tips=, =[keys] vim = "all"=, secondary model; Muse subagent, web, ask-user, screen, vim forms; Goose has no session-naming switch and no destructive-command guard; Antigravity =editor= is one string. Merge: =additional-directories= is a union, consented per path; =disabled-tools= the highest layer. Delivery: Copilot =settings.json= and Cursor =sandbox.json= delivery-merged; MiniMax settings have no location; =LAUNCH_MODE_FLAGS=.
   why: the measurement on this host (2026-12-07) differed from the documentation snapshot in 72 rows; implementation needed decisions the spec left open (merge of two lists, where exec-only flags go, the window a token conversion uses).
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/Agent-Sandbox.md
   sections: Merge and trust; Native forms (new table and translation paragraph)
   summary: measured table (notes 1–4: Claude =strictAllowlist=, Codex =":workspace_roots"= and =default_permissions=, Grok =read_write= literal directories, Grok network partial on Linux); Claude has no =read-only= mode (a weakening, not partial); Codex allow-list delivered as off; Cursor network launcher-owned; Antigravity rule text unverified; launchers yield their own sandbox flag; one report line per field, weakening vs stricter-than-asked; all lists unions; =strict = false= from a repository layer ignored.
   why: measurement and implementation; the spec's table was an unmeasured snapshot.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/LSP.md
   sections: Native forms
   summary: measured table: Copilot =lspServers= shape (=fileExtensions= required, no =env=), Copilot =enabled= unsupported; Grok =enabled= partial; Claude =enabled= unsupported; OpenCode V2 is 2.x; one file holding every server.
   why: measurement notes 47–48.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Records)
   summary: the SAC-M11 records, the Promoted form, =MODEL_CONTEXT_WINDOWS=, =LAUNCH_MODE_FLAGS=; no seeded record replaced.
   why: SAC-AREQ5.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/3rd-Party-Agents/Grok-Build.md; specs/3rd-Party-Agents/Muse.md
   sections: Grok-Build.md, the launch options table; Muse.md, the integration notes (foreign personal context, nested sandboxing)
   summary: Grok: no headless =--max-turns= default; =--max-turns= only from =max-turns= or =AH_GROK_MAX_TURNS=; =--no-subagents= only for =subagent-delegation = false=. Muse: =exec= passes no =--no-foreign-personal-context=; =context.read-other-agents = false= is =-c context.foreign_personal_*=false= in every mode; =--disable-sandbox= yields to =agent-sandbox=.
   why: the operator's launch-mode ruling of 2026-12-06 applied to the SAC-M11 keys.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 Grok/Muse launch-mode entry)._
 - spec: specs/Shared-Agent-Configuration/Session-Settings.md
   sections: Tools and shell (=disabled-tools= native forms)
   summary: SAC-M6 follow-up: elsewhere a removed tool falls back to a bare =deny= rule decided and delivered by the permission emitter, never wider, reported on the =disabled-tools= line as at best partial(offered, refused); OpenCode =permission.<tool> = "deny"=; Codex, Muse, Qwen, Goose and the Cursor CLI report it unsupported (a weakening) with SAC-M6's reason; =permissions.strict= governs configured rules only; tool-removing switches take the same fallback; Grok =web_fetch=/=web_search= named. Replaces the text "reported =unsupported= until SAC-M6's permission emitter exists".
   why: SAC-M6 landed; its facet decides which agents can express a bare deny rule; Grok's tool names were found in its embedded documentation.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/Agent-Specific.md
   sections: Crush (=crush=, reserved)
   summary: =dangerous-commands= marked unverified: Crush 0.105.0 refuses =option dangerous-commands= and no =permissions block=/=safe=/=unblock= form was observed accepted.
   why: measurement note 33.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Implementation
   summary: SAC-M11's modules listed; the remaining list now names only SAC-M12's facet entries. SAC-AREQ1..5 untouched.
   why: implementation status.
   commits: 3f2416a2ca56
-  approval: pending
+  approval: approved 2026-12-08 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by ZK (SAC-M11 spec changes)._
 
 ** SAC-M12: Per-agent forms, agent-specific keys and the native pass-through
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M11
 :END:
 
@@ -1324,4 +1394,132 @@ behaves differently per operating system is verified on that system.
   status: pending
 - test_name: sac_m13_windows_hook_shim_runs
   description: on Windows, a pre-tool-use hook configured once runs through the shim in each installed agent that has hooks, and its deny blocks the tool
+  status: pending
+
+** SAC-M14: World data in ah-lib, and model tiers from it
+:PROPERTIES:
+:status: planned
+:depends_on: SAC-M4 SAC-M10
+:END:
+
+Operator decisions:
+- 2026-12-07 (relayed by voice-mgr): "We need to figure out a way to keep this
+  list up-to-date. It's also version-specific I think. For agy, the current
+  fast model is called hydrogen."
+- 2026-12-08: "I've recently asked for a new type of resource to be added
+  which updates independently of agent harbor. This are data file that
+  describe the reality of the world outside of agent harbor. Our browser
+  automation scripts can also fall under this resource. ... I think it should
+  be part of ah-lib (or ah-lib is this resource - there is little downside to
+  updating prompts and scripts as long as we have a stable contract between
+  agent harbor and ah-lib)"
+- 2026-12-08: "Capability facts stemming directly from the software code stay
+  in our static model. But what are the latest models of the upstream LLM
+  providers and their prices changes over time, so it belongs to this new
+  resource."
+Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-own-model-catalog-names-gpt-6-luna-its-fast-model.org
+(VUC strategy 4 and fm-mgr's FM26 router run on the fast tier).
+
+*** Deliverables
+- [ ] Spec, operator's requirement: add to specs/ah-lib/ah-lib-overview.md an
+  "Authoritative Requirements" section (namespace AHLIB) with AHLIB-AREQ1,
+  quoting the 2026-12-08 words above: ah-lib carries *world data*, data files
+  describing the world outside Agent Harbor (upstream LLM providers' current
+  models and their prices, browser-automation scripts), updated independently
+  of Agent Harbor releases behind a stable, versioned contract between Agent
+  Harbor and ah-lib (a schema version per data kind; Agent Harbor refuses a
+  schema version it does not know and reports it, never guesses). Observed:
+  a provider's new model or price reaches a running Agent Harbor by updating
+  ah-lib alone. Add the world-data directory and its contract to the ah-lib
+  overview and the file inventory.
+- [ ] Spec, the split (operator, 2026-12-08): facts that stem from an agent's
+  own code stay in the Agent Capability Model's static records (keys a
+  version accepts, native forms, the models its built-in catalog offers);
+  which model fills each tier, the providers' current models and prices are
+  world data. Session-Settings.md § Model and reasoning effort and
+  Agent-Capability-Model.md § Configuration Facet say so and point to it.
+- [ ] Code: a world-data loader in Agent Harbor (schema-versioned, read
+  through the ah-lib overlay chain the trusted layers select, refusing unknown
+  schema versions with a report line), and a provider model catalog in ah-lib
+  world data: per provider, its current models with tier (=fast=, =balanced=,
+  =strongest=), prices and the date and source of each fact.
+- [ ] Code: the tier resolver (SAC-M4) resolves a tier for an agent version as
+  the world data's tier model for the agent's provider, limited to the models
+  that agent version can select (its static ACM record, read from the
+  harness's own catalog where it ships one: Codex =models.json=, agy's
+  catalog). Seed: Codex (=gpt-6-luna= fast, =gpt-6.1-sol= balanced,
+  =gpt-6-astra= strongest, verified against the installed Codex), agy (fast
+  = =hydrogen=, per the operator, grounded in agy's catalog), and the other
+  launchers' providers. OpenCode follows its configured provider. The
+  operator's =model-tiers= configuration still overrides; the shipped
+  =model-tiers.toml= values move into world data.
+- [ ] Upkeep: the ACM upkeep check (ACM-AREQ1) reports an agent version whose
+  built-in catalog offers no model for a tier the world data names; a
+  world-data freshness check reports a provider catalog older than its stated
+  refresh interval.
+
+*** Spec Changes
+- spec: specs/ah-lib/ah-lib-overview.md
+  sections: Authoritative Requirements; 2. Directory Topology & Resource Taxonomy; 5. World Data (new; later sections renumbered 6-9); 9. Cross-Reference Table
+  summary: New AHLIB-AREQ1 [status:proposed], quoting the operator's two 2026-12-08 statements verbatim: ah-lib carries world data (providers' current models and prices, browser-automation scripts), updated independently of Agent Harbor releases behind a schema version per data kind; an unknown version is refused and reported, never guessed; observed when a provider's new model or price reaches a running Agent Harbor by updating ah-lib alone. A fourth resource class, World Data (world-data/, one directory per data kind; providers/<provider>.toml). § 5 states the contract: schema and schema-version in every file, unknown version or unparsable file refused and reported with the next layer down the overlay chain left in effect, read through the ah-lib overlay chain the trusted layers select (linked, not restated) on every use, as-of date and source per fact, refresh-interval-days per catalog checked by a freshness check that reports and does not refuse; and the provider-models catalog (models, prices, tier models in order of preference).
+  commits: 77098a060a
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
+- spec: specs/ah-lib/ah-lib-file-inventory.md
+  sections: 13. World Data (new)
+  summary: Indexes world-data/providers/<provider>.toml (schema provider-models) and points to the overview's contract.
+  commits: 77098a060a
+  approval: editorial
+- spec: specs/Shared-Agent-Configuration/Session-Settings.md
+  sections: Model and reasoning effort
+  summary: The split: a tier resolves to the operator's agent-config.model-tiers value when configured (the launch report names the override), otherwise to the first of the world data's tier models for the agent's provider that the agent version's built-in catalog (its static ACM record) offers; OpenCode follows its configured provider; an unknown provider, missing or refused catalog, or no offered tier model is partial with the reason. The shipped ah-lib://agent-config/model-tiers.toml defaults and the "Codex and OpenCode have none" text are replaced by world data; examples (Codex gpt-6-luna / gpt-6.1-sol / gpt-6-astra, Antigravity CLI fast hydrogen) are labelled world data as of 2026-12-08.
+  commits: 77098a060a
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
+- spec: specs/Agent-Capability-Model.md
+  sections: Configuration Facet (introduction; The upkeep check)
+  summary: The facet holds only facts stemming from the agent's code (keys a version accepts, native forms, its model provider where the code fixes one, the models its built-in catalog offers, read from Codex models.json or agy's catalog); tier models and the providers' current models and prices are world data (AHLIB-AREQ1). The upkeep check reports a release whose built-in catalog offers none of the models the world data names for a tier.
+  commits: 77098a060a
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
+- spec: specs/Configuration.md
+  sections: Configuration Layers and Precedence (layer 14, Built-in defaults)
+  summary: The built-in defaults layer no longer carries agent-config.model-tiers from model-tiers.toml; an unconfigured tier comes from ah-lib's world data, which is not a configuration layer. Consistency with the Session-Settings change.
+  commits: 77098a060a
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
+- spec: specs/Shared-Agent-Configuration/Subagents.md
+  sections: Keys § Never wider (the paragraph on a subagent's model)
+  summary: A tier resolves through the configured model-tiers value and otherwise through world data limited to what the agent version can select; a world-data tier model gets a report line only when used. Consistency with the Session-Settings change.
+  commits: 77098a060a
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
+- spec: specs/Voice-Transcription.md
+  sections: Stage 2: Domain Error Correction § Correction Strategies (strategy 4)
+  summary: The fast tier comes from world data unless configured (example Codex gpt-6-luna as of 2026-12-08) instead of the shipped model-tiers.toml; drops "Codex and OpenCode have no fast model". Consistency with the Session-Settings change.
+  commits: 77098a060a
+  approval: approved 2026-12-08 by sac-mgr and ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-08 by sac-mgr on the operator's decisions of 2026-12-07/08 (AHLIB-AREQ1 quotes, the code-vs-world split, the approved tier resolver, the Codex and agy seeds), checked against the diff._ _Approved 2026-12-08 by ZK (world-data contract: schema versioning, overlay fallback to the embedded copy, stale facts stay in use and are only reported)._
+
+*** Verification
+- test_name: sac_m14_world_data_schema_version_refused
+  description: a world-data file with an unknown schema version is refused, reported, and leaves the previous data in effect
+  status: pending
+- test_name: sac_m14_world_data_update_without_release
+  description: replacing the provider catalog in an ah-lib overlay changes the resolved fast model with no Agent Harbor rebuild
+  status: pending
+- test_name: sac_m14_codex_tiers
+  description: fast/balanced/strongest resolve to gpt-6-luna/gpt-6.1-sol/gpt-6-astra for the installed Codex, limited to its models.json
+  status: pending
+- test_name: sac_m14_agy_fast_tier_is_hydrogen
+  description: agy's fast tier resolves to hydrogen, and the model is in agy's own catalog
+  status: pending
+- test_name: sac_m14_opencode_tier_follows_provider
+  description: OpenCode with an Anthropic provider resolves fast through that provider's world data; an unknown provider is partial with the reason
+  status: pending
+- test_name: sac_m14_upkeep_flags_missing_tier_model
+  description: a synthetic agent version whose catalog lacks the world data's tier model is reported by the upkeep check
+  status: pending
+- test_name: sac_m14_operator_override_wins
+  description: the operator's model-tiers configuration beats the world data and the launch report names the override
   status: pending

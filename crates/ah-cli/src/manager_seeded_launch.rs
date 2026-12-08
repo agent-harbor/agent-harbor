@@ -125,6 +125,7 @@ pub fn plan(
         append_system_prompt_file: Some(system_prompt_file.clone()),
         pinned_executor: None,
         sandbox: seed.sandbox,
+        account: seed.account.clone(),
     };
     let shared_config = launch_config.clone();
     let common = |args: &mut Vec<String>| {
@@ -145,6 +146,11 @@ pub fn plan(
         // 2026-12-04): stated, never left to the launching user's defaults,
         // since remote mode refuses the sandbox without the network.
         args.extend(seed.sandbox.launcher_args());
+        // One account for S and every fork: Claude Code's native fork works
+        // only on one account (Manager-Agent.md).
+        if let Some(account) = &seed.account {
+            args.extend(["--account".to_string(), account.clone()]);
+        }
     };
 
     let baseline_launch = ManagerFeedLaunch {

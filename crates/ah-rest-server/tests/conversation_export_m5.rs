@@ -116,6 +116,7 @@ async fn spawn_export_server(
         direct_sessions: Default::default(),
         handoff_hosts: Default::default(),
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        session_listener: Default::default(),
         session_exporters: Default::default(),
         ui_auth: Default::default(),
         data_access: Default::default(),

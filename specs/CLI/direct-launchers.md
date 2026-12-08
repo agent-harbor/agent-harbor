@@ -268,7 +268,7 @@ COMMON OPTIONS
                           AH_HOME) or `host` (the caller's own HOME, with
                           the agent's own login and settings; a stored
                           account is projected without writing it — see
-                          `--account` — and needs `--no-sandbox`).
+                          `--account` — sandboxed or not).
   --no-record             Run the agent without the AHR recorder, so with no
                           recording, no session viewer and no login-prompt
                           or silence watch (§"One-shot launches fail fast").
@@ -506,9 +506,9 @@ Each flag, and what the launch keeps:
   which `auto` also names, unless configured otherwise) or, with none, keeps the agent's own login; it
   never prompts for an account. A stored account (named with `--account`, or
   chosen) is projected through the agent's own carrier without writing the
-  caller's HOME, and the projection is removed when the launch ends (a
-  sandboxed host-home launch with a stored account is refused: add
-  `--no-sandbox` or use `--home-isolation isolated`)
+  caller's HOME, and the projection is removed when the launch ends. A
+  sandboxed launch does the same: the account's own projection home is the only
+  one its agent can reach (operator ruling 2026-12-07; _Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._)
   ([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home)).
 - **After `--`** — the agent's own arguments, verbatim
   (§"Arguments after `--`"). `-p hi` (Claude Code, agy, Grok), `exec hi`

@@ -462,6 +462,29 @@ fn should_fail_drain_signal() -> bool {
     )
 }
 
+/// Test hook (`AH_DAEMON_UPGRADE_FAULT=exit-after-commit`): the successor,
+/// having committed and taken the instance lock its predecessor released,
+/// waits `AH_DAEMON_TEST_EXIT_AFTER_COMMIT_MS` (default 0) and then fails its
+/// start, as the successors of the failed hand-overs in issue
+/// `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`
+/// did. The record ends `failed-after-commit` and no daemon serves, which is
+/// what the startup service and the activation's recovery are tested against.
+pub(crate) async fn exit_after_commit_if_asked() -> Result<()> {
+    if std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref() != Some("exit-after-commit") {
+        return Ok(());
+    }
+    let delay_ms = std::env::var("AH_DAEMON_TEST_EXIT_AFTER_COMMIT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    warn!(
+        delay_ms,
+        "test hook: the successor fails its start after commit"
+    );
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    anyhow::bail!("test hook: the successor fails its start after commit")
+}
+
 /// The successor's pre-drain validation of the runner live references of the
 /// activation store it was given (`AH_ACTIVATION_STORE`); see
 /// [`validate_runner_references`].

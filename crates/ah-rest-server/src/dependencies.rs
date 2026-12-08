@@ -900,6 +900,45 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Hand a delivered message to the session's recorder to type at the
+    /// agent's prompt boundary, and wait for its answer
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery). The default has no
+    /// such recorder: the caller falls back to the raw terminal write.
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        _org_id: &str,
+        _operation_id: &str,
+        _message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        Err(crate::boundary_prompts::BoundaryUnavailable::NoRecorder(
+            session_id.to_string(),
+        ))
+    }
+
+    /// The recorder adopted through the daemon's aggregator, writing to it on
+    /// `sender`, offered to type delivered prompts at the agent's boundary
+    /// (`SessionEventSeqPayload::boundary_prompts_offer`). The default
+    /// delivers no prompts, so it ignores the offer.
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        _session_id: &str,
+        _sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+    }
+
+    /// That recorder answered for a prompt it was handed
+    /// (`TaskManagerMessage::PromptDeliveryAck`).
+    async fn recorder_prompt_answer(
+        &self,
+        _session_id: &str,
+        _ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+    }
+
     /// Ask the runner of `session_id` to prepare an agent upgrade
     /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
     /// connection. The default errors: a controller with no recorder
@@ -1177,6 +1216,36 @@ impl TaskController for TaskExecutor {
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.inject_bytes(session_id, bytes).await
+    }
+
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        TaskExecutor::deliver_prompt_at_boundary(self, session_id, org_id, operation_id, message)
+            .await
+    }
+
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        session_id: &str,
+        sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        TaskExecutor::recorder_offers_boundary_prompts(self, session_id, sender);
+    }
+
+    async fn recorder_prompt_answer(
+        &self,
+        session_id: &str,
+        ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+        TaskExecutor::recorder_prompt_answer(self, session_id, ack);
     }
 
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -5098,6 +5167,18 @@ impl DefaultServerDependencies {
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
         let start_executor = options.start_executor;
+        // SDS5: the session listener this server's sessions are told. An
+        // embedder that serves one itself names it in the configuration
+        // (`ah daemon`, `ah acp`); any other server whose executor launches
+        // sessions binds its own here, before the executor starts (it may
+        // relaunch a persisted session at once), so every session it launches
+        // is told the address `Server::bind` then serves. A server that
+        // launches none binds none.
+        let session_listener = match config.session_listener_addr {
+            None if start_executor => crate::data_auth::SessionListenerSlot::bind_own()
+                .context("binding the server's session listener")?,
+            named => crate::data_auth::SessionListenerSlot::named(named),
+        };
         // The capability registry: the step capabilities and the connector
         // capabilities, with the tiers the served connectors give them
         // (Department-SaaS-Connectors.md § "The connector entries of the
@@ -5569,20 +5650,9 @@ impl DefaultServerDependencies {
         // store is `None`.
         let notification_awaiters = Arc::new(ah_notification_routing::PendingAwaitRegistry::new());
 
-        // Notification-Routing A.6: spawn the TTL reaper when the store
-        // is wired.  The reaper sweeps notifications past `expires_at`
-        // on a 30-second cadence, transitioning them to Expired and
-        // cancelling any in-flight `publish_and_await` futures.  The
-        // JoinHandle is intentionally dropped — the reaper runs for
-        // the lifetime of the process.  Tests that need deterministic
-        // expiry call `TtlReaper::run_once` directly via the typed
-        // API.
+        // The TTL reaper is spawned once the state exists (below): it tells
+        // the responsibility feed of each digest it expires.
         if let Some(store) = notification_routes.as_ref() {
-            let reaper = ah_notification_routing::TtlReaper::new(
-                store.clone(),
-                notification_awaiters.clone(),
-            );
-            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
             // RA-M7a: queue writes the daemon did not make wake their
             // sessions' waiting monitors. Runs for the process's lifetime.
             let _watch =
@@ -5867,9 +5937,9 @@ impl DefaultServerDependencies {
             // SDS7: its token lists the contract's `data-sources` grant, limited
             // to the sources the configuration offers to agents.
             .with_session_capabilities(
-                crate::data_auth::SessionCapabilities::new(
+                crate::data_auth::SessionCapabilities::for_listener(
                     Arc::clone(&sdk_tokens),
-                    config.session_listener_addr,
+                    session_listener.clone(),
                 )
                 .with_data_access_policy(config.data_access_policy.clone())
                 .with_endpoint_brokers(Arc::clone(&endpoint_brokers))
@@ -6400,6 +6470,7 @@ impl DefaultServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
+            session_listener,
             session_exporters: Arc::default(),
             ui_auth,
             data_access,
@@ -6693,6 +6764,26 @@ impl DefaultServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+
+        // Notification-Routing A.6: spawn the TTL reaper when the store
+        // is wired.  The reaper sweeps notifications past `expires_at`
+        // on a 30-second cadence, transitioning them to Expired and
+        // cancelling any in-flight `publish_and_await` futures; an expired
+        // digest's responsibility is restated to its holder
+        // (Agent-Notification-Channel.md ANC-AREQ3).  The JoinHandle is
+        // intentionally dropped — the reaper runs for the lifetime of the
+        // process.  Tests that need deterministic expiry call
+        // `TtlReaper::run_once` directly via the typed API.
+        if let Some(store) = state.notification_routes.as_ref() {
+            let reaper = ah_notification_routing::TtlReaper::new(
+                store.clone(),
+                state.notification_awaiters.clone(),
+            )
+            .with_holder_feed(Arc::new(crate::responsibility_feed::DaemonHolderFeed {
+                state: state.clone(),
+            }));
+            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+        }
 
         // Best-effort: pick up adapter manifests from
         // $AH_AMPA_MANIFEST_DIR when set so operators can drop

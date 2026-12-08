@@ -111,7 +111,16 @@ Manager Agent, a channel adapter) sends a message into a session:
 
 - **If `Live`** -- append the message to the durable inbox, then push it to the running
   process. The committed input therefore survives server or launcher process death before
-  consumption. There are two live transports, tried in this order:
+  consumption.
+
+  **A session with an active notification channel takes the message there first**
+  (operator decision, 2026-12-08). The channel is the primary route for one agent's
+  message to another; the terminal below is the fallback. What counts as an active channel,
+  how the message travels in it (a class-3 `session.messaged` event) and its statuses are
+  [Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ7. Until that
+  route is built, every live session takes the fallback.
+
+  Otherwise there are two live transports, tried in this order:
   1. a **registered structured-prompt consumer**, which acknowledges a complete structured
      frame and turns the message into a new agent turn;
   2. when no structured-prompt consumer is registered, the **PTY that wraps the session's
@@ -125,6 +134,69 @@ Manager Agent, a channel adapter) sends a message into a session:
      at its next prompt boundary, never into a running turn, a permission menu, or a
      program the agent started in the terminal. Until then the message waits in the
      durable inbox, in order.
+
+     **The recorder types it, through the notification channel's gate.** Only the
+     recorder knows every byte of input the agent received, when its turn ended and what
+     is on its screen, so the server never writes the message as raw terminal input. It
+     hands the message, with its operation id, to the session's recorder over the
+     recorder's control connection (`SendPromptOperation`, the frame a structured
+     consumer takes). The recorder holds it in an ordered queue and types it through
+     the same gate, paste and submit steps as a TUI notice
+     ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn),
+     `crates/ah-tui/src/notification_inject.rs`). The message is typed only when the
+     agent's turn has ended, its composer holds nothing unsent (by the keystroke model
+     and by the composer the screen shows), the person at the
+     terminal has stopped typing, the agent has bracketed-paste mode on, and no question
+     is on its screen. It goes as one bracketed paste of the message, made paste-safe
+     (`ah_domain_types::tui_inject::paste_safe`: no control character can end the paste
+     or submit early). The carriage return follows after the submit delay, and input
+     typed in that gap is written after it. Each message is therefore exactly one turn
+     of its own. It is never appended to text a person left in the composer, and never
+     merged into a notice or into another message.
+
+     **The recorder answers for each message**, with `PromptDeliveryAck` and the
+     operation id:
+     - _delivered_ once the submit is confirmed, as `fleet-campaign send` confirms its
+       Enter. One second after the carriage return, the composer reads empty on the
+       screen, or a turn has started. While the text stays in the composer, the
+       carriage return is pressed again, up to three presses. A composer the screen
+       cannot read is taken as submitted once the carriage return was written.
+       Operator input that arrives while a submit is being confirmed is held and
+       written after it, so a repeated carriage return never submits text of theirs;
+     - _not delivered_ when it never pasted the message: the gate stayed closed for the
+       whole hold bound (two minutes from when the recorder received it: the composer
+       kept unsent text, a turn kept running, a question stayed on screen), the text
+       stayed in the composer after the third carriage return, or the recorder was
+       ending;
+     - _ambiguous_ when the paste was written and the carriage return could not be.
+
+     A _delivered_ message moves the operation to `acknowledged` and on to `delivered`,
+     like a structured acknowledgement. A _not delivered_ one is `rejected`, with the
+     recorder's reason, and the caller may send it again. An _ambiguous_ one is
+     `uncertain` and is never sent again on its own. The server waits for the answer
+     for the hold bound plus 15 s, renewing its claim on the operation meanwhile. With
+     no answer by then the operation is `uncertain`.
+
+     **Processed.** After a delivered message, the recorder reports the turn it started:
+     the next turn start it observes (Claude Code's `UserPromptSubmit` hook, the turn
+     settle heuristic for an agent without hooks). This is a second `PromptDeliveryAck`
+     for the same operation, which records when the agent began processing it. A turn
+     the recorder never sees start leaves the message delivered, not processed.
+
+     **At most once.** The recorder keeps each operation's answer for its lifetime. A
+     message with an operation id it already answered gets the same answer again and is
+     not typed twice. One it already holds is not queued a second time. The server sends
+     an operation to the recorder only from the live claim that moved it in flight, so a
+     retry of a delivered, rejected or uncertain operation never reaches the recorder.
+
+     **Recorders that predate it.** A recorder that can do this says so when its control
+     connection opens, with a marker frame that older daemons drop unread
+     (`SessionEventSeqPayload::boundary_prompts_offer`). The server sends
+     `SendPromptOperation` only to a recorder that said so. Older recorders ignore
+     the frame, and older daemons never send it to a recorder. For a recorder that did
+     not say so, the server still writes the message as terminal input. It records that
+     the message reached the terminal and nothing more, so its prompt status stays
+     `accepted` ([REST-Service/API.md](REST-Service/API.md), `promptStatus`).
 
   Canonical delivered history is projected only after the chosen transport succeeds. A
   structured delivery whose outcome is ambiguous (the consumer may have taken the frame) is
@@ -153,10 +225,13 @@ names every cause; it is never a silent drop.
 
 **The two live transports do not give the same guarantee, and the difference is deliberate.**
 A structured-prompt consumer acknowledges the complete frame, so `delivered` means the agent
-accepted a new turn. The PTY is byte-level and fire-and-forget: a successful write means the
-bytes reached the terminal, and nothing reports whether the agent read them. `delivered` on
-the terminal route therefore means _handed to the terminal_, and no stronger claim is made
-anywhere in the product surface. A recorder or raw terminal connection is still not a
+accepted a new turn. The terminal route through a recorder that types at the prompt boundary
+acknowledges the submit, so `delivered` there means the message was submitted as a turn of
+its own, and _processed_ means the agent started that turn. A raw terminal write, to a
+recorder that predates boundary delivery, is byte-level and fire-and-forget. A successful
+write means only that the bytes reached the terminal, and nothing reports whether the agent
+read them. That route therefore claims _handed to the terminal_ and no more, and no stronger
+claim is made anywhere in the product surface. A recorder or raw terminal connection is still not a
 structured-prompt consumer, and it never acknowledges a structured frame on a consumer's
 behalf; it is a second, weaker transport, not a substitute acknowledgement.
 

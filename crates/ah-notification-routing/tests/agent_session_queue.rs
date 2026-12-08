@@ -157,8 +157,8 @@ async fn test_unregistered_kind_is_refused_by_default() {
     );
 
     // The same kind, registered, is admitted — and the class it is
-    // registered in does not change that, so all three of the spec's
-    // classes are usable and no fourth group exists to register into.
+    // registered in does not change that, so all four of the spec's
+    // classes are usable and no fifth group exists to register into.
     for class in AdmissionClass::ALL {
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(kind(FINISHED), class);

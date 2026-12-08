@@ -199,6 +199,15 @@ describe('createCallVM', () => {
     dispose();
   });
 
+  it("reads a verdict's confidence as the engine sends it: its level and its turns", () => {
+    expect(
+      parseCallEvent(
+        'verdict',
+        '{"n":1,"state":"to_confirm","text":"v","confidence":{"level":"medium","turns":[1,3]}}',
+      ),
+    ).toMatchObject({ event: 'verdict', confidence: 'medium', confidenceTurns: [1, 3] });
+  });
+
   it('a later verdict for the same item replaces the earlier one', () => {
     const { call, vm, dispose } = vmOver({ events: [] });
     call.emit({ event: 'verdict', n: null, state: 'written', text: 'first' });

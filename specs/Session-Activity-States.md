@@ -227,10 +227,18 @@ outcome would end the session and release its turn end's wait:
   own failure settles the row `failed` and exits non-zero, and the recorder
   that wraps it reads that exit as a crash (decision 2). A later status of
   any other kind still decides, as before.
-- A session whose recorder process (`ah agent record --session-id <id>`)
-  still runs reads `running` even when its row or recording says it ended,
-  because a row can be stale while its recorder records on. That does not
-  apply to a `failed` session, nor to an `interrupted` one whose recording
+- A session whose recorder process still runs reads `running` even when
+  its row or recording says it ended, because a row can be stale while its
+  recorder records on. The recorder is known by either of two facts: the
+  process the daemon attested when it registered the session's control link
+  (its record in the session's recording directory and the live-recorder
+  index beside the recordings, with the process's start time where the
+  system reports it, so a reused pid is not taken for it), or a command line
+  `ah agent record --session-id <id>`. The first is what names an
+  `ah <agent>` launch's recorder, which records in-process and whose command
+  line names no session (issue
+  `2026-12-08-the-session-view-never-sees-an-ah-lite-recorder-as-live-because-it-matches-only-agent-record-session-id-command-lines`).
+  That does not apply to a `failed` session, nor to an `interrupted` one whose recording
   holds its agent's exit since its latest start (the `[exit] status=N` or
   `[pty:exit] code=N` the daemon logs for the exit its recorder reported, or
   a published `ended` state): that recorder reported its own agent's end and

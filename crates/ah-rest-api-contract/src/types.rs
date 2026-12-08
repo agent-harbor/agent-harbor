@@ -3016,6 +3016,16 @@ pub struct SessionPromptResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub delivery_state: Option<String>,
+    /// How far the message got into the agent: `accepted`, `delivered` or
+    /// `processed` (`specs/REST-Service/API.md` § Send Prompt to Existing
+    /// Session, `promptStatus`, a proposed amendment of 2026-12-08). Absent
+    /// when the prompt was not accepted, and from servers that predate it.
+    #[serde(
+        rename = "promptStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_status: Option<String>,
     #[serde(rename = "stopReason", skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     /// Human-readable cause behind a `stopReason`, when the server knows one:
@@ -4451,6 +4461,43 @@ pub struct WorkspaceInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub bound_clone: Option<BoundClone>,
+    /// Whether the session opted into continuous snapshots: the launch's own
+    /// decision (the one it exports to its agent as `AH_CONTINUOUS_SNAPSHOTS`),
+    /// or, for a session the REST server creates from a request, `on` when
+    /// the request names a provider in `snapshot_provider`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording",
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in"). The REST server's automatic per-event snapshots read
+    /// this, never `snapshot_provider`. Absent (a record written before the
+    /// key existed, or one that names neither value) means off
+    /// ([`Self::continuous_snapshots_on`]).
+    #[serde(
+        rename = "continuousSnapshots",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "ContinuousSnapshots::deserialize_lenient"
+    )]
+    pub continuous_snapshots: Option<ContinuousSnapshots>,
+    /// For an AgentHarborFS workspace, the transport its branch was made
+    /// through (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`),
+    /// provider metadata recorded beside the branch id
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). Consumers
+    /// that label the session's snapshots or report what they capture read
+    /// it. `None` for every other provider and for a record that predates
+    /// the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// For an AgentHarborFS workspace, the `ah branch` id of the branch the
+    /// agent works in: the provider metadata a launch records beside
+    /// [`Self::transport`] as the workspace record's `branchId`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). `ah session
+    /// show` names it on the session's `Isolated:` line. It only reads the
+    /// record back; the session's own `agentharborfsBranchId`
+    /// ([`Session::agentharborfs_branch_id`]) is a separate field and keeps
+    /// its meaning. `None` for every other provider and for a record that
+    /// predates the key.
+    #[serde(rename = "branchId", default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
 }
 
 impl WorkspaceInfo {
@@ -4461,6 +4508,62 @@ impl WorkspaceInfo {
     /// isolated run that failed to record is never shown as a confirmed
     /// in-place run.
     pub const UNRECORDED_PROVIDER: &'static str = "unrecorded";
+
+    /// Whether this record says the session opted into continuous snapshots.
+    /// A record without the key is off.
+    #[must_use]
+    pub fn continuous_snapshots_on(&self) -> bool {
+        self.continuous_snapshots == Some(ContinuousSnapshots::On)
+    }
+}
+
+/// A session's continuous-snapshot opt-in as its workspace record carries it
+/// (`continuousSnapshots`: `on` or `off`; [`WorkspaceInfo::continuous_snapshots`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ContinuousSnapshots {
+    /// The session opted in.
+    On,
+    /// The session did not opt in.
+    Off,
+}
+
+impl ContinuousSnapshots {
+    /// `On` for a launch or request that opted in, `Off` otherwise.
+    #[must_use]
+    pub fn from_opted_in(opted_in: bool) -> Self {
+        if opted_in { Self::On } else { Self::Off }
+    }
+
+    /// The recorded spelling, `on` or `off`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// Read a recorded `continuousSnapshots` without failing the record it
+    /// is part of: a value that is neither `on` nor `off` (or not a string)
+    /// reads as not recorded, which means off, rather than making the whole
+    /// workspace record unreadable.
+    fn deserialize_lenient<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(
+            value.as_ref().and_then(serde_json::Value::as_str).and_then(|text| {
+                match text.trim().to_ascii_lowercase().as_str() {
+                    "on" => Some(Self::On),
+                    "off" => Some(Self::Off),
+                    _ => None,
+                }
+            }),
+        )
+    }
 }
 
 /// A namespaced home clone bound over a session's workspace path
@@ -7693,8 +7796,8 @@ pub struct SessionAccountHandoffEvent {
     /// [`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,
     /// `associated_provider`, `effective_allowed_providers`,
     /// `effective_allowed_accounts`, `history_exposed_repositories`,
-    /// `governing_data_sources`). Stored as JSON bytes so the SSZ union stays
-    /// a flat list; the JSON surface renders the object.
+    /// `governing_data_sources`, `workspace_facts`). Stored as JSON bytes so
+    /// the SSZ union stays a flat list; the JSON surface renders the object.
     #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
     #[serde(
         serialize_with = "session_event_json::serialize_json_bytes",
@@ -9280,6 +9383,19 @@ pub fn replay_account_lineage<'a>(
 /// `SessionAccountHandoff`, with the account of any `SessionAccountSwitched`
 /// recorded after it. `None` when the events carry no handoff, as a
 /// recording written before the recording carried it does not.
+///
+/// Each handoff is folded into the ones before it with the merge the
+/// session's row applies to every write
+/// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`];
+/// `specs/Credentials-Management.md`, "History exposure, in general" and
+/// "What the record holds, and how it grows"): the exposure record never
+/// shrinks and every writer merges. So the exposed repositories and the
+/// governing data sources are unioned, the allow-lists only narrow, the
+/// workspace facts are the latest a handoff carried (one that carries none
+/// keeps them), and the account and provider are the last handoff's. A
+/// session that two writers see (the producer of its launch, and a REST
+/// store whose row holds less, such as the empty handoff) so replays to its
+/// whole exposure whichever wrote last.
 pub fn replay_account_handoff<'a>(
     events: impl IntoIterator<Item = &'a SessionEvent>,
 ) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
@@ -9290,7 +9406,13 @@ pub fn replay_account_handoff<'a>(
                 // A payload this build cannot decode is skipped rather than
                 // dropping the handoff already reconstructed.
                 if let Some(recorded) = event.account_handoff() {
-                    handoff = Some(recorded);
+                    let mut merged = recorded.policy();
+                    if let Some(earlier) = &handoff {
+                        merged.keep_exposure_of(&earlier.policy());
+                    }
+                    handoff = Some(crate::switch_os::SwitchOsAccountHandoff::from_affinity(
+                        &merged,
+                    ));
                 }
             }
             SessionEvent::SessionAccountSwitched(switched) => {

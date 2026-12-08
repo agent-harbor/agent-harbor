@@ -10287,6 +10287,14 @@
           "attribution"
         ]
       },
+      "ContinuousSnapshots": {
+        "type": "string",
+        "description": "A session's continuous-snapshot opt-in as its workspace record carries it\n(`continuousSnapshots`: `on` or `off`; [`WorkspaceInfo::continuous_snapshots`]).",
+        "enum": [
+          "on",
+          "off"
+        ]
+      },
       "ContractClosure": {
         "type": "object",
         "description": "The dependency closure an admitted contract pins.",
@@ -25159,7 +25167,7 @@
         "properties": {
           "handoff": {
             "type": "object",
-            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`). Stored as JSON bytes so the SSZ union stays\na flat list; the JSON surface renders the object."
+            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`, `workspace_facts`). Stored as JSON bytes so\nthe SSZ union stays a flat list; the JSON surface renders the object."
           },
           "timestamp": {
             "type": "integer",
@@ -31150,6 +31158,13 @@
             ],
             "minimum": 0
           },
+          "promptStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed` (`specs/REST-Service/API.md` § Send Prompt to Existing\nSession, `promptStatus`, a proposed amendment of 2026-12-08). Absent\nwhen the prompt was not accepted, and from servers that predate it."
+          },
           "remainingChars": {
             "type": [
               "integer",
@@ -34934,6 +34949,13 @@
               "type": "string"
             },
             "description": "$\\text{GovernedRepos}(S)$: the repositories whose code is in the\nsession's transcript, which the target continues to be governed by."
+          },
+          "workspace_facts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The workspace facts of the session's launch, recorded beside the\nexposure set (`repositories`, the repositories the workspace includes;\n`view_is_subset`, whether the session's view is a subset of it). They\ndo not decide which accounts may take the session over, and a fork or\nseed does not inherit them: its own launch records its facts. Absent\nfrom a handoff written before they were recorded."
           }
         }
       },
@@ -36804,6 +36826,24 @@
               }
             ]
           },
+          "branchId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an AgentHarborFS workspace, the `ah branch` id of the branch the\nagent works in: the provider metadata a launch records beside\n[`Self::transport`] as the workspace record's `branchId`\n(`specs/CLI/README.md` § \"Session Workspace Recording\"). `ah session\nshow` names it on the session's `Isolated:` line. It only reads the\nrecord back; the session's own `agentharborfsBranchId`\n([`Session::agentharborfs_branch_id`]) is a separate field and keeps\nits meaning. `None` for every other provider and for a record that\npredates the key."
+          },
+          "continuousSnapshots": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContinuousSnapshots",
+                "description": "Whether the session opted into continuous snapshots: the launch's own\ndecision (the one it exports to its agent as `AH_CONTINUOUS_SNAPSHOTS`),\nor, for a session the REST server creates from a request, `on` when\nthe request names a provider in `snapshot_provider`\n(`specs/CLI/README.md` § \"Session Workspace Recording\",\n`specs/FS-Snapshots/FS-Snapshots-Overview.md` § \"Continuous snapshots\nare opt-in\"). The REST server's automatic per-event snapshots read\nthis, never `snapshot_provider`. Absent (a record written before the\nkey existed, or one that names neither value) means off\n([`Self::continuous_snapshots_on`])."
+              }
+            ]
+          },
           "devcontainerDetails": {
             "oneOf": [
               {
@@ -36832,6 +36872,13 @@
           },
           "snapshotProvider": {
             "type": "string"
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an AgentHarborFS workspace, the transport its branch was made\nthrough (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`),\nprovider metadata recorded beside the branch id\n(`specs/CLI/README.md` § \"Session Workspace Recording\"). Consumers\nthat label the session's snapshots or report what they capture read\nit. `None` for every other provider and for a record that predates\nthe key."
           }
         }
       },
