@@ -157,8 +157,62 @@ corrected text, never free text from the model: a record whose span is not in th
 overlaps another record is rejected, and nothing outside the records' spans changes, so a word the
 model drops, repeats or moves is not a change the pass can make. A correction's corrected text must be a spelling of its original span: its letters and
 digits, separators removed, are within edit distance ⌈len/2⌉ of the original's, or it is a
-candidate term whose spoken form matches the span. It is off by default (`contextual_pass = false`) until its identifier recall and latency
-against strategies 1-3 are measured.
+candidate term whose spoken form matches the span. It reaches its model the way Agent Harbor runs
+any LLM call; see "Strategy 4 live" below.
+
+**Which strategies are live.** All four strategies are live for the real-use week: their
+corrections are applied, in the order above, and the read-back shows the corrected text. Every
+correction any of them makes is logged (the correction log, below), so the week's
+analysis can attribute each one to its strategy. After the week, the bar in
+[Measurements](#measurements), applied to the log, decides which strategies stay live; a strategy
+that does not meet it is switched off by its `[voice.correction]` key. Shadow mode
+([Real-Use Data Collection](#real-use-data-collection)) stays available for future strategies. Why:
+on the prototypes' synthetic corpus only strategy 3 met the bar, but synthetic speech cannot show
+how the strategies behave on the user's own voice, so the operator chose to run all of them on real
+use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, logged)._
+
+**Strategy 4 live.** The contextual pass needs three things to run in the read-back's path:
+
+- **A model, through Agent Harbor's normal LLM path:** one call per utterance, made as Agent
+  Harbor makes any LLM call of its own, as the conversation-kind router does
+  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
+  The account or subscription is chosen automatically by the
+  [Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy), and
+  the call is counted against the user's usage and listed in the LLM request viewer like any
+  request. The model is the **`fast` tier** of the user's default agent,
+  `agent-config.model-tiers.fast.<agent>`
+  ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)),
+  whose defaults ship in `ah-lib://agent-config/model-tiers.toml` and differ per agent (for example
+  Claude Code `haiku`, Gemini CLI `gemini-3.1-flash-lite`). An agent with no `fast` model (Codex and
+  OpenCode today) needs one configured; until it has one, strategy 4 is skipped and logged
+  (`no_model`), never run on a larger model in its place
+  ([Model-Selection.md](Model-Selection.md)).
+- **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
+  `contextual_pass_provider` may pin one `[[llm-provider]]` entry
+  ([Configuration.md](Configuration.md)) instead of the automatic choice. An inference node is pinned
+  this way, through the LLM row of
+  [Inference-Node.md → External inference stacks](Inference-Node.md#external-inference-stacks).
+- **Redaction:** it receives only text, never audio, and that text and its context pass first through
+  the redaction of [Real-Use Data Collection](#real-use-data-collection) (the secret scanner and the
+  context exclusion list), whether or not collection is enabled. This matters more here than for a
+  local strategy: a subscription model is remote, so whatever redaction misses leaves the machine.
+- **A latency budget:** the read-back waits for it at most `contextual_pass_budget_ms` (800 ms, the
+  bar's p90 allowance). Past the budget, the read-back is shown with strategies 1-3's corrections
+  only, and strategy 4's late corrections are logged as rejected (`late`).
+
+_Approved 2026-12-07 by ZK (VUC correction: all live, logged). The model path (the first two
+items): approved 2026-12-07 by ZK (VUC strategy 4 via the AH LLM path)._
+
+**The correction log.** Every correction a strategy makes, applied or not, is logged with its
+strategy, its original span and text, its corrected text, whether it was applied or rejected and why
+(`overlap`, `not_a_spelling`, `adds_content`, `late`, `no_model`, `failed`), and its latency. The read-back shows
+the corrected text; the original stays recoverable from the log. The log is kept on the machine that
+transcribed the utterance, in a `voice-corrections/` directory beside the collection directory,
+under the same directory modes, redaction and `retention_days` as
+[Real-Use Data Collection](#real-use-data-collection), whether or not collection is enabled; it is
+sent nowhere. `[voice.correction] log = false` turns it off. When collection is enabled, the same
+records are also part of the utterance's record. _Approved 2026-12-07 by ZK (VUC correction: all
+live, logged)._
 
 **Gaze ranking.** With gaze context, a candidate term that occurs in an object the user looked at
 during the utterance ranks above an otherwise equal one ([Eye Tracking](Eye-Tracking.md)),
@@ -242,6 +296,24 @@ per strategy and per surface prompt. The baseline is the prototypes' finding: on
 identifiers as the prompt took the exact-identifier word error rate from 0.74 to 0.49, with recall
 of 0.27.
 
+**The bar for going live.** Measured against the uncorrected transcript, a strategy is kept, and may
+go live, when its identifier recall improves by at least +0.05, its false-correction rate is at most
+2 %, and its added p90 latency is at most 100 ms. Strategy 4 is allowed an added p90 latency of up to
+800 ms, and must make no addition of content the user did not say. The bar is a starting point that
+evidence may revise. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
+
+_☐ Conflict, not resolved here: strategy 4's "no addition of content the user did not say" is
+measured in this bar (VUC-T5 counted 7 additions in 240 replies, before the definition of
+2026-11-25), while [strategy 4](#correction-strategies) "never adds content" by definition. That
+holds by construction only if its output is the original with the records applied, which is
+still Proposed. If that rule is approved, the bar's count can only be 0, and a measured addition
+is a defect, not a miss; if it is not, the bar is what checks the definition. Which of the two
+holds awaits the operator. With strategy 4 live, this is concrete: the live pass applies its output
+only as records, so a correction that would add content is rejected, logged as a defect
+(`adds_content`) and never shown in the read-back; the log's count of such rejections is the bar's
+measure. That behaviour assumes the records-only rule, so it stands or falls with the operator's
+decision on it._
+
 _The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
 of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
 _Strategy 4's output as the original with the records applied: Proposed._
@@ -319,19 +391,25 @@ provider = "whisper_local"     # "whisper_local" | "openai" | "deepgram" | "goog
 model = "large-v3"
 language = "en"
 
-[voice.correction]
+[voice.correction]               # all four strategies live for the real-use week (Which strategies are live)
 enabled = true
+vocabulary_matching = true       # strategy 1
 max_edit_distance = 2
 phonetic_matching = true
-context_disambiguation = true
-contextual_pass = false        # strategy 4; off until measured
+context_disambiguation = true    # strategy 2
+compound_terms = true            # strategy 3
+contextual_pass = true           # strategy 4, through Agent Harbor's normal LLM path (Strategy 4 live)
+contextual_pass_model = "fast"   # a model tier (agent-config.model-tiers) or a model name
+contextual_pass_provider = ""    # an [[llm-provider]] entry to pin; "" = the automatic account choice
+contextual_pass_budget_ms = 800  # the read-back waits no longer for strategy 4
+log = true                       # the correction log (The correction log)
 
 [voice.collection]             # Real-Use Data Collection
 enabled = false                # on only by configuration
 keep_audio = true
 retention_days = 30
 redact = true                  # secret scanner and context exclusions before any write
-shadow = ["vocabulary", "context", "contextual_pass"]   # strategies run in shadow, never shown
+shadow = []                    # strategies run in shadow, never shown; all four are live for now
 shadow_remote_host = ""        # where strategy 4's shadow may send redacted text; "" = replay offline
 ```
 

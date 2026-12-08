@@ -23016,7 +23016,11 @@ mod tests {
             )
             .await
             .expect("inbox");
-            if let Some(item) = inbox.items.iter().find(|item| item.session.id == id) {
+            if let Some(item) = inbox
+                .items
+                .iter()
+                .find(|item| item.session.as_ref().expect("a session item").id == id)
+            {
                 shown.push(format!("inbox ({:?})", item.kind));
             }
             shown
@@ -23113,7 +23117,11 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{id}: {error:?}"));
                 let detail = serde_json::to_value(&detail).expect("detail json");
-                let item = inbox.items.iter().find(|item| item.session.id == *id).cloned();
+                let item = inbox
+                    .items
+                    .iter()
+                    .find(|item| item.session.as_ref().expect("a session item").id == *id)
+                    .cloned();
                 seen.push((id.to_string(), InChannels { list, detail, item }));
             }
             seen
@@ -23131,7 +23139,10 @@ mod tests {
                 self.detail["awaiting_input"],
                 self.detail["state"],
                 self.detail["liveness"],
-                self.item.as_ref().map(|item| (&item.kind, &item.session.status)),
+                self.item.as_ref().map(|item| (
+                    &item.kind,
+                    &item.session.as_ref().expect("a session item").status
+                )),
             )
         }
     }
@@ -23416,7 +23427,11 @@ mod tests {
                     ah_rest_api_contract::InboxItemKind::EndedTurn,
                     "{report}"
                 );
-                assert_eq!(&item.session.status, status, "{report}");
+                assert_eq!(
+                    &item.session.as_ref().expect("a session item").status,
+                    status,
+                    "{report}"
+                );
             }
             if !waits && *state != "ended" {
                 assert_eq!(
@@ -23673,7 +23688,11 @@ mod tests {
                     ah_rest_api_contract::InboxItemKind::EndedTurn,
                     "{report}"
                 );
-                assert_eq!(&item.session.status, status, "{report}");
+                assert_eq!(
+                    &item.session.as_ref().expect("a session item").status,
+                    status,
+                    "{report}"
+                );
             }
             if *status == SessionStatus::Interrupted {
                 assert_eq!(

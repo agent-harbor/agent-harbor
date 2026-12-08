@@ -2011,18 +2011,31 @@ connecting` or `[sudo] password for` (so `Password:`, `Enter passphrase for key`
   block tells it to; after that the tick routes it. A secret prompt still on the screen
   when the deadline arrives is routed then, whatever the agent did before: a person could
   answer it, so it is not terminated.
-- **The deadline, with no agent action.** At its deadline a command the agent never acted
-  on is routed instead of terminated. An **agent action** is keys sent to the command
-  (`send-keys`) while it is the agent's, or the agent handing it to a person (`ask-user`).
-  Reading its screen (`pty-snapshot`) or listing it (`list-background`) is not one, and
-  `kill` ends the command. Keys the person types while the command is with them are not
-  the agent's. A command the agent acted on is terminated at its deadline, as before.
+- **The deadline, with no agent action in its window.** A command's **deadline window** is
+  the time since its timer last started: the takeover, the agent's latest action, or the
+  latest hand-back. At its deadline a command the agent took no action on **in that
+  window** is routed instead of terminated, whatever the agent did in earlier windows. An
+  **agent action** is keys sent to the command (`send-keys`) while it is the agent's, or
+  the agent handing it to a person (`ask-user`). Reading its screen (`pty-snapshot`) or
+  listing it (`list-background`) is not one, and `kill` ends the command. Keys the person
+  types while the command is with them are not the agent's. An agent action restarts the
+  timer (keys) or suspends it (`ask-user`), so a command the agent acts on is not routed
+  or terminated at the deadline it had before; it gets a new window with the full timeout.
+  A command the agent answered once and then left idle at a prompt (`Continue? [y/N]`)
+  reaches a person a full timeout after the agent's last keys. Every deadline that arrives
+  therefore ends a window with no agent action in it, so on a pseudo-terminal the deadline
+  routes the command and never terminates it, except after a hand-back (below). (ICH1 D3
+  first terminated a command the agent had acted on at any time; since 2026-12-07 only the
+  current window counts, so that a prompt a person could answer is not killed because the
+  agent once typed into the command, AAH-AREQ5.)
 
 **After a hand-back** the deadline restarts with the full timeout, and the fallback does
 not bounce the command straight back to the person. A command that has been with a person
 once, whoever handed it over, is not routed at a later deadline: the person saw it and gave
 it back, and the agent was told (`command_returned`). It is terminated at the restarted
-deadline unless the agent acts on it or hands it over again. A secret prompt that was
+deadline unless the agent acts on it or hands it over again, and the window rule above does
+not change that: an agent action after the hand-back restarts the timer, and the deadline
+that ends the agent's last window terminates the command. A secret prompt that was
 already on the screen at the hand-back is not routed again either. Only one the command
 prints **after** the hand-back is (its screen counts output past the hand-back), with the
 grace above. So a `sudo` that asks again after a wrong password reaches a person again,

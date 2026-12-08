@@ -990,6 +990,7 @@ impl RecordingSummaryMaintainer {
         let wait_base = WaitBase {
             version: wait_row.as_ref().map(|row| row.version),
             mark: wait_row.as_ref().map_or(0, |row| row.recording_seq),
+            record: wait_row,
         };
         let recordings_dir = self.recordings_dir.clone();
         let owned_id = session_id.to_string();
@@ -1651,12 +1652,15 @@ enum Folded {
 
 /// The session's wait-state row as [`RecordingSummaryMaintainer::read_fold`]
 /// found it before reading the recording.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct WaitBase {
     /// Its version; `None`: no row.
     version: Option<i64>,
     /// Its recording mark (0 without a row).
     mark: i64,
+    /// The row itself, which the fold folds the recording's wait-relevant
+    /// events into as it reads them ([`crate::wait_state::RecordingWaitFold`]).
+    record: Option<ah_local_db::SessionWaitStateRecord>,
 }
 
 /// A session with no wait-state row, for tests that fold a recording alone
@@ -1665,6 +1669,7 @@ struct WaitBase {
 const NO_WAIT_ROW: WaitBase = WaitBase {
     version: None,
     mark: 0,
+    record: None,
 };
 
 /// A recording's fold: the summary and the agent events of every kind in the
@@ -1826,7 +1831,16 @@ fn fold_recording_with_usage(
         restarted: false,
         untrusted: false,
         events: Vec::new(),
+        folded: None,
     };
+    // The wait-relevant events are folded as they are read, not kept: a fold
+    // from the start of a long recording held every one of them (decoded)
+    // until its write (hub and daemon memory climbs, 2026-12-06).
+    let mut wait_fold = crate::wait_state::RecordingWaitFold::new(
+        session_id,
+        wait_base.record.as_ref(),
+        from_start && wait_base.version.is_none(),
+    );
     let mut wait_mark = wait_base.mark;
     // Whether the tail had a place in the file when it restarted: a tail
     // that starts from the beginning reports a restart before its first
@@ -1841,7 +1855,7 @@ fn fold_recording_with_usage(
                 usage_state = Some(UsageFoldState::default());
                 window_changed = true;
             }
-            wait.events.clear();
+            wait_fold.restart(placed);
             wait.untrusted = false;
             if placed {
                 // Another file than the one folded: its events are numbered
@@ -1874,7 +1888,7 @@ fn fold_recording_with_usage(
                             // rebuilds the row (`RecordingBlocks::untrusted`).
                             wait.untrusted = true;
                         } else {
-                            wait.events.push((pos, event));
+                            wait_fold.apply(pos, &event);
                         }
                     }
                 },
@@ -1882,6 +1896,7 @@ fn fold_recording_with_usage(
         }
     });
     tail.release_file();
+    wait.folded = Some(Box::new(wait_fold.finish()));
     if let Err(error) = read {
         if !tail.is_stalled() {
             // Not the recording's contents (it could not be opened or read
@@ -3096,6 +3111,67 @@ mod tests {
         let released = get().await;
         assert!(!released.needs_input, "the input released the park");
         assert_eq!(released.recording_seq, 6);
+    }
+
+    /// S2 (hub and daemon memory climbs, 2026-12-06): a fold of a long
+    /// recording from its start (no wait row: a new summary row, a usage
+    /// fill, a refold) holds none of its wait-relevant events until its
+    /// write: each is folded into the one row as it is read. It held every
+    /// one of them, decoded, before.
+    #[cfg(unix)]
+    #[test]
+    fn a_fold_from_the_start_holds_no_wait_event_until_its_write() {
+        use ah_rest_api_contract::{SessionAgentQuestionKind, SessionDeliverer, SessionEvent};
+        const RELEVANT: usize = 100_000;
+        const BATCH: usize = 1_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let event = |index: usize| {
+            let ts = 1_000_000 + u64::try_from(index).unwrap();
+            if index.is_multiple_of(2) {
+                SessionEvent::agent_question(
+                    "q-1",
+                    SessionAgentQuestionKind::FreeForm,
+                    "Which branch?",
+                    &[],
+                    ts,
+                )
+            } else {
+                SessionEvent::session_resumed(SessionDeliverer::Human, ts)
+            }
+        };
+        for first in (0..RELEVANT).step_by(BATCH) {
+            let batch: Vec<SessionEvent> = (first..first + BATCH).map(event).collect();
+            registry.append_events("sess", &batch).expect("append").expect("written");
+        }
+        registry.flush_session("sess");
+
+        let Folded::Row(_, blocks) = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW) else {
+            panic!("a row");
+        };
+        assert!(
+            blocks.events.len() <= 1,
+            "a from-start fold held {} wait events at once",
+            blocks.events.len()
+        );
+        let folded = blocks.folded.expect("the read folds the wait events");
+        assert_eq!(
+            folded.seen, RELEVANT,
+            "every wait-relevant event was folded"
+        );
+        let row = folded.row.expect("a row");
+        assert_eq!(
+            row.recording_seq,
+            i64::try_from(RELEVANT).unwrap(),
+            "the row is folded to the file's last event"
+        );
+        assert!(
+            !row.to_record().unwrap().needs_input,
+            "the last event resumed it"
+        );
     }
 
     /// 25.2 staging (2026-11-27): a new FOLD_VERSION made every recording of a
