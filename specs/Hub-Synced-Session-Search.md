@@ -1013,6 +1013,70 @@ Body: one AHH1 bundle, format version 2, at most 80 MiB
   | `501`  | `not-served` (a multi-tenant server)                                                                             |
   | `503`  | `vault-locked`, `no-vault`                                                                                       |
 
+### How a device obtains the import token
+
+_Status: Proposed (session-search-mgr review requested, 2026-12-08)._
+
+Serves: HSS-AREQ3, HSS-AREQ4. It completes Decision 2 for a device that has
+no API key for its hub: the enrollment's token with the
+`chat_history_import` scope. It mirrors the issuance of the
+`session_import` scope
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Authentication"; [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)), and
+differs from it only where a chat import differs: it unlocks the hub's
+vault, and a multi-tenant server does not serve it.
+
+- **The control message.** The executor asks for the token with a new
+  control message, `IssueChatHistoryImportToken` (no fields), on its
+  SVID-authenticated fleet connection. The gateway answers with the
+  existing `RecordingUploadTokenIssued` or `RecordingUploadTokenRefused`.
+- **What the gateway signs.** A recording-upload token
+  (`RecordingUploadClaims`, signed by the same key) with the scope
+  `chat_history_import`. The gateway takes the executor id and organization
+  from the SVID, as for `session_import`. The token names no session, and
+  it has the lifetime of a recording-upload token (at most an hour). The
+  gateway refuses it on a multi-tenant server (recognised as for
+  `session_import`, `authoritative_executor_tenant`), since the route
+  answers `501` there.
+- **Where it is accepted.** The tenant middleware accepts the scope only on
+  `POST /api/v1/chat-history/import`, and only on a single-user server;
+  every other route refuses it, and the recording handlers refuse it on
+  their routes. The tenant context is tenant zero, and the chats belong to
+  the store's one member (on PostgreSQL the owner principal
+  `single-user`), whatever owner the SVID names: a single-owner hub has one
+  owner.
+- **Why a scope of its own.** A `session_import` token admits the session
+  import and recording routes; a chat import unlocks the hub's vault. Each
+  credential admits the least it needs, so neither scope admits the other's
+  routes.
+- **The control socket.** `ah chat-history sync` and the creation-time send
+  of `ah ask` run as the user, not inside the enrollment daemon that holds
+  the fleet connection, so they ask the daemon over its owner-only control
+  socket (mode 0600):
+  - a new `ControlRequest` variant, `ChatImportToken`, on the wire
+    `{"verb": "chat-import-token", "name": <optional>}` (an explicit serde
+    rename), where `name` is the enrollment, the default one when absent;
+  - answered by a new `ControlResponse` variant, `ChatImportToken`, on the
+    wire with `kind` `chat-import-token` and the fields `enrollment`,
+    `remote_server`, `token` and `expires_in_secs`, or by `Error` when there
+    is no such enrollment, it is not connected, or the server refused. The
+    daemon asks over the enrollment's live connection, trying a transport
+    failure three times; a refusal is final. The token is never printed
+    (its `Debug` is redacted);
+  - the client asks again when the hub refuses an expired token, once per
+    request.
+- **Which credential the client presents.** As `ah session import --upload`
+  resolves it: the server's configured credential when it has one (the
+  session `ah login` stored for it, else its `[servers.<name>]` API key);
+  otherwise this token, from the enrollment whose `remote_server` is the
+  hub's URL. With no hub named, the hub is the default enrollment's, with
+  its token.
+- **Milestone.** HSS6 step 1 built the scope, its minting
+  (`RecordingUploadTokens`) and its acceptance; its tests mint tokens
+  directly. The control message, the gateway's answer and the control-socket
+  request are built before `ah chat-history sync` (HSS6 step 2), and tested
+  over a real hub and an enrolled executor.
+
 ### Browser-automation chats are indexed when they are created
 
 _Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._
