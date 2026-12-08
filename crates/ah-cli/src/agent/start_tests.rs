@@ -19920,3 +19920,123 @@ fn every_agent_has_a_distinct_managed_home() {
     }
     assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
 }
+
+/// SAC-M8 (`specs/Configuration.md` § "The session preamble of an `assembly`
+/// launch"): the session preamble a launch may carry in the agent's
+/// instruction file is offered only for a launch with a first turn of its
+/// own. An empty start offers none, so nothing writes the preamble into the
+/// file and it rides the first follow-up instead, exactly once. A launch
+/// with a prompt offers the text in front of the prompt, split from the
+/// prompt as typed; an agent with a system-prompt channel (Claude Code) and a
+/// host-home launch offer none.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_empty_start_keeps_its_preamble_for_the_first_follow_up() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["cmd"];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    const TYPED: &str = "/review src/lib.rs";
+
+    // An empty start: no file preamble, and the follow-up carries it.
+    let empty = parse(&["--agent", "codex"]);
+    let config = empty
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert!(config.prompt.is_none(), "an empty start has no first turn");
+    assert_eq!(
+        empty
+            .session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
+            .unwrap(),
+        None,
+        "an empty start offers no preamble for the instruction file"
+    );
+    let follow_up = empty
+        .role_preamble_for_first_follow_up()
+        .unwrap()
+        .expect("a follow-up preamble");
+    assert!(
+        follow_up.starts_with("# Agent Harbor Environment System Instructions"),
+        "the first follow-up carries the preamble: {follow_up}"
+    );
+
+    // A launch with a prompt: the text in front of the prompt, and the
+    // prompt as typed.
+    let typed = parse(&["--agent", "codex", "--prompt", TYPED]);
+    let config = typed
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    let composed = config.prompt.clone().expect("the composed first turn");
+    let preamble = typed
+        .session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
+        .unwrap()
+        .expect("a launch with a prompt offers its preamble");
+    assert_eq!(preamble.typed, TYPED);
+    assert!(
+        preamble.text.starts_with("# Agent Harbor Environment System Instructions"),
+        "{}",
+        preamble.text
+    );
+    assert_eq!(composed, format!("{}\n\n{TYPED}", preamble.text));
+    assert_eq!(
+        typed.role_preamble_for_first_follow_up().unwrap(),
+        None,
+        "a launch with a first turn carries no follow-up preamble"
+    );
+
+    // Claude Code has a system-prompt channel: unchanged.
+    let claude = parse(&["--agent", "claude", "--prompt", TYPED]);
+    let config = claude
+        .build_agent_config(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some(TYPED));
+    assert_eq!(
+        claude
+            .session_preamble_for_instruction_file(AgentSoftware::Claude, &config)
+            .unwrap(),
+        None
+    );
+
+    // The user's own home has no session-private instruction file.
+    let host = parse(&[
+        "--agent",
+        "codex",
+        "--home-isolation",
+        "host",
+        "--prompt",
+        TYPED,
+    ]);
+    let config = host
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        host.session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
+            .unwrap(),
+        None
+    );
+}
