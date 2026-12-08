@@ -2258,6 +2258,7 @@
     - [ ] Keep exited-session-leader recovery in the PTY recorder narrow on non-Linux Unix (§9.1): recover only a pinned =ESRCH= child, never another refusal or a PID this process does not hold as an unreaped child.
     - [ ] Establish what authoritative OOM evidence macOS offers for a supervised session (Agent Session Supervision §5; the plan owner placed OOM evidence collection in the controller milestones on 2026-11-20): if the platform provides a memory-pressure kill record that names the pid, collect it and hand it with its source to M3's =classify_termination=; if it provides none, record in this milestone the measurement that shows it and keep macOS terminations as the generic unexpected termination, never claiming OOM from a bare SIGKILL.
       Status (2026-12-03): moved here from M3 by the operator's decision of 2026-12-03 (relayed by the campaign manager; this edit approved by the operator on 2026-12-05): M3's deliverable "Detect OOM only from authoritative kernel/cgroup/service/Job Object evidence" is checked for its classification and the Linux evidence, and its macOS part is this deliverable: OOM detection on macOS is verified when the evidence this establishes reaches M3's =classify_termination=, or when the measurement shows macOS offers none and terminations stay =UnexpectedTermination=.
+    - [ ] Pause and resume a daemon-launched session on macOS (Agent Session Supervision §4, "Pausing and resuming a daemon-launched session"; operator decision of 2026-12-08, pause must work on every operating system): the macOS controller stops every process of the session's containment, the recorded process group and every descendant of the recorded root checked against its birth identity, repeated until no member is left running, behind the same =ProcessContainer= pause contract as Linux; answers paused only after every member is observed stopped, resumes the same members, names the mechanism (=signal-stop=), touches nothing outside the containment, and refuses with the session's state unchanged when it cannot stop them. Placed here by the operator's decision of 2026-12-08 (relayed by the campaign manager), because the macOS controller is this milestone's; this plan edit is pending the operator's review.
 
 *** Verification
     - test_name: test_session_supervision_process_tree_fence_macos
@@ -2276,6 +2277,10 @@
     - test_name: test_an_exited_leader_is_recovered_only_for_a_pinned_esrch_child
       file: crates/ah-recorder/src/pty_utils.rs
       description: The exited-leader recovery refuses any refusal that is not ESRCH, refuses a PID this process does not hold as an unreaped child, and never selects the caller's own PID, process group or session (§4, §12).
+      status: pending
+
+    - test_name: test_session_supervision_adopted_runner_pauses_and_resumes_macos
+      description: Agent Session Supervision §4, "Pausing and resuming a daemon-launched session"; on macOS a real daemon-launched session whose agent started a child makes no progress while paused (every member observed stopped before the answer, mechanism =signal-stop=) and continues after the resume, and a pause no mechanism can perform is refused with the session's state unchanged.
       status: pending
 
 *** Key Source Files
@@ -2301,6 +2306,7 @@
     - [ ] Complete the Windows session containment of Agent Session Supervision §9.1 on this controller: classifier inventory publication and retirement, atomic workload creation with Job assignment before the first instruction (closing the owner-death gap between suspended creation and Job assignment), the private workload owner (=crates/ah-cli/src/private_workload.rs=), exact-handle command Job retirement with retryable proof, ownership of a failed reader or coordinator thread creation, ACP descendant retirement after launcher exit, raw-pipe recorder peer validation, and shared-daemon survival outside the transient session Job without generic breakaway.
     - [ ] Collect the Windows OOM evidence M3 classifies (Agent Session Supervision §5): the Job Object memory-limit notification (=JOB_OBJECT_MSG_JOB_MEMORY_LIMIT= or the process memory limit) for the session's job, handed with its source to M3's =classify_termination=; a termination without that notification stays the generic unexpected termination. Same rule as M4's Linux deliverable, Windows evidence source.
       Status (2026-12-03): moved here from M3 by the operator's decision of 2026-12-03 (relayed by the campaign manager; this edit approved by the operator on 2026-12-05): M3's deliverable "Detect OOM only from authoritative kernel/cgroup/service/Job Object evidence" is checked for its classification and the Linux evidence, and its Windows part is this deliverable: OOM detection on Windows is verified when the Job Object notification reaches M3's =classify_termination=.
+    - [ ] Pause and resume a daemon-launched session on Windows (Agent Session Supervision §4, "Pausing and resuming a daemon-launched session"; operator decision of 2026-12-08, pause must work on every operating system): the Windows controller suspends every thread of every process of the session's Job Object and resumes them, behind the same =ProcessContainer= pause contract as Linux; answers paused only after every process of the job is observed suspended, names the mechanism (=job-suspend=), touches no process outside the job, and undoes a partial suspension and refuses with the session's state unchanged when it cannot suspend them all. Placed here by the operator's decision of 2026-12-08 (relayed by the campaign manager), because the Windows controller is this milestone's; this plan edit is pending the operator's review.
 
 *** Verification
     - test_name: test_session_supervision_process_tree_fence_windows
@@ -2473,6 +2479,10 @@
 
     - test_name: test_acp_child_retirement_joins_inherited_writer_after_launcher_exit
       description: Windows component regression through actual ACP spawn_and_initialize. Live-root EOF retires both retained handles, read-error publishes Failed and retains exact error across joined retry, and every role returns naturally before outer fallback. Protocol fixture only, not real-vendor or crash-atomic allocation proof.
+      status: pending
+
+    - test_name: test_session_supervision_adopted_runner_pauses_and_resumes_windows
+      description: Agent Session Supervision §4, "Pausing and resuming a daemon-launched session"; on Windows a real daemon-launched session whose agent started a child makes no progress while every process of its Job Object is suspended (observed before the answer, mechanism =job-suspend=) and continues after the resume, and a process outside the job is never suspended.
       status: pending
 
 *** Key Source Files
