@@ -401,7 +401,7 @@ that publishes no state at all.
     the notification channel
     ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)): the
     server publishes it into the parent's queue in its notification store
-    (the queue the parent's `ah agent monitor` reads) with source
+    (the queue the parent's `ah agent notifications` reads) with source
     `agent_harbor:session_deletion`, under an allowlist that arms
     `session.finished` alone, and mirrors it into the parent's workspace
     feed. It is published once the session is deleted, and a failure to

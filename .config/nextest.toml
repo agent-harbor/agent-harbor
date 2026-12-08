@@ -3168,7 +3168,7 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "15s" }
 # runs (~5s measured), and the reviewer cell is a complete `ah review changes`
 # fan-out — private recording daemon, a copied `ah` executable, workspace
 # preparation, one reviewer launch and the report gate (~17s measured on an idle
-# host). Both then start a real `ah agent monitor` and wait for it to drain.
+# host). Both then start a real `ah agent notifications` and wait for it to drain.
 #
 # The 30s default would terminate the reviewer cell on any contended host while
 # it was still making progress, and the point of the cell is that the whole

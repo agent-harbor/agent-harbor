@@ -24255,7 +24255,7 @@ mod tests {
     /// deleting it; `specs/Sub-Session-Reporting.md` § What the parent is
     /// told): deleting a sub-session publishes its `session.finished` to the
     /// parent — the first of its `parent_session_ids` — through the agent
-    /// notification channel, into the queue the parent's `ah agent monitor`
+    /// notification channel, into the queue the parent's `ah agent notifications`
     /// reads:
     ///
     /// 1. outcome `cancelled` (the deletion ended a running sub-session),

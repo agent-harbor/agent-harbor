@@ -68,7 +68,7 @@
 //! ## At most once
 //!
 //! The batch is peeked, rendered, claimed under [`TUI_INJECT_READER`] by
-//! compare-and-set (refused while the session's own `ah agent monitor` is
+//! compare-and-set (refused while the session's own `ah agent notifications` is
 //! attached, and once it, the Active Proxy note or the hook has delivered past
 //! the batch's start), and typed only if the gate is still open at that
 //! instant; otherwise the claim is released and the batch stays queued
@@ -715,7 +715,7 @@ impl Injector {
                     component = COMPONENT,
                     operation = OPERATION,
                     session_id = %self.scope.session_id,
-                    "the session's own ah agent monitor is attached and delivers its events; \
+                    "the session's own ah agent notifications is attached and delivers its events; \
                      nothing typed"
                 );
                 return;

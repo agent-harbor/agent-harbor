@@ -907,7 +907,7 @@ fn task_status_is_terminal(status: &str) -> bool {
 /// Reads the COLUMN rather than a projection of it, which is deliberate: the
 /// task status this derives must not depend on a parse that could default. It
 /// delegates to the notification channel's classifier, which is the same
-/// vocabulary `ah agent monitor` exits on, so a session that is terminal for a
+/// vocabulary `ah agent notifications` exits on, so a session that is terminal for a
 /// reader is terminal for the task that owns it. A status this binary has
 /// never heard of is NOT terminal, and a task over it stays open.
 fn session_record_status_is_terminal(status: &str) -> bool {
@@ -2816,7 +2816,7 @@ pub struct TaskExecutor {
     /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
     /// organization as `AH_TENANT_ID`: the recorder runs the session's live
     /// Anti-Halting Monitor and publishes its conclusions to the session's
-    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// queue, resolving it exactly as `ah agent notifications` does — so the two
     /// have to name this file, not whatever the recorder's environment would
     /// otherwise default to.
     session_database_path: Option<PathBuf>,
@@ -2824,7 +2824,7 @@ pub struct TaskExecutor {
     /// campaign this executor runs is emitted through
     /// ([`Self::emit_campaign_span_if_root`]).
     campaign_telemetry: Arc<crate::campaign_telemetry::CampaignTelemetry>,
-    /// The notification store whose queues the sessions' `ah agent monitor`
+    /// The notification store whose queues the sessions' `ah agent notifications`
     /// reads, for `completion.unmet` (`specs/Task-Completion-Criteria.md`
     /// TCC-AREQ7; [`Self::with_notification_store`]).
     notification_store: Option<ah_notification_routing::NotificationStore>,
@@ -7560,7 +7560,7 @@ impl TaskExecutor {
         // Monitor (on the bridge the shim in the agent's commands reports to;
         // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
         // concluded stall to this session's notification queue. It resolves
-        // that queue the way `ah agent monitor` does — the daemon database
+        // that queue the way `ah agent notifications` does — the daemon database
         // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
         // names — so it is told this server's database and the session's
         // organization. The evidence directory follows `--repo` (the

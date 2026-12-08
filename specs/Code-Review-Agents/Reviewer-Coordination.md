@@ -99,7 +99,7 @@ every fragment). It states that peers run in parallel, and the protocol below.
   the command does not record a new claim. It returns the overlapping claims
   instead, synchronously. A reviewer therefore learns of a duplicate at the
   moment it matters, without waiting for a notification to be delivered. That
-  matters because some agents cannot act on `ah agent monitor` events while a
+  matters because some agents cannot act on `ah agent notifications` events while a
   foreground command is running (`acts_during_foreground_command` in
   [Agent-Anti-Halting.md](../Agent-Anti-Halting.md)).
 - **Lifecycle.** `ah agent review confirm|fixed|release <claim>` advance or
@@ -108,7 +108,7 @@ every fragment). It states that peers run in parallel, and the protocol below.
   Locations are mechanical (path plus line range, capped at a configured span),
   so a claim reserves one issue, never a whole file.
 - **Push only what is relevant.** A run-scoped peer kind (`review.claimed`,
-  `review.confirmed`) goes on `ah agent monitor` only to sibling reviewer
+  `review.confirmed`) goes on `ah agent notifications` only to sibling reviewer
   sessions of the same run that have read or edited a file the claim touches.
   The substrate knows run membership from the run's session rows, so it never
   takes a caller's word for who its peers are. Like `issue.confirmed`, the event

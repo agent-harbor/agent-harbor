@@ -1382,7 +1382,7 @@ impl RunSessions {
     /// mapping and answers `None` for both resource-axis states, so using it
     /// here would have read a legitimately `finished` child as live and
     /// rewritten it. One vocabulary decides "has this ended", and it is the
-    /// same one `ah agent monitor` exits on.
+    /// same one `ah agent notifications` exits on.
     ///
     /// Silent when a child row cannot be read: this is a best-effort registrar
     /// (see the module header), and a status that could not be fetched is not a
@@ -3997,7 +3997,7 @@ mod tests {
     ///
     /// 1. One child's exit moves one row. A surviving batch fails here,
     ///    because it would move both.
-    /// 2. The moved row is terminal by the vocabulary `ah agent monitor`
+    /// 2. The moved row is terminal by the vocabulary `ah agent notifications`
     ///    exits on, and carries no outcome. Both halves matter: terminal so a
     ///    reader leaves, outcome-free so nothing reads a verdict out of it.
     /// 3. Release adds the verdict, and does not touch the sibling.

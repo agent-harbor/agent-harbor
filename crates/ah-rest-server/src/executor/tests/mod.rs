@@ -22,7 +22,7 @@ use ah_process_output::ReliableOutput;
 
 /// M10: the executor hands a session's recorder the organization and the
 /// session database its live Anti-Halting Monitor publishes to — the
-/// pair `ah agent monitor` resolves the session's queue from — and only
+/// pair `ah agent notifications` resolves the session's queue from — and only
 /// the organization when the server's database is not a file another
 /// process could open.
 #[test]

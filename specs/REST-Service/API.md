@@ -4304,7 +4304,7 @@ Returns one durable delivery addressed to the session, by its stable operation i
 **Class-3 pointers.** When the durable inbox finalizes a delivery that is an answer to a
 parked feedback request, or a correction from the Manager Agent, the server appends a
 `feedback.responded` / `manager.corrected` pointer event to the recipient session's
-notification queue (the queue `ah agent monitor` streams). Every finalization path —
+notification queue (the queue `ah agent notifications` streams). Every finalization path —
 the live push, the queued materializer, the Manager's answer sink, reconciliation and
 the startup recovery sweep — converges on the one projection step that publishes it, keyed
 by the request so a replay refreshes the same entry rather than adding one.

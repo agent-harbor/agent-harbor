@@ -217,7 +217,7 @@ The production-grade path is transparent capture:
    the launcher passes `--monitor-bootstrap <spec>` (and `--ah-session-id`
    explicitly), and the MITM answers the session's first main-loop Anthropic
    Messages request — of the agent's own top-level conversation, when it
-   qualifies — with the Agent Harbor-synthesized `ah agent monitor` launch turn
+   qualifies — with the Agent Harbor-synthesized `ah agent notifications` launch turn
    instead of forwarding it. The turn is recorded in
    `<out-dir>/synthesized-turns.jsonl`, is not emitted as an LLM API call, and
    is folded out of every later request before it is forwarded

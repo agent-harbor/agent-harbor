@@ -1199,7 +1199,7 @@ through a different `MessageHandler`. It needs:
   (`conversation-stickiness-secs`) and the workspace's canonical Manager session has
   not rolled over, follow-up turns stay sticky to the conversation's Manager fork.
   When a user resumes a conversation thread that has been idle beyond the stickiness
-  window (or after the canonical Manager has received `ah agent monitor` updates or
+  window (or after the canonical Manager has received `ah agent notifications` updates or
   performed a zero-compaction rolling restart), continuing inside the old fork would
   miss recent fleet/spec state and hit an expired prompt cache. Instead, the router
   **forks the latest state of the canonical Manager session** (`FM-AREQ25`) and injects

@@ -14602,7 +14602,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     );
 }
 
-/// Agent notification channel M9: the first-response `ah agent monitor`
+/// Agent notification channel M9: the first-response `ah agent notifications`
 /// bootstrap is resolved only for a session whose traffic passes an LLM API
 /// proxy and whose agent's background stream-watching tool the capability
 /// record verifies for the version it reports. Nothing else is probed: an
@@ -14681,7 +14681,9 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert!(
         spec.command.contains("--session=ses_m9")
             && spec.command.contains(&format!("--database={}", binding.database().display()))
-            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+            && spec
+                .command
+                .starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent notifications"),
         "{}",
         spec.command
     );

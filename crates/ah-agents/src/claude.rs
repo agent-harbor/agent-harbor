@@ -1106,7 +1106,7 @@ impl AgentExecutor for ClaudeAgent {
         }
         // Agent Notification Channel M9: the LLM API proxy answers this
         // session's first request with a `Monitor` call on the bound
-        // `ah agent monitor` command, and Claude Code checks a `Monitor` command
+        // `ah agent notifications` command, and Claude Code checks a `Monitor` command
         // against its **Bash** permission rules. In the default permission mode
         // that call would prompt — and under `--print`, be denied outright — so
         // the session is allowed that command, alone or with further arguments
@@ -4624,7 +4624,7 @@ mod tests {
 
     /// Agent Notification Channel M9: a launch armed for the proxy's monitor
     /// bootstrap starts the conversation under the pinned id and allows the
-    /// bootstrapped `ah agent monitor` command, with any further arguments
+    /// bootstrapped `ah agent notifications` command, with any further arguments
     /// (the re-arm's `--since <id>`) — one `Bash(<command>:*)` prefix rule,
     /// the rule Claude Code checks a `Monitor` command against — for this
     /// process only, through `--settings`, whether the HOME is isolated (the

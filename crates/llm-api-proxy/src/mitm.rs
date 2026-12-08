@@ -464,7 +464,7 @@ pub struct TlsMitmConfig {
     /// ledger (RAR1). `Default` forwards the agent's headers and records
     /// nothing.
     pub account_cache: AccountCacheCapture,
-    /// The session's first-response `ah agent monitor` bootstrap (Agent
+    /// The session's first-response `ah agent notifications` bootstrap (Agent
     /// Notification Channel M9; [`crate::monitor_bootstrap`]). When set, the
     /// session's first qualifying Anthropic Messages request is answered with
     /// the synthesized monitor-launch turn instead of being forwarded. Every
@@ -3318,7 +3318,7 @@ where
     }
 
     // Agent Notification Channel M9: the session's first qualifying request is
-    // answered with the synthesized `ah agent monitor` launch turn and never
+    // answered with the synthesized `ah agent notifications` launch turn and never
     // forwarded; every later request has that turn folded out before it goes
     // upstream (and before shielding and recording, which see what the
     // provider is sent).

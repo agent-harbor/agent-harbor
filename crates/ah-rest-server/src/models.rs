@@ -2944,7 +2944,7 @@ pub struct DatabaseSessionStore {
     /// end nudges its repositories' remotes. Shared by this store's clones.
     repository_nudge: crate::repository_fetcher::SessionNudgeSlot,
     /// The agent notification channel's class-3 publisher, over the queue the
-    /// recipient's `ah agent monitor` reads, when this server has one
+    /// recipient's `ah agent notifications` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
     /// events a finalized delivery would publish; nothing else changes.
     inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
@@ -3598,7 +3598,7 @@ impl DatabaseSessionStore {
     /// ([`SessionStore::publish_delivered_inbound_message`]).
     ///
     /// The publisher's queue must live in the database the recipients'
-    /// `ah agent monitor` reads — the server's own — which is what
+    /// `ah agent notifications` reads — the server's own — which is what
     /// `ah_notification_routing::inbound_message_publisher` over the server's
     /// notification store gives.
     pub fn with_inbound_message_publisher(

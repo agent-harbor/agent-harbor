@@ -712,7 +712,7 @@ A one-shot launch takes exactly the turn its prompt starts. Nothing Agent
 Harbor adds may start another turn or add text to the answer, which is the
 caller's result:
 
-- No `ah agent monitor` bootstrap
+- No `ah agent notifications` bootstrap
   ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)): the
   monitor runs under Claude Code's `Monitor` tool, and `claude -p` waits for
   that background watch and answers its expiry and its events with new
