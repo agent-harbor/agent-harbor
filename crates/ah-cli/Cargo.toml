@@ -1023,6 +1023,10 @@ tui-testing = { workspace = true }
 # documented shapes on loopback for the daemon's real adapters.
 wiremock = "0.6"
 x509-parser = "0.16"
+# SAC-M8 (`tests/agent_config_sac_m8.rs`): Copilot CLI's interactive session
+# sends its model requests `Content-Encoding: zstd`, and the capture keeps the
+# body as sent, so the matrix decodes it to read what the agent sent.
+zstd = { workspace = true }
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
 # `FsSnapshotsType::AgentHarborFsFuse` that only matters for downstream re-export

@@ -75,13 +75,18 @@ export interface UndeliveredGroup {
   items: Areq[];
 }
 
+/** The AREQ's active branch; older ledgers still send `initiative`. */
+export function areqActiveBranch(a: Pick<Areq, 'activeBranch' | 'initiative'>): string | null {
+  return a.activeBranch ?? a.initiative ?? null;
+}
+
 export function undeliveredGroups(
   items: readonly Areq[],
   by: UndeliveredGrouping,
 ): UndeliveredGroup[] {
   const groups = new Map<string, Areq[]>();
   for (const item of items) {
-    const key = by === 'stage' ? item.stage : (item.initiative ?? '');
+    const key = by === 'stage' ? item.stage : (areqActiveBranch(item) ?? '');
     const bucket = groups.get(key);
     if (bucket) bucket.push(item);
     else groups.set(key, [item]);
@@ -480,7 +485,7 @@ export function areqFilterItem(a: Areq): FilterableItem {
       milestone: a.milestones.flatMap(m => [m.id, m.file]),
       agent: a.sessions,
     },
-    text: [a.key, a.id, a.title, a.text, a.initiative],
+    text: [a.key, a.id, a.title, a.text, areqActiveBranch(a)],
   };
 }
 

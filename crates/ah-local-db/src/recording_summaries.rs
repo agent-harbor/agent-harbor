@@ -236,6 +236,23 @@ impl RecordingSummaries {
         Ok(done.rows_affected() > 0)
     }
 
+    /// The recording's modification time (`recording_modified_ms`) of
+    /// `session_id`'s row, without the rest of it (its fold state can be
+    /// large): the cache-warmth tracker's last activity of an open session
+    /// (production 0.6.18 HF-cold-open).
+    pub async fn modified_ms_of(
+        pool: &sqlx::AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<i64>> {
+        let sql = portable(
+            pool,
+            "SELECT recording_modified_ms FROM recording_summaries WHERE session_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        Ok(row.map(|row| row.try_get::<i64, _>("recording_modified_ms")).transpose()?)
+    }
+
     /// The listable rows of `session_ids`, in no particular order.
     pub async fn listable(
         pool: &sqlx::AnyPool,

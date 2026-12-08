@@ -683,6 +683,19 @@ impl SessionWaitStateStore {
         row.as_ref().map(Self::map).transpose()
     }
 
+    /// When `session_id`'s row was last written (`updated_at`, RFC 3339 in
+    /// UTC), without the rest of the row: the cache-warmth tracker's last
+    /// activity of an open session (production 0.6.18 HF-cold-open).
+    pub async fn updated_at_of(pool: &AnyPool, session_id: &str) -> crate::Result<Option<String>> {
+        let sql = portable(
+            pool,
+            "SELECT updated_at FROM session_wait_state WHERE session_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        Ok(row.map(|row| row.try_get::<String, _>("updated_at")).transpose()?)
+    }
+
     /// The rows of `session_ids` that exist, in no particular order.
     pub async fn get_many(
         pool: &AnyPool,
