@@ -12,12 +12,7 @@
 import { For, createEffect, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js';
 import { disposeTerminal } from '../../lib/terminal-dispose';
 import { castDuration, eventsUpTo, type TermCast } from './cast';
-import {
-  HIDE_CURSOR,
-  openStoryTerminal,
-  storyTerminalTheme,
-  type XtermLike,
-} from './story-terminal';
+import { openStoryTerminal, storyTerminalTheme, type XtermLike } from './story-terminal';
 import type { TerminalPalette } from './terminal-palettes';
 
 export interface CastPlayerProps {
@@ -81,8 +76,10 @@ export function CastPlayer(props: CastPlayerProps): JSX.Element {
       current.resize(props.cast.cols, props.cast.rows);
       written = 0;
     }
+    // Only the cast's own bytes: an event can end inside an escape sequence,
+    // and anything written between two events would break it and print its
+    // tail as text (the terminal hides its cursor through its options).
     advance(current, count);
-    current.write(HIDE_CURSOR);
   };
 
   createEffect(() => {

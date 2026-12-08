@@ -16,7 +16,6 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { CastPlayer } from '../CastPlayer';
 import type { TermCast } from '../cast';
-import { HIDE_CURSOR } from '../story-terminal';
 
 interface Recorder {
   /** The output since the last reset (what the screen shows). */
@@ -34,7 +33,7 @@ vi.mock('@xterm/xterm', () => ({
     }
     open(): void {}
     write(data: string, done?: () => void): void {
-      this.record.screen += data.replaceAll(HIDE_CURSOR, '');
+      this.record.screen += data;
       done?.();
     }
     reset(): void {
@@ -96,5 +95,23 @@ describe('CastPlayer (WTA-AREQ16)', () => {
     ));
     await waitFor(() => expect(terminals[0]?.screen).toBe('abc'), { timeout: 5_000 });
     await waitFor(() => expect(screen.getByTestId('cast-play').textContent).toBe('Play'));
+  });
+
+  it('writes only the cast bytes, even between events that split an escape sequence', async () => {
+    terminals.length = 0;
+    // A PTY read can end inside a colour sequence; the next event finishes it.
+    const split: TermCast = {
+      cols: 80,
+      rows: 24,
+      events: [
+        { t: 0, data: 'x\u001b[38;2;' },
+        { t: 1, data: '20;20;20my' },
+      ],
+      marks: [],
+    };
+    render(() => <CastPlayer cast={split} autoplay={false} />);
+    await waitFor(() => expect(terminals[0]?.screen).toBe('x\u001b[38;2;'));
+    seek(1.5);
+    expect(terminals[0]!.screen).toBe('x\u001b[38;2;20;20;20my');
   });
 });
