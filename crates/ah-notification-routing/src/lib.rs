@@ -34,6 +34,7 @@ pub mod agent_event_queue;
 pub mod agent_injection;
 pub mod agent_session_anti_halting;
 pub mod agent_session_completion;
+pub mod agent_session_duties;
 pub mod agent_session_inbound;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
@@ -100,6 +101,13 @@ pub use agent_session_anti_halting::{
 pub use agent_session_completion::{
     COMPLETION_CRITERIA_SOURCE, COMPLETION_UNMET, completion_unmet_event, completion_unmet_kind,
     register_completion_unmet_producer,
+};
+pub use agent_session_duties::{
+    ALERTS_DIGEST, DigestCondition, DutyError, HolderFeed, RESPONSIBILITY_DUTY_SOURCE,
+    StandingDigest, StandingOutcome, alerts_digest_kind, apply_standing_digest,
+    digest_correlation_id, digest_reference, register_responsibility_duty_producers,
+    responsibility_duty_queue, standing_digest_follow_up, standing_digest_for,
+    standing_digest_summary,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,

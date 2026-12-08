@@ -1813,10 +1813,21 @@ reconnect, so it decides in this order:
 3. A recorder that registers later (either connection) for a session
    whose latest status is such a marked stop adopts it. The daemon
    records a `running` status event and sets the row `running` with no
-   `ended_at`. A session that ended any other way stays as it ended:
-   by its own terminal status, by its agent's exit, or by the
-   disconnect marker after its live recorder left. A recording written
-   before the mark existed reads as ended by its `stopped`.
+   `ended_at`. A session the disconnect marker interrupted while the
+   daemon ran is adopted the same way when its recorder registers
+   again: the recorder's return shows that its execution was not lost.
+   It stays as it ended when its agent's exit is recorded or its row
+   holds an operator's stop. A session that ended any other way stays
+   as it ended: by its own terminal status or by its agent's exit. A
+   recording written before the mark existed reads as ended by its
+   `stopped`.
+
+   _Amended 2026-12-08 (agent-upgrades' G7, with hub-perf's f1; red test
+   by needs-input): a recorder whose connections closed for longer than
+   the marker's grace while its process lived left its session
+   `interrupted` for good when it came back, and its daemon registered
+   it with the hub as interrupted and ended, so the hub's running list
+   dropped a live session (home-pc, llm-ha, 2026-12-07)._
 
 A session whose own runner lives is spared by steps 1 and 2. The
 activation store's `Runner` live reference
@@ -2597,6 +2608,28 @@ and `--at-startup` reads the setting before anything else:
   (_Automatic fleet enrollment_) when a platform session exists, or the
   configuration declares the enrollment, and `daemon.accept-remote-tasks`
   allows it.
+- **A hand-over in progress**: when the hand-over record of the PID file
+  names a successor that is alive, in a phase before `serving`
+  ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current
+  implementation: signal-based hand-over_), the service exits with status 0
+  at once, as it does beside a daemon that is already serving. It takes no
+  instance lock and does not wait for one. Nor does the startup service ever
+  wait on the instance lock: when a daemon holds it (serving, starting, or
+  draining for a hand-over), the service exits with status 0 at once, and a
+  lock it took while a hand-over began is let go the same way. The hand-over
+  decides which daemon serves. A startup service queued behind the lock would
+  take it from a predecessor draining for the hand-over, ahead of the
+  successor, or the moment a failing successor let go of it, and become a
+  second candidate daemon in the middle of the hand-over. Recovering from a
+  failed hand-over is the activation's job (Daemon-Hot-Upgrades.md § _Nix_,
+  NixOS).
+
+  _Amended 2026-12-08 (agent-upgrades' G7 item (A), the infra CD race on
+  gpu-server-002, 2026-12-07; issue
+  `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`):
+  a NixOS switch started this service while its activation handed the
+  running daemon over. The service waited on the instance lock and took it
+  when the successor died, so two daemons were candidates for one hand-over._
 
 `ah login` does not change the setting: signing in is a separate gesture from
 choosing to run at startup. Neither does a declared enrollment: a headless

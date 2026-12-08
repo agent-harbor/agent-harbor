@@ -753,6 +753,13 @@ SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
 `sac_m3_instructions_fall_back_to_the_first_turn` and
 `sac_m3_agents_md_report_agrees_with_the_facet`.
 
+SAC-M8 (`crates/ah-cli/tests/agent_config_sac_m8.rs`, run by
+`just test-agent-config-e2e` against the agents installed and logged in on
+the host, each launched through `ah <agent>` with its model requests read
+from the transparent request capture):
+`sac_m8_command_expands_in_real_agent` and
+`sac_m8_launch_report_matches_effect`.
+
 The later milestones name theirs, including SAC-M11
 (promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
 native pass-through).

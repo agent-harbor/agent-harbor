@@ -2681,6 +2681,9 @@ pub struct TaskExecutor {
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// The recorders that type delivered prompts at the agent's boundary, and
+    /// the prompts sent to them (`crate::boundary_prompts`).
+    boundary_prompts: crate::boundary_prompts::BoundaryPrompts,
     /// Launcher side-connections that consume `SendPrompt` as structured ACP
     /// turns. Kept separate from recorders, which only consume PTY controls.
     prompt_subscribers: PromptSubscriberRegistry,
@@ -3286,6 +3289,7 @@ impl TaskExecutor {
         enable_filtered_snapshot_policy: bool,
         expected_events_socket_path: Option<PathBuf>,
     ) -> Self {
+        let boundary_prompts = boundary_prompts_recording_to(Arc::clone(&session_store));
         // Create default starting point provider using a stub filesystem snapshot backend.
         // Production deployments will supply a real provider via a future
         // `with_starting_point_provider()` builder method.
@@ -3340,6 +3344,7 @@ impl TaskExecutor {
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
             recorder_senders: Arc::new(Mutex::new(HashMap::new())),
+            boundary_prompts,
             prompt_subscribers: PromptSubscriberRegistry::new(),
             turn_controls: TurnControls::default(),
             accept_loop_running: Arc::new(Mutex::new(false)),
@@ -3810,6 +3815,7 @@ impl TaskExecutor {
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
             recorder_senders: Arc::clone(&self.recorder_senders),
+            boundary_prompts: self.boundary_prompts.clone(),
             prompt_subscribers: self.prompt_subscribers.clone(),
             turn_controls: self.turn_controls.clone(),
             accept_loop_running: Arc::clone(&self.accept_loop_running),
@@ -5541,6 +5547,7 @@ impl TaskExecutor {
     fn recorder_routes(&self) -> RecorderRoutes {
         RecorderRoutes {
             senders: Arc::clone(&self.recorder_senders),
+            boundary_prompts: self.boundary_prompts.clone(),
             attachments: Arc::clone(&self.recorder_control_attachments),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             hub: Arc::clone(&self.task_socket_hub),
@@ -5572,6 +5579,51 @@ impl TaskExecutor {
         #[cfg(unix)]
         self.deliver_undelivered_stop(claim.session_id(), &stop_route).await;
         Ok(())
+    }
+
+    /// `session_id`'s recorder, adopted through the daemon's aggregator and
+    /// writing to it on `sender`, offered to type delivered prompts at the
+    /// agent's boundary (`crate::boundary_prompts`).
+    pub fn recorder_offers_boundary_prompts(
+        &self,
+        session_id: &str,
+        sender: &mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        self.boundary_prompts.offered(session_id, &sender.downgrade());
+    }
+
+    /// `session_id`'s recorder answered for a prompt it was handed.
+    pub fn recorder_prompt_answer(
+        &self,
+        session_id: &str,
+        ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+        self.boundary_prompts.answered(session_id, ack);
+    }
+
+    /// Hand `message` (operation `operation_id` of `org_id`) to the session's
+    /// recorder to type at the agent's prompt boundary, and wait for its
+    /// answer (`specs/Session-Lifecycle.md` § Unified Delivery).
+    pub async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        self.boundary_prompts
+            .deliver(
+                session_id,
+                org_id,
+                operation_id,
+                message,
+                crate::boundary_prompts::RECORDER_PROMPT_HOLD
+                    + crate::boundary_prompts::ANSWER_SLACK,
+            )
+            .await
     }
 
     /// Undo [`Self::attach_recorder_control`]; see [`RecorderRoutes::detach`].
@@ -11596,6 +11648,64 @@ impl TurnControls {
     }
 }
 
+/// How many times, and how far apart, a processed prompt's mark is retried
+/// while its delivery's evidence is not recorded yet (about 5 s in all).
+const PROCESSED_MARK_RETRIES: usize = 25;
+const PROCESSED_MARK_RETRY_PAUSE: Duration = Duration::from_millis(200);
+
+/// Boundary-prompt routes that record a processed prompt on its durable
+/// delivery row, through `session_store`'s tenant-scoped journal
+/// (`SessionDeliveryStore::mark_processed`).
+fn boundary_prompts_recording_to(
+    session_store: Arc<DatabaseSessionStore>,
+) -> crate::boundary_prompts::BoundaryPrompts {
+    crate::boundary_prompts::BoundaryPrompts::with_processed_sink(Arc::new(move |processed| {
+        let session_store = Arc::clone(&session_store);
+        // The answer arrives on a recorder connection's reader; the write
+        // must not hold it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            use crate::models::SessionStore as _;
+            let Some(store) = session_store.session_delivery_store(&processed.org_id) else {
+                return;
+            };
+            // The recorder sends "processed" right behind "delivered", often
+            // before the delivering request has recorded the boundary as the
+            // operation's evidence, which the mark requires: look again for a
+            // few seconds before giving up.
+            let mut marked =
+                store.mark_processed(&processed.session_id, &processed.operation_id).await;
+            for _ in 0..PROCESSED_MARK_RETRIES {
+                if !matches!(marked, Ok(false)) {
+                    break;
+                }
+                tokio::time::sleep(PROCESSED_MARK_RETRY_PAUSE).await;
+                marked = store.mark_processed(&processed.session_id, &processed.operation_id).await;
+            }
+            match marked {
+                Ok(true) => info!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    "the agent started the turn a delivered prompt submitted"
+                ),
+                Ok(false) => debug!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    "a processed answer matched no boundary delivery to record"
+                ),
+                Err(error) => warn!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    %error,
+                    "could not record that a delivered prompt was processed"
+                ),
+            }
+        });
+    }))
+}
+
 /// The recorder routes of one executor, and the only code that registers a
 /// recorder in them: this executor's own task-manager socket
 /// ([`handle_recorder_connection`]) and the daemon's aggregator
@@ -11604,6 +11714,8 @@ impl TurnControls {
 struct RecorderRoutes {
     /// The route `inject_*` and runtime signals use, per session.
     senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// The recorders that offered to type delivered prompts at the boundary.
+    boundary_prompts: crate::boundary_prompts::BoundaryPrompts,
     /// Who registered each sender, and what it added.
     attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
@@ -11845,6 +11957,7 @@ impl RecorderRoutes {
     ) -> Self {
         Self {
             senders,
+            boundary_prompts: crate::boundary_prompts::BoundaryPrompts::default(),
             attachments: Arc::new(Mutex::new(HashMap::new())),
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             hub,
@@ -12600,6 +12713,19 @@ async fn handle_recorder_connection(
                 // recorder hub, so ignore it for the same reason as the
                 // legacy RegisterSession frame.
                 debug!(session = %session_id, "Received unexpected RegisterRunner on REST executor socket; ignoring");
+            }
+            // The recorder types delivered prompts at the agent's boundary
+            // (`crate::boundary_prompts`); only the attested recorder's own
+            // control connection can say so.
+            Ok(TaskManagerMessage::SessionEventSeq(payload))
+                if payload.is_boundary_prompts_offer() =>
+            {
+                if let Some(sender) = recorder_sender_identity.as_ref() {
+                    routes.boundary_prompts.offered(&session_id, sender);
+                }
+            }
+            Ok(TaskManagerMessage::PromptDeliveryAck(ack)) if accepts_recorder_control => {
+                routes.boundary_prompts.answered(&session_id, &ack);
             }
             Ok(TaskManagerMessage::SessionEventSeq(payload))
                 if payload.is_usage_timing_carrier() =>

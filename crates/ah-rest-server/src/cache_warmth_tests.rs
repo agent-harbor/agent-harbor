@@ -1071,3 +1071,86 @@ async fn a_dropped_reader_leaves_the_session_to_the_next_caller() {
         "the next caller reads the history"
     );
 }
+
+/// Production 0.6.18 HF-warmth: after a restart (a tracker that has built
+/// nothing), a list of sessions that ended more than the longest
+/// prompt-cache lifetime ago ([`cold_after`], 1 h) reads none of their
+/// histories: each is installed cold without a read and marked built, so a
+/// second list reads nothing either. An open session on the same page is
+/// still built from its history, once. Over a real store
+/// ([`CacheWarmthTracker::watch_store`]): each whole-history read is counted
+/// per session (`history_loads_of`).
+///
+/// Revert check: with no session cold by age (`cold_by_age` always
+/// `false`), every listed session's history is read once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_listing_sessions_ended_over_an_hour_ago_reads_no_history() {
+    use crate::handlers::sessions::history_loads_of;
+    const ENDED: usize = 12;
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("a database"));
+    let store: Arc<dyn SessionStore> =
+        Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&db)));
+    let tracker = CacheWarmthTracker::builder().build();
+    tracker.watch_store(&store);
+    let now = Utc::now();
+    let mut listed: Vec<Session> = (0..ENDED)
+        .map(|n| {
+            let mut session = claude_session(&format!("hf-warmth-ended-{n}"), false);
+            session.status = SessionStatus::Completed;
+            session.started_at = Some(now - ChronoDuration::hours(3));
+            session.ended_at =
+                Some(now - ChronoDuration::minutes(61 + 10 * i64::try_from(n).expect("n")));
+            session.updated_at = session.ended_at.expect("ended");
+            session
+        })
+        .collect();
+    let mut live = claude_session("hf-warmth-live", false);
+    live.started_at = Some(now - ChronoDuration::hours(3));
+    live.ended_at = None;
+    listed.push(live);
+    let cold_before = tracker.cold_installs();
+
+    tracker.attach_held(&mut listed, true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !listed.iter().all(|s| tracker.hydrated_warmth(&s.id).is_some()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "every listed session is built"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tracker.settled().await;
+
+    let loads = |listed: &[Session]| {
+        listed
+            .iter()
+            .map(|s| (s.id.clone(), history_loads_of(&s.id)))
+            .collect::<Vec<_>>()
+    };
+    let after_first = loads(&listed);
+    for (id, count) in &after_first[..ENDED] {
+        assert_eq!(
+            *count, 0,
+            "{id}: ended over an hour ago, its history is not read"
+        );
+    }
+    assert_eq!(
+        after_first[ENDED],
+        ("hf-warmth-live".to_string(), 1),
+        "an open session is still built from its history"
+    );
+    assert_eq!(
+        tracker.cold_installs() - cold_before,
+        u64::try_from(ENDED).expect("ENDED"),
+        "installed cold"
+    );
+
+    // Built for good: the next list queues nothing and reads nothing.
+    tracker.attach_held(&mut listed, true);
+    tracker.settled().await;
+    assert_eq!(
+        loads(&listed),
+        after_first,
+        "a second list reads no history"
+    );
+}

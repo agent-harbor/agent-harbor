@@ -106,11 +106,19 @@ or published by a token that does not name the kind, is refused; two digests
 leave one entry whose count is 2, `ah notify show` prints both and
 acknowledges neither, `--ack` acknowledges both and the entry is retracted;
 with no monitor attached the entry still reaches the session through its
-other readers, and no human sink receives it
+other readers, and no human sink receives it; when the responsibility moves to
+another session, that session gets the entry with the count and the former
+holder's entry is retracted, without a new digest; acknowledging one of two
+digests, or one expiring, restates the count; an unbind while the holder's
+daemon was away is retracted when it reconnects
 (`anc_areq3_digest_reaches_only_the_responsibility_holder`,
 `anc_areq3_one_standing_entry_counts_unacknowledged_digests`,
 `anc_areq3_show_reads_and_ack_retracts`,
-`anc_areq3_digest_never_falls_through_to_a_person`).
+`anc_areq3_digest_never_falls_through_to_a_person`,
+`anc_areq3_a_new_holder_takes_the_entry_and_the_old_one_is_retracted`,
+`anc_areq3_answering_one_digest_restates_the_count`,
+`anc_areq3_an_expired_digest_leaves_the_count`,
+`anc_areq3_unbinding_retracts_the_entry_after_a_reconnect`).
 
 ### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
 
@@ -3286,6 +3294,14 @@ these hold:
   also leaves the composer uncertain. Focus reports change nothing. The model
   can therefore hold a notice back while the composer is empty, until the
   operator's next submit. It never types into the operator's text.
+  The screen is read as well (amended 2026-12-08): the composer's input line,
+  read by the agent's live-upgrade declaration the way a safe checkpoint reads
+  it (`ah_agent_activity::read_draft_undimmed`), must not hold text. That
+  catches a draft the model never saw, such as one restored after a resume or
+  typed before the recorder started. A dim suggestion in an empty composer
+  (Claude Code's suggested prompt) is not typed text and reads as empty, so
+  it holds nothing back. A screen the declaration cannot read, or an agent
+  with no declaration, leaves the decision to the model.
 - **The operator has been quiet.** No keystroke for 1.5 s, and the boundary is
   0.5 s old, so the agent has redrawn its prompt. A steering agent is typed into
   at most once every 2 s.
@@ -3363,6 +3379,27 @@ skips what either delivered. A tier that changes between two launches of one
 session, such as a resume that gained or lost a proxy or gained a verified
 hook, therefore never repeats an event. A session whose own monitor could
 record nothing is declined, as the note is (§ "Active Proxy delivery").
+
+**Delivered prompts share the gate.** A message a session's live delivery sends over the
+terminal is typed by this same recorder, through this same gate, paste and submit
+([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)). It is
+the operator's own text, so it is made paste-safe (`paste_safe`) and not inert: an `@path`
+in it keeps its meaning. One gate serves both, and they never type at once:
+
+- A queued prompt goes first. At a boundary where a prompt and a notice batch both wait,
+  the prompt is typed and the batch stays queued for the next boundary, because the
+  prompt's submit starts a turn and closes the boundary. The offer is not made while a
+  prompt waits.
+- A prompt that arrives while a notice's carriage return is pending waits for that
+  carriage return and for the next boundary. It is never pasted into the notice, just as
+  held operator input is not.
+- Prompts are typed in the order they arrived, each as a turn of its own, one boundary
+  each.
+
+For a prompt the gate is the agent's prompt boundary even when the launch declined TUI
+injection for its notices (a session whose agent has a verified hook still takes its
+delivered prompts at the boundary). It is `inject-mid-turn` only for an agent whose
+notices are, since a submitted message steers that agent's running turn.
 
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), under
 `operation = "tui_inject"`. `ah agent start` logs, under `component = "ah-cli"`:

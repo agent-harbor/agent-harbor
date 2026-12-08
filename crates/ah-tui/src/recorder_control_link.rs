@@ -114,6 +114,12 @@ pub struct InboundRoutes {
     /// session (`specs/REST-Service/API.md` § Interrupt the Current Turn);
     /// the record loop types the agent's interrupt keys.
     pub interrupt: mpsc::UnboundedSender<()>,
+    /// `SendPromptOperation`: a message the session's live delivery sends,
+    /// which the record loop types at the agent's prompt boundary and answers
+    /// with `PromptDeliveryAck` on this link (`specs/Session-Lifecycle.md`
+    /// § Unified Delivery). `None` for a recorder that hosts no prompt gate:
+    /// the link then never offers to take prompts.
+    pub prompt: Option<mpsc::UnboundedSender<ah_core::task_manager_wire::PromptOperationPayload>>,
 }
 
 /// Hand a [`TaskManagerMessage::GateDecision`] to the launcher over the
@@ -768,6 +774,20 @@ impl Link {
         if self.write_latest_report(writer).await.is_err() {
             return Outcome::Lost;
         }
+        // Say, on every connection, that this recorder types delivered
+        // prompts at the agent's boundary. A daemon that predates it drops
+        // the frame and never sends this link a prompt
+        // (`SessionEventSeqPayload::boundary_prompts_offer`).
+        if self.routes.prompt.is_some()
+            && TaskManagerMessage::SessionEventSeq(
+                ah_core::task_manager_wire::SessionEventSeqPayload::boundary_prompts_offer(),
+            )
+            .write_to(writer)
+            .await
+            .is_err()
+        {
+            return Outcome::Lost;
+        }
 
         loop {
             let command = tokio::select! {
@@ -856,6 +876,17 @@ async fn read_inbound(
             Ok(TaskManagerMessage::GateDecision(payload)) => {
                 deliver_gate_decision(&session_id, payload)
             }
+            // A delivered message to type at the agent's prompt boundary. A
+            // recorder with no prompt gate never offered to take one; one that
+            // arrives anyway is left unanswered, as before.
+            Ok(TaskManagerMessage::SendPromptOperation(payload)) => match routes.prompt.as_ref() {
+                Some(prompt) => {
+                    let _ = prompt.send(payload);
+                }
+                None => {
+                    debug!(session_id = %session_id, "ignoring a prompt operation: this recorder hosts no prompt gate");
+                }
+            },
             // `SendPrompt` belongs to an ACP launcher's prompt subscription;
             // nothing else is addressed to a recorder.
             Ok(other) => {
@@ -902,6 +933,8 @@ mod tests {
                 prepare,
                 answer,
                 interrupt,
+                // No prompt gate: these tests see no boundary-prompts offer.
+                prompt: None,
             },
             inject_rx,
             signal_rx,
@@ -1103,6 +1136,81 @@ mod tests {
             inject_rx.try_recv().is_err(),
             "control: the interrupt is not terminal input"
         );
+    }
+
+    /// A recorder with a prompt gate says so on its control connection, so the
+    /// daemon may hand it delivered prompts (`specs/Session-Lifecycle.md`
+    /// § Unified Delivery); a prompt operation reaches the record loop, not
+    /// the PTY, and an answer the loop sends travels back up. A recorder
+    /// without a prompt gate never offers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorder_with_a_prompt_gate_offers_takes_prompts_and_answers() {
+        use ah_core::task_manager_wire::{
+            PROMPT_ACK_DELIVERED, PromptDeliveryAckPayload, PromptOperationPayload,
+            SessionEventSeqPayload,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (mut routes, mut inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let (prompt, mut prompt_rx) = mpsc::unbounded_channel();
+        routes.prompt = Some(prompt);
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-prompt".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        let mut offered = false;
+        for _ in 0..4 {
+            if let TaskManagerMessage::SessionEventSeq(payload) = next_frame(&mut stream).await {
+                if payload.is_boundary_prompts_offer() {
+                    offered = true;
+                    break;
+                }
+            }
+        }
+        assert!(offered, "the recorder offers to take prompts");
+        assert!(
+            SessionEventSeqPayload::boundary_prompts_offer().decode_event().is_err(),
+            "an older daemon cannot read the offer as an event"
+        );
+        TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
+            operation_id: b"op-1".to_vec(),
+            prompt: b"hello".to_vec(),
+        })
+        .write_to(&mut stream)
+        .await
+        .expect("send the prompt");
+        let received = tokio::time::timeout(Duration::from_secs(10), prompt_rx.recv())
+            .await
+            .expect("the prompt in time")
+            .expect("the prompt route is open");
+        assert_eq!(received.operation_id, b"op-1");
+        assert!(
+            inject_rx.try_recv().is_err(),
+            "a prompt is not raw terminal input"
+        );
+        let ack = PromptDeliveryAckPayload {
+            operation_id: b"op-1".to_vec(),
+            accepted: PROMPT_ACK_DELIVERED,
+            detail: Vec::new(),
+        };
+        link.forward_frame(TaskManagerMessage::PromptDeliveryAck(ack.clone()));
+        let mut answered = false;
+        for _ in 0..4 {
+            if next_frame(&mut stream).await == TaskManagerMessage::PromptDeliveryAck(ack.clone()) {
+                answered = true;
+                break;
+            }
+        }
+        assert!(answered, "the answer reaches the daemon");
     }
 
     /// A gate decision from the task manager reaches the launcher over the

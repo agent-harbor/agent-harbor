@@ -2770,6 +2770,7 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -3682,6 +3683,56 @@ mod tests {
         let kept = store.account_affinity(run_id).await.unwrap().unwrap();
         assert_eq!(kept.associated_account.as_deref(), Some("personal"));
         assert!(kept.history_exposed_repositories.is_empty(), "{kept:?}");
+    }
+
+    /// FM2 Spec Changes record 23 (`specs/Credentials-Management.md`, "What
+    /// the record holds, and how it grows"): a seeded session records the
+    /// workspace facts of its own launch and inherits its parent's exposure
+    /// set, not its parent's facts, whichever of the two writes reaches its
+    /// row first (the seed's inherited affinity, or the launch's facts).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_seeded_session_records_its_own_workspace_facts_and_inherits_the_parents_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let tenant = TenantContext::default();
+        let mut parent = seed_parent_affinity();
+        parent.workspace_facts = Some(ah_domain_types::WorkspaceFacts {
+            repositories: vec!["repo-a".to_string(), "repo-parked".to_string()],
+            view_is_subset: true,
+        });
+        let own = ah_domain_types::WorkspaceFacts {
+            repositories: vec!["repo-b".to_string()],
+            view_is_subset: false,
+        };
+        for (run_id, launch_first) in [("seed-then-launch", false), ("launch-then-seed", true)] {
+            let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+            runs.register_run("seed test", dir.path(), AgentSoftware::Codex, &[]).await;
+            let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+            if launch_first {
+                assert!(store.record_workspace_facts(run_id, &own).await.unwrap());
+            }
+            let affinity = crate::session_seed::seed_affinity(&parent, 42);
+            assert_eq!(
+                affinity.workspace_facts, None,
+                "{run_id}: the parent's are not inherited"
+            );
+            runs.record_seed(&seed_record("parent-facts"), Some(affinity)).await;
+            if !launch_first {
+                assert!(store.record_workspace_facts(run_id, &own).await.unwrap());
+            }
+            let row = store.account_affinity(run_id).await.unwrap().unwrap();
+            assert_eq!(
+                row.workspace_facts,
+                Some(own.clone()),
+                "{run_id}: its own launch's facts"
+            );
+            assert_eq!(
+                row.history_exposed_repositories,
+                vec!["repo-a".to_string()],
+                "{run_id}: the parent's exposure set"
+            );
+        }
     }
 
     #[test]

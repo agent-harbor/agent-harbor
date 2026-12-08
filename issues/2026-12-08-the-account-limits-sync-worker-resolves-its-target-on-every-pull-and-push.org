@@ -1,0 +1,51 @@
+#+TITLE: The account-limits sync worker resolves its target on every pull and push
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor agents @ d04576368916; high-mem-server's daemon (Pyroscope, service ah, 12 h to 2026-12-07 ~15:45Z)
+  :area: crates/ah-rest-server/src/account_limits/sync.rs, crates/ah-cli/src/daemon/account_limits_sync.rs (TargetResolver)
+  :found_by: hub-perf-fanout (A1, the built-in manifest parse cache)
+  :owner: hub-perf-fanout
+  :END:
+
+* Observed
+
+  The device daemon's sync worker calls its target resolver
+  (=TargetResolver::resolve=: =ServerAccessContext::discover=, a whole
+  =load_config=) at the start of every round (=run_once=) and every push
+  (=push_now=). Its rounds are not only the =ROUND_PERIOD= (5 s) or the
+  backstop: a hub change event (=HubWakeItem::Changed=) starts a pull after
+  =WRITE_DEBOUNCE= (250 ms), and a pull's merge writes the store, whose change
+  notice starts a push 250 ms later. Under hub churn that is up to about ten
+  resolutions per second.
+
+  On high-mem-server, over 12 h, the profile shows 1,445 s of daemon CPU under
+  the sync worker's resolve (of 4,499 s in all), and 1,804 s in
+  =BuiltinCatalog::discover= across every =load_config= caller. A release
+  discovery of the 29 built-in manifests takes 2.87 ms, so that is about
+  620,000 discoveries, some 14 per second.
+
+  The built-in manifest parse cache (Extensions.md, "Parsed once per text")
+  makes a load cost about 0.5 ms instead of about 3.3 ms, so the rate now
+  costs a few ms of CPU per second. The rate itself remains: each resolution
+  still reads and merges every configuration layer and the environment, and
+  detects the workspace.
+
+* Expected
+
+  The worker resolves its target again only when an input of the resolution
+  changed: the user configuration's =sync-server= and the server catalog
+  (their files' identity, mtime and size, or contents), and the environment
+  the resolution reads. Otherwise it reuses the last =TargetResolution=
+  (keeping its client and credential, as =TargetResolver= already keeps them
+  while the name and URL stay the same).
+
+* Notes
+
+  - The hub relay's resolver already reuses a resolution for 1 s
+    (=HUB_RESOLUTION_REUSE=); the same keyed reuse would serve both.
+  - A test would count resolutions across a burst of hub change events and
+    store writes with unchanged configuration (zero after the first), and
+    see a changed =sync-server= picked up on the next round.

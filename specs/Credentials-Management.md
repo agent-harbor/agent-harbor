@@ -6804,7 +6804,7 @@ For any session $S$, let:
 Define the session's governed repository set as:
 $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$$
 
-**History exposure, in general.** ☐ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
+**History exposure, in general.** ✓ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
 session's history exposure is the set of additional permissions it obtained dynamically
 while it ran: access to sensitive data resources that are gated on accounts. A
 repository is one such resource and a governing data source is another;
@@ -6817,6 +6817,21 @@ sensitive resource, and never shrinks. It travels with the session in its `.ahr`
 recording (§ Durable Persistence and Lifecycle Preservation), and it decides which
 accounts may take the session over when its account pin breaks (§ Session-to-Account
 Affinity and Persistence).
+
+**What the record holds, and how it grows.** The workspace facts, the repositories the
+workspace includes and whether the session's view is a subset of it, are recorded beside the
+exposure set, not in it. A repository the workspace includes and the view parks never
+entered the session's context, so it does not narrow which accounts may take the session
+over; a Manager in item 3's manifest-only triage mode therefore has an empty
+$\text{HistoryExposedRepos}$. The repository part of the exposure set is
+$\text{GovernedRepos}(S)$ as defined below, and the rest is every governing data source. The
+facts are recorded whether or not any policy layer restricts the workspace. A forked, resumed
+or seeded session records the workspace facts of its own launch and inherits its parent's
+exposure set. Every writer of the record merges into what it holds: a resource is only ever
+added, and the allow-lists derived from the set are only ever narrowed, so no write (a
+launch's re-bind, a projection, a fork's inheritance) drops an exposed resource or widens the
+accounts the set admits.
+_Approved 2026-12-07 by ZK (record 23)._
 
 1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
    intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree

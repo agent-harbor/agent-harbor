@@ -1518,7 +1518,10 @@ pub async fn handle_session_command(
             if json {
                 print_json(&response)?;
             } else if response.accepted {
-                write_stdout_line("accepted")?;
+                // How far it got into the agent (`promptStatus`): `accepted`,
+                // `delivered` or `processed`; a server that predates the field
+                // says only that it accepted it.
+                write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
             }
             prompt_outcome(&args.session_id, &response)
         }

@@ -182,9 +182,9 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   request. The model is the **`fast` tier** of the user's default agent,
   `agent-config.model-tiers.fast.<agent>`
   ([Session-Settings.md → Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)),
-  whose defaults ship in `ah-lib://agent-config/model-tiers.toml` and differ per agent (for example
-  Claude Code `haiku`, Gemini CLI `gemini-3.1-flash-lite`). An agent with no `fast` model (Codex and
-  OpenCode today) needs one configured; until it has one, strategy 4 is skipped and logged
+  which, unless configured, comes from ah-lib's world data and differs per agent (for example
+  Codex `gpt-6-luna` as of 2026-12-08). An agent for which the tier resolves to no model needs one
+  configured; until it has one, strategy 4 is skipped and logged
   (`no_model`), never run on a larger model in its place
   ([Model-Selection.md](Model-Selection.md)).
 - **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
