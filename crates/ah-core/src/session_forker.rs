@@ -921,6 +921,10 @@ pub fn resolve_fork_account_affinity(
         // SDS7: the parent's data-source governing set travels with its
         // transcript; `parent.permits` above already filtered by it.
         governing_data_sources: parent.governing_data_sources.clone(),
+        // The child inherits the parent's exposure set, not its workspace
+        // facts: its own launch records those (Credentials-Management.md,
+        // "What the record holds, and how it grows").
+        workspace_facts: None,
     };
 
     let provider_of = |account: &ah_credentials::routing::ConfiguredAccount| {

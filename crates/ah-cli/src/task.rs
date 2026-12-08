@@ -1667,6 +1667,7 @@ impl TaskCreateArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             priority: Some(detach_priority),
             description: None,
@@ -2251,6 +2252,7 @@ impl TaskCreateArgs {
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             };
 

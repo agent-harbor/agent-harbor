@@ -55,8 +55,9 @@ use ah_agents::cursor_session::{self, CursorSourceKind};
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::{
     CursorSessionWatcher, GooseSessionWatcher, OpenCodeSessionCopy, OpenCodeSessionIndex,
-    ZedSessionWatcher, grok_sessions_without_transcript, is_migrated_legacy_session_document,
-    non_session_store_file, recorded_time_span_ms,
+    OpenCodeSessionWatcher, ZedSessionWatcher, grok_sessions_without_transcript,
+    is_migrated_legacy_session_document, is_zcode_session_store, non_session_store_file,
+    recorded_time_span_ms,
 };
 use ah_agents::windsurf_session;
 use ah_agents::zed_session::{self, ZedStoreFile};
@@ -606,6 +607,8 @@ fn is_sqlite_store(path: &Path) -> bool {
         // Zed's legacy LMDB store holds many threads too, read by id
         // (`ah_agents::zed_session`).
         || ZedStoreFile::of_path(path) == Some(ZedStoreFile::LegacyThreadsLmdb)
+        // ZCode's `db.sqlite` holds every session of its home, in WAL mode.
+        || is_zcode_session_store(&path.to_string_lossy())
 }
 
 fn plan_file(
@@ -722,6 +725,30 @@ fn plan_file(
             }
         }
         plan.jobs.push(job(None, None, Vec::new()));
+        return;
+    }
+    if agent == SessionFileAgent::Zcode {
+        // ZCode's store has OpenCode's `session`/`message` tables. It is read
+        // as one source, its most recently updated session (per-session
+        // planning is ZCode campaign M10's, with the writer), so it has
+        // nothing to convert when it holds no session (`empty-store`, a store
+        // ZCode created and never ran a session in) or when that session
+        // holds no message (`empty`). A store that cannot be listed is left
+        // to its worker, which reports why.
+        match OpenCodeSessionWatcher::list_sqlite_sessions(&path) {
+            Ok(sessions) if sessions.is_empty() => plan.skip(agent, "empty-store"),
+            Ok(sessions) if sessions[0].message_count == 0 => {
+                let mut facts = PollutionFacts::default();
+                if let Some(cwd) = &sessions[0].cwd {
+                    facts.add_cwd(Path::new(cwd));
+                }
+                plan.settled.push(settled(
+                    SessionOutcome::Empty,
+                    context.roots.classify(&facts),
+                ));
+            }
+            _ => plan.jobs.push(job(None, None, Vec::new())),
+        }
         return;
     }
     let sessions = match agent {
@@ -1385,6 +1412,114 @@ mod tests {
             "{}",
             log.hint()
         );
+    }
+
+    /// A ZCode store at `home`'s `.zcode/cli/db/db.sqlite` with ZCode's
+    /// (OpenCode's) conversation tables, holding `sessions` as
+    /// `(id, messages, time_updated)`: each message one user `text` part.
+    fn zcode_store(home: &Path, sessions: &[(&str, usize, i64)]) -> PathBuf {
+        let store = home.join(".zcode/cli/db/db.sqlite");
+        std::fs::create_dir_all(store.parent().expect("store directory")).expect("mkdir");
+        let conn = rusqlite::Connection::open(&store).expect("create the store");
+        conn.execute_batch(
+            "CREATE TABLE session (
+                id text primary key, project_id text not null, parent_id text,
+                slug text not null, directory text not null, title text not null,
+                version text not null, time_created integer not null,
+                time_updated integer not null);
+             CREATE TABLE message (
+                id text primary key, session_id text not null,
+                time_created integer not null, time_updated integer not null,
+                data text not null, sequence integer);
+             CREATE TABLE part (
+                id text primary key, message_id text not null, session_id text not null,
+                time_created integer not null, time_updated integer not null,
+                data text not null, sequence integer);
+             CREATE TABLE schema_migration (id text primary key);
+             INSERT INTO schema_migration VALUES ('0001');",
+        )
+        .expect("schema");
+        for (id, messages, updated) in sessions {
+            conn.execute(
+                "INSERT INTO session VALUES (?1, 'project', NULL, ?1, '/workspace', 'title',
+                 '0.18.0', 1000, ?2)",
+                rusqlite::params![id, updated],
+            )
+            .expect("session");
+            for index in 0..*messages {
+                let message = format!("{id}_m{index}");
+                conn.execute(
+                    "INSERT INTO message VALUES (?1, ?2, 1001, 1001,
+                     '{\"role\":\"user\",\"semantics\":{\"kind\":\"user_prompt\"}}', ?3)",
+                    rusqlite::params![message, id, index],
+                )
+                .expect("message");
+                conn.execute(
+                    "INSERT INTO part VALUES (?1, ?2, ?3, 1001, 1001,
+                     '{\"type\":\"text\",\"text\":\"hi\"}', 0)",
+                    rusqlite::params![format!("{message}_p"), message, id],
+                )
+                .expect("part");
+            }
+        }
+        store
+    }
+
+    /// FSA8 (m4, 2026-12-08): a ZCode store that holds no session yet (its
+    /// schema migrations and nothing else) is left out as `empty-store`, the
+    /// way an empty store of any other agent is, never a job its reader
+    /// refuses as `read:no-events`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_zcode_store_without_a_session_is_an_empty_store() {
+        let home = tempfile::tempdir().expect("tempdir");
+        zcode_store(home.path(), &[]);
+        let plan = settled_plan(SessionFileAgent::Zcode, home.path());
+        let log = DiscoveryTestLog::new("zcode-store-without-session");
+        log.plan(&plan);
+        assert!(plan.jobs.is_empty(), "{}", log.hint());
+        assert!(plan.settled.is_empty(), "{}", log.hint());
+        assert_eq!(
+            plan.skipped.get(&(SessionFileAgent::Zcode, "empty-store".to_string())),
+            Some(&1),
+            "{}",
+            log.hint()
+        );
+    }
+
+    /// A ZCode store is read as one source, its most recently updated
+    /// session (per-session planning is the ZCode campaign's M10): when that
+    /// session holds no message, there is nothing to convert, and it is
+    /// `empty`. When it holds one, the store is a job (the negative control:
+    /// a store with a conversation is never settled `empty`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_zcode_store_is_empty_only_when_its_latest_session_has_no_message() {
+        let empty_home = tempfile::tempdir().expect("tempdir");
+        let store = zcode_store(
+            empty_home.path(),
+            &[("ses_old", 2, 2000), ("ses_new", 0, 3000)],
+        );
+        let plan = settled_plan(SessionFileAgent::Zcode, empty_home.path());
+        let log = DiscoveryTestLog::new("zcode-store-latest-session-empty");
+        log.plan(&plan);
+        assert!(plan.jobs.is_empty(), "{}", log.hint());
+        assert_eq!(plan.settled.len(), 1, "{}", log.hint());
+        assert_eq!(plan.settled[0].path, store, "{}", log.hint());
+        assert!(
+            matches!(plan.settled[0].audit.outcome, SessionOutcome::Empty),
+            "{}",
+            log.hint()
+        );
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let store = zcode_store(home.path(), &[("ses_old", 0, 2000), ("ses_new", 1, 3000)]);
+        let plan = settled_plan(SessionFileAgent::Zcode, home.path());
+        log.plan(&plan);
+        assert!(plan.settled.is_empty(), "{}", log.hint());
+        assert_eq!(plan.jobs.len(), 1, "{}", log.hint());
+        assert_eq!(plan.jobs[0].job.path, store, "{}", log.hint());
+        assert_eq!(plan.jobs[0].job.sqlite_session_id, None, "{}", log.hint());
     }
 
     fn settled_plan(agent: SessionFileAgent, home: &Path) -> Plan {

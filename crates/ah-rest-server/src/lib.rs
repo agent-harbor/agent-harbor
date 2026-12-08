@@ -300,6 +300,7 @@ pub mod vm_session_launcher;
 pub mod voice_engine;
 pub mod voice_notes;
 pub mod voice_rings;
+pub mod voice_surfaces;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;

@@ -62,6 +62,10 @@ pub struct SeedAssembly {
     /// sandbox`; the local sandbox with the network allowed unless it says
     /// `none`; operator ruling 2026-12-04).
     pub sandbox: ManagerSandbox,
+    /// The one stored account the baseline and every fork run on
+    /// (`ah manager tui --account`, or the selection policy's choice).
+    /// `None`: no account is pinned.
+    pub account: Option<String>,
 }
 
 /// Where the launch is. Not `Debug`: it borrows the launching environment as
@@ -347,6 +351,7 @@ pub fn assemble(config: &ManagerAgentConfig, ctx: &LaunchContext<'_>) -> Result<
         env,
         operator_env,
         sandbox,
+        account: None,
     })
 }
 

@@ -2156,10 +2156,10 @@ impl LiveCommands {
         // `[anti_halting.interactive_background] timeout` is terminated through
         // its containment handle (`specs/Agent-Anti-Halting.md` § "Cleanup
         // Safety Guarantees" item 4) — unless a person could answer it: a
-        // command on a terminal showing a secret prompt, or one the agent never
-        // acted on, is handed to a person instead (the fallback routing,
-        // reported through the hand-over observer). Nothing to do while none
-        // is taken over.
+        // command on a terminal showing a secret prompt, or one whose deadline
+        // came with no agent action since its timer last started, is handed
+        // to a person instead (the fallback routing, reported through the
+        // hand-over observer). Nothing to do while none is taken over.
         if !self.background.is_empty() {
             for expired in self.background.cleanup_expired() {
                 info!(

@@ -820,6 +820,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
             origin_front_end: Default::default(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         })
         .await

@@ -3688,6 +3688,11 @@ pub enum InboxItemKind {
     /// [`InboxItem::call`]; it is answered through
     /// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
     CallVerdict,
+    /// A rough note the user has not reviewed yet
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items): one item per note,
+    /// with no session. Its details are [`InboxItem::note`]; it has no answer
+    /// route, and the client opens the Notes page focused on the note.
+    UnreviewedNote,
 }
 
 /// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
@@ -3725,6 +3730,28 @@ pub struct InboxAreqApproval {
     pub key: String,
     pub title: String,
 }
+
+/// The rough note an [`InboxItemKind::UnreviewedNote`] item stands for
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxNote {
+    /// The note's id, the capturing client's UUID; the item's id is
+    /// `note:<id>`.
+    pub id: String,
+    /// When the note was captured.
+    pub captured_at: DateTime<Utc>,
+    /// Where it was captured (`phone-app`, `webui`, …).
+    pub surface: String,
+    /// The start of its redacted transcript, at most
+    /// [`INBOX_NOTE_EXCERPT_CHARS`] characters; `None` (`null` on the wire)
+    /// when transcription failed.
+    pub excerpt: Option<String>,
+}
+
+/// The most characters an [`InboxNote::excerpt`] holds.
+pub const INBOX_NOTE_EXCERPT_CHARS: usize = 120;
 
 /// The call a [`InboxItemKind::CallVerdict`] item's verdict is of
 /// (`specs/REST-Service/API.md` § Inbox).
@@ -3964,8 +3991,16 @@ pub struct InboxItem {
     /// The item's id, stable while it waits.
     pub id: String,
     pub kind: InboxItemKind,
-    pub session: InboxSessionSummary,
-    /// The session's user-set level.
+    /// The session the item belongs to. Absent on an item no session raised:
+    /// an [`InboxItemKind::UnreviewedNote`], and a
+    /// [`InboxItemKind::CallVerdict`] of a call no session started; the
+    /// item's `explanation` names it then (`specs/REST-Service/API.md`
+    /// § Inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<InboxSessionSummary>,
+    /// The session's user-set level; an item without a session has its own
+    /// (an unreviewed note's is `[voice.notes] inbox_priority` when the note
+    /// was stored).
     pub priority: ah_domain_types::SessionPriority,
     /// The level the item is ordered at: its priority, raised one step while
     /// boosted, never to `urgent`.
@@ -4029,6 +4064,9 @@ pub struct InboxItem {
     /// The call of a [`InboxItemKind::CallVerdict`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<InboxCallVerdict>,
+    /// The note of an [`InboxItemKind::UnreviewedNote`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<InboxNote>,
     /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
     /// of the turn, bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4423,6 +4461,43 @@ pub struct WorkspaceInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub bound_clone: Option<BoundClone>,
+    /// Whether the session opted into continuous snapshots: the launch's own
+    /// decision (the one it exports to its agent as `AH_CONTINUOUS_SNAPSHOTS`),
+    /// or, for a session the REST server creates from a request, `on` when
+    /// the request names a provider in `snapshot_provider`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording",
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots
+    /// are opt-in"). The REST server's automatic per-event snapshots read
+    /// this, never `snapshot_provider`. Absent (a record written before the
+    /// key existed, or one that names neither value) means off
+    /// ([`Self::continuous_snapshots_on`]).
+    #[serde(
+        rename = "continuousSnapshots",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "ContinuousSnapshots::deserialize_lenient"
+    )]
+    pub continuous_snapshots: Option<ContinuousSnapshots>,
+    /// For an AgentHarborFS workspace, the transport its branch was made
+    /// through (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`),
+    /// provider metadata recorded beside the branch id
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). Consumers
+    /// that label the session's snapshots or report what they capture read
+    /// it. `None` for every other provider and for a record that predates
+    /// the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// For an AgentHarborFS workspace, the `ah branch` id of the branch the
+    /// agent works in: the provider metadata a launch records beside
+    /// [`Self::transport`] as the workspace record's `branchId`
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"). `ah session
+    /// show` names it on the session's `Isolated:` line. It only reads the
+    /// record back; the session's own `agentharborfsBranchId`
+    /// ([`Session::agentharborfs_branch_id`]) is a separate field and keeps
+    /// its meaning. `None` for every other provider and for a record that
+    /// predates the key.
+    #[serde(rename = "branchId", default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
 }
 
 impl WorkspaceInfo {
@@ -4433,6 +4508,62 @@ impl WorkspaceInfo {
     /// isolated run that failed to record is never shown as a confirmed
     /// in-place run.
     pub const UNRECORDED_PROVIDER: &'static str = "unrecorded";
+
+    /// Whether this record says the session opted into continuous snapshots.
+    /// A record without the key is off.
+    #[must_use]
+    pub fn continuous_snapshots_on(&self) -> bool {
+        self.continuous_snapshots == Some(ContinuousSnapshots::On)
+    }
+}
+
+/// A session's continuous-snapshot opt-in as its workspace record carries it
+/// (`continuousSnapshots`: `on` or `off`; [`WorkspaceInfo::continuous_snapshots`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ContinuousSnapshots {
+    /// The session opted in.
+    On,
+    /// The session did not opt in.
+    Off,
+}
+
+impl ContinuousSnapshots {
+    /// `On` for a launch or request that opted in, `Off` otherwise.
+    #[must_use]
+    pub fn from_opted_in(opted_in: bool) -> Self {
+        if opted_in { Self::On } else { Self::Off }
+    }
+
+    /// The recorded spelling, `on` or `off`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// Read a recorded `continuousSnapshots` without failing the record it
+    /// is part of: a value that is neither `on` nor `off` (or not a string)
+    /// reads as not recorded, which means off, rather than making the whole
+    /// workspace record unreadable.
+    fn deserialize_lenient<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(
+            value.as_ref().and_then(serde_json::Value::as_str).and_then(|text| {
+                match text.trim().to_ascii_lowercase().as_str() {
+                    "on" => Some(Self::On),
+                    "off" => Some(Self::Off),
+                    _ => None,
+                }
+            }),
+        )
+    }
 }
 
 /// A namespaced home clone bound over a session's workspace path
@@ -7665,8 +7796,8 @@ pub struct SessionAccountHandoffEvent {
     /// [`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,
     /// `associated_provider`, `effective_allowed_providers`,
     /// `effective_allowed_accounts`, `history_exposed_repositories`,
-    /// `governing_data_sources`). Stored as JSON bytes so the SSZ union stays
-    /// a flat list; the JSON surface renders the object.
+    /// `governing_data_sources`, `workspace_facts`). Stored as JSON bytes so
+    /// the SSZ union stays a flat list; the JSON surface renders the object.
     #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
     #[serde(
         serialize_with = "session_event_json::serialize_json_bytes",
@@ -9252,6 +9383,19 @@ pub fn replay_account_lineage<'a>(
 /// `SessionAccountHandoff`, with the account of any `SessionAccountSwitched`
 /// recorded after it. `None` when the events carry no handoff, as a
 /// recording written before the recording carried it does not.
+///
+/// Each handoff is folded into the ones before it with the merge the
+/// session's row applies to every write
+/// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`];
+/// `specs/Credentials-Management.md`, "History exposure, in general" and
+/// "What the record holds, and how it grows"): the exposure record never
+/// shrinks and every writer merges. So the exposed repositories and the
+/// governing data sources are unioned, the allow-lists only narrow, the
+/// workspace facts are the latest a handoff carried (one that carries none
+/// keeps them), and the account and provider are the last handoff's. A
+/// session that two writers see (the producer of its launch, and a REST
+/// store whose row holds less, such as the empty handoff) so replays to its
+/// whole exposure whichever wrote last.
 pub fn replay_account_handoff<'a>(
     events: impl IntoIterator<Item = &'a SessionEvent>,
 ) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
@@ -9262,7 +9406,13 @@ pub fn replay_account_handoff<'a>(
                 // A payload this build cannot decode is skipped rather than
                 // dropping the handoff already reconstructed.
                 if let Some(recorded) = event.account_handoff() {
-                    handoff = Some(recorded);
+                    let mut merged = recorded.policy();
+                    if let Some(earlier) = &handoff {
+                        merged.keep_exposure_of(&earlier.policy());
+                    }
+                    handoff = Some(crate::switch_os::SwitchOsAccountHandoff::from_affinity(
+                        &merged,
+                    ));
                 }
             }
             SessionEvent::SessionAccountSwitched(switched) => {
