@@ -4230,7 +4230,7 @@ pub(crate) fn history_loads_of(session_id: &str) -> u64 {
 /// request route explained could not be told apart by source alone).
 pub(crate) fn count_history_load(source: &'static str, caller: &'static str, session_id: &str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    ah_hub_metrics::hub().history_loads_total.with(&[source, caller]).inc();
+    ah_hub_metrics::hub().history_loads_total.with(&[source, caller, "", ""]).inc();
     #[cfg(test)]
     {
         *HISTORY_LOADS_BY_SESSION

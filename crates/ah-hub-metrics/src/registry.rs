@@ -278,10 +278,16 @@ impl<T: Metric> Family<T> {
         self.series.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
     }
 
+    /// The rendered label set. A label whose value is empty is left out, as
+    /// Prometheus reads a missing label as empty: a family can gain a label
+    /// that only some of its callers set.
     fn key(&self, values: &[&str]) -> String {
         let mut key = String::new();
-        for (i, (name, value)) in self.label_names.iter().zip(values).enumerate() {
-            if i > 0 {
+        for (name, value) in self.label_names.iter().zip(values) {
+            if value.is_empty() {
+                continue;
+            }
+            if !key.is_empty() {
                 key.push(',');
             }
             let _ = write!(key, "{name}=\"{}\"", escape(value));

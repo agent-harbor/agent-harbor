@@ -34,6 +34,22 @@ pub const JOB_BOUNDS: &[f64] = &[
 ];
 /// Process-table walks: 0.1 ms .. 1 s.
 pub const WALK_BOUNDS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0];
+/// How far, in producer sequence numbers, a direct session's recorded mirror
+/// lies past its stored row's anchor (HF-gap-read-from-offset).
+pub const MIRROR_SKEW_BOUNDS: &[f64] = &[
+    0.0,
+    1.0,
+    4.0,
+    16.0,
+    64.0,
+    256.0,
+    1024.0,
+    4096.0,
+    16384.0,
+    65536.0,
+    262_144.0,
+    1_048_576.0,
+];
 /// Event-stream catch-up waits and holds (HF-catch-up-queue): 10 ms .. 1 h.
 pub const CATCH_UP_BOUNDS: &[f64] = &[
     0.01, 0.1, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0,
@@ -95,6 +111,19 @@ pub struct HubMetrics {
     pub job_duration_seconds: Family<Histogram>,
     // The hot paths' known costs (HHP audit X1, X2).
     pub history_loads_total: Family<Counter>,
+    /// For every mirror a direct session's catch-up pairs with its stored
+    /// row, the largest producer number read so far minus the row's anchor
+    /// (HF-gap-read-from-offset: the look-back `W` is tuned from it).
+    pub gap_read_mirror_skew: Family<Histogram>,
+    /// Recorded events a direct session's read from zero met below one read
+    /// before them (HF-gap-read-from-offset: reads from the look-back stay
+    /// off until this stays at zero for 48 hours).
+    pub gap_read_out_of_order_total: Family<Counter>,
+    /// Direct sessions' catch-ups read from zero with a cursor while reads
+    /// from the look-back are off, by what a read from the look-back would
+    /// have done: `from_offset`, or the reason it would have fallen back
+    /// (`ambiguous_mirror`, `lookback_exceeded`).
+    pub gap_read_shadow_total: Family<Counter>,
     /// Session-events streams served from the session's stored history (the
     /// legacy path) because the session's topic could not serve them, by
     /// reason: `no_topic`, or why the topic serves from history only
@@ -414,8 +443,31 @@ impl HubMetrics {
             history_loads_total: Family::new(
                 "ah_hub_history_loads_total",
                 "Whole-history reads of a session, by source (the recording, the database) and \
-                 caller (the call site).",
-                &["source", "caller"],
+                 caller (the call site); a direct session's catch-up (topic_history_stream) also \
+                 by mode (from_offset, from_zero) and, from zero, reason.",
+                &["source", "caller", "mode", "reason"],
+                Counter::default,
+            ),
+            gap_read_mirror_skew: Family::new(
+                "ah_hub_gap_read_mirror_skew",
+                "For each recorded mirror a direct session's catch-up paired with its stored \
+                 row: the largest producer sequence number read so far minus the row's anchor.",
+                &[],
+                || Histogram::new(MIRROR_SKEW_BOUNDS),
+            ),
+            gap_read_shadow_total: Family::new(
+                "ah_hub_gap_read_shadow_total",
+                "Direct sessions' catch-ups read from zero with a cursor while reads from the \
+                 look-back are off, by what a read from the look-back would have done \
+                 (from_offset, ambiguous_mirror, lookback_exceeded).",
+                &["outcome"],
+                Counter::default,
+            ),
+            gap_read_out_of_order_total: Family::new(
+                "ah_hub_gap_read_out_of_order_total",
+                "Recorded events a direct session's catch-up read from zero met below one read \
+                 before them (the producer's order a read from the look-back assumes).",
+                &[],
                 Counter::default,
             ),
             event_stream_history_replays_total: Family::new(
@@ -886,6 +938,9 @@ impl HubMetrics {
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
             &self.history_loads_total,
+            &self.gap_read_mirror_skew,
+            &self.gap_read_out_of_order_total,
+            &self.gap_read_shadow_total,
             &self.event_stream_history_replays_total,
             &self.tenant_session_resolutions_total,
             &self.history_load_events_total,

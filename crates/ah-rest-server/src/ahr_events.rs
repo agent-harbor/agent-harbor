@@ -1872,6 +1872,83 @@ impl IndexedEventBlocks {
         })
     }
 
+    /// Open `path` at the block whose header starts at byte `offset` (one of
+    /// [`Self::block_offsets`]); the blocks before it are never read
+    /// (HF-gap-read-from-offset). A missing recording reads as empty.
+    pub(crate) fn open_at(path: &Path, offset: u64) -> Result<Self> {
+        if !path.exists() {
+            return Self::open(path);
+        }
+        let mut file = File::open(path)
+            .with_context(|| format!("Failed to open events AHR file at {}", path.display()))?;
+        file.seek(SeekFrom::Start(offset))
+            .with_context(|| format!("Failed to seek events AHR file at {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            reader: Some(AhrReader::from_reader(BufReader::new(file))),
+        })
+    }
+
+    /// The byte offset of every complete block of the recording at `path`,
+    /// in file order, from the blocks' headers alone: each header is read
+    /// and its payload seeked past, nothing is decompressed. A block still
+    /// being written (cut short) ends the list. A missing recording has none.
+    pub(crate) fn block_offsets(path: &Path) -> Result<Vec<u64>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let len = std::fs::metadata(path)
+            .with_context(|| format!("Failed to stat events AHR file at {}", path.display()))?
+            .len();
+        let mut reader = AhrReader::new(path)
+            .with_context(|| format!("Failed to open events AHR file at {}", path.display()))?;
+        let mut offsets = Vec::new();
+        let mut offset = 0;
+        while let Some(block) = reader.block_at(offset, len).with_context(|| {
+            format!(
+                "Failed to read a block header of events AHR file at {}",
+                path.display()
+            )
+        })? {
+            #[cfg(test)]
+            gap_read_counts::add(path, gap_read_counts::Kind::Header);
+            offsets.push(offset);
+            offset = block.end;
+        }
+        Ok(offsets)
+    }
+
+    /// The session events of the one block whose header starts at byte
+    /// `offset`, with their `event_idx`: a probe of the look-back search,
+    /// which decompresses this block only.
+    pub(crate) fn probe_block(path: &Path, offset: u64) -> Result<Vec<(u32, SessionEvent)>> {
+        let len = std::fs::metadata(path)
+            .with_context(|| format!("Failed to stat events AHR file at {}", path.display()))?
+            .len();
+        let mut reader = AhrReader::new(path)
+            .with_context(|| format!("Failed to open events AHR file at {}", path.display()))?;
+        let Some(block) = reader.block_at(offset, len)? else {
+            return Ok(Vec::new());
+        };
+        #[cfg(test)]
+        gap_read_counts::add(path, gap_read_counts::Kind::Probe);
+        let records = reader.read_block_records(&block).with_context(|| {
+            format!(
+                "Failed to read a block of events AHR file at {}",
+                path.display()
+            )
+        })?;
+        let mut events = Vec::new();
+        for record in records {
+            if let ah_recorder::format::Record::AgentEvent(record) = record {
+                if let Ok(event) = serde_json::from_slice::<SessionEvent>(&record.payload) {
+                    events.push((record.event_idx, event));
+                }
+            }
+        }
+        Ok(events)
+    }
+
     /// The next block's session events, or `None` at the recording's end. A
     /// block without session events reads as an empty `Vec`.
     pub(crate) fn next_block(&mut self) -> Result<Option<Vec<(u32, SessionEvent)>>> {
@@ -1888,6 +1965,8 @@ impl IndexedEventBlocks {
             self.reader = None;
             return Ok(None);
         };
+        #[cfg(test)]
+        gap_read_counts::add(&self.path, gap_read_counts::Kind::Block);
         let mut events = Vec::new();
         visit_block_session_events(&self.path, block_events, &mut |idx, event| {
             events.push((idx, event))
@@ -2684,6 +2763,72 @@ pub(crate) mod session_info_decodes {
             hook();
         }
     }
+}
+
+/// What tests observe of a direct session's catch-up reads, per recording
+/// (HF-gap-read-from-offset): the blocks [`IndexedEventBlocks::next_block`]
+/// read, the headers [`IndexedEventBlocks::block_offsets`] read, and the
+/// blocks [`IndexedEventBlocks::probe_block`] decompressed.
+#[cfg(test)]
+pub(crate) mod gap_read_counts {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum Kind {
+        Block,
+        Header,
+        Probe,
+    }
+
+    static COUNTS: LazyLock<Mutex<HashMap<(PathBuf, Kind), usize>>> =
+        LazyLock::new(Default::default);
+
+    pub(crate) fn add(path: &Path, kind: Kind) {
+        *COUNTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry((path.to_path_buf(), kind))
+            .or_default() += 1;
+    }
+
+    /// How many of `kind` the recording at `path` had read.
+    pub(crate) fn count(path: &Path, kind: Kind) -> usize {
+        COUNTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(path.to_path_buf(), kind))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Write `blocks` of session events as a recording at `path`, each inner
+/// `Vec` one AHR block (tests of the look-back search, which need the block
+/// boundaries known).
+#[cfg(test)]
+pub(crate) fn record_blocks(
+    path: &Path,
+    blocks: impl IntoIterator<Item = Vec<(u32, SessionEvent)>>,
+) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("recording dir");
+    }
+    // Blocks end where the test says only: no size or time flush between.
+    let config = WriterConfig::default()
+        .with_max_block_size(64 << 20)
+        .with_max_block_time(std::time::Duration::from_secs(3600));
+    let mut writer = AhrWriter::create(path, config).expect("a recording");
+    for block in blocks {
+        for (event_idx, event) in block {
+            writer
+                .append_record(session_event_to_record(&event, event_idx, "record-blocks"))
+                .expect("a record");
+        }
+        writer.flush_current_block().expect("a block");
+    }
+    writer.finalize().expect("finalized");
 }
 
 /// Whether an agent-event record is one [`visit_session_info_events`] decodes.

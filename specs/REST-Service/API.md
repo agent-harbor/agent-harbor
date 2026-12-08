@@ -4214,9 +4214,82 @@ by the request so a replay refreshes the same entry rather than adding one.
       2.7–10 million events, 35–54 minutes a stream. Its id was past the
       persisted upload mark, and the catch-up turned "ahead" into "from the
       start".
-    - Resuming after an id still decodes the recording's blocks before it
-      (it no longer encodes or sends them). Seeking to the block that holds
-      the id is a later change.
+    - Resuming after an id reads from a look-back before it, not from the
+      recording's start (HF-gap-read-from-offset, below).
+
+    **A direct session's catch-up reads from its cursor, not from the
+    start (HF-gap-read-from-offset).** For a cursor `C = (c, k)` it reads
+    from a look-back `L = c - W`, where `W` is 65,536 producer sequence
+    numbers. It sends exactly what a read from zero sends, or it reads from
+    zero.
+    - Stored rows (the hub's own events, each anchored at the producer
+      number it follows) are scanned once, and each payload is parsed once.
+      A row anchored at `L` or later is kept, to send or to drop its mirror.
+      An older row is kept only as its mirror key, and is taken to be
+      mirrored before `L` already.
+    - The recording is read from the first block that can hold an event at
+      `L` or later, with one block of margin. That block is found by
+      reading every block's header (no decompression) and bisecting by
+      probe decodes: at most `ceil(log2(blocks)) + 1`, plus one decode for
+      each block a probe meets that holds only the hub's mirrors. Those are
+      numbered by the hub's count, not the producer's, so they say nothing
+      of the position. Earlier blocks are never decompressed.
+    - The events after `C` are exactly those a read from the start sends.
+      When the read cannot prove that, it reads from the start instead. A
+      recorded event that matches an older row's key and no kept row's (a
+      mirror more than `W` after its anchor, or a genuine repeat of an old
+      row) counts as `reason="lookback_exceeded"`. It is logged at WARN
+      under `ah_hub_perf` (`event = "gap_read_lookback_exceeded"`), at most
+      once a session per 10 minutes. Probes that do not rise in the
+      producer's order count as `reason="non_monotonic"`. The events already
+      sent stay sent; the read from the start resumes after the last of
+      them.
+    - A row anchored just below `L` whose mirror lies in the blocks read
+      also makes the read start over from zero (`lookback_exceeded`): exact,
+      but slower. A direct session stores few rows of its own, so this is
+      rare.
+    - Each catch-up counts once under `ah_hub_history_loads_total` with
+      `caller="topic_history_stream"` and its `mode`: `from_offset`, or
+      `from_zero` with a `reason`. The reasons are `disabled`, `no_cursor`,
+      `cursor_before_lookback` (`c <= W`), `no_index` (the block headers
+      cannot be read), `lookback_exceeded`, `ambiguous_mirror` and
+      `non_monotonic`.
+    - `ah_hub_gap_read_mirror_skew` observes every mirror paired in either
+      mode: the largest producer number read so far minus its row's anchor.
+      `W` is to be tuned from it.
+    - A kept row's mirror paired at an id past `C` also makes the read
+      start over from zero (`reason="ambiguous_mirror"`). An upload before
+      `L`, which is not read, may share that row's content. A read from zero
+      would then pair the upload with the row and send the mirror at its id.
+      Only such a mirror can differ, so the read stops only for it. Mirrors
+      carry the hub's own count, which is rarely past `C`.
+    - The search assumes the producer's order: an upload in the skipped
+      blocks numbered past `C` would not be read. No cheap check proves
+      that, so reads from the look-back are **off by default**
+      (`reason="disabled"`), and on only where `AH_HUB_GAP_READ_FROM_OFFSET=1`.
+      The hub's NixOS module sets it from
+      `services.agent-harbor.fleet-hub.gapReadFromOffset` (default `false`),
+      so turning it on is a reviewed infra change that can be rolled back.
+      Reads from zero count every recorded event below one read before it
+      in `ah_hub_gap_read_out_of_order_total`.
+    - **The rule to turn it on.** Both must hold on production over 48
+      hours, which cover several restart waves:
+      - `ah_hub_gap_read_out_of_order_total` stays at 0;
+      - the fallbacks a read from the look-back would make stay under about
+        10% of its opens: `ambiguous_mirror` plus `lookback_exceeded`. While
+        it is off, each read from zero with a cursor past `W` works out what
+        a read from the look-back would have done and counts it once in
+        `ah_hub_gap_read_shadow_total{outcome}` (`from_offset`,
+        `ambiguous_mirror`, `lookback_exceeded`). It counts a kept row paired
+        before `L` as `ambiguous_mirror` (an upload the read would not see
+        took its count), which errs high. It takes a mirror read from `L` on
+        as one in the blocks read, so it can miss a fallback the margin
+        block would cause. Once on, each open and each fallback
+        counts per reason in `ah_hub_history_loads_total`. Above the 10%,
+        `W` is tuned again before turning it on.
+    - Why: on production (2026-12-06), three catch-ups of 7.8-12.2 million
+      events each held a permit for 32-50 minutes. On hff23+24, the memory
+      climb to the floor was these reads from zero.
 
     **One failed history read ends that stream only (hff26).** A history page
     that cannot be read (an I/O error, a refused read) ends the stream after

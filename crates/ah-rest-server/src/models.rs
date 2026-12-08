@@ -233,10 +233,49 @@ pub(crate) fn with_stream_anchor(payload: String, anchor: u64) -> String {
 /// The stream anchor a stored payload keeps, if any (read by the history
 /// reader of a producer-numbered session, `handlers::topic_event_stream`).
 pub(crate) fn stream_anchor_of(payload: &str) -> Option<u64> {
+    #[cfg(test)]
+    STORED_PAYLOAD_PARSES.with(|parses| parses.set(parses.get() + 1));
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()?
         .get(STREAM_ANCHOR_KEY)?
         .as_u64()
+}
+
+/// A stored payload's event and stream anchor (0 when it has none), from one
+/// JSON parse (HF-gap-read-from-offset; before, the payload was parsed a
+/// second time, into a `serde_json::Value`, for [`stream_anchor_of`]).
+/// [`with_stream_anchor`] writes the anchor as the object's first key, so it
+/// is read from the payload's prefix; a payload that names the key elsewhere
+/// (none that the hub writes) falls back to [`stream_anchor_of`].
+pub(crate) fn parse_stored_row(payload: &str) -> Option<(u64, SessionEvent)> {
+    #[cfg(test)]
+    STORED_PAYLOAD_PARSES.with(|parses| parses.set(parses.get() + 1));
+    let event = serde_json::from_str::<SessionEvent>(payload).ok()?;
+    let anchor = match stream_anchor_prefix(payload) {
+        Some(anchor) => anchor,
+        None if payload.contains(STREAM_ANCHOR_KEY) => stream_anchor_of(payload).unwrap_or(0),
+        None => 0,
+    };
+    Some((anchor, event))
+}
+
+/// The anchor [`with_stream_anchor`] wrote at the start of `payload`.
+fn stream_anchor_prefix(payload: &str) -> Option<u64> {
+    let rest = payload.strip_prefix('{')?.strip_prefix('"')?.strip_prefix(STREAM_ANCHOR_KEY)?;
+    let rest = rest.strip_prefix("\":")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    match rest.as_bytes().get(digits) {
+        Some(b',' | b'}') if digits > 0 => rest[..digits].parse().ok(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The JSON parses of stored payloads on this thread, by
+    /// [`parse_stored_row`] and [`stream_anchor_of`] (tests: one per row read).
+    pub(crate) static STORED_PAYLOAD_PARSES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// The JSON length of `event`, the size it is accounted for in a topic's

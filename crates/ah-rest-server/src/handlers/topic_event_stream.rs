@@ -370,11 +370,24 @@ fn state_history(state: &AppState) -> HistoryReader {
                 // HF-sse-producer: a producer-numbered gap is streamed a block
                 // at a time, never read whole.
                 if held.is_none() && numbering == Numbering::Producer {
-                    let hold = match HeldCatchUp::take_or_defer(&session_id).await? {
+                    let mut hold = match HeldCatchUp::take_or_defer(&session_id).await? {
                         Hold::Held(hold) => hold,
                         Hold::Deferred => return Some(HistoryPage::deferred()),
                     };
-                    let stream = ProducerStream::open(&state, &session_id).await;
+                    // HF-gap-read-from-offset: from the look-back before the
+                    // gap's cursor, not from the session's start.
+                    let Some(stream) = ProducerStream::open(
+                        &state,
+                        &session_id,
+                        range.after,
+                        gap_lookback(&session_id),
+                        gap_read_from_offset_enabled(&session_id),
+                    )
+                    .await
+                    else {
+                        hold.reason = "error";
+                        return None;
+                    };
                     *held = Some(GapPaging::Producer {
                         stream: Some(Box::new(stream)),
                         hold,
@@ -396,11 +409,48 @@ fn state_history(state: &AppState) -> HistoryReader {
                         return None;
                     };
                     taken.elapsed += started.elapsed();
+                    // HF-gap-read-from-offset: a read from the look-back that
+                    // cannot prove the rest equal to a read from zero stops;
+                    // the gap is read from zero, after what was passed.
+                    let (taken, page) = match taken.fallback() {
+                        None => (taken, page),
+                        Some((reason, skew)) => {
+                            if reason == FromZeroReason::LookbackExceeded {
+                                warn_lookback_exceeded(
+                                    &session_id,
+                                    skew,
+                                    gap_lookback(&session_id),
+                                    taken.first_after,
+                                );
+                            }
+                            let Some(fresh) =
+                                ProducerStream::reopen_from_zero(&state, &session_id, reason).await
+                            else {
+                                hold.reason = "error";
+                                *held = None;
+                                return None;
+                            };
+                            let Some(continued) = on_blocking_pool(async move {
+                                continue_from_zero(&taken, fresh, range, page)
+                            })
+                            .await
+                            else {
+                                hold.reason = "error";
+                                *held = None;
+                                return None;
+                            };
+                            let (continued, page) = continued;
+                            (Box::new(continued), page)
+                        }
+                    };
                     hold.served(page.events.len());
                     if page.more {
                         *stream = Some(taken);
                     } else {
                         hold.reason = "done";
+                        if let Some(outcome) = taken.shadow_outcome() {
+                            ah_hub_metrics::hub().gap_read_shadow_total.with(&[outcome]).inc();
+                        }
                         note_large_history(
                             &session_id,
                             "topic_history_stream",
@@ -410,6 +460,15 @@ fn state_history(state: &AppState) -> HistoryReader {
                             std::time::Instant::now() - taken.elapsed,
                         );
                         if taken.out_of_order > 0 {
+                            // HF-gap-read-from-offset: a read from the look-back
+                            // assumes the producer's order; reads from zero
+                            // measure how often it does not hold.
+                            if matches!(taken.mode, GapReadMode::FromZero(_)) {
+                                ah_hub_metrics::hub()
+                                    .gap_read_out_of_order_total
+                                    .with(&[])
+                                    .add(u64::try_from(taken.out_of_order).unwrap_or(u64::MAX));
+                            }
                             // The merge's documented limit, seen in production.
                             tracing::warn!(
                                 target: ah_hub_metrics::PERF_TARGET,
@@ -555,12 +614,37 @@ pub(crate) static MOST_STREAM_BUFFERED: std::sync::atomic::AtomicUsize =
 /// past its id would not get; the whole read placed it by its id.
 pub(crate) struct ProducerStream {
     rows: VecDeque<(EventId, SessionEvent)>,
-    mirrored: std::collections::HashMap<u64, usize>,
+    /// The anchors of the kept rows not yet paired with a mirror, by mirror
+    /// key, lowest first: a key's count is its anchors' number.
+    mirrored: std::collections::HashMap<u64, VecDeque<u64>>,
+    /// The mirror keys of the rows anchored before the look-back, taken to
+    /// be mirrored before it already (HF-gap-read-from-offset): keys only,
+    /// never events.
+    settled: HashSet<u64>,
     blocks: Option<crate::ahr_events::IndexedEventBlocks>,
     recorded: VecDeque<(EventId, SessionEvent)>,
     last_recorded: Option<EventId>,
     last_out: Option<EventId>,
     ahead: Option<(EventId, SessionEvent)>,
+    /// The largest producer number read so far (a mirror's position).
+    position: u64,
+    /// The look-back's first producer number (`c - W`; 0 from zero).
+    lookback_start: u64,
+    /// The cursor of a read from the look-back.
+    cursor: Option<EventId>,
+    /// A read from zero with reads from the look-back off: the cursor and
+    /// look-back a read from the look-back would have had, and what it
+    /// would have done ([`Self::shadow_outcome`]).
+    shadow: Option<(EventId, u64)>,
+    shadowed: Option<FromZeroReason>,
+    /// The read cannot prove the rest equal to a read from zero and stops,
+    /// for a read from zero to take over ([`Self::fallback`]): why, and the
+    /// skew's lower bound for `lookback_exceeded`.
+    stopped: Option<(FromZeroReason, u64)>,
+    /// How this stream reads its history.
+    pub(crate) mode: GapReadMode,
+    /// The last id passed into a page.
+    last_passed: Option<EventId>,
     /// Events passed into pages so far.
     pub(crate) streamed: usize,
     /// Time spent reading, over the pages.
@@ -571,18 +655,302 @@ pub(crate) struct ProducerStream {
     pub(crate) out_of_order: usize,
 }
 
-impl ProducerStream {
-    /// The stream of `session_id`: its stored rows (one read, as
-    /// [`producer_history`]'s) and its recording, opened, not read.
-    async fn open(state: &AppState, session_id: &str) -> Self {
-        // Exported like every history read, under its own read (0.6.18
-        // HF-catch-up-bound): it reads every stored row of the session, a
-        // page at a time. It is not a whole load (it holds a page, not the
-        // history), so the whole-load count (`history_loads_of`) leaves it out.
+/// The look-back of a direct session's catch-up from a cursor `c`, in
+/// producer sequence numbers: rows anchored at `c - W` or later are kept and
+/// the recording is read from the block that can hold `c - W`
+/// (HF-gap-read-from-offset). The cap; to be tuned from
+/// `ah_hub_gap_read_mirror_skew`.
+pub(crate) const GAP_LOOKBACK: u64 = 65_536;
+
+/// The look-back of `session_id`'s catch-ups: [`GAP_LOOKBACK`], or in tests
+/// the one [`GAP_LOOKBACK_FOR`] sets for it.
+fn gap_lookback(session_id: &str) -> u64 {
+    #[cfg(test)]
+    if let Some(lookback) = GAP_LOOKBACK_FOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(session_id)
+    {
+        return *lookback;
+    }
+    #[cfg(not(test))]
+    let _ = session_id;
+    GAP_LOOKBACK
+}
+
+/// Whether `session_id`'s catch-ups read from the look-back: only where
+/// `AH_HUB_GAP_READ_FROM_OFFSET=1` (off by default, HF-gap-read-from-offset:
+/// enabled after `ah_hub_gap_read_out_of_order_total` stays at zero on
+/// production for 48 hours; the hub's NixOS module sets it from
+/// `services.agent-harbor.fleet-hub.gapReadFromOffset`); in tests, for a
+/// session given a look-back in
+/// [`GAP_LOOKBACK_FOR`].
+fn gap_read_from_offset_enabled(session_id: &str) -> bool {
+    #[cfg(test)]
+    if GAP_LOOKBACK_FOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(session_id)
+    {
+        return true;
+    }
+    #[cfg(not(test))]
+    let _ = session_id;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AH_HUB_GAP_READ_FROM_OFFSET").is_ok_and(|value| value == "1")
+    })
+}
+
+/// Tests: a session's look-back, in place of [`GAP_LOOKBACK`].
+#[cfg(test)]
+pub(crate) static GAP_LOOKBACK_FOR: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How a direct session's catch-up reads its history
+/// (`ah_hub_history_loads_total{caller="topic_history_stream", mode, reason}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GapReadMode {
+    /// From the look-back before the cursor.
+    FromOffset,
+    /// From the recording's first block, and why.
+    FromZero(FromZeroReason),
+}
+
+/// Why a direct session's catch-up reads from zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FromZeroReason {
+    /// The follower named no id.
+    NoCursor,
+    /// The id is within the look-back of the start (`c <= W`).
+    CursorBeforeLookback,
+    /// The recording's block headers could not be read.
+    NoIndex,
+    /// A recorded event matched a row anchored before the look-back.
+    LookbackExceeded,
+    /// The search's probes did not rise in the producer's order.
+    NonMonotonic,
+    /// A kept row's mirror was paired at an id past the cursor: an upload
+    /// before the look-back, not read, may have taken that row's count, and
+    /// a read from zero would then send the mirror.
+    AmbiguousMirror,
+    /// Reads from the look-back are off (`AH_HUB_GAP_READ_FROM_OFFSET`).
+    Disabled,
+}
+
+impl GapReadMode {
+    /// The mode's `(mode, reason)` labels.
+    pub(crate) fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::FromOffset => ("from_offset", ""),
+            Self::FromZero(reason) => (
+                "from_zero",
+                match reason {
+                    FromZeroReason::NoCursor => "no_cursor",
+                    FromZeroReason::CursorBeforeLookback => "cursor_before_lookback",
+                    FromZeroReason::NoIndex => "no_index",
+                    FromZeroReason::LookbackExceeded => "lookback_exceeded",
+                    FromZeroReason::NonMonotonic => "non_monotonic",
+                    FromZeroReason::AmbiguousMirror => "ambiguous_mirror",
+                    FromZeroReason::Disabled => "disabled",
+                },
+            ),
+        }
+    }
+
+    /// Count one catch-up read in this mode.
+    fn count(self, session_id: &str) {
+        let (mode, reason) = self.labels();
         ah_hub_metrics::hub()
             .history_loads_total
-            .with(&["session_events", "topic_history_stream"])
+            .with(&["session_events", "topic_history_stream", mode, reason])
             .inc();
+        #[cfg(test)]
+        GAP_READ_MODES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default()
+            .push(self);
+        #[cfg(not(test))]
+        let _ = session_id;
+    }
+}
+
+/// Each session's catch-up reads, by mode, in order (tests).
+#[cfg(test)]
+pub(crate) static GAP_READ_MODES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<GapReadMode>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Where the look-back search says to start reading a recording.
+#[derive(Debug, PartialEq, Eq)]
+enum LookbackStart {
+    /// At the block `index` (of the header scan's list); `position` is the
+    /// largest producer number the probes saw before it.
+    Block { index: usize, position: u64 },
+    /// The probes did not rise in the producer's order.
+    NonMonotonic,
+}
+
+/// The largest `event_idx` among `events` that is not a stored row's
+/// mirror (`row_keys`): the hub numbers its mirrors by its own count, so they
+/// say nothing of the producer's position. `None`: the block holds only
+/// mirrors.
+fn producer_position(events: &[(u32, SessionEvent)], row_keys: &HashSet<u64>) -> Option<u64> {
+    events
+        .iter()
+        .filter(|(_, event)| !row_keys.contains(&mirror_key(event)))
+        .map(|(event_idx, _)| u64::from(*event_idx))
+        .max()
+}
+
+/// The block of the recording at `path` (whose blocks start at `offsets`)
+/// to read from for a look-back starting at producer number `lookback`:
+/// the first block whose producer position is `lookback` or more, found by
+/// bisection, one block before it (margin). A probe that meets a block of
+/// mirrors only decodes the next one, up to the bisection's bound. The
+/// probes' positions must rise with their blocks.
+fn find_lookback_block(
+    path: &std::path::Path,
+    offsets: &[u64],
+    lookback: u64,
+    row_keys: &HashSet<u64>,
+) -> anyhow::Result<LookbackStart> {
+    let (mut lo, mut hi) = (0, offsets.len());
+    let mut probes: Vec<(usize, u64)> = Vec::new();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut probed = None;
+        let mut index = mid;
+        while index < hi {
+            let events = crate::ahr_events::IndexedEventBlocks::probe_block(path, offsets[index])?;
+            if let Some(position) = producer_position(&events, row_keys) {
+                probed = Some(position);
+                break;
+            }
+            index += 1;
+        }
+        match probed {
+            None => hi = mid,
+            Some(position) => {
+                probes.push((index, position));
+                if position < lookback {
+                    lo = index + 1;
+                } else {
+                    hi = index;
+                }
+            }
+        }
+    }
+    probes.sort_unstable();
+    if probes.windows(2).any(|pair| pair[1].1 < pair[0].1) {
+        return Ok(LookbackStart::NonMonotonic);
+    }
+    let index = lo.saturating_sub(1).min(offsets.len().saturating_sub(1));
+    let position = probes
+        .iter()
+        .filter(|(probed, _)| *probed < index)
+        .map(|(_, position)| *position)
+        .max()
+        .unwrap_or(0);
+    Ok(LookbackStart::Block { index, position })
+}
+
+/// The WARN of a catch-up whose look-back was exceeded: at most once a
+/// session per [`LOOKBACK_WARN_EVERY`].
+static LOOKBACK_WARNED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How often a session's exceeded look-back is logged at most.
+const LOOKBACK_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Log a session's exceeded look-back, unless it was within
+/// [`LOOKBACK_WARN_EVERY`]. Returns whether it was logged.
+fn warn_lookback_exceeded(
+    session_id: &str,
+    skew: u64,
+    lookback: u64,
+    cursor: Option<EventId>,
+) -> bool {
+    let now = std::time::Instant::now();
+    {
+        let mut warned = LOOKBACK_WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned
+            .get(session_id)
+            .is_some_and(|last| now.duration_since(*last) < LOOKBACK_WARN_EVERY)
+        {
+            return false;
+        }
+        if warned.len() >= 4_096 {
+            warned.retain(|_, last| now.duration_since(*last) < LOOKBACK_WARN_EVERY);
+        }
+        warned.insert(session_id.to_string(), now);
+    }
+    tracing::warn!(
+        target: ah_hub_metrics::PERF_TARGET,
+        event = "gap_read_lookback_exceeded",
+        session_id,
+        skew,
+        lookback,
+        cursor = ?cursor,
+        "a direct session's catch-up met a mirror past its look-back; it reads this gap from \
+         zero (HF-gap-read-from-offset)"
+    );
+    true
+}
+
+impl ProducerStream {
+    /// The stream of `session_id` for a follower after `after`: its stored
+    /// rows (one read) and its recording, read from the look-back
+    /// `lookback` before the cursor (from zero without one), counted by
+    /// mode. Read on the blocking pool (the search reads every block
+    /// header); `None` when that pool did not run it.
+    pub(crate) async fn open(
+        state: &AppState,
+        session_id: &str,
+        after: Option<EventId>,
+        lookback: u64,
+        from_offset: bool,
+    ) -> Option<Self> {
+        let mut stream =
+            Self::read(state, session_id, after.filter(|_| from_offset), lookback).await?;
+        if !from_offset {
+            stream.mode = GapReadMode::FromZero(FromZeroReason::Disabled);
+            if let Some(after) = after {
+                stream.shadow(after, lookback);
+            }
+        }
+        // Exported like every history read, under its own read (0.6.18
+        // HF-catch-up-bound), by mode (HF-gap-read-from-offset). It is not a
+        // whole load (it holds a page, not the history), so the whole-load
+        // count (`history_loads_of`) leaves it out.
+        stream.mode.count(session_id);
+        Some(stream)
+    }
+
+    /// The stream of `session_id` from zero, after a read from its
+    /// look-back stopped for `reason`, counted as such.
+    pub(crate) async fn reopen_from_zero(
+        state: &AppState,
+        session_id: &str,
+        reason: FromZeroReason,
+    ) -> Option<Self> {
+        let mut stream = Self::read(state, session_id, None, GAP_LOOKBACK).await?;
+        stream.mode = GapReadMode::FromZero(reason);
+        stream.mode.count(session_id);
+        Some(stream)
+    }
+
+    /// [`Self::open`], uncounted.
+    async fn read(
+        state: &AppState,
+        session_id: &str,
+        after: Option<EventId>,
+        lookback: u64,
+    ) -> Option<Self> {
         let rows = match ah_local_db::SessionEventStore::new(state.db.pool())
             .read_after(session_id, 0)
             .await
@@ -600,45 +968,118 @@ impl ProducerStream {
             }
         };
         let path = super::sessions::session_ahr_events_path(state, session_id).await;
-        Self::new(rows, path.as_deref())
+        on_blocking_pool(async move { Self::new_from(rows, path.as_deref(), after, lookback) })
+            .await
     }
 
     /// The stream of the stored `rows` (`seq`, payload) and the recording at
-    /// `path`, with [`assemble_producer_history`]'s ids and mirror rule.
+    /// `path`, from zero, with [`assemble_producer_history`]'s ids and
+    /// mirror rule.
+    #[cfg(test)]
     pub(crate) fn new(rows: Vec<(u64, String)>, path: Option<&std::path::Path>) -> Self {
-        let mut mirrored = std::collections::HashMap::new();
-        let mut stored = Vec::with_capacity(rows.len());
+        Self::new_from(rows, path, None, GAP_LOOKBACK)
+    }
+
+    /// [`Self::new`] for a follower after `after`, read from the look-back
+    /// `lookback` before it when it can be (HF-gap-read-from-offset): the
+    /// rows anchored at `c - lookback` or later are kept, the older ones
+    /// only as mirror keys, and the recording is read from the block the
+    /// search finds. Each row's payload is parsed once.
+    pub(crate) fn new_from(
+        rows: Vec<(u64, String)>,
+        path: Option<&std::path::Path>,
+        after: Option<EventId>,
+        lookback: u64,
+    ) -> Self {
+        let mut parsed = Vec::with_capacity(rows.len());
         for (seq, payload) in rows {
-            let Ok(event) = serde_json::from_str::<SessionEvent>(&payload) else {
+            let Some((anchor, event)) = crate::models::parse_stored_row(&payload) else {
                 continue;
             };
-            let anchor = crate::models::stream_anchor_of(&payload).unwrap_or(0);
-            *mirrored.entry(mirror_key(&event)).or_default() += 1;
-            stored.push((
+            parsed.push((
                 EventId::new(anchor, u32::try_from(seq).unwrap_or(u32::MAX)),
+                mirror_key(&event),
                 event,
             ));
         }
         // Stable: rows sharing an id keep their order, as the whole read's.
-        stored.sort_by_key(|(id, _)| *id);
-        let blocks =
-            path.and_then(
-                |path| match crate::ahr_events::IndexedEventBlocks::open(path) {
-                    Ok(blocks) => Some(blocks),
+        parsed.sort_by_key(|(id, _, _)| *id);
+
+        let mut mode = match after {
+            None => GapReadMode::FromZero(FromZeroReason::NoCursor),
+            Some(cursor) if cursor.seq <= lookback => {
+                GapReadMode::FromZero(FromZeroReason::CursorBeforeLookback)
+            }
+            Some(_) => GapReadMode::FromOffset,
+        };
+        let lookback_start = after.map_or(0, |cursor| cursor.seq.saturating_sub(lookback));
+        let mut start = None;
+        if let (GapReadMode::FromOffset, Some(path)) = (mode, path) {
+            let row_keys: HashSet<u64> = parsed.iter().map(|(_, key, _)| *key).collect();
+            match crate::ahr_events::IndexedEventBlocks::block_offsets(path) {
+                Err(error) => {
+                    tracing::warn!("reading a direct session's block headers: {error:#}");
+                    mode = GapReadMode::FromZero(FromZeroReason::NoIndex);
+                }
+                Ok(offsets) if offsets.is_empty() => {}
+                Ok(offsets) => match find_lookback_block(path, &offsets, lookback_start, &row_keys)
+                {
                     Err(error) => {
-                        tracing::warn!("opening a direct session's recording: {error:#}");
-                        None
+                        tracing::warn!("searching a direct session's recording: {error:#}");
+                        mode = GapReadMode::FromZero(FromZeroReason::NoIndex);
+                    }
+                    Ok(LookbackStart::NonMonotonic) => {
+                        mode = GapReadMode::FromZero(FromZeroReason::NonMonotonic);
+                    }
+                    Ok(LookbackStart::Block { index, position }) => {
+                        start = Some((offsets[index], position));
                     }
                 },
-            );
+            }
+        }
+        let from_offset = mode == GapReadMode::FromOffset;
+
+        let mut mirrored: std::collections::HashMap<u64, VecDeque<u64>> =
+            std::collections::HashMap::new();
+        let mut settled = HashSet::new();
+        let mut stored = VecDeque::with_capacity(parsed.len());
+        for (id, key, event) in parsed {
+            if from_offset && id.seq < lookback_start {
+                settled.insert(key);
+                continue;
+            }
+            mirrored.entry(key).or_default().push_back(id.seq);
+            stored.push_back((id, event));
+        }
+        let opened = path.map(|path| match start {
+            Some((offset, _)) => crate::ahr_events::IndexedEventBlocks::open_at(path, offset),
+            None => crate::ahr_events::IndexedEventBlocks::open(path),
+        });
+        let blocks = match opened {
+            Some(Ok(blocks)) => Some(blocks),
+            Some(Err(error)) => {
+                tracing::warn!("opening a direct session's recording: {error:#}");
+                None
+            }
+            None => None,
+        };
         Self {
-            rows: stored.into(),
+            rows: stored,
             mirrored,
+            settled,
             blocks,
             recorded: VecDeque::new(),
             last_recorded: None,
             last_out: None,
             ahead: None,
+            position: start.map_or(0, |(_, position)| position),
+            lookback_start: if from_offset { lookback_start } else { 0 },
+            cursor: after.filter(|_| from_offset),
+            shadow: None,
+            shadowed: None,
+            stopped: None,
+            mode,
+            last_passed: None,
             streamed: 0,
             elapsed: std::time::Duration::ZERO,
             first_after: None,
@@ -646,26 +1087,121 @@ impl ProducerStream {
         }
     }
 
+    /// Why a read from the look-back stopped, and for `lookback_exceeded`
+    /// the skew's lower bound: the gap is then read from zero, after
+    /// [`Self::last_passed`].
+    pub(crate) fn fallback(&self) -> Option<(FromZeroReason, u64)> {
+        self.stopped
+    }
+
+    /// Measure, in this read from zero, what a read from the look-back
+    /// `lookback` before `after` would have done (reads from the look-back
+    /// off): `ah_hub_gap_read_shadow_total{outcome}` at the read's end.
+    pub(crate) fn shadow(&mut self, after: EventId, lookback: u64) {
+        if after.seq > lookback {
+            self.shadow = Some((after, after.seq - lookback));
+        }
+    }
+
+    /// What a read from the look-back would have done: `None` when no
+    /// shadow was asked; else the reason it would have fallen back, or
+    /// `from_offset`.
+    pub(crate) fn shadow_outcome(&self) -> Option<&'static str> {
+        self.shadow.map(|_| {
+            self.shadowed.map_or("from_offset", |reason| {
+                GapReadMode::FromZero(reason).labels().1
+            })
+        })
+    }
+
+    /// Stop reading: the rest is read from zero ([`Self::fallback`]).
+    fn stop(&mut self, reason: FromZeroReason, skew: u64) {
+        self.stopped = Some((reason, skew));
+        self.blocks = None;
+        self.recorded.clear();
+    }
+
+    /// The last id passed into a page.
+    pub(crate) fn last_passed(&self) -> Option<EventId> {
+        self.last_passed
+    }
+
+    /// The rows kept as events, and the settled keys (tests: the bounds).
+    #[cfg(test)]
+    pub(crate) fn held_rows(&self) -> (usize, usize) {
+        (self.rows.len(), self.settled.len())
+    }
+
     /// Read blocks until one holds an event to pass, or the recording ends.
     fn refill(&mut self) {
-        while self.recorded.is_empty() {
+        while self.recorded.is_empty() && self.stopped.is_none() {
             let Some(blocks) = self.blocks.as_mut() else {
                 return;
             };
             match blocks.next_block() {
                 Ok(Some(events)) => {
                     for (event_idx, event) in events {
-                        if let Some(count) = self.mirrored.get_mut(&mirror_key(&event)) {
-                            if *count > 0 {
-                                *count -= 1;
-                                continue;
+                        let key = mirror_key(&event);
+                        if let Some(anchor) =
+                            self.mirrored.get_mut(&key).and_then(VecDeque::pop_front)
+                        {
+                            // A kept row's count taken at an id past the
+                            // cursor: an upload before the look-back (not
+                            // read) with the row's content may have taken it
+                            // in a read from zero, which then sends this
+                            // event here. Only such an event can differ, so
+                            // the read stops only for it.
+                            if self
+                                .cursor
+                                .is_some_and(|cursor| EventId::from(u64::from(event_idx)) > cursor)
+                            {
+                                self.stop(FromZeroReason::AmbiguousMirror, 0);
+                                return;
                             }
+                            ah_hub_metrics::hub()
+                                .gap_read_mirror_skew
+                                .with(&[])
+                                .observe(self.position.saturating_sub(anchor) as f64);
+                            // The shadow of a read from the look-back. A kept
+                            // row (anchored from the look-back on) paired
+                            // before the look-back was paired by an upload
+                            // that read never sees, or paired past the cursor:
+                            // either stops it (`ambiguous_mirror`). An older
+                            // row's mirror read from the look-back on is a
+                            // settled key and stops it (`lookback_exceeded`).
+                            if let (Some((cursor, lookback_start)), None) =
+                                (self.shadow, self.shadowed)
+                            {
+                                if anchor >= lookback_start
+                                    && (self.position < lookback_start
+                                        || EventId::from(u64::from(event_idx)) > cursor)
+                                {
+                                    self.shadowed = Some(FromZeroReason::AmbiguousMirror);
+                                } else if anchor < lookback_start && self.position >= lookback_start
+                                {
+                                    self.shadowed = Some(FromZeroReason::LookbackExceeded);
+                                }
+                            }
+                            continue;
+                        }
+                        if self.settled.contains(&key) {
+                            // A row anchored before the look-back: its mirror
+                            // (past the look-back), or a genuine repeat of
+                            // it. Either way the read cannot prove the rest.
+                            let skew = self.position.saturating_sub(self.lookback_start) + 1;
+                            ah_hub_metrics::hub()
+                                .gap_read_mirror_skew
+                                .with(&[])
+                                .observe(skew as f64);
+                            self.stop(FromZeroReason::LookbackExceeded, skew);
+                            return;
                         }
                         let id = EventId::from(u64::from(event_idx));
                         if self.last_recorded.is_some_and(|last| id < last) {
                             self.out_of_order += 1;
                         }
                         self.last_recorded = Some(id);
+                        self.position = self.position.max(u64::from(event_idx));
                         self.recorded.push_back((id, event));
                     }
                 }
@@ -682,6 +1218,9 @@ impl ProducerStream {
     fn pop(&mut self) -> Option<(EventId, SessionEvent)> {
         loop {
             self.refill();
+            if self.stopped.is_some() {
+                return None;
+            }
             let take_row = match (self.rows.front(), self.recorded.front()) {
                 (Some(row), Some(recorded)) => row.0 <= recorded.0,
                 (Some(_), None) => true,
@@ -709,7 +1248,9 @@ impl ProducerStream {
     }
 
     /// The page `range` of the history, as [`page_of`] cuts it from the
-    /// whole; the events before it are passed over, unkept.
+    /// whole; the events before it are passed over, unkept. A read whose
+    /// look-back stopped ends its page there, with `more` set
+    /// ([`Self::fallback`]).
     pub(crate) fn page(&mut self, range: HistoryRange) -> HistoryPage {
         if self.streamed == 0 && self.first_after.is_none() {
             self.first_after = range.after;
@@ -729,6 +1270,7 @@ impl ProducerStream {
             }
             if let Some(item) = self.ahead.take() {
                 self.streamed += 1;
+                self.last_passed = Some(item.0);
                 page.events.push(item);
             }
             #[cfg(test)]
@@ -737,9 +1279,42 @@ impl ProducerStream {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
+        if self.stopped.is_some() {
+            page.more = true;
+        }
         page.source_last = self.last_out;
         page
     }
+}
+
+/// The rest of the page `range` from a read from zero, after a read from
+/// the look-back stopped (`stopped`, its partial `page`): the new stream
+/// passes over every id the partial page and earlier pages passed, so the
+/// follower gets each event once, as a read from zero orders them
+/// (HF-gap-read-from-offset).
+fn continue_from_zero(
+    stopped: &ProducerStream,
+    mut fresh: ProducerStream,
+    range: HistoryRange,
+    mut page: HistoryPage,
+) -> (ProducerStream, HistoryPage) {
+    fresh.first_after = stopped.first_after;
+    fresh.streamed = stopped.streamed;
+    fresh.elapsed = stopped.elapsed;
+    fresh.out_of_order = stopped.out_of_order;
+    let after = match (range.after, stopped.last_passed()) {
+        (Some(after), Some(passed)) => Some(after.max(passed)),
+        (after, passed) => after.or(passed),
+    };
+    let rest = fresh.page(HistoryRange {
+        after,
+        limit: range.limit.saturating_sub(page.events.len()),
+        ..range
+    });
+    page.events.extend(rest.events);
+    page.more = rest.more;
+    page.source_last = rest.source_last;
+    (fresh, page)
 }
 
 /// Where a store-numbered gap is read from ([`gap_source_of`]).
@@ -1129,10 +1704,10 @@ pub(crate) fn assemble_producer_history(
     let mut mirrored: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let mut history = Vec::with_capacity(rows.len() + recorded.len());
     for (seq, payload) in rows {
-        let Ok(event) = serde_json::from_str::<SessionEvent>(&payload) else {
+        // One parse a row (HF-gap-read-from-offset).
+        let Some((anchor, event)) = crate::models::parse_stored_row(&payload) else {
             continue;
         };
-        let anchor = crate::models::stream_anchor_of(&payload).unwrap_or(0);
         *mirrored.entry(mirror_key(&event)).or_default() += 1;
         history.push((
             EventId::new(anchor, u32::try_from(seq).unwrap_or(u32::MAX)),

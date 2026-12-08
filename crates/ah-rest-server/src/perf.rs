@@ -615,7 +615,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = spawn_metrics_listener(listener);
-        hub().history_loads_total.with(&["test_listener", "test"]).inc();
+        hub().history_loads_total.with(&["test_listener", "test", "", ""]).inc();
 
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
