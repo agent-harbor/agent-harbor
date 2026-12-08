@@ -4073,6 +4073,7 @@ impl TaskExecutor {
         // it. Counters are surfaced for metrics. A per-connection gate is built
         // inside `handle_recorder_connection`.
         let pause_hook: Arc<dyn RecorderPauseHook> = Arc::new(ExecutorPauseHook {
+            db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             recorder_senders: Arc::clone(&self.recorder_senders),
             running_tasks: Arc::clone(&self.running_tasks),
@@ -4905,6 +4906,7 @@ impl TaskExecutor {
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -4926,6 +4928,24 @@ impl TaskExecutor {
         if session.session.status.is_terminal()
             || matches!(session.session.status, SessionStatus::Running)
         {
+            return Ok(());
+        }
+
+        // A supervised session this daemon launched or adopted resumes by
+        // undoing the mechanism its pause used (thawing its session cgroup,
+        // or `SIGCONT` to its process tree), and is `running` only once the
+        // controller observed the tree running again (`session_freeze`). The
+        // check comes first so a refusal leaves the session's state as it
+        // was.
+        if session_freeze::control_session_tree(
+            &self.db,
+            &session.session,
+            session_freeze::SessionTreeControl::Resume,
+        )
+        .await?
+        .is_some()
+        {
+            self.transition_session_status(session_id, SessionStatus::Running, None).await?;
             return Ok(());
         }
 
@@ -11398,11 +11418,15 @@ fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<Strin
 }
 
 /// Pause a session through the runtime controller boundary — the shared core of
-/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. Transitions the
-/// session to Pausing, SIGSTOPs the runtime (when connected), then marks it
+/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. A supervised
+/// session this daemon launched or adopted is paused by its containment
+/// controller (its session cgroup frozen, or its process tree stopped with
+/// signals), or refused ([`session_freeze`]); any other session is transitioned
+/// to Pausing, its runtime SIGSTOPped (when connected), and then marked
 /// Paused. Factored out so both the REST `/pause` path and the spool-pressure
 /// pause use the exact same mechanism (DRY).
 async fn pause_session_core(
+    db: Arc<Database>,
     session_store: Arc<dyn SessionStore>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -11426,6 +11450,24 @@ async fn pause_session_core(
     if session.session.status.is_terminal()
         || matches!(session.session.status, SessionStatus::Paused)
     {
+        return Ok(());
+    }
+
+    // A supervised session this daemon launched or adopted is paused by its
+    // containment controller, and is `paused` only once the controller
+    // observed its whole tree stopped and the mechanism is recorded; one no
+    // mechanism can pause is refused with its state unchanged (Agent Session
+    // Supervision §4, "Pausing and resuming a daemon-launched session";
+    // `session_freeze`).
+    if session_freeze::control_session_tree(
+        &db,
+        &session.session,
+        session_freeze::SessionTreeControl::Pause,
+    )
+    .await?
+    .is_some()
+    {
+        transition(SessionStatus::Paused).await?;
         return Ok(());
     }
 
@@ -11485,6 +11527,7 @@ pub trait RecorderPauseHook: Send + Sync {
 /// runtime-controller boundary as the REST `/pause` path, reusing
 /// [`pause_session_core`].
 pub struct ExecutorPauseHook {
+    pub db: Arc<Database>,
     pub session_store: Arc<dyn SessionStore>,
     pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     pub running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -11494,6 +11537,7 @@ pub struct ExecutorPauseHook {
 impl RecorderPauseHook for ExecutorPauseHook {
     async fn pause_for_spool_pressure(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store),
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -14505,6 +14549,8 @@ fn starting_point_filesystem_snapshot_reference(
 mod adopted_runner;
 mod completion_gate;
 mod managed_launch;
+mod session_freeze;
+pub use session_freeze::SessionControlRefused;
 
 #[cfg(test)]
 mod tests;

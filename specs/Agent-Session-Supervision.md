@@ -966,6 +966,78 @@ connection is still served: fencing it is the reconciliation's decision
 identity the obligation published, so a daemon that restarted after a
 hand-over refuses it until the hand-over publishes its successor's identity.
 
+**Pausing and resuming a daemon-launched session.** _Operator decisions
+2026-12-08 (the first, which refused a session without a session cgroup, was
+changed the same day: pause must work on every operating system, also where
+cgroups cannot be used); this text approved by the operator on 2026-12-08,
+the per-thread reading marked below by the manager._ This is an authoritative
+requirement for every supervised session the daemon launched or adopted, on
+every platform:
+
+- **Outcome.** A pause stops every process of the session's containment, the
+  agent and the builds and helpers it started, and a resume lets all of them
+  continue. The session's containment controller (§9) performs both, behind
+  the same `ProcessContainer` pause contract on every platform, with the first
+  mechanism below that it can use for this session:
+  - **Linux, session cgroup.** The controller freezes the session cgroup of
+    §3.4 through the cgroup v2 `cgroup.freeze` interface, and thaws it on
+    resume. This is the preferred mechanism.
+  - **Linux, process tree.** Where the session cgroup cannot be used (no
+    cgroup v2, no delegated cgroup, a cgroup this user cannot write, or a
+    runner started without the containment of §3.4), the controller stops
+    the exact process tree with signals: `SIGSTOP` to the execution's
+    recorded process group and to every descendant of the recorded root,
+    found through pidfd or `/proc` and each checked against its birth
+    identity, repeated until a pass finds no member left running so that a
+    process forked during the pass is stopped too. A resume sends `SIGCONT`
+    to the same members. A member that has left both the process group and
+    the root's descendants cannot be found, the same limit as the
+    process-group tier of §3.4 rule 2.
+  - **macOS.** The macOS controller stops the same process tree the same way,
+    through its process-group and birth-identity containment (milestone M4m).
+  - **Windows.** The controller suspends every process of the session's Job
+    Object and resumes them on resume (milestone M4w).
+- **Answered only once verified.** A pause is answered as paused only after
+  the controller has observed every process of the containment stopped: the
+  kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`), every
+  thread of every member found reads as stopped (state `T` in
+  `/proc/<pid>/task/<tid>/stat` on Linux; _amendment (M4 review, 2026-12-08),
+  approved by the manager on the operator's decision of 2026-12-08, checked
+  against the diff: every thread, not only the main thread_,
+  where a thread stopped by its tracer (`t`) or exited (`Z`) cannot run
+  either; a process's own `/proc/<pid>/stat` shows only its main thread,
+  which can read `T` while another thread has not stopped; the equivalent
+  state on macOS), or every thread of every process
+  of the Job Object is suspended. A resume is answered as running only after
+  the controller has observed the same processes running again. The answer,
+  and the paused state the daemon records, name the mechanism used
+  (`cgroup-freeze`, `signal-stop` or `job-suspend`), and a resume, also one
+  after a daemon restart, undoes the mechanism the pause used.
+- **Refused only when nothing works.** Where no mechanism can stop the
+  containment, for example every signal is refused, or the processes are not
+  all observed stopped within the bound, the controller undoes what it did
+  (thaws the cgroup, sends `SIGCONT` to the members it stopped, resumes the
+  threads it suspended) and the pause is refused with an error that says why;
+  the session's recorded state is not changed. The daemon never answers that
+  a session is paused while any of its processes keeps running.
+- **Only the session's containment.** A pause touches nothing outside the
+  session's containment: not the runner's own unit or process, not the
+  daemon, not a process outside the recorded tree (a PID reused by another
+  process fails its birth-identity check and is not signalled), and not a
+  shared service prepared outside the session's containment (§9.1).
+- **Rationale.** A session's work is every process in its containment, so
+  signalling only the agent lets its builds and helpers run on, and a pause
+  that reports success while the work goes on misleads the operator. A pause
+  that works only where a cgroup can be written would leave sessions on
+  macOS, Windows and restricted Linux hosts without one.
+- **Observation.** Satisfaction is observed in a paused session whose whole
+  process tree, a child the agent started included, makes no progress while
+  it is paused and continues after the resume, once through the session
+  cgroup and once on Linux with the session cgroup made unusable (the
+  process-tree mechanism), each answer naming its mechanism; and in a pause
+  that no mechanism can perform, which is refused while the session keeps
+  running and its recorded state is unchanged.
+
 No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
 STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
@@ -2228,6 +2300,20 @@ attempt and operation rows after a race.
   instruction, and a second fence with another id is refused. Stopping the
   fenced replacement physically is the runner's (milestone M4) and precedes
   the release of resources (§12.2).
+  _Amendment (M4, 2026-12-07), approved by the operator on 2026-12-08:_ it also
+  precedes the terminal commit that names the fence, as milestone M4's
+  deliverable states. The commit is refused until each launched replacement
+  of the current epoch carrying that fence is recorded stopped: the stop acts
+  only on the recorded fence, finds the replacement's runner from its
+  manifest, which must name the session and the attempt's epoch (a manifest
+  of another epoch is not the replacement's, and nothing is signalled through
+  it), retires the runner by its PID and start time (its unit's stop, or a
+  pidfd), fences the agent's recorded execution through the containment
+  controller, and records the confirmation with the boundary that proved
+  absence (§3.4 rule 3) on the attempt. A tree that is not confirmed gone
+  records nothing, and the commit stays refused (§4 step 6: an unreachable
+  execution is not assumed dead). A replacement of an earlier epoch needs its
+  fence only.
 - **Stale completion.** A proof for another execution epoch loses the swap.
   While an open in-place operation has fenced its source generation, the
   terminal commit is refused: a completion of that generation is stale, and
@@ -2235,9 +2321,14 @@ attempt and operation rows after a race.
   rollback (§7.8). A fork child records its own identities, so its source's
   proof names none of them and is refused.
 
-A refusal changes nothing. The store's implementation is `commit_terminal`
-and `fence_recovery_replacement` in
-`crates/ah-local-db/src/session_obligations.rs`.
+A refusal changes nothing. The store's implementation is `commit_terminal`,
+`fence_recovery_replacement` and `record_replacement_stop` in
+`crates/ah-local-db/src/session_obligations.rs` (migration
+`20261208130000_session_recovery_replacement_stop`); the physical stop is
+`stop_fenced_replacement` in
+`crates/ah-session-supervision/src/replacement_stop.rs`, through the kill
+path it shares with an adopted runner's owner
+(`crates/ah-session-supervision/src/runner_stop.rs`).
 
 **Implementation.** The capability's decision is
 `RecoveryCapability::evaluate_completion` and `judge_execution_end` in
