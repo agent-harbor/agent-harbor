@@ -34,6 +34,10 @@ pub const JOB_BOUNDS: &[f64] = &[
 ];
 /// Process-table walks: 0.1 ms .. 1 s.
 pub const WALK_BOUNDS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0];
+/// Event-stream catch-up waits and holds (HF-catch-up-queue): 10 ms .. 1 h.
+pub const CATCH_UP_BOUNDS: &[f64] = &[
+    0.01, 0.1, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0,
+];
 
 /// The labels of the session-list metrics (HPA-AREQ4), in order.
 pub const SESSION_LIST_LABELS: &[&str] = &["per_page_bucket", "status_filter", "path", "offset"];
@@ -93,9 +97,9 @@ pub struct HubMetrics {
     pub history_loads_total: Family<Counter>,
     /// Session-events streams served from the session's stored history (the
     /// legacy path) because the session's topic could not serve them, by
-    /// reason: `no_topic`, `gap`, `source_changed`, `producer_restarted`
-    /// (the topic serves from history only, `HistoryOnlyReason`), or
-    /// `page_failed` (reading the history gap failed) (HF-replay-filter).
+    /// reason: `no_topic`, or why the topic serves from history only
+    /// (`HistoryOnlyReason`: `gap`, `source_changed`, `producer_restarted`,
+    /// `unnumbered`) (HF-replay-filter).
     pub event_stream_history_replays_total: Family<Counter>,
     /// A session request's resolution in the caller's tenant, by caller and
     /// by what answered it (HPA-AREQ4: authorizing reads no history).
@@ -199,6 +203,12 @@ pub struct HubMetrics {
     /// Event-stream catch-ups that hold a gap's history now (0.6.18
     /// HF-catch-up-bound): at most `HELD_CATCH_UPS` at once.
     pub event_stream_held_catch_ups: Family<Gauge>,
+    /// Event-stream catch-ups waiting for a hold now, how long each waited
+    /// (`outcome`: `taken`, `gone`), and how long each held one (`reason`:
+    /// `done`, `error`, `disconnect`) (HF-catch-up-queue).
+    pub event_stream_catch_up_waiters: Family<Gauge>,
+    pub event_stream_catch_up_wait_seconds: Family<Histogram>,
+    pub event_stream_catch_up_held_seconds: Family<Histogram>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -412,7 +422,7 @@ impl HubMetrics {
                 "ah_hub_event_stream_history_replays_total",
                 "Session-events streams served from the stored history instead of the session's \
                  topic, by reason (no_topic, gap, source_changed, producer_restarted, \
-                 page_failed).",
+                 unnumbered).",
                 &["reason"],
                 Counter::default,
             ),
@@ -686,6 +696,27 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            event_stream_catch_up_waiters: Family::new(
+                "ah_hub_event_stream_catch_up_waiters",
+                "Event-stream catch-ups waiting for a hold now (their streams are answered \
+                 and kept alive while they wait).",
+                &[],
+                Gauge::default,
+            ),
+            event_stream_catch_up_wait_seconds: Family::new(
+                "ah_hub_event_stream_catch_up_wait_seconds",
+                "How long each event-stream catch-up waited for its hold, by outcome \
+                 (taken, gone: the stream ended while it waited).",
+                &["outcome"],
+                || Histogram::new(CATCH_UP_BOUNDS),
+            ),
+            event_stream_catch_up_held_seconds: Family::new(
+                "ah_hub_event_stream_catch_up_held_seconds",
+                "How long each event-stream catch-up held its hold, by why it was released \
+                 (done, error, disconnect).",
+                &["reason"],
+                || Histogram::new(CATCH_UP_BOUNDS),
+            ),
             wait_state_operator_wait_checks_total: Family::new(
                 "ah_hub_wait_state_operator_wait_checks_total",
                 "Old completed or failed sessions the wait-state backfill checked for a stored \
@@ -915,6 +946,9 @@ impl HubMetrics {
             &self.session_index_backlog_entries,
             &self.session_index_backlog_bytes,
             &self.event_stream_held_catch_ups,
+            &self.event_stream_catch_up_waiters,
+            &self.event_stream_catch_up_wait_seconds,
+            &self.event_stream_catch_up_held_seconds,
             &BuildInfo,
         ]
     }

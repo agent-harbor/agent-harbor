@@ -4148,8 +4148,8 @@ by the request so a replay refreshes the same entry rather than adding one.
     history is read once. A catch-up that holds a session's history (a
     store gap read whole, or a direct session's stored rows) holds it under
     one of 8 permits, taken before the read and kept until the stream has
-    passed the gap or closed; another such stream waits for a permit
-    (0.6.18 HF-catch-up-bound). A direct session's stored row is recognised
+    passed the gap or closed; another such stream waits for a permit, inside
+    its answered stream (0.6.18 HF-catch-up-bound, HF-catch-up-queue). A direct session's stored row is recognised
     in its recording by a 64-bit hash of its encoding (8 bytes a row), not by
     the encoding itself. The gauge `ah_hub_event_stream_held_catch_ups` is
     the number held now, and each read counts under
@@ -4164,7 +4164,28 @@ by the request so a replay refreshes the same entry rather than adding one.
     cached histories. With 8 at a
     time, a wave of about 70 such streams is caught up in about 9 rounds of
     3-11 minutes, so the last stream waits roughly 30-90 minutes for its
-    history; a waiting stream receives nothing until its catch-up starts.
+    history. **A stream waiting for a permit is answered at once and kept
+    alive while it waits (HF-catch-up-queue).** Its response (`200` and its
+    headers) is sent before the permit is taken, and the server's keep-alive
+    comment (`: keep-alive`, every 15 s) follows while it waits, so a
+    client's read timeout does not fire and it keeps its place. A full queue
+    is never answered `503` or another `5xx`. The stream's first page is
+    still read before it is answered, so whether the topic serves the stream
+    at all (no topic, a history-only topic, or a gap it cannot number like
+    the topic, all left to the legacy stream) is decided as before. Only a
+    first page that needs a permit while none is free is deferred: the
+    stream is answered, then waits for its permit. No event is sent before the stream's
+    gap: live events published while it waits are kept for it (up to the
+    topic's channel capacity, 1,024 events; beyond that it is told it lagged
+    and resumes from history after the last id it passed). The gauge
+    `ah_hub_event_stream_catch_up_waiters` is the number waiting now;
+    `ah_hub_event_stream_catch_up_wait_seconds{outcome}` (`taken`, `gone`)
+    observes each wait and `ah_hub_event_stream_catch_up_held_seconds{reason}`
+    (`done`, `error`, `disconnect`) each hold; each release is logged once
+    under `ah_hub_perf` (`event = "catch_up_released"`: held and waited
+    milliseconds, pages, events, reason). Why: on production (2026-12-06,
+    hff21), the 8 permits stayed taken for 30 minutes after a restart while
+    the waiting streams received no headers and no live events.
     **An id past what the topic has published is a position or is clamped,
     never a replay from the start (hotfix hff26).**
     - After a restart, a direct session's topic knows its latest event only

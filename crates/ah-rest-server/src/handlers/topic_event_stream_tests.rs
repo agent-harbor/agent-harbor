@@ -429,6 +429,12 @@ async fn one_failed_history_read_ends_only_its_stream() {
         tokio::time::timeout(WAIT, failed.next()).await.expect("ends").is_none(),
         "and ends, for its client to reconnect"
     );
+    // HF-catch-up-queue: the stream reads its first page itself, so the
+    // failed read has happened only now.
+    assert!(
+        topic.history_only().is_none(),
+        "one failed history read does not turn the topic history-only"
+    );
 
     let mut next_stream = follow(&topic, &history, cursor(Some(2), None)).await;
     assert_eq!(ids(&mut next_stream, 8).await, strings(3..=10));
@@ -1480,4 +1486,172 @@ fn the_producer_mirror_keys_are_eight_bytes() {
     // The same event, decoded again, has the same key.
     let event = log(7);
     assert_eq!(mirror_key(&event), mirror_key(&event.clone()));
+}
+
+/// The hold's permits taken by the test (a fresh semaphore per test process:
+/// nextest runs each test alone).
+async fn take_all_holds() -> Vec<HeldCatchUp> {
+    let mut held = Vec::new();
+    for n in 0..HELD_CATCH_UPS {
+        held.push(
+            tokio::time::timeout(WAIT, HeldCatchUp::take(&format!("held-{n}")))
+                .await
+                .expect("a free permit")
+                .expect("a permit"),
+        );
+    }
+    assert_eq!(HELD_CATCH_UP_PERMITS.available_permits(), 0);
+    held
+}
+
+async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !cond() {
+        assert!(Instant::now() < deadline, "{what} within {WAIT:?}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// HF-catch-up-queue (a): the catch-ups waiting for a hold are counted
+/// (`ah_hub_event_stream_catch_up_waiters`), one that gets a permit leaves
+/// the count, and a hold dropped by its stream is released as `disconnect`.
+///
+/// Revert check: the waiter is never counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catch_up_queue_is_observed() {
+    let mut held = take_all_holds().await;
+    let waiters: Vec<_> = (0..2)
+        .map(|n| tokio::spawn(async move { HeldCatchUp::take(&format!("waiting-{n}")).await }))
+        .collect();
+    let deadline = Instant::now() + WAIT;
+    while catch_up_waiters() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        catch_up_waiters(),
+        2,
+        "the catch-up queue's waiters are not observed"
+    );
+
+    drop(held.pop());
+    wait_for("one waiter takes the freed permit", || {
+        catch_up_waiters() == 1
+    })
+    .await;
+    assert!(
+        RELEASED_CATCH_UPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(reason, _, _)| *reason == "disconnect"),
+        "a hold its stream dropped is released as a disconnect"
+    );
+    drop(held);
+    for waiter in waiters {
+        drop(tokio::time::timeout(WAIT, waiter).await.expect("served").expect("joined"));
+    }
+    assert_eq!(catch_up_waiters(), 0);
+}
+
+/// HF-catch-up-queue (a), lead's note 3: a catch-up whose stream ends while
+/// it waits (its client left before a permit freed) leaves the waiter count,
+/// and takes no permit.
+///
+/// Revert check: a wait dropped before its permit stays counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiter_that_leaves_before_its_permit_is_not_counted() {
+    let held = take_all_holds().await;
+    let waiters: Vec<_> = (0..2)
+        .map(|n| tokio::spawn(async move { HeldCatchUp::take(&format!("leaving-{n}")).await }))
+        .collect();
+    wait_for("both waiters counted", || catch_up_waiters() == 2).await;
+    for waiter in &waiters {
+        waiter.abort();
+    }
+    for waiter in waiters {
+        let _ = waiter.await;
+    }
+    assert_eq!(
+        catch_up_waiters(),
+        0,
+        "a waiter that left before its permit is still counted"
+    );
+    assert_eq!(
+        HELD_CATCH_UP_PERMITS.available_permits(),
+        0,
+        "and it took no permit"
+    );
+    drop(held);
+    assert_eq!(HELD_CATCH_UP_PERMITS.available_permits(), HELD_CATCH_UPS);
+}
+
+/// HF-catch-up-queue (b): a stream whose gap must wait for a hold is
+/// answered at once and waits inside the stream (so its client gets the
+/// response and the keep-alive while it waits); no frame comes before its
+/// gap, and when a permit frees, the gap arrives in order, then the live
+/// events.
+///
+/// Revert check: the stream is answered only after its first page (as
+/// before): `follow_topic` does not return while every permit is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_stream_is_answered_before_its_hold() {
+    let topic = topic(ActiveSessionConfig {
+        ring_max_events: 3,
+        ..Default::default()
+    });
+    let events: Vec<_> = (1..=10).map(log).collect();
+    for (seq, event) in (1..).zip(&events) {
+        topic.publish_as(seq, event.clone(), 1);
+    }
+    let numbered: Arc<Vec<_>> = Arc::new((1..).map(EventId::from).zip(events).collect());
+    // A reader that holds a permit for each page, as the production reader
+    // does for a whole or producer gap.
+    let history: HistoryReader = Arc::new(move |_, _, range| {
+        let numbered = Arc::clone(&numbered);
+        Box::pin(async move {
+            // As the production reader: a read before the stream is answered
+            // defers when no hold is free; the answered stream then waits.
+            let _hold = match HeldCatchUp::take_or_defer("waiting-stream").await? {
+                Hold::Held(hold) => hold,
+                Hold::Deferred => return Some(HistoryPage::deferred()),
+            };
+            Some(page_of(&numbered, range))
+        })
+    });
+    let held = take_all_holds().await;
+
+    let answered = tokio::time::timeout(
+        Duration::from_secs(1),
+        follow_topic(
+            Arc::clone(&topic),
+            history,
+            no_positions(),
+            cursor(Some(2), None),
+            RedactionPolicy::None,
+        ),
+    )
+    .await
+    .expect("a waiting stream sent no headers before its permit");
+    let stream = answered.expect("the topic serves the stream");
+    // Its client reads: the stream waits for a hold inside, sending nothing.
+    let reader = tokio::spawn(async move {
+        let mut stream = stream;
+        let gap = ids(&mut stream, 8).await;
+        (gap, stream)
+    });
+    wait_for("the stream waits for a hold", || catch_up_waiters() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !reader.is_finished(),
+        "no frame before its gap while it waits"
+    );
+
+    drop(held);
+    let (gap, mut stream) = tokio::time::timeout(WAIT, reader)
+        .await
+        .expect("its gap once a hold frees")
+        .expect("the reader");
+    assert_eq!(gap, strings(3..=10));
+    topic.publish_as(11, log(11), 1);
+    assert_eq!(ids(&mut stream, 1).await, strings([11]));
 }

@@ -84,6 +84,10 @@ pub(crate) struct HistoryPage {
     /// number): the topic turns history-only. A read that fails is `None`
     /// instead, and ends only the stream that read it.
     pub unnumbered: bool,
+    /// Nothing was read: the read needs a hold, none is free, and the stream
+    /// is not answered yet ([`HeldCatchUp::take_or_defer`]). It is read again
+    /// from the answered stream, which then waits for a hold.
+    pub pending: bool,
 }
 
 /// The page `range` of `history` (every event with its id, in id order).
@@ -139,30 +143,192 @@ static HELD_CATCH_UPS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 pub(crate) static MOST_HELD_CATCH_UPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+tokio::task_local! {
+    /// Set while a stream reads its first page before it is answered
+    /// ([`catch_up`]): a read that needs a hold then defers instead of waiting.
+    static MAY_DEFER: bool;
+}
+
+/// A hold taken, or deferred until the stream is answered
+/// ([`HeldCatchUp::take_or_defer`]).
+pub(crate) enum Hold {
+    Held(HeldCatchUp),
+    Deferred,
+}
+
+impl HistoryPage {
+    /// Nothing read: the read waits for a hold once the stream is answered.
+    pub(crate) fn deferred() -> Self {
+        Self {
+            more: true,
+            pending: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Catch-ups waiting for a hold now (HF-catch-up-queue,
+/// `ah_hub_event_stream_catch_up_waiters`).
+static CATCH_UP_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests only: the catch-ups waiting for a hold now.
+#[cfg(test)]
+pub(crate) fn catch_up_waiters() -> usize {
+    CATCH_UP_WAITERS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Tests only: every hold released, as (reason, pages, events).
+#[cfg(test)]
+pub(crate) static RELEASED_CATCH_UPS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<(&'static str, u64, u64)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A catch-up waiting for its hold ([`HeldCatchUp::take`]): counted in
+/// `ah_hub_event_stream_catch_up_waiters` while it waits; a wait dropped
+/// before its permit (the client went away) is observed as `gone`.
+struct WaitingCatchUp {
+    started: std::time::Instant,
+    taken: bool,
+}
+
+impl WaitingCatchUp {
+    fn start() -> Self {
+        let now = CATCH_UP_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        ah_hub_metrics::hub().event_stream_catch_up_waiters.with(&[]).set(now as f64);
+        Self {
+            started: std::time::Instant::now(),
+            taken: false,
+        }
+    }
+}
+
+/// One waiter fewer, never below zero; the waiters now.
+fn leave_queue() -> usize {
+    let previous = CATCH_UP_WAITERS
+        .fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |waiters| Some(waiters.saturating_sub(1)),
+        )
+        .unwrap_or_default();
+    previous.saturating_sub(1)
+}
+
+impl Drop for WaitingCatchUp {
+    fn drop(&mut self) {
+        let now = leave_queue();
+        let metrics = ah_hub_metrics::hub();
+        metrics.event_stream_catch_up_waiters.with(&[]).set(now as f64);
+        let outcome = if self.taken { "taken" } else { "gone" };
+        metrics
+            .event_stream_catch_up_wait_seconds
+            .with(&[outcome])
+            .observe(self.started.elapsed().as_secs_f64());
+    }
+}
+
 /// A catch-up's hold on one of [`HELD_CATCH_UPS`]: taken before its history
 /// is read and kept with it ([`GapPaging`]) until the gap is passed or the
-/// follower is gone, released when dropped.
+/// follower is gone, released when dropped. Its release is observed
+/// (`ah_hub_event_stream_catch_up_held_seconds{reason}`) and logged once, with
+/// the pages and events it served (HF-catch-up-queue).
 pub(crate) struct HeldCatchUp {
     _permit: tokio::sync::OwnedSemaphorePermit,
+    session_id: String,
+    taken_at: std::time::Instant,
+    waited: std::time::Duration,
+    pages: u64,
+    events: u64,
+    /// Why it is released: `done` (the gap's last page read), `error` (a read
+    /// failed), else `disconnect` (the stream was dropped while holding it).
+    reason: &'static str,
 }
 
 impl HeldCatchUp {
     /// Wait for a permit. `None` only if the semaphore were closed, which it
     /// never is.
-    pub(crate) async fn take() -> Option<Self> {
+    pub(crate) async fn take(session_id: &str) -> Option<Self> {
+        let mut waiting = WaitingCatchUp::start();
         let permit = Arc::clone(&HELD_CATCH_UP_PERMITS).acquire_owned().await.ok()?;
+        waiting.taken = true;
+        let waited = waiting.started.elapsed();
+        drop(waiting);
         let now = HELD_CATCH_UPS_NOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         #[cfg(test)]
         MOST_HELD_CATCH_UPS.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
         ah_hub_metrics::hub().event_stream_held_catch_ups.with(&[]).set(now as f64);
-        Some(Self { _permit: permit })
+        Some(Self {
+            _permit: permit,
+            session_id: session_id.to_string(),
+            taken_at: std::time::Instant::now(),
+            waited,
+            pages: 0,
+            events: 0,
+            reason: "disconnect",
+        })
+    }
+
+    /// [`Self::take`], except that a read made before its stream is answered
+    /// ([`MAY_DEFER`]) does not wait when no permit is free: it defers, and
+    /// the answered stream asks again (and waits) (HF-catch-up-queue).
+    pub(crate) async fn take_or_defer(session_id: &str) -> Option<Hold> {
+        if !MAY_DEFER.try_with(|may| *may).unwrap_or(false) {
+            return Self::take(session_id).await.map(Hold::Held);
+        }
+        match Arc::clone(&HELD_CATCH_UP_PERMITS).try_acquire_owned() {
+            Ok(permit) => {
+                let now = HELD_CATCH_UPS_NOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                #[cfg(test)]
+                MOST_HELD_CATCH_UPS.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                ah_hub_metrics::hub().event_stream_held_catch_ups.with(&[]).set(now as f64);
+                Some(Hold::Held(Self {
+                    _permit: permit,
+                    session_id: session_id.to_string(),
+                    taken_at: std::time::Instant::now(),
+                    waited: std::time::Duration::ZERO,
+                    pages: 0,
+                    events: 0,
+                    reason: "disconnect",
+                }))
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => Some(Hold::Deferred),
+            Err(tokio::sync::TryAcquireError::Closed) => None,
+        }
+    }
+
+    /// Count a page served under this hold.
+    fn served(&mut self, events: usize) {
+        self.pages += 1;
+        self.events += u64::try_from(events).unwrap_or(u64::MAX);
     }
 }
 
 impl Drop for HeldCatchUp {
     fn drop(&mut self) {
         let now = HELD_CATCH_UPS_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1;
-        ah_hub_metrics::hub().event_stream_held_catch_ups.with(&[]).set(now as f64);
+        let metrics = ah_hub_metrics::hub();
+        metrics.event_stream_held_catch_ups.with(&[]).set(now as f64);
+        let held = self.taken_at.elapsed();
+        metrics
+            .event_stream_catch_up_held_seconds
+            .with(&[self.reason])
+            .observe(held.as_secs_f64());
+        tracing::info!(
+            target: ah_hub_metrics::PERF_TARGET,
+            event = "catch_up_released",
+            session_id = %self.session_id,
+            held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+            waited_ms = u64::try_from(self.waited.as_millis()).unwrap_or(u64::MAX),
+            pages = self.pages,
+            events = self.events,
+            reason = self.reason,
+            "an event stream's catch-up released its hold"
+        );
+        #[cfg(test)]
+        RELEASED_CATCH_UPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((self.reason, self.pages, self.events));
     }
 }
 
@@ -204,26 +370,37 @@ fn state_history(state: &AppState) -> HistoryReader {
                 // HF-sse-producer: a producer-numbered gap is streamed a block
                 // at a time, never read whole.
                 if held.is_none() && numbering == Numbering::Producer {
-                    let hold = HeldCatchUp::take().await?;
+                    let hold = match HeldCatchUp::take_or_defer(&session_id).await? {
+                        Hold::Held(hold) => hold,
+                        Hold::Deferred => return Some(HistoryPage::deferred()),
+                    };
                     let stream = ProducerStream::open(&state, &session_id).await;
                     *held = Some(GapPaging::Producer {
                         stream: Some(Box::new(stream)),
-                        _held: hold,
+                        hold,
                     });
                 }
-                if let Some(GapPaging::Producer { stream, .. }) = held.as_mut() {
+                if let Some(GapPaging::Producer { stream, hold }) = held.as_mut() {
                     let taken = stream.take()?;
                     let started = std::time::Instant::now();
-                    let (mut taken, page) = on_blocking_pool(async move {
+                    let Some((mut taken, page)) = on_blocking_pool(async move {
                         let mut taken = taken;
                         let page = taken.page(range);
                         (taken, page)
                     })
-                    .await?;
+                    .await
+                    else {
+                        // The read failed: release the hold now, as an error.
+                        hold.reason = "error";
+                        *held = None;
+                        return None;
+                    };
                     taken.elapsed += started.elapsed();
+                    hold.served(page.events.len());
                     if page.more {
                         *stream = Some(taken);
                     } else {
+                        hold.reason = "done";
                         note_large_history(
                             &session_id,
                             "topic_history_stream",
@@ -266,18 +443,24 @@ fn state_history(state: &AppState) -> HistoryReader {
                             });
                         }
                         GapSource::Whole => {
-                            let hold = HeldCatchUp::take().await?;
+                            let mut hold = match HeldCatchUp::take_or_defer(&session_id).await? {
+                                Hold::Held(hold) => hold,
+                                Hold::Deferred => return Some(HistoryPage::deferred()),
+                            };
+                            let Some(history) = whole_history_off_worker(
+                                &state,
+                                &session_id,
+                                numbering,
+                                range.after.is_some(),
+                            )
+                            .await
+                            else {
+                                hold.reason = "error";
+                                return None;
+                            };
                             GapPaging::Whole {
-                                history: Arc::new(
-                                    whole_history_off_worker(
-                                        &state,
-                                        &session_id,
-                                        numbering,
-                                        range.after.is_some(),
-                                    )
-                                    .await?,
-                                ),
-                                _held: hold,
+                                history: Arc::new(history),
+                                hold,
                             }
                         }
                     });
@@ -288,20 +471,26 @@ fn state_history(state: &AppState) -> HistoryReader {
                         Some(page) => page,
                         // The key read failed: read the gap whole instead.
                         None => {
-                            let hold = HeldCatchUp::take().await?;
-                            let whole = Arc::new(
-                                whole_history_off_worker(
-                                    &state,
-                                    &session_id,
-                                    numbering,
-                                    range.after.is_some(),
-                                )
-                                .await?,
-                            );
+                            let mut hold = match HeldCatchUp::take_or_defer(&session_id).await? {
+                                Hold::Held(hold) => hold,
+                                Hold::Deferred => return Some(HistoryPage::deferred()),
+                            };
+                            let Some(whole) = whole_history_off_worker(
+                                &state,
+                                &session_id,
+                                numbering,
+                                range.after.is_some(),
+                            )
+                            .await
+                            else {
+                                hold.reason = "error";
+                                return None;
+                            };
+                            let whole = Arc::new(whole);
                             let page = page_of(&whole, range);
                             *held = Some(GapPaging::Whole {
                                 history: whole,
-                                _held: hold,
+                                hold,
                             });
                             page
                         }
@@ -312,6 +501,12 @@ fn state_history(state: &AppState) -> HistoryReader {
                         _ => HistoryPage::default(),
                     }
                 };
+                if let Some(GapPaging::Whole { hold, .. }) = held.as_mut() {
+                    hold.served(page.events.len());
+                    if !page.more {
+                        hold.reason = "done";
+                    }
+                }
                 if !page.more {
                     *held = None;
                 }
@@ -329,14 +524,14 @@ enum GapPaging {
     /// [`HeldCatchUp`].
     Whole {
         history: NumberedHistory,
-        _held: HeldCatchUp,
+        hold: HeldCatchUp,
     },
     /// A producer-numbered session's history, streamed (HF-sse-producer);
     /// `None` only while a page is being read. Its stored rows are held under
     /// its [`HeldCatchUp`].
     Producer {
         stream: Option<Box<ProducerStream>>,
-        _held: HeldCatchUp,
+        hold: HeldCatchUp,
     },
 }
 
@@ -1215,16 +1410,25 @@ async fn catch_up(
                 backlog,
                 past_mark: subscription.past_mark.then_some(after).flatten(),
             });
-            match next_page(
-                history,
-                topic,
-                cursor,
-                policy,
-                &mut subscription,
-                &mut paging,
-                &mut frames,
-            )
-            .await
+            // HF-catch-up-queue: the first page is read before the stream is
+            // answered (so a gap the topic cannot number is still left to the
+            // legacy stream), but a read that would wait for a hold defers
+            // instead (a `pending` page): the stream is answered at once and
+            // waits for its hold inside it, kept alive meanwhile.
+            match MAY_DEFER
+                .scope(
+                    true,
+                    next_page(
+                        history,
+                        topic,
+                        cursor,
+                        policy,
+                        &mut subscription,
+                        &mut paging,
+                        &mut frames,
+                    ),
+                )
+                .await
             {
                 PageRead::Read => {}
                 PageRead::Failed => {
@@ -1291,6 +1495,11 @@ async fn next_page(
     if page.unnumbered {
         topic.serve_from_history(HistoryOnlyReason::Unnumbered);
         return PageRead::Unnumbered;
+    }
+    if page.pending {
+        // Deferred until a hold frees (HF-catch-up-queue): nothing read yet;
+        // the stream asks again, and then waits, once it is answered.
+        return PageRead::Read;
     }
     let last_page = !page.more || page.events.is_empty();
     let source_last = page.source_last;
@@ -1467,11 +1676,11 @@ pub(crate) async fn topic_event_stream(
     )
     .await
     else {
-        // The topic serves from history only, or its history gap could not
-        // be read ([`catch_up`]).
-        count_history_replay(
-            declined.history_only().map_or("page_failed", HistoryOnlyReason::as_str),
-        );
+        // The topic serves from history only ([`catch_up`]: a failed read ends
+        // only its stream, hff26, so only a history-only topic declines).
+        if let Some(reason) = declined.history_only() {
+            count_history_replay(reason.as_str());
+        }
         return None;
     };
     Some(TopicStreams {
