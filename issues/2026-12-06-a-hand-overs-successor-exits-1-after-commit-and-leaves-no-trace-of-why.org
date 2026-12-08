@@ -98,6 +98,35 @@
   here: the version goes down, and a second start of the target build waited
   on the instance lock at the same time.
 
+** arch, 2026-12-08 13:10Z (0.6.17 -> 0.6.22, upgrade)
+
+  Reported by agent-upgrades; evidence in arch:~/.local/share/agent-harbor/daemon.log
+  and arch:~/.local/state/ah-pin259/reapply.2.
+
+  - =ah daemon activate-installed-version= try 2: "successor daemon pid
+    1137014 exited with status 1 ... last phase failed-after-commit (the
+    successor stopped after commit before publishing its PID file)". The
+    predecessor (1096060) released its PID file and instance lock at
+    13:10:47.007; the successor took the lock at 13:10:47.040, published the
+    salvage-window extension, read the REST API keys and started the local
+    resource reconciler (13:10:47.143). Then it exited 1, again with no error
+    line.
+  - At 13:10:47.347 a second start of 0.6.22 (pid 1138169, under the user
+    systemd manager) took the instance lock in 0 ms, so the successor had
+    exited within those 200 ms. As in the 2026-12-07 case, a unit start of
+    the target build was waiting while the successor ran. The 0.6.24 NixOS
+    activation fix (881f70d7c5: a startup-service start backs out while a
+    hand-over is in progress) keeps the unit out of the hand-over; whether
+    that start is also what makes the successor exit is still unknown.
+  - 1138169 took 247 s before its PID file: the step "marking stale persisted
+    sessions interrupted" ran for 247,088 ms (WARN "daemon startup step was
+    slow; it delays the PID file"). Meanwhile no daemon answered, and
+    =ah session list= timed out at 30 s. The =recordings_index= sync WARNs
+    agent-upgrades noticed ("failed to synchronize daemon-local
+    recordings_index row") are 8 in that window and do not account for it.
+    A start-up step that holds the PID file for four minutes is a cost of
+    its own, apart from the exit.
+
 * Fix
 
   Not decided. Keep the successor's =stderr=: for example, a file next to
