@@ -19,8 +19,13 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
 - ZFS provider (feature `zfs`): Linux; macOS experimental and hidden.
 - Btrfs provider (feature `btrfs`): Linux.
-- AgentHarborFS provider: Linux (FUSE), macOS 15.4+ (FSKit; FUSE-T
-  fallback) and Windows (WinFsp). It wraps the cross-platform FsCore
+- AgentHarborFS provider: Linux (FUSE), macOS 15.4+ (FSKit) and Windows
+  (WinFsp). On macOS, FUSE (FUSE-T or macFUSE) is an experimental transport
+  used only for differential diagnosis and performance comparisons: it is
+  used only when named (`--fs-snapshots agentharborfs-fuse`), `auto` never
+  picks it, it is not part of the product for end users, and its test
+  coverage may be more limited (operator, 2026-12-07). It wraps the
+  cross-platform FsCore
   overlay with each OS's kernel-to-user dispatch (see
   [AgentHarborFS.md](AgentHarborFS/AgentHarborFS.md) § "Conceptual
   Model"). Its interpose mode is experimental on all three platforms
@@ -52,7 +57,7 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
   | ------------------------------------ | --------------------------------------------------------- | --------- | ---------------------------------------- |
   | **Windows**                          | 80 (WinFSP, host lazy-spawned on first use)               | 10        | **AgentHarborFS / WinFSP**               |
   | **macOS 15.4+**                      | 80 (FSKit, native Apple framework)                        | 10        | **AgentHarborFS / FSKit**                |
-  | macOS (no FSKit)                     | 70 (FUSE-T, otherwise interpose; experimental)            | 10        | AgentHarborFS                            |
+  | macOS (no FSKit)                     | 70 (interpose; experimental)                              | 10        | AgentHarborFS                            |
   | Linux                                | 80 if AgentHarborFS FUSE mount already discovered, else 5 | 10        | AgentHarborFS if mount exists, else Git  |
   | any, `agentharborfs-interpose` named | not scored by `auto`; used only when named                | 10        | AgentHarborFS / interpose (experimental) |
 
