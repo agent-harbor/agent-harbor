@@ -749,6 +749,29 @@ the different third-party agents."
     script's keys sent at their times, written as an asciicast v2.
     The TUI theme, card style and terminal palette pickers of WTA-AREQ15 apply
     to the Agent Harbor casts; the palette also to the native ones.
+- **Native casts.** The `native` cast of an agent is its own TUI recorded
+  in real time at 120x40: `scripts/record-native-casts.sh` runs the
+  scenario through the native-TUI runner (the test `native_cast`) under
+  `ah agent record`, types the scenario's inputs at their times, lets each
+  turn end and quits the agent; `scripts/ahr-to-asciicast.py` then writes
+  every PTY chunk at its own timestamp, with nothing merged, dropped or
+  compressed, so spinners and animations play as drawn. A second cast,
+  `<agent>-idle.cast`, holds the idle TUI and then the first input typed a
+  key at a time, not submitted. With `--storybook` the script writes both
+  gzipped into `webui/app/src/stories/tui/native-casts/`, the casts the
+  stories play, and refuses a cast over the 1 MB limit on added files.
+  - The scenario is the agent's `<agent>_all_events`, else one it already
+    runs: `e2e/file_edits.yaml` for MiniMax Code and Antigravity.
+  - Crush has no adapter and no runner support: the direct PTY driver
+    `scripts/native-cast-crush.py` records it, with
+    `e2e/crush_native_tui.yaml` naming Crush's own tools (`view`, `bash`,
+    `write`, `edit`). Its small model, which writes the session title, is
+    pointed at a second proxy (`e2e/crush_title.yaml`), so the title
+    request never takes a scripted turn.
+  - Only the scenario proxy answers: placeholder keys, a scratch HOME and
+    workspace, the provider and enclosing-session variables unset. No
+    provider account is used, and a cast holds no home path, user or host
+    name, or key.
 - **Player.** Plays the cast at its recorded pace: play/pause, a scrubber,
   speed (0.5×–8×), idle gaps capped at 2 s, a mark on the scrubber for each
   key-script step and each session event, and the current time. Seeking

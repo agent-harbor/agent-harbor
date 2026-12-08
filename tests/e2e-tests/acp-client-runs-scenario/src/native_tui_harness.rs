@@ -8429,6 +8429,38 @@ impl NativeTuiHarness {
         Ok(())
     }
 
+    /// Start the agent's native TUI without typing anything into it (the
+    /// native-cast driver's idle recording, tests/native_cast.rs). An agent
+    /// whose launch carries its first prompt starts with none.
+    pub async fn start_native_tui(&self) -> Result<()> {
+        self.initialize().await
+    }
+
+    /// Type `text` into the running native TUI one character at a time, a
+    /// keystroke every `per_char`, without submitting it.
+    pub async fn type_into_native_tui(&self, text: &str, per_char: Duration) -> Result<()> {
+        for ch in text.chars() {
+            self.send_recorder_input_raw(ch.encode_utf8(&mut [0; 4]))?;
+            tokio::time::sleep(per_char).await;
+        }
+        Ok(())
+    }
+
+    /// The native TUI's screen as the recording has it so far (the recorder
+    /// flushes in chunks, so it can lag the live terminal by a moment).
+    pub fn native_tui_screen(&self) -> Option<String> {
+        self.current_terminal_screen_text()
+    }
+
+    /// Whether the recorder (and so the agent under it) is still running.
+    pub fn native_tui_is_running(&self) -> bool {
+        self.recorder
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|recorder| recorder.is_running())
+    }
+
     /// Path to the proxy's recorded request trace for diagnostics.
     pub fn proxy_request_log(&self) -> PathBuf {
         self.proxy_request_log_path()

@@ -1,0 +1,133 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: crush_native_tui
+#
+# Purpose: a native-TUI recording of Crush (specs/WebUI-Testing-Architecture.md,
+# native casts). Crush has no adapter in ah-agents and no tool profile in the
+# proxy, so every tool step names one of Crush's OWN tools (`view`, `bash`,
+# `write`, `edit`) with Crush's argument names; the proxy passes a tool the
+# request declares through unchanged. Served with `--agent-type opencode`
+# (OpenAI chat completions, the same wire Crush's `openai` provider speaks).
+#
+# Workspace: the text-processor workspace session_file_ahr_agreement.rs seeds.
+
+name: crush_native_tui
+description: 'Crush reads, runs, writes and edits through its own tools (native-TUI cast)'
+tags: [e2e, crush, native-tui, native-cast]
+
+server:
+  mode: mock
+  llmApiStyle: openai
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Add a small string helpers module to this project: look at the
+          library first, then create the module, register it and check it.
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll start by reading the library root to see which modules exist.
+
+  - agentToolUse:
+      toolName: view
+      toolCallId: crush-view-lib
+      args:
+        file_path: 'src/lib.rs'
+      result: |
+        //! Text processor library.
+
+        pub mod config;
+        pub mod parser;
+
+        pub use config::Config;
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Two modules, `config` and `parser`. Let me list the sources and
+              count their lines before adding a third.
+
+  - agentToolUse:
+      toolName: bash
+      toolCallId: crush-bash-ls
+      args:
+        command: 'ls src && wc -l src/*.rs'
+        description: 'List the sources'
+      result: |
+        config.rs
+        lib.rs
+        main.rs
+        parser.rs
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Now the new module, with truncation and word counting helpers.
+
+  - agentToolUse:
+      toolName: write
+      toolCallId: crush-write-strings
+      args:
+        file_path: 'src/strings.rs'
+        content: |
+          //! String helpers for the text processor.
+
+          /// Truncate `input` to at most `max` characters, adding an ellipsis.
+          pub fn truncate(input: &str, max: usize) -> String {
+              if input.chars().count() <= max {
+                  return input.to_string();
+              }
+              let kept: String = input.chars().take(max.saturating_sub(1)).collect();
+              format!("{kept}…")
+          }
+
+          /// Count the whitespace-separated words in `input`.
+          pub fn word_count(input: &str) -> usize {
+              input.split_whitespace().count()
+          }
+      result: 'File written'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Registering the module in the library root.
+
+  - agentToolUse:
+      toolName: edit
+      toolCallId: crush-edit-lib
+      args:
+        file_path: 'src/lib.rs'
+        old_string: "pub mod parser;\n"
+        new_string: "pub mod parser;\npub mod strings;\n"
+      result: 'File edited'
+      status: ok
+
+  - agentToolUse:
+      toolName: bash
+      toolCallId: crush-bash-check
+      args:
+        command: 'grep -n "pub mod" src/lib.rs'
+        description: 'Check the module list'
+      result: |
+        3:pub mod config;
+        4:pub mod parser;
+        5:pub mod strings;
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Done. `src/strings.rs` adds `truncate` and `word_count`, and
+              `src/lib.rs` now registers it next to `config` and `parser`.

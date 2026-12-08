@@ -1,0 +1,29 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: crush_title
+#
+# Crush asks its SMALL model for a session title alongside the main turn. The
+# native-cast driver points the small model at a second proxy serving this
+# scenario, so the title request never consumes a turn of crush_native_tui.
+
+name: crush_title
+description: 'The session title Crush asks its small model for'
+tags: [e2e, crush, native-tui, native-cast]
+
+server:
+  mode: mock
+  llmApiStyle: openai
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Generate a concise title'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'String helpers module'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'String helpers module'
