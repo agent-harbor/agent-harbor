@@ -290,6 +290,18 @@ The **configuration facet** records, per `(agent, version-scope)`, which
 agent hosts and in which native form. Like the screen-facts facet it is a
 facet of the agent, not of a mode.
 
+The facet holds only facts that stem from the agent's own code: the keys a
+version accepts, their native forms, its model provider where its code fixes
+one, and the models its built-in catalog offers (read from the harness's own
+catalog where it ships one: Codex `models.json`, Antigravity CLI's catalog).
+Which model fills each model tier, and the upstream providers' current models
+and prices, change over time without an agent release; they are world data in
+`ah-lib`
+([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)),
+and the tier resolver limits the world data's tier models to the ones this
+facet says the version can select
+([Session-Settings.md § Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+
 - **Shape.** One entry per concept key of that suite, shared (`commands`,
   `agent-sandbox`, `compaction.threshold`, …) or agent-specific
   (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
@@ -502,9 +514,37 @@ facet of the agent, not of a mode.
     configuration file is shared by its sessions, and workspace hooks need
     `zcode hooks trust grant`).
 
-  ☐ The keys SAC-M11 promotes and SAC-M12's agent-specific keys, `native`
-  (with Cursor's `known_paths`) and `native-files.<id>` get entries with
-  their schema keys.
+  The keys SAC-M11 promoted (`config_facet/promoted.rs`; measured
+  2026-12-07 in
+  `docs/research/Agent-Configuration-Survey-2026-12/Promoted-Keys-Measurements.md`;
+  approval: pending): `checkpointing`, `compaction.auto` and `.threshold`,
+  `context-window`, `max-turns`, `headless-timeout`,
+  `session-retention-days`, `prompt-history`, `session-titles`, `ask-user`,
+  `output-style`, `output-styles`, `context.read-other-agents`,
+  `disabled-tools`, `subagent-delegation`, `web-search`, `web-fetch`,
+  `shell`, `shell-timeout-secs`, `tool-environment` (covering `inherit` and
+  `exclude`), `additional-directories`, `dangerous-command-guard`,
+  `agent-sandbox` (covering its nine fields, each sandbox field a feature),
+  `lsp.enabled`, `lsp.servers`, the promoted `ui.*` keys and
+  `agents.<agent>.{fallback-models,secondary-model,keymap}`. They are new
+  keys, so no seeded record was replaced. A boolean or enumerated key
+  carries the Session form's `Switch` or `Choice`; every other shape is the
+  **Promoted** form (`NativeForm::Promoted(PromotedForm)`): a number and its
+  conversion (fraction, percent, milliseconds, `"<n>d"`, `"<seconds>s"`, the
+  tokens of the launch model's context window), a string, a list, a tool
+  removal, the tool environment, a key table, the agent's sandbox shape, its
+  language-server shape, or output-style files. Beside them the facet holds
+  `MODEL_CONTEXT_WINDOWS` (Codex 0.167.1's catalog windows and the window
+  Claude Code 2.1.322 assumes), which the compaction conversions read, and
+  `LAUNCH_MODE_FLAGS` (the flags only a non-interactive or only an
+  interactive launch takes). Records rest on the measurement from the
+  measured version; Qwen Code's are documentation facts (`Any`), Goose's its
+  source at `52b3d7164` (from `1.61.0`), and ZCode's and the GUI launchers'
+  are `unverified` (`Any`). OpenCode `lsp.servers` has a second record, from
+  `2.0.0` (V2), `unsupported`.
+
+  ☐ SAC-M12's agent-specific keys, `native` (with Cursor's `known_paths`)
+  and `native-files.<id>` get entries with their schema keys.
 
 - **The upkeep check.** Step (b) of the
   [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches
@@ -533,6 +573,10 @@ this version`. The proposed adaptation of step (c) updates the facet: the
   holds from and the support the observation suggests. ZCode entries are
   checked from its documentation and source only, since running `zcode`
   opens its desktop application.
+  The check also reads the release's built-in model catalog against the
+  world data: a tier whose provider catalog names models the release's
+  catalog does not offer gets a line (`codex 0.170.0: model tier fast,
+world data: gpt-6-luna, not in the release's catalog`).
 
 <a id="mode-events"></a>
 

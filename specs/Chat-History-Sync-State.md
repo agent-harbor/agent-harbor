@@ -395,8 +395,9 @@ which also moves the conversations those releases stored under a wrong
 email. No release ships it, and it is retired once the operator's stores
 are migrated.
 
-That migration may create **archive accounts**, for accounts that can
-never be signed in again (an open operator decision, that document's §7):
+That migration creates **archive accounts** for accounts that can never be
+signed in again (that document's §7; _Approved 2026-12-08 by ZK (§10
+question 13: unresolvable accounts)._):
 
 - `account_key` is `archived:<n>`, a positive number unique per provider,
   assigned in the migration's map, so every device migrated with the same
@@ -1719,7 +1720,7 @@ four on real accounts and records the result here. The read-only live
 check of 2026-10-22 (§5.6 "Live checks"; its scrubbed per-run results are
 retained in `specs/evidence/chat-history-sync-state/hbr6-live-checks-2026-10-22/`)
 answered questions 2 and 3; questions 1 and 4 are still open. The operator
-decided question 5 on 2026-10-23. The account-id decision of 2026-10-25
+decided question 5 on 2026-10-23 and question 13 on 2026-12-08. The account-id decision of 2026-10-25
 (§4.1) resolves questions 5, 6 and 8 to 11 by design, and raised questions
 12 to 14.
 
@@ -1834,9 +1835,11 @@ decided question 5 on 2026-10-23. The account-id decision of 2026-10-25
     operator's migration.
 13. **Accounts that cannot be resolved.** 8 of the operator's 12
     email-keyed accounts had no reachable session on 2026-10-25.
-    **Open (operator):** archive them (the proposed default), require every
-    account to be signed in first, or drop them
+    **Decided 2026-12-08 (operator): archive them.** Each account that
+    cannot be resolved goes to a frozen archive account `archived:<n>`
+    (§4.1.4), under its email label, and can be re-keyed later
     (Chat-History-Account-Key-Migration.md §7).
+    _Approved 2026-12-08 by ZK (§10 question 13: unresolvable accounts)._
 14. **The ambiguous and wrong attributions in the operator's stores.** Two
     Grok profiles (P3 and P5 of the 2026-10-25 evidence) record a Grok
     email other than the account their sessions report now; a probe cannot

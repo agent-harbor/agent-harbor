@@ -140,7 +140,7 @@ describe('inbox prioritization scenario', () => {
       const serverNow = navigator.serverNow();
       if (expected.count !== undefined) expect(navigator.count(), where).toBe(expected.count);
       if (expected.current !== undefined) {
-        expect(current?.session.id ?? null, where).toBe(expected.current);
+        expect(current?.session?.id ?? null, where).toBe(expected.current);
       }
       if (expected.position !== undefined) {
         const place = navigator.position();
@@ -148,7 +148,7 @@ describe('inbox prioritization scenario', () => {
       }
       if (expected.canPrev !== undefined) expect(navigator.canPrev(), where).toBe(expected.canPrev);
       if (expected.next !== undefined) {
-        expect(navigator.peekNext()?.session.id, where).toBe(expected.next);
+        expect(navigator.peekNext()?.session?.id, where).toBe(expected.next);
       }
       if (expected.warmth !== undefined) {
         expect(warmthChip(current?.cacheWarmth, serverNow)?.label, where).toBe(expected.warmth);

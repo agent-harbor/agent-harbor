@@ -640,7 +640,8 @@ impl BackgroundProcessManager {
     /// A taken-over command on a pseudo-terminal that a person could answer
     /// is handed to a person instead of being removed (the fallback routing,
     /// reported to the observer, not in the returned list): one showing a
-    /// secret prompt, and one whose deadline came with no agent action.
+    /// secret prompt, and one whose deadline came with no agent action in
+    /// its current window.
     ///
     /// This method should be called periodically (e.g., on a timer or before
     /// listing processes) to prevent unbounded memory growth.
@@ -660,8 +661,9 @@ impl BackgroundProcessManager {
         #[cfg(unix)]
         self.close_ended_with_person();
         // A command a person could answer is handed to them instead of being
-        // terminated below: one showing a secret prompt, and one the agent
-        // never acted on whose deadline has come (the fallback routing).
+        // terminated below: one showing a secret prompt, and one whose
+        // deadline has come with no agent action since its timer last
+        // started (the fallback routing).
         #[cfg(unix)]
         self.route_to_a_person();
         let expired_ids: Vec<Uuid> = self
@@ -1007,9 +1009,10 @@ impl BackgroundProcessManager {
     /// auto-termination timer.
     ///
     /// Keys sent while the command is the agent's are the agent acting on
-    /// it: at its deadline it is then terminated rather than handed to a
-    /// person (the fallback routing). Keys sent while it is with a person are
-    /// the person's.
+    /// it: they open a new deadline window, so the command is not handed to
+    /// a person (the fallback routing) at the deadline it had before, only at
+    /// the end of a window with no agent action in it. Keys sent while it is
+    /// with a person are the person's (its deadline is suspended then).
     ///
     /// # Errors
     ///
@@ -1022,11 +1025,9 @@ impl BackgroundProcessManager {
         // A terminal's line discipline interprets the keys; a pipe-backed
         // process gets what a terminal would have done with them.
         terminal.send_keys(keys)?;
-        if entry.with_person.is_none() {
-            entry.agent_acted = true;
-        }
         if let Some(process) = self.processes.get_mut(&id) {
-            // Interaction resets the auto-termination timer.
+            // Interaction resets the auto-termination timer: a new deadline
+            // window, with no agent action in it yet.
             process.refresh_timeout();
         }
         Ok(())
@@ -1195,7 +1196,6 @@ impl BackgroundProcessManager {
         };
         if let Some(entry) = self.taken_over.get_mut(&key) {
             entry.with_person = Some(item.clone());
-            entry.been_with_person = true;
         }
         // A person answering a prompt is not an agent that forgot the
         // command: the watchdog leaves it alone until it is handed back.
@@ -1367,8 +1367,18 @@ impl BackgroundProcessManager {
     ///   that has waited out the agent's grace
     ///   ([`crate::handover::secret_prompt_grace`]) or reached its deadline;
     ///   or
-    /// - reached its **deadline** with no agent action (no keys from the
-    ///   agent) and has never been with a person.
+    /// - reached its **deadline** with no agent action in its current
+    ///   window, unless the same prompt it was handed back with is still on
+    ///   its screen (its terminal wrote nothing since the latest hand-back,
+    ///   [`TakenOver::wrote_since_hand_back`]; since 2026-12-08). The window
+    ///   is the time
+    ///   since the timer last started (the takeover, the agent's latest keys,
+    ///   the latest hand-back). Every agent action restarts the timer (keys)
+    ///   or suspends it (`ask-user`), so a deadline that arrives always ends a
+    ///   window without one: nothing the agent did in an earlier window keeps
+    ///   the command from a person (`specs/Agent-Anti-Halting.md` § "Handing
+    ///   a command to a person", "Routing without the agent", since
+    ///   2026-12-07).
     ///
     /// The hand-over is [`Self::ask_user`]'s; a command it refuses (one that
     /// has ended) is left to the deadline. A screen is rendered only when its
@@ -1397,7 +1407,12 @@ impl BackgroundProcessManager {
                     || now.duration_since(since)
                         >= crate::handover::secret_prompt_grace(process.timeout)
             });
-            let unattended = expired && !entry.agent_acted && !entry.been_with_person;
+            // Expiry itself means no agent action in the window: any would
+            // have restarted (keys) or suspended (`ask-user`) the timer.
+            // After a hand-back, only a screen that changed since is routed
+            // again: the same prompt was the person's, and they gave it back
+            // (the bound on re-routing; it is terminated below).
+            let unattended = expired && entry.wrote_since_hand_back();
             if secret_prompt_due || unattended {
                 due.push((*key, secret_prompt_due));
             }
@@ -4486,11 +4501,14 @@ sleep 100000;
 
     /// The Verification test named in ICH1 (D3): the fallback routing of
     /// AAH-AREQ5. A command on a pseudo-terminal that shows a secret prompt,
-    /// or that the agent never acted on, is handed to a person at its
-    /// deadline — with the reason "The agent did not hand it over" — instead
-    /// of being terminated, and is alive past its timeout. Controls: a
-    /// command without a terminal is terminated at its timeout, and so is a
-    /// command on a terminal the agent acted on (`send-keys`). After a
+    /// or that the agent took no action on in its current deadline window,
+    /// is handed to a person — with the reason "The agent did not hand it
+    /// over" — instead of being terminated, and is alive past its timeout.
+    /// A command on a terminal the agent acted on (`send-keys`) has its timer
+    /// restarted and reaches a person a full timeout after the keys, not at
+    /// its original deadline (since 2026-12-07; it was terminated before).
+    /// Control: a command without a terminal is terminated at its timeout.
+    /// After a
     /// hand-back, a secret prompt still on the screen is not routed again (the
     /// command is terminated at the restarted deadline), while one printed
     /// after the hand-back is.
@@ -4594,14 +4612,17 @@ sleep 100000;
                 .collect::<Vec<_>>()
         ));
 
-        // Anti-vacuity: exactly the two commands a person could answer and the
-        // agent did not hand over were routed, each once, with the reason.
+        // Anti-vacuity: exactly the three commands a person could answer and
+        // the agent did not hand over were routed, each once, with the reason:
+        // the secret prompt after its grace, the untouched command at its
+        // deadline, and the acted-on one at its restarted deadline.
         let routed: Vec<&str> =
             handed_over.iter().map(|(item, _)| item.command_id.as_str()).collect();
         assert_eq!(
             routed,
-            vec!["cmd-sudo", "cmd-quiet"],
-            "the observer sees exactly the two fallback hand-overs, the secret prompt first: {log}"
+            vec!["cmd-sudo", "cmd-quiet", "cmd-acted"],
+            "the observer sees exactly the three fallback hand-overs, the secret prompt first \
+             and the acted-on command last: {log}"
         );
         for (item, _) in &handed_over {
             assert_eq!(item.reason, REASON, "{log}");
@@ -4610,6 +4631,7 @@ sleep 100000;
         }
         let (sudo_item, sudo_at) = handed_over[0].clone();
         let (quiet_item, quiet_at) = handed_over[1].clone();
+        let (acted_item, acted_routed_at) = handed_over[2].clone();
         assert_eq!(sudo_item.command_line, "sudo apt install hello", "{log}");
         assert!(
             sudo_item.last_output.iter().any(|line| line.contains("[sudo] password for x:")),
@@ -4630,17 +4652,31 @@ sleep 100000;
              {quiet_at:?}: {log}"
         );
 
-        // The controls were terminated at their deadlines, and only they.
+        // The agent's keys restarted cmd-acted's timer: it is left alone at
+        // its original deadline and reaches a person at the restarted one, a
+        // full timeout after the keys, idle at a non-secret prompt.
+        let keys_sent_at = keys_sent_at.unwrap_or_default();
+        assert!(
+            keys_sent_at > Duration::ZERO && keys_sent_at < TIMEOUT,
+            "the agent acted on cmd-acted inside its first window: {log}"
+        );
+        assert!(
+            acted_item.last_output.iter().any(|line| line.contains("Continue? [y/N]")),
+            "{log}"
+        );
+        assert!(
+            acted_routed_at >= keys_sent_at + TIMEOUT
+                && acted_routed_at <= keys_sent_at + TIMEOUT + TIMEOUT / 2,
+            "the acted-on command reaches a person at its restarted deadline, a timeout after \
+             the agent's keys, not at {acted_routed_at:?}: {log}"
+        );
+
+        // The control was terminated at its deadline, and only it.
         let removed: Vec<&str> = removed_at.iter().map(|(name, _)| *name).collect();
         assert_eq!(
-            {
-                let mut sorted = removed.clone();
-                sorted.sort_unstable();
-                sorted
-            },
-            vec!["cmd-acted", "cmd-bare"],
-            "only the command without a terminal and the one the agent acted on are \
-             terminated: {log}"
+            removed,
+            vec!["cmd-bare"],
+            "only the command without a terminal is terminated: {log}"
         );
         let at = |name: &str| removed_at.iter().find(|(n, _)| *n == name).map(|(_, at)| *at);
         let bare_at = at("cmd-bare").unwrap_or_default();
@@ -4650,21 +4686,14 @@ sleep 100000;
             bare_at >= TIMEOUT && bare_at <= TIMEOUT + TIMEOUT / 2,
             "the command without a terminal is terminated at its timeout, not {bare_at:?}: {log}"
         );
-        let acted_at = at("cmd-acted").unwrap_or_default();
-        let keys_sent_at = keys_sent_at.unwrap_or_default();
         assert!(
-            acted_at >= keys_sent_at + TIMEOUT,
-            "the acted-on command is terminated a timeout after the agent's keys, not at \
-             {acted_at:?}: {log}"
+            poll_until(Instant::now() + Duration::from_secs(5), || terminated(
+                bare_pid
+            )),
+            "pid {bare_pid} is terminated: {log}"
         );
-        for pid in [bare_pid, acted_pid] {
-            assert!(
-                poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid)),
-                "pid {pid} is terminated: {log}"
-            );
-        }
         // The routed commands are alive past their timeout, with a person.
-        for (key, pid) in [(sudo, sudo_pid), (quiet, quiet_pid)] {
+        for (key, pid) in [(sudo, sudo_pid), (quiet, quiet_pid), (acted, acted_pid)] {
             assert!(
                 !terminated(pid),
                 "{} is alive past its timeout: {log}",
@@ -4761,6 +4790,362 @@ sleep 100000;
              ({quiet_again_at:?}): {log}"
         );
         assert!(!terminated(quiet_pid), "{log}");
+        manager.terminate_all();
+    }
+
+    /// ICH1 D3 follow-up (2026-12-07): only an agent action in the **current
+    /// deadline window** keeps a command from a person. `cmd-early` is
+    /// answered by the agent once (`send-keys`), then waits at a non-secret
+    /// prompt (`Continue? [y/N]`) with nothing more from the agent: at its
+    /// restarted deadline, a full timeout after the keys, it is handed to a
+    /// person with the fallback reason and is alive past that deadline — not
+    /// terminated because the agent once typed into it. Control: `cmd-kept`,
+    /// which the agent keeps answering every half timeout, has its timer
+    /// restarted each time and is neither routed nor terminated at its
+    /// original deadline or any later one while the agent acts; and
+    /// `cmd-early` itself is left alone at its original deadline. A command
+    /// without a terminal is still terminated at its deadline.
+    ///
+    /// Real processes on real pseudo-terminals, and the real watchdog
+    /// (`cleanup_expired`, the monitor's sampling tick) driven every 50 ms.
+    /// No mocks.
+    #[test]
+    fn an_agent_action_restarts_the_window_and_idle_after_it_routes_to_a_person() {
+        const TIMEOUT: Duration = Duration::from_millis(2000);
+        const TICK: Duration = Duration::from_millis(50);
+        const REASON: &str = "The agent did not hand it over";
+        let mut log = TestLog::new(
+            "an_agent_action_restarts_the_window_and_idle_after_it_routes_to_a_person",
+        );
+        let mut tree = ProcessTree::new("bgproc_deadline_window");
+        let (manager, transitions) = observed_manager(TIMEOUT);
+        let mut manager = manager.with_session_id("ses_window");
+
+        let (early_pid, early_terminal) =
+            spawn_on_pty(&mut tree, &mut log, CONFIRM_LOOP_SCRIPT, "Continue? [y/N]");
+        let (kept_pid, kept_terminal) =
+            spawn_on_pty(&mut tree, &mut log, CONFIRM_LOOP_SCRIPT, "Continue? [y/N]");
+        let bare_pid = spawn_without_terminal(&mut tree);
+        let started = Instant::now();
+        let early = manager
+            .take_over_as(
+                early_pid,
+                "./confirm --early".to_string(),
+                "cmd-early",
+                Some(early_terminal),
+            )
+            .expect("take cmd-early over");
+        let kept = manager
+            .take_over_as(
+                kept_pid,
+                "./confirm --kept".to_string(),
+                "cmd-kept",
+                Some(kept_terminal),
+            )
+            .expect("take cmd-kept over");
+        let bare = manager
+            .take_over_as(bare_pid, "sleep 600".to_string(), "cmd-bare", None)
+            .expect("take the command without a terminal over");
+        let names = |key: Uuid| match key {
+            key if key == early => "cmd-early",
+            key if key == kept => "cmd-kept",
+            key if key == bare => "cmd-bare",
+            _ => "unknown",
+        };
+
+        // Three timeouts under the watchdog. The agent answers `cmd-early`
+        // once, a quarter of a timeout in, and `cmd-kept` every half timeout.
+        let mut early_keys_at = None;
+        let mut kept_keys_at: Vec<Duration> = Vec::new();
+        let mut removed_at: Vec<(&str, Duration)> = Vec::new();
+        let mut handed_over: Vec<(HandoverItem, Duration)> = Vec::new();
+        while started.elapsed() < TIMEOUT * 3 {
+            if early_keys_at.is_none() && started.elapsed() >= TIMEOUT / 4 {
+                manager
+                    .send_keys(early, &KeySequence::from_text("n").enter())
+                    .expect("the agent answers cmd-early");
+                early_keys_at = Some(started.elapsed());
+            }
+            let kept_due = kept_keys_at.last().map_or(TIMEOUT / 4, |last| *last + TIMEOUT / 2);
+            if started.elapsed() >= kept_due {
+                manager
+                    .send_keys(kept, &KeySequence::from_text("n").enter())
+                    .expect("the agent answers cmd-kept");
+                kept_keys_at.push(started.elapsed());
+            }
+            for removed in manager.cleanup_expired() {
+                removed_at.push((names(removed.id), started.elapsed()));
+            }
+            while let Ok(transition) = transitions.try_recv() {
+                match transition {
+                    HandoverTransition::HandedOver { item } => {
+                        handed_over.push((item, started.elapsed()));
+                    }
+                    other => panic!("no item closes here: {other:?} {log}"),
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+        log.line(format!(
+            "removed {removed_at:?}; handed over {:?}; cmd-early keys at {early_keys_at:?}; \
+             cmd-kept keys at {kept_keys_at:?}; screen of cmd-early {:?}",
+            handed_over
+                .iter()
+                .map(|(item, at)| (item.command_id.clone(), *at))
+                .collect::<Vec<_>>(),
+            manager.pty_snapshot(early).map(|snapshot| snapshot.recent_output).ok()
+        ));
+        let early_keys_at =
+            early_keys_at.unwrap_or_else(|| panic!("the agent never answered cmd-early: {log}"));
+        assert!(
+            early_keys_at < TIMEOUT,
+            "the agent acted on cmd-early inside its first window: {log}"
+        );
+        // Anti-vacuity: the agent kept acting on cmd-kept through all three
+        // timeouts, each time inside the window the previous keys opened.
+        assert!(
+            kept_keys_at.len() >= 5
+                && kept_keys_at.windows(2).all(|pair| pair[1] - pair[0] < TIMEOUT),
+            "the agent kept answering cmd-kept: {log}"
+        );
+
+        // Only the command left idle after the agent's keys reached a person,
+        // once, with the fallback reason, a full timeout after the keys.
+        let routed: Vec<&str> =
+            handed_over.iter().map(|(item, _)| item.command_id.as_str()).collect();
+        assert_eq!(
+            routed,
+            vec!["cmd-early"],
+            "only cmd-early, idle for a whole window after the agent's keys, is handed to a \
+             person: {log}"
+        );
+        let (early_item, early_routed_at) = handed_over[0].clone();
+        assert_eq!(early_item.reason, REASON, "{log}");
+        assert_eq!(early_item.session_id, "ses_window", "{log}");
+        assert_eq!(early_item.command_line, "./confirm --early", "{log}");
+        assert!(
+            early_item.last_output.iter().any(|line| line.contains("Continue? [y/N]")),
+            "the item quotes the prompt it waits on: {log}"
+        );
+        assert_quotes_no_item_id(&early_item, &log);
+        assert!(
+            early_routed_at >= early_keys_at + TIMEOUT,
+            "the agent's keys restarted cmd-early's timer: it is not routed at its original \
+             deadline, nor before a full timeout after the keys, but at {early_routed_at:?}: \
+             {log}"
+        );
+        assert!(
+            early_routed_at <= early_keys_at + TIMEOUT + TIMEOUT / 2,
+            "cmd-early reaches a person at its restarted deadline, not at \
+             {early_routed_at:?}: {log}"
+        );
+
+        // Only the command without a terminal was terminated, at its deadline.
+        assert_eq!(
+            removed_at.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            vec!["cmd-bare"],
+            "neither command on a terminal is terminated: {log}"
+        );
+        let bare_at = removed_at[0].1;
+        assert!(
+            bare_at >= TIMEOUT && bare_at <= TIMEOUT + TIMEOUT / 2,
+            "the command without a terminal is terminated at its timeout, not {bare_at:?}: {log}"
+        );
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(5), || terminated(
+                bare_pid
+            )),
+            "the command without a terminal is terminated: {log}"
+        );
+
+        // cmd-early is alive past its deadline, with a person; cmd-kept is
+        // alive and still the agent's.
+        assert!(
+            !terminated(early_pid),
+            "cmd-early is alive past its deadline: {log}"
+        );
+        assert_eq!(
+            manager.with_person(early).map(|item| item.handed_over_at_ms),
+            Some(early_item.handed_over_at_ms),
+            "{log}"
+        );
+        assert!(!terminated(kept_pid), "cmd-kept is alive: {log}");
+        assert!(
+            manager.with_person(kept).is_none(),
+            "cmd-kept is still the agent's: {log}"
+        );
+        manager.terminate_all();
+    }
+
+    /// ICH1 D3 follow-up 2 (2026-12-08): after a hand-back the deadline
+    /// routes a command to a person **again** when the agent took no action
+    /// in the window, bounded by progress — unless the **same prompt** is
+    /// still on the screen, i.e. the command's terminal wrote nothing since
+    /// the hand-back (its byte counter at the hand-back). Both commands loop
+    /// on `Continue? [y/N]`; the agent hands both to a person and the person
+    /// hands both back. The agent answers `cmd-new` once, so it prints a new
+    /// `Continue? [y/N]` (the same text, new output), then leaves it idle for
+    /// a full window: at the deadline its keys restarted it is handed to a
+    /// person again, with the fallback reason and a new hand-over time, and
+    /// is alive. `cmd-same` gets nothing: the prompt the person handed back is
+    /// still the screen at its restarted deadline, so it is terminated there,
+    /// not routed, and its process is dead.
+    ///
+    /// Real processes on real pseudo-terminals, and the real watchdog
+    /// (`cleanup_expired`, the monitor's sampling tick) driven every 50 ms.
+    /// No mocks.
+    #[test]
+    fn after_a_hand_back_a_new_prompt_routes_again_and_the_same_prompt_is_terminated() {
+        const TIMEOUT: Duration = Duration::from_millis(2000);
+        const TICK: Duration = Duration::from_millis(50);
+        const REASON: &str = "The agent did not hand it over";
+        let mut log = TestLog::new(
+            "after_a_hand_back_a_new_prompt_routes_again_and_the_same_prompt_is_terminated",
+        );
+        let mut tree = ProcessTree::new("bgproc_reroute_after_hand_back");
+        let (manager, transitions) = observed_manager(TIMEOUT);
+        let mut manager = manager.with_session_id("ses_reroute");
+
+        let (new_pid, new_terminal) =
+            spawn_on_pty(&mut tree, &mut log, CONFIRM_LOOP_SCRIPT, "Continue? [y/N]");
+        let (same_pid, same_terminal) =
+            spawn_on_pty(&mut tree, &mut log, CONFIRM_LOOP_SCRIPT, "Continue? [y/N]");
+        let new = manager
+            .take_over_as(
+                new_pid,
+                "./confirm --new".to_string(),
+                "cmd-new",
+                Some(new_terminal),
+            )
+            .expect("take cmd-new over");
+        let same = manager
+            .take_over_as(
+                same_pid,
+                "./confirm --same".to_string(),
+                "cmd-same",
+                Some(same_terminal),
+            )
+            .expect("take cmd-same over");
+        let names = |key: Uuid| match key {
+            key if key == new => "cmd-new",
+            key if key == same => "cmd-same",
+            _ => "unknown",
+        };
+        let id_of = |transition: &HandoverTransition| match transition {
+            HandoverTransition::HandedOver { item } => format!("over:{}", item.command_id),
+            HandoverTransition::HandedBack { item, .. } => format!("back:{}", item.command_id),
+            other => format!("other:{other:?}"),
+        };
+
+        // The agent hands both to a person; the person hands both back, with
+        // `Continue? [y/N]` on each screen.
+        let new_first = manager
+            .ask_user("cmd-new", "ses_reroute", Some("Your call"))
+            .expect("hand cmd-new over");
+        manager
+            .ask_user("cmd-same", "ses_reroute", Some("Your call"))
+            .expect("hand cmd-same over");
+        manager.hand_back("cmd-new").expect("hand cmd-new back");
+        manager.hand_back("cmd-same").expect("hand cmd-same back");
+        let handed_back_at = Instant::now();
+        let mut seen: Vec<String> = Vec::new();
+        while let Ok(transition) = transitions.try_recv() {
+            seen.push(id_of(&transition));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                "over:cmd-new",
+                "over:cmd-same",
+                "back:cmd-new",
+                "back:cmd-same"
+            ],
+            "{log}"
+        );
+
+        // The agent answers cmd-new once: it asks `Continue? [y/N]` again.
+        manager
+            .send_keys(new, &KeySequence::from_text("n").enter())
+            .expect("the agent answers cmd-new");
+        let keys_sent_at = handed_back_at.elapsed();
+
+        // Three timeouts under the watchdog, the agent idle.
+        let mut removed_at: Vec<(&str, Duration)> = Vec::new();
+        let mut transitions_seen: Vec<String> = Vec::new();
+        let mut handed_over: Vec<(HandoverItem, Duration)> = Vec::new();
+        while handed_back_at.elapsed() < TIMEOUT * 3 {
+            for removed in manager.cleanup_expired() {
+                removed_at.push((names(removed.id), handed_back_at.elapsed()));
+            }
+            while let Ok(transition) = transitions.try_recv() {
+                transitions_seen.push(id_of(&transition));
+                if let HandoverTransition::HandedOver { item } = transition {
+                    handed_over.push((item, handed_back_at.elapsed()));
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+        log.line(format!(
+            "after the hand-back: removed {removed_at:?}; transitions {transitions_seen:?}; \
+             handed over at {:?}; cmd-new keys at {keys_sent_at:?}",
+            handed_over.iter().map(|(_, at)| *at).collect::<Vec<_>>(),
+        ));
+
+        // Anti-vacuity: exactly one transition, cmd-new back to a person.
+        assert_eq!(
+            transitions_seen,
+            vec!["over:cmd-new"],
+            "only cmd-new, which printed a new prompt after the hand-back, goes back to a \
+             person, once: {log}"
+        );
+        let (again, again_at) = handed_over[0].clone();
+        assert_eq!(again.reason, REASON, "{log}");
+        assert_eq!(again.session_id, "ses_reroute", "{log}");
+        assert_eq!(again.command_line, "./confirm --new", "{log}");
+        assert!(
+            again.last_output.iter().any(|line| line.contains("Continue? [y/N]")),
+            "the item quotes the prompt it waits on: {log}"
+        );
+        assert_quotes_no_item_id(&again, &log);
+        assert!(
+            again.handed_over_at_ms > new_first.handed_over_at_ms,
+            "a new hand-over, at a new time: {log}"
+        );
+        assert!(
+            again_at >= keys_sent_at + TIMEOUT && again_at <= keys_sent_at + TIMEOUT + TIMEOUT / 2,
+            "cmd-new reaches a person again at the deadline its keys restarted, not at \
+             {again_at:?}: {log}"
+        );
+        assert!(
+            !terminated(new_pid),
+            "cmd-new is alive past its deadline: {log}"
+        );
+        assert_eq!(
+            manager.with_person(new).map(|item| item.handed_over_at_ms),
+            Some(again.handed_over_at_ms),
+            "{log}"
+        );
+
+        // The bound: cmd-same, its screen unchanged since the hand-back, is
+        // terminated at its restarted deadline and not routed.
+        assert_eq!(
+            removed_at.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            vec!["cmd-same"],
+            "only cmd-same, the prompt the person handed back still on its screen, is \
+             terminated: {log}"
+        );
+        let same_at = removed_at[0].1;
+        assert!(
+            same_at >= TIMEOUT && same_at <= TIMEOUT + TIMEOUT / 2,
+            "cmd-same is terminated at its restarted deadline, not {same_at:?}: {log}"
+        );
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(5), || terminated(
+                same_pid
+            )),
+            "cmd-same's process is terminated: {log}"
+        );
+        assert!(manager.with_person(same).is_none(), "{log}");
         manager.terminate_all();
     }
 

@@ -29,16 +29,11 @@ pub(crate) struct TakenOver {
     /// The hand-over while the command is **with a person**
     /// (`ah agent ask-user`); `None` while it is the agent's.
     pub(crate) with_person: Option<HandoverItem>,
-    /// Whether the agent acted on the command: it sent keys while the
-    /// command was its own. Such a command is terminated at its deadline
-    /// rather than handed to a person (unless a secret prompt is on screen).
-    pub(crate) agent_acted: bool,
-    /// Whether the command has been with a person (handed over by the agent
-    /// or the watchdog). It is then not handed over again at a deadline.
-    pub(crate) been_with_person: bool,
-    /// The terminal's byte count at the latest hand-back: a secret prompt
-    /// counts only when the command wrote more since, so the prompt a person
-    /// handed back does not bounce straight back to them.
+    /// The terminal's byte count at the latest hand-back; `None` until the
+    /// command is first handed back. A deadline or a secret prompt routes it
+    /// to a person again only when the command wrote more since, so the
+    /// prompt a person handed back does not bounce straight back to them
+    /// ([`Self::wrote_since_hand_back`]).
     pub(crate) bytes_at_hand_back: Option<u64>,
     /// The terminal's byte count the secret-prompt check last looked at; the
     /// screen is rendered again only when it changed.
@@ -55,8 +50,6 @@ impl TakenOver {
             containment,
             terminal,
             with_person: None,
-            agent_acted: false,
-            been_with_person: false,
             bytes_at_hand_back: None,
             screen_checked_at: None,
             secret_prompt_since: None,
@@ -87,8 +80,7 @@ impl TakenOver {
             return;
         }
         self.screen_checked_at = Some(bytes);
-        let printed_since_hand_back = self.bytes_at_hand_back.is_none_or(|at| bytes > at);
-        let secret = printed_since_hand_back
+        let secret = self.wrote_since_hand_back()
             && terminal
                 .prompt_line()
                 .is_some_and(|line| crate::handover::is_secret_prompt(&line));
@@ -97,6 +89,21 @@ impl TakenOver {
         } else {
             None
         };
+    }
+
+    /// Whether the screen may show a prompt the person has not seen: the
+    /// command was never handed back, or its terminal wrote since the latest
+    /// hand-back (its byte counter moved; the echo of keys counts, and so
+    /// does a prompt printed again with the same text). `false` means **the
+    /// same prompt** the person handed back is still the screen
+    /// (`specs/Agent-Anti-Halting.md` § "Routing without the agent", "After a
+    /// hand-back"). One atomic load.
+    pub(crate) fn wrote_since_hand_back(&self) -> bool {
+        match (self.bytes_at_hand_back, self.terminal.as_ref()) {
+            (None, _) => true,
+            (Some(at), Some(terminal)) => terminal.total_bytes() > at,
+            (Some(_), None) => false,
+        }
     }
 
     /// The command was handed back to the agent: remember how much it had

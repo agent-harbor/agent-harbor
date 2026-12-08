@@ -241,10 +241,12 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         // Claude Code's tool-permission dialog is a numbered option list
         // under a question too. It is a permission gate, so it is recognized
         // as one before the `AskUserQuestion` picker is looked for.
-        QuestionAgent::Claude => {
-            recognize_claude_permission_prompt(&lines, usize::from(screen.size().1))
-                .or_else(|| recognize_claude(&lines))
-        }
+        // Claude Code's folder-trust dialog is an unnumbered option list under
+        // a paragraph; the `AskUserQuestion` recognizer would take its last
+        // line above the options (`Security guide`) for the question.
+        QuestionAgent::Claude => recognize_claude_folder_trust(&lines)
+            .or_else(|| recognize_claude_permission_prompt(&lines, usize::from(screen.size().1)))
+            .or_else(|| recognize_claude(&lines)),
         QuestionAgent::Gemini => recognize_gemini(&lines),
         // Qwen Code is a fork of Gemini CLI, but its genuine question tool is
         // `ask_user_question`, which renders a BOXED, NUMBERED variant of Claude's
@@ -1700,6 +1702,101 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
     } else {
         None
     }
+}
+
+/// The heading of Claude Code's folder-trust dialog (2.1.322).
+const CLAUDE_FOLDER_TRUST_HEADING: &str = "Accessing workspace:";
+
+/// Recognize Claude Code's folder-trust dialog: the `Accessing workspace:`
+/// heading, the folder it names, a question paragraph, and an unnumbered option
+/// list with one `❯`-focused row above the `Enter to confirm` hint.
+///
+/// It is a dialog, not a permission gate: no operation is pending, and
+/// answering it decides only whether Claude Code starts in this folder
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate"). The
+/// whole of it is read (AQA-AREQ4): the heading is the title, the rows between
+/// the heading and the question are the detail, the first paragraph with a `?`
+/// is the prompt, and every option keeps Claude Code's wording and order.
+/// Anything short of that layout, including an option list with no single
+/// focused row, is not this dialog.
+fn recognize_claude_folder_trust(lines: &[String]) -> Option<RecognizedQuestion> {
+    let rows: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+    let heading = rows.iter().rposition(|row| *row == CLAUDE_FOLDER_TRUST_HEADING)?;
+
+    // The paragraphs below the heading, each a run of non-empty rows.
+    let mut paragraphs: Vec<(usize, usize)> = Vec::new();
+    let mut row = heading + 1;
+    while row < rows.len() {
+        if rows[row].is_empty() {
+            row += 1;
+            continue;
+        }
+        let start = row;
+        while row < rows.len() && !rows[row].is_empty() {
+            row += 1;
+        }
+        paragraphs.push((start, row));
+    }
+
+    let question = paragraphs
+        .iter()
+        .position(|&(start, end)| rows[start..end].iter().any(|row| row.contains('?')))?;
+    let (question_start, question_end) = paragraphs[question];
+    let prompt = rows[question_start..question_end].join(" ");
+    let detail = joined_rows(
+        paragraphs[..question]
+            .iter()
+            .flat_map(|&(start, end)| rows[start..end].iter().copied()),
+    );
+
+    // The option list: the paragraph below the question holding the focused
+    // row, followed by the confirmation hint.
+    let options_index = question
+        + 1
+        + paragraphs[question + 1..]
+            .iter()
+            .position(|&(start, end)| rows[start..end].iter().any(|row| row.starts_with('❯')))?;
+    let (options_start, options_end) = paragraphs[options_index];
+    let (hint_start, _) = *paragraphs.get(options_index + 1)?;
+    if !is_chrome(rows[hint_start]) {
+        return None;
+    }
+    let options: Vec<RecognizedOption> = (options_start..options_end)
+        .map(|row| {
+            let focused = rows[row].starts_with('❯');
+            RecognizedOption {
+                row,
+                label: rows[row].trim_start_matches('❯').trim().to_string(),
+                focused,
+                selected: focused,
+                description: None,
+                free_text: false,
+                key: None,
+            }
+        })
+        .collect();
+    if options.len() < 2
+        || options.iter().filter(|option| option.focused).count() != 1
+        || options.iter().any(|option| option.label.is_empty())
+    {
+        return None;
+    }
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Claude,
+        prompt,
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: false,
+        review_step: false,
+        context: PromptContext {
+            title: Some(CLAUDE_FOLDER_TRUST_HEADING.to_string()),
+            detail,
+            ..PromptContext::default()
+        },
+    })
 }
 
 /// The question GitHub Copilot CLI asks in its "Confirm folder trust" dialog.

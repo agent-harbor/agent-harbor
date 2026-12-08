@@ -255,6 +255,28 @@ describe('the answered call routes', () => {
 });
 
 describe('readVoiceCallVerdict', () => {
+  it("reads the engine's confidence, its level and the turns it cites (WCALL-AREQ5)", () => {
+    expect(
+      readVoiceCallVerdict({
+        n: 1,
+        state: 'to_confirm',
+        text: 'T',
+        confidence: { level: 'low', turns: [2, 4] },
+      }),
+    ).toEqual({ n: 1, state: 'to_confirm', text: 'T', confidence: 'low', confidenceTurns: [2, 4] });
+    expect(
+      readVoiceCallVerdict({
+        n: 1,
+        state: 'to_confirm',
+        confidence: { level: 'sure', turns: [1] },
+      }),
+    ).toEqual({ n: 1, state: 'to_confirm' });
+    expect(readVoiceCallVerdict({ n: 1, state: 'delegated', confidence: null })).toEqual({
+      n: 1,
+      state: 'delegated',
+    });
+  });
+
   it('reads a verdict, its error and confidence, and refuses what is not one', () => {
     expect(readVoiceCallVerdict({ n: 1, state: 'failed', error: 'the brain timed out' })).toEqual({
       n: 1,

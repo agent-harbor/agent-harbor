@@ -187,6 +187,7 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
+        created_from_request: true,
         extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extensions.as_ref(),
         ),
@@ -205,6 +206,11 @@ pub(crate) fn hosted_task_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
+                    request.working_copy_mode.as_deref().unwrap_or("in_place"),
+                )),
+                transport: None,
                 snapshot_provider: request
                     .working_copy_mode
                     .clone()
@@ -407,6 +413,7 @@ fn task_session_record(
         history_exposed_repositories: Vec::new(),
         priority,
         origin_front_end: origin_front_end.clone(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -616,6 +623,7 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
+        created_from_request: true,
         extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extensions.as_ref(),
         ),
@@ -634,6 +642,11 @@ async fn create_executor_startup_anchor_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
+                    request.working_copy_mode.as_deref().unwrap_or("in_place"),
+                )),
+                transport: None,
                 snapshot_provider: request
                     .working_copy_mode
                     .clone()
@@ -3265,7 +3278,7 @@ pub async fn stream_task_events(
     let mut history = Vec::new();
     let mut keys = Vec::new();
     for (session_order, session_id) in session_ids.iter().enumerate() {
-        let events = load_session_events(&state, session_id).await;
+        let events = load_session_events(&state, session_id, "task_events_stream").await;
         // Each session's events are ordered by its own history's keys (a
         // seconds-era budget event is ordered by its millisecond time), then
         // the sessions are interleaved by them.

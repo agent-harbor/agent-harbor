@@ -113,6 +113,15 @@ pub enum DeliveryError {
     /// normal human Input-Required flow.
     #[error("decision was deferred to the human; nothing to deliver")]
     DeferredToHuman,
+    /// The action sends nothing into the session: a reframe (the fork asked
+    /// the developer a reframed question itself) or a pass-on (the item is
+    /// left for the developer). The caller records it on the item instead
+    /// (`specs/Manager-Agent.md` FM-AREQ55).
+    #[error("action {kind} sends nothing into the session")]
+    NothingToDeliver {
+        /// The action kind (wire tag).
+        kind: &'static str,
+    },
     /// The chosen action's required payload was absent (e.g. an
     /// `answer_blocking_question` with no `answer`). This should not happen for
     /// an outcome produced by the M0 framework (which validates on parse), but
@@ -235,6 +244,19 @@ impl ManagerDelivery {
             ConsentDecision::Act(action) => action,
             ConsentDecision::DeferToHuman(_) => return Err(DeliveryError::DeferredToHuman),
         };
+
+        // A reframe or a pass-on sends nothing into the session: the fork
+        // already asked the developer, or the question is left with them
+        // (`specs/Manager-Agent.md` FM-AREQ55). Refused before anything is
+        // marked, recorded or sent.
+        if matches!(
+            action.kind(),
+            ManagerActionKind::Reframe | ManagerActionKind::PassOn
+        ) {
+            return Err(DeliveryError::NothingToDeliver {
+                kind: action.action.as_str(),
+            });
+        }
 
         // A session parked on its question waits on the blocking RPC that
         // asked it, and takes whatever reaches it as the reply: the release
@@ -373,6 +395,11 @@ fn continuation_message(action: &ManagerAction) -> Result<String, DeliveryError>
         }
         ManagerActionKind::MakeProductDecision => (action.decision.as_deref(), "decision"),
         ManagerActionKind::AnswerBlockingQuestion => (action.answer.as_deref(), "answer"),
+        ManagerActionKind::Reframe | ManagerActionKind::PassOn => {
+            return Err(DeliveryError::NothingToDeliver {
+                kind: action.action.as_str(),
+            });
+        }
     };
     text.map(str::to_string).ok_or(DeliveryError::MissingPayload {
         kind: action.action.as_str(),
@@ -484,6 +511,10 @@ mod tests {
             answer: Some(answer.into()),
             decision: None,
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         }
     }
 
@@ -495,6 +526,10 @@ mod tests {
             answer: None,
             decision: None,
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         }
     }
 
@@ -815,6 +850,10 @@ mod tests {
                 answer: None,
                 decision: None,
                 rationale: None,
+                reason: None,
+                spec_refs: Vec::new(),
+                sources: Vec::new(),
+                reframed_request_id: None,
             },
             ManagerAction {
                 action: ManagerActionKind::MakeProductDecision,
@@ -823,6 +862,10 @@ mod tests {
                 answer: None,
                 decision: Some("Adopt X.".into()),
                 rationale: None,
+                reason: None,
+                spec_refs: Vec::new(),
+                sources: Vec::new(),
+                reframed_request_id: None,
             },
         ] {
             let kind = action.kind();
@@ -854,6 +897,56 @@ mod tests {
         }
     }
 
+    /// FM-AREQ55: a reframe or a pass-on is not a delivery. Carried out at
+    /// a parked question or at a turn end, live or dormant, nothing reaches
+    /// the agent, no feedback request is answered and the timeline is not
+    /// touched: `carry_out` says there is nothing to deliver.
+    #[tokio::test]
+    async fn reframe_and_pass_on_deliver_nothing() {
+        let reframe = ManagerAction::parse(
+            r#"{"action":"reframe","reason":"gap","reframed_request_id":"7"}"#,
+        )
+        .expect("reframe");
+        let pass_on =
+            ManagerAction::parse(r#"{"action":"pass_on","reason":"the developer's call"}"#)
+                .expect("pass_on");
+        for action in [reframe, pass_on] {
+            for dp in [
+                DecisionPoint::parked("fr-q", "Which cache policy?", vec![]),
+                DecisionPoint::turn_end("Implemented parser.", vec![]),
+            ] {
+                for dormant in [false, true] {
+                    let kind = action.kind();
+                    let feedback = Arc::new(RecordingFeedback::default());
+                    let delivery = ManagerDelivery::new(feedback.clone());
+                    let sink = Arc::new(RecordingSink::default());
+                    let agent = Arc::new(MockRunningAgent::new("s-nothing", vec![]));
+                    let mut session = if dormant {
+                        dormant_session("s-nothing", sink.clone())
+                    } else {
+                        let mut live = Session::live("s-nothing", agent.clone());
+                        live.set_lifecycle_sink(sink.clone());
+                        live.set_inbox(Arc::new(RecordingInbox::default()));
+                        live
+                    };
+                    let outcome = act_outcome(action.clone(), &dp);
+                    let err = delivery.carry_out(&mut session, &dp, &outcome).await.unwrap_err();
+                    assert!(
+                        matches!(err, DeliveryError::NothingToDeliver { kind: k } if k == kind.as_str()),
+                        "{kind:?} dormant={dormant}: {err:?}"
+                    );
+                    assert!(recorded_prompts(&agent).await.is_empty(), "{kind:?}");
+                    assert!(feedback.calls.lock().unwrap().is_empty(), "{kind:?}");
+                    assert!(sink.events.lock().unwrap().is_empty(), "{kind:?}");
+                    assert!(
+                        !session.is_awaiting_input(),
+                        "{kind:?}: not marked awaiting"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn deferred_decision_delivers_nothing() {
         let feedback = Arc::new(RecordingFeedback::default());
@@ -869,6 +962,10 @@ mod tests {
             answer: None,
             decision: Some("Adopt X.".into()),
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         };
         let dp = DecisionPoint::parked("fr-x", "Adopt X?", vec![]);
         let consent = ConsentBoundary::conservative().evaluate(action.clone());

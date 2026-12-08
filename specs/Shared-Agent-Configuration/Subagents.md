@@ -109,14 +109,15 @@ reach a subagent through `tools` (`mcp:<server>`).
 
 `model` names a tier or a model: `inherit` (or absent) writes no model, a
 tier resolves through `agent-config.model-tiers.<tier>.<agent>` (any
-`--agent` spelling of the agent; the defaults that ship in ah-lib are its
-lowest layer, [Session-Settings.md](Session-Settings.md#model-and-reasoning-effort)),
+`--agent` spelling of the agent) and otherwise through ah-lib's world data,
+limited to the models the agent version can select
+([Session-Settings.md](Session-Settings.md#model-and-reasoning-effort)),
 and a tier with no model for the agent is a `partial` loss (the subagent runs
 on the session's model). Commands resolve their `model` through the same
 resolver. Every configured `model-tiers` value gets a report line:
 `delivered` naming the subagents and commands that used it, or `ignored` when
-none of the launch uses the tier or it is for another agent; a shipped
-default gets one only when an item used it.
+none of the launch uses the tier or it is for another agent; a world-data
+tier model gets one only when an item used it.
 
 ## Native forms
 

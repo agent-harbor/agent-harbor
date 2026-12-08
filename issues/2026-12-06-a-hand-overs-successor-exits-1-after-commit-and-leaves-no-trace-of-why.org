@@ -56,6 +56,77 @@
   - The activation ran inside =systemd-run --user --scope -p KillMode=process=,
     so the successor was not killed with a transient unit.
 
+* Observed again: a downgrade by infra CD (2026-12-07)
+
+  gpu-server-002, 19:55:58Z. Infra's CD switch ran infra's pinned 0.6.17
+  (=agent-harbor-fleet-server=, =i5bjkixm…=)
+  =ah server activate-installed-version= against the running 0.6.22 daemon
+  (pid 3880065, outside the systemd unit):
+
+  #+begin_example
+  Error: successor daemon pid 8842 exited with status exit status: 1 after predecessor daemon
+  pid 3880065 was told to drain, before taking over .../server.pid (last phase failed-after-commit
+  (the successor stopped after commit before publishing its PID file)); predecessor daemon pid
+  3880065 is still running (shutting down); no daemon is serving yet, but a daemon process holds
+  the instance lock ... without a PID file ...; the activation pointer already names
+  /nix/store/i5bjkixmx1bxq9jxm6xhxgpd0mmw2kkc-agent-harbor-fleet-server
+  #+end_example
+
+  - This time the successor wrote to =daemon.log=. It took the instance lock
+    at 19:56:00.79, published the salvage-window extension, read the REST API
+    keys and started the local resource reconciler. It logged twice "the
+    database was migrated by a newer build; opening it without applying
+    anything (class ahead)", the second time at 19:56:01.146. Then it exited 1
+    with no error line. In the start order of 0.6.22 (logged on the same host
+    at 23:37:46Z), the next step is binding the REST listener.
+  - The hand-over was a downgrade (0.6.22 → 0.6.17) onto a database a newer
+    build had migrated.
+  - The same switch also started the enabled but inactive NixOS user unit
+    =agent-harbor-daemon.service= with the same 0.6.17 binary (pid 8472). It
+    waited on the instance lock during the hand-over, then served from
+    19:57:40Z on the same database. So the 0.6.17 binary starts on that
+    database. Whether the unit's start racing the successor caused the exit is
+    unknown: the error is still lost.
+  - The predecessor held the instance lock without a PID file until about
+    19:56:13 (its runtime teardown overran the 15 s deadline). No daemon
+    served for about 100 s. Its fleet Goodbye had already taken the executor
+    off the hub (see
+    [[file:2026-12-08-a-hand-over-drain-announces-goodbye-so-the-hub-drops-the-executor-even-when-a-successor-takes-over.org][2026-12-08-a-hand-over-drain-announces-goodbye-so-the-hub-drops-the-executor-even-when-a-successor-takes-over]]).
+
+  As in the earlier cases, the predecessor ran outside the systemd user unit
+  (it had been started by an out-of-band =activate-installed-version=). New
+  here: the version goes down, and a second start of the target build waited
+  on the instance lock at the same time.
+
+** arch, 2026-12-08 13:10Z (0.6.17 -> 0.6.22, upgrade)
+
+  Reported by agent-upgrades; evidence in arch:~/.local/share/agent-harbor/daemon.log
+  and arch:~/.local/state/ah-pin259/reapply.2.
+
+  - =ah daemon activate-installed-version= try 2: "successor daemon pid
+    1137014 exited with status 1 ... last phase failed-after-commit (the
+    successor stopped after commit before publishing its PID file)". The
+    predecessor (1096060) released its PID file and instance lock at
+    13:10:47.007; the successor took the lock at 13:10:47.040, published the
+    salvage-window extension, read the REST API keys and started the local
+    resource reconciler (13:10:47.143). Then it exited 1, again with no error
+    line.
+  - At 13:10:47.347 a second start of 0.6.22 (pid 1138169, under the user
+    systemd manager) took the instance lock in 0 ms, so the successor had
+    exited within those 200 ms. As in the 2026-12-07 case, a unit start of
+    the target build was waiting while the successor ran. The 0.6.24 NixOS
+    activation fix (881f70d7c5: a startup-service start backs out while a
+    hand-over is in progress) keeps the unit out of the hand-over; whether
+    that start is also what makes the successor exit is still unknown.
+  - 1138169 took 247 s before its PID file: the step "marking stale persisted
+    sessions interrupted" ran for 247,088 ms (WARN "daemon startup step was
+    slow; it delays the PID file"). Meanwhile no daemon answered, and
+    =ah session list= timed out at 30 s. The =recordings_index= sync WARNs
+    agent-upgrades noticed ("failed to synchronize daemon-local
+    recordings_index row") are 8 in that window and do not account for it.
+    A start-up step that holds the PID file for four minutes is a cost of
+    its own, apart from the exit.
+
 * Fix
 
   Not decided. Keep the successor's =stderr=: for example, a file next to

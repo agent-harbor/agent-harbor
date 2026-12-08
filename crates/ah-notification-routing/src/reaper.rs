@@ -27,7 +27,12 @@
 //!   pass (no per-tenant scheduling).  At A.6's scale this is fine;
 //!   a future iteration may bucket per tenant to keep the latency
 //!   bounded under load.
+//! * An expired `AlertsDigest` leaves its responsibility's count: with a
+//!   [`HolderFeed`] ([`TtlReaper::with_holder_feed`]) the reaper tells it, so
+//!   the holder's standing entry is restated (Agent-Notification-Channel.md
+//!   ANC-AREQ3).
 
+use crate::agent_session_duties::{HolderFeed, digest_reference};
 use crate::model::{DeliveryState, NotificationState};
 use crate::publish_await::{AwaitCancellation, PendingAwaitRegistry};
 use crate::state_machine::is_terminal_delivery;
@@ -45,12 +50,25 @@ pub const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(30);
 pub struct TtlReaper {
     store: Arc<NotificationStore>,
     awaiters: Arc<PendingAwaitRegistry>,
+    holder_feed: Option<Arc<dyn HolderFeed>>,
 }
 
 impl TtlReaper {
     /// Build a reaper bound to the supplied store + await registry.
     pub fn new(store: Arc<NotificationStore>, awaiters: Arc<PendingAwaitRegistry>) -> Self {
-        Self { store, awaiters }
+        Self {
+            store,
+            awaiters,
+            holder_feed: None,
+        }
+    }
+
+    /// This reaper, telling `feed` of each digest it expires, so the
+    /// responsibility's standing entry is restated.
+    #[must_use]
+    pub fn with_holder_feed(mut self, feed: Arc<dyn HolderFeed>) -> Self {
+        self.holder_feed = Some(feed);
+        self
     }
 
     /// Run one sweep.  Returns the number of notifications that were
@@ -106,6 +124,14 @@ impl TtlReaper {
             // Cancel any in-flight await so the `publish_and_await`
             // future wakes up with TimeoutError.
             self.awaiters.cancel(id, AwaitCancellation::Expired);
+            // An expired digest leaves its responsibility's count.
+            if let Some(feed) = &self.holder_feed {
+                if let Ok(Some(expired)) = self.store.get_notification(&org_id, id).await {
+                    if let Some(reference) = digest_reference(&expired) {
+                        feed.restate(&org_id, reference);
+                    }
+                }
+            }
             tracing::info!(
                 notification_id = %id,
                 org_id = %org_id,

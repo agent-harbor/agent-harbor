@@ -656,9 +656,23 @@ The implementation:
 - `crates/ah-cli/src/agent_hook.rs`: `ah agent-hook run`, dispatched on the
   argv fast path (`crates/ah-cli/src/hook_fast_path.rs`).
 
+SAC-M11 (the keys promoted from the agent-specific survey) is implemented,
+awaiting approval: their schema, validation and monotonic or consent-gated
+merge in `crates/ah-config-types/src/agent_config/` (six new
+`SecurityCriticalKey` entries); their facet records and the Promoted form in
+`crates/ah-scenario-format/src/agent_question/config_facet/promoted.rs`; and
+one emitter module per concept in `crates/ah-agents/src/agent_config/`
+(`session_behaviour.rs`, `tools_and_shell.rs`, `ui_promoted.rs`,
+`agent_sandbox.rs`, `lsp.rs`, sharing `promoted_forms.rs`), which plan into the
+session settings' outputs so each document and flag is delivered once. The
+Grok, Muse, Codex, Antigravity CLI and Claude Code adapters apply the
+launch-mode rule (no value set by the launch mode) and yield their own
+sandbox flag to `agent-sandbox`
+([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
+
 ☐ The rest extends:
 
-- the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
+- the configuration facet's entries for the keys SAC-M12 adds;
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
   specificity resolution in `agent_config::resolve`, and the native merge and
@@ -738,6 +752,13 @@ SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
 `sac_m3_agents_md_read_by_gemini_and_claude`,
 `sac_m3_instructions_fall_back_to_the_first_turn` and
 `sac_m3_agents_md_report_agrees_with_the_facet`.
+
+SAC-M8 (`crates/ah-cli/tests/agent_config_sac_m8.rs`, run by
+`just test-agent-config-e2e` against the agents installed and logged in on
+the host, each launched through `ah <agent>` with its model requests read
+from the transparent request capture):
+`sac_m8_command_expands_in_real_agent` and
+`sac_m8_launch_report_matches_effect`.
 
 The later milestones name theirs, including SAC-M11
 (promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,

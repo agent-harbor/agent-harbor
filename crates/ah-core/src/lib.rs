@@ -54,6 +54,7 @@ pub use ah_proc_contain::server_secrets;
 pub mod path_forms;
 pub mod push;
 pub mod recorder_control;
+pub mod recorder_process;
 pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;
 pub mod remote_workspace_files_enumerator;

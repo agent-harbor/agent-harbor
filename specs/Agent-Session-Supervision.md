@@ -2323,7 +2323,7 @@ attempt and operation rows after a race.
 A refusal changes nothing. The store's implementation is `commit_terminal`,
 `fence_recovery_replacement` and `record_replacement_stop` in
 `crates/ah-local-db/src/session_obligations.rs` (migration
-`20261207000200_session_recovery_replacement_stop`); the physical stop is
+`20261208130000_session_recovery_replacement_stop`); the physical stop is
 `stop_fenced_replacement` in
 `crates/ah-session-supervision/src/replacement_stop.rs`, through the kill
 path it shares with an adopted runner's owner

@@ -265,6 +265,9 @@ pub(crate) struct ScopeCaps {
     /// [`ScopeCaps::branch_limits`].
     branch: BranchCaps,
     pub(crate) policy: SpendEnforcerPolicy,
+    /// The organization's effective `soft_warn_percent`, which the task's own
+    /// ceiling warns at ([`task_ceiling_limit`]).
+    pub(crate) soft_warn_percent: u8,
     /// `[spend] paused_process_retire_after_secs` as the layers resolve it:
     /// the grace before the idle agent process of a session paused by budget
     /// is retired (`crate::budget_pause::retire_paused_processes`).
@@ -594,6 +597,7 @@ pub(crate) async fn scope_caps(
         limits,
         branch,
         policy,
+        soft_warn_percent: soft_org,
         paused_process_retire_after_secs,
         breaker_escalation_after_secs,
     })
@@ -1143,6 +1147,83 @@ pub(crate) async fn session_limits(
     Ok(limits)
 }
 
+/// The limit the task's own ceiling, the `budget` it was created with
+/// (`specs/Task-Orchestration-SDK.md` § "Spend budget"), sets at the proxies'
+/// turn gate (`specs/Spend-Circuit-Breakers.md` § "Boundary 1", item 1).
+///
+/// The ledger already keys a task's spend: it is the `campaign` scope's
+/// `per_campaign` row of the task, which every settled turn of the task's
+/// sessions updates. So the ceiling is a cap on that row, in the ceiling's
+/// unit, and the gate reads it with the same rollup read as every other cap.
+/// A refusal names `campaign` and `per_campaign`.
+///
+/// The breaker trips once the committed spend reaches `total`: the hard
+/// threshold is 100%, and a token ceiling is the smallest whole number of
+/// tokens at or above `total`, so `spent >= cap` is `spent >= total`. A USD
+/// ceiling is stored as microdollars rounded to the nearest one, as an
+/// authored USD cap is (`specs/Spend-Circuit-Breakers.md` § "Layered
+/// Precedence and Monotonic Tightening", "Normalisation"). It warns at the
+/// organization's `soft_warn_percent`, like a cap that sets none of its own.
+/// `None` for an uncapped task.
+pub(crate) fn task_ceiling_limit(
+    task_id: &str,
+    ceiling: &budget::BudgetCeiling,
+    soft_warn_percent: u8,
+) -> Option<SpendLimit> {
+    let total = ceiling.total?;
+    // `from_request` and `from_labels` admit only finite, non-negative
+    // totals; `as` saturates a total beyond the ledger's integers, which no
+    // committed spend reaches.
+    let (usd_microdollars, tokens) = match ceiling.unit {
+        BudgetUnit::Tokens => (None, Some(total.ceil() as u64)),
+        BudgetUnit::Usd => (Some((total * 1_000_000.0).round() as u64), None),
+    };
+    Some(SpendLimit {
+        scope_kind: SpendScopeKind::Campaign,
+        scope_id: task_id.to_string(),
+        window: SpendWindowKind::PerCampaign,
+        usd_microdollars,
+        tokens,
+        soft_warn_percent: soft_warn_percent.min(DEFAULT_HARD_PERCENT),
+        hard_limit_percent: DEFAULT_HARD_PERCENT,
+    })
+}
+
+/// The proxies' turn gate of `session` (`specs/Spend-Circuit-Breakers.md`
+/// § "Boundary 1", item 1): the session's scopes, every policy cap a turn of
+/// it is weighed against ([`session_limits`]) and its task's own ceiling
+/// ([`task_ceiling_limit`]), over the server's ledger.
+///
+/// The task's ceiling is read off the task's sessions, where task creation
+/// stamped it (`handlers::sdk::task_budget_ceiling`); an unreadable ceiling
+/// fails the gate's construction rather than leaving the task uncapped.
+///
+/// No proxy installs this gate for a production session yet
+/// (issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org);
+/// the test-support harness hands it to tests that run a real proxy.
+#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+pub(crate) async fn session_turn_gate(
+    state: &AppState,
+    session: &Session,
+) -> ServerResult<SpendGate> {
+    let target = session_target(state, session).await?;
+    let role = session_role(session);
+    let caps = scope_caps(state, &target, std::slice::from_ref(&role)).await?;
+    let mut limits = caps.limits.clone();
+    limits.extend(caps.branch_limits(&role, &session.id));
+    if let Some(task_id) = &target.campaign {
+        let tenant_ctx = session_tenant(session)?;
+        let sessions = crate::handlers::sdk::task_sessions(state, &tenant_ctx, task_id).await?;
+        let ceiling = crate::handlers::sdk::task_budget_ceiling(&sessions)?;
+        limits.extend(task_ceiling_limit(
+            task_id,
+            &ceiling,
+            caps.soft_warn_percent,
+        ));
+    }
+    gate_for(&caps, limits, state, &target, &role, &session.id)
+}
+
 /// The role a session runs as (its SDK role label), `unknown` without one,
 /// as the ledger and the dispatch gate name it.
 pub(crate) fn session_role(session: &Session) -> String {
@@ -1529,6 +1610,46 @@ mod tests {
             .filter(|row| row.scope_kind == kind && row.scope_id == id && row.window == window)
             .map(|row| row.spent_tokens)
             .sum()
+    }
+
+    /// The task's own ceiling caps its `campaign` row: a token ceiling trips
+    /// once the spend reaches `total` (the smallest whole number of tokens at
+    /// or above it), a USD ceiling at its rounded microdollars, both at a
+    /// 100% hard threshold, warning at the organization's threshold. An
+    /// uncapped task sets no limit.
+    #[test]
+    fn the_task_ceiling_caps_the_campaign_row_at_its_total() {
+        let ceiling = |unit, total| budget::BudgetCeiling { unit, total };
+        let tokens =
+            task_ceiling_limit("task-a", &ceiling(BudgetUnit::Tokens, Some(600_000.5)), 75)
+                .expect("a token ceiling is a limit");
+        assert_eq!(
+            (
+                tokens.scope_kind,
+                tokens.scope_id.as_str(),
+                tokens.window,
+                tokens.tokens,
+                tokens.usd_microdollars,
+                tokens.soft_warn_percent,
+                tokens.hard_limit_percent,
+            ),
+            (
+                SpendScopeKind::Campaign,
+                "task-a",
+                SpendWindowKind::PerCampaign,
+                Some(600_001),
+                None,
+                75,
+                100,
+            )
+        );
+        let exact = task_ceiling_limit("task-a", &ceiling(BudgetUnit::Tokens, Some(600_000.0)), 80)
+            .expect("a token ceiling is a limit");
+        assert_eq!(exact.tokens, Some(600_000));
+        let usd = task_ceiling_limit("task-a", &ceiling(BudgetUnit::Usd, Some(0.1)), 80)
+            .expect("a usd ceiling is a limit");
+        assert_eq!((usd.usd_microdollars, usd.tokens), (Some(100_000), None));
+        assert!(task_ceiling_limit("task-a", &ceiling(BudgetUnit::Tokens, None), 80).is_none());
     }
 
     #[test]

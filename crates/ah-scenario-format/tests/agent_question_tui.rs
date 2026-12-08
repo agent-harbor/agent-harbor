@@ -2502,3 +2502,55 @@ fn claude_question_row_is_not_a_chip() {
     let picker = recognize(QuestionAgent::Claude, parser.screen()).expect("Claude picker");
     assert_eq!(picker.context.title, None);
 }
+
+/// Claude Code 2.1.322's folder-trust dialog (`claude_2_1_322_folder_trust`,
+/// captured with `tmux capture-pane` in a new temporary folder) asks whether to
+/// trust the working folder, at a first launch there and at a relaunch whose
+/// folder Claude Code has not recorded as trusted. It waits on the operator, so
+/// it must be recognized or the session never shows as waiting. It is a dialog,
+/// not a permission gate: no operation is pending
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate"). The
+/// operator's prompt-parity requirement (AQA-AREQ4) asks that the browser
+/// recreate it whole: its heading, the folder it names, its question, and its
+/// two unnumbered options in Claude Code's wording and order, the focused one
+/// first.
+#[test]
+fn test_claude_folder_trust_dialog_is_recognized_as_a_dialog() {
+    let parser = golden_parser("claude_2_1_322_folder_trust");
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the folder-trust dialog waits on the operator and must be recognized");
+    assert_eq!(recognized.agent, QuestionAgent::Claude);
+    assert!(
+        !recognized.gate,
+        "a folder-trust dialog is not a permission gate"
+    );
+    assert_eq!(
+        recognized.prompt,
+        "Quick safety check: Is this a project you created or one you trust? (Like your own \
+         code, a well-known open source project, or work from your team). If not, take a \
+         moment to review what's in this folder first."
+    );
+    assert_eq!(
+        recognized.context.title.as_deref(),
+        Some("Accessing workspace:")
+    );
+    assert_eq!(
+        recognized.context.detail.as_deref(),
+        Some("/private/tmp/ni-m3b-trust.pzUF")
+    );
+    assert_eq!(recognized.context.command, None);
+    let RecognizedKind::Choice {
+        options,
+        multi_select,
+    } = &recognized.kind
+    else {
+        panic!(
+            "expected the dialog's two options, got {:?}",
+            recognized.kind
+        );
+    };
+    assert!(!multi_select);
+    let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, ["No, exit", "Yes, I trust this folder"]);
+    assert_eq!(recognized.focused_index(), Some(0));
+}

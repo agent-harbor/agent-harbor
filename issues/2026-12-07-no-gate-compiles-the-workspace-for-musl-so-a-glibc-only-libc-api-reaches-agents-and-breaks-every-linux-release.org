@@ -1,0 +1,62 @@
+#+TITLE: No gate compiles the workspace for musl, so a glibc-only libc API reaches agents and breaks every Linux release
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 90732925dd4b (agents), release dry run 47895189469
+  :area: the local and CI gates (=.pre-commit-config.yaml= clippy, =.github/workflows/ci.yml=); the static musl Nix outputs (=ah-musl-static=, =*-portable-release=, =nix/packages.nix=)
+  :kind: gap
+  :severity: high
+  :END:
+
+* Observed
+
+  Release dry run 47895189469 failed "Build Electron Linux (x64)". Its
+  =ah-portable-release=, the static musl =ah= that the app, the native packages
+  and the tarballs carry, did not compile:
+
+  #+begin_example
+  error[E0425]: cannot find function `statx` in crate `libc`
+     --> crates/sandbox-fs/src/mount_api.rs:256:15
+  #+end_example
+
+  =8ad7c99d24d= ("fix(sandbox): re-open nested writable areas by descriptor",
+  2026-12-06) used =libc::statx= and =libc::statx= the struct. The =libc= crate
+  defines both for musl only under its =musl_v1_2_3= cfg, which the release's
+  musl build does not set; on glibc they exist. The commit passed every gate on
+  its way to =agents=, because none of them compiles for musl:
+
+  - the pre-commit and pre-push clippy hooks lint the host (glibc) target only;
+  - the landing queue's gate runs those hooks;
+  - =agents= has no CI, and the musl outputs are built only by =release.yml=,
+    which runs at a release or a dispatched dry run.
+
+  So the break surfaced only in the next release dry run, a day later, and
+  every Linux release from =agents= was blocked until it was fixed
+  (=bpp-sandbox-fs-musl-statx=, which calls =statx= through =syscall(SYS_statx)=
+  with the kernel's =struct statx=).
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] ships static musl builds of the
+  CLI in the native packages, the Electron app's =resources/cli/= and the
+  portable and static tarballs (§ "WebUI embedding and verification", Build
+  contract), on x86_64 and aarch64. A change
+  that does not compile for that target should be refused before it lands, not
+  found by the next release.
+
+* Options
+
+  1. A pre-push or landing-queue check that runs =cargo check
+     --target x86_64-unknown-linux-musl= on the packages the musl outputs build
+     (or on the packages a push touches), with the musl target in the dev
+     shell's Rust toolchain.
+  2. The landing queue's gate builds =ah-portable-release= when a push changes
+     Rust code. Slower, but it is the real release build.
+  3. A scheduled build of the musl outputs on =agents= (for example nightly),
+     reporting a failure to the committer. It catches the break within a day
+     instead of at a release, but does not refuse it.
+
+  Option 1 is the cheapest refusal, and the closest to how the glibc target is
+  already gated.

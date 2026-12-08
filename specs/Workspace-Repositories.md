@@ -792,11 +792,11 @@ session must not pay for copying or scanning the repositories it does not use.
    command launched in it does. Session subsets have no provider selection,
    provider code or launcher of their own. The provider is one of:
 
-   | Platform | Copy-on-write providers for session subsets                                                                            |
-   | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-   | Linux    | ZFS clone (through the snapshots daemon), Btrfs snapshot, AgentHarborFS branch (FUSE)                                  |
-   | macOS    | AgentHarborFS branch (FSKit, FUSE-T fallback); ZFS clone is experimental and hidden: used only when explicitly enabled |
-   | Windows  | AgentHarborFS branch (WinFsp)                                                                                          |
+   | Platform | Copy-on-write providers for session subsets                                                           |
+   | -------- | ----------------------------------------------------------------------------------------------------- |
+   | Linux    | ZFS clone (through the snapshots daemon), Btrfs snapshot, AgentHarborFS branch (FUSE)                 |
+   | macOS    | AgentHarborFS branch (FSKit); ZFS clone is experimental and hidden: used only when explicitly enabled |
+   | Windows  | AgentHarborFS branch (WinFsp)                                                                         |
 
    AgentHarborFS's interpose mode is experimental on all three platforms. It
    is used when the deployment names it
