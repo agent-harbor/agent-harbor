@@ -230,6 +230,26 @@ impl OverloadHoldSequences {
         }
     }
 
+    /// When the open held sequence of `session` began (its first overload),
+    /// for a request sent with `request_headers` that [takes part](takes_part)
+    /// in it: the turn that request belongs to has been held since then, and
+    /// the cap on one turn's total hold counts from it
+    /// ([`crate::overload::OverloadRetry::in_turn_held_since`], HD-AREQ7).
+    /// `None` when no sequence is open, or the request does not take part.
+    pub fn held_since(
+        &self,
+        session: &str,
+        request_headers: &[(String, String)],
+    ) -> Option<SystemTime> {
+        if !takes_part(request_headers) {
+            return None;
+        }
+        self.lock()
+            .open
+            .get(session)
+            .map(|sequence| UNIX_EPOCH + Duration::from_nanos(sequence.started_at_ns))
+    }
+
     /// Keep `template` as the probe template of `session`'s latest hand-off,
     /// replacing the one before, when the request sent with
     /// `request_headers` [takes part](takes_part). Each proxy path calls it
@@ -411,6 +431,38 @@ mod tests {
             "a later stop is a new sequence"
         );
         assert_eq!(next.held_ms(), 0, "handed back at once: held from now");
+    }
+
+    /// The open sequence's start is when the turn's hold began, for the
+    /// main conversation's requests only, and only while it is open.
+    #[test]
+    fn held_since_is_the_open_sequence_start_of_the_main_conversation() {
+        let sequences = OverloadHoldSequences::default();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        assert_eq!(sequences.held_since("s", &[]), None, "nothing open");
+        sequences.delivered(
+            "s",
+            &[],
+            transports::MITM_HTTP,
+            handoff(3, Some(t0)),
+            t0 + Duration::from_secs(181),
+        );
+        assert_eq!(sequences.held_since("s", &[]), Some(t0));
+        assert_eq!(sequences.held_since("other", &[]), None, "per session");
+        let side_call = [("x-openai-subagent".to_string(), "review".to_string())];
+        assert_eq!(
+            sequences.held_since("s", &side_call),
+            None,
+            "a sub-agent's request is not held as part of the main turn"
+        );
+        sequences.delivered(
+            "s",
+            &[],
+            transports::MITM_HTTP,
+            Delivered::Answered,
+            t0 + Duration::from_secs(200),
+        );
+        assert_eq!(sequences.held_since("s", &[]), None, "the answer ended it");
     }
 
     /// A sub-agent's or a side call's request neither opens, extends nor ends

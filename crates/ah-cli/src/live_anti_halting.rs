@@ -296,6 +296,7 @@ pub fn overload_resume_config(
         first_interval: resume.first_interval,
         max_interval: resume.max_interval,
         prompt: resume.prompt.clone(),
+        max_hold: resume.max_hold,
     }
 }
 
@@ -669,7 +670,8 @@ mod tests {
                     "max_attempts": 0,
                     "first_interval": "1s",
                     "max_interval": "4s",
-                    "prompt": "Resume, please."
+                    "prompt": "Resume, please.",
+                    "max_hold": "90s"
                 }
             }
         }));
@@ -681,6 +683,7 @@ mod tests {
                 first_interval: Duration::from_secs(1),
                 max_interval: Duration::from_secs(4),
                 prompt: "Resume, please.".to_string(),
+                max_hold: Duration::from_secs(90),
             }
         );
         assert!(

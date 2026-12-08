@@ -3282,7 +3282,21 @@ impl LlmApiProxy {
         // The waits the proxy absorbs inside this request, kept here (not in
         // the response) so a request that ends in an error still reports
         // them on its span.
-        let mut wait_timing = RequestWaitTiming::default();
+        let mut wait_timing = RequestWaitTiming {
+            // A re-send of a turn the proxy already handed back: the cap on
+            // the turn's total overload hold counts from the turn's first
+            // overload (HD-AREQ7). This proxy's sequences carry no session
+            // id (`crate::overload_sequence`).
+            overload_turn_held_since: self.overload_sequences.held_since(
+                "",
+                &request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            ..RequestWaitTiming::default()
+        };
         let result = match request.mode {
             ProxyMode::Live => self.handle_live_request(&request, &mut wait_timing, record).await,
             ProxyMode::Scenario => {
@@ -3553,7 +3567,8 @@ impl LlmApiProxy {
                         converted_request,
                         request.client_format,
                         OverloadAccounting {
-                            budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
+                            budget: &mut crate::overload::OverloadRetry::new(self.overload_policy)
+                                .in_turn_held_since(wait_timing.overload_turn_held_since),
                             timing: wait_timing,
                         },
                     )
@@ -4386,7 +4401,8 @@ impl LlmApiProxy {
                     request,
                     client_format,
                     OverloadAccounting {
-                        budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
+                        budget: &mut crate::overload::OverloadRetry::new(self.overload_policy)
+                            .in_turn_held_since(timing.overload_turn_held_since),
                         timing,
                     },
                 )
@@ -4412,7 +4428,8 @@ impl LlmApiProxy {
         // request whose overloads alternate between the two shapes is still
         // held for at most one budget (`specs/Halt-Discovery.md` § "Provider
         // overload absorption").
-        let mut overload_retry = crate::overload::OverloadRetry::new(self.overload_policy);
+        let mut overload_retry = crate::overload::OverloadRetry::new(self.overload_policy)
+            .in_turn_held_since(timing.overload_turn_held_since);
         // RAR5: an in-flight hold in progress (the account it waits on), and
         // the hold time this request has already spent.
         let mut holding_on: Option<String> = None;
@@ -5757,6 +5774,11 @@ pub struct RequestWaitTiming {
     /// for the session's held sequence, which a recorder's provider probe
     /// reads (`crate::overload_probe`).
     pub overload_probe: Option<crate::overload_probe::ProbeTemplate>,
+    /// When the agent turn this request belongs to began to be held, when
+    /// it is a re-send of a turn whose overload the proxy handed back (the
+    /// start of the session's open held sequence): the cap on one turn's
+    /// total hold counts from it ([`crate::overload::OverloadRetry::in_turn_held_since`]).
+    pub overload_turn_held_since: Option<std::time::SystemTime>,
     /// Each wait above as a wall-clock interval, in the order it happened:
     /// the `ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait` child
     /// spans of the request's LLM span (`specs/OpenTelemetry-Observability-Export.md`).

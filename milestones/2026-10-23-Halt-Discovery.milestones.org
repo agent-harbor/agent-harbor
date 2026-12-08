@@ -730,6 +730,30 @@
       =a_repository_cannot_set_the_overload_resume_prompt_or_attempts= and
       =overload_resume_reaches_the_recorder_as_configured= in ah-cli, each
       red first and proven by a mutation.)
+    - [X] HD-AREQ7 (operator, 2026-12-07): one turn's total overload hold
+      is capped by =[anti_halting.overload_resume] max_hold= (default 60m,
+      trusted scopes only), and Codex's overload timing is a per-version
+      row of the agent capability record that the proxy's deadline reads.
+      (=OverloadRetry= refuses a backoff that would carry the turn past
+      the cap, counted from the held sequence's first overload, on every
+      path; =ah agent record= declares the cap to the capture it starts
+      (=AH_OVERLOAD_MAX_TURN_HOLD_MS=) while the resume is on, a proxy
+      started otherwise takes =--overload-max-turn-hold-ms=.
+      =ah_agents::overload_timing::VERIFIED_OVERLOAD_TIMINGS= holds the
+      D1 measurements of 0.154.0 and 0.167.1; the launcher hands the
+      proxy the probed version's row (=--agent-overload-timing=), which
+      the Responses WebSocket's deadline follows for a =User-Agent=
+      version inside the row's range, failing closed to the configured
+      300 s otherwise. =codex_overload_resume_episode.rs=
+      =turn_hold_cap_hands_back_and_opens_an_episode_*=, red on 0.154.0,
+      green on 0.154.0 and 0.167.1, and red on 0.167.1 with the MITM HTTP
+      path's sequence start mutated away; the =max_turn_hold_*=,
+      =agent_deadline_follows_the_capability_record= and
+      =agent_deadline_outside_the_record_keeps_the_configured_one= proxy
+      unit tests, the =overload_timing= record tests in ah-agents and
+      ah-domain-types, =a_repository_cannot_set_the_overload_resume_max_hold=
+      and =request_capture_wrapper_hands_the_proxy_the_measured_overload_timing=
+      in ah-cli, each red first and proven by a mutation.)
     - [ ] A resumed session counted once as a prevented halt (new source in
       Prevented-Halts-Metric.md's table); exhaustion published as a Class 1
       line; an open episode suppresses a second silence alarm.

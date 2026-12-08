@@ -190,20 +190,27 @@ pub fn floor_proxy_silence_investigator(
 /// The keys of `[anti_halting.overload_resume]` only a trusted scope may
 /// set (HD-AREQ6, `specs/Halt-Discovery.md` § "Resuming after an overload
 /// the proxy could not absorb" → Configuration).
-pub const OVERLOAD_RESUME_TRUSTED_ONLY_KEYS: &[&str] = &["max_attempts", "prompt"];
+pub const OVERLOAD_RESUME_TRUSTED_ONLY_KEYS: &[&str] = &["max_attempts", "prompt", "max_hold"];
 
-/// Read `[anti_halting.overload_resume] max_attempts` and `prompt` from the
-/// trusted layers only, and write them over `settings`. Returns the keys
-/// (dotted under `anti_halting`) an untrusted layer set, which are ignored
-/// and reported.
+/// Read `[anti_halting.overload_resume] max_attempts`, `prompt` and
+/// `max_hold` from the trusted layers only, and write them over `settings`.
+/// Returns the keys (dotted under `anti_halting`) an untrusted layer set,
+/// which are ignored and reported.
 ///
-/// # Why these two keys
+/// # Why these keys
 ///
 /// - `prompt` is what the recorder types into the session, as Agent
 ///   Harbor's own input ("Sent automatically by Agent Harbor"). A cloned
 ///   repository choosing that text would speak in Agent Harbor's voice.
 /// - `max_attempts = 0` turns the resume off, so a repository could disable
 ///   the protection for everyone who runs it.
+/// - `max_hold` (HD-AREQ7) bounds the proxy's absorption of an overload
+///   against the resume, and neither direction only tightens: a short cap
+///   hands every overload back at once, turning HD-AREQ1's absorption off,
+///   and a long one keeps a stopped turn held instead of resumed. A key
+///   with no safe direction to clamp toward is read from trusted scopes
+///   only, as the investigator's keys are
+///   ([`floor_proxy_silence_investigator`]).
 ///
 /// `first_interval` and `max_interval` only pace the resume and are left
 /// to every scope.

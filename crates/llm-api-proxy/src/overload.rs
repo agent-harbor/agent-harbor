@@ -73,6 +73,36 @@ pub const DEFAULT_AGENT_STREAM_IDLE_MS: u64 = 300_000;
 /// the hand-off. The same 30 s the rate-limit wait-out keeps below a measured
 /// client timeout (`rate_limit_wait::CLIENT_HOLD_SAFETY_MARGIN`).
 pub const DEFAULT_AGENT_DEADLINE_MARGIN_MS: u64 = 30_000;
+/// Default cap on the total overload hold of one agent turn, across the
+/// agent's re-sends: none. A recorder that resumes a stopped session
+/// declares the configured cap (`[anti_halting.overload_resume] max_hold`,
+/// HD-AREQ7) through [`ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`];
+/// without such a recorder nothing would resume a turn the cap ended, so
+/// the proxy holds as it did before the cap existed.
+pub const DEFAULT_MAX_TURN_HOLD_MS: u64 = 0;
+
+/// The cap on one turn's total overload hold that the recorder of the
+/// session declared in `declared`, the value of
+/// [`ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`] (whole
+/// milliseconds, positive). `None` when nothing was declared; a value that
+/// does not read as a positive count of milliseconds is reported and
+/// ignored, so the turn is held as it would be without a cap rather than
+/// handed back at once.
+pub fn declared_max_turn_hold_ms(declared: Option<&std::ffi::OsStr>) -> Option<u64> {
+    let declared = declared?;
+    match declared.to_str().map(str::trim).and_then(|text| text.parse::<u64>().ok()) {
+        Some(ms) if ms > 0 => Some(ms),
+        _ => {
+            tracing::warn!(
+                value = ?declared,
+                "ignoring {}: not a positive count of milliseconds; no cap on a turn's overload \
+                 hold",
+                ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV
+            );
+            None
+        }
+    }
+}
 
 /// How the proxy absorbs provider overloads. One policy is shared by both
 /// proxy paths; tests shrink the budget to exercise the hand-off quickly.
@@ -96,6 +126,12 @@ pub struct OverloadPolicy {
     pub agent_stream_idle_ms: u64,
     /// How far before the agent's stream-idle timer such a hold ends, ms.
     pub agent_deadline_margin_ms: u64,
+    /// The longest one agent turn may be held in total, ms: from the first
+    /// overload of the turn's held sequence (`crate::overload_sequence`),
+    /// across every request the agent re-sends, to the hand-off. Past it
+    /// each overload of the turn is handed back at once, so the recorder's
+    /// resume schedule takes over (HD-AREQ7). `0` means no cap.
+    pub max_turn_hold_ms: u64,
 }
 
 impl Default for OverloadPolicy {
@@ -108,6 +144,7 @@ impl Default for OverloadPolicy {
             hold_back_bytes: DEFAULT_HOLD_BACK_BYTES,
             agent_stream_idle_ms: DEFAULT_AGENT_STREAM_IDLE_MS,
             agent_deadline_margin_ms: DEFAULT_AGENT_DEADLINE_MARGIN_MS,
+            max_turn_hold_ms: DEFAULT_MAX_TURN_HOLD_MS,
         }
     }
 }
@@ -143,6 +180,21 @@ impl OverloadPolicy {
         self
     }
 
+    /// The policy with the cap on one turn's total hold a command line (or
+    /// the recorder's declaration) set, keeping the current value when it
+    /// set none.
+    pub fn with_max_turn_hold(mut self, max_turn_hold_ms: Option<u64>) -> Self {
+        if let Some(max_turn_hold_ms) = max_turn_hold_ms {
+            self.max_turn_hold_ms = max_turn_hold_ms;
+        }
+        self
+    }
+
+    /// The cap on one turn's total hold, or `None` when there is none.
+    pub fn max_turn_hold(&self) -> Option<Duration> {
+        (self.max_turn_hold_ms > 0).then(|| Duration::from_millis(self.max_turn_hold_ms))
+    }
+
     /// How long after the agent's stream-idle timer started an overload hold
     /// must have ended: the timer minus the margin (zero when the margin is
     /// not smaller than the timer, so the first overload is handed over at
@@ -153,6 +205,44 @@ impl OverloadPolicy {
                 self.agent_stream_idle_ms.saturating_sub(self.agent_deadline_margin_ms),
             )
         })
+    }
+
+    /// The policy for one connection of the session whose agent overload
+    /// timing the launcher resolved from the agent capability record
+    /// (`timing`, [`ah_domain_types::overload_timing`]), the connection's
+    /// `User-Agent` being `user_agent`: the agent's stream-idle timer is the
+    /// record's when the version that header names is inside the record's
+    /// verified range. Otherwise — no record for the session, no version in
+    /// the header, or one the record did not measure — the policy is kept
+    /// as configured (`--overload-agent-stream-idle-ms`, Codex's measured
+    /// 300 s by default): the conservative deadline, said in the log when a
+    /// record was there and did not apply (`specs/Halt-Discovery.md` →
+    /// "The deadline").
+    pub fn for_agent(
+        self,
+        timing: Option<&ah_domain_types::overload_timing::AgentOverloadTimingSpec>,
+        user_agent: Option<&str>,
+    ) -> Self {
+        let Some(timing) = timing else {
+            return self;
+        };
+        match timing.stream_idle_ms_for(user_agent) {
+            Ok(stream_idle_ms) => Self {
+                agent_stream_idle_ms: stream_idle_ms,
+                ..self
+            },
+            Err(reason) => {
+                tracing::info!(
+                    agent = %timing.agent,
+                    verified_first = %timing.verified_first,
+                    verified_last = %timing.verified_last,
+                    %reason,
+                    "the agent overload timing record does not apply to this connection; the \
+                     overload hold keeps the configured deadline"
+                );
+                self
+            }
+        }
     }
 
     /// The backoff before retry number `attempt` (0-based).
@@ -176,6 +266,12 @@ pub struct OverloadRetry {
     /// wall clock: the start of a held sequence if the request is handed
     /// back (`crate::overload_sequence`).
     hold_started_at: Option<std::time::SystemTime>,
+    /// How long the agent turn this request belongs to had been held at an
+    /// instant: `(at, held)`. Set from the turn's open held sequence
+    /// ([`Self::in_turn_held_since`]), else at this request's first
+    /// overload, held zero. [`OverloadPolicy::max_turn_hold`] counts the
+    /// turn's hold from it.
+    turn_held: Option<(Instant, Duration)>,
 }
 
 impl OverloadRetry {
@@ -190,7 +286,23 @@ impl OverloadRetry {
             waited: Duration::ZERO,
             agent_timer_started: None,
             hold_started_at: None,
+            turn_held: None,
         }
+    }
+
+    /// The request belongs to an agent turn that has been held since
+    /// `since` (the start of its open held sequence,
+    /// `crate::overload_sequence::OverloadHoldSequences::held_since`), so
+    /// the cap on the turn's total hold counts from then rather than from
+    /// this request's first overload. `None` leaves it counting from the
+    /// request's first overload: the turn's hold begins there.
+    pub fn in_turn_held_since(mut self, since: Option<std::time::SystemTime>) -> Self {
+        if let Some(since) = since {
+            // A start in the future (a clock step) counts as held zero.
+            let held = std::time::SystemTime::now().duration_since(since).unwrap_or_default();
+            self.turn_held = Some((Instant::now(), held));
+        }
+        self
     }
 
     /// A request held while the agent's stream-idle timer runs, the timer
@@ -220,11 +332,15 @@ impl OverloadRetry {
         // Every overload of the request is decided here, the first one
         // included, so its arrival is when the hold began.
         self.hold_started_at.get_or_insert_with(std::time::SystemTime::now);
+        // With no held sequence of its turn open, the turn's hold begins
+        // with this, the request's first overload.
+        self.turn_held.get_or_insert((now, Duration::ZERO));
         let wait = self.policy.backoff(self.attempts);
         let total = self.waited.saturating_add(wait);
         if self.attempts >= self.policy.max_attempts
             || total > Duration::from_millis(self.policy.budget_ms)
             || self.wait_crosses_agent_deadline(now, wait)
+            || self.wait_crosses_turn_cap(now, wait)
         {
             return None;
         }
@@ -252,6 +368,18 @@ impl OverloadRetry {
     fn wait_crosses_agent_deadline(&self, now: Instant, wait: Duration) -> bool {
         self.agent_deadline_at()
             .is_some_and(|deadline| now.checked_add(wait).is_none_or(|end| end > deadline))
+    }
+
+    /// Whether a wait of `wait` starting at `now` would carry the agent
+    /// turn's total hold past [`OverloadPolicy::max_turn_hold`] (HD-AREQ7).
+    /// The turn's hold counts wall time from its first overload, across the
+    /// agent's re-sends, so the time spent waiting for the provider's
+    /// answers counts as well as the backoff. Never, without a cap.
+    fn wait_crosses_turn_cap(&self, now: Instant, wait: Duration) -> bool {
+        let (Some(cap), Some((at, held))) = (self.policy.max_turn_hold(), self.turn_held) else {
+            return false;
+        };
+        held.saturating_add(now.saturating_duration_since(at)).saturating_add(wait) > cap
     }
 
     /// The `Retry-After` (whole seconds, at least one) the proxy hands the
@@ -1280,6 +1408,180 @@ mod tests {
             vec![1, 2, 4, 8, 16],
             "31 s of backoff, within the 60 s budget"
         );
+    }
+
+    /// The session's agent overload timing record, as the launcher hands it
+    /// over: Codex 0.154.0 with a stream-idle timer of 120 s (not the
+    /// measured 300 s, so following the record is visible).
+    fn codex_record(
+        stream_idle_ms: u64,
+    ) -> ah_domain_types::overload_timing::AgentOverloadTimingSpec {
+        ah_domain_types::overload_timing::AgentOverloadTimingSpec {
+            agent: "codex".to_string(),
+            agent_version: "0.154.0".to_string(),
+            verified_first: "0.154.0".to_string(),
+            verified_last: "0.154.0".to_string(),
+            user_agent_products: vec!["codex_exec".to_string(), "codex-tui".to_string()],
+            stream_idle_ms,
+        }
+    }
+
+    /// The deadline follows the record's stream-idle timer for a version the
+    /// record measured: 120 s − 30 s margin.
+    #[test]
+    fn agent_deadline_follows_the_capability_record() {
+        let record = codex_record(120_000);
+        let policy = OverloadPolicy::default().for_agent(
+            Some(&record),
+            Some("codex_exec/0.154.0 (NixOS 26.5.0; x86_64)"),
+        );
+        assert_eq!(policy.agent_stream_idle_ms, 120_000);
+        assert_eq!(policy.agent_deadline(), Some(Duration::from_secs(90)));
+        let tui = OverloadPolicy::default().for_agent(
+            Some(&record),
+            Some("codex-tui/0.154.0 (NixOS) (codex-tui; 0.154.0)"),
+        );
+        assert_eq!(tui.agent_deadline(), Some(Duration::from_secs(90)));
+        // A record of an agent that runs no such timer drops the deadline.
+        let untimed =
+            OverloadPolicy::default().for_agent(Some(&codex_record(0)), Some("codex_exec/0.154.0"));
+        assert_eq!(untimed.agent_deadline(), None);
+    }
+
+    /// A version outside the record's range, a connection naming no
+    /// version, and a session without a record keep the configured deadline
+    /// (fail closed: 270 s at the defaults, or what the command line set).
+    #[test]
+    fn agent_deadline_outside_the_record_keeps_the_configured_one() {
+        let record = codex_record(120_000);
+        for user_agent in [
+            Some("codex_exec/0.167.1 (NixOS 26.5.0; x86_64)"),
+            Some("codex_exec/0.155.0"),
+            Some("curl/8.0"),
+            None,
+        ] {
+            assert_eq!(
+                OverloadPolicy::default().for_agent(Some(&record), user_agent),
+                OverloadPolicy::default(),
+                "{user_agent:?}"
+            );
+        }
+        assert_eq!(
+            OverloadPolicy::default().for_agent(None, Some("codex_exec/0.154.0")),
+            OverloadPolicy::default()
+        );
+        let scaled = OverloadPolicy::default().with_agent_timer_overrides(Some(1_500), Some(500));
+        assert_eq!(
+            scaled.for_agent(Some(&record), Some("codex_exec/0.167.1")).agent_deadline(),
+            Some(Duration::from_millis(1_000)),
+            "the configured timer stands outside the range"
+        );
+    }
+
+    /// The recorder's declaration of the cap is a positive count of
+    /// milliseconds; anything else is no cap.
+    #[test]
+    fn declared_max_turn_hold_reads_positive_milliseconds_only() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            declared_max_turn_hold_ms(Some(OsStr::new("3600000"))),
+            Some(3_600_000)
+        );
+        assert_eq!(
+            declared_max_turn_hold_ms(Some(OsStr::new(" 2500 "))),
+            Some(2_500)
+        );
+        for refused in ["", "0", "-5", "60m", "1.5"] {
+            assert_eq!(
+                declared_max_turn_hold_ms(Some(OsStr::new(refused))),
+                None,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(declared_max_turn_hold_ms(None), None);
+    }
+
+    /// The cap on one turn's total hold (HD-AREQ7): none by default, set by
+    /// [`OverloadPolicy::with_max_turn_hold`], an omitted value keeping it.
+    #[test]
+    fn max_turn_hold_is_off_by_default_and_set_by_override() {
+        assert_eq!(OverloadPolicy::default().max_turn_hold(), None);
+        let capped = OverloadPolicy::default().with_max_turn_hold(Some(3_600_000));
+        assert_eq!(capped.max_turn_hold(), Some(Duration::from_secs(3_600)));
+        assert_eq!(capped.with_max_turn_hold(None), capped);
+        assert_eq!(capped.with_max_turn_hold(Some(0)).max_turn_hold(), None);
+    }
+
+    /// With no held sequence open, the turn's hold begins with the
+    /// request's own first overload, and the cap ends it before the budget
+    /// would: 1+2+4 = 7 s, and 8 s more would pass the 10 s cap.
+    #[test]
+    fn max_turn_hold_ends_the_first_request_before_the_budget() {
+        let mut retry = OverloadRetry::new(
+            long_hold_against_a_20s_agent_timer().with_max_turn_hold(Some(10_000)),
+        );
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        while let Some(wait) = retry.next_wait_at(now) {
+            waits.push(wait.as_secs());
+            now += wait;
+        }
+        assert_eq!(
+            waits,
+            vec![1, 2, 4],
+            "the same policy uncapped waits 1, 2, 4, 8, 16"
+        );
+        assert_eq!(retry.handoff_retry_after_secs(), 8);
+    }
+
+    /// A request the agent re-sent in a turn already held 9.5 s counts the
+    /// cap from the turn's start: its first wait (1 s) would end past the
+    /// 10 s cap, so its first overload is handed back at once; the cap
+    /// counts wall time, so time spent outside the backoff counts too.
+    #[test]
+    fn max_turn_hold_counts_from_the_held_sequence() {
+        let policy = long_hold_against_a_20s_agent_timer().with_max_turn_hold(Some(10_000));
+        let since = std::time::SystemTime::now() - Duration::from_millis(9_500);
+        let mut resent = OverloadRetry::new(policy).in_turn_held_since(Some(since));
+        assert_eq!(resent.next_wait_at(Instant::now()), None);
+        assert_eq!(resent.attempts(), 0, "handed back at its first overload");
+        assert_eq!(resent.handoff_retry_after_secs(), 1);
+
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(5);
+        let mut retry = OverloadRetry::new(policy).in_turn_held_since(Some(earlier));
+        let started = Instant::now();
+        assert_eq!(
+            retry.next_wait_at(started),
+            Some(Duration::from_secs(1)),
+            "held 5 s: a 1 s wait stays inside the cap"
+        );
+        assert_eq!(
+            retry.next_wait_at(started + Duration::from_millis(3_500)),
+            None,
+            "held 8.5 s once the answer came: a 2 s wait would pass the cap"
+        );
+        // A turn held only since its own request, as above: no sequence.
+        let mut own = OverloadRetry::new(policy).in_turn_held_since(None);
+        assert_eq!(
+            own.next_wait_at(Instant::now()),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    /// Without a cap, a re-sent request of a long-held turn gets its fresh
+    /// budget, as each re-send did before the cap existed.
+    #[test]
+    fn no_max_turn_hold_keeps_the_fresh_budget_of_a_resend() {
+        let since = std::time::SystemTime::now() - Duration::from_secs(3_600);
+        let mut retry = OverloadRetry::new(long_hold_against_a_20s_agent_timer())
+            .in_turn_held_since(Some(since));
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        while let Some(wait) = retry.next_wait_at(now) {
+            waits.push(wait.as_secs());
+            now += wait;
+        }
+        assert_eq!(waits, vec![1, 2, 4, 8, 16]);
     }
 
     /// Output events end the hold-back; lifecycle events do not.

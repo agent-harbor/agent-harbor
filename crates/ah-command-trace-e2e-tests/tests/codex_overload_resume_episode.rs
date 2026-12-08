@@ -328,6 +328,127 @@ async fn assert_disabled_resume_opens_no_episode(path: ProxyPath) {
     run.cleanup();
 }
 
+/// The cap on one turn's total overload hold in the HD-AREQ7 cells, ms:
+/// short of what the policy below holds one request for alone.
+const MAX_TURN_HOLD_MS: u64 = 2_500;
+
+/// The proxy's overload policy in the HD-AREQ7 cells: backoff from 200 ms,
+/// doubling, within a 20 s budget. Alone it holds each request for six
+/// retries (0.2 + 0.4 + … + 6.4 = 12.6 s of backoff; the next, 12.8 s,
+/// would pass the budget). Under the 2.5 s cap the first request is handed
+/// back after three (1.4 s; the next, 1.6 s, would carry the turn past the
+/// cap), and a re-send once the turn has been held 2.5 s at its first
+/// overload.
+const CAPPED_PROXY_POLICY: [&str; 4] = [
+    "--overload-retry-budget-ms",
+    "20000",
+    "--overload-initial-backoff-ms",
+    "200",
+];
+
+/// One turn's total hold is capped (HD-AREQ7, `specs/Halt-Discovery.md` →
+/// "One turn's hold is capped"): with `[anti_halting.overload_resume]
+/// max_hold` scaled down to 2.5 s and a provider that stays overloaded,
+/// the proxy hands the first request back once the next backoff would
+/// carry the turn past the cap — well before its own budget would — and a
+/// request Codex re-sends after the cap is handed back at its first
+/// overload, with no retry. Codex's turn ends on the hand-offs, and the
+/// recorder opens the resume episode for it.
+///
+/// On the MITM paths the proxy is the command the recorder records, so the
+/// cap travels as it does in a session: the recorder's configuration,
+/// floored, declared by the recorder to the capture it starts
+/// (`AH_OVERLOAD_MAX_TURN_HOLD_MS`). The request-rewriting proxy is started
+/// by this harness outside the recorder, so the cap is given on its command
+/// line (`--overload-max-turn-hold-ms`), as the overload-notice declaration
+/// is.
+async fn assert_turn_hold_cap_hands_back_and_opens_an_episode(path: ProxyPath) {
+    let mut proxy_args = CAPPED_PROXY_POLICY.map(str::to_string).to_vec();
+    if path.is_rewriting() {
+        proxy_args.extend([
+            "--overload-max-turn-hold-ms".to_string(),
+            MAX_TURN_HOLD_MS.to_string(),
+        ]);
+    }
+    let run = record_codex_through_proxy_with(
+        CodexRecordRun {
+            path,
+            name: "hd-turn-cap".to_string(),
+            // More overloads than every request of the turn can take: the
+            // answer is never reached.
+            scenario_yaml: scenario(120),
+            proxy_args,
+            prompt: "say pong".to_string(),
+            api_key: SESSION_KEY.to_string(),
+            work_files: Vec::new(),
+        },
+        CodexRecordOptions {
+            watch_codex_session: true,
+            // One re-send per stream attempt and one further stream attempt:
+            // over HTTP four requests in the turn, each a hand-off.
+            provider_fields: vec![
+                "request_max_retries = 1".to_string(),
+                "stream_max_retries = 1".to_string(),
+            ],
+            linger_after_codex: Some(Duration::from_secs(4)),
+            ah_config: Some(format!(
+                "[anti_halting.overload_resume]\nmax_hold = \"{MAX_TURN_HOLD_MS}ms\"\n"
+            )),
+            ..CodexRecordOptions::default()
+        },
+    )
+    .await;
+    let context = &run.context;
+    let events = session_events_from_ahr(&run.ahr);
+    let handoffs: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::ProxyOverloadHold(hold) if hold.phase == b"handed_off" => Some(hold),
+            _ => None,
+        })
+        .collect();
+    let shown: Vec<_> = handoffs
+        .iter()
+        .map(|hold| (hold.attempts, hold.waited_ms, hold.held_ms))
+        .collect();
+    assert!(
+        handoffs.len() >= 2,
+        "Codex re-sent the handed-back request (attempts, waited ms, held ms): {shown:?}; \
+         {context}"
+    );
+    let first = handoffs[0];
+    assert!(
+        first.waited_ms <= MAX_TURN_HOLD_MS && first.held_ms < MAX_TURN_HOLD_MS + 1_000,
+        "the first request is handed back at the cap, not after the policy's 12.6 s of \
+         backoff (attempts, waited ms, held ms): {shown:?}; {context}"
+    );
+    assert!(
+        handoffs[1..].iter().any(|hold| hold.attempts == 0 && hold.waited_ms == 0),
+        "a re-send of the turn held past the cap is handed back at its first overload: \
+         {shown:?}; {context}"
+    );
+    assert!(
+        handoffs.iter().all(|hold| hold.sequence_id == first.sequence_id),
+        "one held sequence: {shown:?}; {context}"
+    );
+    let recorded = recorded(&events);
+    assert!(
+        recorded.turn_ends >= 1,
+        "Codex's turn ended on the hand-offs: {recorded:?}; {context}"
+    );
+    let opened: Vec<_> =
+        recorded.episodes.iter().filter(|(_, state, _, _)| state == "opened").collect();
+    assert_eq!(
+        opened
+            .iter()
+            .map(|(_, _, reason, sequence)| (reason.as_str(), sequence.as_bytes()))
+            .collect::<Vec<_>>(),
+        vec![("turn_ended_after_handoff", first.sequence_id.as_slice())],
+        "the resume episode opened for the capped turn: {recorded:?}; {context}"
+    );
+    run.cleanup();
+}
+
 /// The proxy's overload policy for the interactive cells: one 10 ms retry,
 /// then the hand-off (the next backoff, 20 ms, would end past the 25 ms
 /// budget, which counts from the first overload). The main turn's request
@@ -881,6 +1002,13 @@ per_path!(assert_wake_times_double_to_the_cap:
 );
 per_path!(assert_disabled_resume_sends_no_probe:
     disabled_resume_sends_no_probe_rewriting => ProxyPath::Rewriting,
+);
+// HD-AREQ7 on every path: the cap is enforced where each path decides a
+// retry, and on the MITM paths it reaches the proxy from the recorder.
+per_path!(assert_turn_hold_cap_hands_back_and_opens_an_episode:
+    turn_hold_cap_hands_back_and_opens_an_episode_rewriting => ProxyPath::Rewriting,
+    turn_hold_cap_hands_back_and_opens_an_episode_mitm_http => ProxyPath::MitmHttp,
+    turn_hold_cap_hands_back_and_opens_an_episode_mitm_websocket => ProxyPath::MitmWebSocket,
 );
 per_path!(assert_title_call_answer_leaves_the_tui_episode_open:
     title_call_answer_leaves_the_tui_episode_open_rewriting => ProxyPath::Rewriting,

@@ -4835,6 +4835,10 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // (HD-AREQ6, `ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`),
     // carried the same way.
     "AH_NOTIFICATION_OVERLOAD_HOLD",
+    // Its cap on one turn's total overload hold (HD-AREQ7,
+    // `ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`), which
+    // the capture inside the sandbox reads.
+    "AH_OVERLOAD_MAX_TURN_HOLD_MS",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent monitor`, the notification hook)

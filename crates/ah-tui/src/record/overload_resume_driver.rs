@@ -52,6 +52,31 @@ use super::overload_probe::OverloadProbeLink;
 /// sends for Enter, and as the `--initial-input` replay submits.
 const SUBMIT_KEY: &[u8] = b"\r";
 
+/// What this recorder declares to the command it records about the cap on
+/// one turn's total overload hold (HD-AREQ7, `specs/Halt-Discovery.md` →
+/// "One turn's hold is capped"): the cap of `config` (the launcher's
+/// `[anti_halting.overload_resume]`, else the defaults), for the capture
+/// proxy that command starts. Only this recorder declares it, because only
+/// it runs the resume schedule that takes over a turn the cap ended (the
+/// headless passthrough recorder does not), and only when the capture can
+/// reach it (`has_endpoint`: a notification socket or sink, without which
+/// it never learns of a hand-off) and it is not nested in an enclosing
+/// capture, whose own recorder declared what applies.
+pub(crate) fn max_turn_hold_declaration(
+    has_endpoint: bool,
+    nested: bool,
+    config: Option<&ah_recorder::overload_resume::OverloadResumeConfig>,
+) -> Option<(String, String)> {
+    if !has_endpoint || nested {
+        return None;
+    }
+    match config {
+        Some(config) => config.max_turn_hold_declaration(),
+        None => ah_recorder::overload_resume::OverloadResumeConfig::default()
+            .max_turn_hold_declaration(),
+    }
+}
+
 /// Wall-clock now, in ms since the Unix epoch: the tracker's clock, which
 /// the proxy's notices and the AHR events share, and the `now_ms` the loop
 /// passes the driver.
@@ -318,12 +343,40 @@ mod tests {
 
     const PROMPT: &str = "Please resume.";
 
+    /// The cap reaches the recorded command's capture only from a recorder
+    /// that can resume the turn: one the capture reaches, not nested, with
+    /// the resume on; the launcher's cap, else the 60m default.
+    #[test]
+    fn the_max_turn_hold_is_declared_by_a_recorder_that_resumes() {
+        let env = ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV.to_string();
+        let scaled = OverloadResumeConfig {
+            max_hold: Duration::from_millis(2_500),
+            ..config(3)
+        };
+        assert_eq!(
+            max_turn_hold_declaration(true, false, Some(&scaled)),
+            Some((env.clone(), "2500".to_string()))
+        );
+        assert_eq!(
+            max_turn_hold_declaration(true, false, None),
+            Some((env, "3600000".to_string())),
+            "no launcher configuration: the default"
+        );
+        assert_eq!(max_turn_hold_declaration(false, false, Some(&scaled)), None);
+        assert_eq!(max_turn_hold_declaration(true, true, Some(&scaled)), None);
+        assert_eq!(
+            max_turn_hold_declaration(true, false, Some(&config(0))),
+            None
+        );
+    }
+
     fn config(max_attempts: u32) -> OverloadResumeConfig {
         OverloadResumeConfig {
             max_attempts,
             first_interval: Duration::from_millis(200),
             max_interval: Duration::from_millis(400),
             prompt: PROMPT.to_string(),
+            ..OverloadResumeConfig::default()
         }
     }
 

@@ -83,6 +83,15 @@ order of 15 minutes). A maximum number of resume attempts bounds it: `0`
 disables the feature, and the default is very high, so it is on unless
 switched off.
 
+### HD-AREQ7: The overload hold of one turn is bounded, and Codex's timers are measured per version
+
+(operator, 2026-12-07) Asked whether the hold of one turn should be bounded
+(Codex re-sends a handed-back request up to about 30 times, each with a
+fresh proxy budget of about 4.5 minutes, so one turn can be held for about
+90 minutes), the operator answered: 'Configurable, 60m default. We also
+need to measure this for each codex version in the future. You should
+become part of the capability model'.
+
 ## Agent-proposed additions (pending operator confirmation)
 
 - **Silence is classified, not just timed.** The proxy knows how the last
@@ -236,7 +245,13 @@ As measured below, only the Responses WebSocket gives Codex such a timer.
 **Measured** with the real binary, not taken from documentation: Codex
 `0.154.0` (this repository's development shell) and `0.167.1` (the newest
 installed), on `gpu-server-002` (Linux x86_64), 2026-12-02. The two versions
-behave the same except where the table says otherwise.
+behave the same except where the table says otherwise. Each measured version
+is a row of the agent capability record, `VERIFIED_OVERLOAD_TIMINGS` in
+`crates/ah-agents/src/overload_timing.rs` (HD-AREQ7): its stream-idle,
+response-header and WebSocket-connect timers, its stream and request retry
+counts, the re-sends of one turn, and whether it waits out `Retry-After`,
+each citing the test below that measured it. A Codex release gets a row by
+being measured with those tests, never by widening a range.
 
 | Codex waits for                                                                  | Transport                                | Timeout at Codex's defaults                                              | Re-sends before the turn ends                                                                                                                                      |
 | -------------------------------------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -267,7 +282,8 @@ after 15 s and is not an attempt of the turn.
   after a hand-off, starts a new budget at the first backoff. One turn can
   therefore be held for many budgets: on HTTP up to 30, one per request in
   the row above (30 × 181 s, about 90 minutes, at the default policy); on the
-  WebSocket one per re-sent `response.create`. 0.167.1 also waits the
+  WebSocket one per re-sent `response.create`. HD-AREQ7 caps that total
+  (§ "One turn's hold is capped" below). 0.167.1 also waits the
   hand-off's `Retry-After` (30 s at the default policy) before each re-send;
   0.154.0 re-sent 0.3 s after it. A `response.create` Codex abandoned is
   still re-sent upstream once, when the backoff it was waiting out ends.
@@ -326,12 +342,31 @@ configured budget stands:
   At the defaults the deadline never binds (the retry cap ends the hold at
   181 s); it binds when the budget, the attempt cap or the backoff is
   configured to hold longer.
+- **The agent's timer comes from the capability record, per version.**
+  The stream-idle timer the deadline counts down is the one the agent
+  capability record measured for the session's agent version
+  (`VERIFIED_OVERLOAD_TIMINGS` in `crates/ah-agents/src/overload_timing.rs`,
+  HD-AREQ7). The launcher, which probes the agent's `--version`, resolves the
+  record into an `AgentOverloadTimingSpec`
+  (`crates/ah-domain-types/src/overload_timing.rs`) and hands it to the
+  capture proxy as `raw-tls-mitm-launch --agent-overload-timing <json>`, as
+  it hands over the monitor bootstrap; the proxy keeps no copy of the
+  record. On each Responses WebSocket the proxy re-checks the version the
+  upgrade's `User-Agent` names (Codex's product token is its originator:
+  `codex_cli_rs`, `codex_exec` under `codex exec`, `codex-tui` in the TUI)
+  against the row's verified range, and takes the row's timer when it is
+  inside. Outside it, with no version in the header, or with no record for
+  the session (an agent or version nobody measured, a proxy started without
+  the launcher), the deadline **fails closed** to the configured timer
+  below, Codex 0.154.0's and 0.167.1's 300 s by default, and the proxy logs
+  why the record did not apply.
 - **Configuration.** `OverloadPolicy` in
   `crates/llm-api-proxy/src/overload.rs`, set on the proxy's command line
   like the rest of the policy: `agent_stream_idle_ms`
   (`--overload-agent-stream-idle-ms`, default 300000, Codex's measured
   `stream_idle_timeout_ms`; `0` means the agent runs no such timer and only
-  the budget applies) and `agent_deadline_margin_ms`
+  the budget applies), the timer used when the capability record does not
+  apply, and `agent_deadline_margin_ms`
   (`--overload-agent-deadline-margin-ms`, default 30000). A margin not
   smaller than the timer hands the first overload back at once. The proxy
   is told the agent's timer; it does not read Codex's configuration. Agent
@@ -362,6 +397,76 @@ configured budget stands:
   answer would arrive at 4.4 s. Bounded only at the retry decision, Codex
   reports "idle timeout waiting for websocket"; bounded in flight, the
   proxy hands the overload back at 3 s and Codex re-sends.
+
+### One turn's hold is capped
+
+Serves: HD-AREQ7. Each re-send opens a fresh budget, so without a bound one
+turn is held for as long as the agent keeps re-sending: about 90 minutes
+against Codex's 30 re-sends at the default policy.
+
+- **The cap.** `[anti_halting.overload_resume] max_hold` (default 60
+  minutes, the operator's) bounds the total time the proxy holds one agent
+  turn on provider overloads. The turn's hold is counted on the wall clock
+  from the first overload of its held sequence (§ "The recorder resumes
+  the session" → "What the proxy publishes": the sequence opens with the
+  first overload of the first request handed back, and carries on through
+  the agent's re-sends), or,
+  before any hand-off, from the request's own first overload. Time spent
+  waiting for the provider's answers and between the agent's re-sends
+  counts as well as the backoff. Only the main conversation's requests
+  count from the sequence: a sub-agent's or a side call's request is held
+  under its own budget alone, as it takes no part in the sequence.
+- **Enforced at each retry decision, on every path.** A backoff that would
+  carry the turn's hold past the cap is not started, exactly as for the
+  agent's deadline: the overload in hand is handed back at once with the
+  `Retry-After` that wait would have been. A request the agent re-sends
+  after the cap is handed back at its first overload, with no retry, so
+  the agent's own re-sends run out within seconds and its turn ends; the
+  recorder's resume schedule then takes over (§ "The recorder resumes the
+  session"). The request-rewriting proxy (HTTP and WebSocket) and the MITM
+  (HTTP and the Responses WebSocket) all decide it where they decide a
+  retry. A re-send already in flight when the cap passes is not abandoned
+  for it: its answer is awaited, and the next decision hands back, so the
+  cap is overrun by at most one provider answer (the agent's deadline still
+  bounds that answer on the WebSocket).
+- **Who sets it.** The recorder that resumes the session declares the cap
+  to the command it records (`AH_OVERLOAD_MAX_TURN_HOLD_MS`, whole
+  milliseconds; `ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`),
+  and the capture proxy that command starts (`raw-tls-mitm-launch`,
+  directly or through `ah agent start`, whose Linux sandbox passes the
+  variable on) reads it. `--overload-max-turn-hold-ms` on the proxy's
+  command line sets it for a proxy started otherwise, and wins over the
+  declaration. Without either the proxy applies no cap. Only `ah agent
+record` (interactive or `--headless`) declares it, and only while the
+  resume is on (`max_attempts` above zero), the capture can reach it (it
+  has a notification socket or sink) and it is not nested in an enclosing
+  capture: a turn the cap ended is resumed only by that recorder, so with
+  no such recorder (the headless passthrough recorder of a REST-launched
+  session, a proxy started on its own, `max_attempts = 0`) the cap would
+  only stop the session sooner, and the turn is held as before. Whether
+  REST-launched sessions get the cap waits on the operator's decision about
+  them.
+- **Trusted scopes only.** `max_hold` is read from trusted scopes only, like
+  `prompt` and `max_attempts` (§ Configuration below): it trades HD-AREQ1's
+  absorption against HD-AREQ6's resume, and neither direction only
+  tightens. A short cap hands every overload back at once, turning the
+  absorption off for everyone who runs a repository; a long one keeps a
+  stopped turn held instead of resumed. A key with no safe direction to
+  clamp toward is not listened to from an untrusted scope, as the
+  investigator's keys are not (agent-proposed, pending operator
+  confirmation).
+- **Reproduce.** `turn_hold_cap_hands_back_and_opens_an_episode_*` in
+  `crates/ah-command-trace-e2e-tests/tests/codex_overload_resume_episode.rs`,
+  on every path with the real Codex: `max_hold` scaled to 2.5 s against a
+  policy that alone holds each request 12.6 s; the first request is handed
+  back at the cap, a re-send after it at its first overload, Codex's turn
+  ends and the resume episode opens. On the MITM paths the cap travels from
+  the recorder's configuration through its declaration to the proxy; the
+  request-rewriting proxy, which the test starts outside the recorder, takes
+  the flag. The rule itself: `max_turn_hold_*` in
+  `crates/llm-api-proxy/src/overload.rs` and
+  `held_since_is_the_open_sequence_start_of_the_main_conversation` in
+  `overload_sequence.rs`.
 
 ### The recorder resumes the session
 
@@ -609,13 +714,15 @@ configured budget stands:
 max_attempts = 1000        # 0 disables; at the cap this is about 10 days
 first_interval = "2m"      # humantime; a bare number is refused
 max_interval = "15m"
+max_hold = "60m"           # HD-AREQ7: one turn's total overload hold; a zero is refused
 prompt = "The session was interrupted due to Codex server overload. Please resume all work. (Sent automatically by Agent Harbor.)"
 ```
 
 The defaults are agent-proposed apart from those HD-AREQ6 states (a very
-high `max_attempts`, a cap of about 15 minutes). The table also refuses a
-zero `first_interval`, a `first_interval` longer than `max_interval` and an
-empty `prompt`; a refused value is reported, naming the key, and the
+high `max_attempts`, a cap of about 15 minutes) and HD-AREQ7 states
+(`max_hold`, 60 minutes). The table also refuses a
+zero `first_interval`, a `first_interval` longer than `max_interval`, a zero
+`max_hold` and an empty `prompt`; a refused value is reported, naming the key, and the
 defaults apply, as for any unusable `[anti_halting]` value
 ([Configuration.md](Configuration.md#anti_haltingoverload_resume-section)).
 `prompt` and `max_attempts` are read from trusted scopes only (the user's
@@ -624,7 +731,8 @@ way `[anti_halting.proxy_silence.investigator]` is: `prompt` is typed into
 the session as Agent Harbor's own input and `max_attempts = 0` turns the
 resume off, so a repository's `.agents/config.toml` may set neither; its
 value is ignored and reported, naming the key (the manager's design
-(anti-halting-mgr, 2026-12-05)). The table takes the underscore spelling only,
+(anti-halting-mgr, 2026-12-05)). `max_hold` is read from trusted scopes only
+too, for the reason § "One turn's hold is capped" gives. The table takes the underscore spelling only,
 because the floor matches the literal key. It applies to every session
 whose LLM traffic goes through the proxy, attended or not: a human who types
 ends the episode.

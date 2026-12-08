@@ -11598,6 +11598,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         capture_notification_sink.as_ref().map(|sink| sink.path.as_path()),
         notification_nested,
     ));
+    // HD-AREQ7: this recorder resumes, so it declares the turn-hold cap.
+    pty_config.env_vars.extend(overload_resume_driver::max_turn_hold_declaration(
+        notification_socket_path.is_some() || capture_notification_sink.is_some(),
+        notification_nested,
+        args.overload_resume.as_ref(),
+    ));
     let tool_result_snapshot_delay_ms = env::var("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())

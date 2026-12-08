@@ -900,6 +900,7 @@ impl MitmInterceptor {
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
                 overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+                agent_overload_timing: None,
                 manager_feed: None,
                 prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
@@ -988,6 +989,7 @@ impl MitmInterceptor {
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
                 overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+                agent_overload_timing: None,
                 manager_feed: None,
                 prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
@@ -1008,6 +1010,17 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.context.overload_policy = policy;
+        self
+    }
+
+    /// Bound the Responses WebSocket's overload hold by the session's agent
+    /// overload timing record ([`TlsMitmProxy::with_agent_overload_timing`]).
+    #[must_use]
+    pub(crate) fn with_agent_overload_timing(
+        mut self,
+        timing: Option<Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>>,
+    ) -> Self {
+        self.context.agent_overload_timing = timing;
         self
     }
 
@@ -1211,6 +1224,22 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.interceptor = self.interceptor.with_overload_policy(policy);
+        self
+    }
+
+    /// Take the agent's timers from the session's agent overload timing
+    /// record, which the launcher resolved from the agent capability record
+    /// (`ah_domain_types::overload_timing`): on the Responses WebSocket the
+    /// overload hold ends a margin before the record's stream-idle timer,
+    /// for a connection whose `User-Agent` names a version the record
+    /// measured; any other connection keeps the configured deadline
+    /// (`specs/Halt-Discovery.md` → "The deadline").
+    #[must_use]
+    pub fn with_agent_overload_timing(
+        mut self,
+        timing: Option<Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_agent_overload_timing(timing);
         self
     }
 
@@ -1600,6 +1629,12 @@ struct MitmProxyContext {
     /// shared by every connection, since the agent re-sends a handed-back
     /// request on a new one.
     overload_sequences: crate::overload_sequence::OverloadHoldSequences,
+    /// The session's agent overload timing, resolved by the launcher from
+    /// the agent capability record (`--agent-overload-timing`,
+    /// [`crate::overload::OverloadPolicy::for_agent`]): on the Responses
+    /// WebSocket the hold's deadline follows the record's stream-idle timer
+    /// for a version it measured. `None` keeps the configured deadline.
+    agent_overload_timing: Option<Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>>,
     /// What observes every exchange of this listener: the session's full LLM
     /// traffic capture (HD-AREQ5, `[monitoring] record-llm-traffic-in-ahr`)
     /// and the session-silence watch (HD-AREQ2,
@@ -2436,7 +2471,14 @@ async fn send_upstream_absorbing_overload(
     if !responses_inference {
         return Ok((sent, outcome));
     }
-    let mut retry = crate::overload::OverloadRetry::new(context.overload_policy);
+    // The request may be a re-send of a turn the proxy already handed back:
+    // the cap on the turn's total hold counts from the turn's first
+    // overload (HD-AREQ7).
+    let mut retry = crate::overload::OverloadRetry::new(context.overload_policy)
+        .in_turn_held_since(context.overload_sequences.held_since(
+            context.cost_capture.attribution.ah_session_id.as_deref().unwrap_or_default(),
+            agent_headers,
+        ));
     loop {
         let UpstreamSend::Response {
             response,
@@ -4492,9 +4534,20 @@ where
     // `response.create` armed, if any (`WebSocketNoter`).
     let mut ws_note: Option<WebSocketNoter> = None;
     // Overload absorption state of the turn in flight (see the upstream arm).
-    let mut ws_hold_back =
-        crate::overload::FrameHoldBack::idle(context.overload_policy.hold_back_bytes);
-    let mut ws_retry = crate::overload::OverloadRetry::new(context.overload_policy);
+    // The socket's agent names its version in the upgrade's `User-Agent`;
+    // the hold's deadline follows the session's agent overload timing record
+    // for a version the record measured, and the configured deadline
+    // otherwise (`specs/Halt-Discovery.md` → "The deadline").
+    let ws_overload_policy = context.overload_policy.for_agent(
+        context.agent_overload_timing.as_deref(),
+        request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_str()),
+    );
+    let mut ws_hold_back = crate::overload::FrameHoldBack::idle(ws_overload_policy.hold_back_bytes);
+    let mut ws_retry = crate::overload::OverloadRetry::new(ws_overload_policy);
     let mut ws_turn_create: Option<WsMessage> = None;
     // The overload whose `response.create` the proxy re-sent and whose answer
     // it is still waiting for: what Codex is handed if the agent deadline
@@ -4629,10 +4682,23 @@ where
                         // overload hold is bounded by the agent's deadline
                         // from now (`specs/Halt-Discovery.md` § "The proxy
                         // gives up before the agent does").
+                        // A `response.create` re-sent after a hand-off
+                        // belongs to the turn already held: the cap on the
+                        // turn's total hold counts from its first overload
+                        // (HD-AREQ7).
                         ws_retry = crate::overload::OverloadRetry::with_agent_timer(
-                            context.overload_policy,
+                            ws_overload_policy,
                             std::time::Instant::now(),
-                        );
+                        )
+                        .in_turn_held_since(context.overload_sequences.held_since(
+                            context
+                                .cost_capture
+                                .attribution
+                                .ah_session_id
+                                .as_deref()
+                                .unwrap_or_default(),
+                            &request.headers,
+                        ));
                         ws_resent_overload = None;
                         // A new turn: retries of an earlier turn that never
                         // completed (handed over, or abandoned) are not
@@ -10355,6 +10421,7 @@ mod tests {
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
             overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+            agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
         };
@@ -10602,6 +10669,7 @@ mod tests {
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
             overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+            agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
         };
@@ -13523,6 +13591,7 @@ data: [DONE]
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
             overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
+            agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
         }

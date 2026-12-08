@@ -623,6 +623,15 @@ struct OverloadArgs {
     /// the overload is handed to the agent (ms; default 30000).
     #[arg(long = "overload-agent-deadline-margin-ms", value_name = "MS")]
     overload_agent_deadline_margin_ms: Option<u64>,
+
+    /// The longest one agent turn may be held in total across the agent's
+    /// re-sends (ms; HD-AREQ7, `[anti_halting.overload_resume] max_hold`):
+    /// past it each overload of the turn is handed back at once, so the
+    /// recorder's resume schedule takes over. Without this flag the cap a
+    /// resuming recorder declared in `AH_OVERLOAD_MAX_TURN_HOLD_MS` applies,
+    /// and without either there is none. `0` means none.
+    #[arg(long = "overload-max-turn-hold-ms", value_name = "MS")]
+    overload_max_turn_hold_ms: Option<u64>,
 }
 
 impl OverloadArgs {
@@ -635,6 +644,12 @@ impl OverloadArgs {
             self.overload_agent_stream_idle_ms,
             self.overload_agent_deadline_margin_ms,
         )
+        .with_max_turn_hold(self.overload_max_turn_hold_ms.or_else(|| {
+            llm_api_proxy::overload::declared_max_turn_hold_ms(
+                std::env::var_os(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+                    .as_deref(),
+            )
+        }))
     }
 }
 
@@ -1224,6 +1239,18 @@ enum Commands {
         /// validate is logged and ignored: the session runs unbootstrapped.
         #[arg(long = "monitor-bootstrap", value_name = "JSON")]
         monitor_bootstrap: Option<String>,
+
+        /// The session's agent overload timing (HD-AREQ7), as the JSON of an
+        /// `AgentOverloadTimingSpec` the launcher resolved from the agent
+        /// capability record for the agent version it probed. On the
+        /// Responses WebSocket the overload hold then ends a margin before
+        /// the record's stream-idle timer, for a connection whose
+        /// `User-Agent` names a version the record measured. A spec that
+        /// does not parse or validate is logged and ignored, and so is the
+        /// record for any other version: the hold keeps the configured
+        /// deadline (`--overload-agent-stream-idle-ms`).
+        #[arg(long = "agent-overload-timing", value_name = "JSON")]
+        agent_overload_timing: Option<String>,
 
         /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`;
         /// specs/Active-Proxy.md § "Journal-feed turns"), as the JSON of a
@@ -1819,6 +1846,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             account_limits_ingest,
             collection_mode,
             monitor_bootstrap,
+            agent_overload_timing,
             manager_feed,
             prefix_normalization,
             proxy_note,
@@ -1938,6 +1966,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_ingest,
                 },
                 monitor_bootstrap,
+                agent_overload_timing,
                 manager_feed,
                 prefix_normalization,
                 proxy_note,
@@ -3300,6 +3329,38 @@ fn build_shielding_components(
 /// validate, or its ledger cannot be opened: the session then runs
 /// unbootstrapped rather than failing to launch, since the monitor is a
 /// notification channel and not a precondition of the agent's work.
+/// The session's agent overload timing from `--agent-overload-timing`, or
+/// `None`, said in the log, when it does not parse or validate: the hold then
+/// keeps the configured deadline.
+fn parse_agent_overload_timing(
+    json: &str,
+) -> Option<std::sync::Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>> {
+    let spec = match serde_json::from_str::<ah_domain_types::overload_timing::AgentOverloadTimingSpec>(
+        json,
+    ) {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::warn!(
+                operation = "agent_overload_timing",
+                %error,
+                "ignoring an --agent-overload-timing that does not parse; the overload hold keeps \
+                 the configured deadline"
+            );
+            return None;
+        }
+    };
+    if let Err(reason) = spec.validate() {
+        tracing::warn!(
+            operation = "agent_overload_timing",
+            %reason,
+            "ignoring an unusable --agent-overload-timing; the overload hold keeps the configured \
+             deadline"
+        );
+        return None;
+    }
+    Some(std::sync::Arc::new(spec))
+}
+
 fn build_monitor_bootstrap(
     json: &str,
     out_dir: &FsPath,
@@ -3690,6 +3751,7 @@ async fn run_raw_tls_mitm_launch(
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
+    agent_overload_timing_json: Option<String>,
     manager_feed_json: Option<String>,
     prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
@@ -4389,6 +4451,9 @@ async fn run_raw_tls_mitm_launch(
     };
     let proxy = proxy
         .with_overload_policy(overload_policy)
+        .with_agent_overload_timing(
+            agent_overload_timing_json.as_deref().and_then(parse_agent_overload_timing),
+        )
         .with_overload_sequences(overload_sequences);
     let proxy = match manager_feed {
         Some(stage) => proxy.with_manager_feed(stage),

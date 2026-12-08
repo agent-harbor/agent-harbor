@@ -3924,26 +3924,36 @@ HD-AREQ6), typed by `OverloadResumeSettings` beside `ProxySilenceSettings`.
 | `anti_halting.overload_resume.first_interval` | duration text (`"30s"`, `"2m"`, `"1h30m"`) | The first wait after the stopped turn; the wait doubles after each wake | `"2m"`            |
 | `anti_halting.overload_resume.max_interval`   | duration text                              | The longest wait; the schedule stays here once the doubling reaches it  | `"15m"`           |
 | `anti_halting.overload_resume.prompt`         | string                                     | What the recorder types into the session to resume it                   | the spec's prompt |
+| `anti_halting.overload_resume.max_hold`       | duration text                              | The longest the proxy holds one agent turn on overloads, all re-sends   | `"60m"`           |
 
-Both durations **require a unit**, like every other `[anti_halting]`
+Every duration **requires a unit**, like every other `[anti_halting]`
 duration: a bare number is refused. The table also refuses a
-`first_interval` of zero, a `first_interval` longer than `max_interval`, an
-empty `prompt` and a `max_attempts` that is not a whole number in range.
+`first_interval` of zero, a `first_interval` longer than `max_interval`, a
+`max_hold` of zero, an empty `prompt` and a `max_attempts` that is not a
+whole number in range.
+
+`max_hold` (HD-AREQ7) is not part of the recorder's schedule: `ah agent
+record` declares it to the capture proxy of the command it records, which
+hands each overload of a turn held that long back to the agent at once, so
+the resume takes over
+([Halt-Discovery.md § One turn's hold is capped](Halt-Discovery.md#one-turns-hold-is-capped)).
+It is declared only while the resume is on (`max_attempts` above zero).
 A refused value makes the `[anti_halting]` table unusable, as any value of
 the wrong type there does: the recorder says so, naming the key, and runs
 with the defaults (overload resume on). A key the table does not know is
 reported through `settings_notices`.
 
-`prompt` and `max_attempts` are **read from trusted scopes only**, by the
-same mechanism as
+`prompt`, `max_attempts` and `max_hold` are **read from trusted scopes
+only**, by the same mechanism as
 [`[anti_halting.proxy_silence.investigator]`](#anti_haltingproxy_silenceinvestigator-section):
 for each, the value of the highest-precedence layer that is not untrusted
 (the `repo`, `repo-user` and un-enrolled workspace-file layers are dropped),
 or the default. `prompt` is typed into the session as Agent Harbor's own
-input, and `max_attempts = 0` turns the resume off, so a repository's
-`.agents/config.toml` may set neither: its value is ignored and reported,
-naming the key. The user's and the system's configuration and the invoking
-user's `ah --config` may set both. `first_interval` and `max_interval` carry
+input, `max_attempts = 0` turns the resume off, and `max_hold` trades the
+proxy's absorption against the resume in either direction, so a
+repository's `.agents/config.toml` may set none of them: its value is
+ignored and reported, naming the key. The user's and the system's
+configuration and the invoking user's `ah --config` may set them. `first_interval` and `max_interval` carry
 no floor. The **underscore spelling is the only one** the table accepts, for
 the same reason `[anti_halting.proxy_silence]` gives: the floor matches the
 literal dotted path. A kebab spelling is reported and ignored.

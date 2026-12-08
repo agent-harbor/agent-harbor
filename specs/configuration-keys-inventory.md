@@ -673,8 +673,8 @@ handed to the recorder by `ah-cli` (`live_anti_halting::overload_resume_config`,
 `ah agent record` and the direct launchers) as `ah_recorder::overload_resume::OverloadResumeConfig`,
 which the recorder's overload-resume rule runs under
 
-Configuration keys (under `[anti_halting.overload_resume]`; `max_attempts` and `prompt` are
-read from trusted scopes only by `ah-cli`'s `security_floor::floor_overload_resume`, the same
+Configuration keys (under `[anti_halting.overload_resume]`; `max_attempts`, `prompt` and
+`max_hold` are read from trusted scopes only by `ah-cli`'s `security_floor::floor_overload_resume`, the same
 mechanism as the investigator subsection: a repository's value is ignored and reported). The
 underscore spelling is the only one accepted, because the floor matches the literal dotted
 path. A refused value makes `[anti_halting]` unusable, and the recorder then runs with the
@@ -698,6 +698,14 @@ Codex server overload. Please resume all work. (Sent automatically by Agent Harb
   What the recorder types into the session to resume it; must not be empty. Trusted scopes
   only
   - **Sources**: Halt-Discovery.md §"The recorder resumes the session" (Resume)
+- `anti_halting.overload_resume.max_hold` (duration text, default `"60m"`) - The longest the
+  capture proxy holds one agent turn in total on provider overloads, across the agent's
+  re-sends; past it each overload is handed back at once and the resume schedule takes over.
+  Needs a unit and must be longer than zero. Not read by the recorder's schedule: `ah agent
+record` declares it to the capture proxy of the command it records
+  (`AH_OVERLOAD_MAX_TURN_HOLD_MS`, `llm-api-proxy`'s `OverloadPolicy::max_turn_hold_ms`), and
+  only while the resume is on. Trusted scopes only
+  - **Sources**: Halt-Discovery.md §"One turn's hold is capped" (HD-AREQ7)
 
 **Subsystem Config Type**: `OverloadResumeSettings` (inside `AntiHaltingSettings`)
 

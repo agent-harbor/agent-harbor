@@ -71,6 +71,10 @@ pub const DEFAULT_MAX_INTERVAL: Duration = Duration::from_secs(15 * 60);
 pub const DEFAULT_PROMPT: &str = "The session was interrupted due to Codex server overload. \
      Please resume all work. (Sent automatically by Agent Harbor.)";
 
+/// `[anti_halting.overload_resume] max_hold`'s default: the operator's 60
+/// minutes (HD-AREQ7) on one turn's total overload hold.
+pub const DEFAULT_MAX_HOLD: Duration = Duration::from_secs(60 * 60);
+
 /// `[anti_halting.overload_resume]`, validated, as the recorder uses it.
 ///
 /// The launcher builds it from the configuration, which refuses a value
@@ -91,6 +95,11 @@ pub struct OverloadResumeConfig {
     pub max_interval: Duration,
     /// What the recorder types into the session to resume it. Not empty.
     pub prompt: String,
+    /// The longest the capture proxy may hold one agent turn in total
+    /// across the agent's re-sends (HD-AREQ7): the recorder declares it to
+    /// the command it records ([`Self::max_turn_hold_declaration`]).
+    /// Positive.
+    pub max_hold: Duration,
 }
 
 impl Default for OverloadResumeConfig {
@@ -100,6 +109,7 @@ impl Default for OverloadResumeConfig {
             first_interval: DEFAULT_FIRST_INTERVAL,
             max_interval: DEFAULT_MAX_INTERVAL,
             prompt: DEFAULT_PROMPT.to_string(),
+            max_hold: DEFAULT_MAX_HOLD,
         }
     }
 }
@@ -127,6 +137,56 @@ impl OverloadResumeConfig {
     #[must_use]
     pub fn probe_timeout(&self) -> Duration {
         self.first_interval.min(MAX_PROBE_TIMEOUT)
+    }
+
+    /// What a recorder that resumes sessions declares to the command it
+    /// records about the cap on one turn's total overload hold (HD-AREQ7):
+    /// [`OVERLOAD_MAX_TURN_HOLD_ENV`](ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+    /// set to [`Self::max_hold`] in whole milliseconds, which the capture
+    /// proxy that command starts reads. `None` when the resume is off
+    /// (`max_attempts = 0`): a turn the cap ended would then stay stopped,
+    /// so the proxy is left to hold it as it would without a cap.
+    #[must_use]
+    pub fn max_turn_hold_declaration(&self) -> Option<(String, String)> {
+        self.enabled().then(|| {
+            (
+                ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV.to_string(),
+                self.max_hold.as_millis().to_string(),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod max_turn_hold_declaration_tests {
+    //! What the recorder declares to the capture proxy; the function alone,
+    //! no mocks.
+
+    use super::*;
+
+    /// The configured cap, in whole milliseconds, under the name the proxy
+    /// reads; nothing when the resume is off.
+    #[test]
+    fn the_cap_is_declared_only_while_the_resume_is_on() {
+        let env = ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV.to_string();
+        assert_eq!(
+            OverloadResumeConfig::default().max_turn_hold_declaration(),
+            Some((env.clone(), "3600000".to_string())),
+            "the 60m default"
+        );
+        let scaled = OverloadResumeConfig {
+            max_hold: Duration::from_millis(1_500),
+            ..OverloadResumeConfig::default()
+        };
+        assert_eq!(
+            scaled.max_turn_hold_declaration(),
+            Some((env, "1500".to_string()))
+        );
+        let off = OverloadResumeConfig {
+            max_attempts: 0,
+            ..OverloadResumeConfig::default()
+        };
+        assert_eq!(off.max_turn_hold_declaration(), None);
     }
 }
 
