@@ -25,6 +25,10 @@ use crate::handlers::agentharborfs::{
     require_agentharborfs_branch_access, require_agentharborfs_snapshot_access,
 };
 use crate::handlers::file_content::raw_file_response;
+use crate::handlers::recorder_liveness::{
+    Recorded, agent_record_cmdline_matches_session, agent_record_out_file_for_session,
+    agent_record_session_id_arg,
+};
 use crate::handlers::tasks::validate_workspace_path;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::models::{InternalSession, PersistedAgentConfigState, sort_sessions_newest_first};
@@ -3311,6 +3315,9 @@ const RECORDER_TABLE_MAX_AGE: Duration = Duration::from_secs(2);
 pub(crate) struct RecorderProcesses {
     taken_at: Option<std::time::Instant>,
     recorders: Vec<(u32, Vec<String>)>,
+    /// The recorders the daemon attested (an `ah <agent>` launch's names no
+    /// session in its command line).
+    recorded: Recorded,
 }
 
 impl RecorderProcesses {
@@ -3330,9 +3337,12 @@ impl RecorderProcesses {
         if !recorder_lookup_id_is_valid(session_id) {
             return None;
         }
-        self.recorders.iter().find_map(|(pid, cmdline)| {
-            agent_record_cmdline_matches_session(cmdline, session_id).then_some(*pid)
-        })
+        self.recorders
+            .iter()
+            .find_map(|(pid, cmdline)| {
+                agent_record_cmdline_matches_session(cmdline, session_id).then_some(*pid)
+            })
+            .or_else(|| self.recorded.pid_of(session_id))
     }
 
     /// The recording `session_id`'s recorder writes (its `--out-file`).
@@ -3350,6 +3360,7 @@ impl RecorderProcesses {
         self.recorders
             .iter()
             .filter_map(|(_, cmdline)| agent_record_session_id_arg(cmdline))
+            .chain(self.recorded.session_ids())
             .collect()
     }
 }
@@ -3407,6 +3418,7 @@ pub(crate) async fn recorder_processes() -> Arc<RecorderProcesses> {
     let table = Arc::new(RecorderProcesses {
         taken_at: Some(std::time::Instant::now()),
         recorders,
+        recorded: Recorded::walk().await,
     });
     *RECORDER_TABLE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&table);
     table
@@ -3771,83 +3783,6 @@ fn is_codex_native_session_file(path: &FsPath) -> bool {
 
     (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
         || file_name.ends_with(".rollout.jsonl")
-}
-
-fn agent_record_cmdline_matches_session(args: &[String], session_id: &str) -> bool {
-    args.windows(2).enumerate().any(|(index, pair)| {
-        pair[0] == "agent"
-            && pair[1] == "record"
-            && cmdline_suffix_has_session_id(&args[index + 2..], session_id)
-    })
-}
-
-fn agent_record_out_file_for_session(args: &[String], session_id: &str) -> Option<PathBuf> {
-    args.windows(2).enumerate().find_map(|(index, pair)| {
-        if pair[0] != "agent" || pair[1] != "record" {
-            return None;
-        }
-        let recorder_args = &args[index + 2..];
-        if !cmdline_suffix_has_session_id(recorder_args, session_id) {
-            return None;
-        }
-        recorder_out_file_arg(recorder_args)
-    })
-}
-
-fn agent_record_session_id_arg(args: &[String]) -> Option<String> {
-    args.windows(2).enumerate().find_map(|(index, pair)| {
-        if pair[0] != "agent" || pair[1] != "record" {
-            return None;
-        }
-        recorder_session_id_arg(&args[index + 2..])
-    })
-}
-
-fn recorder_out_file_arg(args: &[String]) -> Option<PathBuf> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--out-file" {
-            return iter.next().map(PathBuf::from);
-        }
-        if let Some(path) = arg.strip_prefix("--out-file=") {
-            return Some(PathBuf::from(path));
-        }
-    }
-    None
-}
-
-fn recorder_session_id_arg(args: &[String]) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--session-id" {
-            return iter.next().filter(|value| safe_live_recorder_session_id(value)).cloned();
-        }
-        if let Some(value) = arg.strip_prefix("--session-id=") {
-            if safe_live_recorder_session_id(value) {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn safe_live_recorder_session_id(session_id: &str) -> bool {
-    !session_id.trim().is_empty() && !session_id.as_bytes().contains(&0)
-}
-
-fn cmdline_suffix_has_session_id(args: &[String], session_id: &str) -> bool {
-    args.iter().enumerate().any(|(index, arg)| {
-        if arg == "--session-id" {
-            return args.get(index + 1).is_some_and(|value| value == session_id);
-        }
-        arg.strip_prefix("--session-id=").is_some_and(|value| value == session_id)
-    })
 }
 
 fn legacy_internal_session_from_summary(
@@ -25283,6 +25218,7 @@ mod recorder_table_tests {
                     args("/usr/bin/ah agent record --session-id=s-other -- codex"),
                 ),
             ],
+            recorded: Recorded::default(),
         };
         assert!(table.is_fresh());
         assert!(table.has_live("s-live"));
@@ -25301,6 +25237,7 @@ mod recorder_table_tests {
         let stale = RecorderProcesses {
             taken_at: std::time::Instant::now().checked_sub(RECORDER_TABLE_MAX_AGE * 2),
             recorders: Vec::new(),
+            recorded: Recorded::default(),
         };
         assert!(!stale.is_fresh());
         assert!(!RecorderProcesses::default().is_fresh(), "never walked");
