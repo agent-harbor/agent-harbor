@@ -1156,11 +1156,15 @@ safely, so a privileged helper would add attack surface and buy nothing.
 with mode `0660`, and the person's user is in `tss`. On a host without that
 access, enrolment is refused with `no TPM access`, naming the `tss` group.
 
-_Open, raised with the manager 2026-12-06 (FES-M2 driver):_ APR-AREQ14 puts
-the signing inside `ah-key-custody`'s broker, which runs as its own system
-uid (`ah-key-custody`, `specs/Sensitive-Store-Key-Custody.md` § Tier 1). The
-broker, not the person's user, would then open `/dev/tpmrm0`. Whose `tss`
-membership this requirement means is awaiting an answer.
+_Proposed 2026-12-08 by the FES-M2 driver (Note 1206 restated the decision
+as written):_ APR-AREQ14 puts the signing inside `ah-key-custody`'s broker,
+which runs as its own system uid (`ah-key-custody`,
+`specs/Sensitive-Store-Key-Custody.md` § Tier 1), so the broker is what opens
+`/dev/tpmrm0`. The NixOS module therefore puts both the person's user, as
+this requirement says, and the broker's uid in `tss`; the broker's unit sees
+`/dev/tpmrm0` and no other device. The person's own `tss` access cannot use a
+decision key: each key's auth value is kept only in the broker's state
+directory, which the person's user cannot read.
 
 ### APR-AREQ14: The Linux decision helper lives inside `ah-key-custody`'s broker `[status:approved]`
 
