@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> guard",
+            "timeout": 60,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> bye",
+            "timeout": 10,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

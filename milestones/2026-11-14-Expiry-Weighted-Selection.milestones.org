@@ -3620,33 +3620,9 @@
 *** Notes
     - 2026-12-04: created by the manager's docs order (selmetrics3@selection-and-accounts).
 
-* Decisions that shape later campaigns
-
-  The operator decided the open rows of [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
-  § Operator decisions (OD-1 to OD-35) on 2026-11-14. None of them is built by this campaign, which ships only
-  the weekly-reset ordering of MAS-AREQ7. The rows that bind the rest of MAS, and so a second milestones file
-  that this campaign does not write, are:
-
-  - Admission (MAS-AREQ2): OD-5 (the binding window of 24 hours or less, never an invented 5-hour limit, AL48-SEL),
-    OD-10 (no fixed ceiling: a dynamic cap from admission, a very conservative hard cap only as a fail-safe),
-    OD-11 (one provider-neutral reading rule), OD-13 (a single admission owner), OD-15, OD-17 (the request fields).
-  - Enforcement: OD-16 and OD-22 (enforce at once, Codex entitlement in advise until probed, OD-4).
-  - Entitlement (MAS-AREQ6): OD-19 to OD-24, OD-27.
-  - Reserve planner (MAS-AREQ1): OD-3, OD-9, OD-14, OD-18 (the hub is the planner owner; hub redundancy is open, see the issue
-    on it), OD-6 (description words as features, configurable).
-  - Queue and interactive launches (MAS-AREQ4): OD-12 (backfill across classes), OD-25 (the interactive gate).
-  - Banked resets: OD-28 to OD-35 (automatic claims after one supervised claim, Claude advisory, consume more while a
-    credit exists); the policy is in the banked-reset section of the spec.
-  - Not selection: OD-30 became RLP-AREQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
-
-  That second file is =2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=. It has the executor table and the
-  dependency order (admission before entitlement and the reserve planner, banked resets last). The tests it needs are in the
-  test strategy: the automatic claim policy and banked resets are SEL-T-440 to SEL-T-458, the uniform reading rule is
-  SEL-T-712, and the interactive gate is SEL-T-110 (amended for OD-25) with SEL-T-456 for the reset offer.
-
 ** EWS14: Live load counts inference within 3 hours
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: EWS11
    :complexity: medium
    :requires: os.linux
@@ -3683,12 +3659,19 @@
       =remote/selection.rs=; the status document's =live_window_secs= now reports the 3 hours.)
     - [X] D3. The continuing affinity of Remote-LLM-Proxy-Account-Selection.md step 3 keeps its
       own rule (open and used within 30 minutes), unchanged.
-    - [ ] D4. Proposed gauge =ah_llm_proxy_account_live_sessions_by_idle{agent,account,idle}=
-      with =idle= in =lt_5m=, =lt_30m=, =lt_3h= (time since the last inference, cumulative
-      buckets): 3 series per served (agent, account), 99 for the fleet's 33 accounts, inside
-      OBS's bound for the account families. The existing =account_live_sessions= keeps its
-      name and counts by the new rule (that part is built with D2). The new gauge waits for
-      observability-mgr's approval of its series (asked 2026-12-05).
+    - [X] D4. Gauge =ah_llm_proxy_account_live_sessions_by_idle{agent,account,idle}= with
+      =idle= in =lt_5m=, =lt_30m=, =lt_3h= (time since the last answered inference, cumulative
+      buckets). The existing =account_live_sessions= keeps its name and counts by the new rule
+      (that part is built with D2; its HELP now states the rule). Approved by observability-mgr
+      on 2026-12-07 with this bound: =idle= is exactly those three values; the labels are =agent=
+      and the raw =account= label of the other =ah_llm_proxy_account_*= families, no session,
+      request or device id; at most 35 accounts x 3 = 105 series; the HELP says the buckets are
+      CUMULATIVE. The selection-and-accounts manager's decisions of 2026-12-07: a session live
+      only by the grace (no inference yet) is in no bucket; a pair is written exactly when
+      =account_live_sessions= writes it, with all three buckets (zeros included).
+      (Built: =IdleBucket= in =remote/selection.rs=, =CaptureSessions::live_idle_bindings= in
+      =remote/capture.rs=, the family in =remote/observability.rs=; the split is in the metrics
+      only, not in the status document.)
 
 *** Verification
     - test_name: test_last_inference_at_moves_only_on_inference
@@ -3711,6 +3694,31 @@
       description: a relay reopening within 30 minutes of use continues its session whatever its inference age.
       status: passing 2026-12-06 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
       allowed_mocks: none
+    - test_name: test_live_sessions_by_idle_buckets_are_cumulative
+      file: crates/llm-api-proxy/src/remote/capture.rs (unit, fake clock)
+      description: a session 4 min, 29 min and 2 h 59 min after its last inference is in the cumulative buckets holding that age and in none at 3 h; each bound is exclusive; three sessions of those ages give lt_5m 1, lt_30m 2, lt_3h 3; a session live only by the grace is in no bucket.
+      status: passing 2026-12-07 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
+      allowed_mocks: none
+    - test_name: the_idle_split_names_only_the_closed_buckets
+      file: crates/llm-api-proxy/src/remote/capture.rs (unit)
+      description: sessions of any inference age (future, at each bound, long past, none) produce only the three buckets, each a subset of the next and never more than the live load.
+      status: passing 2026-12-07 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
+      allowed_mocks: none
+    - test_name: the_idle_gauge_writes_only_the_closed_labels
+      file: crates/llm-api-proxy/src/remote/observability.rs (unit)
+      description: every sample's labels are exactly agent, account, idle, and idle is one of lt_5m, lt_30m, lt_3h.
+      status: passing 2026-12-07 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
+      allowed_mocks: none
+    - test_name: the_idle_gauge_has_three_series_per_live_pair
+      file: crates/llm-api-proxy/src/remote/observability.rs (unit)
+      description: 35 accounts with live sessions give 105 series; with none live the family has no sample.
+      status: passing 2026-12-07 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
+      allowed_mocks: none
+    - test_name: the_idle_gauge_help_says_the_buckets_are_cumulative
+      file: crates/llm-api-proxy/src/remote/observability.rs (unit)
+      description: the gauge's HELP says CUMULATIVE and not to sum the buckets.
+      status: passing 2026-12-07 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
+      allowed_mocks: none
 
 *** Notes
     - Falsifying mutations to name when built: a re-bind that moves =last_inference_at=; the 3 h
@@ -3720,6 +3728,17 @@
       file test and the =selection.rs= settings test); the grace for a session with inference (the
       =selection.rs= settings test, the case of an inference 181 minutes old in a session issued a
       minute ago).
+    - 2026-12-07: this section moved, unchanged, from under "Decisions that shape later
+      campaigns" to under "Milestones", where =ah milestone complete= finds it (it reported
+      "Milestone EWS14 not found" before).
+    - D4 falsifying mutations, built 2026-12-07, each red: an inclusive bucket bound (less-or-equal
+      for less-than; =test_live_sessions_by_idle_buckets_are_cumulative= at exactly 5 and 30 minutes and
+      =the_idle_split_names_only_the_closed_buckets=); disjoint instead of cumulative buckets
+      (both capture tests: 1, 2, 3 became 1, 1, 1); an extra =session= label
+      (=the_idle_gauge_writes_only_the_closed_labels= and
+      =the_exposition_carries_every_family_from_the_status=). Series for observability-mgr: 3 per
+      live (agent, account), 105 for 35 accounts; =admin_surface= pins 61 serve-remote families
+      (was 60).
     - Rollout (2026-12-06, for observability-mgr and agent-upgrades): a session issued before the
       upgrade has no last-inference file, so after the deploy it counts as live load only by the
       30-minute grace from its issue time, which has passed for nearly all of them, until its next
@@ -3732,3 +3751,27 @@
       a =session.json= loads as today's =CaptureSessionRecord= (=deny_unknown_fields=, what an
       older proxy reads after a rollback); a corrupt or missing last-inference file leaves the
       session reloaded and live by the 30-minute grace only.
+
+* Decisions that shape later campaigns
+
+  The operator decided the open rows of [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
+  § Operator decisions (OD-1 to OD-35) on 2026-11-14. None of them is built by this campaign, which ships only
+  the weekly-reset ordering of MAS-AREQ7. The rows that bind the rest of MAS, and so a second milestones file
+  that this campaign does not write, are:
+
+  - Admission (MAS-AREQ2): OD-5 (the binding window of 24 hours or less, never an invented 5-hour limit, AL48-SEL),
+    OD-10 (no fixed ceiling: a dynamic cap from admission, a very conservative hard cap only as a fail-safe),
+    OD-11 (one provider-neutral reading rule), OD-13 (a single admission owner), OD-15, OD-17 (the request fields).
+  - Enforcement: OD-16 and OD-22 (enforce at once, Codex entitlement in advise until probed, OD-4).
+  - Entitlement (MAS-AREQ6): OD-19 to OD-24, OD-27.
+  - Reserve planner (MAS-AREQ1): OD-3, OD-9, OD-14, OD-18 (the hub is the planner owner; hub redundancy is open, see the issue
+    on it), OD-6 (description words as features, configurable).
+  - Queue and interactive launches (MAS-AREQ4): OD-12 (backfill across classes), OD-25 (the interactive gate).
+  - Banked resets: OD-28 to OD-35 (automatic claims after one supervised claim, Claude advisory, consume more while a
+    credit exists); the policy is in the banked-reset section of the spec.
+  - Not selection: OD-30 became RLP-AREQ8 in Remote-LLM-Proxy.md (Luna fallback as a user setting) and has its own issue.
+
+  That second file is =2026-11-15-Model-Access-And-Reserve-Planning.milestones.org=. It has the executor table and the
+  dependency order (admission before entitlement and the reserve planner, banked resets last). The tests it needs are in the
+  test strategy: the automatic claim policy and banked resets are SEL-T-440 to SEL-T-458, the uniform reading rule is
+  SEL-T-712, and the interactive gate is SEL-T-110 (amended for OD-25) with SEL-T-456 for the reset offer.

@@ -398,6 +398,7 @@ impl SessionStore for MockControlSessionStore {
                 observed_timeline: None,
                 output: None,
                 fleet_assignment: None,
+                completion_criteria: None,
             }));
         }
 
@@ -868,6 +869,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         }
     }
 

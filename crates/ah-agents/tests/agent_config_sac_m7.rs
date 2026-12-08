@@ -180,6 +180,7 @@ impl Launch {
             resolution,
             extensions: Vec::new(),
             consent: &NoConsent,
+            hook_runtime: Default::default(),
         };
         plan_for_launch(
             &inputs,
@@ -1349,6 +1350,7 @@ fn sac_m7_session_emitter_reads_the_targets_facet_table() {
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &NoConsent,
+        hook_runtime: Default::default(),
     };
     let facts = LaunchFacts::default();
     let plan = plan_for_launch(&inputs, &authored, &launch.context, &facts);

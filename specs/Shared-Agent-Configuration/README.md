@@ -575,6 +575,28 @@ SAC-M4 (subagents and the neutral tool vocabulary) is implemented:
   records' `subagent` feature (a command run in its subagent), in
   `SUBAGENT_RECORDS` beside `COMMAND_RECORDS`.
 
+SAC-M6 (permission rules and the approval mode) is implemented, awaiting
+approval:
+
+- `crates/ah-agents/src/agent_config/permissions.rs`: the permissions
+  emitter. It translates each `allow`, `ask` and `deny` rule into the form the
+  facet records (Claude Code's process `--settings`, a Codex `.rules` file in
+  the workspace, a Gemini CLI policy file named by `--policy`, OpenCode's
+  `permission` object, Grok Build's `--deny`), never wider, marks a `deny` or
+  `ask` that is enforced less than asked as a weakening (refused under
+  `strict`), renders a supported `approval-mode` as the agent's own mode, and
+  states the launcher's existing posture (`launcher_approval`, carried by
+  `LaunchFacts::launcher_approval`, and `unattended_flag`). In an ACP stdio
+  launch a form carried by a flag the agent's ACP command does not take is
+  refused, as SAC-M7 refuses its session flags. The adapter receives what it merges into its own
+  arguments and settings as `AgentLaunchConfig::agent_config_permissions`
+  (`NativePermissions`); with no `approval-mode` it changes no launch flag;
+- `tools.rs` gains `path_rule_key` (the key a path rule uses: Claude Code's
+  `Edit(<glob>)` also governs `Write`);
+- the configuration facet's `permissions.*` records, their
+  `PermissionRules` native form (`PermissionRuleFile`) and rule features, in
+  `PERMISSION_RECORDS` beside `SUBAGENT_RECORDS`.
+
 SAC-M10 (the configuration facet, SAC-AREQ5) is implemented, awaiting
 approval: `crates/ah-scenario-format/src/agent_question/config_facet.rs` and
 `config_facet_records.rs` beside it hold an entry for every launcher agent and
@@ -614,10 +636,43 @@ values only from the configuration facet's `instructions`,
 system-prompt and first-turn text, which the launch hands to the agent
 (`crates/ah-cli/src/agent_config_launch.rs`).
 
+SAC-M5 (hooks and the `ah agent-hook run` shim) is implemented, awaiting
+review and approval. Hooks are
+registered for the agents whose `hooks` facet record delivers: Claude Code,
+Codex CLI, Gemini CLI, Grok Build, Muse Code and OpenCode (measured), and
+Qwen Code, Copilot CLI, Cursor CLI and Goose (documented); Amp, Antigravity
+CLI and MiniMax Code are `unverified`, and ZCode has no session-private
+location ([Hooks.md § Native registration](Hooks.md#native-registration)).
+The implementation:
+
+- `crates/ah-agents/src/agent_config/hooks/`: the hooks emitter (`mod.rs`),
+  the session hook snapshot and its digest (`session.rs`), the per-agent
+  native-to-neutral translation (`native.rs`, which reads tool names from
+  `tools.rs`), the native registrations (`registration.rs`) and the shim as a
+  library (`shim.rs`); the Claude Code, Codex CLI and Muse Code adapters merge
+  a launch form after their own hooks (`AgentLaunchConfig::agent_config_hooks`);
+- the configuration facet's `hooks` records (in `config_facet_records.rs`)
+  and their `Hooks` native form (`HookRegistration`, `HookDialect`);
+- `crates/ah-cli/src/agent_hook.rs`: `ah agent-hook run`, dispatched on the
+  argv fast path (`crates/ah-cli/src/hook_fast_path.rs`).
+
+SAC-M11 (the keys promoted from the agent-specific survey) is implemented,
+awaiting approval: their schema, validation and monotonic or consent-gated
+merge in `crates/ah-config-types/src/agent_config/` (six new
+`SecurityCriticalKey` entries); their facet records and the Promoted form in
+`crates/ah-scenario-format/src/agent_question/config_facet/promoted.rs`; and
+one emitter module per concept in `crates/ah-agents/src/agent_config/`
+(`session_behaviour.rs`, `tools_and_shell.rs`, `ui_promoted.rs`,
+`agent_sandbox.rs`, `lsp.rs`, sharing `promoted_forms.rs`), which plan into the
+session settings' outputs so each document and flag is delivered once. The
+Grok, Muse, Codex, Antigravity CLI and Claude Code adapters apply the
+launch-mode rule (no value set by the launch mode) and yield their own
+sandbox flag to `agent-sandbox`
+([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
+
 ☐ The rest extends:
 
-- the translator, with one module per concept (SAC-M5 and SAC-M6);
-- the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
+- the configuration facet's entries for the keys SAC-M12 adds;
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
   specificity resolution in `agent_config::resolve`, and the native merge and
@@ -656,6 +711,14 @@ SAC-M4: `sac_m4_tool_mapping_round_trip`,
 `shipped_model_tiers_are_the_lowest_layer`
 (`crates/config-core/tests/builtin_model_tiers.rs`).
 
+SAC-M6: `sac_m6_unattended_launch_unchanged_without_config` and
+`sac_m6_deny_rule_translated_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m6.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/permissions/`);
+`sac_m6_strict_weakening_fails_launch` and
+`sac_m6_rules_and_mode_reach_the_launched_agent`
+(`crates/ah-cli/tests/agent_config_sac_m6.rs`).
+
 SAC-M7: `sac_m7_effort_mapping_per_agent`,
 `sac_m7_env_refuses_launcher_owned_names`,
 `sac_m7_commit_attribution_none_for_claude` and
@@ -666,6 +729,16 @@ launch-level `sac_m7_commit_attribution_none_for_claude`,
 `sac_m7_gemini_session_settings_file_lives_with_the_session` and
 `sac_m7_launch_refuses_a_launcher_owned_variable`
 (`crates/ah-cli/tests/agent_config_sac_m7.rs`).
+
+SAC-M5: `sac_m5_hook_registration_golden_per_agent`,
+`sac_m5_host_home_never_receives_a_hook_file` and
+`sac_m5_ah_hooks_still_run_first`
+(`crates/ah-agents/tests/agent_config_sac_m5.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/hooks/`);
+`sac_m5_pre_tool_use_deny_blocks_per_agent`,
+`sac_m5_documented_payload_deny_per_agent` and
+`sac_m5_repo_hook_requires_consent`
+(`crates/ah-cli/tests/agent_config_sac_m5.rs`).
 
 SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
 `sac_m10_facet_entry_for_every_agent_and_concept`,

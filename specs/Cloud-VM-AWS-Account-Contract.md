@@ -867,11 +867,13 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   [the limit-alarms issue](../issues/2026-11-26-the-aws-modules-limit-alarms-count-the-whole-region-so-they-are-always-in-alarm-in-a-shared-account.org).
 - **Known gap: images and snapshots are outside the ledger** (_the manager,
   2026-12-05_). The images and snapshots `CreateImage` makes carry the
-  contract's tags from their creation (AWP2), but the per-run ledger does
-  not record them and teardown does not delete them; teardown verification
-  reports them as remaining. Until the reaper and the doctor list and handle
-  `ah:managed` AMIs and snapshots (AWP3), an image a run made outlives the
-  run's teardown and rests on the reaper's deadline alone. Closing it is an
+  contract's tags from their creation (AWP2), but the per-run ledger records
+  only the image (the `CreateImage` response does not name its snapshots,
+  "The ledger"), and teardown deregisters the image but deletes none of its
+  snapshots; teardown verification reports them as remaining. Until the
+  reaper and the doctor list and handle `ah:managed` AMIs and snapshots
+  (AWP3), the snapshots of an image a run made outlive the run's teardown
+  and rest on the reaper's deadline alone. Closing it is an
   entry criterion of the proof run (AWP6). _Handled since AWP3_: `ah cloud aws
 audit` lists them and `ah cloud aws reap` deletes them by tag, images before
   their snapshots ("Audit and reap"), and the doctor's `managed-images` check,

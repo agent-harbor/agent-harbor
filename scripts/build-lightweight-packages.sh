@@ -43,9 +43,16 @@
 #               channel-bearing payloads (ah, ah-fs-snapshots-daemon,
 #               llm-api-proxy) come from. release.yml's build-linux sets
 #               release, so the published packages carry release builds.
+#   AH_CLI_PAYLOAD_DIR - a directory holding the CLI binaries the Electron app
+#               carries (ah, ah-fs-snapshots-daemon, llm-api-proxy, oq,
+#               ah-mcp-connector); they are taken from it instead of built.
+#               build-linux sets it to the app's checked CLI (BPP-M2m).
 #
 #   $0 --print-payload-attributes prints each payload and the flake attribute
 #   it is built from, tab-separated, and builds nothing.
+#   $0 --print-payload-sources prints each payload and where it would come
+#   from (`dir <path>` from AH_CLI_PAYLOAD_DIR, or `nix <attribute>`),
+#   tab-separated, and builds nothing.
 #   $0 --print-version prints the package version the other modes would use
 #   (VERSION, else `git describe`, normalised), and builds nothing.
 
@@ -181,6 +188,54 @@ build_payload() {
   nix build ".#${attribute}" --print-out-paths --out-link "${staging_dir}/.gcroots/${attribute}"
 }
 
+# The payloads the Electron Linux app also carries, in its resources/cli/.
+# When AH_CLI_PAYLOAD_DIR names a directory, these are taken from it instead
+# of being built: release.yml's build-linux points it at the app's own CLI,
+# which `just unpack-electron-linux-x64-app` extracts from the
+# electron-linux-x64-app artifact and checks against the manifest's SHA-256
+# of each file. The unified packages then carry the CLI bytes the app was
+# built with by construction. Built again here, ah-portable-release had
+# other bytes than the app's, and the unified-package check failed v0.6.18
+# (issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org;
+# specs/Packaging.md § "WebUI embedding and verification", Build contract).
+# A named directory that lacks one of them is refused, never filled in by a
+# build.
+APP_CLI_PAYLOADS="ah ah-fs-snapshots-daemon llm-api-proxy oq ah-mcp-connector"
+
+# Where a single-binary payload comes from: `dir<TAB><path>` when
+# AH_CLI_PAYLOAD_DIR supplies it, else `nix<TAB><flake attribute>`. Exits 1
+# when AH_CLI_PAYLOAD_DIR is set and lacks an executable regular file for
+# one of APP_CLI_PAYLOADS.
+payload_source() {
+  local payload="$1"
+  if [[ -n "${AH_CLI_PAYLOAD_DIR:-}" && " ${APP_CLI_PAYLOADS} " == *" ${payload} "* ]]; then
+    local file="${AH_CLI_PAYLOAD_DIR}/${payload}"
+    if [[ ! -f "${file}" || -L "${file}" || ! -x "${file}" ]]; then
+      error "AH_CLI_PAYLOAD_DIR has no executable regular file ${payload}: ${AH_CLI_PAYLOAD_DIR}"
+      return 1
+    fi
+    printf 'dir\t%s\n' "${file}"
+  else
+    printf 'nix\t%s\n' "$(payload_attribute "${payload}")"
+  fi
+}
+
+# Stage the single-binary payload <name> into <staging>/bin/, from
+# AH_CLI_PAYLOAD_DIR or from its Nix build (payload_source).
+stage_binary_payload() {
+  local staging_dir="$1" payload="$2" source kind location output
+  source="$(payload_source "${payload}")" || exit 1
+  kind="${source%%$'\t'*}"
+  location="${source#*$'\t'}"
+  if [[ "${kind}" == dir ]]; then
+    info "  ${payload}: from ${location}"
+    cp "${location}" "${staging_dir}/bin/${payload}"
+  else
+    output="$(build_payload "${staging_dir}" "${payload}")"
+    cp "${output}/bin/${payload}" "${staging_dir}/bin/"
+  fi
+}
+
 # Collect portable binaries from Nix store
 # Creates a staging directory with all required files for packaging
 collect_binaries() {
@@ -198,13 +253,8 @@ collect_binaries() {
   info "Building and collecting portable binaries via Nix..."
 
   # Agent Harbor core binaries
-  local ah_portable
-  ah_portable=$(build_payload "${staging_dir}" ah)
-  cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
-
-  local daemon_portable
-  daemon_portable=$(build_payload "${staging_dir}" ah-fs-snapshots-daemon)
-  cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" ah
+  stage_binary_payload "${staging_dir}" ah-fs-snapshots-daemon
 
   local agentharborfs_portable
   agentharborfs_portable=$(build_payload "${staging_dir}" agentharborfs-fuse)
@@ -219,24 +269,18 @@ collect_binaries() {
   cp "${agentharborfs_interpose_shim_portable}/lib/libagentharborfs_interpose_shim.so" "${staging_dir}/lib/"
 
   # LLM API proxy
-  local llm_api_proxy_portable
-  llm_api_proxy_portable=$(build_payload "${staging_dir}" llm-api-proxy)
-  cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" llm-api-proxy
 
   # oq, the Org query/schema CLI the TypeScript plan readers run, at the
   # revision Cargo.lock pins for org-query (static musl). It ships beside `ah`,
   # which names it in AH_OQ_BIN for the processes it starts.
-  local oq_portable
-  oq_portable=$(build_payload "${staging_dir}" oq)
-  cp "${oq_portable}/bin/oq" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" oq
 
   # The built-in SaaS connector server (static musl, built without the
   # test-only `test-hooks` feature). It ships beside `ah`, the only place the
   # Connector Tool Gateway starts it from (decision S,
   # specs/Department-SaaS-Connectors.md § The connector server).
-  local ah_mcp_connector_portable
-  ah_mcp_connector_portable=$(build_payload "${staging_dir}" ah-mcp-connector)
-  cp "${ah_mcp_connector_portable}/bin/ah-mcp-connector" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" ah-mcp-connector
 
   # AI coding tools
   local ai_tools_portable
@@ -450,6 +494,16 @@ main() {
     local payload
     for payload in ${PAYLOADS}; do
       printf '%s\t%s\n' "${payload}" "$(payload_attribute "${payload}")"
+    done
+    return 0
+  fi
+
+  # Where each payload would come from (payload_source), building nothing.
+  if [[ "${format}" == "--print-payload-sources" ]]; then
+    local payload source
+    for payload in ${PAYLOADS}; do
+      source="$(payload_source "${payload}")" || exit 1
+      printf '%s\t%s\n' "${payload}" "${source}"
     done
     return 0
   fi

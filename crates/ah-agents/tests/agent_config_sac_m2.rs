@@ -251,6 +251,7 @@ fn sac_m2_command_golden_per_agent() {
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let command = CommandItem {
         name: "review".into(),
@@ -402,6 +403,7 @@ prompt = "Summarise $ARGUMENTS."
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let root = tempfile::tempdir().expect("tempdir");
     let home = root.path().join("home");
@@ -482,6 +484,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
             manifest: &extension.manifest,
         }],
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let root = tempfile::tempdir().expect("tempdir");
     fs::create_dir_all(root.path().join("workspace")).unwrap();
@@ -557,6 +560,7 @@ required = true
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     for (agent, expected) in [
         (AgentSoftware::Claude, ReportResult::Ignored),

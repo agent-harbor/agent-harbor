@@ -133,6 +133,18 @@ describe('SessionSearchBox', () => {
     expect(input.value).toBe('host:home-pc flaky foo:bar');
   });
 
+  // Today's hub reads q as plain words: an exclusion sent there would search
+  // for the word it excludes, so the box leaves it out of q.
+  it('never sends an exclusion to the hub as a word', async () => {
+    const { type, sent } = setup();
+    type('-draft');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(sent).toEqual([]);
+    type('flaky -draft');
+    await waitFor(() => expect(sent.length).toBe(1));
+    expect(sent).toEqual([{ q: 'flaky', limit: 20 }]);
+  });
+
   it('lists hits with excerpt, source, host and agent badges and the session and recording links', async () => {
     const { input, type, navigate } = setup();
     type('flaky');

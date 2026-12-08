@@ -4635,6 +4635,11 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     // reaches it only through its hook binding.
     crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
     crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+    // The task configuration inputs the daemon resolved this launch from
+    // (CKS-M2): read once before the scrub and kept for the launch's own
+    // resolutions (`config::launch_task_configuration`). A nested launch
+    // resolves its own task's configuration, never the enclosing one's.
+    ah_rest_server::task_config::TASK_CONFIG_ENV,
     // The monitor's: read before the scrub too; the launch sets its own on the
     // agent (`AgentLaunchConfig::env`), together with the session it is scoped
     // to, so an inherited one never reaches a nested agent's monitor.
@@ -4659,6 +4664,7 @@ fn scrub_internal_env_vars() {
     // Read before it goes: the launch still needs it after the scrub.
     #[cfg(unix)]
     let _ = launch_tree_stop_record();
+    let _ = crate::config::launch_task_configuration();
     crate::agent_launchers::withhold_shield_values_from_the_environment();
     crate::telemetry::withhold_vendor_credentials_from_the_environment();
     for var in INTERNAL_ENV_VARS {
@@ -9243,6 +9249,7 @@ impl AgentStartArgs {
             priority: Some(priority),
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         })
     }
 

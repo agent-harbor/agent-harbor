@@ -38,6 +38,9 @@ use std::path::Path;
 
 use ah_config_types::agent_config::{AgentConfigResolution, LayerRef, Sourced};
 use ah_domain_types::AgentSoftware;
+use ah_scenario_format::agent_question::config_facet::promoted::{
+    FlagMode, ListStyle, flag_launch_mode,
+};
 use ah_scenario_format::agent_question::config_facet::session_settings::{
     AUTO_MEMORY, COMMIT_ATTRIBUTION, CONTEXT_IGNORE, DenyStyle, EFFORT, EFFORT_LEVELS, ENV,
     IgnoreForm, Literal, RESPECT_GITIGNORE, SessionForm, SettingsDoc, TELEMETRY, Target,
@@ -75,6 +78,15 @@ impl ConceptEmitter for SessionSettings {
         plan_context(resolution, &facets, &workspace, &mut out);
         plan_switches(resolution, &facets, &mut out);
         plan_ui(resolution, &facets, &mut out);
+        // SAC-M11's promoted keys, each concept in its own module, share
+        // these outputs so every settings document and flag is delivered
+        // once (delivery rules 1–3 and the keyed managed-home files).
+        let context = super::promoted_forms::PlanContext::new(resolution, target, delivery);
+        super::session_behaviour::plan(resolution, &facets, &context, &mut out);
+        super::tools_and_shell::plan(resolution, &facets, &context, &mut out);
+        super::ui_promoted::plan(resolution, &facets, &context, &mut out);
+        super::agent_sandbox::plan(resolution, &facets, &context, &mut out);
+        super::lsp::plan(resolution, &facets, &context, &mut out);
         out.finish(target.agent, delivery, report);
     }
 }
@@ -83,24 +95,24 @@ impl ConceptEmitter for SessionSettings {
 // Facet lookups
 // ---------------------------------------------------------------------------
 
-struct Facets<'a> {
-    target: &'a TargetAgent,
+pub(super) struct Facets<'a> {
+    pub(super) target: &'a TargetAgent,
 }
 
 impl Facets<'_> {
     /// The record of `key`, through the target's facet table (SAC-M10's
     /// structure; the only source of support and form).
-    fn get(&self, key: &str) -> ConfigFacet {
+    pub(super) fn get(&self, key: &str) -> ConfigFacet {
         self.target.facet(key)
     }
 
     /// The record of a per-agent key (`agents.<agent>.model`), spelled with
     /// the agent's `--agent` spelling as the facet records it.
-    fn per_agent(&self, key: &str) -> ConfigFacet {
+    pub(super) fn per_agent(&self, key: &str) -> ConfigFacet {
         self.get(&format!("agents.{}.{key}", self.target.agent.cli_arg()))
     }
 
-    fn agent(&self) -> AgentSoftware {
+    pub(super) fn agent(&self) -> AgentSoftware {
         self.target.agent
     }
 }
@@ -108,7 +120,7 @@ impl Facets<'_> {
 /// The session form of a delivering facet, or the line's refusal: the
 /// facet's reason when it does not deliver, and an inconsistency report when
 /// a delivering record names no session form.
-fn session_form(facet: &ConfigFacet) -> Result<SessionForm, (ReportResult, String)> {
+pub(super) fn session_form(facet: &ConfigFacet) -> Result<SessionForm, (ReportResult, String)> {
     match facet.support {
         ConfigSupport::Unsupported(reason) => Err((ReportResult::Unsupported, reason.to_string())),
         ConfigSupport::Unverified(reason) => {
@@ -125,7 +137,7 @@ fn session_form(facet: &ConfigFacet) -> Result<SessionForm, (ReportResult, Strin
 }
 
 /// The loss a partial facet names.
-fn facet_loss(facet: &ConfigFacet) -> Option<&'static str> {
+pub(super) fn facet_loss(facet: &ConfigFacet) -> Option<&'static str> {
     match facet.support {
         ConfigSupport::Partial(loss) => Some(loss),
         _ => None,
@@ -138,7 +150,7 @@ fn facet_loss(facet: &ConfigFacet) -> Option<&'static str> {
 
 /// One planned effect of a report line.
 #[derive(Clone, Debug)]
-enum Effect {
+pub(super) enum Effect {
     /// Launch arguments.
     Args(Vec<String>),
     /// A process variable.
@@ -161,6 +173,21 @@ enum Effect {
     ProjectIgnoreLine { file: &'static str, pattern: String },
     /// The default model.
     Model(String),
+    /// One tool removed through a removal flag; the lines' tools are joined
+    /// into one flag (or one flag per tool) when the plan finishes, so the
+    /// agent gets the flag once (SAC-M11 `disabled-tools` and the switches
+    /// whose `false` removes a tool).
+    ToolRemoval {
+        flag: &'static str,
+        style: ListStyle,
+        name: String,
+    },
+    /// A file of its own, placed under the delivery rules (`sites`).
+    File {
+        sites: NativeSites,
+        relative: std::path::PathBuf,
+        contents: Vec<u8>,
+    },
 }
 
 impl Effect {
@@ -177,18 +204,18 @@ impl Effect {
     }
 }
 
-struct Planned {
-    line: ReportLine,
-    effects: Vec<Effect>,
+pub(super) struct Planned {
+    pub(super) line: ReportLine,
+    pub(super) effects: Vec<Effect>,
 }
 
 #[derive(Default)]
-struct Outputs {
-    planned: Vec<Planned>,
+pub(super) struct Outputs {
+    pub(super) planned: Vec<Planned>,
 }
 
 /// A report line for `key` (a dotted `agent-config.` key) from `layer`.
-fn line(
+pub(super) fn line(
     key: String,
     name: String,
     layer: &LayerRef,
@@ -209,7 +236,7 @@ fn line(
 
 impl Outputs {
     /// A line with nothing to deliver.
-    fn refuse(
+    pub(super) fn refuse(
         &mut self,
         key: String,
         name: String,
@@ -224,7 +251,7 @@ impl Outputs {
     }
 
     /// A delivered (or partial) line and its effects.
-    fn deliver(
+    pub(super) fn deliver(
         &mut self,
         key: String,
         name: String,
@@ -245,7 +272,7 @@ impl Outputs {
 
     /// Plan `writes` for one line: render them, or report the line
     /// delivered with no setting when there are none.
-    fn writes(
+    pub(super) fn writes(
         &mut self,
         key: String,
         name: String,
@@ -318,6 +345,64 @@ impl Outputs {
         }
         if delivery.launch().acp_stdio {
             self.refuse_flags_acp_lacks(agent);
+        }
+        if let Some(non_interactive) = delivery.launch().non_interactive {
+            self.refuse_flags_of_other_mode(agent, non_interactive);
+        }
+
+        // 1b. Files of their own (language-server definitions, a sandbox
+        // profile, output styles), placed under the delivery rules. Lines
+        // that share one file (every language server of an agent that reads
+        // one file of them) carry the same effect; it is placed once, and a
+        // failure refuses every line that needs it.
+        let mut placed_files: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+        let mut failed_files: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for index in 0..self.planned.len() {
+            if !self.planned[index].line.result.reached_agent() {
+                continue;
+            }
+            let files: Vec<(NativeSites, std::path::PathBuf, Vec<u8>)> = self.planned[index]
+                .effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::File {
+                        sites,
+                        relative,
+                        contents,
+                    } => Some((*sites, relative.clone(), contents.clone())),
+                    _ => None,
+                })
+                .collect();
+            let mut placed = Vec::new();
+            for (sites, relative, contents) in files {
+                if placed_files.iter().any(|(path, bytes)| *path == relative && *bytes == contents)
+                {
+                    continue;
+                }
+                let failure = match failed_files.iter().find(|(path, _)| *path == relative) {
+                    Some((_, reason)) => Some(reason.clone()),
+                    None => match delivery.place(&sites, &relative, contents.clone()) {
+                        Ok(placement) => {
+                            placed.push(placement);
+                            placed_files.push((relative, contents));
+                            None
+                        }
+                        Err(not_placed) => {
+                            failed_files.push((relative, not_placed.reason()));
+                            Some(not_placed.reason())
+                        }
+                    },
+                };
+                if let Some(reason) = failure {
+                    for placement in &placed {
+                        delivery.withdraw(placement);
+                    }
+                    let planned = &mut self.planned[index];
+                    planned.line.result = ReportResult::Unsupported;
+                    planned.line.detail = reason;
+                    break;
+                }
+            }
         }
 
         // 2. Session-private ignore files (rule 1), listed in their document.
@@ -478,7 +563,10 @@ impl Outputs {
             }
         }
 
-        // 5. Arguments, variables and the model, in line order.
+        // 5. Arguments, variables and the model, in line order; the tools
+        // the lines remove through one flag go to that flag once, after
+        // them.
+        let mut removals: Vec<(&'static str, ListStyle, Vec<String>)> = Vec::new();
         for planned in &self.planned {
             if !planned.line.result.reached_agent() {
                 continue;
@@ -488,9 +576,19 @@ impl Outputs {
                     Effect::Args(args) => delivery.add_launch_args(args.iter().cloned()),
                     Effect::Env(name, value) => delivery.set_env(name.clone(), value.clone()),
                     Effect::Model(model) => delivery.set_default_model(model.clone()),
+                    Effect::ToolRemoval { flag, style, name } => {
+                        match removals.iter_mut().find(|(f, _, _)| f == flag) {
+                            Some((_, _, names)) if names.contains(name) => {}
+                            Some((_, _, names)) => names.push(name.clone()),
+                            None => removals.push((flag, *style, vec![name.clone()])),
+                        }
+                    }
                     _ => {}
                 }
             }
+        }
+        for (flag, style, names) in removals {
+            delivery.add_launch_args(super::promoted_forms::list_flag_args(flag, style, &names));
         }
         for planned in self.planned {
             report.push(planned.line);
@@ -514,7 +612,42 @@ impl Outputs {
             }
             let refusal = planned.effects.iter().find_map(|effect| match effect {
                 Effect::Args(args) => args.first().and_then(|flag| acp_accepts(agent, flag).err()),
+                Effect::ToolRemoval { flag, .. } => acp_accepts(agent, flag).err(),
                 _ => None,
+            });
+            if let Some(reason) = refusal {
+                planned.line.result = ReportResult::Unsupported;
+                planned.line.detail = reason;
+            }
+        }
+    }
+
+    /// Refuse every delivering line whose launch flag only the other launch
+    /// mode takes (`LAUNCH_MODE_FLAGS`: `mcode exec --max-steps`, Claude
+    /// Code's `--print`-only `--max-turns`, …). The value is the same in
+    /// every mode; only its form is missing from this one.
+    fn refuse_flags_of_other_mode(&mut self, agent: AgentSoftware, non_interactive: bool) {
+        for planned in &mut self.planned {
+            if !planned.line.result.reached_agent() {
+                continue;
+            }
+            let refusal = planned.effects.iter().find_map(|effect| {
+                let flag = match effect {
+                    Effect::Args(args) => args.first()?.as_str(),
+                    Effect::ToolRemoval { flag, .. } => flag,
+                    _ => return None,
+                };
+                match (flag_launch_mode(agent, flag)?, non_interactive) {
+                    (FlagMode::NonInteractiveOnly, false) => Some(format!(
+                        "this is an interactive launch, and `{flag}` is taken by a \
+                         non-interactive launch only"
+                    )),
+                    (FlagMode::InteractiveOnly, true) => Some(format!(
+                        "this is a non-interactive launch, and `{flag}` is taken by an \
+                         interactive launch only"
+                    )),
+                    _ => None,
+                }
             });
             if let Some(reason) = refusal {
                 planned.line.result = ReportResult::Unsupported;
@@ -584,7 +717,7 @@ impl DocLocation {
 }
 
 /// Whether an ACP stdio launch of `agent` takes `flag`, or why not.
-fn acp_accepts(agent: AgentSoftware, flag: &str) -> Result<(), String> {
+pub(crate) fn acp_accepts(agent: AgentSoftware, flag: &str) -> Result<(), String> {
     match acp_launch_flags(agent) {
         Some(flags) if flags.contains(&flag) => Ok(()),
         Some(flags) => Err(format!(
@@ -733,6 +866,25 @@ fn doc_location(doc: SettingsDoc, home: &AgentHome) -> DocLocation {
         SettingsDoc::QwenSettings => {
             managed(".qwen/settings.json", KeyedFormat::Json, true, "Qwen Code")
         }
+        // `copilot config` writes this file and no launcher rewrites it, so
+        // delivery merges into it before the agent starts.
+        SettingsDoc::CopilotSettings => managed(
+            ".copilot/settings.json",
+            KeyedFormat::Json,
+            false,
+            "Copilot CLI",
+        ),
+        SettingsDoc::CursorSandbox => managed(
+            ".cursor/sandbox.json",
+            KeyedFormat::Json,
+            false,
+            "Cursor CLI",
+        ),
+        SettingsDoc::MinimaxSettings => DocLocation::Unavailable(
+            "MiniMax Code reads it from its runtime settings, whose session-private location is \
+             not known (`mcode exec --config` names one for `exec` only and was not measured)"
+                .to_string(),
+        ),
         SettingsDoc::ZcodeSettings => DocLocation::Unavailable(
             "no session-private location of ZCode's settings file was measured (ZCode is never \
              run on the measuring host)"
@@ -771,7 +923,7 @@ fn session_site() -> NativeSites {
 }
 
 /// How a document is named in the report.
-fn doc_label(doc: SettingsDoc) -> &'static str {
+pub(super) fn doc_label(doc: SettingsDoc) -> &'static str {
     match doc {
         SettingsDoc::ClaudeSettings => "the session's Claude Code settings (`--settings`)",
         SettingsDoc::GeminiSystemSettings => {
@@ -802,6 +954,14 @@ fn doc_label(doc: SettingsDoc) -> &'static str {
              removed at teardown)"
         }
         SettingsDoc::ZcodeSettings => "ZCode's settings",
+        SettingsDoc::CopilotSettings => {
+            "the managed home's ~/.copilot/settings.json (merged before launch; removed at \
+             teardown)"
+        }
+        SettingsDoc::CursorSandbox => {
+            "the managed home's ~/.cursor/sandbox.json (merged before launch; removed at teardown)"
+        }
+        SettingsDoc::MinimaxSettings => "MiniMax Code's runtime settings",
     }
 }
 
@@ -809,15 +969,16 @@ fn doc_label(doc: SettingsDoc) -> &'static str {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn literal_value(literal: Literal) -> Value {
+pub(super) fn literal_value(literal: Literal) -> Value {
     match literal {
         Literal::Bool(value) => Value::Bool(value),
         Literal::Str(value) => Value::String(value.to_string()),
+        Literal::Int(value) => Value::from(value),
     }
 }
 
 /// A value as a variable's or a flag's text.
-fn value_text(value: &Value) -> String {
+pub(super) fn value_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => other.to_string(),
@@ -825,7 +986,7 @@ fn value_text(value: &Value) -> String {
 }
 
 /// Render one write: its effect and how the report names it.
-fn render_write(target: Target, value: &Value) -> (Option<Effect>, String) {
+pub(super) fn render_write(target: Target, value: &Value) -> (Option<Effect>, String) {
     match target {
         Target::Flag(flag) => {
             let text = value_text(value);
@@ -873,18 +1034,18 @@ fn render_write(target: Target, value: &Value) -> (Option<Effect>, String) {
 
 /// A settings key as the document's path segments: Amp's keys are flat names
 /// that contain dots (`amp.permissions`), every other document nests.
-fn key_path(doc: SettingsDoc, path: &str) -> Vec<String> {
+pub(super) fn key_path(doc: SettingsDoc, path: &str) -> Vec<String> {
     match doc {
         SettingsDoc::AmpSettings => vec![path.to_string()],
         _ => dotted(path),
     }
 }
 
-fn dotted(path: &str) -> Vec<String> {
+pub(super) fn dotted(path: &str) -> Vec<String> {
     path.split('.').map(str::to_string).collect()
 }
 
-fn empty_object() -> Value {
+pub(super) fn empty_object() -> Value {
     Value::Object(Map::new())
 }
 
@@ -908,14 +1069,14 @@ fn object_at<'a>(document: &'a mut Value, path: &[String]) -> &'a mut Map<String
     cursor.as_object_mut().expect("made an object above")
 }
 
-fn set_path(document: &mut Value, path: &[String], value: Value) {
+pub(super) fn set_path(document: &mut Value, path: &[String], value: Value) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
     object_at(document, parents).insert(last.clone(), value);
 }
 
-fn append_path(document: &mut Value, path: &[String], value: Value) {
+pub(super) fn append_path(document: &mut Value, path: &[String], value: Value) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
@@ -1437,7 +1598,7 @@ fn deny_effect(target: Target, style: DenyStyle, glob: String) -> (Option<Effect
 // ---------------------------------------------------------------------------
 
 /// A boolean key through a [`SessionForm::Switch`].
-fn plan_switch(
+pub(super) fn plan_switch(
     facets: &Facets<'_>,
     facet_key: &str,
     name: &str,
@@ -1490,7 +1651,7 @@ fn plan_switch(
 }
 
 /// An enumerated key through a [`SessionForm::Choice`].
-fn plan_choice(
+pub(super) fn plan_choice(
     facets: &Facets<'_>,
     facet_key: &str,
     name: &str,

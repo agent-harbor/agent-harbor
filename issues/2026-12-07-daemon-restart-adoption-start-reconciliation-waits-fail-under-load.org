@@ -1,0 +1,52 @@
+#+TITLE: daemon_restart_adoption's start-reconciliation waits fail under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ 73f4d68fac37
+  :area: crates/ah-server/tests/daemon_restart_adoption.rs
+  :found_by: hub-perf-fanout (S3 pre-check on nixos-ci-bare-002)
+  :END:
+
+* Observed
+
+  Three tests of =crates/ah-server/tests/daemon_restart_adoption.rs= fail
+  now and then when the test binary runs beside other tests on a busy host.
+  Each fails in a wait for the daemon start's reconciliation to mark a
+  session =interrupted=, before any recorder reconnects:
+
+  - =a_live_runner_spares_only_its_own_session=: "the session whose
+    recorder is gone is interrupted" (the 15 s wait, line 974).
+  - =daemon_restart_keeps_live_sessions_running=: "a session whose
+    recorder is gone is interrupted" (the 15 s wait after the recorder
+    process is killed, line 731).
+  - =a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects=:
+    "sess-idle-producer is interrupted once the grace passed" (the 10 s
+    wait, line 382).
+
+  Each fails on =73f4d68fac37= itself (no other change), on
+  nixos-ci-bare-002 at a host load of about 23-31:
+
+  - =a_live_runner_spares_only_its_own_session=: 2 of 3 runs of the whole
+    =daemon_restart_adoption= binary (10 of 11 passed, 64.6 s and 65.5 s;
+    the passing run took 55.8 s).
+  - =a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects=:
+    2 of 2 runs of several =ah-server= test binaries at once (the
+    =recorder::= unit tests and five daemon integration binaries).
+  - =daemon_restart_keeps_live_sessions_running=: 1 of 2 runs of the test
+    alone (19.3 s; the passing run took 6.2 s).
+
+  A test of the family passes in about 6 s when its wait is met.
+
+* Expected
+
+  A wait for the start's reconciliation has a bound that holds on a loaded
+  CI host, or the test waits for the reconciliation's own completion
+  signal instead of a wall-clock bound.
+
+* Notes
+
+  Gates of changes that do not touch the daemon's start reconciliation
+  exclude =a_live_runner_spares_only_its_own_session= by name, citing a
+  base failure; the other two tests stay in and are re-run when they fail.

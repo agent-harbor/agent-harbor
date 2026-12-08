@@ -595,6 +595,22 @@ pub enum AgentProcessOwnership {
     External,
 }
 
+/// A runner a restarted daemon adopted (Agent Session Supervision §4 step 3:
+/// the recording aggregator validated it against the obligation and its
+/// manifest, `RecordingAggregator::admit_runner`), handed to the controller
+/// so that it owns the execution again ([`TaskController::adopt_runner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedRunner {
+    /// The runner's PID, the obligation's published `process_id`.
+    pub pid: u32,
+    /// The runner's start time, its published birth identity.
+    pub start_ticks: u64,
+    /// The execution epoch the runner was launched under and adopted in.
+    pub execution_epoch: u64,
+    /// The runner's manifest, at the path the obligation records.
+    pub manifest_path: PathBuf,
+}
+
 /// A workspace hand-over ([`TaskController::transfer_workspace`]) the
 /// controller refused because it would put two sessions in one workspace or
 /// leak one: the predecessor already handed its workspace to another
@@ -679,6 +695,20 @@ pub trait TaskController: Send + Sync {
     /// shutdown_). Controllers that own no processes run none.
     async fn running_session_count(&self) -> usize {
         0
+    }
+
+    /// Own `runner`, the surviving runner of `session_id` that this daemon
+    /// adopted after a restart, as the controller owns a runner it launched:
+    /// stop and cancel retire it and join its retirement, pause and resume
+    /// require its control link, and its end settles the session (Agent
+    /// Session Supervision M4, rehydration). Returns whether the controller
+    /// took ownership; controllers that own no processes take none.
+    async fn adopt_runner(
+        &self,
+        _session_id: &str,
+        _runner: AdoptedRunner,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     /// Reserve the complete dormant-resume recipe before it can allocate a
@@ -1048,6 +1078,10 @@ impl TaskController for TaskExecutor {
 
     async fn running_session_count(&self) -> usize {
         self.running_session_count().await
+    }
+
+    async fn adopt_runner(&self, session_id: &str, runner: AdoptedRunner) -> anyhow::Result<bool> {
+        TaskExecutor::adopt_runner(self, session_id, runner).await
     }
 
     async fn reserve_resumed_task(
@@ -5854,6 +5888,14 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // Task completion criteria (TCC-AREQ7): a verdict of not met
+            // reaches the agent on its own notification queue, which lives in
+            // the notification store's database, the one its `ah agent
+            // monitor` reads.
+            let task_executor = match notification_routes.as_ref() {
+                Some(store) => task_executor.with_notification_store(store.as_ref().clone()),
+                None => task_executor,
+            };
             // WA3: sessions whose contract pins a dependency closure are
             // prepared through the confined project-materializer preparer.
             let task_executor =

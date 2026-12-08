@@ -302,6 +302,13 @@ extensions, so the launcher passes built-ins as flags.
 | `prompts.<name>`                     | file reference; `<name>` one of `coder`, `task`, `plan`, `summary`, `title`, `initialize` | Replaces a built-in prompt                     | `option prompt <name> <path>`                      |
 | `provider-catalog`                   | table: `auto-update`, `defaults` (bool)                                                   | Updates or disables the built-in provider list | `option provider-auto-update`, `default-providers` |
 
+`dangerous-commands` is `unverified` (SAC-M11 measurement, 2026-12-07;
+approval: pending): Crush 0.105.0 refuses `option dangerous-commands` as an
+unknown key, and no `permissions block`/`safe`/`unblock` form was observed
+accepted
+([Promoted-Keys-Measurements.md](../../docs/research/Agent-Configuration-Survey-2026-12/Promoted-Keys-Measurements.md),
+note 33).
+
 Native target: the `crush.json` shape, written beside the session `crushrc`
 that `CRUSH_GLOBAL_CONFIG` names. Agent Harbor generates the `crushrc` itself,
 quoting every value; nothing from configuration is executed as shell text.

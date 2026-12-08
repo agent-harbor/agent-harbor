@@ -9,8 +9,7 @@
 //! Every value set for one of these concepts gets an `unsupported` line whose
 //! detail names the milestone that brings its emitter. A `required = true`
 //! item among them therefore fails the launch, as an undeliverable required
-//! item must. When a concept's module lands (`hooks.rs`,
-//! `permissions.rs`), it replaces
+//! item must. When a concept's module lands, it replaces
 //! that concept's entry in [`super::EMITTERS`]; the [`PendingConcept`] for it
 //! is then deleted from here.
 
@@ -18,7 +17,7 @@ use ah_scenario_format::agent_question::config_facet::ConfigSupport;
 
 use super::delivery::DeliveryPlanner;
 use super::report::{LaunchReport, ReportLine, ReportResult};
-use super::{AgentConfigInputs, ConceptEmitter, ItemSource, TargetAgent, applies_to};
+use super::{AgentConfigInputs, ConceptEmitter, ItemSource, TargetAgent};
 
 /// A concept with no emitter yet.
 pub struct PendingConcept {
@@ -37,9 +36,6 @@ pub struct PendingItem {
     name: String,
     layer: String,
     required: bool,
-    /// The item's `agents` list when it excludes the launched agent: the item
-    /// is reported `ignored` ("for … only"), not `unsupported`.
-    excluded_by: Option<Vec<String>>,
 }
 
 impl PendingConcept {
@@ -72,19 +68,6 @@ impl ConceptEmitter for PendingConcept {
         report: &mut LaunchReport,
     ) {
         for item in (self.collect)(inputs, target) {
-            if let Some(agents) = item.excluded_by {
-                report.push(ReportLine {
-                    key: item.key,
-                    kind: item.kind.to_string(),
-                    name: item.name,
-                    result: ReportResult::Ignored,
-                    detail: format!("for {} only", agents.join(", ")),
-                    native_name: None,
-                    layer: item.layer,
-                    required: item.required,
-                });
-                continue;
-            }
             let detail = self.detail(&item, target);
             report.push(ReportLine {
                 key: item.key,
@@ -114,82 +97,8 @@ fn item(
         name: name.to_string(),
         layer: source.describe(),
         required,
-        excluded_by: None,
     }
 }
-
-/// [`item`], marked `ignored` when `agents` excludes `target` (an absent or
-/// empty list is every agent).
-fn filtered_item(
-    source: &ItemSource,
-    section: &str,
-    kind: &'static str,
-    name: &str,
-    required: bool,
-    agents: Option<&[String]>,
-    target: &TargetAgent,
-) -> PendingItem {
-    let mut pending = item(source, section, kind, name, required);
-    if !applies_to(agents, target.agent) {
-        pending.excluded_by = agents.map(<[String]>::to_vec);
-    }
-    pending
-}
-
-/// A setting recorded in the facet under its own key.
-fn setting(key: &str, layer: String) -> PendingItem {
-    setting_under(key, key, layer)
-}
-
-/// A setting whose key has a per-value part (`env.<NAME>`,
-/// `model-tiers.<tier>.<agent>`), recorded in the facet under `facet_key`.
-fn setting_under(facet_key: &str, key: &str, layer: String) -> PendingItem {
-    PendingItem {
-        key: format!("agent-config.{key}"),
-        facet_key: facet_key.to_string(),
-        kind: "setting",
-        name: key.to_string(),
-        layer,
-        required: false,
-        excluded_by: None,
-    }
-}
-
-/// `[[agent-config.hooks]]` and the Extensions' `[[hooks]]`.
-pub static HOOKS: PendingConcept = PendingConcept {
-    concept: "hooks",
-    milestone: "SAC-M5",
-    collect: |inputs, target| {
-        let mut items = Vec::new();
-        for hook in &inputs.resolution.hooks {
-            let source = ItemSource::Config(hook.defined_by.clone());
-            items.push(filtered_item(
-                &source,
-                "hooks",
-                "hook",
-                &hook.name,
-                false,
-                hook.entry.agents.as_deref(),
-                target,
-            ));
-        }
-        for extension in &inputs.extensions {
-            let source = extension_source(extension);
-            for hook in &extension.manifest.hooks {
-                items.push(filtered_item(
-                    &source,
-                    "hooks",
-                    "hook",
-                    &hook.id,
-                    false,
-                    Some(&hook.agents),
-                    target,
-                ));
-            }
-        }
-        items
-    },
-};
 
 /// `agent-config.skills.<name>` and `agent-config.mcp-servers.<name>`. (An
 /// Extension's own `[[skills]]` and `[[mcp_servers]]` are delivered by the
@@ -222,41 +131,6 @@ pub static SKILLS_AND_MCP: PendingConcept = PendingConcept {
         items
     },
 };
-
-/// `agent-config.permissions`.
-pub static PERMISSIONS: PendingConcept = PendingConcept {
-    concept: "permission rules and approval modes",
-    milestone: "SAC-M6",
-    collect: |inputs, _target| {
-        let permissions = &inputs.resolution.permissions;
-        let mut items = Vec::new();
-        for (list, rules) in [
-            ("allow", &permissions.allow),
-            ("ask", &permissions.ask),
-            ("deny", &permissions.deny),
-        ] {
-            for rule in rules {
-                let mut line = setting(&format!("permissions.{list}"), rule.layer.to_string());
-                line.name = format!("permissions.{list} {}", rule.value);
-                items.push(line);
-            }
-        }
-        if let Some(mode) = &permissions.approval_mode {
-            items.push(setting("permissions.approval-mode", mode.layer.to_string()));
-        }
-        if let Some(strict) = &permissions.strict {
-            items.push(setting("permissions.strict", strict.layer.to_string()));
-        }
-        items
-    },
-};
-
-fn extension_source(extension: &super::ExtensionInput<'_>) -> ItemSource {
-    ItemSource::Extension {
-        name: extension.name.to_string(),
-        dir: extension.dir.to_path_buf(),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -295,6 +169,7 @@ mod tests {
             resolution: &resolution,
             extensions: Vec::new(),
             consent: &NoConsent,
+            hook_runtime: Default::default(),
         };
         let plan = crate::agent_config::plan(&inputs, &TargetAgent::new(agent, None), &context);
         assert!(plan.delivery.is_empty(), "a pending concept writes nothing");
@@ -302,8 +177,9 @@ mod tests {
         plan.report
     }
 
-    /// A hook for Gemini CLI only (hooks are SAC-M5's) and a required skill
-    /// (configuration-declared skills have no emitter scheduled yet).
+    /// A hook for Gemini CLI only (delivered by the hooks emitter since
+    /// SAC-M5) and a required skill (configuration-declared skills have no
+    /// emitter scheduled yet).
     const PENDING_FOR_GEMINI: &str = r#"
 [[agent-config.hooks]]
 id = "audit"
@@ -319,21 +195,31 @@ required = true
     #[test]
     fn a_pending_item_is_unsupported_naming_its_milestone() {
         let report = plan_for(PENDING_FOR_GEMINI, AgentSoftware::Gemini);
-        let hook = report.lines.iter().find(|l| l.name == "audit").expect("the hook is reported");
-        assert_eq!(hook.result, ReportResult::Unsupported, "{hook:?}");
-        assert!(hook.detail.contains("SAC-M5"), "{hook:?}");
-        assert!(
-            hook.detail.starts_with("unverified: no capability record"),
-            "the reason is the capability model's: {hook:?}"
-        );
         let skill = report.lines.iter().find(|l| l.name == "notes").expect("the skill is reported");
         assert_eq!(skill.result, ReportResult::Unsupported, "{skill:?}");
+        assert!(
+            skill.detail.contains("no milestone of the plan schedules it yet"),
+            "{skill:?}"
+        );
+        assert!(
+            skill.detail.starts_with("unverified: no capability record"),
+            "the reason is the capability model's: {skill:?}"
+        );
         assert!(
             skill.fails_launch(),
             "a required pending item fails the launch"
         );
+        // Hooks have their emitter (SAC-M5): an unverified agent version is
+        // the capability model's reason, not a pending milestone.
+        let hook = report.lines.iter().find(|l| l.name == "audit").expect("the hook is reported");
+        assert_eq!(hook.result, ReportResult::Unsupported, "{hook:?}");
+        assert!(!hook.detail.contains("SAC-M5"), "{hook:?}");
     }
 
+    /// An item whose `agents` excludes the launched agent is reported
+    /// `ignored`, not dropped. No pending concept has an `agents` filter any
+    /// more (hooks left this module with SAC-M5), so this holds the hooks
+    /// emitter to the same report line the pending concepts gave.
     #[test]
     fn a_pending_item_for_other_agents_is_ignored_not_dropped() {
         let report = plan_for(PENDING_FOR_GEMINI, AgentSoftware::Claude);

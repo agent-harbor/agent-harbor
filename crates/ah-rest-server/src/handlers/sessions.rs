@@ -3938,6 +3938,7 @@ fn legacy_internal_session_from_summary_and_recorders(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
     let live =
         session_status_is_terminal(&internal.session.status) && live_recorder(&internal.session.id);
@@ -5092,6 +5093,7 @@ pub async fn create_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    sdk_caller: Option<Extension<crate::sdk_auth::SdkAuthContext>>,
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> ServerResult<Json<CreateSessionResponse>> {
@@ -5121,6 +5123,28 @@ pub async fn create_session(
     // session placement"); one with no executor gateway refuses outright.
     let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
         == crate::hosted_placement::SessionExecution::OrgExecutor;
+    // Completion criteria are evaluated by this server's executor only
+    // (Task-Completion-Criteria.md TCC-AREQ1, TCC-AREQ9).
+    crate::completion_criteria::admit_completion_criteria(
+        request.completion_criteria.as_ref(),
+        request
+            .sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.rw_paths.as_slice())
+            .unwrap_or_default(),
+        state.config.deployment_mode,
+        hosted,
+        request.task_executor.as_ref().is_none_or(|executor| {
+            executor.engine == ah_rest_api_contract::TaskExecutorEngineConfig::Native
+        }),
+    )?;
+    // Only the server's user may name a validator (TCC-AREQ9). The SDK
+    // allow-list keeps an SDK token off this route today; the check keeps
+    // any future delegated path to it from naming one.
+    crate::completion_criteria::admit_validator_caller(
+        request.completion_criteria.as_ref(),
+        crate::completion_criteria::CriteriaCaller::of_request(sdk_caller.is_some()),
+    )?;
 
     // The front-end the session records as its origin (FES-AREQ10).
     let origin_front_end = crate::models::origin_front_end_of(
@@ -5222,6 +5246,20 @@ pub async fn create_session(
                 })?;
                 map.insert(
                     crate::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                    value,
+                );
+            }
+            // The completion criteria, under the key a task's are persisted
+            // under, so every turn and a restarted server evaluate the same
+            // ones (Task-Completion-Criteria.md TCC-AREQ1).
+            if let Some(criteria) = request.completion_criteria.as_ref() {
+                let value = serde_json::to_value(criteria).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to serialize the completion criteria of session {session_id}: {err}"
+                    ))
+                })?;
+                map.insert(
+                    crate::models::PERSISTED_COMPLETION_CRITERIA_KEY.to_string(),
                     value,
                 );
             }
@@ -5431,6 +5469,7 @@ pub async fn create_session(
         observed_timeline: None,
         output: Some(output),
         fleet_assignment: None,
+        completion_criteria: request.completion_criteria.clone(),
     };
     let hosted_job = if hosted {
         Some(
@@ -7435,6 +7474,7 @@ async fn create_hosted_session_branch(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
     let labels = if child_labels.is_empty() {
         None
@@ -7981,6 +8021,7 @@ async fn create_session_branch_from_request(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
 
     let labels = if child_labels.is_empty() {
@@ -13513,6 +13554,7 @@ mod session_logs_tests {
             replace: false,
             manager: None,
             origin_front_end: None,
+            completion_criteria: None,
         }
     }
 
@@ -18968,6 +19010,7 @@ mod tests {
             observed_timeline: Some(timeline),
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
         let snapshot = SnapshotMetadata {
             id: "snapshot-grok".to_string(),
@@ -20826,6 +20869,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
 
         let reconciled = reconcile_internal_session_with_events(
@@ -20979,6 +21023,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
 
         let reconciled = reconcile_internal_session_with_events(
@@ -22152,6 +22197,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
 
         let base_time = choose_base_time(&internal_session, std::slice::from_ref(&event), &[]);
@@ -22964,7 +23010,11 @@ mod tests {
             )
             .await
             .expect("inbox");
-            if let Some(item) = inbox.items.iter().find(|item| item.session.id == id) {
+            if let Some(item) = inbox
+                .items
+                .iter()
+                .find(|item| item.session.as_ref().expect("a session item").id == id)
+            {
                 shown.push(format!("inbox ({:?})", item.kind));
             }
             shown
@@ -23061,7 +23111,11 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{id}: {error:?}"));
                 let detail = serde_json::to_value(&detail).expect("detail json");
-                let item = inbox.items.iter().find(|item| item.session.id == *id).cloned();
+                let item = inbox
+                    .items
+                    .iter()
+                    .find(|item| item.session.as_ref().expect("a session item").id == *id)
+                    .cloned();
                 seen.push((id.to_string(), InChannels { list, detail, item }));
             }
             seen
@@ -23079,7 +23133,10 @@ mod tests {
                 self.detail["awaiting_input"],
                 self.detail["state"],
                 self.detail["liveness"],
-                self.item.as_ref().map(|item| (&item.kind, &item.session.status)),
+                self.item.as_ref().map(|item| (
+                    &item.kind,
+                    &item.session.as_ref().expect("a session item").status
+                )),
             )
         }
     }
@@ -23364,7 +23421,11 @@ mod tests {
                     ah_rest_api_contract::InboxItemKind::EndedTurn,
                     "{report}"
                 );
-                assert_eq!(&item.session.status, status, "{report}");
+                assert_eq!(
+                    &item.session.as_ref().expect("a session item").status,
+                    status,
+                    "{report}"
+                );
             }
             if !waits && *state != "ended" {
                 assert_eq!(
@@ -23621,7 +23682,11 @@ mod tests {
                     ah_rest_api_contract::InboxItemKind::EndedTurn,
                     "{report}"
                 );
-                assert_eq!(&item.session.status, status, "{report}");
+                assert_eq!(
+                    &item.session.as_ref().expect("a session item").status,
+                    status,
+                    "{report}"
+                );
             }
             if *status == SessionStatus::Interrupted {
                 assert_eq!(

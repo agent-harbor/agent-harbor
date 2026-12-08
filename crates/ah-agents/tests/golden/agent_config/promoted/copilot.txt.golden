@@ -1,0 +1,62 @@
+launch arguments:
+  --no-ask-user
+  --secret-env-vars
+  GITHUB_TOKEN
+  --add-dir
+  /opt/shared
+  --excluded-tools
+  web_fetch
+  --excluded-tools
+  task
+environment:
+files:
+  -- <root>/home/.copilot/lsp-config.json (ManagedHome)
+     {
+       "lspServers": {
+         "rust-analyzer": {
+           "args": [],
+           "command": "rust-analyzer",
+           "fileExtensions": {
+             ".rs": "rust"
+           }
+         }
+       }
+     }
+managed-home settings merged key by key:
+  -- <root>/home/.copilot/settings.json (Json)
+     {"editorMode":"vim","sandbox":{"enabled":true,"userPolicy":{"filesystem":{"deniedPaths":["**/.env"]},"network":{"allowOutbound":false,"allowedHosts":["crates.io"]}}},"showReasoning":true,"showTipsOnStartup":false,"transcriptView":"default"}
+report:
+  checkpointing | unsupported | Copilot CLI's `/undo` reverts file changes with no switch: `true` holds, `false` has no form
+  compaction.threshold | unsupported | Copilot CLI has no compaction threshold
+  compaction.auto | unsupported | Copilot CLI has no automatic-compaction switch
+  context-window | unsupported | Copilot CLI has no context-window setting
+  max-turns | unsupported | Copilot CLI has no turn limit
+  headless-timeout | unsupported | Copilot CLI has no run time limit
+  session-retention-days | unsupported | Copilot CLI has no session retention setting
+  prompt-history | unsupported | `commandHistoryMaxSize` accepts 1 to 1000 only, so history cannot be turned off
+  session-titles | unsupported | Copilot CLI has no session-title switch
+  ask-user | delivered | `--no-ask-user`
+  output-style | unsupported | Copilot CLI has no output style
+  context.read-other-agents | unsupported | Copilot CLI reads `.claude/` unconditionally
+  disabled-tools web-fetch | delivered | `web_fetch` removed with `--excluded-tools`
+  subagent-delegation | partial | no master switch: `false` removes the `task` tool; `task` removed with `--excluded-tools`
+  web-search | unsupported | Copilot CLI's web search tool name is not recorded
+  shell | unsupported | `shell` is an unknown Copilot CLI settings key
+  shell-timeout-secs | unsupported | Copilot CLI has no shell timeout setting
+  tool-environment.inherit | unsupported | exclude only, by exact name: `--secret-env-vars` (`inherit` and globs have no form)
+  tool-environment.exclude | partial | exclude only, by exact name: `--secret-env-vars` (`inherit` and globs have no form); `--secret-env-vars GITHUB_TOKEN`
+  additional-directories /opt/shared | delivered | `--add-dir /opt/shared`
+  dangerous-command-guard | unsupported | Copilot CLI has no destructive-command confirmation
+  ui.vim-mode | delivered | `editorMode` = "vim" in the managed home's ~/.copilot/settings.json (merged before launch; removed at teardown)
+  ui.show-thinking | delivered | `showReasoning` = true in the managed home's ~/.copilot/settings.json (merged before launch; removed at teardown)
+  ui.show-costs | unsupported | `showCosts` is an unknown Copilot CLI settings key
+  ui.tips | delivered | `showTipsOnStartup` = false in the managed home's ~/.copilot/settings.json (merged before launch; removed at teardown)
+  ui.screen | unsupported | `alternateScreen` is an unknown Copilot CLI settings key
+  ui.transcript-detail | delivered | `transcriptView` = "default" in the managed home's ~/.copilot/settings.json (merged before launch; removed at teardown)
+  agent-sandbox.enabled | delivered | `sandbox.enabled` = true in the managed home's ~/.copilot/settings.json (merged before launch; removed at teardown)
+  agent-sandbox.filesystem | delivered | holds with no setting: Copilot CLI's sandbox writes the workspace
+  agent-sandbox.denied-paths | delivered | `sandbox.userPolicy.filesystem.deniedPaths` gains ["**/.env"] in the managed home's ~/.copilot/settings.json (merged before launch; removed at teardown)
+  agent-sandbox.network | delivered | `sandbox.userPolicy.network.allowOutbound` = false, `allowedHosts` gains ["crates.io"] in the managed home's ~/.copilot/settings.json (merged before launch; removed at teardown)
+  agent-sandbox.allowed-domains | delivered | holds with no setting: carried by the `network` line's `allowedHosts`
+  lsp.enabled | unsupported | `lsp.enabled` is an unknown Copilot CLI settings key
+  lsp.servers.rust-analyzer | delivered | the managed home's $COPILOT_HOME/lsp-config.json

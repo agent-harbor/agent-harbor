@@ -1402,6 +1402,9 @@ async fn run() -> Result<()> {
         Some(Commands::AgentConfig(args)) => {
             args.run(cli.repo.clone(), cli.config.as_deref(), cli.json).await
         }
+        // Normally answered on the argv fast path before this point; the
+        // full path runs the same function (with `AH_HOOK_FAST_PATH=0`).
+        Some(Commands::AgentHook(args)) => std::process::exit(args.run()),
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,

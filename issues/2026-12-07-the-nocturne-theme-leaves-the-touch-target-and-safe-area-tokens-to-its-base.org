@@ -1,0 +1,26 @@
+#+TITLE: The nocturne theme leaves the touch-target and safe-area tokens to its base
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor spend-otel at b36b60f9f48 on gpu-server-002, =just webui-test-unit=, 2026-12-07 (round K of Spend Circuit-Breakers); the files involved are unchanged on agents da56c6be38b and 08521dae63b
+  :area: =webui/app/src/__tests__/theme-contrast.test.ts=, the nocturne theme's token sheet
+  :owner: [[file:../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org][Agent-Harbor-Phone.milestones.org]] PHN-M1 (ab0f83ca7be and 873bc4efbe4 added the tokens to the dark theme only)
+  :spec: [[file:../specs/Design-System/Themes.md][Themes.md]]
+  :END:
+
+* Observed
+
+  =themes > an added theme sets every token the dark theme sets= fails:
+  "nocturne leaves these to its base": =--touch-target=,
+  =--safe-area-inset-top=, =--safe-area-inset-right=,
+  =--safe-area-inset-bottom=, =--safe-area-inset-left=. The dark theme gained
+  these tokens and nocturne does not set them. The run's log is =~/ah/fixes/spend-otel-g2/scratch/k1/webui-unit-base.log= on gpu-server-002 (the clean base); the same failure is in =webui-unit.log= (the round K tree, whose change touches none of these files).
+
+* Expected
+
+  [[file:../specs/Design-System/Themes.md][Themes.md]]: an added theme sets
+  every token the dark theme sets (the test's rule). Either nocturne sets the
+  five tokens, or tokens that are not colours (layout and safe-area) are
+  excluded from the rule, which a Themes.md change would say.

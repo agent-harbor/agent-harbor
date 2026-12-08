@@ -319,6 +319,12 @@ pub struct LiveLoad {
     pub account: String,
     /// Live sessions.
     pub sessions: u32,
+    /// Of them, those in each cumulative idle bucket
+    /// ([`super::selection::IdleBucket::ALL`] order; EWS14 D4): the
+    /// `account_live_sessions_by_idle` gauge, not part of the status
+    /// document.
+    #[serde(skip)]
+    pub by_idle: super::selection::IdleCounts,
 }
 
 /// One account's state.
@@ -529,6 +535,29 @@ fn account_entry<'m>(
     })
 }
 
+/// One row per (session agent, account) with live sessions, in agent and
+/// account order, each with its idle split (no session in a bucket when the
+/// split has no entry for the pair).
+fn live_load_rows(
+    live: &super::selection::LiveBindings,
+    by_idle: &std::collections::HashMap<
+        (ah_domain_types::AgentSoftware, String),
+        super::selection::IdleCounts,
+    >,
+) -> Vec<LiveLoad> {
+    let mut rows: Vec<LiveLoad> = live
+        .iter()
+        .map(|(key, sessions)| LiveLoad {
+            agent: key.0.cli_arg().to_string(),
+            account: key.1.clone(),
+            sessions: *sessions,
+            by_idle: by_idle.get(key).copied().unwrap_or_default(),
+        })
+        .collect();
+    rows.sort_by(|a, b| (&a.agent, &a.account).cmp(&(&b.agent, &b.account)));
+    rows
+}
+
 impl RemoteStatus {
     /// Take the document at `now`.
     pub(crate) async fn collect(sources: &StatusSources<'_>, now: DateTime<Utc>) -> Self {
@@ -545,15 +574,7 @@ impl RemoteStatus {
         };
 
         let live = accounts.sessions.live_bindings(now);
-        let mut live_load: Vec<LiveLoad> = live
-            .iter()
-            .map(|((agent, account), sessions)| LiveLoad {
-                agent: agent.cli_arg().to_string(),
-                account: account.clone(),
-                sessions: *sessions,
-            })
-            .collect();
-        live_load.sort_by(|a, b| (&a.agent, &a.account).cmp(&(&b.agent, &b.account)));
+        let live_load = live_load_rows(&live, &accounts.sessions.live_idle_bindings(now));
         let attached_shims = accounts.coordinator.attached_count();
 
         // Every account the proxy holds state about, keyed by account id.
@@ -1556,7 +1577,9 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     text.family(
         "account_live_sessions",
         MetricKind::Gauge,
-        "Capture sessions bound to the account and used within the live window, per session agent.",
+        "Open capture sessions bound to the account that are live load, per session agent: \
+         their last answered inference is less than 3 hours old, or, with none yet, they were \
+         issued less than 30 minutes ago (MAS-AREQ10).",
         status.sessions.live_load.iter().map(|load| {
             (
                 vec![
@@ -1564,6 +1587,29 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
                     ("account", load.account.clone()),
                 ],
                 f64::from(load.sessions),
+            )
+        }),
+    );
+    text.family(
+        "account_live_sessions_by_idle",
+        MetricKind::Gauge,
+        "Live capture sessions bound to the account, per session agent, by the time since \
+         their last answered inference. The buckets are CUMULATIVE (lt_5m: under 5 minutes, \
+         lt_30m: under 30 minutes, lt_3h: under 3 hours; lt_5m <= lt_30m <= lt_3h): do not sum \
+         them across idle. A session live only by the 30-minute grace (no inference yet) is \
+         in no bucket, so account_live_sessions minus lt_3h is the sessions live by the grace.",
+        status.sessions.live_load.iter().flat_map(|load| {
+            super::selection::IdleBucket::ALL.into_iter().zip(load.by_idle).map(
+                move |(bucket, sessions)| {
+                    (
+                        vec![
+                            ("agent", load.agent.clone()),
+                            ("account", load.account.clone()),
+                            ("idle", bucket.label().to_string()),
+                        ],
+                        f64::from(sessions),
+                    )
+                },
             )
         }),
     );
@@ -1755,6 +1801,7 @@ mod tests {
                     agent: "claude".to_string(),
                     account: "work".to_string(),
                     sessions: 2,
+                    by_idle: [1, 2, 2],
                 }],
                 live_window_secs: 1800,
                 live_tokens: 1,
@@ -1936,6 +1983,9 @@ mod tests {
             "ah_llm_proxy_account_bindings_total{agent=\"claude\",account=\"work\",reason=\"policy\",days_to_reset=\"0-1\",reset_ordering_decided=\"true\"} 4",
             "ah_llm_proxy_capture_sessions_active 2",
             "ah_llm_proxy_account_live_sessions{agent=\"claude\",account=\"work\"} 2",
+            "ah_llm_proxy_account_live_sessions_by_idle{agent=\"claude\",account=\"work\",idle=\"lt_5m\"} 1",
+            "ah_llm_proxy_account_live_sessions_by_idle{agent=\"claude\",account=\"work\",idle=\"lt_30m\"} 2",
+            "ah_llm_proxy_account_live_sessions_by_idle{agent=\"claude\",account=\"work\",idle=\"lt_3h\"} 2",
             "ah_llm_proxy_live_tokens_active 1",
             "ah_llm_proxy_attached_shims 0",
             "ah_llm_proxy_ingest_buffer_entries 4",
@@ -2127,6 +2177,100 @@ mod tests {
         assert!(
             text.contains("ah_llm_proxy_account_live_sessions{agent=\"claude\",account=\"work\"}")
         );
+    }
+
+    /// The `account_live_sessions_by_idle` samples of `text`, as (label
+    /// pairs in order, value).
+    fn idle_samples(text: &str) -> Vec<(Vec<(String, String)>, String)> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("ah_llm_proxy_account_live_sessions_by_idle{"))
+            .map(|rest| {
+                let (labels, value) = rest.split_once("} ").expect("a sample line");
+                let pairs = labels
+                    .split("\",")
+                    .map(|pair| {
+                        let (key, value) = pair.split_once("=\"").expect("a label");
+                        (key.to_string(), value.trim_end_matches('"').to_string())
+                    })
+                    .collect();
+                (pairs, value.to_string())
+            })
+            .collect()
+    }
+
+    /// `n` live (agent, account) pairs with neutral account names, each
+    /// with `by_idle`.
+    fn live_rows(n: usize, by_idle: super::super::selection::IdleCounts) -> Vec<LiveLoad> {
+        (1..=n)
+            .map(|i| LiveLoad {
+                agent: if i % 2 == 0 { "codex" } else { "claude" }.to_string(),
+                account: format!("a-{i}"),
+                sessions: by_idle[2] + 1,
+                by_idle,
+            })
+            .collect()
+    }
+
+    /// EWS14 D4 (observability-mgr's bound, 2026-12-07): the `idle` label is
+    /// one of exactly `lt_5m`, `lt_30m`, `lt_3h`, and the labels are exactly
+    /// `agent`, `account` and `idle` (the raw account label of the other
+    /// `account_*` families), whatever the counts.
+    #[test]
+    fn the_idle_gauge_writes_only_the_closed_labels() {
+        let mut status = status();
+        status.sessions.live_load = [
+            live_rows(3, [0, 0, 0]),
+            live_rows(3, [1, 1, 1]),
+            live_rows(3, [0, 5, 9]),
+        ]
+        .concat();
+        let samples = idle_samples(&render_metrics(&status));
+        assert_eq!(samples.len(), 27, "three per row, zeros included");
+        let mut seen = std::collections::BTreeSet::new();
+        for (labels, _) in &samples {
+            let keys: Vec<&str> = labels.iter().map(|(key, _)| key.as_str()).collect();
+            assert_eq!(keys, ["agent", "account", "idle"]);
+            assert!(
+                labels[1].1.starts_with("a-"),
+                "the raw account name: {labels:?}"
+            );
+            seen.insert(labels[2].1.clone());
+        }
+        let expected: std::collections::BTreeSet<String> =
+            ["lt_5m", "lt_30m", "lt_3h"].map(str::to_string).into();
+        assert_eq!(seen, expected);
+    }
+
+    /// EWS14 D4: 35 accounts with live sessions give 105 series, the bound
+    /// observability-mgr approved; a pair with no live session writes none.
+    #[test]
+    fn the_idle_gauge_has_three_series_per_live_pair() {
+        let mut status = status();
+        status.sessions.live_load = live_rows(35, [0, 1, 2]);
+        let samples = idle_samples(&render_metrics(&status));
+        assert_eq!(samples.len(), 105);
+        let pairs: std::collections::BTreeSet<(String, String)> = samples
+            .iter()
+            .map(|(labels, _)| (labels[0].1.clone(), labels[1].1.clone()))
+            .collect();
+        assert_eq!(pairs.len(), 35);
+        status.sessions.live_load.clear();
+        let text = render_metrics(&status);
+        assert!(idle_samples(&text).is_empty());
+        assert!(text.contains("# TYPE ah_llm_proxy_account_live_sessions_by_idle gauge"));
+    }
+
+    /// EWS14 D4: the gauge's HELP says its buckets are cumulative, so nobody
+    /// sums them.
+    #[test]
+    fn the_idle_gauge_help_says_the_buckets_are_cumulative() {
+        let text = render_metrics(&status());
+        let help = text
+            .lines()
+            .find(|line| line.starts_with("# HELP ah_llm_proxy_account_live_sessions_by_idle "))
+            .unwrap_or_else(|| panic!("no HELP for the idle gauge in\n{text}"));
+        assert!(help.contains("CUMULATIVE"), "{help}");
+        assert!(help.contains("do not sum"), "{help}");
     }
 
     #[test]

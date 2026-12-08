@@ -2862,6 +2862,20 @@ pub struct CreateTaskRequest {
     )]
     pub allowed_tools: Option<Vec<String>>,
 
+    /// What completes this task's sessions (`specs/Task-Completion-Criteria.md`):
+    /// files that must exist in the workspace and a validator command that
+    /// judges them. Evaluated each time the agent hands control back; a met
+    /// verdict publishes `completed`, a not-met one is sent to the agent as a
+    /// `completion.unmet` notification and the agent continues. `None`: the
+    /// sessions settle as they always did. Validated by
+    /// [`crate::CompletionCriteria::validate`].
+    #[serde(
+        rename = "completionCriteria",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_criteria: Option<crate::CompletionCriteria>,
+
     /// The priority of the sessions this task creates
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     ///
@@ -3664,6 +3678,11 @@ pub enum InboxItemKind {
     /// [`InboxItem::call`]; it is answered through
     /// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
     CallVerdict,
+    /// A rough note the user has not reviewed yet
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items): one item per note,
+    /// with no session. Its details are [`InboxItem::note`]; it has no answer
+    /// route, and the client opens the Notes page focused on the note.
+    UnreviewedNote,
 }
 
 /// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
@@ -3701,6 +3720,28 @@ pub struct InboxAreqApproval {
     pub key: String,
     pub title: String,
 }
+
+/// The rough note an [`InboxItemKind::UnreviewedNote`] item stands for
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxNote {
+    /// The note's id, the capturing client's UUID; the item's id is
+    /// `note:<id>`.
+    pub id: String,
+    /// When the note was captured.
+    pub captured_at: DateTime<Utc>,
+    /// Where it was captured (`phone-app`, `webui`, …).
+    pub surface: String,
+    /// The start of its redacted transcript, at most
+    /// [`INBOX_NOTE_EXCERPT_CHARS`] characters; `None` (`null` on the wire)
+    /// when transcription failed.
+    pub excerpt: Option<String>,
+}
+
+/// The most characters an [`InboxNote::excerpt`] holds.
+pub const INBOX_NOTE_EXCERPT_CHARS: usize = 120;
 
 /// The call a [`InboxItemKind::CallVerdict`] item's verdict is of
 /// (`specs/REST-Service/API.md` § Inbox).
@@ -3940,8 +3981,16 @@ pub struct InboxItem {
     /// The item's id, stable while it waits.
     pub id: String,
     pub kind: InboxItemKind,
-    pub session: InboxSessionSummary,
-    /// The session's user-set level.
+    /// The session the item belongs to. Absent on an item no session raised:
+    /// an [`InboxItemKind::UnreviewedNote`], and a
+    /// [`InboxItemKind::CallVerdict`] of a call no session started; the
+    /// item's `explanation` names it then (`specs/REST-Service/API.md`
+    /// § Inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<InboxSessionSummary>,
+    /// The session's user-set level; an item without a session has its own
+    /// (an unreviewed note's is `[voice.notes] inbox_priority` when the note
+    /// was stored).
     pub priority: ah_domain_types::SessionPriority,
     /// The level the item is ordered at: its priority, raised one step while
     /// boosted, never to `urgent`.
@@ -4005,6 +4054,9 @@ pub struct InboxItem {
     /// The call of a [`InboxItemKind::CallVerdict`] item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<InboxCallVerdict>,
+    /// The note of an [`InboxItemKind::UnreviewedNote`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<InboxNote>,
     /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
     /// of the turn, bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -13430,6 +13482,16 @@ pub struct CreateSessionRequest {
     /// permission requests mid-session. Omitted, the Manager drafts only.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// What completes this session, as [`CreateTaskRequest::completion_criteria`]
+    /// (`specs/Task-Completion-Criteria.md`). An interactive session is
+    /// evaluated at each turn end and told through its notification channel
+    /// when the criteria are not met.
+    #[serde(
+        rename = "completionCriteria",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_criteria: Option<crate::CompletionCriteria>,
     /// The front-end that creates the session (`cli`, `webui`, `tui`,
     /// `manager`, an extension's front-end id), recorded as its origin
     /// (`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the

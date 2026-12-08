@@ -717,12 +717,26 @@ pub fn load_config(
 /// The workspace is detected from `repo_path` when one is given, otherwise from
 /// the process working directory, and its selected source's workspace file is
 /// merged at the workspace-file scope.
+///
+/// A process launched for a task (one the daemon named its task configuration
+/// inputs, [`launch_task_configuration`]) resolves from those inputs instead,
+/// whatever `repo_path` says: every configuration of the task is the one the
+/// daemon resolved (`specs/Configuration.md` § "Per-task resolution").
 pub fn load_config_with_injected(
     repo_path: Option<&str>,
     cli_config: Option<&str>,
     cli_overrides: Option<&serde_json::Value>,
     injected: &[InjectedLayer],
 ) -> Result<ConfigResult> {
+    if let Some(task) = launch_task_configuration() {
+        let inputs = task.as_ref().as_ref().map_err(|reason| {
+            anyhow::anyhow!(
+                "the task configuration this launch was handed ({}) cannot be read: {reason}",
+                ah_rest_server::task_config::TASK_CONFIG_ENV
+            )
+        })?;
+        return load_task_config(inputs, cli_config, cli_overrides, injected);
+    }
     let start = match repo_path {
         Some(path) => Some(PathBuf::from(path)),
         None => std::env::current_dir().ok(),
@@ -743,6 +757,93 @@ pub fn load_config_with_injected(
 /// [`load_config`] would detect a workspace from the working directory.
 pub fn load_host_config() -> Result<ConfigResult> {
     load_config_in_workspace(None, None, None, &[], None)
+}
+
+/// The task configuration inputs this process was launched with: the file the
+/// daemon named in [`ah_rest_server::task_config::TASK_CONFIG_ENV`], read once
+/// per named file and kept, so a running task keeps the resolution it
+/// launched with after the launch scrubs the variable
+/// (`agent::start::INTERNAL_ENV_VARS`). `None` when the process was named
+/// none; `Some(Err)` when the named file cannot be read, which no resolution
+/// of the task may then paper over by rediscovering its layers.
+pub(crate) fn launch_task_configuration() -> Option<
+    std::sync::Arc<std::result::Result<ah_rest_server::task_config::TaskConfigInputs, String>>,
+> {
+    type Launched = (
+        std::ffi::OsString,
+        std::sync::Arc<std::result::Result<ah_rest_server::task_config::TaskConfigInputs, String>>,
+    );
+    static LAUNCHED: std::sync::Mutex<Option<Launched>> = std::sync::Mutex::new(None);
+    let named = std::env::var_os(ah_rest_server::task_config::TASK_CONFIG_ENV);
+    let mut launched = match LAUNCHED.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match named {
+        Some(path) => {
+            if let Some((read, inputs)) = launched.as_ref() {
+                if *read == path {
+                    return Some(std::sync::Arc::clone(inputs));
+                }
+            }
+            let inputs = std::sync::Arc::new(
+                ah_rest_server::task_config::read_task_config_file(Path::new(&path))
+                    .map_err(|error| format!("{error:#}")),
+            );
+            *launched = Some((path, std::sync::Arc::clone(&inputs)));
+            Some(inputs)
+        }
+        None => launched.as_ref().map(|(_, inputs)| std::sync::Arc::clone(inputs)),
+    }
+}
+
+/// The configuration of the task whose inputs are `inputs`, resolved with
+/// the resolver the daemon uses
+/// ([`ah_rest_server::task_config::resolve_task_configuration`]), with this
+/// invocation's `--config` file and flags, `injected` layers, and the
+/// built-in Extensions' default-enablement layer this process's Extension
+/// resolution adds over it.
+pub fn load_task_config(
+    inputs: &ah_rest_server::task_config::TaskConfigInputs,
+    cli_config: Option<&str>,
+    cli_overrides: Option<&serde_json::Value>,
+    injected: &[InjectedLayer],
+) -> Result<ConfigResult> {
+    let first = resolve_task_layers(inputs, cli_config, cli_overrides, injected)?;
+    let Some((layer, contributed)) = builtin_defaults_layer(&first) else {
+        return Ok(first);
+    };
+    let mut layers = injected.to_vec();
+    layers.push(layer);
+    let second = resolve_task_layers(inputs, cli_config, cli_overrides, &layers)?;
+    Ok(ConfigResult {
+        builtin_defaults: contributed,
+        ..second
+    })
+}
+
+/// One resolution of a task's layers: [`load_task_config`] without the
+/// built-in layer.
+fn resolve_task_layers(
+    inputs: &ah_rest_server::task_config::TaskConfigInputs,
+    cli_config: Option<&str>,
+    cli_overrides: Option<&serde_json::Value>,
+    injected: &[InjectedLayer],
+) -> Result<ConfigResult> {
+    let task = ah_rest_server::task_config::resolve_task_configuration(
+        inputs,
+        cli_overrides,
+        cli_config.map(Path::new),
+        injected,
+    )?;
+    let workspace = match (task.workspace, task.source) {
+        (Some(workspace), Some(source)) => Some(WorkspaceResolution { workspace, source }),
+        _ => None,
+    };
+    if let Some(resolution) = &workspace {
+        warn_about_workspace_source(&resolution.source);
+    }
+    config_result_from_resolved(task.resolved, task.paths, workspace)
 }
 
 /// [`load_config_with_injected`] in an already-resolved workspace.
@@ -837,14 +938,25 @@ fn resolve_layers(
 
     // Load and merge all configuration layers, including the injected DB layers
     // and the workspace file.
-    let mut resolved = load_all_with_workspace_file(
+    let resolved = load_all_with_workspace_file(
         &paths,
         cli_overrides,
         injected,
         workspace_file,
         FileLayerPolicy::IgnoreInvalid,
     )?;
+    config_result_from_resolved(resolved, paths, workspace)
+}
 
+/// The typed configuration of a resolution: the knobs reconciled, the
+/// security floor's clamped values substituted, and the layers kept for the
+/// catalogs that merge across them. Shared by a resolution of discovered
+/// layers ([`resolve_layers`]) and of a task's ([`resolve_task_layers`]).
+fn config_result_from_resolved(
+    mut resolved: config_core::Resolved,
+    paths: paths::Paths,
+    workspace: Option<WorkspaceResolution>,
+) -> Result<ConfigResult> {
     // Reconcile the `auto-answer` knob's env/CLI surface with its config-file
     // surface. The env var is `AH_AUTO_ANSWER` (and the CLI overlay writes
     // `auto-answer`), which land as the *top-level* `auto-answer` key, whereas
@@ -1177,6 +1289,10 @@ impl Config {
 pub fn base_config_dir(paths: &config_core::paths::Paths) -> std::path::PathBuf {
     paths.user.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
 }
+
+#[cfg(test)]
+#[path = "task_config_tests.rs"]
+mod task_config_tests;
 
 #[cfg(test)]
 mod tests {
