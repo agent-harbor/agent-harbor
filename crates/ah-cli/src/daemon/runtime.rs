@@ -77,6 +77,13 @@ use super::{
 pub struct UnifiedServerConfig {
     /// Where to publish the PID file. Already absolutized.
     pub pid_file_path: PathBuf,
+    /// This start is the per-user startup service (`ah server start
+    /// --at-startup`). It never waits on the instance lock: a daemon that
+    /// holds it, serving, starting or draining for a hand-over, makes the
+    /// service exit at once, and a hand-over that began meanwhile makes it
+    /// let go of a lock it just took (Auto-Daemonization.md § Toggling
+    /// afterwards, "A hand-over in progress").
+    pub startup_service: bool,
     /// Control socket path. Already absolutized.
     pub control_sock_path: PathBuf,
     /// ACP IPC path. `None` disables the ACP listener.
@@ -1540,6 +1547,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
     let UnifiedServerConfig {
         pid_file_path,
+        startup_service,
         control_sock_path,
         acp_sock_path,
         task_manager_sock_path,
@@ -1705,6 +1713,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     startup.step("taking the daemon instance lock");
     let mut instance_lock = if is_upgrade_successor {
         None
+    } else if startup_service {
+        // The startup service takes the lock only if it is free now, and
+        // keeps it only if no hand-over began meanwhile: waiting would let it
+        // take the lock from a predecessor draining for a hand-over, ahead of
+        // the successor, or from a successor that failed.
+        let lock = acquire_daemon_instance_lock(&pid_file_path, Duration::ZERO).await?;
+        if let Some(successor) = super::handover::handover_in_progress(&pid_file_path) {
+            drop(lock);
+            return Err(DaemonAlreadyRunning {
+                pid_file: pid_file_path.clone(),
+                holder: Some(successor),
+            }
+            .into());
+        }
+        Some(lock)
     } else {
         Some(acquire_daemon_instance_lock(&pid_file_path, DAEMON_INSTANCE_LOCK_WAIT).await?)
     };
@@ -1799,6 +1822,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     "publishing the salvage-window extension (opens and migrates the daemon database)",
                 );
                 startup.report_into(handover.clone());
+                super::upgrade::exit_after_commit_if_asked().await?;
 
                 // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
                 // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
@@ -5958,6 +5982,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let config = UnifiedServerConfig {
             pid_file_path: dir.path().join("server.pid"),
+            startup_service: false,
             control_sock_path: dir.path().join("daemon.sock"),
             acp_sock_path: None,
             task_manager_sock_path: None,
