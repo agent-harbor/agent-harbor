@@ -1,9 +1,13 @@
-<!-- cspell:words AREQ Codex catppuccin ratatui xterm asciicast lazygit -->
+<!-- cspell:words AREQ Codex catppuccin ratatui xterm asciicast asciicasts lazygit opencode grok minimax truecolor braille DECSTBM castkit wordmark -->
 
 # Agent Activity TUI — design directions
 
-Status: proposal (2026-12-07). Nothing here is implemented; the mockups are
-hand-authored ANSI frames, not captures. It answers the operator's review of
+Status: proposal, round 2 (2026-12-08). Nothing here is implemented; the
+mockups are hand-authored, not captures. Round 1 (§1–§7, 2026-12-07) proposed
+Gutter, Feed and Slabs; round 2 (§8–§14) proposes Tide, Ribbon and Dock as
+animated casts after a study of twelve agents' own TUIs
+([TUI-Native-Agent-Study.md](TUI-Native-Agent-Study.md)), and its
+recommendation (§14) replaces §7. Round 1 answered the operator's review of
 the TUI stories:
 
 - "aim for something that uses less borders, more background colors as logic
@@ -215,7 +219,7 @@ light palette (Catppuccin Latte, Solarized light):
 
 All 21 mockups pass.
 
-## 7. Recommendation
+## 7. Recommendation (round 1, superseded by §14)
 
 Adopt **A (Gutter)** as the default card style, replacing `bands`: it is the
 only direction that stays equally good on RGB themes, dark and light terminal
@@ -223,3 +227,210 @@ palettes, and it keeps the operator's requirement (user and agent separated
 by background, no borders) where palettes allow it. Keep B's turn surfaces as
 the RGB-theme variant of the `bands` style if the WebUI likeness matters more
 than density; take C's event strip for the title bar in either.
+
+## 8. Round 2: why, and what changed
+
+The operator on round 1: "I think you need to look at more designs. First
+render all agents, get to understand their animations, etc, and then propose a
+design that's more original. I personally think grok and opencode have more
+attractive designs than Claude Code. Crush is an agent that is aiming to have
+a particularly fancy UI". Earlier requests stand: fewer borders; user and
+agent separated by background; collapsed, expandable details; readable under
+every theme and palette; the session's motion and evolution matter, not only
+static screens.
+
+The study ([TUI-Native-Agent-Study.md](TUI-Native-Agent-Study.md)) recorded
+twelve agents and measured their colour techniques and motion. What round 2
+takes from it: depth from two or three surfaces instead of lines (opencode,
+grok); prose without marks and one quiet row per tool; one small moving thing
+per region at 12–60 fps (spinner, scanner, shimmer, scramble, pulse); a
+gradient as identity, used sparingly (crush); and something none of them has:
+the turn as a whole over time, and a separation of what runs now from what
+already happened.
+
+**Mockups:** Storybook `TUI/Design Directions 2` (stories `Tide`, `Ribbon`,
+`Dock`), each a cast of the `claude_code_all_events` session at 120x40 playing
+beside the native agent it draws from; every native recording plays under
+`TUI/Native Agents`. The casts are written by
+`webui/app/src/stories/tui/design/generate.py` (`castkit.py` the screen model,
+diff writer and colour roles; `session.py` the shared timeline; `tide.py`,
+`ribbon.py`, `dock.py` the directions) into
+`design/<direction>/<variant>[-reduced].cast.gz`. **Check:**
+`webui/app/src/stories/tui/__tests__/design-directions-2.test.ts`.
+
+Each cast plays the same 42 s: the composer idles, the prompt is typed and
+sent, the agent thinks, writes and runs 11 tools (two fail), dispatches a
+sub-agent that works in the background while the reply streams, the turn
+ends; then the operator moves the selection up to the Update card, opens it,
+closes it and types `/exit`. The scrubber carries marks for each step.
+
+## 9. Ground shared by D, E and F
+
+**Colours are derived from the terminal, then solved for contrast.** A TUI
+that gets answers to OSC 10/11/4 (opencode, codex, cursor, minimax and Amp
+ask) and has truecolor builds its roles from the terminal's own colours:
+
+- surfaces are mixes of its background and foreground (a raised sheet 7.5 %
+  toward the foreground, 10.5 % on light palettes; a sunken well 32 % toward
+  black on dark palettes, 5 % toward the foreground on light ones and on a
+  pure black background); the selection is 20 % (14 %) of its blue; the user's
+  tint 13 % (10 %) of one accent; diff rows 17 % of green or red (14 % and
+  12 % on light palettes);
+- marks are its own ANSI accents (1–6), each moved toward white (dark) or
+  black (light) just far enough to reach 3:1 on every surface it can sit on;
+  inks (accent-coloured text) the same to 4.5:1, or the palette's own
+  foreground contrast where that is lower;
+- secondary text is the foreground moved toward the background as far as
+  4.5:1 on every surface allows; on a surface it may need the solved ink.
+
+So the same rules produce a light design on a light terminal and keep
+Solarized's low-contrast foreground readable on its bands. The casts show it
+for all five palettes of `terminal-palettes.ts`.
+
+**Without answers or truecolor**, roles come from the 16 ANSI colours: on
+dark palettes a band is ANSI 0 with ANSI 7 text, secondary text is ANSI 7 +
+faint on the page only, marks are 1/2/3/5/6 (blue fails on xterm); on light
+palettes no band carries text, so there are none, secondary text is the
+default foreground and marks are 0/1/4/8. Reverse-video chips are drawn over
+the default background (`49`) even on a band. Structure is carried by glyphs,
+indentation and blank rows, so it survives a band that vanishes (xterm's
+ANSI 0 is its background).
+
+**Motion** follows `ui.motion` and `ui.motionSpeed` (TUI-Color-Theme.md →
+Spinners): every effect's interval is scaled ×1.5 / ×1 / ×0.6 and snapped to
+a 20 ms grid; `reduced` keeps data arriving (streaming text, ticking clocks,
+counters) and drops decoration (spinners become their static mark, no
+sweeps, glints, fades or unrolling); `off` also stops the cursor blinking.
+Each frame is one synchronized update (`?2026`); a moving transcript is
+scrolled with a scroll region (DECSTBM + SU/SD) instead of redrawn. Text
+streams in 3-character tokens; tool rows enter with their state (running,
+then done or failed); opening a card moves nothing above it.
+
+**Kept from §2:** text in the default colours with colour on marks (rules 1,
+2), headers as sentences with the hidden amount (4), selection as a surface
+plus a `›` pointer (5), one composer and one status row (7). Changed: bands
+follow the derived surfaces above rather than ANSI-only rules (3); motion is
+per direction (6).
+
+## 10. Direction D — Tide (from opencode)
+
+- **Principle:** surfaces, not lines. Three depths and nothing else: the page
+  (the agent's work), raised sheets with half-row soft edges (`▄` above and
+  `▀` below, drawn in the sheet's colour, as opencode does) for the user's
+  turns and the composer, and a sunken well with the same edges for an opened
+  card. What you type becomes a user sheet.
+- **Anatomy:** prose has no mark at all; a tool is one row `→ Read
+project.toml … 8 lines ▸` with a kind glyph (`→` read, `✱` search, `+`
+  write, `±` update, `$` run, `◇` agent), the verb in secondary text, the
+  subject in body text; a failure is a red `✗` and its reason in italics on
+  the next row; a running command shows its output live and collapses to
+  `2 lines ▸` when done; a running sub-agent shows its last three events, then
+  one summary row.
+- **Motion:** running tool: braille spinner, 80 ms (12.5 fps); thinking: the
+  `card_running` star spinner, 120 ms, with the thought streaming as a
+  one-row ticker; status row: an 8-cell comet scanner (head + 4-cell fading
+  tail, bouncing), 60 ms a step (16.7 fps); a new tool row rises from the
+  background in 3 steps over 120 ms; a card unrolls in its well over 160 ms
+  and rolls up over 120 ms; the composer's sheet fades out over 160 ms when
+  the transcript takes focus; cursor blink 530 ms.
+- **Degrades:** ansi-dark keeps the sheets (ANSI 0); ansi-light has none, and
+  the user's turn gets a `❯` in blue; the scanner becomes a static track.
+- **Versus opencode:** its depth and calm without its fixed near-black or the
+  blue left bar; denser (one row per tool), and every card opens in place.
+
+## 11. Direction E — Ribbon (from crush)
+
+- **Principle:** identity through gradient, tools as chips. Each turn opens
+  with a ribbon: the author's chip (`◆ Claude`, `You`) and a trail of
+  background fading from the agent's gradient (its magenta → blue → cyan
+  marks) into the page; while the turn is live a glint runs along it. Before
+  the first prompt the transcript shows the wordmark in half blocks with the
+  gradient across it.
+- **Anatomy:** a tool is a soft chip (the kind's colour mixed 30 % into the
+  background, its ink on top, 9 columns wide, so chips stack into a table),
+  the subject in body text, the meta right-aligned; a failure is a red chip,
+  `✗ failed`, and `↳ reason`; a sub-agent shows its members as `Read ✓ Write
++31 ✓ …`; inline code in prose (`src/utils.rs`, `format_greeting()`) gets a
+  chip; the user's turns and the composer share a tinted band; selecting a
+  card makes its chip solid; an opened card sits in a well with a header row
+  (`src/utils.rs rust · +7 −0 … ⏎ full file y copy diff`).
+- **Motion:** ribbon glint: a 6-cell highlight, one cell per 40 ms, every
+  2.4 s, live turns only; running chip: the label decodes from scrambled
+  glyphs over 8 frames of 40 ms (25 fps), then breathes (tint 30 % ↔ 44 %)
+  every 400 ms; status: crush's scramble, 12 glyphs under a moving gradient,
+  50 ms (20 fps); welcome: the wordmark fades out over 240 ms when the prompt
+  is sent; cards unroll over 160 ms.
+- **Degrades:** chips become reverse video (cyan, green, yellow on dark;
+  black, red on light), the trail and glint disappear, the wordmark keeps
+  one colour.
+- **Versus crush:** its confidence and chips without the sidebar (no width
+  lost), the hatching or the section rules; the gradient is a thin accent,
+  not a banner, once the session runs. The fanciest of the three, and the
+  most colour per screen.
+
+## 12. Direction F — Dock (from grok and codex)
+
+- **Principle:** now and then. What runs now lives in a raised dock above the
+  composer: the running call with a shimmering label, its clock in tenths,
+  a token counter and the tail of its output; the streaming thought; a
+  sub-agent's progress (and a line for it while it runs in the background).
+  When something finishes it lands in the transcript with a brief flash, so
+  the session visibly moves from the dock into history. Under the title a
+  **score strip** draws the whole turn over time, one cell per ~0.7 s,
+  coloured by what the agent was doing (thinking, prose, each kind of tool, a
+  failure in red); its head pulses while the turn runs and the selected
+  card's span is raised on it.
+- **Anatomy:** the transcript is a calm log in grok's manner: prose with its
+  time right-aligned, calls as `◆ Verb subject … meta ▸` (the diamond in the
+  kind's colour, red when it failed, the verb bold, the subject secondary),
+  the user's turns on a tinted band; when the turn ends the dock shows
+  `✓ Turn complete 1m 07s · 11 tools · +51 · ↓ 223 tokens` and the files
+  changed.
+- **Motion:** dock spinner: braille, 80 ms; label shimmer (codex): a 4-cell
+  highlight sweeping the label, 60 ms per cell (16.7 fps); clock 100 ms;
+  score head pulse `▃ ↔ ▅` every 200 ms; landing flash: the new row's
+  background fades out of the selection tint over 400 ms in 40 ms steps;
+  cards unroll over 160 ms.
+- **Degrades:** on ansi-dark the dock is an ANSI 0 band; on ansi-light the
+  dock and bands vanish, the dock's rows stay in place under a blank row, the
+  user's turn gets a `❯`; the score strip keeps its colours (marks are 3:1).
+- **Versus grok:** its calm transcript, timestamps and running pulse, without
+  painting over the terminal's background; plus what no native has: the turn
+  over time at a glance, and now kept apart from then.
+
+## 13. Readability check (round 2)
+
+`design-directions-2.test.ts` replays every cast through a small terminal
+model (the writer emits only CUP, SGR, DECSTBM, SU, SD and ED) and checks the
+settled frames (marks `welcome`, `rest`, `open`, `end`) with the rules of §6:
+4.5:1 for letters and digits (or the palette's own baseline), 3:1 for faint
+text (as xterm.js draws it) and for marks, no box-drawing cell. A block
+element counts as a mark unless it is a surface's soft edge (its colour is
+the background of the cell above or below). A cast named after a palette is
+checked under that palette; `ansi-dark` / `ansi-light` under every dark /
+light palette. Transient frames (fades, glints, a scanner mid-sweep) are not
+checked. All 27 casts (3 directions × 7 variants, plus reduced motion for
+Catppuccin Mocha and ansi-dark) pass. Gzipped, each is 10–46 KB; the 24
+native casts are 0.3 MB (5 MB as text, one over the repository's 1 MB file
+limit), so both are stored as `.cast.gz` and fetched by URL.
+
+## 14. Recommendation
+
+Adopt **F (Dock)** as the structure of the Activity view, with two pieces of
+the others:
+
+- **Why F:** it is the most original of the six (no native separates now
+  from then or draws the turn over time), it answers "the session's
+  evolution matters" directly, its transcript is the calm grok-like log the
+  operator preferred, and it degrades cleanly: on a 16-colour light palette
+  it is still a readable log with a live area. Its moving parts are small and
+  in one place (the dock and the score head), so the transcript is quiet
+  enough to read while the agent works.
+- **From D (Tide):** the soft half-block edges for the dock, the user's
+  bands and the opened card's well, and its derived-surface depths.
+- **From E (Ribbon):** the welcome wordmark and the gradient as the TUI's
+  identity (title row and score strip colours), kept out of the transcript.
+
+Keep E as an "expressive" alternative if the TUI themes grow a per-theme
+personality; its chips are the strongest kind cue of the three but cost the
+most colour per screen. D alone is the safest, closest to opencode.
