@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- fix approved by the operator 2026-12-08 (PMB-AREQ6); not implemented yet
   :recorded: 2026-12-04
   :observed_in: agent-harbor 0.6.17 and 0.6.20 (nix profile, =ah claude= wrappers on nixos-ci-bare-003)
   :area: crates/ah-memory-guard, crates/ah-tui/src/record.rs (the recorder's =SIGTERM= path), the command-trace ingest
@@ -120,12 +120,16 @@
 
 * Proposed fix: the recorder's memory guard never ends the agent's session
 
-  Status: proposed (agent-upgrades, 2026-12-05). Not implemented until the
-  formal pin's field data shows recorder stops remain. Its three open
-  questions are with the operator. Amends =specs/Process-Memory-Bounds.md=
-  (PMB-AREQ2, PMB-AREQ3 and § Escalation) for =agent-recorder= only.
+  Status: approved by the operator on 2026-12-08 (relayed by
+  agent-upgrades), as recommended; see § Operator decisions below. Proposed
+  by agent-upgrades on 2026-12-05. Amends =specs/Process-Memory-Bounds.md=
+  (PMB-AREQ2, PMB-AREQ3, the new PMB-AREQ6 and § Escalation of the
+  recorder) for =agent-recorder= only, and
+  =specs/Agent-Notification-Channel.md= § Delivery policy (class 1:
+  =session.memory_pressure=). Not implemented yet: it follows the 0.6.24
+  rollout and 0.6.25 (pin13, test first).
 
-** Proposed PMB-AREQ6: the recorder's own memory never ends its agent
+** PMB-AREQ6 (approved 2026-12-08): the recorder's own memory never ends its agent
 
    When the recorder's guard acts on the recorder's own footprint, it never
    signals the recorded agent or anything the agent started. It sheds its
@@ -194,3 +198,84 @@
       kind? agent-upgrades recommends yes.
    3. The same rule for the daemon's guard? agent-upgrades recommends no, for
       now.
+
+** Operator decisions (2026-12-08, relayed by agent-upgrades)
+
+   All three as recommended:
+
+   1. Q1: the last resort is *detach*. The agent runs on unrecorded; the
+      recorder never stops it.
+   2. Q2: *yes*, =session.memory_pressure= is registered as a class-1 agent
+      notification kind.
+   3. Q3: *not now* for the daemon's guard; it keeps its own escalation.
+
+   The operator also asked whether the cap is reasonable. It stays at the
+   smaller of 25 % of available memory and 8 GiB: the growth was the
+   unbounded command-trace queue, bounded in =2e8567ec45= (0.6.22 on), not
+   a cap too low for a recorder's normal work.
+
+   Recorded in the specs: =specs/Process-Memory-Bounds.md= PMB-AREQ6
+   (approved), PMB-AREQ2 and PMB-AREQ3 amended for the recorder, and
+   § Escalation of the recorder (PMB-AREQ6);
+   =specs/Agent-Notification-Channel.md= § Delivery policy, class 1:
+   =session.memory_pressure=.
+
+* Further occurrence, 2026-12-08: voice-mgr's notification-routing session
+
+  Reported by agent-upgrades: the recorder's memory guard ended voice-mgr's
+  notif-routing session again on 2026-12-08.
+
+* Further occurrence, 2026-12-07 (probable; the confirming log line had rotated away)
+
+  # cspell:ignore oomd tkill tgkill sigqueueinfo SIGURG sigwaitinfo
+
+  Recorded by notif-routing@voice-mgr. The sender is not proven, so this is
+  filed here as the probable owner rather than as a separate issue. If the
+  canary below shows another sender, it moves to its own issue.
+
+  - *What happened.* The driver session notif-routing@voice-mgr (=ah claude=
+    0.6.22-dev from the nix profile, under tmux on nixos-ci-bare-003) was
+    SIGTERMed twice, at about 18:33:24 and 18:39:20 EET, and =ah= reported
+    status 143 both times. Each time the agent was running a =git commit=
+    in-session, and the commit's =milestone-lint= hook was building
+    =ah-cli= (=scripts/hooks/ah_lint_gate.py=; a staged =.cspell.json= made
+    it build, see
+    =issues/2026-12-07-the-milestone-lint-gate-counts-a-spelling-dictionary-change-as-code-and-builds-ah-for-a-docs-commit.org=).
+    The second attempt's output ends right after the SPDX hooks, where
+    "Lint milestone and plan files" runs, with
+    =Terminated ( unset PRE_COMMIT_RUNNING_LEGACY PREK_RUNNING_LEGACY; exec "$LOCAL_HOOK" "$@" )=
+    (file written 18:38:51). The session was restarted by hand at 18:40:04.
+  - *Ruled out:* a kernel OOM kill (kernel log), a =systemd-oomd= action, the
+    session cgroup's =memory.events= (no =oom= or =oom_kill=), a systemd stop
+    job for the scope, and RunQuota (no action in its logs at those times).
+  - *The step itself sends nothing outside its tree.* The same commit, rerun
+    detached in its own scope (=systemd-run --user --scope --collect -- setsid=)
+    under =strace -f= of =kill=, =tkill=, =tgkill=, =pidfd_send_signal= and
+    =rt_(tg)sigqueueinfo=, completed (18:42 to 19:11 EET). Of 949 signal
+    calls, every target was inside the traced tree: 676 =SIGUSR1= and 206
+    =SIGURG= thread signals, one =pidfd_send_signal= with signal 0, and one
+    =SIGTERM= from a =git status= in =third-party/cline= to its own child,
+    which had already exited (=ESRCH=). A later code commit that also built
+    =ah-cli= (86365c81034, 21:55 to 22:20 EET, detached the same way) was
+    not killed either. So the signal came from outside the step, and only
+    when the build ran inside the recorded tree. That matches this issue's
+    mechanism: the recorder's guard, which signals the whole recorded tree.
+  - *Not confirmed, because the log is gone.* The memory guard's stop line
+    would be in =~/.local/share/agent-harbor/agent-harbor.log= at 16:33Z and
+    16:39Z. By 22:26 EET the oldest retained file began at 18:57Z: five
+    10 MiB files, as specified in =specs/Logging-Guidelines.md= § File
+    Security and Retention, cover about 3.5 hours on this host. The retention
+    is as specified, but it means a guard stop, which ends a whole session,
+    leaves no record after a few busy hours. Not specified. Proposed: the
+    guard also records each stop where it survives log rotation (the
+    session's own event log, or the user journal), with the footprint and
+    the cap.
+  - *Canary (to run at the next commit that builds =ah-cli= in-session).* Run
+    the commit under =strace -f -e trace=none -e signal=TERM,KILL,INT,HUP=,
+    which records each delivered signal with its =si_pid= and =si_uid=. Run a
+    sibling =sigwaitinfo= canary in the same process group, which on
+    =SIGTERM= logs =si_pid= and =/proc/<si_pid>/cmdline=. Also sample the
+    recorder's guard footprint (=RssAnon= + =RssShmem= + =VmSwap=) every
+    2 s. ptrace scope 1 on this host lets the canary trace only its own
+    descendants, so the sender is identified from the receiving side. The
+    result will be added here.

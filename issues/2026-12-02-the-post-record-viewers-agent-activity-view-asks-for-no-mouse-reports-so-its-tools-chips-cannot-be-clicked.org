@@ -1,0 +1,52 @@
+#+TITLE: The post-record viewer's Agent Activity view asks the terminal for no mouse reports, so its workspace-tool chips cannot be clicked there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 0aaae65891 with the =m3-open-tools= working tree (M3 of =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org=), nixos-ci-bare-002, 2026-12-02
+  :area: =crates/ah-tui/src/record.rs= (the post-record viewer's =TerminalConfig=), =crates/ah-tui/src/agent_session_loop.rs= (=viewer_terminal_configs=)
+  :severity: low (the chips work in the viewer's native view, one F4 away)
+  :END:
+
+* Observed
+
+  =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ13 says the post-record
+  viewer has no leader, so its =tools= chips "carry no keys … and are
+  clicked", in both of its views. The post-record viewer
+  (=ah agent record --agent-activity-ui=) starts in its Agent Activity view,
+  and =record.rs= gives that view =mouse_capture: false= ("Agent Activity
+  playback should also keep native scrollback/selection");
+  =viewer_terminal_configs= turns mouse capture on only for the native view.
+  A terminal (or tmux, with =mouse on=) sends a program mouse reports only
+  after the program asked for them, so a click on a chip in the Agent
+  Activity view never reaches the viewer: the chips are drawn there but
+  cannot be clicked. The same holds for the view's other click targets.
+
+  Found while writing M3's =e2e_workspace_tool_post_record_chip_opens_in_workspace=:
+  the test clicks in the native view (F4 first), where the viewer asks for
+  mouse reports. The Agent Activity case was found by reading the code; it
+  was not reproduced separately.
+
+* Expected
+
+  Either the post-record viewer's Agent Activity view takes clicks, so its
+  chips can be clicked as SVSB-AREQ13 says (at the cost of the terminal's own
+  selection there, which the comment in =record.rs= chose to keep), or the
+  spec says the chips are clicked in the native view only. Which one is the
+  operator's call.
+
+* Evidence
+
+  - =record.rs=: the post-record viewer's Agent Activity =TerminalConfig=
+    sets =mouse_capture: false=; =viewer_terminal_configs= in
+    =agent_session_loop.rs= enables mouse capture for the native view only.
+    Read from the code, not reproduced.
+  - =e2e_workspace_tool_post_record_chip_opens_in_workspace= in
+    =crates/ah-cli/tests/workspace_tools_e2e.rs= clicks the chip after F4,
+    in the native view.
+
+* Related
+
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M3
+  - =specs/Session-Viewer-Status-Bar.md= SVSB-AREQ13

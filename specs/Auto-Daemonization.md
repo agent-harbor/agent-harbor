@@ -1677,13 +1677,31 @@ So the daemon acknowledges what it wrote:
 3. The producer keeps every frame it wrote until an acknowledgement
    covers it, and after a reconnect sends the kept frames again, first,
    with a registration that claims the last acknowledged number. It
-   keeps at most 64 MiB of encoded frames; past that it gives the oldest
-   up, says so, and claims past them.
-4. A producer that hears no acknowledgement within 2 s of registering
-   is talking to an older daemon: for that connection, a frame flushed
-   into the socket counts as delivered, the behaviour before
-   acknowledgements. A producer that predates acknowledgements never
-   sends the request and receives nothing.
+   keeps at most 64 MiB of encoded frames, written or still queued;
+   past that it gives the oldest up, counts them (written and not
+   acknowledged, or never written), says so, and claims past them. A
+   slow daemon delays delivery; only the bound loses events, and every
+   loss is counted.
+4. No frame counts as delivered without an acknowledgement, however
+   long the daemon takes to answer. A daemon too busy to answer within
+   seconds cannot be told from one that predates acknowledgements, and
+   counting a flushed frame as delivered after 2 s of silence lost every
+   event such a daemon read and never wrote (hub-perf, 2026-12-06: a
+   recorder claimed 58.3M events whose recording held 19.1M). Against a
+   daemon that never answers, the kept frames are given up only by the
+   bound. Closing, the producer waits for acknowledgements within its
+   close budget only on a connection that has answered or is within 2 s
+   of registering; a connection silent for longer is closed with its
+   frames written and unconfirmed, and the count of them is logged. A
+   producer that predates acknowledgements never sends the request and
+   receives nothing.
+5. A registration that claims more events than the recording holds is
+   warned once, naming what tells the lost frames' cause apart: the
+   handshake (`RegisterRunner` with its protocol version, or the older
+   `RegisterSession`), whether the connection's first frame asks for
+   acknowledgements (`unknown` when none comes within 5 s or the
+   connection ends first), and the producer's executable when it is a Nix
+   store path.
 
 **At least once.** With acknowledgements, an event reaches
 `events.ahr` at least once. An event written and not yet acknowledged
@@ -1795,10 +1813,21 @@ reconnect, so it decides in this order:
 3. A recorder that registers later (either connection) for a session
    whose latest status is such a marked stop adopts it. The daemon
    records a `running` status event and sets the row `running` with no
-   `ended_at`. A session that ended any other way stays as it ended:
-   by its own terminal status, by its agent's exit, or by the
-   disconnect marker after its live recorder left. A recording written
-   before the mark existed reads as ended by its `stopped`.
+   `ended_at`. A session the disconnect marker interrupted while the
+   daemon ran is adopted the same way when its recorder registers
+   again: the recorder's return shows that its execution was not lost.
+   It stays as it ended when its agent's exit is recorded or its row
+   holds an operator's stop. A session that ended any other way stays
+   as it ended: by its own terminal status or by its agent's exit. A
+   recording written before the mark existed reads as ended by its
+   `stopped`.
+
+   _Amended 2026-12-08 (agent-upgrades' G7, with hub-perf's f1; red test
+   by needs-input): a recorder whose connections closed for longer than
+   the marker's grace while its process lived left its session
+   `interrupted` for good when it came back, and its daemon registered
+   it with the hub as interrupted and ended, so the hub's running list
+   dropped a live session (home-pc, llm-ha, 2026-12-07)._
 
 A session whose own runner lives is spared by steps 1 and 2. The
 activation store's `Runner` live reference
@@ -2291,6 +2320,48 @@ AD-AREQ5):
    last acknowledged offset, after any registration still owed
    (step 0).
 
+**A server's slow answers and refusals.** Every request to a server has a
+timeout. A request of one session that times out defers that session alone,
+with a backoff of its own, and the uploader goes on with the other sessions;
+a second session timing out in the same pass means the server is slow for
+every session, and the pass stops and backs off. A bulk registration whose
+request times out is not sent whole again on that connection: its chunk is
+halved, down to one registration per session. The uploader's own steps for
+a session (reading the daemon's description of it, adopting the name a
+server gave it, deleting the copy a server deleted) have the same bound: one
+that runs out is logged at WARN with the session and the step, and defers
+that session alone, like a request that timed out, so no session's local
+state can hold back another's registration (issue
+`2026-12-08-the-daemons-upload-worker-stops-registering-owed-sessions-without-a-log-line`).
+An uploader that ended while its server is still configured is started again,
+and that is logged at WARN. A refusal (`4xx`) is one of three classes:
+
+- _Permanent_: the upload of the session to that server is given up, and the
+  reason is kept with it. A `403` to any request (the server does not take
+  this machine's upload of the session); a `410` with the code
+  `session_deleted` (the session was deleted there); a registration's `409`
+  (the session is another device's); a registration's `400` whose detail is
+  one of the server's own registration rules
+  (`ah_rest_api_contract::direct_sessions::DIRECT_REGISTRATION_REFUSALS`),
+  which this daemon's registrations pass, so such a refusal is a rule the two
+  disagree on and is logged as an error.
+- _Transient_: `408`, `425`, `429` (after the wait its `retryAfterSeconds`
+  asks for, when it names one) and `413`: retried for that session, never
+  given up.
+- _Bounded_: every other refusal (a `400` with another detail, such as a
+  proxy's or a body-parser's rejection or a server of another version's
+  wording): retried up to 3 times per session and connection, then given up
+  with its reason.
+
+A `401` is no refusal of the session: the uploader stops the pass and backs
+off while the credential is renewed. A finalize the server refuses for
+holding another number of records than it names (`409`,
+`final_event_seq does not match server acknowledged_seq`) resumes the upload
+from the server's acknowledged number and finalizes again when the server
+holds fewer records; when it holds more, the upload is given up, naming both.
+An upload given up on that refusal is taken up again once at a daemon start,
+and its outbox records that it was, so it is never taken up twice.
+
 **Logged events of the daemon's startup and connections.** Why a server
 lists fewer sessions than its machines run must be answerable from the
 logs alone ([Logging-Guidelines.md](Logging-Guidelines.md)). Each event
@@ -2383,6 +2454,27 @@ What belongs here is the daemon-side lifecycle:
    agents are still not killed (see _Graceful shutdown_); a session that
    outlives the daemon is re-adopted, and its executor re-enrolled, when the
    next daemon starts.
+
+   **A daemon drained for a hand-over says nothing**
+   ([Daemon-Hot-Upgrades.md § Current implementation: signal-based hand-over](Daemon-Hot-Upgrades.md#current-implementation-signal-based-hand-over)).
+   It sends no `Goodbye`, and it does not close its enrollment connections
+   either: a server releases an executor on any closed enrollment connection,
+   `Goodbye` or not, and drops the routes of the sessions it runs. The
+   connections stay open until the process exits. The successor's enrollment
+   reuses the executor's identity and claims it meanwhile, so a successful
+   hand-over never drops the executor, or its sessions, from a server. If the
+   successor fails, the server times the old connection out, as it would a
+   crashed daemon's. The daemon knows the shutdown is a hand-over drain from
+   the hand-over record, which names it as the predecessor (`signalling` or a
+   committed phase) before the drain signal arrives.
+
+   _Amended 2026-12-08 (approved by the operator, 2026-12-08, relayed by
+   agent-upgrades; issue
+   `2026-12-08-a-hand-over-drain-announces-goodbye-so-the-hub-drops-the-executor-even-when-a-successor-takes-over`):
+   every shutdown sent `Goodbye`, a hand-over drain included, so each
+   hand-over took the executor off its servers until the successor enrolled,
+   and a hand-over whose successor failed left it off with nothing to bring
+   it back._
 
 The local executor role itself is unchanged in kind — the daemon multiplexes N
 connection loops in one process, exactly as the per-host enrollment daemon of
@@ -2523,6 +2615,28 @@ and `--at-startup` reads the setting before anything else:
   (_Automatic fleet enrollment_) when a platform session exists, or the
   configuration declares the enrollment, and `daemon.accept-remote-tasks`
   allows it.
+- **A hand-over in progress**: when the hand-over record of the PID file
+  names a successor that is alive, in a phase before `serving`
+  ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current
+  implementation: signal-based hand-over_), the service exits with status 0
+  at once, as it does beside a daemon that is already serving. It takes no
+  instance lock and does not wait for one. Nor does the startup service ever
+  wait on the instance lock: when a daemon holds it (serving, starting, or
+  draining for a hand-over), the service exits with status 0 at once, and a
+  lock it took while a hand-over began is let go the same way. The hand-over
+  decides which daemon serves. A startup service queued behind the lock would
+  take it from a predecessor draining for the hand-over, ahead of the
+  successor, or the moment a failing successor let go of it, and become a
+  second candidate daemon in the middle of the hand-over. Recovering from a
+  failed hand-over is the activation's job (Daemon-Hot-Upgrades.md § _Nix_,
+  NixOS).
+
+  _Amended 2026-12-08 (agent-upgrades' G7 item (A), the infra CD race on
+  gpu-server-002, 2026-12-07; issue
+  `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`):
+  a NixOS switch started this service while its activation handed the
+  running daemon over. The service waited on the instance lock and took it
+  when the successor died, so two daemons were candidates for one hand-over._
 
 `ah login` does not change the setting: signing in is a separate gesture from
 choosing to run at startup. Neither does a declared enrollment: a headless

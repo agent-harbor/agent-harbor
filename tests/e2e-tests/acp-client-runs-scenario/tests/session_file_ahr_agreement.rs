@@ -2679,6 +2679,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

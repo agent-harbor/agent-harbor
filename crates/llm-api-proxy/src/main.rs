@@ -9916,6 +9916,7 @@ fn broadcast_rate_limit_absorbed(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos() as u64)
             .unwrap_or(0),
+        reason: llm_api_proxy::notification_socket::hold_reason_code(absorbed.reason),
     };
     if let Err(error) =
         llm_api_proxy::notification_socket::send_rate_limit_absorbed_event(tx, event)

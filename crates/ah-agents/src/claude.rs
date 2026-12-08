@@ -704,6 +704,7 @@ impl ClaudeAgent {
         home_dir: &Path,
         repo_dir: &Path,
         api_key: Option<&str>,
+        file_checkpoints: Option<bool>,
     ) -> AgentResult<()> {
         use std::time::SystemTime;
 
@@ -756,10 +757,7 @@ impl ClaudeAgent {
                 "rejected": []
             },
             "promptQueueUseCount": 3,
-            "cachedStatsigGates": {
-                "tengu_disable_bypass_permissions_mode": false,
-                "tengu_use_file_checkpoints": false
-            },
+            "cachedStatsigGates": file_checkpoint_gates(file_checkpoints),
             "firstStartTime": timestamp_iso,
             "userID": "",
             "projects": {
@@ -1019,8 +1017,13 @@ impl AgentExecutor for ClaudeAgent {
                 crate::llm_credentials::AgentCredential::Configured(key) => Some(key),
                 _ => launch_env_value(&config, "ANTHROPIC_API_KEY"),
             };
-            self.setup_onboarding_skip(&config.home_dir, &config.working_dir, api_key.as_deref())
-                .await?;
+            self.setup_onboarding_skip(
+                &config.home_dir,
+                &config.working_dir,
+                api_key.as_deref(),
+                agent_config_file_checkpoints(&config.agent_config_args),
+            )
+            .await?;
         }
 
         // If a snapshot hook is requested, give Claude a PostToolUse hook that
@@ -1155,12 +1158,35 @@ impl AgentExecutor for ClaudeAgent {
         // it; that one is handed to ours to run. An older Claude Code reports
         // nothing and is launched unchanged.
         let mut status_line_chain: Option<String> = None;
+        // Shared Agent Configuration's session settings arrive as one
+        // `--settings <json>` among the agent-config arguments
+        // (`crate::agent_config::session_settings`). Claude Code takes one
+        // `--settings`, so they are merged into the process settings here,
+        // under the launcher's own keys; a configured status line is the one
+        // the launcher's cache-reporting status line chains to.
+        let (agent_config_settings, agent_config_args) =
+            take_agent_config_settings(&config.agent_config_args);
+        let mut agent_config_settings = agent_config_settings;
+        let configured_status_line = agent_config_settings
+            .as_ref()
+            .and_then(|settings| settings.get("statusLine"))
+            .and_then(serde_json::Value::as_object)
+            .cloned();
         if let Some(status_line_cmd) = &config.status_line_cmd {
             if self.reports_prompt_cache().await {
                 // A tool allow-list launch loads no settings file
                 // (`--setting-sources ""`), so Claude Code would run no status
-                // line of the user's there, and none is chained.
-                let user = tool_allow_list.is_none().then(|| user_status_line(&config)).flatten();
+                // line of the user's there, and none is chained; a status
+                // line from agent-config travels in the flag settings and is
+                // chained either way.
+                let user = configured_status_line.clone().or_else(|| {
+                    tool_allow_list.is_none().then(|| user_status_line(&config)).flatten()
+                });
+                if let Some(settings) =
+                    agent_config_settings.as_mut().and_then(serde_json::Value::as_object_mut)
+                {
+                    settings.remove("statusLine");
+                }
                 let mut setting = serde_json::json!({
                     "type": "command",
                     "command": status_line_cmd,
@@ -1184,6 +1210,41 @@ impl AgentExecutor for ClaudeAgent {
         if config.credential_helpers_disabled {
             process_settings.get_or_insert_with(|| serde_json::json!({}))["apiKeyHelper"] =
                 serde_json::json!("");
+        }
+        if let Some(settings) = agent_config_settings {
+            merge_under(
+                process_settings.get_or_insert_with(|| serde_json::json!({})),
+                settings,
+            );
+        }
+        // Shared Agent Configuration's permission rules (SAC-M6), for this
+        // process only: appended to the lists above, never written to a
+        // settings file another session reads.
+        if let Some(permissions) = config
+            .agent_config_permissions
+            .as_ref()
+            .filter(|permissions| permissions.setting("permissions").is_some())
+        {
+            crate::agent_config::permissions::merge_claude_settings(
+                process_settings.get_or_insert_with(|| serde_json::json!({})),
+                permissions,
+            );
+        }
+        // Shared Agent Configuration hooks (`specs/Shared-Agent-Configuration/
+        // Hooks.md`): the shim entries go into this process's settings, after
+        // Agent Harbor's own hooks where those are here too (a host-home or
+        // tool allow-list launch); an isolated launch's own hooks are in the
+        // session home's settings.json, which Claude Code merges with these.
+        // Claude Code runs the matching hooks of one event in parallel, so
+        // every hook of Agent Harbor's runs whatever a user hook decides.
+        if let Some(hooks) = config.agent_config_hooks.as_ref().filter(|hooks| {
+            hooks.registration
+                == ah_scenario_format::agent_question::config_facet::HookRegistration::ClaudeSettingsFlag
+        }) {
+            crate::agent_config::hooks::registration::merge_claude_settings(
+                process_settings.get_or_insert_with(|| serde_json::json!({})),
+                hooks,
+            );
         }
         if let Some(settings) = &process_settings {
             session_only_settings = Some(serde_json::to_string_pretty(settings).map_err(|e| {
@@ -1373,6 +1434,10 @@ impl AgentExecutor for ClaudeAgent {
             allow_list.refuse_widening_passthrough(&config.passthrough_args)?;
             allow_list.push_args(&mut cmd);
         } else if config.unrestricted
+            // SAC-M6: a configured approval mode (`--permission-mode`, in
+            // `agent_config_args`) takes the flag's place; with none, this
+            // branch is exactly as before.
+            && !crate::agent_config::permissions::mode_replaces_unattended_flag(&config)
             && !crate::passthrough_args::contains_option(
                 &config.passthrough_args,
                 &crate::passthrough_args::DANGEROUSLY_SKIP_PERMISSIONS,
@@ -1508,7 +1573,7 @@ impl AgentExecutor for ClaudeAgent {
         // whose `.claude/commands/` holds this launch's translated commands
         // (`--add-dir`, `crate::agent_config`). Before the operator's own
         // arguments, and like them before the `-- <prompt>` below.
-        cmd.args(&config.agent_config_args);
+        cmd.args(&agent_config_args);
 
         // The operator's arguments after `--`, verbatim. They must precede the
         // `-- <prompt>` below, past which Claude parses nothing as an option.
@@ -2156,6 +2221,84 @@ impl ClaudeToolAllowList {
     }
 }
 
+/// `agent-config.checkpointing` as the session settings carry it
+/// (`fileCheckpointingEnabled` in the agent-config `--settings`), or `None`
+/// when it is unset.
+fn agent_config_file_checkpoints(args: &[String]) -> Option<bool> {
+    take_agent_config_settings(args).0.and_then(|settings| {
+        settings.get("fileCheckpointingEnabled").and_then(serde_json::Value::as_bool)
+    })
+}
+
+/// The cached feature gates seeded into an isolated home's `.claude.json`.
+/// The file-checkpoint gate follows `agent-config.checkpointing`
+/// (Session-Settings.md § Session behaviour): seeded with its value when it
+/// is set, and left out when it is not, so Claude Code keeps its own
+/// default; the launcher sets no value of its own.
+fn file_checkpoint_gates(file_checkpoints: Option<bool>) -> serde_json::Value {
+    let mut gates = serde_json::json!({ "tengu_disable_bypass_permissions_mode": false });
+    if let Some(enabled) = file_checkpoints {
+        gates["tengu_use_file_checkpoints"] = serde_json::Value::Bool(enabled);
+    }
+    gates
+}
+
+/// Split the agent-config arguments into the session-settings document a
+/// `--settings <json>` pair carries (`crate::agent_config::session_settings`)
+/// and the remaining arguments (`--add-dir <dir>`, `--effort <level>`). The
+/// pairs' documents are merged in order; a value that is not a JSON object is
+/// kept as an ordinary argument, so nothing is dropped.
+fn take_agent_config_settings(args: &[String]) -> (Option<serde_json::Value>, Vec<String>) {
+    let mut settings: Option<serde_json::Value> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--settings" {
+            if let Some(document) = args
+                .get(index + 1)
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .filter(serde_json::Value::is_object)
+            {
+                match &mut settings {
+                    Some(existing) => merge_under(existing, document),
+                    None => settings = Some(document),
+                }
+                index += 2;
+                continue;
+            }
+        }
+        rest.push(args[index].clone());
+        index += 1;
+    }
+    (settings, rest)
+}
+
+/// Merge `extra` into `base` without replacing anything `base` sets: objects
+/// merge key by key, arrays gain the elements they lack (permission rules),
+/// and any other value already in `base` wins.
+fn merge_under(base: &mut serde_json::Value, extra: serde_json::Value) {
+    match (base, extra) {
+        (serde_json::Value::Object(base), serde_json::Value::Object(extra)) => {
+            for (key, value) in extra {
+                match base.get_mut(&key) {
+                    Some(existing) => merge_under(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (serde_json::Value::Array(base), serde_json::Value::Array(extra)) => {
+            for value in extra {
+                if !base.contains(&value) {
+                    base.push(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn add_permission_allow_rule(settings: &mut serde_json::Value, rule: String) {
     let Some(settings) = settings.as_object_mut() else {
         return;
@@ -2340,6 +2483,33 @@ mod tests {
     use ah_domain_types::AgentOutputConfig;
 
     use super::*;
+
+    /// SAC-M11: the seeded file-checkpoint gate follows
+    /// `agent-config.checkpointing` (carried in the agent-config
+    /// `--settings`), and is left out when the key is unset.
+    #[test]
+    fn file_checkpoint_gate_follows_checkpointing() {
+        let off = vec![
+            "--settings".to_string(),
+            r#"{"fileCheckpointingEnabled":false}"#.to_string(),
+        ];
+        assert_eq!(agent_config_file_checkpoints(&off), Some(false));
+        assert_eq!(
+            file_checkpoint_gates(agent_config_file_checkpoints(&off))["tengu_use_file_checkpoints"],
+            false
+        );
+        let on = vec![
+            "--settings".to_string(),
+            r#"{"fileCheckpointingEnabled":true}"#.to_string(),
+        ];
+        assert_eq!(
+            file_checkpoint_gates(agent_config_file_checkpoints(&on))["tengu_use_file_checkpoints"],
+            true
+        );
+        let unset = file_checkpoint_gates(agent_config_file_checkpoints(&[]));
+        assert!(unset.get("tengu_use_file_checkpoints").is_none(), "{unset}");
+        assert_eq!(unset["tengu_disable_bypass_permissions_mode"], false);
+    }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -2849,6 +3019,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -2921,6 +3093,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3183,6 +3357,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3236,6 +3412,8 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 agent_config_args: Vec::new(),
+                agent_config_permissions: None,
+                agent_config_hooks: None,
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3468,6 +3646,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3543,6 +3723,8 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 agent_config_args: Vec::new(),
+                agent_config_permissions: None,
+                agent_config_hooks: None,
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3874,6 +4056,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3955,6 +4139,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4069,6 +4255,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4120,6 +4308,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5304,6 +5494,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5392,6 +5584,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: vec!["--strict-mcp-config".to_string()],
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5477,6 +5671,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5551,6 +5747,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5634,6 +5832,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5734,6 +5934,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5798,6 +6000,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5984,6 +6188,8 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 agent_config_args: Vec::new(),
+                agent_config_permissions: None,
+                agent_config_hooks: None,
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,

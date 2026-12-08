@@ -82,7 +82,25 @@ export interface CallVerdict {
   text?: string | undefined;
   /** Why the engine could not write it (`failed`). */
   error?: string | undefined;
+  /** The assistant's confidence: `high`, `medium` or `low`. */
   confidence?: string | undefined;
+  /** The turns the confidence cites (WCALL-AREQ5). */
+  confidenceTurns?: number[] | undefined;
+}
+
+/** The verdict event's confidence: `{level, turns}` as the hub sends it, or
+ * a bare level (stories, older streams). */
+function confidenceOf(value: unknown): { level?: string; turns?: number[] } {
+  const levels = ['high', 'medium', 'low'];
+  if (typeof value === 'string') return levels.includes(value) ? { level: value } : {};
+  if (typeof value !== 'object' || value === null) return {};
+  const record = value as Record<string, unknown>;
+  const level = record['level'];
+  if (typeof level !== 'string' || !levels.includes(level)) return {};
+  const turns = Array.isArray(record['turns'])
+    ? record['turns'].filter((turn): turn is number => Number.isInteger(turn))
+    : [];
+  return turns.length > 0 ? { level, turns } : { level };
 }
 
 /** What the user does with a verdict (WCALL-AREQ5). */
@@ -207,13 +225,15 @@ export function parseCallEvent(name: string, data: string): CallEvent | null {
       const state = text(body['state']);
       const n = body['n'] === null || body['n'] === undefined ? null : num(body['n']);
       if (!state || n === undefined) return null;
+      const confidence = confidenceOf(body['confidence']);
       return {
         event: 'verdict',
         n,
         state,
         text: text(body['text']),
         error: text(body['error']),
-        confidence: text(body['confidence']),
+        confidence: confidence.level,
+        confidenceTurns: confidence.turns,
       };
     }
     case 'ended': {

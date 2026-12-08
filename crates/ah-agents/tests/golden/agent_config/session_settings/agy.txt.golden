@@ -1,0 +1,22 @@
+launch arguments:
+  --settings
+  {"notifications":false}
+  --effort
+  high
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+managed-home settings merged key by key:
+report:
+  effort | delivered | `--effort high`
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | unsupported | unverified: `permissions.deny` rule text is checked only after login
+  context.ignore *.pem | unsupported | unverified: `permissions.deny` rule text is checked only after login
+  context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent
+  telemetry | unsupported | unverified: `/config` has the switch, but `--settings` rejects every key name tried
+  auto-memory | unsupported | Antigravity CLI has no memory switch
+  commit-attribution | delivered | holds with no setting: the agent adds no attribution to its commits
+  ui.theme | unsupported | Antigravity CLI refuses `theme` and `colorTheme`
+  ui.notifications | delivered | `notifications` = false in the session's Antigravity settings (`--settings`)
+  ui.status-line | unsupported | unverified: the `statusLine` object's shape is checked only after login

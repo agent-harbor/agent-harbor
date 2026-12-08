@@ -318,6 +318,15 @@ for each session file:
     and changes nothing, so a host running an older `ah` cannot undo a
     re-import made by a newer one. The body names the stored
     `converter_version`.
+  - `converter_version` is raised when the frames a native session converts
+    to change for the same input: a new mapping, a changed payload, a
+    record that used to be carried raw and is now mapped. The reason stored
+    with a record carried raw (`not_understood`, `no_session_event`,
+    `partially_mapped`) is diagnostic and not covered by the version: a
+    converter that learns a record type it carried raw, and still carries
+    it raw with another reason, keeps the version, and nothing is
+    re-uploaded. _Approved 2026-12-06 by ZK (session-owner records without
+    a converter-version bump)._
   - Registering an existing key whose recording is finalized reopens the
     recording, for imported sessions only, so that a native file that grew
     can append its new events (Goal 4). The standard append route refuses
@@ -612,7 +621,7 @@ for each session file:
     The conversion reports each cut as a warning. This is the only place the
     import drops native bytes, and only past 32 MiB in one record. It changes
     no frame a server can already hold (no append of a frame over the old
-    2 MiB limit ever succeeded), so `converter_version` stays 1.
+    2 MiB limit ever succeeded), so it does not raise `converter_version`.
   - The recording's `AgentEvent` payloads are `SessionEvent` JSON
     (`ah_rest_api_contract::SessionEvent`), the type every reader of
     `events.ahr` on the server decodes. A payload of another type is skipped
@@ -638,6 +647,16 @@ for each session file:
     information too: `pr_url`, `pr_number`, `pr_repository`, the keys of the
     session-file reader's `SessionInfo`, so the index reads it as session
     metadata (§4); the `pr-link` record is also kept raw.
+  - Frame 2 is the session's account handoff, a `SessionAccountHandoff`
+    event ([Persistent Agents](Persistent-Agents.md) § Seeding a session, "A
+    seeded parent's history exposure"). An imported session ran under no
+    Agent Harbor account, so the handoff is that of a session with no
+    account: no associated account, no allow-list, and an empty exposure
+    set. Its workspace facts are the import's: the repository the native
+    file names for the session's working directory (none when it names
+    none), and a view that is the whole workspace, since no Agent Harbor
+    workspace parked anything. The handoff is derived from the native file
+    alone, so converting the same file twice gives the same frames.
   - A native record without a `SessionEvent` mapping is a `Log` event at
     `debug` level whose message is the native record verbatim, with
     `ah_import` `{"record": "native", "native_type", "reason"}`. The reason is
@@ -661,9 +680,9 @@ for each session file:
     such a record is carried as `not_understood`.
 
 - **`converter_version`** is the integer constant `CONVERTER_VERSION` in
-  `crates/ah-cli/src/session_import.rs`, beside the import pipeline, and is 1
-  as of FSA3. It is raised whenever the frames a native session converts to
-  change, so that the server re-imports what an older converter produced.
+  `crates/ah-cli/src/session_import.rs`, beside the import pipeline, and is 2
+  (version 2 adds the account handoff, frame 2). It is raised whenever the
+  frames a native session converts to change, so that the server re-imports what an older converter produced.
   The AHR format version (`AHR_VERSION`) is not a substitute: it changes only
   with the file format.
 - **Authentication.**
@@ -2272,7 +2291,10 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     session whose read or conversion finds only the agent's own
     non-conversational records, or a store session with no record
     (Native-Session-Migration.md R2), as the upload excludes it (§3
-    "Exclusions"). The audit does not apply the "recorded by Agent Harbor"
+    "Exclusions"). A ZCode store, read as one source until it is planned
+    session by session, is `empty` when its most recently updated session
+    holds no message; one with no session is left out as `empty-store`.
+    The audit does not apply the "recorded by Agent Harbor"
     rules; the upload does (§3 "Bulk import").
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is

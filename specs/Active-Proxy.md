@@ -1317,7 +1317,13 @@ warm call carries what a forwarded request would.
     `400` (which Claude Code does not retry), so a session that believes something false is never fed or forked.
     Whether the seed was handed off or failed is kept per baseline in the
     spec's `state_dir`, so a restarted proxy answers as before; a kept state
-    it cannot read counts as failed;
+    it cannot read counts as failed. A fork's stage (role `fork`, naming the
+    same baseline and `state_dir`) reads that kept state too, and while it
+    says the seed failed it refuses every Messages request of the fork with
+    `400`, whatever launched the fork, so no fork of a failed baseline
+    reaches the model; the server refuses to adopt such a baseline
+    ([REST-Service/API.md → Adopt a Seeded Baseline](REST-Service/API.md#adopt-a-seeded-baseline)).
+    _Approved 2026-12-06 by ZK (FM20 Follow-ups 3)._
   - each answered step, the hand-off and a failure are one ledger record:
     `manager_seed_turn` (the step, its tools and ids), `manager_seed_handoff`,
     `manager_seed_failed` (the step, call, tool, reason and at most 512 bytes

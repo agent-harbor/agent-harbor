@@ -179,6 +179,33 @@ pub struct OrgRoleNode {
     /// The role's `[org.spend]` envelope, if it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_envelope: Option<SpendEnvelopeNode>,
+    /// The role's accumulated spend in the current period and the share of
+    /// its envelope it used, from the spend ledger. Absent when the ledger
+    /// was not read (`liveSources.spendLedger` is `false`), never zero-filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_spend: Option<RoleSpendNode>,
+}
+
+/// A role's accumulated spend in the current period: the calendar month in
+/// UTC, the period of its `[org.spend]` envelope. It is the `role` scope's
+/// `monthly` rollup of the spend ledger (`spend_window_rollups`), the
+/// ledger's priced spend at API-equivalent rates
+/// (`specs/Spend-Circuit-Breakers.md` §"Database Tables").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSpendNode {
+    /// The role's spend this month, USD. `0` when the ledger was read and the
+    /// role has spent nothing.
+    pub spent_usd: f64,
+    /// `spent / envelope * 100` (unrounded; a zero envelope reports `100`).
+    /// Absent when the role has no envelope or an `unlimited` one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_used_percent: Option<f64>,
+    /// `100 - envelopeUsedPercent`, floored at zero. Absent with
+    /// `envelopeUsedPercent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_remaining_percent: Option<f64>,
 }
 
 /// One person of the topology (`[[org.people]]`).
@@ -471,7 +498,8 @@ pub struct OrgChartLiveSources {
     pub scheduled_tasks: bool,
     /// Persistent agent sessions (`oracles[].live`).
     pub oracle_sessions: bool,
-    /// The spend ledger (`circuitBreaker` spend fields).
+    /// The spend ledger (`circuitBreaker` spend fields and
+    /// `roles[].periodSpend`).
     pub spend_ledger: bool,
 }
 
@@ -851,7 +879,11 @@ mod tests {
                     "department": "governance",
                     "grants": ["task.create", "task.steer", "spend.approve"],
                     "grantsAll": false,
-                    "spendEnvelope": { "unlimited": false, "monthlyUsd": 2500.0 }
+                    "spendEnvelope": { "unlimited": false, "monthlyUsd": 2500.0 },
+                    "periodSpend": {
+                        "spentUsd": 500.0, "envelopeUsedPercent": 20.0,
+                        "envelopeRemainingPercent": 80.0
+                    }
                 },
                 {
                     "id": "human_trustee",
@@ -861,7 +893,8 @@ mod tests {
                         "legal.approve", "org.change"
                     ],
                     "grantsAll": true,
-                    "spendEnvelope": { "unlimited": true }
+                    "spendEnvelope": { "unlimited": true },
+                    "periodSpend": { "spentUsd": 0.0 }
                 }
             ],
             "people": [
@@ -1005,6 +1038,24 @@ mod tests {
         assert_eq!(chart.circuit_breaker.state, CircuitBreakerStateNode::Armed);
         assert_eq!(chart.circuit_breaker.daily.used_percent, Some(25.0));
         assert_eq!(chart.circuit_breaker.monthly.remaining_usd, Some(2000.0));
+        // Per-role spend: a role with an envelope carries its share used and
+        // left; an unlimited role carries its spend only.
+        let governor = chart.roles[0].period_spend.as_ref().expect("period spend");
+        assert_eq!(governor.envelope_remaining_percent, Some(80.0));
+        let trustee = chart.roles[1].period_spend.as_ref().expect("period spend");
+        assert_eq!(
+            (trustee.spent_usd, trustee.envelope_used_percent),
+            (0.0, None)
+        );
+        let mut unread_role = chart.roles[1].clone();
+        unread_role.period_spend = None;
+        assert!(
+            serde_json::to_value(&unread_role)
+                .expect("serializes")
+                .get("periodSpend")
+                .is_none(),
+            "a role whose spend was not read omits it"
+        );
 
         // Absent is absent: a breaker whose spend was not read omits every
         // spend field (it is never zero-filled) and says the spend is unknown.
@@ -1057,7 +1108,7 @@ mod tests {
     }
 
     /// The OpenAPI document the contract crate generates describes all seven
-    /// named projection types.
+    /// named projection types and the per-role spend.
     #[cfg(feature = "utoipa")]
     #[test]
     fn org_chart_types_are_in_the_generated_openapi_schema() {
@@ -1071,6 +1122,7 @@ mod tests {
             "OracleHeartbeatNode",
             "DepartmentScheduleHeartbeat",
             "CircuitBreakerStatus",
+            "RoleSpendNode",
         ] {
             assert!(
                 components.schemas.contains_key(name),

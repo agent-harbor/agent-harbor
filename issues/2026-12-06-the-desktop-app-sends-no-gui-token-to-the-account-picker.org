@@ -1,0 +1,62 @@
+#+TITLE: The desktop app sends no GUI token to the account picker, so its window's reads of it are refused
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor fbal-feed (found by FBAL-M2 verification round 3, V1; predates FBAL-M2)
+  :area: electron-app/src/main/daemon-ui-token.ts, crates/ah-rest-server/src/data_auth.rs
+  :END:
+
+* Observed
+
+  =GET /api/v1/account-picker= (and =HEAD=) is a read data endpoint of the
+  =account-limits= source on the daemon
+  (=crates/ah-rest-server/src/data_auth.rs=, =data_endpoint_sources=,
+  =READ_ONLY_TREES=, "The account picker's items are the account-limits
+  data and the registry's account names", ACCP-AREQ1). On a single-user
+  daemon with no REST credential it is served only to a UI credential or a
+  session token granted that source (SDS-AREQ5).
+
+  The Electron main process attaches the GUI token
+  (=Authorization: AhUiToken …=) only to the paths it lists as mirroring
+  =data_endpoint_sources=: =DATA_ENDPOINT_PATH_PREFIXES= and
+  =READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES= in
+  =electron-app/src/main/daemon-ui-token.ts=. Neither lists
+  =/api/v1/account-picker=.
+
+* Consequence
+
+  In the desktop app on a single-user daemon (the window authenticates by
+  the injected token, not by a WebUI cookie), every account picker read
+  (=webui/shared/src/viewmodel/account-picker-vm.ts=,
+  =webui/app/src/pages/task-details/services.ts=, the launch options modal)
+  is sent with no credential and refused with =401 data-auth-required=, so
+  the picker lists no account and its strategies cannot be chosen there.
+  The browser WebUI, signed in with the same-origin cookie, is not affected.
+
+* Expected
+
+  The mirror matches =data_endpoint_sources=: =/api/v1/account-picker= is a
+  read-only prefix in =READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES=, matched as the
+  server matches it (the path itself or under it, =GET= and =HEAD= only),
+  with a case in =electron-app/src/main/__tests__/daemon-ui-token.test.ts=.
+  A test that compares the two lists would keep them from drifting again
+  (=/api/v1/fleet/balance= and =/api/v1/fleet/events= drifted the same way in
+  FBAL-M2 and were added there).
+
+* Evidence
+
+  - =crates/ah-rest-server/src/data_auth.rs=: =READ_ONLY_TREES= names
+    =/api/v1/account-picker=.
+  - =electron-app/src/main/daemon-ui-token.ts=: the two prefix lists do not.
+  - =crates/ah-rest-server/tests/account_picker_items.rs=
+    (=account_picker_items_refuse_what_they_should=): an uncredentialed read
+    is =401=.
+  - FBAL-M2 verification round 3, finding V1
+    (=fixes/fbal-feed/evidence/verify3-report.md=).
+
+* Related
+
+  - =specs/Sensitive-Data-Sources.md= § "Daemon authentication as implemented (SDS5)".
+  - =specs/Account-Limits-Dashboard.md= § Electron app.

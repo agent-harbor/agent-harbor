@@ -32,7 +32,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
     InboxItem {
         id: format!("{session}@0"),
         kind: InboxItemKind::EndedTurn,
-        session: InboxSessionSummary {
+        session: Some(InboxSessionSummary {
             id: session.to_string(),
             title: None,
             host: None,
@@ -40,7 +40,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
             status: SessionStatus::Running,
             label: String::new(),
             handle: None,
-        },
+        }),
         priority: SessionPriority::Normal,
         effective_priority: SessionPriority::Normal,
         boost: None,
@@ -58,6 +58,8 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         security: None,
         areq: None,
         command: None,
+        call: None,
+        note: None,
         last_message: None,
         manager_disposition: None,
     }

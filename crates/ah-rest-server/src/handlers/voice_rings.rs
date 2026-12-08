@@ -8,7 +8,12 @@
 //! - `POST /api/v1/manager/call-requests/{requestId}/accept` and `/decline`.
 //! - `POST /api/v1/manager/urgent-calls`: place an urgent call; it rings.
 //! - `POST /api/v1/manager/urgent-calls/{callId}/respond`.
-//! - `GET /api/v1/voice/rings` and `GET /api/v1/voice/rings/events`.
+//! - `GET /api/v1/voice/rings` and `GET /api/v1/voice/rings/events`
+//!   (`?surface=<id>` refreshes when that surface was last seen).
+//! - `PUT /api/v1/voice/surfaces/{surfaceId}` and `GET /api/v1/voice/surfaces`:
+//!   the user's surfaces and their capabilities (VCP-M1i; the registry is
+//!   [`crate::voice_surfaces`]). Every response to a ring declares its
+//!   surface too.
 //!
 //! Every response names the surface that gives it, and only the first
 //! response to a ringing ring wins; a later one gets `409` with the outcome
@@ -26,7 +31,7 @@ use std::time::Duration;
 use ah_local_db::TenantContext;
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -46,6 +51,7 @@ use crate::voice_rings::{
     CallOrigin, Ring, RingDraft, RingEvent, RingKind, RingOutcome, RingRefusal, RingResponse,
     RingStartRefusal, Surface,
 };
+use crate::voice_surfaces::SurfaceCapabilities;
 
 /// How often the ring stream says it is alive between frames.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -195,6 +201,17 @@ fn surface_checked(surface: Surface) -> Result<Surface, Refusal> {
     let id = required_line("surface.id", Some(surface.id))?;
     let label = required_line("surface.label", Some(surface.label))?;
     Ok(Surface { id, label })
+}
+
+/// A surface as a response or a declaration names it: its id and label, and
+/// any of its capabilities (`specs/Voice-Channel.md` § Surface capabilities).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclaredSurface {
+    pub id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub capabilities: SurfaceCapabilities,
 }
 
 /// Starts the ring, and asks the call engine to prepare it (VCP-M1b).
@@ -416,13 +433,24 @@ async fn respond(
     ring_id: &str,
     kind: RingKind,
     response: RingResponse,
-    surface: Surface,
+    declared: DeclaredSurface,
 ) -> Response {
-    let surface = match surface_checked(surface) {
+    let surface = match surface_checked(Surface {
+        id: declared.id,
+        label: declared.label,
+    }) {
         Ok(surface) => surface,
         Err(refusal) => return refusal.into_response(),
     };
     let tenant = tenant_key(tenant);
+    // Every response declares the surface that gives it, won or not.
+    state.voice_rings.surfaces.declare(
+        &tenant,
+        &surface.id,
+        &surface.label,
+        declared.capabilities,
+        Utc::now(),
+    );
     match state.voice_rings.rings.respond(&tenant, ring_id, kind, response, surface) {
         Ok(won) => {
             if won.call_id.is_some() {
@@ -454,7 +482,7 @@ async fn respond(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallRequestAccept {
-    pub surface: Surface,
+    pub surface: DeclaredSurface,
 }
 
 /// `POST /api/v1/manager/call-requests/{requestId}/accept`.
@@ -486,7 +514,7 @@ pub struct Later {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallRequestDecline {
-    pub surface: Surface,
+    pub surface: DeclaredSurface,
     #[serde(default)]
     pub later: Option<Later>,
 }
@@ -519,7 +547,7 @@ pub async fn decline_call_request(
 #[serde(rename_all = "camelCase")]
 pub struct UrgentCallRespond {
     pub response: RingResponse,
-    pub surface: Surface,
+    pub surface: DeclaredSurface,
     /// For `later`: until when.
     #[serde(default)]
     pub later_until: Option<DateTime<Utc>>,
@@ -564,14 +592,28 @@ fn frame(event: &RingEvent) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
+/// The ring stream's query: the surface that subscribes, declared before.
+#[derive(Debug, Default, Deserialize)]
+pub struct RingStreamQuery {
+    #[serde(default)]
+    pub surface: Option<String>,
+}
+
 /// `GET /api/v1/voice/rings/events`: first a `ring_started` for every ring
 /// still ringing, then every change of the caller's rings. A subscriber too
 /// slow to keep up is disconnected; it reconnects and gets the snapshot.
+/// `?surface=<id>` names the subscribing surface, which refreshes when it was
+/// last seen; a surface not declared yet is declared with
+/// `PUT /voice/surfaces/{surfaceId}` first.
 pub async fn stream_ring_events(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
+    Query(query): Query<RingStreamQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let tenant = tenant_key(&tenant);
+    if let Some(surface) = query.surface.as_deref().filter(|surface| !surface.is_empty()) {
+        state.voice_rings.surfaces.seen(&tenant, surface, Utc::now());
+    }
     let (snapshot, receiver) = state.voice_rings.rings.subscribe(&tenant);
     let snapshot = snapshot.into_iter().map(|ring| Ok(frame(&RingEvent::RingStarted { ring })));
     let live = stream::unfold((receiver, tenant), |(mut receiver, tenant)| async move {
@@ -590,4 +632,58 @@ pub async fn stream_ring_events(
         }
     });
     Sse::new(stream::iter(snapshot).chain(live)).keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+}
+
+/// The body of `PUT /api/v1/voice/surfaces/{surfaceId}`: the label and any of
+/// the capabilities; an `id`, when given, is the path's.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceDeclaration {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub capabilities: SurfaceCapabilities,
+}
+
+/// `PUT /api/v1/voice/surfaces/{surfaceId}`: declare or correct a surface.
+/// A capability left out keeps the one declared before.
+pub async fn declare_surface(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(surface_id): Path<String>,
+    Json(body): Json<SurfaceDeclaration>,
+) -> Response {
+    let checked = (|| {
+        let id = required_line("surfaceId", Some(surface_id))?;
+        if body.id.as_deref().is_some_and(|named| named.trim() != id) {
+            return Err(unprocessable(
+                "the body names another surface than the path",
+            ));
+        }
+        let label = required_line("label", body.label)?;
+        Ok::<_, Refusal>((id, label))
+    })();
+    match checked {
+        Ok((id, label)) => {
+            let surface = state.voice_rings.surfaces.declare(
+                &tenant_key(&tenant),
+                &id,
+                &label,
+                body.capabilities,
+                Utc::now(),
+            );
+            Json(json!({ "surface": surface })).into_response()
+        }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// `GET /api/v1/voice/surfaces`: the user's surfaces, the one seen last first.
+pub async fn list_surfaces(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> Response {
+    Json(json!({ "surfaces": state.voice_rings.surfaces.list(&tenant_key(&tenant)) }))
+        .into_response()
 }

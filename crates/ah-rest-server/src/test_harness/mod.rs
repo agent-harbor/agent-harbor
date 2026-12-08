@@ -44,6 +44,30 @@ pub async fn measure_workspace_breaker_at(
     Ok(breaker.readings(org_id, now_ms))
 }
 
+/// The proxies' turn gate of session `session_id`
+/// (`crate::spend_dispatch::session_turn_gate`): its scopes, its policy caps
+/// and its task's own ceiling, over the server's ledger. A test installs it
+/// in a real proxy (`LlmApiProxy::install_session_spend_gate`) to drive the
+/// session's turns through the gate.
+pub async fn session_turn_gate(
+    state: &crate::state::AppState,
+    session_id: &str,
+) -> crate::error::ServerResult<ah_spend_gate::SpendGate> {
+    let internal = state
+        .session_store
+        .get_session(session_id)
+        .await
+        .map_err(|error| {
+            crate::error::ServerError::Internal(format!("reading session {session_id}: {error}"))
+        })?
+        .ok_or_else(|| crate::error::ServerError::SessionNotFound(session_id.to_string()))?;
+    Box::pin(crate::spend_dispatch::session_turn_gate(
+        state,
+        &internal.session,
+    ))
+    .await
+}
+
 /// One pass of the paused-process retirement at `now_ms`: the sessions whose
 /// agent process it retired (`crate::budget_pause::retire_paused_processes`).
 /// The server's worker runs it at the wall clock; a test reaches the end of

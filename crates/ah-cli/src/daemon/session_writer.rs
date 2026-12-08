@@ -348,6 +348,13 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             let borrowed = descriptor_of(&descriptor);
             result_reply(runs.try_register_launch(&borrowed).await)
         }
+        SessionOp::TryRegisterLaunchInCatalogWorkspace { descriptor } => {
+            let borrowed = descriptor_of(&descriptor);
+            result_reply(runs.try_register_launch_in_catalog_workspace(&borrowed).await)
+        }
+        SessionOp::RecordCatalogWorkspace { workspace_path } => {
+            result_reply(runs.record_catalog_workspace(&workspace_path).await)
+        }
         SessionOp::RegisterReviewers {
             reviewers,
             workspace,
@@ -408,19 +415,8 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             runs.record_owner_pid(pid).await;
             SessionWriteReply::Done
         }
-        SessionOp::RecordWorkspace {
-            provider,
-            mount_path,
-            bound_clone,
-            working_copy,
-        } => {
-            runs.record_workspace(
-                &provider,
-                &mount_path,
-                bound_clone.as_ref().map(|(path, name)| (path.as_path(), name.as_str())),
-                working_copy.as_deref(),
-            )
-            .await;
+        SessionOp::RecordWorkspace(record) => {
+            runs.record_workspace(&record).await;
             SessionWriteReply::Done
         }
         SessionOp::RecordSandboxSpec { spec, digest } => {
@@ -454,6 +450,7 @@ fn descriptor_of(wire: &LaunchWire) -> LaunchRunDescriptor<'_> {
         prompt: wire.prompt.clone(),
         workspace_path: &wire.workspace_path,
         workspace_provider: wire.workspace_provider.as_deref(),
+        continuous_snapshots: wire.continuous_snapshots,
         agent: wire.agent,
         workers: &wire.workers,
         priority: wire.priority,

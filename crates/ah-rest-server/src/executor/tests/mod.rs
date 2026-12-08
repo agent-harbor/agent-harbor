@@ -89,6 +89,23 @@ fn anti_halting_recorder_env_names_the_session_queue() {
     );
 }
 
+/// [`TaskExecutor::session_telemetry_env`] of `session`, over the
+/// configuration inputs a launch of it gathers (`crate::task_config`).
+async fn session_telemetry_env_of(
+    executor: &TaskExecutor,
+    session: &Session,
+) -> SessionTelemetryEnv {
+    let scope = crate::session_otel::session_scope(&executor.db, session).await;
+    let task = crate::task_config::gather_task_config_inputs(
+        &executor.db,
+        &scope,
+        crate::task_config::session_workspace_root(session).as_deref(),
+    )
+    .await
+    .expect("the task's configuration inputs");
+    executor.session_telemetry_env(session, &task).await
+}
+
 /// Existing bookkeeping fixtures own no OS workload. Keep their original
 /// abort-and-join/Drop assertions while adapting to the cooperative handle:
 /// a cancellation request drops the wrapped future (running its `Drop`
@@ -284,6 +301,7 @@ fn session_record_with(status: &str, role: Option<&str>) -> SessionRecord {
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -2252,6 +2270,11 @@ mod managed_launch;
 // The settlement of a supervised session's launcher exit (Agent Session
 // Supervision SS-15, `executor/tests/supervised_settlement.rs`).
 mod supervised_settlement;
+// Task completion criteria at an exit and at a turn end
+// (`specs/Task-Completion-Criteria.md`, `executor/tests/completion_criteria.rs`).
+// The validators are POSIX shell commands.
+#[cfg(unix)]
+mod completion_criteria;
 
 #[test]
 #[serial_test::parallel(env)]
@@ -2359,6 +2382,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2490,6 +2514,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2683,6 +2708,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2885,6 +2911,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2999,6 +3026,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
     let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -5694,6 +5722,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -10358,6 +10387,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     // Create a session (mimicking what the REST handler does).
@@ -10573,6 +10603,7 @@ fn m64_request_with_runtime(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -15649,6 +15680,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
     let root = store.create_session(&request(None, "manager", None)).await?.pop().unwrap();
     let child = store
@@ -15671,7 +15703,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
     session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
 
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+        session_telemetry_env_of(&executor, &session).await.set.into_iter().collect();
     let attributes: ah_otel::LaunchSessionAttributes =
         serde_json::from_str(env.get(ah_otel::TELEMETRY_SESSION_ENV).expect("attributes"))?;
     assert_eq!(attributes.campaign_key.as_deref(), Some(root.as_str()));
@@ -15691,7 +15723,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
         "[telemetry.otel]\nenabled = true\napi_key = \"inline\"\n",
     )?;
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+        session_telemetry_env_of(&executor, &session).await.set.into_iter().collect();
     let handed: ah_config_types::telemetry::OtelConfig =
         serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("a disabled table"))?;
     assert_eq!(handed, ah_config_types::telemetry::OtelConfig::default());
@@ -16099,7 +16131,7 @@ async fn an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint() -> a
     let session = store.get_session(&session_id).await?.expect("the session").session;
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+        session_telemetry_env_of(&executor, &session).await.set.into_iter().collect();
     let handed: ah_config_types::telemetry::OtelConfig =
         serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("the table"))?;
     assert_eq!(handed.endpoint.as_deref(), Some("https://otel.org.example"));
@@ -16232,7 +16264,7 @@ async fn m6_a_repositorys_telemetry_table_chooses_no_endpoint_or_secret_for_its_
         let executor = &executor;
         let session = session.clone();
         async move {
-            let telemetry = executor.session_telemetry_env(&session).await;
+            let telemetry = session_telemetry_env_of(executor, &session).await;
             let child = launched_child_environment(&telemetry.set, &telemetry.remove).await;
             let handed: ah_config_types::telemetry::OtelConfig = serde_json::from_str(
                 child.get(ah_otel::TELEMETRY_OTEL_ENV).expect("a table is handed over"),

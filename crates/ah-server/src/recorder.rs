@@ -200,6 +200,13 @@ struct RecordingAggregatorInner {
     /// ([`RecordingAggregator::supervised_execution_ends`]), bounded by
     /// [`SupervisedEnds`].
     supervised_ends: Mutex<SupervisedEnds>,
+    /// The sessions whose open recorder control connection is a runner this
+    /// daemon refused to adopt (Agent Session Supervision §4 step 3, §9.2),
+    /// with that connection's generation: their runner reports are not
+    /// stored ([`RecordingAggregator::store_runner_report`]), since the
+    /// obligation's liveness must not rest on a runner that is not its
+    /// validated execution. See [`RecordingAggregator::admit_runner`].
+    unadopted_runners: Mutex<HashMap<String, u64>>,
 }
 
 /// The most judged execution ends kept per session: enough for the
@@ -370,6 +377,7 @@ impl RecordingAggregator {
                 version_transitions,
                 event_producers_seen: Mutex::new(HashSet::new()),
                 supervised_ends: Mutex::new(SupervisedEnds::default()),
+                unadopted_runners: Mutex::new(HashMap::new()),
             }),
             prompt_controller: None,
             native_watch_hub: Arc::default(),
@@ -769,7 +777,8 @@ impl RecordingAggregator {
                 };
                 // The next daemon's start must not stop this session while
                 // this process lives (`session_adoption::record_recorder_process`).
-                if let Some(pid) = peer.pid().and_then(|pid| u32::try_from(pid).ok()) {
+                let peer_pid = peer.pid().and_then(|pid| u32::try_from(pid).ok());
+                if let Some(pid) = peer_pid {
                     if let Err(error) = crate::session_adoption::record_recorder_process(
                         &self.inner.recordings_dir,
                         &session_id,
@@ -778,7 +787,7 @@ impl RecordingAggregator {
                         warn!(session_id = %session_id, %error, "could not record the session's recorder process");
                     }
                 }
-                return self.serve_recorder_control(stream, claim, session_socket).await;
+                return self.serve_recorder_control(stream, claim, session_socket, peer_pid).await;
             }
             // A client's probe of whether this socket is accepted on
             // (`ah_core::task_manager_wire::task_manager_socket_answers`,
@@ -838,7 +847,23 @@ impl RecordingAggregator {
         // an existing in-memory cursor (set by an earlier connection
         // within this daemon's lifetime) since it's strictly more
         // up-to-date than disk.
-        self.initialize_session_cursor(&session_id, claimed_last_seq).await;
+        let claim_gap = self.initialize_session_cursor(&session_id, claimed_last_seq).await.map(
+            |(claimed_last_seq, on_disk_max)| {
+                let runner = kind == "runner";
+                ClaimGap {
+                    session_id: session_id.clone(),
+                    claimed_last_seq,
+                    on_disk_max,
+                    registration: if runner { "runner" } else { "session" },
+                    runner_protocol_version: runner.then_some(runner_protocol_version),
+                    producer_exe: producer_exe_of(peer.pid()),
+                }
+            },
+        );
+        // Warned when the connection's first frame says how the producer
+        // delivers, at its end, or at the bound, whichever comes first.
+        let pending_claim_gap = Arc::new(Mutex::new(claim_gap));
+        let claim_gap_bound = arm_claim_gap_bound(&pending_claim_gap);
         self.sync_recordings_index(&session_id).await;
         let connection_generation = self.register_session_connection(&session_id);
         self.adopt_reconnected_session(&session_id).await;
@@ -864,8 +889,25 @@ impl RecordingAggregator {
         // the session without a final status from its recorder: its
         // execution was lost, which the marker below writes as
         // `interrupted` (NI-OD5), never as an outcome.
+        let mut first_frame = true;
         loop {
-            match TaskManagerMessage::read_from(&mut reader).await {
+            let read = TaskManagerMessage::read_from(&mut reader).await;
+            if std::mem::take(&mut first_frame) {
+                if let Some(gap) = take_claim_gap(&pending_claim_gap) {
+                    gap.warn(match &read {
+                        // A producer that delivers with acknowledgements asks
+                        // for them in the write that registers it.
+                        Ok(TaskManagerMessage::SessionEventSeq(payload))
+                            if payload.is_delivery_acknowledgements_request() =>
+                        {
+                            "true"
+                        }
+                        Ok(_) => "false",
+                        Err(_) => "unknown",
+                    });
+                }
+            }
+            match read {
                 Ok(TaskManagerMessage::SessionEventSeq(payload))
                     if payload.is_delivery_acknowledgements_request() =>
                 {
@@ -924,6 +966,9 @@ impl RecordingAggregator {
         }
 
         acks.stop();
+        if let Some(bound) = claim_gap_bound {
+            bound.abort();
+        }
 
         // Close the session's events writer: its recorder is gone, and an
         // open writer per ended session would hold a descriptor for the
@@ -976,6 +1021,7 @@ impl RecordingAggregator {
         stream: BoxedIpcStream,
         claim: ah_core::recorder_control::RecorderControlClaim,
         session_socket: Option<PathBuf>,
+        peer_pid: Option<u32>,
     ) -> Result<()> {
         let session_id = claim.session_id().to_string();
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -1078,12 +1124,33 @@ impl RecordingAggregator {
             }
         });
 
-        log_local_session_registered(
-            &session_id,
-            "control_link",
-            self.reconnect_of(&session_id, self.control_link_connected_before(&session_id)),
-        );
+        let reconnect =
+            self.reconnect_of(&session_id, self.control_link_connected_before(&session_id));
+        log_local_session_registered(&session_id, "control_link", reconnect);
         let connection_generation = self.register_session_connection(&session_id);
+        // A supervised runner this daemon did not launch is validated before
+        // its first frame is read: its reports count only once it is adopted.
+        match self.admit_runner(&session_id, peer_pid, reconnect.previous_daemon).await {
+            RunnerAdmission::Admitted => {}
+            // The adopted runner is the obligation's execution: the controller
+            // owns it again as it owned the runner it launched (M4,
+            // rehydration), so stop and cancel retire it and join that.
+            RunnerAdmission::Adopted(runner) => {
+                if let Some(controller) = self.prompt_controller.as_ref() {
+                    if let Err(error) = controller.adopt_runner(&session_id, runner).await {
+                        warn!(
+                            session_id = %session_id,
+                            error = %format!("{error:#}"),
+                            "the task controller could not own the adopted runner"
+                        );
+                    }
+                }
+            }
+            RunnerAdmission::Refused => {
+                lock_unpoisoned(&self.inner.unadopted_runners)
+                    .insert(session_id.clone(), connection_generation);
+            }
+        }
         // A returning control link makes the session owed to the servers now
         // (G1 f1): an idle session sends its RegisterSession only with its
         // next event, and stayed unknown to its hub until then (f49085c3: its
@@ -1103,6 +1170,22 @@ impl RecordingAggregator {
         let writer_finished_first = loop {
             tokio::select! {
                 read = TaskManagerMessage::read_from(&mut reader) => match read {
+                    // The recorder types delivered prompts at the agent's
+                    // boundary, and answers for each one it was handed
+                    // (`ah_rest_server::boundary_prompts`): both belong to the
+                    // controller that delivers prompts, with this connection.
+                    Ok(TaskManagerMessage::SessionEventSeq(payload))
+                        if payload.is_boundary_prompts_offer() =>
+                    {
+                        if let (true, Some(controller)) = (attached, self.prompt_controller.as_ref()) {
+                            controller.recorder_offers_boundary_prompts(&session_id, &sender).await;
+                        }
+                    }
+                    Ok(TaskManagerMessage::PromptDeliveryAck(ack)) => {
+                        if let (true, Some(controller)) = (attached, self.prompt_controller.as_ref()) {
+                            controller.recorder_prompt_answer(&session_id, &ack).await;
+                        }
+                    }
                     Ok(msg) => {
                         // The control link carries no acknowledgements: its
                         // events are the PTY's, never numbered by a producer.
@@ -1132,6 +1215,12 @@ impl RecordingAggregator {
             }
         };
 
+        {
+            let mut unadopted = lock_unpoisoned(&self.inner.unadopted_runners);
+            if unadopted.get(&session_id) == Some(&connection_generation) {
+                unadopted.remove(&session_id);
+            }
+        }
         // Close the queue first, so nothing sent from here on is reported as
         // delivered, and only then unregister the sender.
         if !writer_finished_first {
@@ -1322,11 +1411,10 @@ impl RecordingAggregator {
     /// The startup reconciliation's rule decides whether the recorder is gone
     /// for good: neither its recorded process nor its runner lives. A
     /// recorder still running can reconnect after the marker's grace (its
-    /// control link backs off for up to seconds), and the session it
-    /// reconnects is not revived from this marker, so ending its row would
-    /// free the name of a session that runs on. Its row stays as it was, as
-    /// before; the recording holds the marker, which the session view does
-    /// not let decide while the recorder lives.
+    /// control link backs off for up to seconds), and ending its row would
+    /// free the name of a session that runs on. Its row stays as it was; the
+    /// recording holds the marker, and the recorder's return revives the
+    /// session ([`Self::adopt_reconnected_session`]).
     ///
     /// The check and the write are made under the adoption lock, after
     /// checking again that no recorder connection registered in the
@@ -1582,6 +1670,31 @@ impl RecordingAggregator {
             }
         };
         let Some(stopped_at) = lifecycle.stopped_by_startup_reconciliation_at else {
+            // A session the disconnect marker interrupted while this daemon
+            // ran: its recorder's connections closed for longer than the
+            // grace, and now its recorder is back. The execution was not lost
+            // after all, so the session runs again, as one the start
+            // interrupted does (`specs/Auto-Daemonization.md` § Adoption, step
+            // 3, amended 2026-12-08). Not when the agent's exit is recorded
+            // (it ended) or an operator stopped it (a deliberate stop stays).
+            if lifecycle.latest_status == Some(SessionStatus::Interrupted)
+                && !lifecycle.exited_since_running
+                && !self.session_row_holds_an_operators_stop(session_id).await
+            {
+                let ts = chrono::Utc::now().timestamp_millis() as u64;
+                self.write_event(
+                    session_id,
+                    &SessionEvent::status(SessionStatus::Running, ts),
+                );
+                self.update_session_row(session_id, SessionRowChange::Revived).await;
+                self.sync_recordings_index(session_id).await;
+                tracing::info!(
+                    event = "recorder_reconnected_session_revived",
+                    session_id = %session_id,
+                    "revived a session the disconnect marker had interrupted: its recorder is back, so it runs again"
+                );
+                return AdoptionOutcome::Revived;
+            }
             let status = known.or(lifecycle.latest_status);
             if let Some(status) = status.as_ref() {
                 self.record_session_status_if_unknown(session_id, status.clone());
@@ -1908,9 +2021,18 @@ impl RecordingAggregator {
     /// and without the cursor lock every session's frames take: before, it
     /// held both an async worker and that lock for its whole length, and
     /// every other session's events waited behind it.
-    async fn initialize_session_cursor(&self, session_id: &str, claimed_last_seq: u64) {
+    ///
+    /// Returns the claim and the recording's event count when the claim is
+    /// past the recording: frames the previous daemon had not read when it
+    /// went away are lost, and the producer will not resend them. The caller
+    /// warns of it once it knows how the producer delivers ([`ClaimGap`]).
+    async fn initialize_session_cursor(
+        &self,
+        session_id: &str,
+        claimed_last_seq: u64,
+    ) -> Option<(u64, u64)> {
         if self.has_session_cursor(session_id) {
-            return;
+            return None;
         }
         let path = events_ahr_path(&self.inner.recordings_dir, session_id);
         // The recording's event count seeds the session's acknowledged-event
@@ -1950,17 +2072,7 @@ impl RecordingAggregator {
             }
         };
 
-        if claimed_last_seq > on_disk_max {
-            // The producer wrote more than the file holds: frames the previous
-            // daemon had not read when it went away are lost, and the producer
-            // will not resend them.
-            warn!(
-                session_id = %session_id,
-                claimed_last_seq,
-                on_disk_max,
-                "recorder claims more events than the recording holds; resuming after its claim"
-            );
-        }
+        let gap = (claimed_last_seq > on_disk_max).then_some((claimed_last_seq, on_disk_max));
 
         // Another connection of the session may have set the cursor while
         // the count ran; its cursor is this daemon's own and stays.
@@ -1976,6 +2088,7 @@ impl RecordingAggregator {
             Err(poisoned) => poisoned.into_inner(),
         };
         counts.entry(session_id.to_string()).or_insert(on_disk_max);
+        gap
     }
 
     fn session_event_count_from_disk(&self, session_id: &str) -> u64 {
@@ -2155,42 +2268,256 @@ impl RecordingAggregator {
             );
             return;
         }
-        let report =
-            match ah_domain_types::session_supervision::RunnerReport::from_json(report_json) {
-                Ok(report) => report,
-                Err(error) => {
-                    warn!(session_id = %session_id, %error, "dropping a malformed runner report");
-                    return;
-                }
-            };
-        if report.session_id != session_id {
-            warn!(
+        // A runner this daemon refused to adopt keeps nothing looking alive
+        // (Agent Session Supervision §3.3, "Only the runner reports").
+        if lock_unpoisoned(&self.inner.unadopted_runners).contains_key(session_id) {
+            debug!(
                 session_id = %session_id,
-                reported = %report.session_id,
-                "dropping a runner report that names another session"
+                "dropping a report of a runner this daemon did not adopt"
             );
             return;
         }
         let Some(index) = &self.inner.recordings_index else {
             return;
         };
-        let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
-            debug!(session_id = %session_id, "no session row; the runner report is not stored");
-            return;
-        };
-        let store = ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant);
-        match store.record_runner_report(&report).await {
-            Ok(outcome) => debug!(
+        use ah_session_supervision::runner_reports::{CarriedReport, store_carried_report};
+        match store_carried_report(index.db().pool(), session_id, report_json).await {
+            Ok(CarriedReport::Recorded(outcome)) => {
+                debug!(session_id = %session_id, ?outcome, "runner report");
+            }
+            Ok(CarriedReport::Malformed(error)) => {
+                warn!(session_id = %session_id, %error, "dropping a malformed runner report");
+            }
+            Ok(CarriedReport::OtherSession(reported)) => warn!(
                 session_id = %session_id,
-                kind = ?report.kind,
-                epoch = ?report.execution_epoch,
-                ?outcome,
-                "runner report"
+                %reported,
+                "dropping a runner report that names another session"
             ),
+            Ok(CarriedReport::NoSessionRow) => {
+                debug!(session_id = %session_id, "no session row; the runner report is not stored");
+            }
             Err(error) => {
                 warn!(session_id = %session_id, %error, "could not store the runner report");
             }
         }
+    }
+
+    /// Decide whether the runner on a registering control connection of
+    /// `session_id` is the execution its obligation published (Agent Session
+    /// Supervision §4 step 3 and §9.2: a daemon that restarted salvages the
+    /// surviving runner; it never equates the loss of its in-memory handle
+    /// with the loss of the runner). Returns [`RunnerAdmission::Refused`]
+    /// when the runner is refused, [`RunnerAdmission::Adopted`] with its
+    /// identity when it is adopted, and [`RunnerAdmission::Admitted`] when
+    /// there is nothing to adopt.
+    ///
+    /// Nothing to adopt: a session no open managed obligation supervises, and
+    /// a runner this daemon launched itself (the published identity names
+    /// this daemon's boot id, or no identity is published yet for a session
+    /// this daemon did not find at its start: a launch of its own still in
+    /// flight). Every other runner is validated against the obligation and
+    /// its manifest at the path the obligation records as its
+    /// `runner_manifest_id` (`ah_session_supervision::runner_adoption`;
+    /// operator decision 2026-12-06, requirement 1), with `peer_pid` the
+    /// process the kernel attests on the connection.
+    ///
+    /// Adopting keeps the obligation's epoch and identity and makes no
+    /// recovery instruction (§5, "Same current-epoch execution reconnects
+    /// during salvage"); it records this daemon's boot id as the obligation's
+    /// `daemon_boot_id` and appends the `execution_adopted` record (§10.1) in
+    /// one transaction (requirement 3), and an adoption whose record cannot be
+    /// written is not made. A refusal is logged
+    /// (`execution_not_adopted`) and leaves the obligation to reconciliation
+    /// (milestone M5); the runner's connection is still served, since
+    /// fencing its outputs is that reconciliation's decision.
+    async fn admit_runner(
+        &self,
+        session_id: &str,
+        peer_pid: Option<u32>,
+        found_at_start: bool,
+    ) -> RunnerAdmission {
+        #[cfg(target_os = "linux")]
+        {
+            use ah_session_supervision::runner_adoption::{
+                AdoptionRefusal, RecordedRunnerExecution, read_runner_manifest,
+                validate_runner_adoption,
+            };
+            let Some(index) = &self.inner.recordings_index else {
+                return RunnerAdmission::Admitted;
+            };
+            let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
+                return RunnerAdmission::Admitted;
+            };
+            let store = ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant);
+            let obligation = match store.get(session_id).await {
+                Ok(Some(obligation)) if obligation.is_supervised() => obligation,
+                Ok(_) => return RunnerAdmission::Admitted,
+                Err(error) => {
+                    // Not known to be adoptable: refused until a registration
+                    // can read the obligation.
+                    warn!(
+                        event = "execution_not_adopted",
+                        session_id = %session_id,
+                        %error,
+                        "cannot read the session's obligation; its runner is not adopted"
+                    );
+                    return RunnerAdmission::Refused;
+                }
+            };
+            let own_boot = ah_session_supervision::production_launch::daemon_boot_id();
+            match &obligation.execution_identity {
+                Some(identity) if identity.daemon_boot_id == own_boot => {
+                    return RunnerAdmission::Admitted;
+                }
+                None if !found_at_start => return RunnerAdmission::Admitted,
+                _ => {}
+            }
+            // The manifest is where the ledger says it is: the launch
+            // recorded its path as the identity's `runner_manifest_id`.
+            let manifest_path = obligation
+                .execution_identity
+                .as_ref()
+                .map(|identity| PathBuf::from(&identity.runner_manifest_id))
+                .filter(|path| path.is_absolute());
+            let adopted_manifest = manifest_path.clone();
+            let recorded = RecordedRunnerExecution::from_obligation(&obligation);
+            let verdict = tokio::task::spawn_blocking(move || {
+                let recorded = recorded?;
+                let manifest_path = manifest_path.ok_or_else(|| {
+                    AdoptionRefusal::ManifestUnreadable(
+                        "the obligation records no runner manifest path".to_string(),
+                    )
+                })?;
+                let manifest = read_runner_manifest(&manifest_path)?;
+                validate_runner_adoption(&manifest, &recorded, peer_pid)
+            })
+            .await
+            .unwrap_or_else(|error| Err(AdoptionRefusal::Unverifiable(error.to_string())));
+            let verdict = match verdict {
+                Ok(adopted) => self
+                    .record_adoption(&store, &obligation, &adopted, own_boot)
+                    .await
+                    .map(|seq| (adopted, seq))
+                    .map_err(|error| {
+                        AdoptionRefusal::Unverifiable(format!(
+                            "the adoption record could not be written: {error}"
+                        ))
+                    }),
+                Err(refusal) => Err(refusal),
+            };
+            match verdict {
+                Ok((adopted, event_seq)) => {
+                    info!(
+                        event = "execution_adopted",
+                        session_id = %session_id,
+                        execution_epoch = adopted.execution_epoch,
+                        execution_id = %adopted.execution_id,
+                        runner_pid = adopted.pid,
+                        containment = ?adopted.containment,
+                        event_seq,
+                        "adopted the surviving runner of the current epoch"
+                    );
+                    match adopted_manifest {
+                        Some(manifest_path) => {
+                            RunnerAdmission::Adopted(ah_rest_server::dependencies::AdoptedRunner {
+                                pid: adopted.pid,
+                                start_ticks: adopted.start_ticks,
+                                execution_epoch: adopted.execution_epoch,
+                                manifest_path,
+                            })
+                        }
+                        // Unreachable: the manifest was read at this path.
+                        None => RunnerAdmission::Admitted,
+                    }
+                }
+                Err(refusal) => {
+                    warn!(
+                        event = "execution_not_adopted",
+                        session_id = %session_id,
+                        execution_epoch = obligation.execution_epoch,
+                        reason = %refusal,
+                        "the reconnecting runner is not the obligation's execution; not adopted"
+                    );
+                    RunnerAdmission::Refused
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // No platform but Linux publishes a process identity yet (M4m,
+            // M4w), so there is nothing to validate a runner against.
+            let _ = (session_id, peer_pid, found_at_start);
+            RunnerAdmission::Admitted
+        }
+    }
+
+    /// Write the adoption record of `adopted` (Agent Session Supervision §4,
+    /// operator decision 2026-12-06, requirement 3): this daemon's boot id
+    /// `own_boot` as the obligation's `daemon_boot_id`, and the
+    /// `execution_adopted` supervision event (§10.1), in one transaction of
+    /// the obligation store. Returns the event's sequence number.
+    #[cfg(target_os = "linux")]
+    async fn record_adoption(
+        &self,
+        store: &ah_local_db::SessionObligationStore,
+        obligation: &ah_local_db::SessionObligation,
+        adopted: &ah_session_supervision::runner_adoption::AdoptableRunner,
+        own_boot: &str,
+    ) -> anyhow::Result<i64> {
+        let identity = obligation
+            .execution_identity
+            .as_ref()
+            .context("the obligation publishes no execution identity")?;
+        let birth = identity
+            .process_birth_identity
+            .as_deref()
+            .context("the obligation publishes no process birth identity")?;
+        let process_id = identity.process_id.context("the obligation publishes no process id")?;
+        // A state's wire name (`progressing`, `live`, ...).
+        fn wire<T: serde::Serialize>(value: &T) -> String {
+            serde_json::to_value(value)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default()
+        }
+        let event =
+            SessionEvent::SessionSupervision(ah_rest_api_contract::SessionSupervisionEvent {
+                // One incident per adopting daemon and epoch: a restart that
+                // adopts the same execution again is another incident.
+                incident_id: format!(
+                    "adoption:{}:{}:{}",
+                    obligation.session_id, adopted.execution_epoch, own_boot
+                )
+                .into_bytes(),
+                recovery_generation: obligation.recovery_attempt,
+                phase: b"execution_adopted".to_vec(),
+                subject: b"agent_execution".to_vec(),
+                // A daemon cannot emit while it is dead; its successor records
+                // the supervisor's restart it observed (§10.1).
+                cause: b"supervisor_restart".to_vec(),
+                evidence_kind: b"runner_manifest".to_vec(),
+                previous_epoch: adopted.execution_epoch,
+                current_epoch: adopted.execution_epoch,
+                desired_progress: wire(&obligation.desired_progress()).into_bytes(),
+                observed_execution: wire(&obligation.observed_execution()).into_bytes(),
+                presentation_key: b"session_supervision.execution_adopted".to_vec(),
+                severity: b"info".to_vec(),
+                timestamp: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+            });
+        // The durable form every `session_events` row holds, which the
+        // history and the wait-state fold decode.
+        let (kind, payload) = ah_rest_api_contract::durable_session_event(&event)?;
+        Ok(store
+            .record_execution_adopted(&ah_local_db::ExecutionAdoption {
+                session_id: &obligation.session_id,
+                execution_epoch: adopted.execution_epoch,
+                process_id,
+                process_birth_identity: birth,
+                adopting_daemon_boot_id: own_boot,
+                event_kind: &kind,
+                event_payload: &payload,
+            })
+            .await?)
     }
 
     /// Hand a recorder's terminal frame to the controller's follower hub.
@@ -2984,6 +3311,29 @@ enum SessionRowChange {
     Revived,
 }
 
+/// What [`RecordingAggregator::admit_runner`] decided about a runner's
+/// control link.
+enum RunnerAdmission {
+    /// Nothing to adopt: the runner is this daemon's own launch, the session
+    /// is not supervised, or nothing could be found to validate against.
+    Admitted,
+    /// The runner survived a previous daemon and was validated and adopted;
+    /// the controller is to own it again.
+    Adopted(ah_rest_server::dependencies::AdoptedRunner),
+    /// The runner is not the obligation's execution; its reports are not
+    /// stored.
+    Refused,
+}
+
+/// Lock `mutex`, taking over a poisoned lock as this module's other maps do:
+/// each holds bookkeeping that stays consistent whichever writer panicked.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// The tenant whose row `session_id` is: the recorder names only its session.
 /// `None` when there is no row or it cannot be read.
 async fn session_tenant(pool: &AnyPool, session_id: &str) -> Option<ah_local_db::TenantContext> {
@@ -3240,6 +3590,128 @@ fn is_eof(err: &std::io::Error) -> bool {
     )
 }
 
+/// A recorder that claims more events than its recording holds: the frames
+/// the previous daemon had not read when it went away are lost, and the
+/// producer will not resend them. Warned once, with what tells the cause
+/// apart: the producer's build and whether it delivers with acknowledgements
+/// (a producer without them counts a frame as delivered once it is flushed
+/// to the socket, so a daemon that dies with unread frames loses them).
+struct ClaimGap {
+    session_id: String,
+    claimed_last_seq: u64,
+    on_disk_max: u64,
+    /// `runner` (`RegisterRunner`) or `session` (the older `RegisterSession`).
+    registration: &'static str,
+    /// The `RegisterRunner` payload's; none for `RegisterSession`.
+    runner_protocol_version: Option<u16>,
+    /// [`producer_exe_of`].
+    producer_exe: String,
+}
+
+impl ClaimGap {
+    /// `acked_delivery`: `true` when the connection's first frame after the
+    /// registration asked for acknowledgements, `false` when it was anything
+    /// else, `unknown` when none came (the connection ended, or the bound
+    /// passed).
+    fn warn(self, acked_delivery: &'static str) {
+        let runner_protocol_version = self
+            .runner_protocol_version
+            .map_or_else(|| "none".to_string(), |version| version.to_string());
+        warn!(
+            session_id = %self.session_id,
+            claimed_last_seq = self.claimed_last_seq,
+            on_disk_max = self.on_disk_max,
+            registration = self.registration,
+            runner_protocol_version = %runner_protocol_version,
+            acked_delivery,
+            producer_exe = %self.producer_exe,
+            "recorder claims more events than the recording holds; resuming after its claim"
+        );
+    }
+}
+
+/// How long a registered connection's first frame is waited for before its
+/// claim gap is warned with `acked_delivery=unknown`.
+const CLAIM_GAP_ACK_BOUND: Duration = Duration::from_secs(5);
+
+/// [`CLAIM_GAP_ACK_BOUND`], which a test sets shorter.
+#[cfg(test)]
+static CLAIM_GAP_ACK_BOUND_MS: AtomicU64 = AtomicU64::new(CLAIM_GAP_ACK_BOUND.as_secs() * 1_000);
+
+fn claim_gap_ack_bound() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(CLAIM_GAP_ACK_BOUND_MS.load(Ordering::Relaxed))
+    }
+    #[cfg(not(test))]
+    {
+        CLAIM_GAP_ACK_BOUND
+    }
+}
+
+/// Take the pending claim gap, if no one has warned of it yet.
+fn take_claim_gap(pending: &Mutex<Option<ClaimGap>>) -> Option<ClaimGap> {
+    pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+}
+
+/// Warn of a pending claim gap with `acked_delivery=unknown` once
+/// [`claim_gap_ack_bound`] passes without a frame, so a producer that
+/// registers and stays silent is still reported. A timer of its own, not a
+/// timeout on the read: a read cut off mid-frame would lose the frame's
+/// first bytes. `None` when there is no gap.
+fn arm_claim_gap_bound(
+    pending: &Arc<Mutex<Option<ClaimGap>>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_none() {
+        return None;
+    }
+    let pending = Arc::clone(pending);
+    Some(tokio::spawn(async move {
+        tokio::time::sleep(claim_gap_ack_bound()).await;
+        if let Some(gap) = take_claim_gap(&pending) {
+            gap.warn("unknown");
+        }
+    }))
+}
+
+/// How many times [`producer_exe_of`] read a process's executable (tests).
+#[cfg(test)]
+static PRODUCER_EXE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// The producer's executable as a claim-gap warning names it: its Nix store
+/// path (`/nix/store/<hash>-<name>/bin/<program>`), which names its build;
+/// `other` for any other path, which is never logged (it may name a home
+/// directory); `unknown` when the kernel named no process or its link cannot
+/// be read (another user's process, a host without `/proc`). Read only for a
+/// warned gap.
+fn producer_exe_of(pid: Option<i32>) -> String {
+    #[cfg(test)]
+    PRODUCER_EXE_READS.fetch_add(1, Ordering::Relaxed);
+    let Some(pid) = pid else {
+        return "unknown".to_string();
+    };
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => store_exe_path(&path).unwrap_or_else(|| "other".to_string()),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+/// `path` when it is a program of a Nix store entry
+/// (`/nix/store/<entry>/bin/<program>`, the kernel's ` (deleted)` mark
+/// dropped), else `None`.
+fn store_exe_path(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    let text = text.strip_suffix(" (deleted)").unwrap_or(text);
+    let mut parts = text.strip_prefix("/nix/store/")?.split('/');
+    let (Some(entry), Some("bin"), Some(program), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let plain = |part: &str| !part.is_empty() && part != "." && part != "..";
+    (plain(entry) && plain(program)).then(|| text.to_string())
+}
+
 /// Default recordings root: honors `AH_RECORDINGS_DIR`, otherwise
 /// `${data_dir}/agent-harbor/recordings/`.
 pub fn default_recordings_dir() -> PathBuf {
@@ -3321,18 +3793,20 @@ where
 /// answers at once and then acknowledges every number it has written to the
 /// session's `events.ahr`; a written frame is kept (`unacked`) until its
 /// acknowledgement and sent again after a reconnect, so a daemon that dies
-/// with frames unwritten loses none of them. A daemon that predates
-/// acknowledgements never answers: after [`ACKNOWLEDGEMENT_PROBE_WINDOW`] the
-/// connection falls back to "bytes flushed = delivered", the only model
-/// before.
+/// with frames unwritten loses none of them. Nothing counts as delivered
+/// without an acknowledgement: a daemon busy for seconds cannot be told from
+/// one that predates acknowledgements and never answers, and taking a flushed
+/// frame for a delivered one lost what a busy daemon read and never wrote.
+/// Against a silent daemon the kept frames are given up only past
+/// [`MAX_UNACKED_BYTES`], and counted.
 pub struct DaemonSessionClient {
     session_id: String,
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     spawn_policy: SpawnPolicy,
     next_seq: u64,
-    /// The number the next registration claims: the last acknowledged (or,
-    /// against a daemon without acknowledgements, the last flushed) event.
+    /// The number the next registration claims: the last acknowledged event,
+    /// or the last given up past [`MAX_UNACKED_BYTES`] when that is later.
     confirmed_seq: u64,
     /// Numbered but not yet written, oldest first, each kept as the bytes it
     /// is written as ([`encode_event_frames`]): encoded once, and smaller
@@ -3346,8 +3820,12 @@ pub struct DaemonSessionClient {
     /// The bytes `unacked` holds. With `pending_bytes`, bounded by
     /// [`MAX_UNACKED_BYTES`].
     unacked_bytes: usize,
-    /// Frames given up past that bound, over the client's life.
+    /// Frames given up past that bound, over the client's life: events that
+    /// may be missing from the recording.
     unacked_given_up: u64,
+    /// Of those, the ones that had been written to a daemon that never
+    /// acknowledged them (the rest were never written).
+    given_up_written: u64,
     /// [`MAX_UNACKED_BYTES`], lowered by tests.
     unacked_limit: usize,
     stream: Option<ProducerConnection>,
@@ -3401,6 +3879,7 @@ impl DaemonSessionClient {
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
+            given_up_written: 0,
             unacked_limit: MAX_UNACKED_BYTES,
             stream: None,
             backoff_ms: 0,
@@ -3448,6 +3927,7 @@ impl DaemonSessionClient {
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
+            given_up_written: 0,
             unacked_limit: MAX_UNACKED_BYTES,
             stream: None,
             backoff_ms: 0,
@@ -3473,6 +3953,7 @@ impl DaemonSessionClient {
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
+            given_up_written: 0,
             unacked_limit: MAX_UNACKED_BYTES,
             stream: None,
             backoff_ms: 0,
@@ -3516,6 +3997,11 @@ impl DaemonSessionClient {
         self.next_seq
     }
 
+    /// The session this client produces events for.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     /// Continue the numbering of a runner this one replaces: the next event
     /// takes `last_emitted + 1`, and everything up to `last_emitted` counts as
     /// delivered. The daemon drops a sequence it has already seen, so a new
@@ -3529,6 +4015,26 @@ impl DaemonSessionClient {
     /// attempts to flush. Reconnects on transport failure.
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
         self.enqueue(event);
+        self.flush_pending().await
+    }
+
+    /// [`Self::send`] with the session's account handoff numbered before or
+    /// after `event` when `event` is a refresh point and the handoff changed
+    /// ([`crate::producer_account_handoff`]).
+    pub async fn send_with_account_handoff(
+        &mut self,
+        account_handoff: &mut crate::producer_account_handoff::ProducerAccountHandoff,
+        event: SessionEvent,
+    ) -> Result<()> {
+        let pending = account_handoff.refresh(&event).await;
+        for (event, handoff) in
+            crate::producer_account_handoff::PendingHandoff::in_order(pending, event)
+        {
+            self.enqueue(event);
+            if let Some(handoff) = handoff {
+                account_handoff.numbered(handoff);
+            }
+        }
         self.flush_pending().await
     }
 
@@ -3600,14 +4106,11 @@ impl DaemonSessionClient {
                 break;
             };
             self.pending_bytes -= bytes.len();
-            match self.delivery_mode() {
-                DeliveryMode::Acknowledged | DeliveryMode::Probing => {
-                    self.keep_unacknowledged(seq, bytes);
-                }
-                // A daemon without acknowledgements: a successful write is
-                // all this client will ever know of the frame.
-                DeliveryMode::FlushIsDelivery => self.confirmed_seq = seq,
-            }
+            // Take in the latest acknowledgement first, so the bound counts
+            // only what is still unacknowledged. Whatever the daemon's mode,
+            // the frame is kept until an acknowledgement covers it.
+            let _ = self.delivery_mode();
+            self.keep_unacknowledged(seq, bytes);
         }
         if let Some(stream) = self.stream.as_mut() {
             let _ = stream.writer.flush().await;
@@ -3633,14 +4136,9 @@ impl DaemonSessionClient {
         if std::time::Instant::now() < connection.probe_deadline {
             return DeliveryMode::Probing;
         }
-        // The daemon never answered the request: it predates
-        // acknowledgements. What it was sent counts as delivered.
-        if let Some((seq, _)) = self.unacked.back() {
-            self.confirmed_seq = self.confirmed_seq.max(*seq);
-        }
-        self.unacked.clear();
-        self.unacked_bytes = 0;
-        DeliveryMode::FlushIsDelivery
+        // The daemon has not answered the request: it predates
+        // acknowledgements, or it is busy. The frames stay kept either way.
+        DeliveryMode::Silent
     }
 
     /// Keep a written frame until its acknowledgement, within the bound on
@@ -3662,6 +4160,7 @@ impl DaemonSessionClient {
         while self.unacked_bytes + self.pending_bytes > self.unacked_limit {
             let given_up = if let Some((seq, bytes)) = self.unacked.pop_front() {
                 self.unacked_bytes -= bytes.len();
+                self.given_up_written += 1;
                 seq
             } else if let Some((seq, bytes)) = self.pending.pop_front() {
                 self.pending_bytes -= bytes.len();
@@ -3677,8 +4176,9 @@ impl DaemonSessionClient {
                     session_id = %self.session_id,
                     seq = given_up,
                     given_up = self.unacked_given_up,
-                    "the daemon has not taken {MAX_UNACKED_BYTES} bytes of events; \
-                     the oldest are given up"
+                    given_up_written = self.given_up_written,
+                    "the daemon has not acknowledged {MAX_UNACKED_BYTES} bytes of events; \
+                     the oldest are given up and may be missing from the recording"
                 );
             }
         }
@@ -3891,7 +4391,19 @@ impl DaemonSessionClient {
         // written, so a short-lived producer ends with its events in the
         // file. What stays unacknowledged was still written to the daemon.
         while !self.unacked.is_empty() {
-            if self.delivery_mode() == DeliveryMode::FlushIsDelivery || self.unacked.is_empty() {
+            if self.delivery_mode() == DeliveryMode::Silent {
+                // A daemon that has not answered since it registered this
+                // connection (an old one, or a busy one) is not waited for:
+                // the frames were written, and a busy daemon still reads
+                // them after the close.
+                warn!(
+                    session_id = %self.session_id,
+                    unacknowledged = self.unacked.len(),
+                    "closing with events written to a daemon that never acknowledged them"
+                );
+                break;
+            }
+            if self.unacked.is_empty() {
                 break;
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -3927,6 +4439,15 @@ impl DaemonSessionClient {
         }
         if let Some(mut connection) = self.stream.take() {
             let _ = connection.writer.shutdown().await;
+        }
+        if self.unacked_given_up > 0 {
+            warn!(
+                session_id = %self.session_id,
+                given_up = self.unacked_given_up,
+                given_up_written = self.given_up_written,
+                "events given up past the bound on unacknowledged events over this \
+                 producer's life; they may be missing from the recording"
+            );
         }
         if !self.pending.is_empty() {
             if let Some(err) = last_err {
@@ -4017,9 +4538,10 @@ fn encode_event_frames(seq: u64, event: &SessionEvent) -> Vec<u8> {
     bytes
 }
 
-/// How long a new connection waits for the daemon's first acknowledgement
-/// before taking it for a daemon without them. A daemon that serves them
-/// answers the request at once.
+/// How long a closing producer waits on a new connection for the daemon's
+/// first acknowledgement before it stops waiting for any: a daemon that
+/// serves them answers the request at once unless it is busy. Frames are kept
+/// past it all the same.
 pub const ACKNOWLEDGEMENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
 /// The most encoded event bytes a producer keeps that the daemon has not
@@ -4034,8 +4556,10 @@ enum DeliveryMode {
     Acknowledged,
     /// No acknowledgement yet, inside [`ACKNOWLEDGEMENT_PROBE_WINDOW`].
     Probing,
-    /// The daemon never acknowledged: a write is delivery.
-    FlushIsDelivery,
+    /// No acknowledgement past that window: an old daemon or a busy one.
+    /// Written frames still wait for an acknowledgement; only a close does
+    /// not.
+    Silent,
 }
 
 /// One producer connection: its write half, and the daemon's latest
@@ -8120,11 +8644,13 @@ mod tests {
     }
 
     /// 4. Against a daemon that predates acknowledgements (it reads every
-    /// frame and never answers), the producer falls back to
-    /// flush-is-delivery after the probe window: it keeps nothing, and its
-    /// next registration claims everything it sent.
+    /// frame and never answers), the producer keeps what it wrote past the
+    /// probe window: it cannot tell such a daemon from a busy one, so nothing
+    /// counts as delivered without an acknowledgement, and its next
+    /// registration claims nothing it sent. Its close does not wait for
+    /// acknowledgements that never come.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn against_an_old_daemon_the_producer_falls_back_to_flush_is_delivery() {
+    async fn against_an_old_daemon_the_producer_keeps_what_it_wrote() {
         let mut log = TestLog::new("delivery-ack-old-daemon");
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("tm.sock");
@@ -8149,18 +8675,25 @@ mod tests {
         client.absorb_acknowledgements_for_tests();
         assert_eq!(client.unacknowledged_len(), 3, "kept while the probe lasts");
         tokio::time::sleep(ACKNOWLEDGEMENT_PROBE_WINDOW + Duration::from_millis(200)).await;
+        client.send(numbered(4)).await.unwrap();
         client.absorb_acknowledgements_for_tests();
         assert_eq!(
             client.unacknowledged_len(),
-            0,
-            "nothing kept once the probe ends"
+            4,
+            "still kept once the probe ends"
         );
         assert_eq!(
             client.confirmed_seq(),
-            3,
-            "what was sent counts as delivered"
+            0,
+            "nothing counts as delivered without an acknowledgement"
         );
+        assert_eq!(client.given_up_for_tests(), 0);
+        let closing = std::time::Instant::now();
         client.close().await.unwrap();
+        assert!(
+            closing.elapsed() < CLOSE_FLUSH_TIMEOUT,
+            "close waited for acknowledgements from a daemon that never answered"
+        );
         let numbers = old_daemon.await.unwrap();
         log.write(format!("the old daemon read {numbers:?}"));
         assert_eq!(
@@ -8169,9 +8702,92 @@ mod tests {
                 ah_core::task_manager_wire::DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ,
                 1,
                 2,
-                3
+                3,
+                4
             ],
             "the request reaches an old daemon as a frame numbered 0, which it drops"
+        );
+    }
+
+    /// 4b. A daemon too busy to answer within the probe window loses
+    /// nothing (hub-perf fanout, 2026-12-06: recorders claimed 58.3M events
+    /// whose recording held 19.1M). This one reads every frame, answers only
+    /// after 5 s, having written none of them, and dies. The producer kept
+    /// them all the while and sends them to the daemon that takes over,
+    /// which writes every one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_daemon_that_acknowledges_after_five_seconds_loses_nothing() {
+        let mut log = TestLog::new("delivery-ack-slow-daemon");
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("tm.sock");
+        let recordings = tmp.path().join("recordings");
+
+        let _ = std::fs::remove_file(&socket);
+        let mut listener = IpcListener::bind(&socket).unwrap();
+        let (read_all, frames_read) = tokio::sync::oneshot::channel::<Vec<u64>>();
+        let (answer, answer_now) = tokio::sync::oneshot::channel::<()>();
+        let slow = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept_with_peer().await.unwrap();
+            let _registration = TaskManagerMessage::read_from(&mut stream).await.unwrap();
+            let mut read = Vec::new();
+            while read.len() < 3 {
+                if let TaskManagerMessage::SessionEventSeq(frame) =
+                    TaskManagerMessage::read_from(&mut stream).await.unwrap()
+                {
+                    if !frame.is_delivery_acknowledgements_request() {
+                        read.push(frame.seq);
+                    }
+                }
+            }
+            read_all.send(read).unwrap();
+            // Busy: the first answer, its cursor, leaves only after 5 s.
+            answer_now.await.unwrap();
+            TaskManagerMessage::EventsAcknowledged(EventsAcknowledgedPayload {
+                last_written_seq: 0,
+            })
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            // And it dies with none of them written.
+        });
+
+        let mut client =
+            DaemonSessionClient::connected_to_for_tests("sess-slow".to_string(), socket.clone());
+        for n in 1..=3 {
+            client.send(numbered(n)).await.unwrap();
+        }
+        let read = frames_read.await.unwrap();
+        assert_eq!(read, vec![1, 2, 3]);
+        // The producer goes on as a recorder does, taking in what the daemon
+        // says at every event, while the daemon stays silent for 5 s.
+        let silent_until = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < silent_until {
+            client.flush_pending().await.unwrap();
+            client.absorb_acknowledgements_for_tests();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(client.confirmed_seq(), 0, "nothing was acknowledged");
+        assert_eq!(client.unacknowledged_len(), 3, "all three still kept");
+        answer.send(()).unwrap();
+        slow.await.unwrap();
+        log.write("the slow daemon answered 0 and died");
+
+        let aggregator = RecordingAggregator::new(recordings.clone());
+        let server = serve_once(&aggregator, &socket);
+        client.send(numbered(4)).await.unwrap();
+        client.flush_pending().await.unwrap();
+        wait_until_acknowledged(&mut client).await;
+        assert_eq!(client.confirmed_seq(), 4);
+        assert_eq!(client.given_up_for_tests(), 0, "nothing given up");
+        client.close().await.unwrap();
+        server.await.unwrap().unwrap();
+
+        let numbers = recorded_numbers(&recordings, "sess-slow");
+        log.write(format!("recorded {numbers:?}"));
+        assert_eq!(
+            numbers,
+            vec![1, 2, 3, 4],
+            "no event the slow daemon read is lost"
         );
     }
 
@@ -8370,5 +8986,289 @@ mod tests {
         .await;
         aggregator.hold_registration_counts_for_tests(false);
         server.abort();
+    }
+
+    /// What a test's thread logged (S4), one line per event: its level, its
+    /// message and its fields as `name=value`.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+    impl CapturedLogs {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn matching(&self, needle: &str) -> Vec<String> {
+            let lines = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            lines.iter().filter(|line| line.contains(needle)).cloned().collect()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!(" {value}"));
+                    } else {
+                        self.0.push_str(&format!(" {}={value}", field.name()));
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!(" {value:?}"));
+                    } else {
+                        self.0.push_str(&format!(" {}={value:?}", field.name()));
+                    }
+                }
+            }
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line.0);
+        }
+    }
+
+    const CLAIM_GAP_WARNING: &str = "recorder claims more events than the recording holds";
+
+    /// An aggregator over `dir` serving one connection on `dir/agg.sock`.
+    fn claim_gap_server(dir: &std::path::Path) -> (PathBuf, tokio::task::JoinHandle<Result<()>>) {
+        let aggregator = RecordingAggregator::new(dir.to_path_buf());
+        let socket = dir.join("agg.sock");
+        let mut listener = IpcListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept_with_peer().await.unwrap();
+            aggregator.handle_connection_from(stream, peer).await
+        });
+        (socket, server)
+    }
+
+    /// A runner that registers and asks for acknowledgements in one write, as
+    /// `DaemonSessionClient` does, claiming 7 events of a recording that holds
+    /// none: one warning names the runner, its protocol version, its
+    /// acknowledged delivery and its executable (S4).
+    #[tokio::test]
+    async fn a_claim_gap_names_a_runner_that_asks_for_acknowledgements() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        let mut bytes = TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
+            session_id: b"gap-runner".to_vec(),
+            runner_protocol_version: RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 7,
+        })
+        .to_length_prefixed_bytes();
+        bytes.extend(
+            TaskManagerMessage::SessionEventSeq(
+                SessionEventSeqPayload::delivery_acknowledgements_request(),
+            )
+            .to_length_prefixed_bytes(),
+        );
+        client.write_all(&bytes).await.unwrap();
+        eventually_within("the claim gap warning", Duration::from_secs(10), || {
+            !logs.matching(CLAIM_GAP_WARNING).is_empty()
+        })
+        .await;
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:#?}");
+        let warning = &warnings[0];
+        for field in [
+            "claimed_last_seq=7".to_string(),
+            "on_disk_max=0".to_string(),
+            "registration=runner".to_string(),
+            format!("runner_protocol_version={RUNNER_PROTOCOL_VERSION_CURRENT}"),
+        ] {
+            assert!(warning.contains(&field), "{field} in {warning}");
+        }
+        assert!(
+            warning.contains("acked_delivery=true"),
+            "acked_delivery was not true for a producer that asked for acknowledgements: {warning}"
+        );
+        // The test binary is no store path: named `other`, never by its path.
+        assert!(
+            warning.contains("producer_exe=other") || warning.contains("producer_exe=/nix/store/"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("/home/"),
+            "no home path in the warning: {warning}"
+        );
+    }
+
+    /// The older handshake, then a numbered frame and no request: the warning
+    /// says `registration=session` and `acked_delivery=false` (S4).
+    #[tokio::test]
+    async fn a_claim_gap_of_a_producer_without_acknowledgements_says_so() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"gap-session".to_vec(),
+            last_event_seq: 7,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        let event = SessionEvent::status(SessionStatus::Running, 1);
+        TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(8, &event))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        eventually_within("the claim gap warning", Duration::from_secs(10), || {
+            !logs.matching(CLAIM_GAP_WARNING).is_empty()
+        })
+        .await;
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:#?}");
+        for field in [
+            "registration=session",
+            "runner_protocol_version=none",
+            "acked_delivery=false",
+        ] {
+            assert!(warnings[0].contains(field), "{field} in {}", warnings[0]);
+        }
+    }
+
+    /// A producer that registers past its recording and closes at once: one
+    /// warning, `acked_delivery=unknown` (S4).
+    #[tokio::test]
+    async fn a_claim_gap_of_a_connection_that_ends_at_once_is_unknown() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"gap-closed".to_vec(),
+            last_event_seq: 7,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:#?}");
+        assert!(
+            warnings[0].contains("acked_delivery=unknown"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// No gap, no warning, and the producer's executable is not read (S4).
+    #[tokio::test]
+    async fn a_registration_without_a_claim_gap_reads_no_executable() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let reads_before = PRODUCER_EXE_READS.load(Ordering::Relaxed);
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"no-gap".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        assert!(
+            logs.matching(CLAIM_GAP_WARNING).is_empty(),
+            "no warning without a gap"
+        );
+        assert_eq!(
+            PRODUCER_EXE_READS.load(Ordering::Relaxed),
+            reads_before,
+            "an executable was read for a registration with no claim gap"
+        );
+    }
+
+    /// A producer that registers past its recording and then sends nothing,
+    /// its connection open: the warning comes at the bound, `unknown`, and
+    /// once only, also when frames follow (S4).
+    #[tokio::test]
+    async fn a_claim_gap_of_a_silent_connection_is_warned_at_the_bound() {
+        CLAIM_GAP_ACK_BOUND_MS.store(200, Ordering::Relaxed);
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (socket, server) = claim_gap_server(tmp.path());
+        let mut client = ah_ipc::connect(&socket).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"gap-silent".to_vec(),
+            last_event_seq: 7,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        eventually_within(
+            "the claim gap warning at the bound",
+            Duration::from_secs(10),
+            || !logs.matching(CLAIM_GAP_WARNING).is_empty(),
+        )
+        .await;
+        TaskManagerMessage::SessionEventSeq(
+            SessionEventSeqPayload::delivery_acknowledgements_request(),
+        )
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = server.await;
+        let warnings = logs.matching(CLAIM_GAP_WARNING);
+        assert_eq!(warnings.len(), 1, "warned once: {warnings:#?}");
+        assert!(
+            warnings[0].contains("acked_delivery=unknown"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// Only a program of a Nix store entry is named; any other path is not
+    /// (it may be a home directory's) (S4).
+    #[test]
+    fn a_producer_executable_is_named_only_by_its_store_path() {
+        use std::path::Path;
+        let store = "/nix/store/0a1b2c3d4e5f-agent-harbor-0.6.22/bin/ah";
+        assert_eq!(store_exe_path(Path::new(store)).as_deref(), Some(store));
+        assert_eq!(
+            store_exe_path(Path::new(&format!("{store} (deleted)"))).as_deref(),
+            Some(store)
+        );
+        for other in [
+            "/home/someone/.cargo/bin/ah",
+            "/home/someone/ah/target/debug/ah",
+            "/nix/store/0a1b2c3d4e5f-agent-harbor-0.6.22/libexec/ah",
+            "/nix/store/0a1b2c3d4e5f-agent-harbor-0.6.22/bin/ah/more",
+            "/nix/store/../bin/ah",
+            "/nix/store/0a1b2c3d4e5f-x/bin/",
+            "/usr/bin/ah",
+        ] {
+            assert_eq!(store_exe_path(Path::new(other)), None, "{other}");
+        }
     }
 }

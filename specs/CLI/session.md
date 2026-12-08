@@ -634,18 +634,23 @@ ah session run <SESSION_ID> <PROCESS> [ARGS...]
 ah session run <SESSION_ID> [--tty] -- <COMMAND>
 
 DESCRIPTION
-  Launch a process (e.g., VS Code, debugger) inside the session namespace to
-  inspect the filesystem and running processes safely.
+  Launch a process (e.g., VS Code, debugger) in the session's workspace and
+  runtime context, as the `--` form below describes, to inspect the filesystem
+  and running processes.
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
-  with the session's workspace as its working directory: directly for a local
-  session (for a snapshot session, whose workspace is a clone bound over the
-  source path, in a path-preserving view of that workspace, where `sudo` is
-  unavailable), inside the container or VM for a devcontainer or VM session, and on
-  the session's executor over its terminal channel for a remote one. `--tty`
-  allocates a terminal for an interactive tool. It runs with the caller's
-  rights, not under the agent's sandbox policy. This is how the session TUI's
-  workspace tools run (TUI-PRD.md "Task Window and Workspace Tools").
+  with the session's workspace as its working directory: for a local session,
+  where its agent sees the workspace (for a session whose workspace is bound
+  over the source path — a ZFS or Btrfs clone, or on Linux an AgentHarborFS
+  branch made through the kernel transport — in the same path-preserving view,
+  at the source path, where `sudo` is unavailable; for any other AgentHarborFS
+  session, interpose or off Linux, in the branch directory its agent works in,
+  with no namespace; otherwise directly in the workspace), inside the container or VM
+  for a devcontainer or VM session, and on the session's executor over its
+  terminal channel for a remote one. `--tty` allocates a terminal for an
+  interactive tool. It runs with the caller's rights, not under the agent's
+  sandbox policy. This is how the session TUI's workspace tools run
+  (TUI-PRD.md "Task Window and Workspace Tools").
 
 ARGS
   PROCESS   Process to launch (e.g., vscode, debugger)
@@ -1635,7 +1640,8 @@ sessions sends one empty lookup.
 ah session-file list <PATH> [--agent <AGENT>] [--json]
 ah session-file inspect <PATH> [--agent <AGENT>] [--events] [--json]
 ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
-ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
+ah session-file inspect-ahr <AHR_FILE> [--events | --raw-records] [--limit <N>] [--json]
+ah session-file inspect-ahr <AHR_FILE> --prevented-halts [--json]
 ah session-file audit [--agents <AGENT,...>] [--root <DIR>] [--jobs <N>] [--file-timeout-secs <SECS>] [--json]
 ```
 
@@ -1649,6 +1655,63 @@ target format through the existing per-agent `AgentSessionWriter`
 implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
 path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
+
+`inspect-ahr --prevented-halts` is the developer tool of
+[Prevented-Halts-Metric.md § The developer tool](../Prevented-Halts-Metric.md#the-developer-tool).
+It folds the recording's session events through the same
+`SessionPreventedHalts` the `ah replay` host publishes the session's level
+with, and lists every counted episode in the order it was first counted: its
+time (the source event's `timestamp` field, printed unconverted), its leaf
+key and name, the source event (the Counted-Events row it was selected by)
+and its dedup key. An episode a later refinement moved is listed in the leaf it ends in. The
+per-leaf totals follow, written `<count> × <name> (<key>)` in the order of the
+leaf table; they are the session's published `leaves`. It cannot be combined
+with `--events`, `--raw-records` or `--limit`. A file that is missing or is
+not an AHR recording fails with an error naming the file and a non-zero exit;
+a 0-byte file, or one shorter than an AHR block header, is not an AHR
+recording.
+
+With `--json` it prints one object, with the fields in this order:
+
+```json
+{
+  "session_id": "sess-1",
+  "count": 2,
+  "episodes": [
+    {
+      "timestamp": 13,
+      "leaf": "proxy.overload",
+      "name": "Provider overload waited out",
+      "source": "proxy_rate_limit",
+      "dedup_key": ["req-7"]
+    },
+    {
+      "timestamp": 14,
+      "leaf": "stall.deadlock",
+      "name": "Command deadlocked",
+      "source": "anti_halting",
+      "dedup_key": ["iv-1"]
+    }
+  ],
+  "leaves": [
+    { "leaf": "proxy.overload", "name": "Provider overload waited out", "count": 1 },
+    { "leaf": "stall.deadlock", "name": "Command deadlocked", "count": 1 }
+  ]
+}
+```
+
+- `session_id`: the id the recording's `session_metadata` event names, or
+  `null`.
+- `count`: the published count, the sum of `leaves[].count`.
+- `episodes`: one entry per counted episode, in the order the fold first
+  counted them; empty when nothing was prevented. `timestamp` is the source
+  event's `timestamp` field, unconverted. `source` is the
+  Counted-Events row (`proxy_rotation`, `proxy_rate_limit`,
+  `dispatcher_restart`, `manager_resume` or `anti_halting`); `dedup_key` holds
+  the components of the row's dedup key after the session id (two for
+  `proxy_rotation` and `dispatcher_restart`, one otherwise).
+- `leaves`: the non-zero leaves in the order of the leaf table, each with its
+  name; empty when nothing was prevented.
 
 `AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
 `gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
@@ -1838,7 +1901,10 @@ the home dataset bound over the canonical workspace path
 `show` additionally prints an `Isolated:` line naming the clone's
 dataset/subvolume identifier and the path it is bound at, so an operator (or a
 coordinator watching `ah agent monitor`) can tell a safely isolated run from one
-running in place. A provider recorded as `unrecorded` is rendered distinctly
+running in place. An AgentHarborFS workspace has no dataset, so for an
+AgentHarborFS session, bound over the source path or not, the line names the
+branch id and the transport the branch was made through instead
+(`Isolated:  agentharborfs branch <id> (fuse)`; operator, 2026-12-04). A provider recorded as `unrecorded` is rendered distinctly
 from a confirmed `in_place`, so an unrecorded provider is never presented as a
 confirmed in-place run.
 

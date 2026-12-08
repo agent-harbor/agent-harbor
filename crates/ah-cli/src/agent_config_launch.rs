@@ -24,7 +24,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ah_agents::AgentLaunchConfig;
-use ah_agents::agent_config::delivery::{AgentHome, DeliveredAgentConfig, DeliveryContext};
+use ah_agents::agent_config::delivery::{
+    AgentHome, DeliveredAgentConfig, DeliveryContext, DeliveryPlan,
+};
+use ah_agents::agent_config::hooks::HookRuntime;
 use ah_agents::agent_config::report::{LaunchReport, ReportResult};
 use ah_agents::agent_config::{AgentConfigInputs, AgentConfigPlan, ExtensionInput, TargetAgent};
 use ah_config_types::agent_config::{ConsentLookup, ConsentQuery};
@@ -71,6 +74,11 @@ pub fn session_dir(state_root: &Path) -> PathBuf {
 /// nothing: resolve the section over `layers` with the consent `db` records,
 /// translate it and the Extensions' pieces, and answer the consent questions
 /// planning raised.
+// Each argument is one independent input of the plan (what is configured,
+// for which agent, where, under which policy and consent store, what the
+// launch knows, and how hooks run); bundling them into a struct used nowhere
+// else would only rename the list.
+#[allow(clippy::too_many_arguments)]
 pub async fn plan_launch(
     layers: &[ah_config_types::sandbox_profiles::ConfigLayerView],
     extensions: &[ResolvedExtension],
@@ -78,6 +86,8 @@ pub async fn plan_launch(
     context: &DeliveryContext,
     session: SessionPolicy,
     db: Option<&ah_local_db::Database>,
+    launch: &ah_agents::agent_config::LaunchFacts,
+    hook_runtime: &HookRuntime,
 ) -> PlannedLaunch {
     let resolution = crate::agent_config_consent::resolve_with_store(layers, session, db).await;
     let extension_inputs: Vec<ExtensionInput<'_>> = extensions
@@ -89,14 +99,16 @@ pub async fn plan_launch(
         })
         .collect();
     let first_consent = RecordingConsent::default();
-    let first = ah_agents::agent_config::plan(
+    let first = ah_agents::agent_config::plan_for_launch(
         &AgentConfigInputs {
             resolution: &resolution,
             extensions: extension_inputs.clone(),
             consent: &first_consent,
+            hook_runtime: hook_runtime.clone(),
         },
         target,
         context,
+        launch,
     );
     let mut pending: Vec<ConsentQuery> = resolution.pending_consent().cloned().collect();
     let asked = first_consent.asked.take();
@@ -110,14 +122,16 @@ pub async fn plan_launch(
     pending.extend(asked.into_iter().filter(|query| !answers.contains(query)));
     pending.sort();
     pending.dedup();
-    let plan = ah_agents::agent_config::plan(
+    let plan = ah_agents::agent_config::plan_for_launch(
         &AgentConfigInputs {
             resolution: &resolution,
             extensions: extension_inputs,
             consent: &answers,
+            hook_runtime: hook_runtime.clone(),
         },
         target,
         context,
+        launch,
     );
     PlannedLaunch {
         plan,
@@ -314,11 +328,13 @@ pub struct LaunchFacts<'a> {
     pub layers: &'a [ah_config_types::sandbox_profiles::ConfigLayerView],
     /// The task's enabled Extensions.
     pub extensions: &'a [ResolvedExtension],
+    /// The `ah` hook registrations run and the command execution shell.
+    pub hook_runtime: HookRuntime,
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
-/// with an undeliverable required item, deliver, and add rule 1's arguments to
-/// `config`. Returns the guard that tears delivery down when the session ends.
+/// with an undeliverable required item, deliver, and add rule 1's arguments,
+/// variables and default model to `config`. Returns the guard that tears delivery down when the session ends.
 pub async fn apply_to_launch(
     facts: LaunchFacts<'_>,
     config: &mut AgentLaunchConfig,
@@ -335,9 +351,31 @@ pub async fn apply_to_launch(
         session_dir: session_dir(&facts.state_root),
         home,
         workspace: config.working_dir.clone(),
+        first_turn: config.prompt.is_some(),
     };
     let db = open_consent_store_if_needed(facts.layers).await;
     let session = SessionPolicy::from_env();
+    // What the launch tells the emitters: the model it names itself
+    // (`--model`, a `default-agents` entry's `model`), so a configured default
+    // model stays unused and the effort is clamped to it; and whether it
+    // drives the agent over ACP on stdio, whose command takes fewer flags
+    // (Session-Settings.md).
+    let launch = ah_agents::agent_config::LaunchFacts {
+        model: config.model.clone().filter(|model| !model.trim().is_empty()),
+        acp_stdio: config.acp_stdio_command.is_some() || config.acp_binary.is_some(),
+        // The launch's own approval posture (its unattended flag or tool
+        // allow-list), which permission rules compose with (SAC-M6).
+        launcher_approval: Some(ah_agents::agent_config::permissions::launcher_approval(
+            facts.target.agent,
+            config,
+        )),
+        // The variables the launch adds for the agent, over the inherited
+        // environment: where the agent reads its own configuration from.
+        env: config.env_vars.clone(),
+        // A flag only one launch mode takes (`mcode exec --max-steps`) is
+        // reported unsupported in the other; the value never changes.
+        non_interactive: Some(config.output_config.non_interactive || !config.interactive),
+    };
     let mut planned = plan_launch(
         facts.layers,
         facts.extensions,
@@ -345,6 +383,8 @@ pub async fn apply_to_launch(
         &context,
         session,
         db.as_ref(),
+        &launch,
+        &facts.hook_runtime,
     )
     .await;
     // Consent at launch (README § Security): an interactive launch asks about
@@ -359,6 +399,8 @@ pub async fn apply_to_launch(
                 &context,
                 session,
                 Some(db),
+                &launch,
+                &facts.hook_runtime,
             )
             .await;
         }
@@ -387,12 +429,59 @@ pub async fn apply_to_launch(
     if let Some(error) = required_failure(&report) {
         return Err(error);
     }
-    if facts.remote || plan.delivery.is_empty() {
+    if facts.remote || !plan.delivery.affects_launch() {
         return Ok(None);
     }
     let delivered = plan.deliver().context("delivering agent-config to the agent")?;
     config.agent_config_args.extend(plan.launch_args().iter().cloned());
+    // Session settings (SAC-M7): variables of the agent process, and the
+    // configured default model when the launch names none.
+    config.env_vars.extend(plan.delivery.env.iter().cloned());
+    if config.model.as_deref().is_none_or(|model| model.trim().is_empty()) {
+        if let Some(model) = &plan.delivery.model {
+            config.model = Some(model.clone());
+        }
+    }
+    hand_text_to_launch(&plan.delivery, config);
+    // SAC-M6: the permission values the adapter merges into its own
+    // arguments and settings. Set only when a permission value reaches the
+    // agent; a launch without one keeps `None` and today's flags.
+    config.agent_config_permissions = plan.permissions().cloned();
+    // Hook entries the adapter merges after Agent Harbor's own hooks
+    // (`specs/Shared-Agent-Configuration/Hooks.md` § Native registration);
+    // the session guard of a registration in a shared managed home is one
+    // of the variables above.
+    config.agent_config_hooks = plan.delivery.launch_hooks.clone();
     Ok(Some(AgentConfigSessionGuard { delivered }))
+}
+
+/// Hand the plan's text to the launch: the text appended to the system
+/// prompt (`lite`) and the text prepended to the initial user turn
+/// (`specs/Shared-Agent-Configuration/Instructions-and-Rules.md` § Delivery).
+///
+/// A system prompt the launch already carries (a role prompt, in either
+/// mode) keeps its mode and gains the text after its own; otherwise the text
+/// becomes an appended (`lite`) system prompt. The planner prepends to the
+/// first turn only when the launch has one, so a launch without a prompt
+/// gets no first-turn text here.
+fn hand_text_to_launch(plan: &DeliveryPlan, config: &mut AgentLaunchConfig) {
+    if let Some(text) = &plan.system_prompt {
+        match &mut config.system_prompt {
+            Some(existing) => {
+                existing.text.push_str("\n\n");
+                existing.text.push_str(text);
+            }
+            None => {
+                config.system_prompt = Some(ah_agents::traits::AgentSystemPrompt {
+                    text: text.clone(),
+                    append: true,
+                });
+            }
+        }
+    }
+    if let (Some(text), Some(prompt)) = (&plan.first_turn, config.prompt.as_mut()) {
+        *prompt = format!("{text}\n\n{prompt}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -496,10 +585,26 @@ impl start::AgentStartArgs {
                     && std::io::IsTerminal::is_terminal(&std::io::stdin()),
                 layers: config_result.effective.layers(),
                 extensions,
+                hook_runtime: hook_runtime(&config_result),
             },
             config,
         )
         .await
+    }
+}
+
+/// What hook registrations run: this `ah` (by absolute path, so the agent's
+/// `PATH` does not decide it) and the command execution shell the loaded
+/// configuration resolves (`specs/Configuration.md` § Command execution
+/// shell), both fixed into the session's snapshot at launch.
+fn hook_runtime(config: &crate::config::ConfigResult) -> HookRuntime {
+    let shell = crate::config::command_shell(&config.command_execution);
+    let mut command_shell = vec![shell.program().to_string_lossy().into_owned()];
+    command_shell.extend(shell.args().iter().map(|arg| arg.to_string_lossy().into_owned()));
+    HookRuntime {
+        ah_program: ah_core::agent_executor::ah_full_path()
+            .unwrap_or_else(|_| HookRuntime::default().ah_program),
+        command_shell,
     }
 }
 
@@ -635,6 +740,9 @@ impl PreviewArgs {
             session_dir: session_dir(&state_root),
             home,
             workspace,
+            // A preview shows a launch given a prompt: instructions that can
+            // only travel in the first user turn are reported there.
+            first_turn: true,
         };
         let extensions = preview_effective_extensions(agent, root_text)?;
         let db = open_consent_store_if_needed(config.effective.layers()).await;
@@ -646,6 +754,9 @@ impl PreviewArgs {
             &context,
             SessionPolicy::from_env(),
             db.as_ref(),
+            // A preview names no model and is not an ACP launch.
+            &ah_agents::agent_config::LaunchFacts::default(),
+            &hook_runtime(&config),
         )
         .await
         .plan;
@@ -704,6 +815,33 @@ mod tests {
             required_failure(&remote).is_some(),
             "a required item fails a remote launch"
         );
+    }
+
+    #[test]
+    fn the_plans_text_reaches_the_launch() {
+        let plan = DeliveryPlan {
+            system_prompt: Some("INSTRUCTIONS".to_string()),
+            first_turn: Some("FIRST".to_string()),
+            ..DeliveryPlan::default()
+        };
+        // A role prompt in `full` mode keeps its mode and gains the text.
+        let mut config = AgentLaunchConfig::new("/home")
+            .prompt("do the task")
+            .system_prompt("ROLE", false);
+        hand_text_to_launch(&plan, &mut config);
+        let system = config.system_prompt.as_ref().expect("a system prompt");
+        assert_eq!(system.text, "ROLE\n\nINSTRUCTIONS");
+        assert!(!system.append, "the role prompt's mode is kept");
+        assert_eq!(config.prompt.as_deref(), Some("FIRST\n\ndo the task"));
+
+        // No system prompt yet: the text is appended (`lite`). No prompt: no
+        // first turn is invented.
+        let mut config = AgentLaunchConfig::new("/home");
+        hand_text_to_launch(&plan, &mut config);
+        let system = config.system_prompt.as_ref().expect("a system prompt");
+        assert_eq!(system.text, "INSTRUCTIONS");
+        assert!(system.append);
+        assert!(config.prompt.is_none());
     }
 
     #[test]

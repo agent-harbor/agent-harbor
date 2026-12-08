@@ -1,0 +1,27 @@
+== interactive
+program <bin>/cursor-agent
+arg --auth-token
+arg sk-sac-m6-test
+arg --endpoint
+arg http://127.0.0.1:9/v1
+arg --agent-endpoint
+arg http://127.0.0.1:9/v1
+arg --repo-endpoint
+arg http://127.0.0.1:9/v1
+arg --http-version
+arg 1.1
+== prompt
+program <bin>/cursor-agent
+arg --print
+arg --trust
+arg --auth-token
+arg sk-sac-m6-test
+arg --endpoint
+arg http://127.0.0.1:9/v1
+arg --agent-endpoint
+arg http://127.0.0.1:9/v1
+arg --repo-endpoint
+arg http://127.0.0.1:9/v1
+arg --http-version
+arg 1.1
+arg say ok

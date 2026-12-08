@@ -264,6 +264,15 @@ path = "src/bin/workspace_link_probe.rs"
 name = "drive_alias_probe"
 path = "src/bin/drive_alias_probe.rs"
 
+# Test helper used by `crates/ah-cli/tests/workspace_tools_e2e.rs`
+# (`e2e_workspace_tool_found_after_tui_restart`): a fresh session-viewer
+# process with a new workspace-tools port for an existing session; and by
+# `crates/ah-cli/tests/split_routine_zellij.rs`, whose `split-tools` mode runs
+# the split routine from a viewer process inside a zellij pane.
+[[bin]]
+name = "workspace_tools_viewer_probe"
+path = "src/bin/workspace_tools_viewer_probe.rs"
+
 # Windows-only test helper used by
 # `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host`. Renames with

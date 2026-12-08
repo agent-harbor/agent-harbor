@@ -1502,13 +1502,26 @@ pub async fn handle_session_command(
                             target.rest_client().prompt_session(&args.session_id, &request).await?,
                         )
                     };
-                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                    let result = Box::pin(usual).await;
+                    if let Err(err) = &result {
+                        if let Some(retry_after) = origin_busy_retry_after(err) {
+                            crate::rest_cli::write_stderr_line(origin_busy_message(
+                                &args.session_id,
+                                retry_after,
+                            ))?;
+                            std::process::exit(EXIT_PROMPT_ORIGIN_BUSY);
+                        }
+                    }
+                    crate::session_broker::with_unknown_note(result, unknown)?
                 }
             };
             if json {
                 print_json(&response)?;
             } else if response.accepted {
-                write_stdout_line("accepted")?;
+                // How far it got into the agent (`promptStatus`): `accepted`,
+                // `delivered` or `processed`; a server that predates the field
+                // says only that it accepted it.
+                write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
             }
             prompt_outcome(&args.session_id, &response)
         }
@@ -6168,6 +6181,37 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
 /// (issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`).
 /// Under `--json` the document has already been printed; the exit status is the
 /// same either way, so a machine caller can branch on it without parsing.
+/// `ah session prompt`'s exit status when the machine running the session
+/// refused the prompt as busy (G1 f4): nothing was sent, so a retry is safe
+/// (`EX_TEMPFAIL`, as the browser commands use it).
+pub const EXIT_PROMPT_ORIGIN_BUSY: i32 = 75;
+
+/// The seconds to wait before a retry when `err` is the origin's
+/// `429 origin_busy` refusal of a relayed prompt (G1 f4), else `None`.
+fn origin_busy_retry_after(err: &anyhow::Error) -> Option<u64> {
+    let ah_rest_client::RestClientError::ServerError { status, details } = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ah_rest_client::RestClientError>())?
+    else {
+        return None;
+    };
+    if status.as_u16() != 429 {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(&details.detail).ok()?;
+    if body["code"].as_str() != Some("origin_busy") {
+        return None;
+    }
+    Some(body["retryAfterSeconds"].as_u64().unwrap_or(5))
+}
+
+fn origin_busy_message(session_id: &str, retry_after: u64) -> String {
+    format!(
+        "the prompt was not sent to session {session_id}: origin busy (the machine running it \
+         is delivering as many relayed prompts as it takes); retry in {retry_after} s"
+    )
+}
+
 fn prompt_outcome(session_id: &str, response: &SessionPromptResponse) -> Result<()> {
     if response.accepted {
         return Ok(());
@@ -6669,6 +6713,54 @@ fn format_session_workspace(session: &Session) -> String {
     }
 }
 
+/// What `ah session show` prints after `Isolated:` (`specs/CLI/session.md`):
+/// the working copy the session's agent was isolated in, or `None` when it
+/// records none.
+///
+/// - An AgentHarborFS session (provider `agentharborfs`) has no dataset, so,
+///   bound over the workspace path or not, it names its branch and the
+///   transport the branch was made through instead, and nothing more:
+///   `agentharborfs branch <id> (<transport>)` (operator, 2026-12-04). Both
+///   are the provider metadata the launch recorded
+///   (`WorkspaceInfo::branch_id`, `WorkspaceInfo::transport`); a row that
+///   predates them falls back to the session's `agentharborfsBranchId`, and
+///   what is still missing reads `unrecorded`, never an empty field. It
+///   never takes the clone form below.
+/// - Any other provider with a bound clone (ZFS, Btrfs) names the clone's
+///   dataset and path: `<provider> clone <dataset> at <path>, bound over the
+///   workspace path`.
+fn format_session_isolation(session: &Session) -> Option<String> {
+    /// The provider an AgentHarborFS workspace records; the transport is
+    /// separate metadata (`agentharborfs-<transport>` is only an
+    /// `--fs-snapshots` selector).
+    const AGENTHARBORFS_PROVIDER: &str = "agentharborfs";
+    const UNRECORDED: &str = "unrecorded";
+    let workspace = &session.workspace;
+    if workspace.snapshot_provider.trim() == AGENTHARBORFS_PROVIDER {
+        fn recorded(value: Option<&String>) -> Option<&str> {
+            value.map(|value| value.trim()).filter(|value| !value.is_empty())
+        }
+        let branch = recorded(workspace.branch_id.as_ref())
+            .or_else(|| recorded(session.agentharborfs_branch_id.as_ref()))
+            .unwrap_or(UNRECORDED);
+        let transport = recorded(workspace.transport.as_ref())
+            .map_or_else(|| format!("transport {UNRECORDED}"), str::to_string);
+        // Both values come from the session's record, which a remote host
+        // may have written: render them inert, as the `Host:` line does.
+        return Some(format!(
+            "{AGENTHARBORFS_PROVIDER} branch {} ({})",
+            crate::session_report::inert_text(branch),
+            crate::session_report::inert_text(&transport)
+        ));
+    }
+    workspace.bound_clone.as_ref().map(|clone| {
+        format!(
+            "{} clone {} at {}, bound over the workspace path",
+            workspace.snapshot_provider, clone.dataset, clone.clone_path,
+        )
+    })
+}
+
 /// The id `ah session list` prints for `id` when the listing holds `listed`:
 /// the shortest head of a UUID-shaped id, at least as long as the eight
 /// characters the WebUI shows (`specs/CLI/session.md` § "Session id
@@ -6900,11 +6992,8 @@ fn format_session_detail_with(
         "Workspace: {}\n",
         format_session_workspace(session)
     ));
-    if let Some(clone) = &session.workspace.bound_clone {
-        out.push_str(&format!(
-            "Isolated:  {} clone {} at {}, bound over the workspace path\n",
-            session.workspace.snapshot_provider, clone.dataset, clone.clone_path,
-        ));
+    if let Some(isolated) = format_session_isolation(session) {
+        out.push_str(&format!("Isolated:  {isolated}\n"));
     }
     if let Some(host) = &session.workspace.host {
         out.push_str(&format!(
@@ -7714,6 +7803,12 @@ pub(crate) mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                // The AgentHarborFS provider metadata, so the REST-leaf
+                // parity test below sees `branchId` and `transport` surface
+                // on the `Isolated:` line.
+                branch_id: Some("branch-42".to_string()),
+                continuous_snapshots: None,
+                transport: Some("fuse".to_string()),
                 snapshot_provider: "agentharborfs".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/var/ah/workspaces/demo".to_string(),
@@ -8663,6 +8758,123 @@ pub(crate) mod tests {
             !rendered.contains("(provider: in_place)"),
             "an unrecorded provider must not be shown as confirmed in-place: {rendered}"
         );
+    }
+
+    /// The `Isolated:` line `format_session_detail` renders, if any.
+    fn isolated_line(session: &Session) -> Option<String> {
+        format_session_detail(session)
+            .lines()
+            .find(|line| line.starts_with("Isolated:"))
+            .map(str::to_string)
+    }
+
+    /// An AgentHarborFS session names its branch and transport on its
+    /// `Isolated:` line, and nothing more, bound over the workspace path or
+    /// not (`specs/CLI/session.md`, operator 2026-12-04); a bound one never
+    /// reads as a clone with an empty dataset.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_names_the_agentharborfs_branch_and_transport() {
+        // A Linux kernel-transport (FUSE) branch bound over the source path:
+        // the bound clone records the branch directory and no dataset.
+        let branch_dir = "/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8";
+        let mut bound = sample_session();
+        bound.workspace.snapshot_provider = "agentharborfs".to_string();
+        bound.workspace.mount_path = "/home/op/repo".to_string();
+        bound.workspace.branch_id = Some("br-fuse-1".to_string());
+        bound.workspace.transport = Some("fuse".to_string());
+        bound.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: branch_dir.to_string(),
+            dataset: String::new(),
+        });
+        assert_eq!(
+            isolated_line(&bound).as_deref(),
+            Some("Isolated:  agentharborfs branch br-fuse-1 (fuse)"),
+        );
+        assert!(
+            !format_session_detail(&bound).contains(" clone "),
+            "an AgentHarborFS branch is not rendered as a clone"
+        );
+
+        // An interpose branch the agent runs in where it is: no bound clone,
+        // and the line still names the branch and transport.
+        let mut interpose = sample_session();
+        interpose.workspace.snapshot_provider = "agentharborfs".to_string();
+        interpose.workspace.mount_path = branch_dir.to_string();
+        interpose.workspace.branch_id = Some("br-ip-2".to_string());
+        interpose.workspace.transport = Some("interpose".to_string());
+        interpose.workspace.bound_clone = None;
+        assert_eq!(
+            isolated_line(&interpose).as_deref(),
+            Some("Isolated:  agentharborfs branch br-ip-2 (interpose)"),
+        );
+    }
+
+    /// A row that predates the branch id or transport renders each as
+    /// `unrecorded`, never an empty field and never the clone form; a
+    /// missing workspace branch id falls back to the session's
+    /// `agentharborfsBranchId`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_marks_an_unrecorded_agentharborfs_branch_or_transport() {
+        let mut old = sample_session();
+        old.workspace.snapshot_provider = "agentharborfs".to_string();
+        old.workspace.branch_id = None;
+        old.workspace.transport = None;
+        old.agentharborfs_branch_id = None;
+        old.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: "/run/user/1000/agentharborfs-x/branches/b".to_string(),
+            dataset: String::new(),
+        });
+        assert_eq!(
+            isolated_line(&old).as_deref(),
+            Some("Isolated:  agentharborfs branch unrecorded (transport unrecorded)"),
+        );
+
+        // Blank values are unrecorded too.
+        old.workspace.branch_id = Some("  ".to_string());
+        old.workspace.transport = Some(String::new());
+        old.workspace.bound_clone = None;
+        assert_eq!(
+            isolated_line(&old).as_deref(),
+            Some("Isolated:  agentharborfs branch unrecorded (transport unrecorded)"),
+        );
+
+        // The session's own branch id stands in for a workspace record
+        // without one; the recorded transport still shows.
+        old.agentharborfs_branch_id = Some("branch-42".to_string());
+        old.workspace.transport = Some("fskit".to_string());
+        assert_eq!(
+            isolated_line(&old).as_deref(),
+            Some("Isolated:  agentharborfs branch branch-42 (fskit)"),
+        );
+    }
+
+    /// ZFS and Btrfs keep the clone form of the `Isolated:` line exactly.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_keeps_the_zfs_and_btrfs_clone_line() {
+        for (provider, dataset) in [
+            ("zfs", "zfs_root/root/home-ah_branch_branch-2055a31f"),
+            ("btrfs", "/home/.ah-snapshots/branch-7"),
+        ] {
+            let mut session = sample_session();
+            session.workspace.snapshot_provider = provider.to_string();
+            session.workspace.mount_path = "/home/op/agent-harbor".to_string();
+            session.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+                clone_path: "/home/op/agent-harbor".to_string(),
+                dataset: dataset.to_string(),
+            });
+            assert_eq!(
+                isolated_line(&session),
+                Some(format!(
+                    "Isolated:  {provider} clone {dataset} at /home/op/agent-harbor, bound over \
+                     the workspace path"
+                )),
+            );
+            session.workspace.bound_clone = None;
+            assert_eq!(isolated_line(&session), None, "{provider} without a clone");
+        }
     }
 
     #[test]
@@ -9742,6 +9954,7 @@ mod approve_budget_tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -10364,6 +10577,7 @@ mod attach_version_sources_tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -10599,4 +10813,44 @@ async fn handle_session_popup(args: SessionPopupArgs) -> Result<()> {
 async fn handle_session_switch_account(args: SessionSwitchAccountArgs) -> Result<()> {
     let intent = ah_core::dashboard_wire::ViewerIntent::SwitchAccount { to: args.to };
     deliver_session_intent(&args.session_id, intent).await
+}
+
+#[cfg(test)]
+mod origin_busy_tests {
+    use super::*;
+
+    fn refusal(status: u16, body: &str) -> anyhow::Error {
+        anyhow::Error::new(ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".to_string(),
+                title: "Too Many Requests".to_string(),
+                status: Some(status),
+                detail: body.to_string(),
+                errors: Default::default(),
+            }),
+        })
+    }
+
+    /// G1 f4: the origin's `429 origin_busy` is recognized, with its retry
+    /// time, and only that refusal.
+    #[test]
+    fn an_origin_busy_refusal_is_told_apart_with_its_retry_time() {
+        let busy = refusal(
+            429,
+            r#"{"code":"origin_busy","retryAfterSeconds":5,"operationId":"op"}"#,
+        );
+        assert_eq!(origin_busy_retry_after(&busy), Some(5));
+        assert!(origin_busy_message("s1", 5).contains("not sent"));
+        assert_eq!(
+            origin_busy_retry_after(&refusal(429, r#"{"code":"rate_limited"}"#)),
+            None
+        );
+        assert_eq!(
+            origin_busy_retry_after(&refusal(503, r#"{"code":"origin_busy"}"#)),
+            None
+        );
+        assert_eq!(origin_busy_retry_after(&refusal(429, "not json")), None);
+        assert_eq!(EXIT_PROMPT_ORIGIN_BUSY, 75);
+    }
 }

@@ -545,6 +545,14 @@ pub struct TaskCreateArgs {
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
 
+    /// The task's completion criteria (`specs/Task-Completion-Criteria.md`):
+    /// a file holding the REST `completionCriteria` object, read as TOML when
+    /// its name ends in `.toml` and as JSON otherwise. Sent with the task to
+    /// the server, which evaluates it at every turn end and exit. Refused with
+    /// the local route, whose task manager does not evaluate criteria.
+    #[arg(long = "completion-criteria", value_name = "FILE")]
+    pub completion_criteria: Option<PathBuf>,
+
     /// When the Manager evaluates a waiting item: `elapsed` (the
     /// elapsed-time schedule), `cache-deadline` (shortly before the
     /// session's prompt cache expires, when that deadline is known) or
@@ -841,6 +849,7 @@ impl Default for TaskCreateArgs {
     fn default() -> Self {
         Self {
             branch: None,
+            completion_criteria: None,
             prompt: None,
             prompt_file: None,
             prompt_editor: PromptEditor::default(),
@@ -1165,6 +1174,14 @@ impl TaskCreateArgs {
                 Some(base_url) => TaskExecutionRoute::Server {
                     base_url: Some(base_url),
                 },
+                // A task with completion criteria runs on this machine's
+                // daemon, whose executor holds the agent's process and can
+                // evaluate them; the local route's agent belongs to a
+                // terminal pane no Agent Harbor process holds
+                // (Task-Completion-Criteria.md TCC-AREQ1).
+                None if self.completion_criteria.is_some() => {
+                    TaskExecutionRoute::Server { base_url: None }
+                }
                 None => TaskExecutionRoute::Local,
             },
         })
@@ -1261,6 +1278,29 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// The completion criteria `--completion-criteria` names, read and
+    /// validated (`specs/Task-Completion-Criteria.md` TCC-AREQ1, TCC-AREQ2).
+    /// `None` without the flag. The local route is refused rather than
+    /// ignored: its task manager does not evaluate criteria, so a task that
+    /// declared them would run as if it had not.
+    fn completion_criteria_for(
+        &self,
+        route: &TaskExecutionRoute,
+    ) -> Result<Option<ah_rest_api_contract::CompletionCriteria>> {
+        let Some(path) = self.completion_criteria.as_deref() else {
+            return Ok(None);
+        };
+        if matches!(route, TaskExecutionRoute::Local) {
+            anyhow::bail!(
+                "--completion-criteria cannot run with --execution local: the local route's agent \
+                 runs in a terminal pane that no Agent Harbor process holds, so nothing could stop \
+                 it and complete the task when the criteria are met. Without --execution local \
+                 the task runs on this machine's daemon, which evaluates them"
+            );
+        }
+        read_completion_criteria_file(path).map(Some)
+    }
+
     /// The fleet requirement this invocation expresses, if any.
     ///
     /// `None` when no executor was named, so a task with no placement
@@ -1354,6 +1394,7 @@ impl TaskCreateArgs {
             priority: Some(priority),
             origin_front_end: Some(crate::origin_front_end::from_environment()),
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -1386,6 +1427,11 @@ impl TaskCreateArgs {
             priority,
             auto_answer_timing,
         );
+        // A server request: the server evaluates the criteria (TCC-AREQ1).
+        request.completion_criteria = match self.completion_criteria.as_deref() {
+            Some(path) => Some(read_completion_criteria_file(path)?),
+            None => None,
+        };
         // `question_automation.mode` (written by `ah workspace init
         // --template zero-human-*`): under `oracle-consensus` no
         // clarifying question may wait in the human Inbox, so the mode
@@ -1621,6 +1667,7 @@ impl TaskCreateArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             priority: Some(detach_priority),
             description: None,
@@ -1752,6 +1799,9 @@ impl TaskCreateArgs {
             &resolved_config.provenance,
             &execution_route,
         )?;
+        // `--completion-criteria`: read and validated before any side effect,
+        // and refused where nothing would evaluate it.
+        self.completion_criteria_for(&execution_route)?;
 
         // Dry-run: print the resolved execution plan and exit before any mutations.
         if self.dry_run {
@@ -2202,6 +2252,7 @@ impl TaskCreateArgs {
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             };
 
@@ -4037,6 +4088,103 @@ impl TaskResumeArgs {
     }
 }
 
+/// Read a completion-criteria file (`--completion-criteria`,
+/// `specs/Task-Completion-Criteria.md` TCC-AREQ1): TOML when its name ends in
+/// `.toml`, JSON otherwise, with the REST field names, validated as the server
+/// validates it so a malformed criterion fails before anything is created.
+pub(crate) fn read_completion_criteria_file(
+    path: &Path,
+) -> Result<ah_rest_api_contract::CompletionCriteria> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read the completion criteria {}", path.display()))?;
+    let is_toml = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"));
+    let criteria: ah_rest_api_contract::CompletionCriteria = if is_toml {
+        toml::from_str(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not a completion criteria TOML file: {error}",
+                path.display()
+            )
+        })?
+    } else {
+        serde_json::from_str(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not a completion criteria JSON file: {error}",
+                path.display()
+            )
+        })?
+    };
+    criteria
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+    Ok(criteria)
+}
+
+#[cfg(test)]
+mod completion_criteria_flag_tests {
+    use super::*;
+
+    /// TCC-AREQ1: the flag's file is read as JSON or, by its extension, as
+    /// TOML with the REST field names; a malformed one is refused before
+    /// anything is created, and the local route refuses the flag.
+    #[test]
+    fn test_tcc_the_criteria_file_is_read_validated_and_needs_the_server_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let json = dir.path().join("criteria.json");
+        std::fs::write(
+            &json,
+            r#"{"requiredPaths":["report.md"],"validator":{"argv":["true"]},"maxAttempts":2}"#,
+        )
+        .expect("write json");
+        let toml_file = dir.path().join("criteria.toml");
+        std::fs::write(
+            &toml_file,
+            "requiredPaths = [\"report.md\"]\nmaxAttempts = 2\n\n[validator]\nargv = [\"true\"]\n",
+        )
+        .expect("write toml");
+        let from_json = read_completion_criteria_file(&json).expect("valid JSON criteria");
+        let from_toml = read_completion_criteria_file(&toml_file).expect("valid TOML criteria");
+        assert_eq!(from_json, from_toml);
+        assert_eq!(from_json.effective_max_attempts(), 2);
+
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, r#"{"requiredPaths":["../outside"]}"#).expect("write bad");
+        let error = read_completion_criteria_file(&bad)
+            .expect_err("a path that leaves the workspace")
+            .to_string();
+        assert!(
+            error.contains("completionCriteria.requiredPaths[0]"),
+            "{error}"
+        );
+
+        let args = TaskCreateArgs {
+            completion_criteria: Some(json),
+            ..TaskCreateArgs::default()
+        };
+        let refused = args
+            .completion_criteria_for(&TaskExecutionRoute::Local)
+            .expect_err("the local route does not evaluate criteria");
+        assert!(
+            refused.to_string().contains("--execution local"),
+            "{refused}"
+        );
+        // With no route asked for and no server named, criteria pick this
+        // machine's daemon rather than the local route.
+        let route = args.resolve_execution_route(&serde_json::json!({})).expect("route");
+        assert!(
+            matches!(route, TaskExecutionRoute::Server { base_url: None }),
+            "{route:?}"
+        );
+        assert!(
+            args.completion_criteria_for(&TaskExecutionRoute::Server { base_url: None })
+                .expect("server route")
+                .is_some()
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::items_after_test_module)]
 mod tests {
@@ -4961,6 +5109,7 @@ fi
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         }
     }
 
@@ -6851,6 +7000,7 @@ Ensure MFA is enforced
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         };
 
         // This should not panic - the tilde expansion should work
@@ -7009,6 +7159,7 @@ Ensure MFA is enforced
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         };
 
         // Verify the absolute path doesn't need expansion

@@ -8,6 +8,7 @@ tools:
 - list_directory
 - activate_skill
 - invoke_agent
+- write_todos
 - web_fetch
 - google_web_search
 model: model-of-the-tier

@@ -148,15 +148,31 @@ pub struct ConsumedExtensions {
 
 /// Load the merged configuration document a session resolves — its `extras`
 /// subtree is the EX11 key model (`extensions.<name>.enabled` / `.disabled` /
-/// `.options`) the EX12 resolver reads. Only the database layers feed it: the
-/// organization's, and the session's team and workspace layers when it has
-/// them ([`crate::config::DbLayerSelectors::for_session`]), so an Extension a DB
+/// `.options`) the EX12 resolver reads.
+///
+/// A task this server launches resolves its own configuration
+/// ([`crate::task_config::resolve_task_configuration`] over `task`, its
+/// inputs): the host files, its workspace's selected workspace file, its
+/// repository's files and the database layers its scope selects — the same
+/// resolution its launcher makes (`specs/Configuration.md` § "Per-task
+/// resolution"). A caller with no task (a request that names no workspace)
+/// passes `None` and gets the database layers alone: the organization's, and
+/// the session's team and workspace layers when it has them
+/// ([`crate::config::DbLayerSelectors::for_session`]), so an Extension a DB
 /// workspace value enables reaches that workspace's sessions and no other's.
 async fn merged_config_for_session(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
+    task: Option<&crate::task_config::TaskConfigInputs>,
     builtin_defaults: Option<config_core::InjectedLayer>,
 ) -> Result<config_core::Resolved> {
+    if let Some(task) = task {
+        return crate::task_config::resolve_task_configuration_blocking(
+            task.clone(),
+            builtin_defaults.into_iter().collect(),
+        )
+        .await;
+    }
     let selectors = crate::config::DbLayerSelectors::for_session(scope);
     crate::config::resolve_database_configuration_with(
         db,
@@ -351,9 +367,11 @@ fn translate_and_materialize(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         delivery,
     )?;
-    // Operator decision B: a write-gated call is held only for a session the
-    // daemon knows (the task's own session, which this path always has).
-    ah_extensions::gateway_launch::require_session_for_write_gated(
+    // Decision B, widened by Department SaaS Connectors § "Every connector
+    // call has a session": every connector runs only for a session, here the
+    // task's own (the executor always passes it). A launch without one, which
+    // only `consume_task_extras` makes, is refused for any connector.
+    ah_extensions::gateway_launch::require_session_for_connectors(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         session_id,
     )?;
@@ -548,12 +566,39 @@ pub async fn refuse_unlaunchable_connector_set(
     grant: ah_config_types::session_trust::ThirdPartyGrantPresence,
     route: ServerLaunchRoute,
 ) -> Result<()> {
+    refuse_unlaunchable_task_connector_set(
+        db,
+        scope,
+        None,
+        request,
+        store,
+        entitlement,
+        grant,
+        route,
+    )
+    .await
+}
+
+/// [`refuse_unlaunchable_connector_set`] over the configuration of the task
+/// whose inputs are `task` ([`merged_config_for_session`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refuse_unlaunchable_task_connector_set(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+    task: Option<&crate::task_config::TaskConfigInputs>,
+    request: &ExtensionsRequest,
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+    grant: ah_config_types::session_trust::ThirdPartyGrantPresence,
+    route: ServerLaunchRoute,
+) -> Result<()> {
     let Ok(ResolvedSessionSet {
         enablement: Some(enablement),
         ..
     }) = resolve_session_set(
         db,
         scope,
+        task,
         request,
         store,
         store.default_enablement_layer(),
@@ -704,6 +749,11 @@ where
 /// no-op that touches no workspace. **Fails closed** on a missing / unresolvable
 /// Extension. A disabled `affects_sessions = true` Extension is excluded by the resolver
 /// (EX16 fail-safe) and nothing is materialized for it.
+///
+/// This seam consumes without a session, so a set with a connector is
+/// refused (Department SaaS Connectors § "Every connector call has a
+/// session"); the executor consumes through
+/// [`consume_task_extras_with_builtins`] with the task's session.
 #[allow(clippy::too_many_arguments)]
 pub async fn consume_task_extras(
     db: &Database,
@@ -719,6 +769,7 @@ pub async fn consume_task_extras(
     consume_task_extras_in(
         db,
         scope,
+        None,
         request,
         store,
         None,
@@ -751,9 +802,43 @@ pub async fn consume_task_extras_with_builtins(
     // holds (`--session`).
     session_id: Option<&str>,
 ) -> Result<Option<ConsumedExtensions>> {
+    consume_task_extras_for_task(
+        db,
+        scope,
+        None,
+        request,
+        store,
+        agent,
+        version,
+        workspace_root,
+        entitlement,
+        secret_ref_resolver,
+        session_id,
+    )
+    .await
+}
+
+/// [`consume_task_extras_with_builtins`] over the configuration of the task
+/// whose inputs are `task` ([`merged_config_for_session`]): what the executor
+/// consumes a task it launches with.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn consume_task_extras_for_task(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+    task: Option<&crate::task_config::TaskConfigInputs>,
+    request: &ExtensionsRequest,
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
+    agent: AgentSoftware,
+    version: &str,
+    workspace_root: &Path,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+    secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+    session_id: Option<&str>,
+) -> Result<Option<ConsumedExtensions>> {
     consume_task_extras_in(
         db,
         scope,
+        task,
         request,
         store,
         store.default_enablement_layer(),
@@ -788,12 +873,13 @@ pub(crate) struct ResolvedSessionSet {
 async fn resolve_session_set(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
+    task: Option<&crate::task_config::TaskConfigInputs>,
     request: &ExtensionsRequest,
     store: &(dyn ExtensionStore + Sync),
     builtin_defaults: Option<config_core::InjectedLayer>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> Result<ResolvedSessionSet> {
-    let resolved = merged_config_for_session(db, scope, builtin_defaults).await?;
+    let resolved = merged_config_for_session(db, scope, task, builtin_defaults).await?;
     let merged = resolved.json;
     let provenance = resolved.provenance;
     let org_id = scope.org_id.as_str();
@@ -931,6 +1017,7 @@ pub(crate) struct PromptTaskSet {
 pub(crate) async fn resolve_prompt_task_set(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
+    task: Option<&crate::task_config::TaskConfigInputs>,
     request: Option<&ExtensionsRequest>,
     store: &ah_extensions::builtin::InstalledWithBuiltins,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
@@ -940,6 +1027,7 @@ pub(crate) async fn resolve_prompt_task_set(
     let set = resolve_session_set(
         db,
         scope,
+        task,
         request,
         store,
         store.default_enablement_layer(),
@@ -964,6 +1052,9 @@ pub(crate) async fn resolve_prompt_task_set(
 async fn consume_task_extras_in(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
+    // The task's configuration inputs, when the caller launches a task
+    // ([`merged_config_for_session`]).
+    task: Option<&crate::task_config::TaskConfigInputs>,
     request: &ExtensionsRequest,
     // `Sync` so the store may be held across the merged-config await when this runs
     // inside the executor's spawned (Send) task future.
@@ -988,7 +1079,16 @@ async fn consume_task_extras_in(
 ) -> Result<Option<ConsumedExtensions>> {
     let ResolvedSessionSet {
         merged, enablement, ..
-    } = resolve_session_set(db, scope, request, store, builtin_defaults, entitlement).await?;
+    } = resolve_session_set(
+        db,
+        scope,
+        task,
+        request,
+        store,
+        builtin_defaults,
+        entitlement,
+    )
+    .await?;
     let Some(enablement) = enablement else {
         return Ok(None);
     };

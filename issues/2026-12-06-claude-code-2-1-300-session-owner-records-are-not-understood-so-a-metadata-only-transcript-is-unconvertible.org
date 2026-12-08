@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (needs a decision on the converter version)
+  :status: resolved 2026-12-06
   :recorded: 2026-12-06
   :observed_in: m4's FSA8 dry run and audit, 2026-12-05 (=ah= 0.6.21); code at agent-harbor =agents= a2baab89449b
   :area: Claude Code record vocabulary (=ah_agents::session_watchers::claude_code::CLAUDE_RECORD_TYPES=), the import's converter version ([[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "=converter_version=")
@@ -57,3 +57,20 @@
   fleet-wide re-import is a decision for the operator: either raise the
   version and re-import, or decide that a raw record's =reason= is not part
   of what the version tracks and record that in §3 "=converter_version=".
+
+* Resolution
+
+  The operator, Zahary Karadjov, chose on 2026-12-06 (relayed by fsa-mgr)
+  to add the type without raising the version. Fleet-Session-Archive.md §3
+  "=converter_version=" now says when the version is raised and that the
+  reason stored with a record carried raw is diagnostic and not covered by
+  it, so learning a type the converter still carries raw changes no
+  version and re-uploads nothing (approved by ZK, 2026-12-06).
+  =session-owner= is in =CLAUDE_RECORD_TYPES= and in
+  =CLAUDE_IGNORED_RECORD_TYPES= as session metadata; the metadata-only
+  transcript is excluded as =empty=. Tests:
+  =session_owner_records_are_session_metadata= (ah-agents) and
+  =a_session_with_nothing_to_import_is_excluded_as_empty=
+  (=session_import_upload=, now with a =session-owner= record).
+  =isolation-latch= and the =skill_mention= attachment stay carried raw as
+  unknown; they make no session unconvertible on the fleet so far.

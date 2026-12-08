@@ -60,7 +60,7 @@
 //! - The **prevented-halts leg** replays the *recorded* session events through
 //!   the real `ah_analytics` M0 processor with the real `PreventedHaltsDerivation`
 //!   (SA M1) registered, and asserts EXACTLY ONE prevented halt is counted
-//!   (`kind = manager_resume`, deduped by `(session_id, resume_seq)`).
+//!   (leaf `manager.continue`, deduped by `(session_id, resume_seq)`).
 //!
 //! The Manager composes the answer on the user's behalf, which is precisely what
 //! an `answeredBy: manager` `agentQuestion` means (Manager-Agent.md): the M2 cell
@@ -96,7 +96,7 @@ use acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary;
 use anyhow::{Context, Result};
 use tracing::info;
 
-use ah_analytics::prevented_halts::kind;
+use ah_analytics::prevented_halts::leaf;
 use ah_analytics::{
     AnalyticsStore, Metric, MetricProcessor, PreventedHaltsDerivation, Scope, SessionContext,
 };
@@ -283,6 +283,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -315,9 +316,9 @@ async fn set_status(store: &DatabaseSessionStore, session_id: &str, status: Sess
     store.update_session(session_id, &internal).await.unwrap();
 }
 
-/// Count the deduped prevented halts of one kind recorded for `session_id` by
+/// Count the deduped prevented halts in one leaf recorded for `session_id` by
 /// replaying the recorded event stream through the real analytics processor.
-fn count_prevented_halts(events: &[SessionEvent], session_id: &str, source_kind: &str) -> u64 {
+fn count_prevented_halts(events: &[SessionEvent], session_id: &str, leaf_key: &str) -> u64 {
     let mut processor = MetricProcessor::empty();
     processor.register(Box::new(PreventedHaltsDerivation::new()));
     let ctx = SessionContext::new(session_id);
@@ -326,7 +327,7 @@ fn count_prevented_halts(events: &[SessionEvent], session_id: &str, source_kind:
     store.counter(
         &Scope::Session(session_id.to_string()),
         &Metric::PreventedHalt,
-        &format!("kind={source_kind}"),
+        &ah_analytics::prevented_halts::leaf::counter_bucket(leaf_key),
     )
 }
 
@@ -492,11 +493,11 @@ async fn run_manager_leg(liveness: SessionStatus) -> Result<()> {
     );
 
     // Assertion: the prevented-halts processor counts EXACTLY ONE prevented halt
-    // (kind = manager_resume) over the recorded events.
-    let manager_count = count_prevented_halts(&events, &session_id, kind::MANAGER_RESUME);
+    // (leaf manager.continue) over the recorded events.
+    let manager_count = count_prevented_halts(&events, &session_id, leaf::MANAGER_CONTINUE);
     anyhow::ensure!(
         manager_count == 1,
-        "prevented-halts processor counts exactly one manager_resume, got {manager_count}"
+        "prevented-halts processor counts exactly one manager.continue, got {manager_count}"
     );
     let total = total_prevented_halts(&events, &session_id);
     anyhow::ensure!(

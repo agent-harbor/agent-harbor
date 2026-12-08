@@ -142,6 +142,7 @@ impl PassthroughRecorderTestHarness {
             handoff_hosts: Default::default(),
             onboarding: None,
             sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
             session_exporters: Default::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -422,6 +423,7 @@ impl PassthroughRecorderTestHarness {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         let session_ids =

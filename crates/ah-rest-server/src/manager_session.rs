@@ -387,8 +387,12 @@ pub(crate) async fn turn_from(
                     return Ok(Turn::Asked(kind));
                 }
                 // Asking for feedback, or for an AREQ's approval, while it
-                // works.
-                ah_inbox::InboxItemKind::AsyncFeedback | ah_inbox::InboxItemKind::AreqApproval => {}
+                // works; a call's verdict listed on it asks nothing of it, and
+                // a note is no session's.
+                ah_inbox::InboxItemKind::AsyncFeedback
+                | ah_inbox::InboxItemKind::AreqApproval
+                | ah_inbox::InboxItemKind::CallVerdict
+                | ah_inbox::InboxItemKind::UnreviewedNote => {}
             }
         }
         let stored = host.status(session).await.ok().flatten();

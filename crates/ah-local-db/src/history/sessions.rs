@@ -28,6 +28,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::Row as _;
 
+use crate::chat_history::{self, status, sync};
 use crate::chat_history::{
     AccountSyncSummary, AccountThrottleRow, BackfillCursor, BackfillOutcomeRecord,
     BackfillProfileStatus, BackfillSweepState, BundleEntry, BundleError, BundleExportFilter,
@@ -234,21 +235,111 @@ pub struct SearchIndexSummary {
 /// The sync state of a chat-session store
 /// ([`ChatSessionStore::sync_state`]): the operations of
 /// [`EncryptedChatHistoryStore`] that read and write only the sync-state
-/// tables of `daemon.sqlite`, never a session record, so they are the same
-/// whichever store keeps the records.
+/// tables, never a session record, so they are the same whichever store
+/// keeps the records.
+///
+/// The tables are `daemon.sqlite`'s for the SDS8 and SDS3 stores, and the
+/// PostgreSQL database's for a single-owner hub's content store (HSS6;
+/// `specs/Encrypted-Chat-History-Database.md`, "A single-owner hub on
+/// PostgreSQL serves them"). Both run the same statements
+/// (`crate::chat_history::sync::state_sql`); on PostgreSQL each operation is
+/// one transaction signed for the store's tenant and member
+/// ([`crate::Database::begin_tenant_member_tx`], FSA12).
 #[derive(Clone, Copy)]
-pub struct ChatSyncState<'a>(&'a EncryptedChatHistoryStore);
+pub struct ChatSyncState<'a>(SyncStateOf<'a>);
 
+/// Where a [`ChatSyncState`]'s tables are.
+#[derive(Clone, Copy)]
+enum SyncStateOf<'a> {
+    /// `daemon.sqlite`, through the SDS8 store, whose keys seal the listing
+    /// envelopes.
+    Sealed(&'a EncryptedChatHistoryStore),
+    /// A single-owner hub's PostgreSQL database, where nothing is sealed.
+    Signed(SignedSyncState<'a>),
+}
+
+/// The sync state of one tenant and member in a PostgreSQL database
+/// ([`ChatSyncState::signed`]).
+#[derive(Clone, Copy)]
+pub(crate) struct SignedSyncState<'a> {
+    db: &'a crate::Database,
+    scope: &'a HistoryScope,
+}
+
+impl<'a> SignedSyncState<'a> {
+    /// The sync state of `scope` in the PostgreSQL database `db`.
+    pub(crate) fn new(db: &'a crate::Database, scope: &'a HistoryScope) -> Self {
+        Self { db, scope }
+    }
+
+    /// A transaction signed for the tenant and the member, holding the
+    /// member's sync-state lock (`lock_member_sync_state`).
+    pub(crate) async fn begin(&self) -> ChatHistoryResult<sqlx::Transaction<'a, sqlx::Any>> {
+        let mut tx = self
+            .db
+            .begin_tenant_member_tx(self.scope.org_id(), self.scope.owner_user_id())
+            .await
+            .map_err(super::pg_store::tx_error)?;
+        lock_member_sync_state(&mut tx, self.scope).await?;
+        Ok(tx)
+    }
+}
+
+/// Take the member's sync-state lock for the rest of the transaction `conn`
+/// (PostgreSQL: a transaction-scoped advisory lock keyed by the tenant and
+/// the member, <https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS>).
+///
+/// SQLite runs every sync-state write under `BEGIN IMMEDIATE`, so a listing
+/// page and a read never interleave; PostgreSQL's default isolation would
+/// let them (two writers could both find no sync row and both insert one).
+/// The lock gives the member's sync-state transactions the same order. It
+/// names only the member's own state, so members never wait for each other.
+pub(crate) async fn lock_member_sync_state(
+    conn: &mut sqlx::AnyConnection,
+    scope: &HistoryScope,
+) -> ChatHistoryResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "ah-chat-sync-state\u{1f}{}\u{1f}{}",
+            scope.org_id(),
+            scope.owner_user_id()
+        ))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Commit `tx` when `result` is `Ok`; roll it back (by dropping it)
+/// otherwise.
+async fn finish_signed<T>(
+    tx: sqlx::Transaction<'_, sqlx::Any>,
+    result: ChatHistoryResult<T>,
+) -> ChatHistoryResult<T> {
+    let value = result?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+/// Each operation of [`ChatSyncState`]: the SDS8 store's method of the same
+/// name, or its statements (the `=` function, which that method runs too)
+/// in a signed transaction.
 macro_rules! sync_state_delegate {
     ($(
         $(#[$doc:meta])*
-        fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty;
+        fn $name:ident(&self $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty = $statements:path;
     )*) => {
         impl ChatSyncState<'_> {
             $(
                 $(#[$doc])*
                 pub async fn $name(&self $(, $arg: $ty)*) -> $ret {
-                    self.0.$name($($arg),*).await
+                    match self.0 {
+                        SyncStateOf::Sealed(store) => store.$name($($arg),*).await,
+                        SyncStateOf::Signed(state) => {
+                            let mut tx = state.begin().await?;
+                            let result = $statements(&mut tx, state.scope $(, $arg)*).await;
+                            finish_signed(tx, result).await
+                        }
+                    }
                 }
             )*
         }
@@ -258,81 +349,131 @@ macro_rules! sync_state_delegate {
 sync_state_delegate! {
     /// [`EncryptedChatHistoryStore::get_sync_account_state`].
     fn get_sync_account_state(&self, provider: &str, account_key: &str, account_context: &str)
-        -> ChatHistoryResult<Option<SyncAccountState>>;
+        -> ChatHistoryResult<Option<SyncAccountState>> = sync::get_sync_account_state_in;
     /// [`EncryptedChatHistoryStore::list_sync_account_states`].
-    fn list_sync_account_states(&self) -> ChatHistoryResult<Vec<SyncAccountState>>;
+    fn list_sync_account_states(&self) -> ChatHistoryResult<Vec<SyncAccountState>>
+        = sync::list_sync_account_states_in;
     /// [`EncryptedChatHistoryStore::record_sync_listing_started`].
     fn record_sync_listing_started(&self, provider: &str, account_key: &str,
-        account_context: &str, started_at: DateTime<Utc>) -> ChatHistoryResult<()>;
+        account_context: &str, started_at: DateTime<Utc>) -> ChatHistoryResult<()>
+        = sync::record_sync_listing_started_in;
     /// [`EncryptedChatHistoryStore::record_sync_listing_untrusted`].
     fn record_sync_listing_untrusted(&self, provider: &str, account_key: &str,
-        account_context: &str) -> ChatHistoryResult<()>;
+        account_context: &str) -> ChatHistoryResult<()> = sync::record_sync_listing_untrusted_in;
     /// [`EncryptedChatHistoryStore::record_sync_watermark`].
     fn record_sync_watermark(&self, provider: &str, account_key: &str, account_context: &str,
-        archived: bool, watermark: &str) -> ChatHistoryResult<()>;
+        archived: bool, watermark: &str) -> ChatHistoryResult<()> = sync::record_sync_watermark_in;
     /// [`EncryptedChatHistoryStore::record_complete_listing`].
     fn record_complete_listing(&self, listing: &CompleteListing<'_>)
-        -> ChatHistoryResult<GoneOutcome>;
+        -> ChatHistoryResult<GoneOutcome> = sync::complete_listing_in;
     /// [`EncryptedChatHistoryStore::sync_fetch_queue`].
     fn sync_fetch_queue(&self, provider: &str, account_key: &str, profile_name: &str,
-        options: &SyncQueueOptions) -> ChatHistoryResult<Vec<SyncQueueItem>>;
+        options: &SyncQueueOptions) -> ChatHistoryResult<Vec<SyncQueueItem>>
+        = sync::sync_fetch_queue_in;
     /// [`EncryptedChatHistoryStore::record_sync_empty`].
     fn record_sync_empty(&self, provider: &str, account_key: &str, conversation_id: &str,
         pre_read_remote_updated_at: Option<&str>, read_at: DateTime<Utc>)
-        -> ChatHistoryResult<()>;
+        -> ChatHistoryResult<()> = sync::record_sync_empty_in;
     /// [`EncryptedChatHistoryStore::record_sync_failure`].
     fn record_sync_failure(&self, provider: &str, account_key: &str, conversation_id: &str,
-        failure: &SyncReadFailure, now: DateTime<Utc>) -> ChatHistoryResult<()>;
+        failure: &SyncReadFailure, now: DateTime<Utc>) -> ChatHistoryResult<()>
+        = sync::record_failure_in;
     /// [`EncryptedChatHistoryStore::get_account_throttle`].
     fn get_account_throttle(&self, provider: &str, account_key: &str)
-        -> ChatHistoryResult<BackfillSweepState>;
+        -> ChatHistoryResult<BackfillSweepState> = sync::get_account_throttle_in;
     /// [`EncryptedChatHistoryStore::record_account_throttle`].
     fn record_account_throttle(&self, provider: &str, account_key: &str,
-        state: &BackfillSweepState, now: DateTime<Utc>) -> ChatHistoryResult<()>;
+        state: &BackfillSweepState, now: DateTime<Utc>) -> ChatHistoryResult<()>
+        = sync::record_account_throttle_in;
     /// [`EncryptedChatHistoryStore::sync_status`].
-    fn sync_status(&self) -> ChatHistoryResult<Vec<SyncStatusBlock>>;
-    /// [`EncryptedChatHistoryStore::sync_envelope_title`].
-    fn sync_envelope_title(&self, provider: &str, account_key: &str, conversation_id: &str)
-        -> ChatHistoryResult<Option<String>>;
+    fn sync_status(&self) -> ChatHistoryResult<Vec<SyncStatusBlock>> = sync::sync_status_in;
     /// [`EncryptedChatHistoryStore::get_chat_account`].
     fn get_chat_account(&self, provider: &str, account_key: &str)
-        -> ChatHistoryResult<Option<ChatAccountRow>>;
+        -> ChatHistoryResult<Option<ChatAccountRow>> = status::get_chat_account_in;
     /// [`EncryptedChatHistoryStore::list_chat_accounts`].
-    fn list_chat_accounts(&self) -> ChatHistoryResult<Vec<ChatAccountRow>>;
+    fn list_chat_accounts(&self) -> ChatHistoryResult<Vec<ChatAccountRow>>
+        = status::list_chat_accounts_in;
     /// [`EncryptedChatHistoryStore::account_sync_summaries`].
-    fn account_sync_summaries(&self) -> ChatHistoryResult<Vec<AccountSyncSummary>>;
+    fn account_sync_summaries(&self) -> ChatHistoryResult<Vec<AccountSyncSummary>>
+        = status::account_sync_summaries_in;
     /// [`EncryptedChatHistoryStore::list_account_throttles`].
-    fn list_account_throttles(&self) -> ChatHistoryResult<Vec<AccountThrottleRow>>;
+    fn list_account_throttles(&self) -> ChatHistoryResult<Vec<AccountThrottleRow>>
+        = status::list_account_throttles_in;
     /// [`EncryptedChatHistoryStore::record_backfill_sweep_report`].
     fn record_backfill_sweep_report(&self, provider: &str, profile_name: &str,
-        record: &BackfillOutcomeRecord) -> ChatHistoryResult<()>;
+        record: &BackfillOutcomeRecord) -> ChatHistoryResult<()>
+        = status::record_backfill_sweep_report_in;
     /// [`EncryptedChatHistoryStore::backfill_last_account_key`].
     fn backfill_last_account_key(&self, provider: &str, profile_name: &str)
-        -> ChatHistoryResult<Option<String>>;
+        -> ChatHistoryResult<Option<String>> = status::backfill_last_account_key_in;
     /// [`EncryptedChatHistoryStore::list_backfill_profile_statuses`].
-    fn list_backfill_profile_statuses(&self) -> ChatHistoryResult<Vec<BackfillProfileStatus>>;
+    fn list_backfill_profile_statuses(&self) -> ChatHistoryResult<Vec<BackfillProfileStatus>>
+        = status::list_backfill_profile_statuses_in;
     /// [`EncryptedChatHistoryStore::get_backfill_sweep_state`].
     fn get_backfill_sweep_state(&self, provider: &str, profile_name: &str)
-        -> ChatHistoryResult<BackfillSweepState>;
+        -> ChatHistoryResult<BackfillSweepState> = chat_history::get_backfill_sweep_state_in;
     /// [`EncryptedChatHistoryStore::record_backfill_sweep_outcome`].
     fn record_backfill_sweep_outcome(&self, provider: &str, profile_name: &str,
-        state: &BackfillSweepState) -> ChatHistoryResult<()>;
+        state: &BackfillSweepState) -> ChatHistoryResult<()>
+        = chat_history::record_backfill_sweep_outcome_in;
     /// [`EncryptedChatHistoryStore::get_backfill_cursor`].
     fn get_backfill_cursor(&self, provider: &str, profile_name: &str)
-        -> ChatHistoryResult<Option<BackfillCursor>>;
+        -> ChatHistoryResult<Option<BackfillCursor>> = chat_history::get_backfill_cursor_in;
     /// [`EncryptedChatHistoryStore::list_backfill_cursors`].
-    fn list_backfill_cursors(&self) -> ChatHistoryResult<Vec<BackfillCursor>>;
+    fn list_backfill_cursors(&self) -> ChatHistoryResult<Vec<BackfillCursor>>
+        = chat_history::list_backfill_cursors_in;
 }
 
 impl<'a> ChatSyncState<'a> {
     /// The sync state of `store`.
     pub(crate) fn of(store: &'a EncryptedChatHistoryStore) -> Self {
-        Self(store)
+        Self(SyncStateOf::Sealed(store))
+    }
+
+    /// The sync state of `scope` in the PostgreSQL database `db` (a
+    /// single-owner hub's content store; HSS6).
+    pub(crate) fn signed(db: &'a crate::Database, scope: &'a HistoryScope) -> Self {
+        Self(SyncStateOf::Signed(SignedSyncState::new(db, scope)))
     }
 
     /// The tenant and member the sync state's statements name (FSA12).
     pub fn scope(&self) -> &HistoryScope {
-        self.0.scope()
+        match self.0 {
+            SyncStateOf::Sealed(store) => store.scope(),
+            SyncStateOf::Signed(state) => state.scope,
+        }
+    }
+
+    /// [`EncryptedChatHistoryStore::sync_envelope_title`]: over PostgreSQL
+    /// the envelope is an unsealed `AHZ1` frame
+    /// (`crate::chat_history::sync::frame_envelope`).
+    pub async fn sync_envelope_title(
+        &self,
+        provider: &str,
+        account_key: &str,
+        conversation_id: &str,
+    ) -> ChatHistoryResult<Option<String>> {
+        match self.0 {
+            SyncStateOf::Sealed(store) => {
+                store.sync_envelope_title(provider, account_key, conversation_id).await
+            }
+            SyncStateOf::Signed(state) => {
+                let mut tx = state.begin().await?;
+                let result = sync::envelope_blob_in(
+                    &mut tx,
+                    state.scope,
+                    provider,
+                    account_key,
+                    conversation_id,
+                )
+                .await;
+                let blob = finish_signed(tx, result).await?;
+                blob.as_deref()
+                    .map(sync::framed_envelope_title)
+                    .transpose()
+                    .map(Option::flatten)
+            }
+        }
     }
 }
 

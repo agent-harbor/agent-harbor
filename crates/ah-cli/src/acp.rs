@@ -876,6 +876,9 @@ mod tests {
                 resources: None,
             },
             workspace: ah_rest_api_contract::WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: None,
+                transport: None,
                 snapshot_provider: "mock".into(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/workspace".into(),
@@ -994,6 +997,7 @@ mod tests {
                 accepted: true,
                 operation_id: request.operation_id.clone(),
                 delivery_state: Some("delivered".to_string()),
+                prompt_status: None,
                 stop_reason: None,
                 stop_detail: None,
                 limit_chars: None,
@@ -1001,6 +1005,7 @@ mod tests {
                 current_chars: Some(request.prompt.len()),
                 over_limit_by: None,
                 remaining_chars: None,
+                origin_queued: false,
             })
         }
 
@@ -1988,6 +1993,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 

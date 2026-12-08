@@ -18,7 +18,7 @@ last_updated: 2026-10-22
 > round H1 Spec Changes await approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
 > Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section, and the
-> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ☐ M8. Milestones M0–M8 in
+> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval). Milestones M0–M10 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -490,7 +490,17 @@ role, team_id, org_id)`:
      The task's own ceiling, the `budget` of
      [Task-Orchestration-SDK.md §"Spend budget"](Task-Orchestration-SDK.md#spend-budget),
      is one of the applicable scopes, with the task's spend in that
-     ceiling's unit.
+     ceiling's unit. It is a cap on the task's `campaign` row in its
+     `per_campaign` window, the row that every settled turn of the task's
+     sessions updates, so a refusal by it names `campaign` and
+     `per_campaign`. It trips once that spend reaches `total`: its hard
+     threshold is 100%, a token ceiling is the smallest whole number of
+     tokens at or above `total`, and a USD ceiling is `total` in
+     microdollars, rounded as an authored USD cap is (§ "Layered Precedence
+     and Monotonic Tightening", "Normalisation"). It warns at the
+     organization's `soft_warn_percent`. When the policy also caps the
+     task's `per_campaign` window, both caps apply, and a refused turn's
+     breaker signal carries the thresholds of the cap that refused it.
    - The check and the insert of the admitted turn's pending entry are one
      transaction, under the organization's admission lock of Boundary 2, so a
      turn admitted on one process or server is counted by every check that
@@ -605,7 +615,7 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
    admission is serialized per organization the way task admission is serialized
    per task ([Task-Orchestration-SDK.md § Spend budget](Task-Orchestration-SDK.md#spend-budget)),
    under the organization's admission lock, taken after the task's when both
-   apply, in the transaction that records the admission, so no server process
+   apply and held until the admission is recorded, so no server process
    over-admits.
 
    **A Manager turn.** The server's evaluation scheduler admits every Manager turn
@@ -779,10 +789,11 @@ gate of its own.
    the next epoch gets a row of its own. Within an epoch spend only grows, so a
    `tripped` window returns to `armed` only when its ceiling is raised. A later
    trip of that epoch is a new transition. The breaker is measured when work is
-   dispatched into the workspace, so a trip is recorded at the first dispatch
-   after the ledger reaches the ceiling, not when the turn that reached it
-   settles. This row is the state that the Org-Chart view (M8) and the trip
-   escalation (M7) read.
+   dispatched into the workspace and when its org chart is read (item 12), so a
+   trip is recorded at the first dispatch or chart read after the ledger
+   reaches the ceiling, not when the turn that reached it settles. The trip
+   escalation (M7) reads this row; the Org-Chart view draws its own
+   measurement, which records the same row (item 12).
 8. **Resumption.** A tripped breaker admits work again when its window rolls
    over (the next epoch starts at zero spend), or when a top-up of its `org`
    window raises the ceiling in force above the spend (item 4).
@@ -1065,6 +1076,55 @@ gate of its own.
       WebUI's approval path on the single-user daemon (M5-6). The trip's card
       in the WebUI is built once both are decided; until then the page names
       the CLI command and the route.
+
+12. **The spend on the org chart (M8).** _Pending the operator's review (M8
+    Spec Changes)._ `GET /api/v1/workspaces/{id}/org-chart` reads the spend
+    from the ledger through the dispatch gate's own measurement
+    (`workspace_breaker::measure`), so the chart, the gate and the recorded
+    state (item 7) cannot disagree:
+    - _The breaker._ The chart's `circuitBreaker` is the measured breaker:
+      `armed` or `tripped`, the ceilings in force (configured plus the
+      window's top-ups, item 4) and, per window, `spentUsd`, `remainingUsd`,
+      `usedPercent` and `exhausted` from the `org` scope's rollups (item 3).
+      A ledger that holds nothing is a zero-spend reading, so a configured
+      breaker reads `armed`, not `unobserved`. Reading the chart is a
+      measurement: it records a transition of `workspace_breaker_states` and
+      pages a recorded trip that has no page, exactly as a dispatch does
+      (items 7 and 10). Any team member who may read the chart causes the
+      measurement, which records and pages only what the ledger shows. A
+      chart read and a dispatch that find the same trip page it once (the
+      page's idempotency key, item 10), and a page that cannot be sent is
+      logged and never fails the chart. Each read costs one measurement and
+      one rollup read per role; the WebUI reads the chart when the view
+      opens, when the operator switches workspace and after a "Run Now",
+      never on a timer.
+    - _Each role._ `roles[].periodSpend` is the role's spend in the current
+      period, the calendar month in UTC (the period of its `[org.spend]`
+      envelope): the `role` scope's `monthly` rollup, `spentUsd`, with
+      `envelopeUsedPercent` (`spent / envelope × 100`) and
+      `envelopeRemainingPercent` (`100 − envelopeUsedPercent`, floored at
+      zero) when the role has a finite `monthly_usd` envelope. Like the
+      breaker's windows (item 3), the `role` scope is the organization's: a
+      role's figure counts the spend of every session that runs as that role
+      in the organization, in any of its workspaces. A role the ledger has no
+      row for spent zero. The envelope here is a yardstick for the role's
+      own spend; the authority check of §"Authority Check and Audit Trail"
+      weighs approved top-ups against the envelope, not this figure.
+    - _A person_ carries no spend: the ledger records the role a session
+      runs as, not a person (M8 Outstanding Tasks).
+    - _An unreadable ledger._ When the measurement fails (the ledger, or the
+      configuration it resolves, cannot be read), the chart is still drawn:
+      `liveSources.spendLedger` is `false`, a configured breaker is
+      `unobserved` and no role carries `periodSpend`. Nothing is
+      zero-filled.
+    - _Money in the WebUI._ The ledger's figures are API-equivalent US
+      dollars. The REST projection carries them; the WebUI shows the spend
+      as percentages of the ceilings and envelopes and the breaker's state,
+      not as a spent or remaining dollar amount, because WebUI-PRD
+      [WUI-AREQ1](WebUI-PRD.md#wui-areq1) shows money as
+      subscription-equivalent dollars and the currency rule (G1-6,
+      §"Smart Inbox Escalation & Notification Routing") is pending (M8
+      Outstanding Tasks).
 
 ---
 

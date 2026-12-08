@@ -716,3 +716,96 @@ fn test_session_supervision_a_supervised_launch_keeps_its_configured_sandbox_pro
         log.path().display()
     );
 }
+
+/// Task-Completion-Criteria.md TCC-AREQ1 and TCC-AREQ6 on the direct route:
+/// `ah claude --supervised --detach --completion-criteria <FILE>` carries the
+/// criteria to the daemon, whose executor evaluates them at the agent's exit.
+/// The stand-in agent writes its report and exits 0: the session is
+/// `completed` and the managed obligation is terminal, where without the
+/// criteria SS-15 would leave it `interrupted`. The same flag on an
+/// unsupervised launch is refused before anything starts, since nothing
+/// would evaluate it.
+#[test]
+fn test_tcc_a_supervised_direct_launch_with_met_criteria_completes() {
+    const NAME: &str = "test_tcc_a_supervised_direct_launch_with_met_criteria_completes";
+    let mut log = FailureLog::new(SUITE, NAME);
+    require_user_manager();
+    let mut world = World::new("ahtcc");
+    world.start_daemon(&mut log);
+    world.write_agent("echo DONE > report.md\nexit 0\n");
+    let criteria = world.repo.parent().expect("world root").join("criteria.json");
+    std::fs::write(
+        &criteria,
+        r#"{"requiredPaths":["report.md"],"validator":{"argv":["grep","-q","DONE","report.md"]}}"#,
+    )
+    .expect("write the criteria");
+
+    let launch = |supervised: bool| {
+        let mut command = world.ah();
+        command.arg("claude");
+        if supervised {
+            command.arg("--supervised");
+        }
+        command
+            .args([
+                "--detach",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--completion-criteria",
+            ])
+            .arg(&criteria)
+            .arg("--cwd")
+            .arg(&world.repo)
+            .arg("write the report")
+            .reliable_output()
+            .expect("run ah claude --detach")
+    };
+
+    let refused = launch(false);
+    log.output("ah claude --detach --completion-criteria", &refused);
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("needs a supervised launch"),
+        "an unsupervised launch accepted criteria nothing evaluates; log: {}",
+        log.path().display()
+    );
+
+    let output = launch(true);
+    log.output(
+        "ah claude --supervised --detach --completion-criteria",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "the supervised launch failed; log: {}",
+        log.path().display()
+    );
+    let session = printed_session(&output);
+    world.units.0.push(format!("ah-runner-{session}-1"));
+    let mut status = String::new();
+    world.wait("the session to settle", PATIENCE, &mut log, || {
+        status = world
+            .ledger_texts("SELECT status FROM sessions WHERE id = ?", &session)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        matches!(
+            status.as_str(),
+            "completed" | "interrupted" | "failed" | "cancelled" | "stopped" | "finished"
+        )
+    });
+    log.note(&format!("session {session}: {status}"));
+    if status != "completed" {
+        world.note_diagnostics(&mut log);
+    }
+    assert_eq!(status, "completed", "log: {}", log.path().display());
+    let obligation = world.obligation(&session).expect("the obligation");
+    log.note(&format!("obligation of {session}: {obligation:?}"));
+    assert_eq!(
+        obligation.desired_progress,
+        "terminal",
+        "the met check closes the obligation; log: {}",
+        log.path().display()
+    );
+}

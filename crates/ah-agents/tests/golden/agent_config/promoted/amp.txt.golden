@@ -1,0 +1,51 @@
+launch arguments:
+  --settings-file
+  <root>/session/session-settings/amp-settings.json
+environment:
+files:
+  -- <root>/session/session-settings/amp-settings.json (LaunchArgument)
+     {
+       "amp.showCosts": true,
+       "amp.skills.disableClaudeCodeSkills": true,
+       "amp.terminal.detailsExpandedByDefault": false,
+       "amp.tools.disable": [
+         "builtin:read_web_page",
+         "builtin:web_search"
+       ]
+     }
+managed-home settings merged key by key:
+report:
+  checkpointing | unsupported | Amp has no checkpoint switch
+  compaction.threshold | unsupported | unverified: only an internal key, `amp.internal.compactionThresholdPercent`, exists; Amp's settings reference does not document it
+  compaction.auto | unsupported | Amp has no automatic-compaction switch
+  context-window | unsupported | Amp has no context-window setting
+  max-turns | unsupported | Amp has no turn limit
+  headless-timeout | unsupported | Amp has no run time limit
+  session-retention-days | unsupported | Amp has no session retention setting
+  prompt-history | unsupported | Amp has no prompt-history switch
+  session-titles | unsupported | Amp has no session-title switch
+  ask-user | unsupported | no Amp ask-user switch or removable question tool was found
+  output-style | unsupported | Amp has no output style
+  context.read-other-agents | partial | skills only: `amp.skills.disableClaudeCodeSkills` leaves other agents' instructions; `amp.skills.disableClaudeCodeSkills` = true in the session's Amp settings (`--settings-file`, over the user's own)
+  disabled-tools web-fetch | delivered | `amp.tools.disable` gains ["builtin:read_web_page"] in the session's Amp settings (`--settings-file`, over the user's own)
+  subagent-delegation | unsupported | Amp's subagent tool name is not recorded
+  web-search | delivered | `amp.tools.disable` gains ["builtin:web_search"] in the session's Amp settings (`--settings-file`, over the user's own)
+  shell | unsupported | Amp has no shell setting
+  shell-timeout-secs | unsupported | Amp has no shell timeout setting
+  tool-environment.inherit | unsupported | Amp has no tool-environment policy
+  tool-environment.exclude | unsupported | Amp has no tool-environment policy
+  additional-directories /opt/shared | unsupported | Amp has no additional-directory setting
+  dangerous-command-guard | unsupported | Amp has no destructive-command confirmation
+  ui.vim-mode | unsupported | this Amp has no vim mode (`amp.terminal.vimMode` does not exist)
+  ui.show-thinking | partial | one switch for thinking and tool-call details (`amp.terminal.detailsExpandedByDefault`); `amp.terminal.detailsExpandedByDefault` = true in the session's Amp settings (`--settings-file`, over the user's own)
+  ui.show-costs | delivered | `amp.showCosts` = true in the session's Amp settings (`--settings-file`, over the user's own)
+  ui.tips | unsupported | Amp has no tips setting
+  ui.screen | unsupported | Amp has no screen setting
+  ui.transcript-detail | delivered | `amp.terminal.detailsExpandedByDefault` = false in the session's Amp settings (`--settings-file`, over the user's own)
+  agent-sandbox.enabled | unsupported | weakening: Amp has no sandbox of its own
+  agent-sandbox.filesystem | unsupported | weakening: Amp has no sandbox of its own
+  agent-sandbox.denied-paths | unsupported | weakening: Amp has no sandbox of its own
+  agent-sandbox.network | unsupported | weakening: Amp has no sandbox of its own
+  agent-sandbox.allowed-domains | unsupported | Amp has no sandbox of its own
+  lsp.enabled | unsupported | Amp has no language-server support
+  lsp.servers.rust-analyzer | unsupported | Amp has no language-server support

@@ -62,7 +62,7 @@
 
 use std::sync::Arc;
 
-use ah_rest_api_contract::{Participant, SessionDeliverer};
+use ah_rest_api_contract::{AwaitingInputKind, Participant, SessionDeliverer};
 use ah_running_agent::{RunningAgentError, Session, SessionDeliveryOutcome};
 use async_trait::async_trait;
 
@@ -113,6 +113,15 @@ pub enum DeliveryError {
     /// normal human Input-Required flow.
     #[error("decision was deferred to the human; nothing to deliver")]
     DeferredToHuman,
+    /// The action sends nothing into the session: a reframe (the fork asked
+    /// the developer a reframed question itself) or a pass-on (the item is
+    /// left for the developer). The caller records it on the item instead
+    /// (`specs/Manager-Agent.md` FM-AREQ55).
+    #[error("action {kind} sends nothing into the session")]
+    NothingToDeliver {
+        /// The action kind (wire tag).
+        kind: &'static str,
+    },
     /// The chosen action's required payload was absent (e.g. an
     /// `answer_blocking_question` with no `answer`). This should not happen for
     /// an outcome produced by the M0 framework (which validates on parse), but
@@ -236,6 +245,19 @@ impl ManagerDelivery {
             ConsentDecision::DeferToHuman(_) => return Err(DeliveryError::DeferredToHuman),
         };
 
+        // A reframe or a pass-on sends nothing into the session: the fork
+        // already asked the developer, or the question is left with them
+        // (`specs/Manager-Agent.md` FM-AREQ55). Refused before anything is
+        // marked, recorded or sent.
+        if matches!(
+            action.kind(),
+            ManagerActionKind::Reframe | ManagerActionKind::PassOn
+        ) {
+            return Err(DeliveryError::NothingToDeliver {
+                kind: action.action.as_str(),
+            });
+        }
+
         // A session parked on its question waits on the blocking RPC that
         // asked it, and takes whatever reaches it as the reply: the release
         // bridge resolves an approval gate with its allow option whatever the
@@ -261,7 +283,21 @@ impl ManagerDelivery {
         // the live-push path (the M4 crux: a turn-end steer of a still-live
         // session must be counted). A resume/push that resolves the wait clears
         // the flag inside `Session::deliver`, so the continuation counts once.
-        session.set_awaiting_input(true);
+        //
+        // The kind of the wait is what the delivery ends, and it follows the
+        // resume as its `SessionResumedKind` (Session-Analytics M7 D2): an
+        // answer to the question the session parked on is `QuestionPending`
+        // (the metric's `manager.answer`), a continuation of a turn-end report
+        // is `TurnEnded` (`manager.continue`). It is decided by the same
+        // decision point as the path below, so the two cannot disagree.
+        session.set_awaiting(match &decision_point.implementer_state {
+            ImplementerState::ParkedOnQuestion { .. }
+                if action.kind() == ManagerActionKind::AnswerBlockingQuestion =>
+            {
+                AwaitingInputKind::QuestionPending
+            }
+            _ => AwaitingInputKind::TurnEnded,
+        });
 
         // The parked-vs-turn-end distinction is driven by *what woke the
         // Manager*, not by the action kind — so a continuation is never
@@ -359,6 +395,11 @@ fn continuation_message(action: &ManagerAction) -> Result<String, DeliveryError>
         }
         ManagerActionKind::MakeProductDecision => (action.decision.as_deref(), "decision"),
         ManagerActionKind::AnswerBlockingQuestion => (action.answer.as_deref(), "answer"),
+        ManagerActionKind::Reframe | ManagerActionKind::PassOn => {
+            return Err(DeliveryError::NothingToDeliver {
+                kind: action.action.as_str(),
+            });
+        }
     };
     text.map(str::to_string).ok_or(DeliveryError::MissingPayload {
         kind: action.action.as_str(),
@@ -470,6 +511,10 @@ mod tests {
             answer: Some(answer.into()),
             decision: None,
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         }
     }
 
@@ -481,6 +526,10 @@ mod tests {
             answer: None,
             decision: None,
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         }
     }
 
@@ -624,6 +673,65 @@ mod tests {
         );
     }
 
+    /// Session-Analytics M7 D2: a Manager continuation records what it ended,
+    /// right after its `SessionResumed` and with the same timestamp — an
+    /// answer to the question the session parked on as `QuestionPending`
+    /// (the prevented-halts metric's `manager.answer`), a continuation of a
+    /// turn-end report as `TurnEnded` (`manager.continue`) — on the live push
+    /// path and on the dormant resume path alike.
+    #[tokio::test]
+    async fn manager_continuation_records_the_wait_it_ended() {
+        use ah_rest_api_contract::AwaitingInputKind;
+        for (what, dormant, answer) in [
+            ("answer, live", false, true),
+            ("answer, dormant", true, true),
+            ("turn-end continue, live", false, false),
+            ("turn-end continue, dormant", true, false),
+        ] {
+            let feedback = Arc::new(RecordingFeedback::default());
+            let delivery = ManagerDelivery::new(feedback);
+            let sink = Arc::new(RecordingSink::default());
+            let mut session = if dormant {
+                dormant_session("s-kind", sink.clone())
+            } else {
+                live_session("s-kind", sink.clone())
+            };
+            let (dp, action, expected) = if answer {
+                (
+                    DecisionPoint::parked("fr-3", "Which DB?", vec![]),
+                    answer_action("Use SQLite."),
+                    AwaitingInputKind::QuestionPending,
+                )
+            } else {
+                (
+                    DecisionPoint::turn_end("Implemented parser.", vec![]),
+                    continue_action("please continue"),
+                    AwaitingInputKind::TurnEnded,
+                )
+            };
+            let outcome = act_outcome(action, &dp);
+            delivery.carry_out(&mut session, &dp, &outcome).await.expect(what);
+
+            let events = sink.events.lock().unwrap();
+            let at = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::SessionResumed(_)))
+                .unwrap_or_else(|| panic!("{what}: a SessionResumed in {events:?}"));
+            match (&events[at], events.get(at + 1)) {
+                (
+                    SessionEvent::SessionResumed(resumed),
+                    Some(SessionEvent::SessionResumedKind(kind)),
+                ) => {
+                    assert_eq!(resumed.deliverer, SessionDeliverer::Manager, "{what}");
+                    assert_eq!(kind.kind, expected, "{what}");
+                    assert_eq!(kind.timestamp, resumed.timestamp, "{what}");
+                }
+                other => panic!("{what}: expected the resume and then its kind, got {other:?}"),
+            }
+            assert!(!session.is_awaiting_input(), "{what}: the wait is resolved");
+        }
+    }
+
     /// A routine Manager message to a live session that was NOT awaiting user
     /// action (mid-turn, no parked question, no turn-end) is a plain push and
     /// emits NO `SessionResumed` — it is correctly not counted as a prevented
@@ -742,6 +850,10 @@ mod tests {
                 answer: None,
                 decision: None,
                 rationale: None,
+                reason: None,
+                spec_refs: Vec::new(),
+                sources: Vec::new(),
+                reframed_request_id: None,
             },
             ManagerAction {
                 action: ManagerActionKind::MakeProductDecision,
@@ -750,6 +862,10 @@ mod tests {
                 answer: None,
                 decision: Some("Adopt X.".into()),
                 rationale: None,
+                reason: None,
+                spec_refs: Vec::new(),
+                sources: Vec::new(),
+                reframed_request_id: None,
             },
         ] {
             let kind = action.kind();
@@ -781,6 +897,56 @@ mod tests {
         }
     }
 
+    /// FM-AREQ55: a reframe or a pass-on is not a delivery. Carried out at
+    /// a parked question or at a turn end, live or dormant, nothing reaches
+    /// the agent, no feedback request is answered and the timeline is not
+    /// touched: `carry_out` says there is nothing to deliver.
+    #[tokio::test]
+    async fn reframe_and_pass_on_deliver_nothing() {
+        let reframe = ManagerAction::parse(
+            r#"{"action":"reframe","reason":"gap","reframed_request_id":"7"}"#,
+        )
+        .expect("reframe");
+        let pass_on =
+            ManagerAction::parse(r#"{"action":"pass_on","reason":"the developer's call"}"#)
+                .expect("pass_on");
+        for action in [reframe, pass_on] {
+            for dp in [
+                DecisionPoint::parked("fr-q", "Which cache policy?", vec![]),
+                DecisionPoint::turn_end("Implemented parser.", vec![]),
+            ] {
+                for dormant in [false, true] {
+                    let kind = action.kind();
+                    let feedback = Arc::new(RecordingFeedback::default());
+                    let delivery = ManagerDelivery::new(feedback.clone());
+                    let sink = Arc::new(RecordingSink::default());
+                    let agent = Arc::new(MockRunningAgent::new("s-nothing", vec![]));
+                    let mut session = if dormant {
+                        dormant_session("s-nothing", sink.clone())
+                    } else {
+                        let mut live = Session::live("s-nothing", agent.clone());
+                        live.set_lifecycle_sink(sink.clone());
+                        live.set_inbox(Arc::new(RecordingInbox::default()));
+                        live
+                    };
+                    let outcome = act_outcome(action.clone(), &dp);
+                    let err = delivery.carry_out(&mut session, &dp, &outcome).await.unwrap_err();
+                    assert!(
+                        matches!(err, DeliveryError::NothingToDeliver { kind: k } if k == kind.as_str()),
+                        "{kind:?} dormant={dormant}: {err:?}"
+                    );
+                    assert!(recorded_prompts(&agent).await.is_empty(), "{kind:?}");
+                    assert!(feedback.calls.lock().unwrap().is_empty(), "{kind:?}");
+                    assert!(sink.events.lock().unwrap().is_empty(), "{kind:?}");
+                    assert!(
+                        !session.is_awaiting_input(),
+                        "{kind:?}: not marked awaiting"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn deferred_decision_delivers_nothing() {
         let feedback = Arc::new(RecordingFeedback::default());
@@ -796,6 +962,10 @@ mod tests {
             answer: None,
             decision: Some("Adopt X.".into()),
             rationale: None,
+            reason: None,
+            spec_refs: Vec::new(),
+            sources: Vec::new(),
+            reframed_request_id: None,
         };
         let dp = DecisionPoint::parked("fr-x", "Adopt X?", vec![]);
         let consent = ConsentBoundary::conservative().evaluate(action.clone());

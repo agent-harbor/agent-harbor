@@ -1079,6 +1079,8 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         // An AREQ approval does not stop the agent: like an async feedback
         // request, it never hides a wait that does.
         ah_inbox::InboxItemKind::AreqApproval => 0,
+        // Nor does a call's verdict, or a note: no agent waits on them.
+        ah_inbox::InboxItemKind::CallVerdict | ah_inbox::InboxItemKind::UnreviewedNote => 0,
         ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
             3
         }
@@ -1467,13 +1469,14 @@ impl Drop for LoadInFlight<'_> {
 /// What the response needs of a ranked item's session besides the
 /// selector's inputs.
 struct ItemContext {
-    session: InboxSessionSummary,
+    /// The item's session; `None` for an item no session raised (a note).
+    session: Option<InboxSessionSummary>,
     question: Option<String>,
     cache_warmth: Option<SessionCacheWarmth>,
     /// The request the agent parked under ([`Waiting::request_id`]).
     request_id: Option<String>,
-    /// The session's status when the inbox was read.
-    status: ah_rest_api_contract::SessionStatus,
+    /// The session's status when the inbox was read; `None` without one.
+    status: Option<ah_rest_api_contract::SessionStatus>,
     /// The session's Manager role, when it is one of the Manager's own
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
     manager_role: Option<String>,
@@ -1489,6 +1492,8 @@ struct ItemContext {
     command: Option<ah_rest_api_contract::InboxInteractiveCommand>,
     /// An ended turn's last agent message.
     last_message: Option<String>,
+    /// The note of an `unreviewed_note` item.
+    note: Option<ah_rest_api_contract::InboxNote>,
 }
 
 /// An item that is not a session's own wait, listed beside it on one of the
@@ -1541,7 +1546,36 @@ pub async fn inbox_for(
     team: Option<&str>,
     allow_unscoped: bool,
 ) -> anyhow::Result<InboxResponse> {
-    let ranked = ranked_inbox(state, filters, org_id, team, allow_unscoped).await?;
+    Box::pin(caller_inbox_for(
+        state,
+        filters,
+        org_id,
+        team,
+        allow_unscoped,
+        None,
+    ))
+    .await
+}
+
+/// [`inbox_for`] as a caller reads it (`GET /api/v1/inbox`, its stream, its
+/// cursors): with the caller's unreviewed notes when `notes` names whose
+/// ([`NoteReader`]; `None` lists none). The other readers of the inbox (the
+/// evaluation scheduler, a claim's check, the expiry notices) read the
+/// sessions' items alone: a note is the user's, and no Manager acts on it.
+pub(crate) async fn caller_inbox_for(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+    notes: Option<&NoteReader>,
+) -> anyhow::Result<InboxResponse> {
+    let notes = match notes {
+        Some(reader) => caller_notes(filters, org_id, team, reader).await,
+        None => Vec::new(),
+    };
+    let ranked =
+        ranked_inbox_with_notes(state, filters, org_id, team, allow_unscoped, notes).await?;
     let (backfill, unknown) = match ranked.completeness {
         Some(progress) => (
             (progress.done < progress.total).then_some(ah_rest_api_contract::InboxBackfill {
@@ -1554,6 +1588,11 @@ pub async fn inbox_for(
     };
     let now_ms =
         u64::try_from(state.cache_warmth.clock().now().timestamp_millis()).unwrap_or_default();
+    let mut dispositions = if ranked.items.is_empty() {
+        HashMap::new()
+    } else {
+        manager_dispositions(state).await
+    };
     Ok(InboxResponse {
         items: ranked
             .items
@@ -1561,6 +1600,7 @@ pub async fn inbox_for(
             .map(|(item, context)| {
                 let mut item = wire_item(item, context);
                 item.manager_composing = manager_composing(state, &item.id, now_ms);
+                item.manager_disposition = dispositions.remove(&item.id);
                 item
             })
             .collect(),
@@ -1669,6 +1709,27 @@ async fn ranked_inbox(
     team: Option<&str>,
     allow_unscoped: bool,
 ) -> anyhow::Result<RankedInbox> {
+    Box::pin(ranked_inbox_with_notes(
+        state,
+        filters,
+        org_id,
+        team,
+        allow_unscoped,
+        Vec::new(),
+    ))
+    .await
+}
+
+/// [`ranked_inbox`], with the caller's unreviewed notes ranked among the
+/// sessions' items ([`note_item`]).
+async fn ranked_inbox_with_notes(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+    notes: Vec<crate::voice_notes::NoteRecord>,
+) -> anyhow::Result<RankedInbox> {
     if crate::wait_state::rows_kept(state) {
         // The completeness count counts every session, which no poll should
         // pay for once every row is complete: the upkeep keeps it off the
@@ -1687,7 +1748,7 @@ async fn ranked_inbox(
         let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
         side.extend(side_items_from_rows(state, filters, org_id, team, allow_unscoped).await?);
         side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-        let mut ranked = rank_waiting_sessions(state, waiting, side).await;
+        let mut ranked = rank_waiting_sessions(state, waiting, side, notes).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
         // hydrated in the background, queued once the answer is ranked so
@@ -1705,7 +1766,133 @@ async fn ranked_inbox(
     let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
     side.extend(gate_items);
     side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
-    Ok(rank_waiting_sessions(state, waiting, side).await)
+    Ok(rank_waiting_sessions(state, waiting, side, notes).await)
+}
+
+/// The item of one unreviewed rough note (`specs/Inbox-Prioritization.md`
+/// § Inbox Items, `unreviewed_note`; `specs/REST-Service/API.md` § Inbox):
+/// `note:<note id>`, no session, at the priority `[voice.notes]
+/// inbox_priority` gave it when the note was stored, entered at its capture.
+/// No agent waits on it, so it has no warmth and is never boosted.
+fn note_item(note: crate::voice_notes::NoteRecord) -> (InboxCandidate, ItemContext) {
+    use ah_domain_types::SessionPriority;
+    let priority = match note.inbox_priority {
+        ah_voice::NoteInboxPriority::Low => SessionPriority::Low,
+        ah_voice::NoteInboxPriority::Normal => SessionPriority::Normal,
+        ah_voice::NoteInboxPriority::High => SessionPriority::High,
+    };
+    let candidate = InboxCandidate {
+        id: format!("{NOTE_ITEM_PREFIX}{}", note.id),
+        session_id: None,
+        kind: ah_inbox::InboxItemKind::UnreviewedNote,
+        priority,
+        entered_at: note.captured_at,
+        warmth: None,
+    };
+    let context = ItemContext {
+        session: None,
+        question: None,
+        cache_warmth: None,
+        request_id: None,
+        status: None,
+        manager_role: None,
+        manager: None,
+        budget: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        note: Some(ah_rest_api_contract::InboxNote {
+            excerpt: note.transcript.as_deref().and_then(note_excerpt),
+            id: note.id,
+            captured_at: note.captured_at,
+            surface: note.surface,
+        }),
+    };
+    (candidate, context)
+}
+
+/// An unreviewed note's item id is `note:` and the note's id (a UUID, so it
+/// never reads as `<session>@<enteredAt>`).
+pub(crate) const NOTE_ITEM_PREFIX: &str = "note:";
+
+/// The start of a note's transcript, at most
+/// [`ah_rest_api_contract::INBOX_NOTE_EXCERPT_CHARS`] characters, its
+/// whitespace runs made single spaces; cut short with `…` when longer.
+/// `None` for a transcript with no text.
+pub(crate) fn note_excerpt(transcript: &str) -> Option<String> {
+    let flat = transcript.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    let limit = ah_rest_api_contract::INBOX_NOTE_EXCERPT_CHARS;
+    if flat.chars().count() <= limit {
+        return Some(flat);
+    }
+    let mut cut: String = flat.chars().take(limit - 1).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    Some(cut)
+}
+
+/// How an item no agent waits on is named before its explanation ("Note ·
+/// <its transcript's start>"; `specs/Inbox-Prioritization.md` § Inbox Items,
+/// "What it shows").
+fn sessionless_name(context: &ItemContext) -> Option<String> {
+    let note = context.note.as_ref()?;
+    Some(match &note.excerpt {
+        Some(excerpt) => format!("Note · {excerpt}"),
+        None => "Note · couldn't transcribe".to_string(),
+    })
+}
+
+/// Whose unreviewed notes a read of the inbox lists: the caller's, on a read
+/// with no filter but the caller's own organization, and no team
+/// (`specs/REST-Service/API.md` § Inbox, `unreviewed_note`: "listed to the user
+/// who captured the note, on a read with no filter or with that user's
+/// `org_id` … A read with a `project_id` filter, or scoped to a team, does not
+/// list it").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoteReader {
+    /// The capturing user the notes are kept for
+    /// ([`crate::handlers::voice_notes::note_user`]).
+    pub user: Option<String>,
+}
+
+/// The caller's unreviewed notes for this read, oldest first; none when the
+/// read is filtered to a project, scoped to a team, or names another
+/// organization. A notes directory that cannot be read lists none, and says
+/// so in the log: the sessions' items are served whatever the notes do.
+async fn caller_notes(
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    reader: &NoteReader,
+) -> Vec<crate::voice_notes::NoteRecord> {
+    let other_org = filters.org_id.as_deref().is_some_and(|org| org != org_id);
+    if filters.project_id.is_some() || team.is_some() || other_org {
+        return Vec::new();
+    }
+    let Some(root) = crate::voice_notes::default_root() else {
+        return Vec::new();
+    };
+    let store = crate::voice_notes::NoteStore::for_org(&root, org_id);
+    let user = reader.user.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        store.list_of(crate::voice_notes::NoteFilter::Unreviewed, user.as_deref())
+    })
+    .await;
+    match read {
+        Ok(Ok(notes)) => notes,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "inbox: the unreviewed notes could not be read; the inbox lists none");
+            Vec::new()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "inbox: reading the unreviewed notes failed; the inbox lists none");
+            Vec::new()
+        }
+    }
 }
 
 /// A gate a session's broker parked, as a `security_approval` side item.
@@ -2224,6 +2411,7 @@ async fn waiting_sessions_from_history(
                         state.session_store.as_ref(),
                         state.config.recordings_dir.as_deref(),
                         &session.id,
+                        "inbox_waiting",
                     )
                 })
                 .await
@@ -2262,6 +2450,7 @@ async fn rank_waiting_sessions(
     state: &AppState,
     waiting: Vec<WaitingSession>,
     side: Vec<SideItem>,
+    notes: Vec<crate::voice_notes::NoteRecord>,
 ) -> RankedInbox {
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
@@ -2300,7 +2489,7 @@ async fn rank_waiting_sessions(
         let id = waiting.item_id(&session.id);
         candidates.push(InboxCandidate {
             id: id.clone(),
-            session_id: session.id.clone(),
+            session_id: Some(session.id.clone()),
             kind: waiting.kind,
             priority: session.priority,
             entered_at: waiting.since,
@@ -2309,11 +2498,11 @@ async fn rank_waiting_sessions(
         contexts.insert(
             id,
             ItemContext {
-                session: summary(&session),
+                session: Some(summary(&session)),
                 question: waiting.question,
                 cache_warmth,
                 request_id: waiting.request_id,
-                status: session.status.clone(),
+                status: Some(session.status.clone()),
                 manager_role: session
                     .task
                     .labels
@@ -2327,6 +2516,7 @@ async fn rank_waiting_sessions(
                 last_message: (waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
                     .then_some(waiting.last_message)
                     .flatten(),
+                note: None,
             },
         );
     }
@@ -2358,7 +2548,7 @@ async fn rank_waiting_sessions(
         let id = format!("{}@{ms}", item.session.id);
         candidates.push(InboxCandidate {
             id: id.clone(),
-            session_id: item.session.id.clone(),
+            session_id: Some(item.session.id.clone()),
             kind: item.kind,
             priority: item.priority,
             entered_at: item.since,
@@ -2372,11 +2562,11 @@ async fn rank_waiting_sessions(
         contexts.insert(
             id,
             ItemContext {
-                session: summary(&item.session),
+                session: Some(summary(&item.session)),
                 question: None,
                 cache_warmth: None,
                 request_id: item.request_id,
-                status: item.session.status.clone(),
+                status: Some(item.session.status.clone()),
                 manager_role: item
                     .session
                     .task
@@ -2391,8 +2581,14 @@ async fn rank_waiting_sessions(
                 areq: item.areq,
                 command: item.command,
                 last_message: None,
+                note: None,
             },
         );
+    }
+    for note in notes {
+        let (candidate, context) = note_item(note);
+        contexts.insert(candidate.id.clone(), context);
+        candidates.push(candidate);
     }
     let selector = &state.inbox.settings().selector;
     let ranked = ah_inbox::rank(candidates, selector, now);
@@ -2450,18 +2646,18 @@ fn budget_item(
         .and_then(|deadline| u64::try_from((deadline - now).num_seconds()).ok());
     let candidate = InboxCandidate {
         id: first.waiting.item_id(&first.session.id),
-        session_id: first.session.id.clone(),
+        session_id: Some(first.session.id.clone()),
         kind: ah_inbox::InboxItemKind::BudgetApprovalRequired,
         priority,
         entered_at: first.waiting.since,
         warmth: state.cache_warmth.estimate(&first.session.id),
     };
     let context = ItemContext {
-        session: summary(&first.session),
+        session: Some(summary(&first.session)),
         question: None,
         cache_warmth: first.cache_warmth,
         request_id: None,
-        status: first.session.status.clone(),
+        status: Some(first.session.status.clone()),
         manager_role: first
             .session
             .task
@@ -2474,6 +2670,7 @@ fn budget_item(
         areq: None,
         command: None,
         last_message: None,
+        note: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -2538,6 +2735,8 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
         ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
         ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
+        ah_inbox::InboxItemKind::CallVerdict => InboxItemKind::CallVerdict,
+        ah_inbox::InboxItemKind::UnreviewedNote => InboxItemKind::UnreviewedNote,
     }
 }
 
@@ -2572,6 +2771,32 @@ fn manager_composing(
     })
 }
 
+/// What the Manager did with each item it acted on, by item id: the
+/// evaluation scheduler's records (`crate::evaluation_scheduler`), served as
+/// the items' `managerDisposition` (`specs/REST-Service/API.md` § Inbox,
+/// FM-AREQ55). Only a server with a Manager installed keeps them; a record
+/// goes when its item leaves the inbox, and a session's next wait is another
+/// item. A read that fails serves none, as before any was recorded.
+async fn manager_dispositions(
+    state: &AppState,
+) -> HashMap<String, ah_rest_api_contract::InboxManagerDisposition> {
+    if state.config.manager_evaluation.get().is_none() {
+        return HashMap::new();
+    }
+    match ah_local_db::ManagerItemEvaluations::dispositions(state.db.pool()).await {
+        Ok(dispositions) => dispositions
+            .into_iter()
+            .filter_map(|(item_id, json)| {
+                serde_json::from_str(&json).ok().map(|disposition| (item_id, disposition))
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "inbox: could not read the Manager's dispositions");
+            HashMap::new()
+        }
+    }
+}
+
 /// The wire shape of a ranked item. The stake stays behind: it is in the
 /// candidate's estimate, which is not copied out.
 fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
@@ -2591,6 +2816,10 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
             deadline,
         }
     });
+    let explanation = match sessionless_name(&context) {
+        Some(name) => format!("{name} · {}", item.explanation),
+        None => item.explanation,
+    };
     InboxItem {
         id: item.candidate.id,
         kind: wire_kind(item.candidate.kind),
@@ -2599,7 +2828,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         effective_priority: item.effective_priority,
         boost,
         position: u32::try_from(item.position).unwrap_or(u32::MAX),
-        explanation: item.explanation,
+        explanation,
         entered_at: item.candidate.entered_at,
         question: context.question,
         cache_warmth: context.cache_warmth,
@@ -2612,6 +2841,8 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         security: context.security,
         areq: context.areq,
         command: context.command,
+        call: None,
+        note: context.note,
         last_message: context.last_message,
         manager_disposition: None,
     }
@@ -2630,6 +2861,8 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
         InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
         InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
+        InboxItemKind::CallVerdict => ah_inbox::InboxItemKind::CallVerdict,
+        InboxItemKind::UnreviewedNote => ah_inbox::InboxItemKind::UnreviewedNote,
     }
 }
 
@@ -2703,13 +2936,17 @@ pub fn expiry_notices(
             ah_inbox::BoostReason::Recent => None,
         });
         let Some(until) = cache_until else { continue };
-        if !sessions.insert(item.candidate.session_id.as_str()) {
+        // Only a session's item has a cache to save.
+        let Some(session_id) = item.candidate.session_id.as_deref() else {
+            continue;
+        };
+        if !sessions.insert(session_id) {
             continue;
         }
         let notify_at = until.checked_sub_signed(lead).unwrap_or(DateTime::<Utc>::MIN_UTC);
         if now >= notify_at {
             due.push(ExpiryNotice {
-                session_id: item.candidate.session_id.clone(),
+                session_id: session_id.to_string(),
                 item_id: item.candidate.id.clone(),
                 cache_boost_until: until,
             });
@@ -2851,6 +3088,35 @@ pub(crate) fn default_inbox_scope(state: &AppState) -> (String, bool) {
     )
 }
 
+/// The sessions of `org_id` that wait in its inbox now, by id: what the fleet
+/// balance counts as work waiting on the operator, and not as running
+/// (`specs/Fleet-Balance/Balance-Model.md`, Snapshot additions, `fleet.work`:
+/// "A session blocked in the inbox counts as waiting and not as running").
+///
+/// The same read `GET /api/v1/inbox` answers from, unfiltered and over the
+/// whole organization (team scoping of the balance is out of scope, see
+/// `crate::handlers::fleet_balance`), so the two cannot disagree about which
+/// sessions wait.
+pub(crate) async fn waiting_session_ids(
+    state: &AppState,
+    org_id: &str,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<String>> {
+    let ranked = Box::pin(ranked_inbox(
+        state,
+        &FilterQuery::default(),
+        org_id,
+        None,
+        allow_unscoped,
+    ))
+    .await?;
+    Ok(ranked
+        .items
+        .into_iter()
+        .filter_map(|(item, _)| item.candidate.session_id)
+        .collect())
+}
+
 /// One waiting item of the default inbox, with what the evaluation scheduler
 /// needs of it.
 #[derive(Debug, Clone)]
@@ -2881,21 +3147,23 @@ pub(crate) struct WaitingItem {
 }
 
 impl WaitingItem {
-    /// A connected server's item, as `server` served it.
-    fn from_fleet(server: &str, item: InboxItem) -> Self {
-        Self {
+    /// A connected server's item, as `server` served it; `None` for an item
+    /// no session raised (a note), which no Manager evaluates.
+    fn from_fleet(server: &str, item: InboxItem) -> Option<Self> {
+        let session = item.session?;
+        Some(Self {
             id: item.id,
-            session_id: item.session.id,
+            session_id: session.id,
             kind: inbox_kind(item.kind),
             entered_at: item.entered_at,
             question: item.question,
             request_id: item.request_id,
-            status: item.session.status,
+            status: session.status,
             warmth: item.cache_warmth.as_ref().map(fleet_warmth),
             manager_role: item.manager_role,
             server: Some(server.to_string()),
             manager: item.manager,
-        }
+        })
     }
 }
 
@@ -2916,18 +3184,22 @@ pub(crate) async fn default_inbox_items(
     let items = ranked
         .items
         .into_iter()
-        .map(|(item, context)| WaitingItem {
-            id: item.candidate.id,
-            session_id: item.candidate.session_id,
-            kind: item.candidate.kind,
-            entered_at: item.candidate.entered_at,
-            question: context.question,
-            request_id: context.request_id,
-            status: context.status,
-            warmth: item.candidate.warmth,
-            manager_role: context.manager_role,
-            server: None,
-            manager: context.manager,
+        // The default inbox lists the sessions' items alone; an item without
+        // a session would be none of the scheduler's anyway.
+        .filter_map(|(item, context)| {
+            Some(WaitingItem {
+                id: item.candidate.id,
+                session_id: item.candidate.session_id?,
+                kind: item.candidate.kind,
+                entered_at: item.candidate.entered_at,
+                question: context.question,
+                request_id: context.request_id,
+                status: context.status?,
+                warmth: item.candidate.warmth,
+                manager_role: context.manager_role,
+                server: None,
+                manager: context.manager,
+            })
         })
         .collect();
     Ok((items, ranked.now))
@@ -2985,10 +3257,14 @@ pub(crate) fn scheduler_inbox(
         match read {
             Ok(inbox) => {
                 for item in inbox.items {
-                    if local_sessions.contains(&item.session.id) || !seen.insert(item.id.clone()) {
+                    // An item no session raised is the user's: the scheduler skips it.
+                    let Some(session) = &item.session else {
+                        continue;
+                    };
+                    if local_sessions.contains(&session.id) || !seen.insert(item.id.clone()) {
                         continue;
                     }
-                    items.push(WaitingItem::from_fleet(&server, item));
+                    items.extend(WaitingItem::from_fleet(&server, item));
                 }
             }
             Err(reason) => {
@@ -3029,7 +3305,9 @@ async fn local_sessions_among(
     let ids: Vec<String> = fleet
         .iter()
         .filter_map(|(_, read)| read.as_ref().ok())
-        .flat_map(|inbox| inbox.items.iter().map(|item| item.session.id.clone()))
+        .flat_map(|inbox| {
+            inbox.items.iter().filter_map(|item| Some(item.session.as_ref()?.id.clone()))
+        })
         .collect();
     if ids.is_empty() {
         return std::collections::HashSet::new();
@@ -3062,10 +3340,14 @@ fn expiry_notification(
         ContentFormat, NewNotification, NotificationKind, NotificationPayload,
         NotificationRecipient, NotificationSource, Trust, Urgency,
     };
-    let label = context.session.title.clone().unwrap_or_else(|| match &context.session.host {
-        Some(host) => format!("session {} on {host}", context.session.id),
-        None => format!("session {}", context.session.id),
-    });
+    // Only a session's item is boosted, so only a session's is noticed.
+    let label = match &context.session {
+        Some(session) => session.title.clone().unwrap_or_else(|| match &session.host {
+            Some(host) => format!("session {} on {host}", session.id),
+            None => format!("session {}", session.id),
+        }),
+        None => format!("item {}", item.candidate.id),
+    };
     let key = format!("session-cache-expiring/{}", item.candidate.id);
     NewNotification {
         recipient: NotificationRecipient::Role {
@@ -3130,9 +3412,19 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
     let openable = openable_fleet_sessions(state);
     for (server, read) in &mut reads {
         let Ok(inbox) = read else { continue };
-        inbox.items.retain(|item| !local_sessions.contains(&item.session.id));
+        // An item no session raised (a note) is kept: nothing opens it
+        // through the fleet index (`specs/Inbox-Prioritization.md` § "A
+        // fleet's inbox through the local daemon", "Only items the daemon can
+        // open").
+        inbox.items.retain(|item| {
+            item.session
+                .as_ref()
+                .is_none_or(|session| !local_sessions.contains(&session.id))
+        });
         let served = inbox.items.len();
-        inbox.items.retain(|item| openable.contains(&item.session.id));
+        inbox.items.retain(|item| {
+            item.session.as_ref().is_none_or(|session| openable.contains(&session.id))
+        });
         let left_out = served - inbox.items.len();
         if left_out > 0 {
             tracing::debug!(

@@ -719,7 +719,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -815,7 +816,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -975,6 +977,16 @@ pub struct SessionRecord {
     /// writes (a lifecycle upsert never changes it).
     #[serde(default)]
     pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
+    /// The workspace facts of the session's launch (the repositories the
+    /// workspace includes, and whether the session's view is a subset of
+    /// it), recorded beside the exposure set and not in it
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). `None` until a launch records them. Written with the affinity
+    /// ([`SessionStore::record_account_affinity`],
+    /// [`SessionStore::record_workspace_facts`], an upsert that carries them);
+    /// a write that carries none keeps the row's.
+    #[serde(default)]
+    pub workspace_facts: Option<ah_domain_types::WorkspaceFacts>,
 }
 
 impl SessionRecord {
@@ -1027,6 +1039,7 @@ impl SessionRecord {
             priority: ah_domain_types::SessionPriority::default(),
             origin_front_end: ah_domain_types::OriginFrontEnd::default(),
             governing_data_sources: Vec::new(),
+            workspace_facts: None,
         }
     }
 
@@ -1040,6 +1053,7 @@ impl SessionRecord {
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
             governing_data_sources: self.governing_data_sources.clone(),
+            workspace_facts: self.workspace_facts.clone(),
         }
     }
 
@@ -1052,6 +1066,7 @@ impl SessionRecord {
         self.effective_allowed_accounts = affinity.effective_allowed_accounts;
         self.history_exposed_repositories = affinity.history_exposed_repositories;
         self.governing_data_sources = affinity.governing_data_sources;
+        self.workspace_facts = affinity.workspace_facts;
     }
 }
 
@@ -1065,7 +1080,7 @@ pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", 
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
      effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-     governing_data_sources";
+     governing_data_sources, workspace_facts";
 
 /// SDS7: refuse an affinity whose bound account (on `provider`, else its
 /// recorded provider) falls outside a data source in its governing set.
@@ -1124,6 +1139,7 @@ fn affinity_from_row(
             row.try_get("governing_data_sources")?,
             "governing_data_sources",
         )?,
+        workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
     })
 }
 
@@ -1145,6 +1161,29 @@ fn started_after(started_at: &str, instant: &str) -> bool {
 
 fn encode_json_list<T: Serialize>(items: &[T]) -> crate::Result<String> {
     Ok(serde_json::to_string(items)?)
+}
+
+/// Encode the nullable `workspace_facts` column: `NULL` when no launch
+/// recorded them, else the facts' JSON object.
+fn encode_workspace_facts(
+    facts: Option<&ah_domain_types::WorkspaceFacts>,
+) -> crate::Result<Option<String>> {
+    Ok(facts.map(serde_json::to_string).transpose()?)
+}
+
+/// Decode the nullable `workspace_facts` column (`NULL`: not recorded);
+/// malformed JSON is an error naming the column.
+fn decode_workspace_facts(
+    raw: Option<String>,
+) -> crate::Result<Option<ah_domain_types::WorkspaceFacts>> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => serde_json::from_str(text).map(Some).map_err(|error| {
+            crate::Error::generic(format!(
+                "sessions.workspace_facts holds malformed JSON: {error}"
+            ))
+        }),
+    }
 }
 
 /// Encode a nullable allow-list column: `NULL` means unrestricted.
@@ -1971,7 +2010,7 @@ const SESSION_LIST_COLUMNS: &str = "id, task_id, role, project_id, repo_id, work
     head_snapshot_id, starting_point_selection_kind, starting_point_artifact_identity, \
     starting_point_fallback_reason, associated_account, associated_provider, account_lineage, \
     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-    priority, origin_front_end, governing_data_sources";
+    priority, origin_front_end, governing_data_sources, workspace_facts";
 
 /// The statement counting the rows of a listing (its `total`).
 pub(crate) fn session_list_count_sql(
@@ -2096,7 +2135,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             LIMIT 0
             "#,
@@ -2436,6 +2476,17 @@ impl SessionStore {
         conn: &mut sqlx::AnyConnection,
         record: &SessionRecord,
     ) -> crate::Result<()> {
+        // The exposure record never shrinks (`specs/Credentials-Management.md`,
+        // "History exposure, in general"): an upsert that carries a binding
+        // replaces the affinity columns (see the CASEs below), so what it
+        // writes is its affinity merged into the row's, read under the row's
+        // write lock (taken first: a transaction that will write must write
+        // first, `specs/State-Persistence.md`, "Concurrency and Locking").
+        // A row that does not exist yet is written as given.
+        self.lock_session_row(&mut *conn, &record.id).await?;
+        let affinity = self
+            .affinity_merged_with_row_on(&mut *conn, &record.id, &record.account_affinity())
+            .await?;
         // The task handler and its polymorphic SessionStore can persist the same
         // session in either order. Use a portable, tenant-fenced UPSERT: unlike
         // SQLite's INSERT OR REPLACE it works on Postgres and does not delete the
@@ -2457,9 +2508,10 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                workspace_facts
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2498,7 +2550,9 @@ impl SessionStore {
                 -- projection written by a component that never selected one)
                 -- must not erase a binding recorded by the launch that did:
                 -- the affinity columns are only ever replaced by a row that
-                -- carries a binding of its own. SDS7: and never once the
+                -- carries a binding of its own, and then by its affinity
+                -- merged into the row's (bound above), so the exposure record
+                -- never shrinks and the allow-lists never widen. SDS7: and never once the
                 -- session has a data-source governing set; from then on only
                 -- record_account_affinity and record_account_switch, which
                 -- check the binding against that set under the row lock, may
@@ -2527,7 +2581,13 @@ impl SessionStore {
                 -- upsert, which may not know it, never changes a recorded
                 -- origin, and fills one in only for a row that had none.
                 origin_front_end = CASE WHEN sessions.origin_front_end = 'unknown'
-                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END
+                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END,
+                -- The launch's workspace facts (Credentials-Management.md,
+                -- "What the record holds, and how it grows"): not exposure,
+                -- so not under the binding's CASEs above. An upsert that
+                -- carries facts records them; one that carries none keeps
+                -- the row's (the merge bound above already did so).
+                workspace_facts = COALESCE(excluded.workspace_facts, sessions.workspace_facts)
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2567,19 +2627,20 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
-            .bind(&record.associated_account)
-            .bind(&record.associated_provider)
-            .bind(encode_json_list(&record.account_lineage)?)
+            .bind(&affinity.associated_account)
+            .bind(&affinity.associated_provider)
+            .bind(encode_json_list(&affinity.account_lineage)?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_providers.as_deref(),
+                affinity.effective_allowed_providers.as_deref(),
             )?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_accounts.as_deref(),
+                affinity.effective_allowed_accounts.as_deref(),
             )?)
-            .bind(encode_json_list(&record.history_exposed_repositories)?)
+            .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(record.priority.as_str())
             .bind(record.origin_front_end.as_str())
-            .bind(encode_json_list(&record.governing_data_sources)?)
+            .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -2694,7 +2755,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2725,7 +2787,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2798,6 +2861,7 @@ impl SessionStore {
                 row.try_get("governing_data_sources")?,
                 "governing_data_sources",
             )?,
+            workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
             priority: Self::priority_from_row(row)?,
             // Unlike `priority` this column has no CHECK (an extension's
             // front-end id is open-ended), so a value that does not parse
@@ -3281,6 +3345,32 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Set the row's `started_at` to `started_at` (RFC 3339) only while it
+    /// holds the epoch (1970-01-01), which is no start: a daemon registered
+    /// that when an event without a time of its own read as 1970. A start
+    /// the row already knows is never replaced. Returns whether it was set.
+    pub async fn replace_epoch_started_at(
+        &self,
+        session_id: &str,
+        started_at: &str,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET started_at = ? \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND started_at LIKE '1970-01-01T%'",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(started_at)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated > 0)
+    }
+
     /// Replace the row's `runtime_config` alone, leaving its lifecycle and
     /// agent columns as they are: a direct session's re-registration
     /// (`PUT /api/v1/sessions/{id}/direct`) rewrites the host and description
@@ -3355,10 +3445,13 @@ impl SessionStore {
     /// repository LLM policy), leaving every other column untouched. Returns
     /// `false` when no row of this tenant has `session_id`.
     ///
-    /// SDS7: the data-source governing set only grows. The sources already on
-    /// the row are kept (the caller's affinity may have been read before a
-    /// data-source read added one), and the binding being written must satisfy
-    /// every one of them; otherwise nothing is written and the call fails with
+    /// The exposure record only grows (`specs/Credentials-Management.md`,
+    /// "History exposure, in general"): the affinity is merged into the
+    /// row's ([`Self::affinity_merged_with_row_on`]), so the repositories and
+    /// data sources already on the row are kept and the allow-lists only
+    /// narrow, whatever the caller's affinity was read from. SDS7: the binding
+    /// being written must satisfy every data source in the merged governing
+    /// set; otherwise nothing is written and the call fails with
     /// [`crate::Error::DataSourcePolicy`] (`disjoint-data-source-policy`).
     pub async fn record_account_affinity(
         &self,
@@ -3367,16 +3460,36 @@ impl SessionStore {
     ) -> crate::Result<bool> {
         let mut tx = self.begin_operation().await?;
         self.lock_session_row(tx.as_mut(), session_id).await?;
-        let mut merged = affinity.clone();
-        if let Some(existing) = self.affinity_on(tx.as_mut(), session_id).await? {
-            for governance in existing.governing_data_sources {
-                if !merged.governing_data_sources.contains(&governance) {
-                    merged.governing_data_sources.push(governance);
-                }
-            }
-        }
+        let merged = self.affinity_merged_with_row_on(tx.as_mut(), session_id, affinity).await?;
         refuse_binding_outside_governing_sources(&merged, None)?;
         let written = self.write_account_affinity_on(tx.as_mut(), session_id, &merged).await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    /// Record the workspace facts of a launch of the session (the
+    /// repositories the workspace includes, and whether the session's view is
+    /// a subset of it) on its row, beside the exposure set
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). A launch records its own facts, so they replace any an
+    /// earlier launch of the session recorded (a resume launches again); the
+    /// exposure set, the allow-lists and the binding are left as the row has
+    /// them, so recording the facts never changes which accounts may take the
+    /// session over. Returns `false` when no row of this tenant has
+    /// `session_id`.
+    pub async fn record_workspace_facts(
+        &self,
+        session_id: &str,
+        facts: &ah_domain_types::WorkspaceFacts,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let Some(mut affinity) = self.affinity_on(tx.as_mut(), session_id).await? else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        affinity.workspace_facts = Some(facts.clone());
+        let written = self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
         tx.commit().await?;
         Ok(written)
     }
@@ -3401,6 +3514,29 @@ impl SessionStore {
             .fetch_optional(&mut *conn)
             .await?;
         row.as_ref().map(affinity_from_row).transpose()
+    }
+
+    /// `incoming` merged into the affinity the session's row holds, read on
+    /// `conn` (inside a transaction that already holds the row's lock): the
+    /// one place every whole-affinity write ([`Self::record_account_affinity`]
+    /// and the upsert in [`Self::insert_on`]) applies
+    /// `specs/Credentials-Management.md`, "History exposure, in general" —
+    /// the exposure record grows and never shrinks
+    /// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`]: exposed
+    /// repositories and governing data sources are unioned, the allow-lists
+    /// only narrow). The binding is `incoming`'s. `incoming` as given when the
+    /// session has no row yet.
+    async fn affinity_merged_with_row_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        incoming: &ah_domain_types::SessionAccountAffinity,
+    ) -> crate::Result<ah_domain_types::SessionAccountAffinity> {
+        let mut merged = incoming.clone();
+        if let Some(stored) = self.affinity_on(conn, session_id).await? {
+            merged.keep_exposure_of(&stored);
+        }
+        Ok(merged)
     }
 
     /// SDS7: add a data source to the session's governing set when its content
@@ -3492,7 +3628,8 @@ impl SessionStore {
             UPDATE sessions
             SET associated_account = ?, associated_provider = ?, account_lineage = ?,
                 effective_allowed_providers = ?, effective_allowed_accounts = ?,
-                history_exposed_repositories = ?, governing_data_sources = ?
+                history_exposed_repositories = ?, governing_data_sources = ?,
+                workspace_facts = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -3508,6 +3645,7 @@ impl SessionStore {
             )?)
             .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(&mut *conn)
@@ -3740,7 +3878,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -3787,7 +3926,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -5191,6 +5331,11 @@ pub struct FeedbackRequestRecord {
     /// (`specs/Agent-Feedback.md` § "Related options"). `None` on every other
     /// request.
     pub questions: Option<serde_json::Value>,
+    /// The JSON `FeedbackReframes`: the waiting item a Manager's reframed
+    /// question stands in for, as the request's creator sent it
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). `None`
+    /// on every request that reframes nothing. Written once, at creation.
+    pub reframes: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -5273,6 +5418,10 @@ pub struct FeedbackRequestFilter {
     pub feedback_type: Option<FeedbackType>,
     /// Filter by session ID
     pub session_id: Option<String>,
+    /// Only the requests whose `reframes` names this inbox item: the
+    /// Manager's reframed questions of it (`specs/Manager-Agent.md`
+    /// FM-AREQ55).
+    pub reframes_item_id: Option<String>,
     /// Maximum number of results to return
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
@@ -5472,12 +5621,14 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(relayed_from AS TEXT) AS relayed_from, \
              CAST(exploration AS TEXT) AS exploration, \
              CAST(answered_at AS TEXT) AS answered_at, \
-             CAST(questions AS TEXT) AS questions"
+             CAST(questions AS TEXT) AS questions, \
+             CAST(reframes AS TEXT) AS reframes"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration, answered_at, questions"
+             origin, channel_delivery, relayed_from, exploration, answered_at, questions, \
+             reframes"
         }
     }
 
@@ -5546,7 +5697,20 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, None).await
+        self.create_with_relay(params, None, None).await
+    }
+
+    /// Create a Manager's reframed question: a request that stands in for the
+    /// waiting item `reframes` names (the JSON `FeedbackReframes` its creator
+    /// sent; `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55).
+    /// Written in the same statement as the request, so no reader ever sees
+    /// the request without it.
+    pub async fn create_reframing(
+        &self,
+        params: &CreateFeedbackRequestParams,
+        reframes: &serde_json::Value,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        self.create_with_relay(params, None, Some(reframes)).await
     }
 
     /// Create a request that mirrors one raised on another Agent Harbor server
@@ -5562,7 +5726,7 @@ impl<'a> FeedbackRequestStore<'a> {
         relayed_from: &serde_json::Value,
         relay_key: &str,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, Some((relayed_from, relay_key))).await
+        self.create_with_relay(params, Some((relayed_from, relay_key)), None).await
     }
 
     /// The mirror of a relayed request, by its relay key.
@@ -5599,8 +5763,10 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
         relay: Option<(&serde_json::Value, &str)>,
+        reframes: Option<&serde_json::Value>,
     ) -> crate::Result<FeedbackRequestRecord> {
         let relayed_from_json = relay.map(|(value, _)| serde_json::to_string(value)).transpose()?;
+        let reframes_json = reframes.map(serde_json::to_string).transpose()?;
         let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
@@ -5634,12 +5800,14 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key, delivery_state, questions
+                origin, origin_channel, relayed_from, relay_key, delivery_state, questions,
+                reframes
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression})
+                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression},
+                    {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -5664,6 +5832,7 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&relayed_from_json)
             .bind(&relay_key)
             .bind(&questions_json)
+            .bind(&reframes_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -5847,6 +6016,15 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
+        if filter.reframes_item_id.is_some() {
+            // `reframes` is JSONB on PostgreSQL and JSON text on SQLite.
+            sql.push_str(if is_postgres {
+                " AND reframes ->> 'inboxItemId' = ?"
+            } else {
+                " AND json_extract(reframes, '$.inboxItemId') = ?"
+            });
+        }
+
         match filter.order {
             FeedbackRequestOrder::NewestCreated => {
                 sql.push_str(" ORDER BY created_at DESC, id DESC");
@@ -5907,6 +6085,10 @@ impl<'a> FeedbackRequestStore<'a> {
 
         if let Some(ref origin_channel) = filter.origin_channel {
             query = query.bind(origin_channel);
+        }
+
+        if let Some(ref item_id) = filter.reframes_item_id {
+            query = query.bind(item_id);
         }
 
         let rows = query.fetch_all(tx.as_mut()).await?;
@@ -6729,8 +6911,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// exploration, answered_at, questions, delivery_operation_state (the last
-    /// two read by name)
+    /// exploration, answered_at, questions, reframes, delivery_operation_state
+    /// (the last three read by name)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -6743,6 +6925,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let relayed_from_str: Option<String> = row.try_get(20)?;
         let exploration_str: Option<String> = row.try_get(21)?;
         let questions_str: Option<String> = row.try_get("questions")?;
+        let reframes_str: Option<String> = row.try_get("reframes")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -6770,6 +6953,7 @@ impl<'a> FeedbackRequestStore<'a> {
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
             answered_at: row.try_get(22)?,
             questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
+            reframes: reframes_str.and_then(|s| serde_json::from_str(&s).ok()),
             delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
@@ -9138,6 +9322,10 @@ mod tests {
             ("already-cancelled", "cancelled", "interrupted", None),
         ] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the end published below, as every real session
+            // is: an end before the start is never written (the store writes
+            // the start instead, `specs/Auto-Daemonization.md` § Adoption).
+            set_started_at(db.pool(), id, "2026-11-11T00:00:00Z").await;
             store.update_status(id, row, None).await.unwrap();
             let written =
                 store.publish_terminal_status_returning(id, published, ended).await.unwrap();
@@ -11997,6 +12185,7 @@ mod tests {
             channel_delivery: None,
             relayed_from: None,
             exploration: None,
+            reframes: None,
         };
 
         assert!(!record.is_terminal());

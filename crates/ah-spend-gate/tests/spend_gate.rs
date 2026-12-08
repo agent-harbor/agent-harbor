@@ -778,3 +778,68 @@ async fn window_shares_are_the_turns_of_the_tripped_window() {
     assert_eq!(rollup.spent_microdollars, 15);
     assert_eq!(shares[0].usage.cache_write_1h, 20);
 }
+
+/// Two caps on one scope-window: the task's own ceiling (a token cap on the
+/// task's `campaign` row, tripping at 100%) and the policy's `per_campaign`
+/// USD cap (warning at 70%, tripping at 90%). A turn that spends the token
+/// ceiling is refused by it, and the breaker of the refusal carries the token
+/// ceiling's thresholds: the policy cap shares the scope and window but caps
+/// another unit, and it has not tripped.
+#[tokio::test]
+async fn the_refused_breaker_carries_the_thresholds_of_the_cap_that_refused() {
+    use ah_domain_types::spend::SpendUnit;
+    const TASK: &str = "task-ceiling";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database =
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("the spend ledger database opens and migrates");
+    let campaign_cap =
+        |usd_microdollars, tokens, soft_warn_percent, hard_limit_percent| SpendLimit {
+            scope_kind: SpendScopeKind::Campaign,
+            scope_id: TASK.to_string(),
+            window: SpendWindowKind::PerCampaign,
+            usd_microdollars,
+            tokens,
+            soft_warn_percent,
+            hard_limit_percent,
+        };
+    let gate = SpendGate::new(
+        database.pool().clone(),
+        Arc::new(PriceTable::builtin().expect("the built-in price table")),
+        SpendEnforcerPolicy::default(),
+        vec![
+            // The policy's cap comes first, so a lookup by scope and window
+            // alone would find it.
+            campaign_cap(Some(100_000_000), None, 70, 90),
+            campaign_cap(None, Some(120_000), 80, 100),
+        ],
+        SpendTurnScopes {
+            org_id: "org-gate".to_string(),
+            team_id: None,
+            campaign_id: Some(TASK.to_string()),
+            session_id: SESSION.to_string(),
+            role: ROLE.to_string(),
+        },
+    );
+    // One turn of 120,000 tokens (400,000 microdollars, 0.4% of the USD cap).
+    let settled = settle(&gate, "req-ceiling-1").await;
+    assert!(settled.recorded, "the turn is recorded");
+
+    let admission = gate.admit(&request(None), NOW_MS).await.expect("the gate reads the ledger");
+    let refusal = admission.refusal().expect("the spent token ceiling refuses the next turn");
+    let SpendRefusal::BudgetExhausted(utilization) = refusal else {
+        panic!("a tripped cap is budget_exhausted: {refusal:?}");
+    };
+    assert_eq!(
+        (utilization.unit, utilization.limit, utilization.spent),
+        (SpendUnit::Tokens, 120_000, 120_000),
+        "the token ceiling refused"
+    );
+    let breaker = gate.refused_breaker(refusal).expect("a tripped cap is a breaker");
+    assert_eq!(
+        (breaker.soft_warn_percent, breaker.hard_limit_percent),
+        (80, 100),
+        "the trip carries the thresholds of the cap that refused, not the policy cap's"
+    );
+}

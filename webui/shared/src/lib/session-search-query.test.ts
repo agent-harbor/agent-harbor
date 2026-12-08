@@ -42,6 +42,8 @@ function normalizeTerm(input: string, term: SessionSearchTerm): Record<string, u
       return { type: 'pending', ...span };
     case 'text':
       return { type: 'text', ...span, kind: term.term.kind, text: term.term.text };
+    case 'exclusion':
+      return { type: 'exclusion', ...span, kind: term.term.kind, text: term.term.text };
     case 'scope':
       return {
         type: 'scope',
@@ -199,6 +201,37 @@ describe('canonical form', () => {
       'agent:codex title:x branch:main flaky',
     );
     expect(canonicalSessionSearchQuery('title: flaky')).toBe('title: flaky');
+  });
+});
+
+describe('exclusion (-term)', () => {
+  it('reads the term after - as a positive term would match, and keeps -key: a filter', () => {
+    const { terms, errors } = parseSessionSearchQuery('flaky -"wip commit" -migrat* -host:a');
+    expect(errors).toEqual([]);
+    expect(terms.map(t => t.type)).toEqual(['text', 'exclusion', 'exclusion', 'filter']);
+    expect(terms[1]).toMatchObject({ term: { kind: 'phrase', text: 'wip commit' } });
+    expect(terms[2]).toMatchObject({ term: { kind: 'prefix', text: 'migrat' } });
+    expect(terms[3]).toMatchObject({ key: 'host', negated: true });
+  });
+
+  it('round-trips in canonical form', () => {
+    expect(canonicalSessionSearchQuery('flaky -draft')).toBe('flaky -draft');
+    expect(canonicalSessionSearchQuery('@codex -draft ?')).toBe('agent:codex -draft');
+  });
+
+  it('refuses a query of exclusions alone, at each -', () => {
+    const { errors } = parseSessionSearchQuery('-draft -wip');
+    expect(errors.map(e => [e.code, e.operator, e.position])).toEqual([
+      ['exclusion_only', '-', 0],
+      ['exclusion_only', '-', 7],
+    ]);
+    expect(errors[0]?.message).toContain('-draft only excludes');
+  });
+
+  it('reports the error of the excluded term under the cursor', () => {
+    expect(computeSessionSearchCompletions('flaky -fix.*test', 10).error?.code).toBe(
+      'regex_unsupported',
+    );
   });
 });
 
