@@ -133,7 +133,7 @@
 
 ** IN2: ah-voice reaches remote STT, TTS and talker servers by URL
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: IN0
    :complexity: large
    :END:
