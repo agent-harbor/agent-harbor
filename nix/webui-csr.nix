@@ -67,6 +67,12 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
+  # Moved for the 0.6.24 version bump (the 0.6.24 fleet build, 2026-12-08),
+  # as for 0.6.19: the bump rewrites the `version` field of every workspace
+  # member's package.json, no dependency changed and yarn.lock is untouched,
+  # so the fixed-output hash below did not move. The platform input moved
+  # with it, to 534a3064, which changes only its Cargo.lock.
+  #
   # Moved for the 0.6.19 version bump (the Linux-only v0.6.19 release,
   # operator 2026-12-07), which rewrites the `version` field of every
   # workspace member's package.json. No dependency changed and yarn.lock is
@@ -124,7 +130,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "840dbb8df459df4fb7762ffaf934af7b161bc00d1b2669ab66c417f5185ad51c";
+  expectedDependencyManifestFingerprint = "0e5f78d216e2e729da432d8a841d49fc825f292278a4f037ba0b2109b26a651d";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
