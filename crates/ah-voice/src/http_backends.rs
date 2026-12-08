@@ -100,6 +100,10 @@ impl KeySource {
 pub(crate) struct Server {
     pub(crate) base: String,
     pub(crate) key: KeySource,
+    /// Where requests go when the configured URL is a node's control URL:
+    /// the same scheme and host on the port the manifest gives the
+    /// capability (IN-AREQ5). Unset, requests go to `base`.
+    engine_base: RwLock<Option<String>>,
     client: reqwest::Client,
 }
 
@@ -124,7 +128,32 @@ impl Server {
             base: url.trim_end_matches('/').to_string(),
             key: KeySource::from_definition(def)?,
             client,
+            engine_base: RwLock::new(None),
         })
+    }
+
+    /// The base URL requests go to.
+    pub(crate) fn endpoint(&self) -> String {
+        self.engine_base
+            .read()
+            .expect("not poisoned")
+            .clone()
+            .unwrap_or_else(|| self.base.clone())
+    }
+
+    /// Points requests at `port` on the configured scheme and host, when the
+    /// manifest found at the configured URL gives the capability a port
+    /// other than the configured one (the configured URL is then the node's
+    /// control URL).
+    pub(crate) fn follow_manifest_port(&self, cap: &serde_json::Value) {
+        let Some(port) = cap["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
+            return;
+        };
+        if let Some(engine) = with_port(&self.base, port) {
+            if engine != self.base {
+                *self.engine_base.write().expect("not poisoned") = Some(engine);
+            }
+        }
     }
 
     pub(crate) fn request(
@@ -151,6 +180,79 @@ impl Server {
             .find(|c| c["capability"] == capability)
             .cloned()
     }
+}
+
+/// The sample rate, channel count and frame count of a WAV answer.
+///
+/// A server that streams its WAV (Kokoro-FastAPI does by default) writes the
+/// header before it knows the length, with a placeholder in the RIFF and
+/// `data` chunk sizes. When the strict reader refuses the header, the RIFF
+/// chunks are read directly
+/// (<https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/WAVE.html>):
+/// the `data` chunk runs to the end of what was received, and both sizes are
+/// rewritten in `data` to the true lengths, so the audio handed on is a
+/// well-formed WAV.
+fn wav_facts(data: &mut [u8]) -> std::result::Result<(u32, u16, u64), String> {
+    if let Ok(reader) = hound::WavReader::new(Cursor::new(&*data)) {
+        let spec = reader.spec();
+        return Ok((
+            spec.sample_rate,
+            spec.channels,
+            u64::from(reader.duration()),
+        ));
+    }
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err("no RIFF/WAVE header".into());
+    }
+    let u16_at = |d: &[u8], i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+    let u32_at = |d: &[u8], i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let mut format: Option<(u16, u32, u16)> = None;
+    let mut at = 12;
+    while at + 8 <= data.len() {
+        let id = &data[at..at + 4];
+        let size = u32_at(data, at + 4) as usize;
+        let body = at + 8;
+        if id == b"fmt " {
+            if body + 16 > data.len() {
+                return Err("a truncated fmt chunk".into());
+            }
+            format = Some((
+                u16_at(data, body + 2),
+                u32_at(data, body + 4),
+                u16_at(data, body + 12),
+            ));
+        } else if id == b"data" {
+            let (channels, sample_rate, block_align) =
+                format.ok_or("a data chunk before the fmt chunk")?;
+            if block_align == 0 || sample_rate == 0 {
+                return Err("a fmt chunk with no sample size or rate".into());
+            }
+            let received = data.len() - body;
+            let length = if size > received { received } else { size };
+            let length = length - length % usize::from(block_align);
+            if size > received {
+                let total = u32::try_from(data.len() - 8).map_err(|_| "a WAV over 4 GiB")?;
+                let length32 = u32::try_from(length).map_err(|_| "a WAV over 4 GiB")?;
+                data[4..8].copy_from_slice(&total.to_le_bytes());
+                data[at + 4..at + 8].copy_from_slice(&length32.to_le_bytes());
+            }
+            return Ok((
+                sample_rate,
+                channels,
+                (length / usize::from(block_align)) as u64,
+            ));
+        }
+        // Chunks are padded to an even length.
+        at = body.saturating_add(size).saturating_add(size % 2);
+    }
+    Err("no data chunk".into())
+}
+
+/// `base` with its port replaced by `port`.
+pub(crate) fn with_port(base: &str, port: u16) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    url.set_port(Some(port)).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
 }
 
 fn http_error(what: &str, e: impl std::fmt::Display) -> VoiceError {
@@ -328,6 +430,7 @@ impl OpenAiAudioAsrBackend {
                 let Some(cap) = self.server.manifest_capability("stt").await else {
                     return false;
                 };
+                self.server.follow_manifest_port(&cap);
                 let (model, mut found) =
                     reconcile(&cap, &self.configured, "openai-audio-transcriptions");
                 *self.discovered_model.write().expect("not poisoned") = model;
@@ -438,7 +541,7 @@ impl AsrBackend for OpenAiAudioAsrBackend {
         if let Some(prompt) = options.prompt.or_else(|| self.prompt.clone()) {
             form = form.text("prompt", prompt);
         }
-        let url = format!("{}/v1/audio/transcriptions", self.server.base);
+        let url = format!("{}/v1/audio/transcriptions", self.server.endpoint());
         let started = std::time::Instant::now();
         let response = self
             .server
@@ -518,6 +621,7 @@ impl OpenAiAudioTtsBackend {
                 let Some(cap) = self.server.manifest_capability("tts").await else {
                     return false;
                 };
+                self.server.follow_manifest_port(&cap);
                 let (model, mut found) = reconcile(&cap, &self.configured, "openai-audio-speech");
                 *self.discovered_model.write().expect("not poisoned") = model;
                 let voices = reconcile_list(
@@ -589,7 +693,7 @@ impl TtsBackend for OpenAiAudioTtsBackend {
         if let Some(model) = self.model() {
             body["model"] = serde_json::Value::String(model);
         }
-        let url = format!("{}/v1/audio/speech", self.server.base);
+        let url = format!("{}/v1/audio/speech", self.server.endpoint());
         let response = self
             .server
             .request(self.server.client.post(&url).json(&body))?
@@ -604,18 +708,16 @@ impl TtsBackend for OpenAiAudioTtsBackend {
                 body.trim()
             )));
         }
-        let data = response.bytes().await.map_err(|e| http_error(&url, e))?.to_vec();
+        let mut data = response.bytes().await.map_err(|e| http_error(&url, e))?.to_vec();
         // The format is the server's claim; the WAV header is the evidence.
-        let reader = hound::WavReader::new(Cursor::new(&data))
+        let (sample_rate, channels, frames) = wav_facts(&mut data)
             .map_err(|e| VoiceError::Model(format!("{url}: the answer is not WAV audio: {e}")))?;
-        let spec = reader.spec();
-        let frames = u64::from(reader.duration());
-        let duration_ms = frames * 1000 / u64::from(spec.sample_rate.max(1));
+        let duration_ms = frames * 1000 / u64::from(sample_rate.max(1));
         Ok(AudioOutput {
             data,
             format: AudioFormat::Wav,
-            sample_rate_hz: spec.sample_rate,
-            channels: spec.channels,
+            sample_rate_hz: sample_rate,
+            channels,
             duration_ms,
             backend_id: self.id.clone(),
         })

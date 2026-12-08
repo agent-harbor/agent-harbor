@@ -383,6 +383,25 @@ User layers only, per the spec.
 47. The spec gives Copilot's shape as "not yet read" and `enabled` as unverified. The shape is now measured, and `enabled` has no form.
 48. The spec does not say that Grok's diagnostics run without the switch.
 
+## Context windows
+
+Added during SAC-M11 (2026-12-07), for the conversions of
+`compaction.threshold` into tokens of the launch model's window. Read with
+`strings` from the installed binaries; no model call.
+
+- **Codex 0.167.1**: the built-in model catalog's `context_window`:
+  `gpt-5.5`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`,
+  `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `codex-auto-review` and
+  `gpt-daybreak-blue-latest` 272 000; `gpt-6.1-terra` 500 000;
+  `gpt-daybreak-red-latest` 372 000. A model outside the catalog has no
+  recorded window.
+- **Claude Code 2.1.322**: windows come per model from the server's model
+  capabilities, cached at run time. The bundle's fallbacks are
+  `hbt=200000` (returned when no capability says otherwise) and `m1=1e6` for
+  a model opted into the 1M window (`[1m]`). The facet records those two:
+  `[1m]` models 1 000 000, every other model the assumed 200 000, and a
+  conversion that rests on the assumed window says so in its report line.
+
 ## Delivery locations found on the way
 
 These are outside the key rows, but they matter to the emitters:
@@ -397,7 +416,17 @@ These are outside the key rows, but they matter to the emitters:
 
 ## Not measured, or not observed in effect
 
-- **Effect in a real session.** The plan requires `agent-sandbox`, `checkpointing` and `compaction.threshold` to be observed in effect. No session was run: every check above passed without a model call, the private homes hold no credentials, and the observation belongs to the real-agent matrix (SAC-M8 host).
+- **Effect in a real session.** The measurement above made no model call.
+  SAC-M11's real-agent test (`crates/ah-cli/tests/agent_config_sac_m11.rs`,
+  `sac_m11_promoted_value_in_effect_real_agent`, run on this host on
+  2026-12-07) then observed three values in effect through each agent's own
+  runner, still without a model call: Codex 0.167.1 `agent-sandbox` (the
+  delivered `[permissions.agent-harbor]` profile under `codex sandbox`
+  refused `.env` and a write outside the workspace), OpenCode 1.19.5
+  `checkpointing` (`opencode debug config` resolved `"snapshot": false` from
+  the delivered session file) and Muse 1.4.15 `compaction.threshold` (the
+  echo provider took `0.75` and refused `75`). Claude Code and Gemini CLI
+  effects need a model call and were not observed.
 - **Qwen Code**: not installed, and there is no source checkout.
 - **Goose**: not installed. Its rows come from the source at `52b3d7164` (1.61.0).
 - **ZCode**: not run (operator rule).

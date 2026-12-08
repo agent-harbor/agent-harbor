@@ -168,7 +168,7 @@ any other server that speaks the protocol.
 - `openai-audio-http`: an ASR backend (`POST /v1/audio/transcriptions`) or a TTS
   backend (`POST /v1/audio/speech`) on an OpenAI-compatible audio endpoint.
 - `realtime-ws`: a dialogue backend that speaks the talker's Realtime-subset
-  WebSocket protocol ([Voice-Channel.md](Voice-Channel.md)).
+  WebSocket protocol ([Voice-Channel.md → Realtime-Subset Talker Protocol](Voice-Channel.md#realtime-subset-talker-protocol)).
 
 Their capability data (languages, streaming, voices, sample rates, the
 talker's context) comes from configuration. When the server publishes the
@@ -299,6 +299,8 @@ pub enum DialogueEvent {
 }
 ```
 
+_Approved 2026-12-07 by ZK (inference-node IN2 dialogue): the `AssistantAudioDelta` variant above, this paragraph, the next one and the `DialogueSession` block._
+
 `AssistantAudioDelta` carries one chunk of the assistant's speech as mono PCM16, for a backend that streams audio to the caller (`realtime-ws`). A backend that plays its audio itself, such as a browser voice dialogue, reports only `AssistantAudioStarted` and `AssistantAudioEnded`.
 
 A `DialogueSession` takes the user's turn and yields the events. The caller interleaves the two: it sends a turn, then reads events until the response is done.
@@ -347,24 +349,25 @@ Agent responses often contain code, tables, and technical content that does not 
 
 ## Crate Architecture
 
-Audio processing is isolated in a dedicated crate so the same pipeline can be embedded in the TUI, WebUI, Electron app, and any other communication channel that receives voice streams. See [Repository Layout](Repository-Layout.md) for the full workspace map.
+Audio processing is isolated in a dedicated crate so the same pipeline can be embedded in the desktop hold-to-talk, the WebUI, the Electron app, and any other communication channel that receives voice streams. See [Repository Layout](Repository-Layout.md) for the full workspace map.
 
-### `ah-audio` — Shared Audio Processing Library
+### `ah-voice` — Shared Audio Processing Library
 
 A Rust library crate that owns all audio concerns: recording, transcription, domain correction, TTS, and VAD. It exposes abstract traits for the ASR/TTS backends and a concrete pipeline that wires them together.
 
-| Responsibility                | Details                                                                                                 |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `TranscriptionProvider` trait | Whisper local (ONNX), OpenAI, Deepgram, Google Cloud STT                                                |
-| `TTSProvider` trait           | System TTS, OpenAI, ElevenLabs                                                                          |
-| `DomainErrorCorrector`        | Vocabulary matching (Levenshtein, Soundex/Metaphone), context disambiguation, compound term recognition |
-| Voice Activity Detection      | Silero VAD via ONNX Runtime                                                                             |
-| Audio I/O                     | Record from mic (cpal), play audio, encode/decode (wav, opus)                                           |
-| Domain dictionary builder     | Consumes vocabulary from `semantic-search` crate                                                        |
-| Content adapter               | Transforms agent responses for speech (skip code blocks, summarize tables)                              |
+| Responsibility                | Details                                                                                                                            |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `TranscriptionProvider` trait | Whisper local (ONNX), OpenAI, Deepgram, Google Cloud STT                                                                           |
+| `TTSProvider` trait           | System TTS, OpenAI, ElevenLabs                                                                                                     |
+| `DomainErrorCorrector`        | Vocabulary matching (Levenshtein, Soundex/Metaphone), context disambiguation, compound term recognition                            |
+| Voice Activity Detection      | Silero VAD via ONNX Runtime                                                                                                        |
+| Audio I/O                     | Record from mic (cpal), play audio, encode/decode (wav, opus)                                                                      |
+| Capture interface             | The one microphone capture interface every surface implements ([Voice Activation](Voice-Activation.md#desktop-global-audio-entry)) |
+| Domain dictionary builder     | Consumes vocabulary from `semantic-search` crate                                                                                   |
+| Content adapter               | Transforms agent responses for speech (skip code blocks, summarize tables)                                                         |
 
 ```rust
-// crates/ah-audio/src/lib.rs
+// crates/ah-voice/src/lib.rs
 
 pub trait TranscriptionProvider: Send + Sync {
     fn transcribe(&self, audio: &AudioBuffer, options: &TranscriptionOptions)
@@ -401,13 +404,15 @@ Dependencies: `cpal` (audio I/O), `ort` (ONNX Runtime for Whisper/VAD), `rusqlit
 
 ### Integration Points
 
-| Consumer               | How it uses `ah-audio`                                                         |
+| Consumer               | How it uses `ah-voice`                                                         |
 | ---------------------- | ------------------------------------------------------------------------------ |
 | `ah-cli`               | `ah voice` subcommands: `start`, `memo`, `transcribe`, `correct`               |
-| `ah-tui`               | Inline voice input widget (mic icon, push-to-talk)                             |
-| WebUI (Electron)       | Voice button calls `ah-audio` via N-API native addon or subprocess             |
-| `ah-core`              | Wires `ah-audio`'s `DomainErrorCorrector` to `ah-doc-index` vocabulary updates |
-| Communication channels | Any channel receiving voice streams delegates to `ah-audio` for transcription  |
+| WebUI (Electron)       | Voice button calls `ah-voice` via N-API native addon or subprocess             |
+| `ah-core`              | Wires `ah-voice`'s `DomainErrorCorrector` to `ah-doc-index` vocabulary updates |
+| Communication channels | Any channel receiving voice streams delegates to `ah-voice` for transcription  |
+
+_The capture-interface row, `ah-voice` in place of the folded `ah-audio`, and no `ah-tui` voice
+input: approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 The voice-input specs that use the pipeline: [Voice Activation](Voice-Activation.md),
 [Voice Transcription](Voice-Transcription.md), [Voice Read-Back](Voice-Read-Back.md) and

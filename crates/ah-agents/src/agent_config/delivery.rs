@@ -194,6 +194,7 @@ pub struct DeliveryPlanner<'a> {
     git: Option<GitWorkspace>,
     git_probed: bool,
     permissions: Option<super::permissions::NativePermissions>,
+    launch_hooks: Option<super::hooks::registration::LaunchHookRegistration>,
 }
 
 impl<'a> DeliveryPlanner<'a> {
@@ -214,6 +215,7 @@ impl<'a> DeliveryPlanner<'a> {
             git: None,
             git_probed: false,
             permissions: None,
+            launch_hooks: None,
         }
     }
 
@@ -439,6 +441,26 @@ impl<'a> DeliveryPlanner<'a> {
         self.git.as_ref()
     }
 
+    /// Place `contents` at `relative` under this session's own directory,
+    /// with no launch argument naming it: a file only Agent Harbor reads (the
+    /// hook snapshot, `super::hooks::session`). Created with the session
+    /// directory and removed with it.
+    pub fn place_in_session_dir(&mut self, relative: &Path, contents: Vec<u8>) -> PathBuf {
+        debug_assert!(
+            is_plain_relative(relative),
+            "{relative:?} must be a plain relative path"
+        );
+        let path = self.context.session_dir.join(relative);
+        self.commit(path.clone(), contents, DeliveryRule::LaunchArgument);
+        path
+    }
+
+    /// Hand the launcher hook entries to merge into its own hook
+    /// configuration (`super::hooks::registration`).
+    pub fn set_launch_hooks(&mut self, hooks: super::hooks::registration::LaunchHookRegistration) {
+        self.launch_hooks = Some(hooks);
+    }
+
     /// The finished plan.
     pub fn finish(mut self) -> DeliveryPlan {
         let exclude_file = if self.exclude_entries.is_empty() {
@@ -459,6 +481,7 @@ impl<'a> DeliveryPlanner<'a> {
             exclude_file,
             exclude_entries: self.exclude_entries.into_iter().collect(),
             permissions: self.permissions,
+            launch_hooks: self.launch_hooks,
         }
     }
 }
@@ -491,6 +514,9 @@ pub struct DeliveryPlan {
     /// settings (`AgentLaunchConfig::agent_config_permissions`); `None` when
     /// no permission value reaches the agent.
     pub permissions: Option<super::permissions::NativePermissions>,
+    /// Hook entries the agent's launcher merges into its own hook
+    /// configuration (a launch form of `super::hooks::registration`).
+    pub launch_hooks: Option<super::hooks::registration::LaunchHookRegistration>,
 }
 
 impl DeliveryPlan {

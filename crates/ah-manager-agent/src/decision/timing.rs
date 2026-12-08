@@ -142,8 +142,10 @@ impl DeadlineEvaluation {
 /// scheduled ([`deadline_step`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeadlineStep {
-    /// Deliver this action to the session.
-    Deliver(ManagerAction),
+    /// Carry out this action: deliver it to the session, or, for a reframe
+    /// or a pass-on, record it on the item. Boxed: an action is large beside
+    /// [`DeadlineStep::Nothing`].
+    Deliver(Box<ManagerAction>),
     /// Deliver nothing: the question stays open for the user and the cache
     /// may expire.
     Nothing,
@@ -161,6 +163,10 @@ pub enum DeadlineStep {
 /// boundary allowed (`specs/Inbox-Prioritization.md` § "Deadline-anchored
 /// timing").
 ///
+/// A reframe and a pass-on are carried out held or not: they send nothing
+/// into the session, so nothing is taken as the question's reply
+/// (`specs/Manager-Agent.md` FM-AREQ55).
+///
 /// "Allowed" is the boundary's verdict, which `DecisionFramework::decide`
 /// already took for the wait the session is held on: `questions` allows
 /// answering a question and `permissions` a permission gate
@@ -168,9 +174,15 @@ pub enum DeadlineStep {
 pub fn deadline_step(consent: &ConsentDecision, held: bool) -> DeadlineStep {
     match consent {
         ConsentDecision::Act(action)
-            if !held || action.kind() == ManagerActionKind::AnswerBlockingQuestion =>
+            if !held
+                || matches!(
+                    action.kind(),
+                    ManagerActionKind::AnswerBlockingQuestion
+                        | ManagerActionKind::Reframe
+                        | ManagerActionKind::PassOn
+                ) =>
         {
-            DeadlineStep::Deliver(action.clone())
+            DeadlineStep::Deliver(Box::new(action.clone()))
         }
         ConsentDecision::Act(_) | ConsentDecision::DeferToHuman(_) => DeadlineStep::Nothing,
     }

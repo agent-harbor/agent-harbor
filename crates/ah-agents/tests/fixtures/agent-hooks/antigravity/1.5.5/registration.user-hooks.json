@@ -1,0 +1,5 @@
+{"ahuser": {"enabled": true,
+ "SessionStart":[{"type":"command","command":"<capture> userSessionStart","timeout":10}],
+ "PreInvocation":[{"type":"command","command":"<capture> userPreInvocation","timeout":10}],
+ "PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"<capture> PreToolUse","timeout":10}]}],
+ "Stop":[{"type":"command","command":"<capture> userStop","timeout":10}]}}
