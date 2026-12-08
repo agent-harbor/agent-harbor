@@ -1838,6 +1838,11 @@
               # packages in a NixOS system's environment.systemPackages.
               install -Dm0644 ${../packaging/linux/polkit/org.agentharbor.approval.policy} \
                 $out/share/polkit-1/actions/org.agentharbor.approval.policy
+              # APR-AREQ14/15: the polkit action the key-custody broker
+              # authenticates the person with before it signs an approval
+              # front-end's decision (ah_key_custody::decision).
+              install -Dm0644 ${../packaging/linux/polkit/dev.agentharbor.approvals.decide.policy} \
+                $out/share/polkit-1/actions/dev.agentharbor.approvals.decide.policy
             ''}
           '';
 
