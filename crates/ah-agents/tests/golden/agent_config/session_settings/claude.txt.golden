@@ -1,0 +1,23 @@
+launch arguments:
+  --settings
+  {"attribution":{"commit":"","pr":""},"autoMemoryEnabled":false,"permissions":{"deny":["Read(./secrets/**)","Read(*.pem)"]},"preferredNotifChannel":"notifications_disabled","respectGitignore":false,"statusLine":{"command":"ah agent status-line --format 'short line'","type":"command"},"theme":"dark"}
+  --effort
+  high
+environment:
+  SAC_M7_PROBE=on
+  DISABLE_TELEMETRY=1
+default model: (none)
+files:
+managed-home settings merged key by key:
+report:
+  effort | delivered | `--effort high`
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | delivered | deny rule `Read(./secrets/**)` in `permissions.deny` of the session's Claude Code settings (`--settings`)
+  context.ignore *.pem | delivered | deny rule `Read(*.pem)` in `permissions.deny` of the session's Claude Code settings (`--settings`)
+  context.respect-gitignore | partial | `respectGitignore` affects only Claude Code's file picker; `respectGitignore` = false in the session's Claude Code settings (`--settings`)
+  telemetry | delivered | DISABLE_TELEMETRY=1 in the agent's environment
+  auto-memory | delivered | `autoMemoryEnabled` = false in the session's Claude Code settings (`--settings`)
+  commit-attribution | delivered | `attribution.commit` = "" in the session's Claude Code settings (`--settings`), `attribution.pr` = "" in the session's Claude Code settings (`--settings`)
+  ui.theme | delivered | `theme` = "dark" in the session's Claude Code settings (`--settings`)
+  ui.notifications | delivered | `preferredNotifChannel` = "notifications_disabled" in the session's Claude Code settings (`--settings`)
+  ui.status-line | delivered | `statusLine` = {"command":"ah agent status-line --format 'short line'","type":"command"} in the session's Claude Code settings (`--settings`)

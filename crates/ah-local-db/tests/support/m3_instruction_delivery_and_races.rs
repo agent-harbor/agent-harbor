@@ -97,6 +97,9 @@ async fn open_recovering_session(
             ),
         ))
         .await?;
+    // The crash every instruction of these tests states is recorded first
+    // (§5 "Persistence"), as the supervisor records the evidence it acts on.
+    record_crash_evidence(store, session_id).await?;
     store
         .claim_recovery(session_id, 0, owner, 60, RecoveryCause::AgentCrash)
         .await?

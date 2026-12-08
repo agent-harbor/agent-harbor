@@ -484,6 +484,14 @@ OPTIONS
                                      Default is engine-derived (see note). Maps to the Manager's
                                      ConsentBoundary; see Configuration.md and
                                      Agent-Question-Automation.md.
+  --completion-criteria <FILE>       The task's completion criteria: a JSON file, or TOML
+                                     when FILE ends in `.toml`, holding the REST
+                                     `completionCriteria` object (required paths and a
+                                     validator command). The task runs on a REST server:
+                                     the one named, else this machine's daemon, which
+                                     `--execution auto` then selects; `--execution local`
+                                     refuses it. See
+                                     [Task-Completion-Criteria.md](../Task-Completion-Criteria.md).
   --priority <LEVEL>                 Priority of the sessions this task creates: urgent,
                                      high, normal or low. Precedence-participating:
                                      --priority > AH_PRIORITY > [inbox] default-priority

@@ -3870,6 +3870,7 @@ impl RestClient {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

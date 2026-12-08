@@ -229,8 +229,11 @@ async fn retire_registered_agent_process(
     Ok(())
 }
 
+/// The private launch directory of a REST-launched session: its child
+/// sockets, its prompt snapshot and its task configuration inputs
+/// (`crate::task_config`).
 #[cfg(unix)]
-fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+pub(crate) fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     let short_session_id = session_id
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -244,8 +247,10 @@ fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     PathBuf::from("/tmp").join(format!("ah-rest-{}-{suffix}", std::process::id()))
 }
 
+/// The private launch directory of a REST-launched session (see the Unix
+/// variant).
 #[cfg(not(unix))]
-fn rest_child_socket_dir(session_id: &str) -> PathBuf {
+pub(crate) fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     let short_session_id = session_id
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -860,6 +865,7 @@ fn remote_rest_create_task_request_for_session(
         priority: Some(session.priority),
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 
@@ -1157,6 +1163,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -1174,6 +1182,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 
@@ -1910,6 +1919,17 @@ fn apply_resume_launch_env(
 ) {
     env_vars.retain(|(key, _)| !config.env_vars.iter().any(|(k, _)| k == key));
     env_vars.extend(config.env_vars.iter().cloned());
+}
+
+/// Name the file of a launch's task configuration inputs to its launcher
+/// ([`crate::task_config::TASK_CONFIG_ENV`]), replacing whatever an operator's
+/// `agent_env_overrides` set for it: the inputs are this launch's own.
+fn push_task_config_env(env_vars: &mut Vec<(String, String)>, file: &Path) {
+    env_vars.retain(|(key, _)| key != crate::task_config::TASK_CONFIG_ENV);
+    env_vars.push((
+        crate::task_config::TASK_CONFIG_ENV.to_string(),
+        file.to_string_lossy().into_owned(),
+    ));
 }
 
 /// Turn a session branch child's first launch into a resumed one
@@ -2690,6 +2710,12 @@ pub struct TaskExecutor {
     /// ([`Self::with_runner_units`]); an executor built for anything else
     /// (a test, the standalone REST server) keeps its runners its children.
     runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, whose path does not
+    /// depend on the daemon's process id: the address a supervised runner
+    /// reconnects to (Agent Session Supervision §4, operator decision
+    /// 2026-12-06, requirement 2). Set by the per-user daemon
+    /// ([`Self::with_daemon_task_manager_socket`]); `None` elsewhere.
+    daemon_task_manager_socket: Option<PathBuf>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// What [`Self::attach_recorder_control`] registered per session, so a
     /// live registration is only replaced by its own owner and
@@ -2798,6 +2824,14 @@ pub struct TaskExecutor {
     /// campaign this executor runs is emitted through
     /// ([`Self::emit_campaign_span_if_root`]).
     campaign_telemetry: Arc<crate::campaign_telemetry::CampaignTelemetry>,
+    /// The notification store whose queues the sessions' `ah agent monitor`
+    /// reads, for `completion.unmet` (`specs/Task-Completion-Criteria.md`
+    /// TCC-AREQ7; [`Self::with_notification_store`]).
+    notification_store: Option<ah_notification_routing::NotificationStore>,
+    /// Per-session completion-criteria state (`completion_gate`).
+    completion_gate: Arc<completion_gate::CompletionGate>,
+    /// How a not-met exit is continued; `None` is the production delivery.
+    completion_continuation: Option<Arc<dyn completion_gate::CompletionContinuation>>,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
@@ -2970,9 +3004,9 @@ impl TaskExecutor {
     ///   its parent session, its role (the `sdk.role` / `role` task label) and
     ///   its sandbox type;
     /// - `AH_TELEMETRY_OTEL`: the session's `[telemetry.otel]` table, when the
-    ///   session's own configuration — its organization's and team's database
-    ///   layers over the file layers of its workspace, with their `enforced`
-    ///   pins applied — sets one.
+    ///   configuration of its task — resolved from `task`, its inputs
+    ///   (`crate::task_config`), with the layers' `enforced` pins applied —
+    ///   sets one.
     ///
     /// The launched process never inherits the daemon's own
     /// [`ah_otel::LAUNCHER_SCOPED_VARIABLES`]: they are always in
@@ -2987,7 +3021,11 @@ impl TaskExecutor {
     /// session is handed a disabled table, so that its processes do not fall
     /// back to a resolution of their own that lacks the database layers'
     /// pins.
-    async fn session_telemetry_env(&self, session: &Session) -> SessionTelemetryEnv {
+    async fn session_telemetry_env(
+        &self,
+        session: &Session,
+        task: &crate::task_config::TaskConfigInputs,
+    ) -> SessionTelemetryEnv {
         let root = self.campaign_root(&session.id, &session.parent_session_ids).await;
         let scope = self.session_scope(session).await;
         let attributes = ah_otel::LaunchSessionAttributes {
@@ -3007,7 +3045,7 @@ impl TaskExecutor {
             campaign_key: Some(root),
         };
         let mut env: Vec<(String, String)> = attributes.env_pair().into_iter().collect();
-        let table = self.session_otel_table(session, &scope).await;
+        let table = crate::session_otel::task_otel_table(&session.id, task.clone()).await;
         let refused = match table {
             Ok(Some(table)) => match ah_otel::launch::launch_env(&table, None) {
                 Ok(pairs) => {
@@ -3310,6 +3348,7 @@ impl TaskExecutor {
             socket_dir: None,
             runner_supervision: Default::default(),
             runner_units: false,
+            daemon_task_manager_socket: None,
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             recorder_control_attachments: Arc::new(Mutex::new(HashMap::new())),
             undelivered_recorder_stops: Arc::new(Mutex::new(HashMap::new())),
@@ -3335,6 +3374,9 @@ impl TaskExecutor {
             ),
             session_database_path: None,
             campaign_telemetry: Arc::default(),
+            notification_store: None,
+            completion_gate: Arc::default(),
+            completion_continuation: None,
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
@@ -3388,6 +3430,15 @@ impl TaskExecutor {
     /// daemon sets it.
     pub fn with_runner_units(mut self, enabled: bool) -> Self {
         self.runner_units = enabled;
+        self
+    }
+
+    /// Give the supervised runners this executor launches `socket`, the
+    /// daemon's stable task-manager socket, to reconnect to (Agent Session
+    /// Supervision §4, operator decision 2026-12-06, requirement 2). The
+    /// per-user daemon sets it; `None` passes no address.
+    pub fn with_daemon_task_manager_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.daemon_task_manager_socket = socket;
         self
     }
 
@@ -3767,6 +3818,7 @@ impl TaskExecutor {
             socket_dir: self.socket_dir.clone(),
             runner_supervision: self.runner_supervision.clone(),
             runner_units: self.runner_units,
+            daemon_task_manager_socket: self.daemon_task_manager_socket.clone(),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             recorder_control_attachments: Arc::clone(&self.recorder_control_attachments),
             undelivered_recorder_stops: Arc::clone(&self.undelivered_recorder_stops),
@@ -3786,6 +3838,9 @@ impl TaskExecutor {
             execution_settings: self.execution_settings.clone(),
             session_database_path: self.session_database_path.clone(),
             campaign_telemetry: Arc::clone(&self.campaign_telemetry),
+            notification_store: self.notification_store.clone(),
+            completion_gate: Arc::clone(&self.completion_gate),
+            completion_continuation: self.completion_continuation.clone(),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -4988,7 +5043,18 @@ impl TaskExecutor {
         // and its telemetry (M4).
         env_vars
             .extend(self.session_trace_env(session_id, &session.session.parent_session_ids).await);
-        let telemetry = self.session_telemetry_env(&session.session).await;
+        // The relaunch resolves the configuration its task launched with, and
+        // its launcher is handed the same inputs (CKS-M2).
+        let task_config = self.launched_task_config(session_id, &session).await?;
+        let launch_dir = rest_child_socket_dir(session_id);
+        ensure_private_dir(&launch_dir).with_context(|| {
+            format!("prepare the private launch directory for session {session_id}")
+        })?;
+        let task_config_file =
+            crate::task_config::write_task_config_file(&launch_dir, &task_config)
+                .with_context(|| format!("refusing to relaunch session {session_id}"))?;
+        push_task_config_env(&mut env_vars, &task_config_file);
+        let telemetry = self.session_telemetry_env(&session.session, &task_config).await;
         env_vars.extend(telemetry.set);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
@@ -5036,7 +5102,13 @@ impl TaskExecutor {
         let mut handed_off_connectors = Vec::new();
         if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
             let (mcp_config, handed_off) = self
-                .consume_task_extras(session_id, &session, None, &extensions_request)
+                .consume_task_extras(
+                    session_id,
+                    &session,
+                    None,
+                    &task_config,
+                    &extensions_request,
+                )
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
             if let Some(mcp_config) = mcp_config {
@@ -5473,6 +5545,8 @@ impl TaskExecutor {
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             hub: Arc::clone(&self.task_socket_hub),
             turn_controls: self.turn_controls.clone(),
+            turn_end_hook: Some(self.completion_turn_end_hook()),
+            completion_gate: Arc::clone(&self.completion_gate),
         }
     }
 
@@ -5851,6 +5925,48 @@ impl TaskExecutor {
         LaunchSecrets::from_server_environment(needs)
     }
 
+    /// The configuration inputs of `internal_session`'s task, gathered now from
+    /// its workspace path and its configuration scope
+    /// ([`crate::task_config::gather_task_config_inputs`]): what every task key
+    /// this executor reads for the task is resolved from, and what its launch
+    /// is handed (`specs/Configuration.md` § "Per-task resolution"). The
+    /// executor's own working directory is never one of them.
+    async fn gather_task_config(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<crate::task_config::TaskConfigInputs> {
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        let root = crate::task_config::session_workspace_root(&internal_session.session);
+        crate::task_config::gather_task_config_inputs(&self.db, &scope, root.as_deref())
+            .await
+            .with_context(|| {
+                format!("refusing to launch session {session_id}: its configuration cannot be read")
+            })
+    }
+
+    /// The configuration inputs a relaunch of `internal_session` resolves:
+    /// those its launch recorded, so a running task keeps the resolution it
+    /// launched with, else gathered now
+    /// ([`crate::task_config::session_task_config`]).
+    async fn launched_task_config(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+    ) -> Result<crate::task_config::TaskConfigInputs> {
+        let scope = self.extras_config_scope(session_id, internal_session).await;
+        crate::task_config::session_task_config(
+            &self.db,
+            &internal_session.session,
+            &scope,
+            &rest_child_socket_dir(session_id),
+        )
+        .await
+        .with_context(|| {
+            format!("refusing to relaunch session {session_id}: its configuration cannot be read")
+        })
+    }
+
     /// The configuration scope a session's Extensions resolve in: its own
     /// configuration scopes (WA1), its team's and its workspace's DB layers on
     /// top of the organization's. An unreadable scope falls back to the
@@ -5930,9 +6046,13 @@ impl TaskExecutor {
         };
         let route = self.connector_check_route(&internal_session.session, from_named_view).await;
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extensions_consume::refuse_unlaunchable_connector_set(
+        // Before provisioning: the configuration of the workspace the task
+        // names, which provisioning copies or uses in place.
+        let task = self.gather_task_config(session_id, internal_session).await?;
+        crate::extensions_consume::refuse_unlaunchable_task_connector_set(
             &self.db,
             &scope,
+            Some(&task),
             &request,
             &Self::extras_store_with_builtins(),
             &self.entitlement_source,
@@ -6050,6 +6170,7 @@ impl TaskExecutor {
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
+        task: &crate::task_config::TaskConfigInputs,
         request: &ah_rest_api_contract::ExtensionsRequest,
     ) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let workspace_root: PathBuf = provisioned_workspace
@@ -6069,9 +6190,10 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extensions_consume::consume_task_extras_with_builtins(
+        match crate::extensions_consume::consume_task_extras_for_task(
             &self.db,
             &scope,
+            Some(task),
             request,
             &store,
             agent,
@@ -7071,6 +7193,36 @@ impl TaskExecutor {
         // The request is the one stored with the session
         // (`InternalSession::extensions_request`), so a relaunch reads the same one;
         // one stored but unreadable refuses the launch.
+        //
+        // Every task key this launch reads — the Extensions below, the prompt,
+        // the session's telemetry — and its launcher resolve from one set of
+        // inputs, gathered here once its workspace path is final
+        // (`specs/Configuration.md` § "Per-task resolution", CKS-M2).
+        let task_config = match self.gather_task_config(session_id, &internal_session).await {
+            Ok(task_config) => task_config,
+            Err(error) => {
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
         let stored_extras = stored_task_extensions_request(&internal_session, session_id);
         let task_extensions_request = stored_extras.as_ref().ok().cloned().flatten();
         let consumed = match (&stored_extras, task_extensions_request.as_ref()) {
@@ -7080,6 +7232,7 @@ impl TaskExecutor {
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
+                    &task_config,
                     extensions_request,
                 )
                 .await,
@@ -7134,6 +7287,7 @@ impl TaskExecutor {
             &self.db,
             session_id,
             &internal_session.session,
+            Some(&task_config),
             task_extensions_request.as_ref(),
             &self.entitlement_source,
         )
@@ -7349,7 +7503,7 @@ impl TaskExecutor {
         // OpenTelemetry (M4): the session's telemetry table and the session
         // attributes its recorder exports with; the daemon's own are withheld
         // (`telemetry_remove`, applied with the envelope's removals below).
-        let telemetry = self.session_telemetry_env(&internal_session.session).await;
+        let telemetry = self.session_telemetry_env(&internal_session.session, &task_config).await;
         env_vars.extend(telemetry.set);
         let telemetry_remove = telemetry.remove;
         env_vars.push((
@@ -7395,6 +7549,12 @@ impl TaskExecutor {
             "AH_SOCKET_DIR".to_string(),
             child_socket_dir.to_string_lossy().to_string(),
         ));
+        // The launcher resolves every configuration of the task from the
+        // inputs this launch resolved from, named in `AH_TASK_CONFIG` (CKS-M2).
+        let task_config_file =
+            crate::task_config::write_task_config_file(&child_socket_dir, &task_config)
+                .with_context(|| format!("refusing to launch session {session_id}"))?;
+        push_task_config_env(&mut env_vars, &task_config_file);
 
         // M10: the session's `ah agent record` runs its live Anti-Halting
         // Monitor (on the bridge the shim in the agent's commands reports to;
@@ -7671,15 +7831,15 @@ impl TaskExecutor {
         // on a broken configuration so it never blocks an agent launch.
         let task_prompt = {
             let base = internal_session.session.task.prompt.clone();
-            let org_id = internal_session
-                .session
-                .org_id
-                .as_deref()
-                .unwrap_or(ah_local_db::DEFAULT_TENANT_ID);
-            let workspace_root =
-                std::path::Path::new(&internal_session.session.workspace.mount_path);
-            match crate::config::resolve_session_org_context(&self.db, org_id, Some(workspace_root))
-                .await
+            // The task's own configuration (CKS-M2): its organization's and
+            // team's database layers, its workspace file and its repository's
+            // files, as the launcher resolves them.
+            match crate::task_config::resolve_task_configuration_blocking(
+                task_config.clone(),
+                Vec::new(),
+            )
+            .await
+            .and_then(|resolved| crate::config::org_context_from_configuration(&resolved.json))
             {
                 Ok(Some(ctx)) => match ctx.people_prose_preamble_from_config() {
                     Some(preamble) => format!("{preamble}\n\n{base}"),
@@ -9660,8 +9820,37 @@ impl TaskExecutor {
             self.cleanup_command_trace_bridge(&session_id, TraceBridgeTeardown::Finished)
                 .await;
 
-            if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
+            let settled = self.session_store.get_session(&session_id).await?;
+            let found = settled.is_some();
+            if let Some(mut internal_session) = settled {
                 let already_terminal = internal_session.session.status.is_terminal();
+                // A session whose task declared completion criteria has them
+                // evaluated at an exit with status 0, before the status the
+                // exit publishes is decided (Task-Completion-Criteria.md
+                // TCC-AREQ3). The evaluation runs the task's validator, which
+                // may take minutes, so it runs in the background rather than
+                // holding up this sweep for every other session; it finishes
+                // the settlement itself.
+                if !already_terminal && outcome.success {
+                    if let Some(criteria) = internal_session.completion_criteria.take() {
+                        let executor = self.clone_for_background_task();
+                        tokio::spawn(async move {
+                            Arc::clone(&executor)
+                                .settle_exit_by_criteria(&session_id, criteria)
+                                .await;
+                            if let Err(error) =
+                                executor.finish_session_settlement(&session_id, true).await
+                            {
+                                warn!(
+                                    %session_id,
+                                    error = %format!("{error:#}"),
+                                    "could not finish settling a session after its completion check"
+                                );
+                            }
+                        });
+                        continue;
+                    }
+                }
                 // A supervised session's launcher that exits 0 without a
                 // completion proof leaves the session waiting for the manager,
                 // `interrupted`, never `completed` (Agent Session Supervision
@@ -9744,27 +9933,36 @@ impl TaskExecutor {
                         )
                         .await;
                 }
-
-                if let Err(err) =
-                    self.reconcile_parent_task_after_session_terminal(&session_id).await
-                {
-                    warn!(
-                        session_id = %session_id,
-                        error = %err,
-                        "Failed to reconcile parent task status after session completion"
-                    );
-                }
-                // OpenTelemetry (M5): a campaign root that ended ends its
-                // campaign span.
-                self.emit_campaign_span_if_root(&session_id).await;
             }
 
-            self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(&session_id)
-                .await?;
+            self.finish_session_settlement(&session_id, found).await?;
 
             // TODO: Clean up workspace, logs, etc.
         }
 
+        Ok(())
+    }
+
+    /// What follows the settlement of a launcher's exit, once the session's
+    /// status is published: the parent task's status and the campaign span
+    /// (when the session was found), then the provider image the launch
+    /// used. Shared by the completion sweep and the settlement that follows a
+    /// completion check (`completion_gate`).
+    async fn finish_session_settlement(&self, session_id: &str, found: bool) -> Result<()> {
+        if found {
+            if let Err(err) = self.reconcile_parent_task_after_session_terminal(session_id).await {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "Failed to reconcile parent task status after session completion"
+                );
+            }
+            // OpenTelemetry (M5): a campaign root that ended ends its
+            // campaign span.
+            self.emit_campaign_span_if_root(session_id).await;
+        }
+        self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
+            .await?;
         Ok(())
     }
 
@@ -10682,6 +10880,9 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            // Folded into the episode it precedes by the
+                            // client; never returned (Session-Analytics M7 D2).
+                            | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -11409,9 +11610,134 @@ struct RecorderRoutes {
     hub: Arc<crate::task_socket::TaskSocketHub>,
     /// Each session's ACP client turn-control link.
     turn_controls: TurnControls,
+    /// Called with the session id for each turn end the recorder reports
+    /// (`specs/Task-Completion-Criteria.md` TCC-AREQ3); `None` evaluates
+    /// nothing.
+    turn_end_hook: Option<completion_gate::TurnEndHook>,
+    /// Whether a recorder status must not be published because a met
+    /// verdict is completing the session (TCC-AREQ6).
+    completion_gate: Arc<completion_gate::CompletionGate>,
+}
+
+/// What a recorder's event means for the session's completion criteria
+/// (`specs/Task-Completion-Criteria.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionRelevance {
+    /// Nothing.
+    None,
+    /// A turn end: once stored, the criteria are evaluated (TCC-AREQ3).
+    TurnEnd,
+    /// Not published: a status reported for the stop that fenced a session a
+    /// met verdict is completing (TCC-AREQ6 step 1), or the recorder's own
+    /// settlement of an exit with status 0 of a session that declared
+    /// criteria, which the executor settles by evaluating them instead
+    /// (TCC-AREQ3 trigger 2).
+    Suppressed,
+}
+
+/// What one recorder connection has learned about its session's completion
+/// criteria (see [`RecorderRoutes::completion_relevance`]).
+#[derive(Debug, Default)]
+struct CompletionFilter {
+    /// Whether the session declared criteria; read once, when first needed.
+    has_criteria: Option<bool>,
+    /// Whether the recorder's SS-15 wait for an exit with status 0 was
+    /// withheld, so the `interrupted` that follows it is withheld too.
+    exit_wait_withheld: bool,
+}
+
+impl CompletionFilter {
+    async fn has_criteria(
+        &mut self,
+        session_store: &Arc<dyn SessionStore>,
+        session_id: &str,
+    ) -> bool {
+        if let Some(known) = self.has_criteria {
+            return known;
+        }
+        // A session that cannot be read is treated as having none: the
+        // recorder's settlement is then published as it always was.
+        let known = session_store
+            .get_session(session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|session| session.completion_criteria.is_some());
+        self.has_criteria = Some(known);
+        known
+    }
 }
 
 impl RecorderRoutes {
+    /// What `event` from `session_id`'s recorder means for its completion
+    /// criteria.
+    ///
+    /// Every REST session's recorder settles the end of its agent itself and
+    /// sends that settlement before its launcher exits: `completed` for an
+    /// exit with status 0, or, for a supervised session, SS-15's wait (the
+    /// reason as an error, the awaiting-input pair) and `interrupted`. For a
+    /// session that declared criteria that settlement is withheld, so the
+    /// session is still running when the executor reaps the launcher and
+    /// settles the exit by evaluating the criteria (TCC-AREQ3 trigger 2). Any
+    /// other end (a non-zero exit, a signal, a stop) passes through.
+    async fn completion_relevance(
+        &self,
+        session_store: &Arc<dyn SessionStore>,
+        session_id: &str,
+        event: &SessionEvent,
+        filter: &mut CompletionFilter,
+    ) -> CompletionRelevance {
+        use ah_domain_types::session_supervision::{
+            ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+        };
+        let zero_exit_request = ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST.as_bytes();
+        if matches!(event, SessionEvent::Status(_))
+            && self.completion_gate.suppresses_recorder_status(session_id)
+        {
+            return CompletionRelevance::Suppressed;
+        }
+        let zero_exit_settlement = match event {
+            SessionEvent::Error(error) => {
+                error.message.as_slice() == ZERO_EXIT_WITHOUT_PROOF_REASON.as_bytes()
+            }
+            SessionEvent::SessionAwaitingInput(park) => {
+                park.request.as_slice() == zero_exit_request
+            }
+            SessionEvent::SessionAwaitingInputKind(kind) => {
+                kind.request.as_slice() == zero_exit_request
+            }
+            SessionEvent::Status(status) => {
+                status.status == SessionStatus::Completed
+                    || (status.status == SessionStatus::Interrupted && filter.exit_wait_withheld)
+            }
+            _ => false,
+        };
+        if zero_exit_settlement && filter.has_criteria(session_store, session_id).await {
+            if !matches!(event, SessionEvent::Status(_)) {
+                filter.exit_wait_withheld = true;
+            }
+            return CompletionRelevance::Suppressed;
+        }
+        match event {
+            SessionEvent::SessionAwaitingInputKind(kind)
+                if kind.kind == ah_rest_api_contract::AwaitingInputKind::TurnEnded
+                    && kind.request.as_slice() != zero_exit_request =>
+            {
+                CompletionRelevance::TurnEnd
+            }
+            _ => CompletionRelevance::None,
+        }
+    }
+
+    /// Run what a stored event of `relevance` asks for.
+    fn after_stored(&self, session_id: &str, relevance: CompletionRelevance) {
+        if relevance == CompletionRelevance::TurnEnd {
+            if let Some(hook) = &self.turn_end_hook {
+                hook(session_id.to_string());
+            }
+        }
+    }
+
     /// Register `sender` as `claim`'s session's recorder route.
     ///
     /// A claim is only ever made by `ah_core::recorder_control::authorize`, so
@@ -11523,6 +11849,8 @@ impl RecorderRoutes {
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             hub,
             turn_controls: TurnControls::default(),
+            turn_end_hook: None,
+            completion_gate: Arc::default(),
         }
     }
 }
@@ -11775,6 +12103,28 @@ async fn serve_registered_prompt_subscriber(
     Ok(())
 }
 
+/// Store a runner report carried on an attested recorder control connection
+/// of `session_id` (Agent Session Supervision §3.3), logging what became of
+/// it: never an error of the connection.
+async fn store_runner_report(pool: &sqlx::AnyPool, session_id: &str, report_json: &[u8]) {
+    use ah_session_supervision::runner_reports::{CarriedReport, store_carried_report};
+    match store_carried_report(pool, session_id, report_json).await {
+        Ok(CarriedReport::Recorded(outcome)) => {
+            debug!(session = %session_id, ?outcome, "runner report");
+        }
+        Ok(CarriedReport::Malformed(error)) => {
+            warn!(session = %session_id, %error, "dropping a malformed runner report");
+        }
+        Ok(CarriedReport::OtherSession(reported)) => {
+            warn!(session = %session_id, %reported, "dropping a runner report that names another session");
+        }
+        Ok(CarriedReport::NoSessionRow) => {
+            debug!(session = %session_id, "no session row; the runner report is not stored");
+        }
+        Err(error) => warn!(session = %session_id, %error, "could not store the runner report"),
+    }
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -12000,6 +12350,7 @@ async fn handle_recorder_connection(
     // set `producer_drained`, and whichever arrives first stops the read loop,
     // so the terminal status is published exactly once.
     let mut last_reported_status = None;
+    let mut completion_filter = CompletionFilter::default();
     let mut event_persistence_failed = false;
     let mut producer_drained = false;
     // The runner's usage-timing carriers (`SessionEventSeq` frames numbered
@@ -12063,6 +12414,17 @@ async fn handle_recorder_connection(
                 let Some(event) = usage_timing.fold(event) else {
                     continue;
                 };
+                let completion = routes
+                    .completion_relevance(
+                        &session_store,
+                        &session_id,
+                        &event,
+                        &mut completion_filter,
+                    )
+                    .await;
+                if completion == CompletionRelevance::Suppressed {
+                    continue;
+                }
                 let reported_status = match &event {
                     SessionEvent::Status(status) => Some(status.status.clone()),
                     _ => None,
@@ -12123,6 +12485,7 @@ async fn handle_recorder_connection(
                         if let Some(status) = reported_status {
                             last_reported_status = Some(status);
                         }
+                        routes.after_stored(&session_id, completion);
                     }
                     Err(error) => {
                         event_persistence_failed = true;
@@ -12241,8 +12604,21 @@ async fn handle_recorder_connection(
             Ok(TaskManagerMessage::SessionEventSeq(payload))
                 if payload.is_usage_timing_carrier() =>
             {
-                if let Ok(carrier @ SessionEvent::LlmUsageTiming(_)) = payload.decode_event() {
-                    let _ = usage_timing.fold(carrier);
+                match payload.decode_event() {
+                    Ok(carrier @ SessionEvent::LlmUsageTiming(_)) => {
+                        let _ = usage_timing.fold(carrier);
+                    }
+                    // A runner's report (Agent Session Supervision §3.3):
+                    // stored from the attested recorder control connection
+                    // only, as the daemon's aggregator stores it; the runner
+                    // this executor launched reports here until its daemon
+                    // goes, and to the daemon's stable socket after.
+                    Ok(SessionEvent::RunnerReport(report)) if accepts_recorder_control => {
+                        if let Some(pool) = append_pool.as_ref() {
+                            store_runner_report(pool, &session_id, &report.report_json).await;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(TaskManagerMessage::SessionEventSeq(payload)) => {
@@ -12253,6 +12629,17 @@ async fn handle_recorder_connection(
                 if let Some(event) =
                     payload.decode_event().ok().and_then(|event| usage_timing.fold(event))
                 {
+                    let completion = routes
+                        .completion_relevance(
+                            &session_store,
+                            &session_id,
+                            &event,
+                            &mut completion_filter,
+                        )
+                        .await;
+                    if completion == CompletionRelevance::Suppressed {
+                        continue;
+                    }
                     // M8c: durably append + cumulative-ack before the in-memory
                     // store, reusing the hot-upgrade sequenced-frame number as
                     // the append-store sequence so a replayed SessionEventSeq is
@@ -12287,6 +12674,7 @@ async fn handle_recorder_connection(
                             if let Some(status) = reported_status {
                                 last_reported_status = Some(status);
                             }
+                            routes.after_stored(&session_id, completion);
                         }
                         Err(error) => {
                             event_persistence_failed = true;
@@ -12407,6 +12795,17 @@ async fn handle_recorder_connection(
             }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
+                    let completion = routes
+                        .completion_relevance(
+                            &session_store,
+                            &session_id,
+                            &event,
+                            &mut completion_filter,
+                        )
+                        .await;
+                    if completion == CompletionRelevance::Suppressed {
+                        continue;
+                    }
                     let reported_status = match &event {
                         SessionEvent::Status(status) => Some(status.status.clone()),
                         _ => None,
@@ -12416,6 +12815,7 @@ async fn handle_recorder_connection(
                             if let Some(status) = reported_status {
                                 last_reported_status = Some(status);
                             }
+                            routes.after_stored(&session_id, completion);
                         }
                         Err(error) => {
                             event_persistence_failed = true;
@@ -13976,6 +14376,8 @@ fn starting_point_filesystem_snapshot_reference(
     }
 }
 
+mod adopted_runner;
+mod completion_gate;
 mod managed_launch;
 
 #[cfg(test)]

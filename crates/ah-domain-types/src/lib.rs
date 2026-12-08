@@ -127,8 +127,8 @@ pub use session_account::{
 pub use session_event::{
     AgentSessionReport, CostLineage, DelegationKind, LlmUsageRecord, ModalityTokenUsage,
     OrchestrationKind, OutputStats, PermissionOptionKind, PipelineSegmentStatus, PlanEntry,
-    PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
-    TokenUsage, TokenUsagePhase, TokenUsageSource,
+    PlanEntryStatus, PreventedHaltLeafCount, SessionAgentQuestionKind, SessionAgentQuestionOption,
+    SessionEvent, TokenUsage, TokenUsagePhase, TokenUsageSource,
 };
 pub use session_execution_profile::{
     ProfileChangeKind, ProfileSubject, ProfileVersionRef, SESSION_EXECUTION_PROFILE_CHANGED_EVENT,

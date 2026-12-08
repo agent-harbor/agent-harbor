@@ -333,6 +333,13 @@ pub struct InternalSession {
     /// reach. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// What completes the session (`CreateTaskRequest::completion_criteria`,
+    /// `specs/Task-Completion-Criteria.md` TCC-AREQ1): stored with the session
+    /// so every turn, every relaunch and a restarted server evaluate the same
+    /// criteria. `None` when the creator declared none. Not part of the public
+    /// `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The cleanup handle of the workspace the executor provisioned for the
     /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
     /// Recorded together with the workspace's mount path before the agent
@@ -550,6 +557,9 @@ struct PersistedSessionRuntimeParts {
     extensions_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings ([`InternalSession::manager_request`]).
     manager_request: Option<ah_rest_api_contract::ManagerRequest>,
+    /// The session's completion criteria
+    /// ([`InternalSession::completion_criteria`]).
+    completion_criteria: Option<ah_rest_api_contract::CompletionCriteria>,
     /// The provisioned workspace's cleanup handle
     /// ([`InternalSession::provisioned_workspace_cleanup`]).
     provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
@@ -608,6 +618,11 @@ const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 /// session's, and a direct launch's, which the CLI writes on the row it
 /// registers (`specs/Manager-Agent.md` FM-AREQ8).
 pub const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
+
+/// The key the persisted record stores the session's completion criteria
+/// under ([`InternalSession::completion_criteria`],
+/// `specs/Task-Completion-Criteria.md` TCC-AREQ1).
+pub const PERSISTED_COMPLETION_CRITERIA_KEY: &str = "completion_criteria";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -755,6 +770,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 serde_json::to_value(manager).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(criteria) = internal.completion_criteria.as_ref() {
+            map.insert(
+                PERSISTED_COMPLETION_CRITERIA_KEY.to_string(),
+                serde_json::to_value(criteria).unwrap_or(serde_json::Value::Null),
+            );
+        }
         if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
             map.insert(
                 PERSISTED_WORKSPACE_CLEANUP_KEY.to_string(),
@@ -816,6 +837,20 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
                 })
                 .ok()
         });
+    // Criteria that do not read back (a record written by a newer server) are
+    // logged and read as none: the session then settles as SS-15 settles a
+    // session without criteria, which never publishes `completed` for a
+    // supervised one.
+    let completion_criteria = value
+        .get(PERSISTED_COMPLETION_CRITERIA_KEY)
+        .filter(|criteria| !criteria.is_null())
+        .and_then(|criteria| {
+            serde_json::from_value::<ah_rest_api_contract::CompletionCriteria>(criteria.clone())
+                .map_err(|error| {
+                    tracing::warn!(%error, "stored completion criteria do not read back; ignored");
+                })
+                .ok()
+        });
     // A handle that does not read back is logged, not dropped silently: the
     // workspace it names stays held until an operator removes it.
     let provisioned_workspace_cleanup = value
@@ -865,6 +900,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         allowed_tools,
         extensions_request,
         manager_request,
+        completion_criteria,
         provisioned_workspace_cleanup,
         llm_provider,
         description,
@@ -2155,6 +2191,7 @@ impl SessionStore for InMemorySessionStore {
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -3980,6 +4017,7 @@ impl DatabaseSessionStore {
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extensions_request: persisted.extensions_request,
             manager_request: persisted.manager_request,
+            completion_criteria: persisted.completion_criteria,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
@@ -4033,6 +4071,9 @@ impl DatabaseSessionStore {
         // enforces (`specs/Manager-Agent.md` FM-AREQ8).
         if persisted.manager_request.is_some() {
             cached.manager_request = persisted.manager_request;
+        }
+        if persisted.completion_criteria.is_some() {
+            cached.completion_criteria = persisted.completion_criteria;
         }
         // The handle is the store's (its own table), never the cache's.
         if persisted.session.handle.is_some() {
@@ -4556,7 +4597,46 @@ impl DatabaseSessionStore {
             return;
         };
         let size_hint = size_hint.unwrap_or_else(|| encoded_len(event));
+        self.seed_topic_prevented_halts(&topic, session_id, seq).await;
         topic.publish_as(seq as u64, event.clone(), size_hint);
+    }
+
+    /// Seed `topic`'s prevented-halts level (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1) from the session's events this store holds before `seq`,
+    /// when the topic does not know it: a topic entered mid-session (after an
+    /// eviction or a restart, or by the roster or a follower) learns the
+    /// level of the whole session here, before its next event, so no
+    /// follower reads history for it
+    /// ([`crate::active_session::ActiveSession::seed_prevented_halts`]).
+    ///
+    /// Called under the session's append lock, before the event at `seq` is
+    /// published, so the store's events cache holds exactly the session's
+    /// events before it (its length numbers the appended event). A
+    /// producer-numbered (direct) session's uploads are not in that cache,
+    /// so its topic is never seeded from it.
+    async fn seed_topic_prevented_halts(
+        &self,
+        topic: &crate::active_session::ActiveSession,
+        session_id: &str,
+        seq: usize,
+    ) {
+        if seq <= 1
+            || topic.numbering() == Some(crate::active_session::Numbering::Producer)
+            || topic.knows_prevented_halts()
+        {
+            return;
+        }
+        let halts = {
+            // Folded under the cache's read lock rather than copying the
+            // events out: once per topic entry, and readers are not blocked.
+            let events = self.events.read().await;
+            let Some(before) = events.get(session_id).and_then(|events| events.get(..seq - 1))
+            else {
+                return;
+            };
+            crate::active_session::TopicPreventedHalts::of_history(session_id, before)
+        };
+        topic.seed_prevented_halts(seq as u64, halts);
     }
 
     /// The topic of `session_id`, entered from its cached row if it has none
@@ -4762,6 +4842,7 @@ impl DatabaseSessionStore {
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
+            self.seed_topic_prevented_halts(topic, session_id, seq).await;
             topic.publish_as(seq as u64, event.clone(), size_hint);
         }
 
@@ -5485,6 +5566,7 @@ impl DatabaseSessionStore {
                         request.extensions.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
+                    completion_criteria: request.completion_criteria.clone(),
                     provisioned_workspace_cleanup: None,
                     session: Session {
                         cost: None,
@@ -8324,6 +8406,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -10239,6 +10322,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
         let launch_params = TaskLaunchParamsRecord {
             id: 0,

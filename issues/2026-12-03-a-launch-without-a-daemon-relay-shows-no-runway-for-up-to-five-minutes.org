@@ -1,0 +1,92 @@
+#+TITLE: A launch without a daemon relay shows no runway for up to five minutes
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-03
+  :owner: the remote proxy's lane (selection-and-accounts manager; ra-proxy-quiet)
+  :observed_in: agents 886202e68a and cf9e43eed6, nixos-ci-bare-003
+  :area: crates/ah-cli/src/agent/remote_llm_proxy/daemon_account_source.rs, crates/ah-tui/src/view_model/account_popup.rs, crates/ah-rest-client/src/herd.rs
+  :related: [[file:2026-12-03-three-remote-llm-proxy-e2e-tests-fail-on-agents.org][2026-12-03-three-remote-llm-proxy-e2e-tests-fail-on-agents.org]], [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]]
+  :END:
+
+* Observed
+
+  =e2e_remote_proxy_runway_and_account_popup_reach_the_live_view= fails on
+  both commits. Under nextest it is killed at the binary's 60 s limit. Run
+  straight from its test binary, with no limit (bare-003, load around 18),
+  it runs 117 s and fails its own assertion:
+
+  #+begin_example
+  the segment counts down the hub's runway of about 100 minutes: ""
+  #+end_example
+
+  The hub serves the runway (=exhausts_at=, 30 %/h, 99 minutes). The four
+  usage records are counted 12 s after the launch. The status bar's runway
+  segment (=⟳=) never appears, so the script's first screen step waits out
+  its 90 s patience. The account popup, opened by the script, shows the
+  account at once: opening it asks the source then and there.
+
+* Cause
+
+  A launch that no daemon relay serves (the test runs no daemon; in
+  production, a device whose daemon is down, or relays another hub) reads
+  its account on RA-M3's hub fallback, which polls every 5 minutes
+  (=FALLBACK_POLL_INTERVAL=, 0f338e161a2). RA-M11's =PollPacer= draws the
+  first poll of a model uniformly within its period, to spread a mass
+  relaunch. With the 30 s period RA-M11 was built for, the first read came
+  within 30 s; with the fallback's 5 minutes it comes anywhere within 5
+  minutes. Until it does, the status bar has no runway and no account. Each
+  change was right on its own; together they hid the runway of a launch.
+
+* Fix
+
+  The first read of a launch moves to the launch, and only the first:
+
+  - =PollPacer::with_first_spread= draws the first poll over a shorter
+    span (never more than the period). The cadence after it is the
+    period's, as before.
+  - =AccountSource::first_poll_spread= lets a source name that span
+    (=None=: the whole period, so the per-wrapper 30 s poll and RA-M11's
+    mass-relaunch spread are unchanged).
+  - =DaemonAccountSource= names =FALLBACK_FIRST_READ_SPREAD=, 3 s
+    (=FIRST_CONNECT_SPREAD=, the spread of a stream's first connection),
+    for its hub fallback. A launch with a relay is fed by it and reads the
+    hub not at all, as before.
+
+** Requests per launch, before and after
+
+  A launch on the hub fallback, which lasts =T=:
+
+  | | first hub read | then | reads in the first hour |
+  |-+----------------+------+-------------------------|
+  | before | uniform in 0-5 min (mean 2.5 min) | every 5 min ±20 % | about 12 |
+  | after | uniform in 0-3 s | every 5 min ±20 % | about 12 |
+
+  The steady state is unchanged: 12 reads an hour per launch on the
+  fallback, and none for a launch the daemon's relay serves. The first read
+  only moves earlier. The one difference is a launch shorter than its first
+  draw: before, it might end before reading at all; now it reads once. So a
+  launch adds at most one hub read, and no per-wrapper 30 s poll returns
+  (RA-M3's 600/min problem). Launches that start together spread their
+  first reads over 3 s, as their streams' first connections already do.
+
+* Tests
+
+  - =a_launch_on_the_hub_fallback_reads_once_at_launch_then_keeps_the_cadence=
+    (=ah-tui=, the account model): the launch's read is scheduled within 3 s,
+    made once, followed by the 5-minute cadence; four minutes of ticks make
+    no second read: at most one hub read before the first periodic poll.
+  - =the_hub_fallback_reads_first_within_three_seconds_then_every_five_minutes=
+    (=ah-cli=, the daemon source with no daemon).
+  - =a_long_poll_with_a_short_first_spread_reads_first_within_it_then_keeps_its_period=
+    (=ah-rest-client=, the pacer).
+  - =e2e_remote_proxy_runway_and_account_popup_reach_the_live_view=, its
+    assertions unchanged, shows the segment again: it reads =1h39m= and the
+    test passes in 30 s (bare-003, load around 35), where it failed after
+    117 s. Its parser of the segment (=runway_words=) cut the segment at two
+    blanks; since the status row separates the widgets of a group with =•=
+    ([[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]]),
+    it now also ends it at the bullet. The empty segment had hidden this.
+
+  Landed on =agents= as =9c4b3626e3c0= (2026-12-07), in =15b895f76d41=.

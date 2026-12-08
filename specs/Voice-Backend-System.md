@@ -289,12 +289,30 @@ pub enum DialogueEvent {
     AssistantTextDelta { text: String },
     AssistantTextFinal { text: String },
     AssistantAudioStarted,
+    AssistantAudioDelta { pcm16: Vec<u8>, sample_rate_hz: u32 },
     AssistantAudioEnded { audio_ref: Option<AudioArtifactRef> },
     ToolCallRequested { tool_name: String, arguments: serde_json::Value },
     PermissionRequired { reason: String },
     UsageLimitObserved { message: String, reset_hint: Option<String> },
     BackendDegraded { reason: String },
     SessionEnded,
+}
+```
+
+_Approved 2026-12-07 by ZK (inference-node IN2 dialogue): the `AssistantAudioDelta` variant above, this paragraph, the next one and the `DialogueSession` block._
+
+`AssistantAudioDelta` carries one chunk of the assistant's speech as mono PCM16, for a backend that streams audio to the caller (`realtime-ws`). A backend that plays its audio itself, such as a browser voice dialogue, reports only `AssistantAudioStarted` and `AssistantAudioEnded`.
+
+A `DialogueSession` takes the user's turn and yields the events. The caller interleaves the two: it sends a turn, then reads events until the response is done.
+
+```rust
+pub trait DialogueSession: Send {
+    async fn push_audio(&mut self, pcm16: &[u8]) -> Result<()>;   // the user's speech
+    async fn commit_audio(&mut self) -> Result<()>;               // ends the spoken turn, asks for a response
+    async fn send_text(&mut self, text: &str) -> Result<()>;      // a typed turn, then a response
+    async fn cancel_response(&mut self) -> Result<()>;            // barge-in
+    async fn next_event(&mut self) -> Result<Option<DialogueEvent>>;
+    async fn close(&mut self) -> Result<()>;
 }
 ```
 

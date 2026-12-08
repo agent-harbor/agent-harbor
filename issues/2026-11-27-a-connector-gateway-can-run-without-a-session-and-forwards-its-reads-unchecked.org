@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-27
   :observed_in: agent-harbor @ ccf0f8d5c3
   :area: =crates/ah-extensions/src/gateway_launch.rs=, =crates/ah-cli/src/agent/extras_launch.rs=, =crates/ah-cli/src/extras/gateway.rs=
@@ -105,3 +105,36 @@
     pass no =--session= (~955);
   - =without_a_session_a_read_is_forwarded_and_logged_with_no_revision= in
     =gateway.rs= (~1982), which pins the behaviour this issue reports.
+
+* Resolution
+
+  Resolved by slice 8 of the Department SaaS Connectors campaign
+  (specs/Department-SaaS-Connectors.md § "Every connector call has a
+  session", "A launch with no session id"). Each of the three ways is
+  closed:
+
+  - *A launch with no session id* asks the local daemon to register a
+    session before anything is translated or written, runs its agent in it
+    (=AH_SESSION_ID=) and gives it to each gateway as =--session=; with no
+    daemon answering, or a daemon that registers no session, it is refused,
+    naming the connector (=crates/ah-cli/src/agent/connector_session.rs=).
+    Regression tests in that module:
+    =a_read_only_connector_launch_without_a_session_and_without_a_daemon_is_refused=,
+    =with_a_daemon_the_launch_registers_a_session_and_the_gateway_gets_it=,
+    =a_daemon_that_registers_no_session_refuses_the_launch_naming_its_error=,
+    =the_agent_runs_in_the_registered_session_and_its_end_settles_it=.
+  - *The launch refused only write-gated connectors.* The check is now
+    =require_session_for_connectors=, for every connector. Regression tests:
+    =every_connector_without_a_session_is_refused_naming_it= and
+    =a_connector_server_is_never_wrapped_without_a_session= in
+    =crates/ah-extensions/src/gateway_launch.rs=, and
+    =a_read_only_connector_without_a_session_is_refused_at_launch= in
+    =crates/ah-cli/src/agent/extensions_launch.rs=.
+  - *The gateway accepted no =--session=.* It refuses to start without a
+    non-blank =--session=, naming the connector, before it starts the
+    connector's server; its read path and call-log record for a missing
+    session are gone. Regression tests:
+    =the_gateway_refuses_to_start_without_a_session_naming_the_connector= in
+    =crates/ah-cli/tests/connector_gateway_cli.rs= and
+    =an_interceptor_without_a_session_cannot_be_built= in
+    =crates/ah-cli/src/extensions/gateway.rs=.

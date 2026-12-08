@@ -3810,14 +3810,15 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`; and nested
+# sandboxes (`--allow-nested-sandbox`, Local-Sandboxing-on-Linux §31). These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
 test-sandbox-isolation *args: build-sandbox-isolation-tests
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_nested_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
@@ -9293,9 +9294,11 @@ pack-electron-linux-x64-app derivations output-dir:
 # Check the electron-linux-x64-app artifact in <artifact-dir> against this
 # checkout (archive digest, commit, version, a fresh evaluation of the
 # derivations: clean tree, before any WebUI embed), then unpack the app at
-# electron-app/release/<version>/linux-unpacked.
-unpack-electron-linux-x64-app artifact-dir:
-    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}"
+# electron-app/release/<version>/linux-unpacked, and copy its resources/cli/
+# binaries, checked against the manifest, to <cli-dir> (which must not exist)
+# for the nFPM packages' AH_CLI_PAYLOAD_DIR.
+unpack-electron-linux-x64-app artifact-dir cli-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}" --cli-dir "{{cli-dir}}"
 
 # Refuse a unified agent-harbor .deb, .rpm, .apk or Arch package in <dist> whose
 # Electron tree is not the app the manifest describes.

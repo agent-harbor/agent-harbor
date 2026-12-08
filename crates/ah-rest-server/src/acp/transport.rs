@@ -3291,6 +3291,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     })
 }
 

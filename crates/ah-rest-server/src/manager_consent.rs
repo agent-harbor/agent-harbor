@@ -132,17 +132,8 @@ pub async fn enforce_manager_consent(
         );
         Err(ServerError::Forbidden(why))
     };
-    let Some(manager) = crate::data_auth::manager_session(state, claimed).await? else {
-        return refuse(format!(
-            "this credential names session {claimed} as its Manager session, which is not a \
-             Manager session of this server; a Manager's act is refused unless its session is \
-             known (consent is checked for every Manager caller)"
-        ));
-    };
-    if manager.tenant.org_id() != tenant.org_id() {
-        return refuse(format!(
-            "this credential's Manager session {claimed} belongs to another organization"
-        ));
+    if let Err(why) = verify_manager_session(state, tenant, claimed).await? {
+        return refuse(why);
     }
     let target = state
         .session_store
@@ -168,6 +159,72 @@ pub async fn enforce_manager_consent(
         act.describe(),
         act.category(),
     ))
+}
+
+/// Whether `claimed`, the Manager session a validated credential names, is a
+/// Manager session of this server (its execution contract's caller kind is
+/// `manager`) in `tenant`: `Ok(Err(why))` when it is not, which every Manager
+/// act refuses `403`.
+async fn verify_manager_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    claimed: &str,
+) -> ServerResult<Result<(), String>> {
+    let Some(manager) = crate::data_auth::manager_session(state, claimed).await? else {
+        return Ok(Err(format!(
+            "this credential names session {claimed} as its Manager session, which is not a \
+             Manager session of this server; a Manager's act is refused unless its session is \
+             known (consent is checked for every Manager caller)"
+        )));
+    };
+    if manager.tenant.org_id() != tenant.org_id() {
+        return Ok(Err(format!(
+            "this credential's Manager session {claimed} belongs to another organization"
+        )));
+    }
+    Ok(Ok(()))
+}
+
+/// The session a feedback request a Manager creates is raised as: `None` for
+/// a caller that is not a Manager; for a Manager, its own session, the one
+/// its credential names (`specs/Manager-Agent.md` § A sub-agent's question,
+/// FM-AREQ55: a reframed question is the Manager's own wait, and the answer
+/// to a request is routed to its session), once
+///
+/// 1. the credential names a Manager session of the tenant (`403`), and
+/// 2. a `sessionId` the request carries is that session (`403`).
+///
+/// Nothing else is checked here: a `reframes` the request carries is checked
+/// as it is for every caller (`crate::handlers::feedback::create_task_feedback`).
+pub(crate) async fn manager_feedback_session(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: Option<&ManagerCaller>,
+    task_id: &str,
+    request: &ah_rest_api_contract::CreateFeedbackRequest,
+) -> ServerResult<Option<String>> {
+    let Some(claimed) = caller.and_then(|caller| caller.0.as_deref()) else {
+        return Ok(None);
+    };
+    let why = match verify_manager_session(state, tenant, claimed).await? {
+        Err(why) => why,
+        Ok(()) => match request.session_id.as_deref().filter(|sent| *sent != claimed) {
+            None => return Ok(Some(claimed.to_string())),
+            Some(sent) => format!(
+                "a Manager's feedback request is its own wait: it is raised as Manager session \
+                 {claimed}, never as session {sent}, so its answer reaches no other session"
+            ),
+        },
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "manager_feedback_refused",
+        manager_session = %claimed,
+        task = %task_id,
+        reason = %why,
+        "refused a Manager's feedback request"
+    );
+    Err(ServerError::Forbidden(why))
 }
 
 /// Mint the owner-scoped Bearer JWT of Manager session `manager_session_id`:
@@ -519,7 +576,8 @@ pub async fn refuse_manager_token_on_platform_router(
 pub const MANAGER_TOKEN_REFUSAL: &str = "a Manager token may not call this route";
 
 /// One route a Manager token may call: `method` (HEAD follows GET), `pattern`
-/// relative to `/api/v1` (`:name` matches one non-empty segment), and why.
+/// relative to `/api/v1` (`:name` matches one non-empty segment, a final
+/// `*name` the rest of the path; see `pattern_matches`), and why.
 #[derive(Clone, Copy, Debug)]
 pub struct ManagerAllowed {
     pub method: &'static str,
@@ -568,6 +626,14 @@ const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -
 ///   operator, relayed by fm-mgr): a briefing is a message the receiving
 ///   session may ignore (B33), unlike a prompt, which it acts on. The handler's
 ///   own tenant check still answers 404 for another tenant's session.
+///
+/// - Every feedback route, `/tasks/:id/feedback…` (create, list, read,
+///   withdraw, the exploration record, and the content routes: list, serve,
+///   upload, delete), as any session token has them (FM-AREQ55; approved
+///   2026-11-27 by ZK (ah-manager-questions q2), the full routes approved
+///   2026-12-02 by ZK (FM-AREQ55 simplified)). A request a Manager creates is
+///   raised as its own session ([`manager_feedback_session`]); answering one
+///   stays the consent-guarded `respond` below.
 ///
 /// FM23 step 3a's `ah inbox answer` and `ah inbox approve` (B32) add no entry:
 /// they post to `/sessions/:id/feedback/:request/respond` and
@@ -624,11 +690,7 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
         "/tasks/:id/feedback",
         "the feedback requests a task raised",
     ),
-    allow(
-        "GET",
-        "/tasks/:id/feedback/:fid",
-        "one feedback request (its content routes are not allowed)",
-    ),
+    allow("GET", "/tasks/:id/feedback/:fid", "one feedback request"),
     allow("GET", "/inbox", "ah inbox: the items waiting"),
     allow(
         "GET",
@@ -730,14 +792,72 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
         "ah agent command message: brief any session of the tenant, no consent check \
          (B33: a briefing is a message the receiving session may ignore)",
     ),
+    // Every feedback route, as any session token has it (FM-AREQ55,
+    // approved 2026-12-02 by ZK): a Manager's request is raised as its own
+    // session (`manager_feedback_session`). The list and the read are above,
+    // the consent-guarded answer with the acts.
+    allow(
+        "POST",
+        "/tasks/:id/feedback",
+        "create a feedback request, raised as the Manager's own session",
+    ),
+    allow(
+        "DELETE",
+        "/tasks/:id/feedback/:fid",
+        "withdraw a feedback request",
+    ),
+    allow(
+        "PUT",
+        "/tasks/:id/feedback/:fid/exploration",
+        "record a feedback request's exploration",
+    ),
+    allow(
+        "GET",
+        "/tasks/:id/feedback/:fid/content",
+        "list a feedback request's content",
+    ),
+    allow(
+        "GET",
+        "/tasks/:id/feedback/:fid/content/",
+        "a feedback request's custom form index",
+    ),
+    allow(
+        "GET",
+        "/tasks/:id/feedback/:fid/content/*path",
+        "read a feedback request's content",
+    ),
+    allow(
+        "PUT",
+        "/tasks/:id/feedback/:fid/content/*path",
+        "upload a feedback request's content",
+    ),
+    allow(
+        "DELETE",
+        "/tasks/:id/feedback/:fid/content/*path",
+        "delete a feedback request's content",
+    ),
 ];
 
+/// Whether `segments` (a request path below `/api/v1`, split on `/`) match
+/// `pattern`: a literal segment matches itself, `:name` one non-empty
+/// segment, and `*name`, which only ends a pattern, one or more remaining
+/// segments, none empty, `.` or `..` (axum's catch-all, minus those
+/// spellings).
 fn pattern_matches(pattern: &str, segments: &[&str]) -> bool {
     let mut pattern_segments = pattern.trim_start_matches('/').split('/');
     let mut path_segments = segments.iter();
     loop {
         match (pattern_segments.next(), path_segments.next()) {
             (None, None) => return true,
+            (Some(want), Some(got)) if want.starts_with('*') => {
+                // The catch-all ends the pattern and takes the rest of the
+                // path, which must hold no empty and no dot segment (the
+                // handler refuses those too; the rule does not rely on it).
+                let plain = |segment: &str| !matches!(segment, "" | "." | "..");
+                return pattern_segments.next().is_none()
+                    && plain(got)
+                    && path_segments.all(|rest| plain(rest));
+            }
             (Some(want), Some(got)) => {
                 if want.starts_with(':') {
                     if got.is_empty() {
@@ -755,8 +875,9 @@ fn pattern_matches(pattern: &str, segments: &[&str]) -> bool {
 /// Whether a request authenticated by a Manager token may call `method`
 /// `path` (the full request path, `/api/v1/...`): only the entries of
 /// [`MANAGER_TOKEN_ALLOWLIST`]. Fail closed: a path outside `/api/v1`, an
-/// empty segment (`//`, a trailing `/`), an unknown route and an unknown
-/// method are all `false`. Pure, so a new route is denied until it is listed.
+/// empty segment (`//`, a trailing `/`, except where an entry spells it, as
+/// the feedback content index `/tasks/:id/feedback/:fid/content/` does), an
+/// unknown route and an unknown method are all `false`. Pure, so a new route is denied until it is listed.
 pub fn manager_token_may_call(method: &axum::http::Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/") else {
         return false;
@@ -868,7 +989,7 @@ pub mod guarded {
     };
     use serde_json::Value;
 
-    use super::{ActKind, ManagerCaller, enforce_manager_consent};
+    use super::{ActKind, ManagerCaller, enforce_manager_consent, manager_feedback_session};
     use crate::ServerResult;
     use crate::error::ServerError;
     use crate::handlers::{feedback, running_agent, session_question_answer, sessions};
@@ -876,7 +997,8 @@ pub mod guarded {
     use crate::state::AppState;
     use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, TenantContext};
     use ah_rest_api_contract::{
-        RespondToFeedbackRequest, RespondToFeedbackResponse, SessionPromptRequest,
+        CreateFeedbackRequest, CreateFeedbackResponse, RespondToFeedbackRequest,
+        RespondToFeedbackResponse, SessionPromptRequest,
     };
 
     /// Whether the caller's send is the user's: neither a Manager's (its
@@ -1170,6 +1292,31 @@ pub mod guarded {
             Some(session_id) => sent(&state, &headers, caller, &session_id, send).await,
             None => send.await,
         }
+    }
+
+    /// `POST /api/v1/tasks/{id}/feedback`: a Manager caller's request is
+    /// raised as its own session ([`manager_feedback_session`]); every other
+    /// caller's is the ordinary create.
+    pub async fn create_feedback_for_task(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path(task_id): Path<String>,
+        Json(mut request): Json<CreateFeedbackRequest>,
+    ) -> ServerResult<Json<CreateFeedbackResponse>> {
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
+        if let Some(session) =
+            manager_feedback_session(&state, &tenant_ctx, caller, &task_id, &request).await?
+        {
+            request.session_id = Some(session);
+        }
+        feedback::create_feedback_for_task(
+            Extension(tenant_ctx),
+            State(state),
+            Path(task_id),
+            Json(request),
+        )
+        .await
     }
 
     #[cfg(test)]

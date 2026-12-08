@@ -9,7 +9,7 @@
 //! A taken-over (`auto_background`) command normally belongs to the agent,
 //! and the manager's watchdog terminates it after
 //! `[anti_halting.interactive_background] timeout` without interaction. When
-//! the agent (or, later, the fallback routing) hands it to a person, the
+//! the agent (or the watchdog's fallback routing) hands it to a person, the
 //! command becomes an `interactive_command` inbox item and its deadline is
 //! **suspended**: a person answering a password prompt is not an agent that
 //! forgot the command. Handing it back makes it the agent's again with the
@@ -18,6 +18,8 @@
 //! This module holds the data of that state and its transitions:
 //!
 //! - [`HandoverItem`] — what the inbox item needs, captured at hand-over;
+//!   it names the hand-over by session, command and millisecond, never by an
+//!   inbox item id (the inbox assigns that id, see [`HandoverItem`]);
 //! - [`HandoverError`] / [`HandoverRefusal`] — why a hand-over or hand-back
 //!   was refused, each reason distinct so `ah agent ask-user` can map it to
 //!   its own exit status and message;
@@ -49,25 +51,59 @@ pub const MAX_REASON_CHARS: usize = 300;
 /// nothing to quote.
 pub const NO_OUTPUT_REASON: &str = "The agent asked for a person";
 
+/// The reason of an item the agent did not open: the watchdog handed the
+/// command to a person itself (the fallback routing of AAH-AREQ5, ICH1 D3).
+pub const FALLBACK_REASON: &str = "The agent did not hand it over";
+
+/// What a **secret prompt** contains, lower case; the prompt line is matched
+/// ignoring case (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+/// person", "Routing without the agent").
+pub const SECRET_PROMPT_PATTERNS: [&str; 5] = [
+    "password:",
+    "passphrase",
+    "verification code",
+    "are you sure you want to continue connecting",
+    "[sudo] password for",
+];
+
+/// The longest the agent is given to hand a command showing a secret prompt
+/// over itself, with its own `--reason`, before the watchdog does. It is half
+/// the command's timeout when that is shorter ([`secret_prompt_grace`]).
+pub const MAX_SECRET_PROMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `prompt` — the last non-empty line of a command's screen, the line
+/// it waits on — asks for a secret or a trust confirmation
+/// ([`SECRET_PROMPT_PATTERNS`], ignoring case).
+#[must_use]
+pub fn is_secret_prompt(prompt: &str) -> bool {
+    let prompt = prompt.to_lowercase();
+    SECRET_PROMPT_PATTERNS.iter().any(|pattern| prompt.contains(pattern))
+}
+
+/// How long a secret prompt waits for the agent before the watchdog hands
+/// the command to a person: half of `timeout`, at most
+/// [`MAX_SECRET_PROMPT_GRACE`].
+#[must_use]
+pub fn secret_prompt_grace(timeout: std::time::Duration) -> std::time::Duration {
+    (timeout / 2).min(MAX_SECRET_PROMPT_GRACE)
+}
+
 /// What the `interactive_command` inbox item carries, captured when the
 /// command was handed to a person
 /// (`specs/REST-Service/API.md` § Inbox, `command {id, commandLine,
 /// classification, reason, lastOutput, pty}`; the PTY stream reference is the
 /// REST layer's to add).
+///
+/// It carries no inbox item id. The inbox gives the item its id when it
+/// folds the `command_handed_to_person` event, and that id is not always
+/// `<session_id>@<handed_over_at_ms>`: when that millisecond already names
+/// another item of the session (its own wait, or another item beside it), the
+/// inbox takes the next free one (`specs/Inbox-Prioritization.md` § Inbox
+/// Items). So a hand-over is named here, in the control answers and by `ah
+/// agent ask-user` by [`Self::session_id`], [`Self::command_id`] and
+/// [`Self::handed_over_at_ms`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverItem {
-    /// The inbox item's id: `<session_id>@<handed_over_at_ms>`, the form of
-    /// every inbox item id (`<session>@<enteredAtMs>`), which the inbox reads
-    /// back by splitting at the **last** `@` — so it carries no command id.
-    ///
-    /// One session can hand several commands to a person, so the manager
-    /// never gives two hand-overs the same millisecond: one that falls in the
-    /// millisecond of the previous one (or before it, the clock having been
-    /// set back) takes the next millisecond instead
-    /// (`next_handover_ms`). [`Self::handed_over_at_ms`] is that adjusted
-    /// value, so the id and the item's `enteredAt` agree. A second hand-over
-    /// of the same command after a hand-back is a new wait with a new id.
-    pub item_id: String,
     /// The session the command belongs to.
     pub session_id: String,
     /// The command id the `[AH-ANTI-HALT]` block printed (`cmd-…`).
@@ -87,7 +123,14 @@ pub struct HandoverItem {
     /// instructions.
     pub last_output: Vec<String>,
     /// When the command was handed over, in milliseconds since the Unix
-    /// epoch (the item's `enteredAt`).
+    /// epoch (the item's `enteredAt`, the event's `ts`).
+    ///
+    /// One session can hand several commands to a person, so the manager
+    /// never gives two hand-overs the same millisecond: one that falls in the
+    /// millisecond of the previous one (or before it, the clock having been
+    /// set back) takes the next millisecond instead (`next_handover_ms`).
+    /// A second hand-over of the same command after a hand-back is a new one,
+    /// at a new time.
     pub handed_over_at_ms: u64,
 }
 
@@ -194,12 +237,17 @@ pub enum HandoverError {
     )]
     NoTerminal(String),
     /// See [`HandoverRefusal::AlreadyWithPerson`].
-    #[error("background process {id} is already with a person (inbox item {item_id})")]
+    #[error(
+        "background process {id} of session {session_id} is already with a person, since \
+         {handed_over_at_ms} (milliseconds since the Unix epoch)"
+    )]
     AlreadyWithPerson {
         /// The command id.
         id: String,
-        /// The open item.
-        item_id: String,
+        /// The session it belongs to.
+        session_id: String,
+        /// When it was handed over ([`HandoverItem::handed_over_at_ms`]).
+        handed_over_at_ms: u64,
     },
     /// See [`HandoverRefusal::NotWithPerson`].
     #[error("background process {0} is not with a person; there is nothing to hand back")]
@@ -251,18 +299,11 @@ pub(crate) fn now_ms() -> u64 {
     })
 }
 
-/// The item id of a hand-over in `session_id` at `at_ms`:
-/// `<session_id>@<at_ms>`.
-#[must_use]
-pub(crate) fn item_id(session_id: &str, at_ms: u64) -> String {
-    format!("{session_id}@{at_ms}")
-}
-
 /// The millisecond a hand-over made at `now_ms` is recorded at, given the
 /// one the previous hand-over of the same manager was recorded at (`None`
 /// before the first): `now_ms`, or the millisecond after `previous` when
-/// `now_ms` is not later than it. Strictly increasing, so the item ids of one
-/// session never collide.
+/// `now_ms` is not later than it. Strictly increasing, so no two hand-overs
+/// of one session share a millisecond.
 #[must_use]
 pub(crate) fn next_handover_ms(previous: Option<u64>, now_ms: u64) -> u64 {
     match previous {
@@ -311,18 +352,37 @@ mod tests {
     }
 
     #[test]
-    fn hand_overs_in_the_same_millisecond_get_distinct_ids() {
+    fn a_secret_prompt_is_matched_ignoring_case() {
+        for prompt in [
+            "[sudo] password for x:",
+            "Password:",
+            "Enter passphrase for key '/home/x/.ssh/id_ed25519':",
+            "Verification code:",
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+            "PASSWORD: ",
+        ] {
+            assert!(is_secret_prompt(prompt), "{prompt:?}");
+        }
+        for prompt in ["Continue? [y/N]", "password changed", "Name:", ""] {
+            assert!(!is_secret_prompt(prompt), "{prompt:?}");
+        }
+        assert_eq!(
+            secret_prompt_grace(std::time::Duration::from_secs(300)),
+            MAX_SECRET_PROMPT_GRACE
+        );
+        assert_eq!(
+            secret_prompt_grace(std::time::Duration::from_secs(3)),
+            std::time::Duration::from_millis(1500)
+        );
+    }
+
+    #[test]
+    fn hand_overs_in_the_same_millisecond_get_distinct_times() {
         assert_eq!(next_handover_ms(None, 1_000), 1_000);
         assert_eq!(next_handover_ms(Some(999), 1_000), 1_000);
         // The same millisecond, and a clock set back: the next one.
         assert_eq!(next_handover_ms(Some(1_000), 1_000), 1_001);
         assert_eq!(next_handover_ms(Some(1_001), 1_000), 1_002);
-        assert_eq!(item_id("ses_a", 1_001), "ses_a@1001");
-        // The inbox reads the session back by splitting at the last `@`.
-        assert_eq!(
-            item_id("ses_a", 1_001).rsplit_once('@'),
-            Some(("ses_a", "1001"))
-        );
     }
 
     #[test]
@@ -334,7 +394,8 @@ mod tests {
             HandoverError::NoTerminal("c".into()),
             HandoverError::AlreadyWithPerson {
                 id: "c".into(),
-                item_id: "i".into(),
+                session_id: "s".into(),
+                handed_over_at_ms: 1,
             },
             HandoverError::NotWithPerson("c".into()),
         ]

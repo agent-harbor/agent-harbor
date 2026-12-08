@@ -1079,6 +1079,8 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         // An AREQ approval does not stop the agent: like an async feedback
         // request, it never hides a wait that does.
         ah_inbox::InboxItemKind::AreqApproval => 0,
+        // Nor does a call's verdict: no agent waits on it.
+        ah_inbox::InboxItemKind::CallVerdict => 0,
         ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
             3
         }
@@ -1554,6 +1556,11 @@ pub async fn inbox_for(
     };
     let now_ms =
         u64::try_from(state.cache_warmth.clock().now().timestamp_millis()).unwrap_or_default();
+    let mut dispositions = if ranked.items.is_empty() {
+        HashMap::new()
+    } else {
+        manager_dispositions(state).await
+    };
     Ok(InboxResponse {
         items: ranked
             .items
@@ -1561,6 +1568,7 @@ pub async fn inbox_for(
             .map(|(item, context)| {
                 let mut item = wire_item(item, context);
                 item.manager_composing = manager_composing(state, &item.id, now_ms);
+                item.manager_disposition = dispositions.remove(&item.id);
                 item
             })
             .collect(),
@@ -2538,6 +2546,7 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
         ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
         ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
+        ah_inbox::InboxItemKind::CallVerdict => InboxItemKind::CallVerdict,
     }
 }
 
@@ -2570,6 +2579,32 @@ fn manager_composing(
         expires_at: at(claim.expires_at_ms),
         claimant: claim.claimant,
     })
+}
+
+/// What the Manager did with each item it acted on, by item id: the
+/// evaluation scheduler's records (`crate::evaluation_scheduler`), served as
+/// the items' `managerDisposition` (`specs/REST-Service/API.md` § Inbox,
+/// FM-AREQ55). Only a server with a Manager installed keeps them; a record
+/// goes when its item leaves the inbox, and a session's next wait is another
+/// item. A read that fails serves none, as before any was recorded.
+async fn manager_dispositions(
+    state: &AppState,
+) -> HashMap<String, ah_rest_api_contract::InboxManagerDisposition> {
+    if state.config.manager_evaluation.get().is_none() {
+        return HashMap::new();
+    }
+    match ah_local_db::ManagerItemEvaluations::dispositions(state.db.pool()).await {
+        Ok(dispositions) => dispositions
+            .into_iter()
+            .filter_map(|(item_id, json)| {
+                serde_json::from_str(&json).ok().map(|disposition| (item_id, disposition))
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "inbox: could not read the Manager's dispositions");
+            HashMap::new()
+        }
+    }
 }
 
 /// The wire shape of a ranked item. The stake stays behind: it is in the
@@ -2612,6 +2647,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         security: context.security,
         areq: context.areq,
         command: context.command,
+        call: None,
         last_message: context.last_message,
         manager_disposition: None,
     }
@@ -2630,6 +2666,7 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
         InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
         InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
+        InboxItemKind::CallVerdict => ah_inbox::InboxItemKind::CallVerdict,
     }
 }
 
@@ -2849,6 +2886,31 @@ pub(crate) fn default_inbox_scope(state: &AppState) -> (String, bool) {
             crate::config::DeploymentMode::SingleUser
         ),
     )
+}
+
+/// The sessions of `org_id` that wait in its inbox now, by id: what the fleet
+/// balance counts as work waiting on the operator, and not as running
+/// (`specs/Fleet-Balance/Balance-Model.md`, Snapshot additions, `fleet.work`:
+/// "A session blocked in the inbox counts as waiting and not as running").
+///
+/// The same read `GET /api/v1/inbox` answers from, unfiltered and over the
+/// whole organization (team scoping of the balance is out of scope, see
+/// `crate::handlers::fleet_balance`), so the two cannot disagree about which
+/// sessions wait.
+pub(crate) async fn waiting_session_ids(
+    state: &AppState,
+    org_id: &str,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<String>> {
+    let ranked = Box::pin(ranked_inbox(
+        state,
+        &FilterQuery::default(),
+        org_id,
+        None,
+        allow_unscoped,
+    ))
+    .await?;
+    Ok(ranked.items.into_iter().map(|(item, _)| item.candidate.session_id).collect())
 }
 
 /// One waiting item of the default inbox, with what the evaluation scheduler

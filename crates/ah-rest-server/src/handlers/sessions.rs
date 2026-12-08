@@ -1706,6 +1706,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -1723,6 +1725,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 
@@ -1931,6 +1934,12 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::SessionAwaitingInputKind(event) => {
             format!("Session awaiting input kind: {:?}", event.kind)
         }
+        SessionEvent::ProxyRateLimitAbsorbedReason(event) => {
+            format!("Proxy absorbed rate limit (reason: {:?})", event.reason)
+        }
+        SessionEvent::SessionResumedKind(event) => {
+            format!("Session resumed after wait kind: {:?}", event.kind)
+        }
         // Badge attribution labels carry counts only: never a repository
         // name, a commit message or a fingerprint.
         SessionEvent::SessionGitCommitAttributed(event) => format!(
@@ -1965,6 +1974,9 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::SessionSupervision(event) => {
+            format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
+        }
         SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
         SessionEvent::CommandHandedToPerson(event) => format!(
             "Command {} handed to a person: {}",
@@ -3926,6 +3938,7 @@ fn legacy_internal_session_from_summary_and_recorders(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
     let live =
         session_status_is_terminal(&internal.session.status) && live_recorder(&internal.session.id);
@@ -5080,6 +5093,7 @@ pub async fn create_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    sdk_caller: Option<Extension<crate::sdk_auth::SdkAuthContext>>,
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> ServerResult<Json<CreateSessionResponse>> {
@@ -5109,6 +5123,28 @@ pub async fn create_session(
     // session placement"); one with no executor gateway refuses outright.
     let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
         == crate::hosted_placement::SessionExecution::OrgExecutor;
+    // Completion criteria are evaluated by this server's executor only
+    // (Task-Completion-Criteria.md TCC-AREQ1, TCC-AREQ9).
+    crate::completion_criteria::admit_completion_criteria(
+        request.completion_criteria.as_ref(),
+        request
+            .sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.rw_paths.as_slice())
+            .unwrap_or_default(),
+        state.config.deployment_mode,
+        hosted,
+        request.task_executor.as_ref().is_none_or(|executor| {
+            executor.engine == ah_rest_api_contract::TaskExecutorEngineConfig::Native
+        }),
+    )?;
+    // Only the server's user may name a validator (TCC-AREQ9). The SDK
+    // allow-list keeps an SDK token off this route today; the check keeps
+    // any future delegated path to it from naming one.
+    crate::completion_criteria::admit_validator_caller(
+        request.completion_criteria.as_ref(),
+        crate::completion_criteria::CriteriaCaller::of_request(sdk_caller.is_some()),
+    )?;
 
     // The front-end the session records as its origin (FES-AREQ10).
     let origin_front_end = crate::models::origin_front_end_of(
@@ -5210,6 +5246,20 @@ pub async fn create_session(
                 })?;
                 map.insert(
                     crate::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                    value,
+                );
+            }
+            // The completion criteria, under the key a task's are persisted
+            // under, so every turn and a restarted server evaluate the same
+            // ones (Task-Completion-Criteria.md TCC-AREQ1).
+            if let Some(criteria) = request.completion_criteria.as_ref() {
+                let value = serde_json::to_value(criteria).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to serialize the completion criteria of session {session_id}: {err}"
+                    ))
+                })?;
+                map.insert(
+                    crate::models::PERSISTED_COMPLETION_CRITERIA_KEY.to_string(),
                     value,
                 );
             }
@@ -5420,6 +5470,7 @@ pub async fn create_session(
         observed_timeline: None,
         output: Some(output),
         fleet_assignment: None,
+        completion_criteria: request.completion_criteria.clone(),
     };
     let hosted_job = if hosted {
         Some(
@@ -7424,6 +7475,7 @@ async fn create_hosted_session_branch(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
     let labels = if child_labels.is_empty() {
         None
@@ -7970,6 +8022,7 @@ async fn create_session_branch_from_request(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
 
     let labels = if child_labels.is_empty() {
@@ -13502,6 +13555,7 @@ mod session_logs_tests {
             replace: false,
             manager: None,
             origin_front_end: None,
+            completion_criteria: None,
         }
     }
 
@@ -15154,6 +15208,11 @@ pub(crate) async fn build_session_event_sse(
         let state = state.clone();
         let session_id = session_id.to_string();
         let timeline: LazyTimeline = Box::pin(async move {
+            // `specs/Prevented-Halts-Metric.md` PHM-AREQ1: the follow also
+            // publishes the session's prevented-halts level, which it takes
+            // from the topic (`topic_event_stream::FollowHalts`), so a
+            // follower resuming after a cursor reads no history for it
+            // (HHP-M4: a reconnect is served from the ring).
             match super::topic_event_stream::follow_session_topic(
                 &state,
                 topic,
@@ -18952,6 +19011,7 @@ mod tests {
             observed_timeline: Some(timeline),
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
         let snapshot = SnapshotMetadata {
             id: "snapshot-grok".to_string(),
@@ -20810,6 +20870,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
 
         let reconciled = reconcile_internal_session_with_events(
@@ -20963,6 +21024,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
 
         let reconciled = reconcile_internal_session_with_events(
@@ -22136,6 +22198,7 @@ mod tests {
             observed_timeline: None,
             output: None,
             fleet_assignment: None,
+            completion_criteria: None,
         };
 
         let base_time = choose_base_time(&internal_session, std::slice::from_ref(&event), &[]);

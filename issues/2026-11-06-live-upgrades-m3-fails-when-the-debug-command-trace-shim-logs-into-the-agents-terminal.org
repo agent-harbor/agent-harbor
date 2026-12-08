@@ -55,6 +55,23 @@
   - Logs from the runs above are under
     =crates/ah-cli/target/test-logs/live-upgrades-m3/=.
 
+* Also affected (2026-12-07)
+
+  =ah-tui= =record::foreground_resource_sampler_tests::foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector=
+  fails the same way, on nixos-ci-bare-002 at agents 69b1ce2148:
+
+  - It passes in a fresh target with no command-trace shim built.
+  - It fails after =cargo build -p ah-command-trace-shim= in that target,
+    whether or not =LD_PRELOAD= is set in the shell.
+
+  Its negative control compares the recorded output with
+  ="m7-begin\r\nm7-end\r\n"=. The recorder preloads the debug shim it finds
+  in the target (=find_command_trace_shim_lib=). It also passes the child its
+  own =STACKABLE_HOOKS_LOG=, which is =1= under nextest
+  (=command_trace_shim_env_vars=). So the recording begins with about 40
+  =[stackable-hooks] resolved getpid= and =dispatch getpid= lines. Any
+  =ah-tui= run after an =ah-cli= test build in the same target trips it.
+
 * Suggested direction
 
   One option is to send the shim's debug log to a file named by the

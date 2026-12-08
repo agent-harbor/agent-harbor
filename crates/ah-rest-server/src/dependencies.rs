@@ -595,6 +595,22 @@ pub enum AgentProcessOwnership {
     External,
 }
 
+/// A runner a restarted daemon adopted (Agent Session Supervision §4 step 3:
+/// the recording aggregator validated it against the obligation and its
+/// manifest, `RecordingAggregator::admit_runner`), handed to the controller
+/// so that it owns the execution again ([`TaskController::adopt_runner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedRunner {
+    /// The runner's PID, the obligation's published `process_id`.
+    pub pid: u32,
+    /// The runner's start time, its published birth identity.
+    pub start_ticks: u64,
+    /// The execution epoch the runner was launched under and adopted in.
+    pub execution_epoch: u64,
+    /// The runner's manifest, at the path the obligation records.
+    pub manifest_path: PathBuf,
+}
+
 /// A workspace hand-over ([`TaskController::transfer_workspace`]) the
 /// controller refused because it would put two sessions in one workspace or
 /// leak one: the predecessor already handed its workspace to another
@@ -679,6 +695,20 @@ pub trait TaskController: Send + Sync {
     /// shutdown_). Controllers that own no processes run none.
     async fn running_session_count(&self) -> usize {
         0
+    }
+
+    /// Own `runner`, the surviving runner of `session_id` that this daemon
+    /// adopted after a restart, as the controller owns a runner it launched:
+    /// stop and cancel retire it and join its retirement, pause and resume
+    /// require its control link, and its end settles the session (Agent
+    /// Session Supervision M4, rehydration). Returns whether the controller
+    /// took ownership; controllers that own no processes take none.
+    async fn adopt_runner(
+        &self,
+        _session_id: &str,
+        _runner: AdoptedRunner,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     /// Reserve the complete dormant-resume recipe before it can allocate a
@@ -1048,6 +1078,10 @@ impl TaskController for TaskExecutor {
 
     async fn running_session_count(&self) -> usize {
         self.running_session_count().await
+    }
+
+    async fn adopt_runner(&self, session_id: &str, runner: AdoptedRunner) -> anyhow::Result<bool> {
+        TaskExecutor::adopt_runner(self, session_id, runner).await
     }
 
     async fn reserve_resumed_task(
@@ -4900,6 +4934,10 @@ struct BuildOptions {
     /// services of their own where a user manager answers
     /// (`TaskExecutor::with_runner_units`): the per-user daemon's server only.
     runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, handed to the
+    /// supervised runners its executor launches
+    /// (`TaskExecutor::with_daemon_task_manager_socket`).
+    daemon_task_manager_socket: Option<std::path::PathBuf>,
 }
 
 impl BuildOptions {
@@ -4914,6 +4952,7 @@ impl BuildOptions {
             per_host_database_path: None,
             runner_supervision: Default::default(),
             runner_units: false,
+            daemon_task_manager_socket: None,
         }
     }
 
@@ -4982,8 +5021,10 @@ impl DefaultServerDependencies {
         backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
         per_host_database_path: Option<String>,
         runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+        daemon_task_manager_socket: Option<std::path::PathBuf>,
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
+        options.daemon_task_manager_socket = daemon_task_manager_socket;
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
@@ -5018,6 +5059,23 @@ impl DefaultServerDependencies {
     ) -> BuildFuture {
         let mut options = BuildOptions::read_only();
         options.insert_probe = Some(probe);
+        Self::build_boxed(config, options)
+    }
+
+    /// [`Self::new_read_only`] in the single-owner PostgreSQL mode
+    /// ([`ServerConfig::single_owner_postgres`]), with `per_host_database_path`
+    /// as the machine's per-host SQLite file (see
+    /// [`Self::new_single_owner_postgres`]). For tests that run several servers
+    /// over one PostgreSQL database and drive their sessions themselves, so no
+    /// task executor may pick the sessions up.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_read_only_single_owner_postgres(
+        config: ServerConfig,
+        per_host_database_path: String,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::read_only();
+        options.per_host_database_path = Some(per_host_database_path);
         Self::build_boxed(config, options)
     }
 
@@ -5798,6 +5856,7 @@ impl DefaultServerDependencies {
             )
             .with_runner_supervision(options.runner_supervision.clone())
             .with_runner_units(options.runner_units)
+            .with_daemon_task_manager_socket(options.daemon_task_manager_socket.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell
@@ -5829,6 +5888,14 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // Task completion criteria (TCC-AREQ7): a verdict of not met
+            // reaches the agent on its own notification queue, which lives in
+            // the notification store's database, the one its `ah agent
+            // monitor` reads.
+            let task_executor = match notification_routes.as_ref() {
+                Some(store) => task_executor.with_notification_store(store.as_ref().clone()),
+                None => task_executor,
+            };
             // WA3: sessions whose contract pins a dependency closure are
             // prepared through the confined project-materializer preparer.
             let task_executor =
@@ -6282,6 +6349,9 @@ impl DefaultServerDependencies {
                         as crate::service_credential_status::SharedServiceCredentialFacts)
                 });
         }
+        let context_asks = Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+            config.context_poller_fresh,
+        ));
         let state = AppState {
             db,
             background_db,
@@ -6343,7 +6413,7 @@ impl DefaultServerDependencies {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks,
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),

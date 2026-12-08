@@ -1,7 +1,7 @@
 ---
 title: Notification Routing
 status: Draft
-last_updated: 2026-11-27
+last_updated: 2026-12-07
 ---
 
 # Notification Routing
@@ -281,6 +281,15 @@ pub enum ResponsePayload {
 
 pub enum DraftDecision { Approve, Reject, EditAndApprove }
 ```
+
+**A bare `Acknowledge` is not an answer.**
+🚧 ([gap](../issues/2026-12-07-respond-accepts-a-bare-acknowledge-as-the-answer-to-a-notification-that-expects-a-response.org)) On a notification with `expect_response=true`,
+`/respond` refuses an `Acknowledge` payload (`400`) and records nothing: the
+notification stays `awaiting_response`, its deliveries keep their state, and its
+failover goes on. This holds for every `kind`, with or without a
+`response_schema`, so no consumer reads `Acknowledge` as an approval. A
+responder that has seen the notification and does not answer it calls
+`/acknowledge` ([Notifications](#notifications)).
 
 ## Sink Trait
 
@@ -898,6 +907,9 @@ retrieval command — never the response itself
 ([Agent-Notification-Channel.md § 3](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent)).
 When an awaiter consumed the response, the raising command hands the answer back
 itself, so no pointer is added.
+
+`/respond` refuses a bare `Acknowledge` on a notification that expects a
+response ([Response payload types](#response-payload-types)).
 
 `/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
 It moves that delivery only: a notification with `expect_response=true` keeps
@@ -1722,6 +1734,9 @@ prove.
     report.
 24. A user's reach order set through `/api/v1/notification-preferences` is
     the order the next presence-aware notification follows.
+25. `/respond` with `Acknowledge` on an `expect_response=true` notification,
+    with or without a `response_schema`, is refused; the notification stays
+    `awaiting_response` and a `publish_and_await` on it stays blocked.
 
 ## Cross-References
 

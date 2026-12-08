@@ -463,6 +463,13 @@ pub fn job_request_from_args(
             allow_network: overrides.allow_network,
             allow_containers: overrides.allow_containers,
             allow_kvm: overrides.allow_kvm,
+            // Forwarded only when given, so the job keeps the launcher's
+            // default; parsed (and refused off Linux) as the in-process
+            // launch parses it.
+            allow_nested_sandbox: match args.allow_nested_sandbox {
+                Some(_) => Some(args.allow_nested_sandbox()?),
+                None => None,
+            },
             memory_max: overrides.memory_max.clone(),
             memory_high: overrides.memory_high.clone(),
             pids_max: overrides.pids_max,

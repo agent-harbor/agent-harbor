@@ -1,0 +1,43 @@
+launch arguments:
+  --max-steps
+  8
+  --timeout
+  1200s
+environment:
+files:
+managed-home settings merged key by key:
+report:
+  checkpointing | unsupported | MiniMax Code's /rewind restores files with no switch: `true` holds, `false` has no form
+  compaction.threshold | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  compaction.auto | unsupported | MiniMax Code has no automatic-compaction switch
+  context-window | unsupported | no MiniMax Code context-window setting was found
+  max-turns | partial | `--max-steps` is taken by `mcode exec` only; `--max-steps 8`
+  headless-timeout | delivered | `--timeout 1200s`
+  session-retention-days | unsupported | no MiniMax Code retention setting was found
+  prompt-history | unsupported | no MiniMax Code prompt-history switch was found
+  session-titles | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  ask-user | unsupported | unverified: `askUser.enabled` is checked only after login
+  output-style | unsupported | no MiniMax Code output style was found
+  context.read-other-agents | unsupported | MiniMax Code reads `.claude/` unconditionally
+  disabled-tools web-fetch | unsupported | unverified: `agents.default.tools` is an allow-list, checked only after login
+  subagent-delegation | unsupported | unverified: `agents.default.features.delegation` is read from the bundle only
+  web-search | unsupported | unverified: `agents.default.features.webSearch` is read from the bundle only
+  shell | unsupported | no MiniMax Code shell setting was found
+  shell-timeout-secs | unsupported | no MiniMax Code shell timeout setting was found
+  tool-environment.inherit | unsupported | no MiniMax Code tool-environment policy was found
+  tool-environment.exclude | unsupported | no MiniMax Code tool-environment policy was found
+  additional-directories /opt/shared | unsupported | MiniMax Code adds directories only with `/add-dir` and ACP `additionalDirectories`; it has no launch flag
+  dangerous-command-guard | unsupported | no MiniMax Code destructive-command switch was found
+  ui.vim-mode | unsupported | no MiniMax Code vim mode was found
+  ui.show-thinking | unsupported | no MiniMax Code thinking display setting was found
+  ui.show-costs | unsupported | no MiniMax Code cost display setting was found
+  ui.tips | unsupported | unverified: `showTips` lives in a TUI settings file read after login
+  ui.screen | unsupported | this is a non-interactive launch, and `--tui-mode` is taken by an interactive launch only
+  ui.transcript-detail | unsupported | no MiniMax Code transcript detail setting was found
+  agent-sandbox.enabled | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.filesystem | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.denied-paths | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.network | unsupported | MiniMax Code reads it from its runtime settings, whose session-private location is not known (`mcode exec --config` names one for `exec` only and was not measured)
+  agent-sandbox.allowed-domains | unsupported | MiniMax Code's sandbox has no allowed-domain list (the agent stays stricter than asked)
+  lsp.enabled | unsupported | MiniMax Code has no language-server support
+  lsp.servers.rust-analyzer | unsupported | MiniMax Code has no language-server support

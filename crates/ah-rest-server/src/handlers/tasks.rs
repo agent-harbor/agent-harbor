@@ -261,6 +261,7 @@ pub(crate) fn hosted_task_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: request.completion_criteria.clone(),
     }
 }
 
@@ -688,6 +689,7 @@ async fn create_executor_startup_anchor_session(
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
+        completion_criteria: None,
     };
 
     state
@@ -1796,6 +1798,26 @@ pub(crate) async fn create_task_from_body(
         request.sandbox = Some(sandbox);
     }
     validate_allowed_tools(&request, hosted_byo_request)?;
+    crate::completion_criteria::admit_completion_criteria(
+        request.completion_criteria.as_ref(),
+        request
+            .sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.rw_paths.as_slice())
+            .unwrap_or_default(),
+        state.config.deployment_mode,
+        hosted_byo_request,
+        request
+            .task_executor
+            .as_ref()
+            .is_none_or(|executor| executor.engine == TaskExecutorEngineConfig::Native),
+    )?;
+    // A validator runs outside the agent's sandbox; only the server's user
+    // may name one (Task-Completion-Criteria.md TCC-AREQ9).
+    crate::completion_criteria::admit_validator_caller(
+        request.completion_criteria.as_ref(),
+        crate::completion_criteria::CriteriaCaller::of_launch(origin.caller.kind),
+    )?;
     validate_account_choice(&request, hosted_byo_request)?;
     validate_manager_feed(&request, origin.caller.kind, hosted_byo_request)?;
     validate_sandbox_posture(&request)?;

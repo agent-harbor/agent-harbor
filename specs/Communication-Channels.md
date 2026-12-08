@@ -934,7 +934,10 @@ unreviewed notes, into proposals the user reviews.
   [Voice-Transcription.md](Voice-Transcription.md#real-use-data-collection)'s directory modes
   and redaction; its audio is deleted after `retention_days`, while the transcript stays until the
   user reviews or deletes the note.
-- **Listing:** the WebUI's Notes page, and one inbox item, "N unreviewed notes".
+- **Listing:** the WebUI's Notes page, and one inbox item per unreviewed note
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md#inbox-items);
+  _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._),
+  at the priority `inbox_priority` sets.
 - **Distilling:** on the user's request or schedule, the unreviewed notes are distilled into
   proposals ([Voice-Dictation-Intents.md](Voice-Dictation-Intents.md#distilling-notes)).
 - **Review:** each proposal is accepted, edited or dropped in the WebUI or by voice in the inbox
@@ -943,6 +946,7 @@ unreviewed notes, into proposals the user reviews.
 ```toml
 [voice.notes]
 retention_days = 30        # audio; transcripts stay until reviewed or deleted
+inbox_priority = "low"     # a new note's inbox item: low, normal or high
 distil_schedule = ""       # empty: only on request; e.g. "daily 18:00"
 max_duration_secs = 300
 ```

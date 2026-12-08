@@ -30,8 +30,9 @@ pub fn version_popup() -> StatusPopup {
     StatusPopup::open(StatusPopupKind::Version, &[])
 }
 
-/// `text` cut to `max` columns at its end, with `…` when it was longer.
-fn cut(text: &str, max: usize) -> String {
+/// `text` cut to `max` columns at its end, with `…` when it was longer. The
+/// halts popup cuts its rows the same way ([`crate::view::halts_popup`]).
+pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.width() <= max {
         return text.to_string();
     }

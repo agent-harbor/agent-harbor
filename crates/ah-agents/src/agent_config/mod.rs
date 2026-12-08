@@ -23,9 +23,13 @@
 //!
 //! # Adding a concept
 //!
-//! Each concept lives in its own module (`commands.rs` and `subagents.rs`
-//! here; SAC-M3, M5..M7 add `instructions.rs`, `hooks.rs`, `permissions.rs`,
-//! `session.rs`) implementing [`ConceptEmitter`], and is listed once in
+//! Each concept lives in its own module (`commands.rs`, `instructions.rs`
+//! with `rules.rs`, `subagents.rs`, `permissions.rs`, `session_settings.rs`
+//! and `hooks/` here, and the keys SAC-M11 promoted in
+//! `session_behaviour.rs`, `tools_and_shell.rs`, `ui_promoted.rs`,
+//! `agent_sandbox.rs` and `lsp.rs`, which plan into the session settings'
+//! shared outputs through `promoted_forms.rs`) implementing
+//! [`ConceptEmitter`], and is listed once in
 //! [`EMITTERS`]. Until its module exists, a concept is reported by
 //! [`pending`], so nothing configured is ever silently dropped: replacing the
 //! concept's `pending` entry in [`EMITTERS`] with the new emitter is the only
@@ -36,13 +40,25 @@
 //! subagents, permission rules and hook matchers share, is [`tools`]; the
 //! model-tier resolver commands and subagents share is [`model_tiers`].
 
+pub mod agent_sandbox;
 pub mod commands;
 pub mod delivery;
+pub mod hooks;
+pub mod instructions;
+pub mod keyed_files;
+pub mod lsp;
 pub mod model_tiers;
 pub mod pending;
+pub mod permissions;
+pub mod promoted_forms;
 pub mod report;
+pub mod rules;
+pub mod session_behaviour;
+pub mod session_settings;
 pub mod subagents;
 pub mod tools;
+pub mod tools_and_shell;
+pub mod ui_promoted;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -77,6 +93,9 @@ pub struct AgentConfigInputs<'a> {
     /// The consent answers, for values classified only when a file is read at
     /// launch (a `prompt-file` template using `!{…}`, `README.md` § Security).
     pub consent: &'a dyn ConsentLookup,
+    /// The `ah` a hook registration runs and the command execution shell
+    /// (`hooks::HookRuntime`), fixed at launch.
+    pub hook_runtime: hooks::HookRuntime,
 }
 
 /// The launched agent, and the configuration facet its support is read from.
@@ -270,12 +289,12 @@ pub trait ConceptEmitter: Sync {
 /// reported by [`pending`] (see the module documentation).
 pub static EMITTERS: &[&dyn ConceptEmitter] = &[
     &commands::Commands,
-    &pending::INSTRUCTIONS,
+    &instructions::InstructionsAndRules,
     &subagents::Subagents,
-    &pending::HOOKS,
+    &hooks::Hooks,
     &pending::SKILLS_AND_MCP,
-    &pending::PERMISSIONS,
-    &pending::SESSION_SETTINGS,
+    &permissions::Permissions,
+    &session_settings::SessionSettings,
 ];
 
 /// The translation of one launch: the report and what to write.
@@ -297,6 +316,57 @@ impl AgentConfigPlan {
     pub fn launch_args(&self) -> &[String] {
         &self.delivery.launch_args
     }
+
+    /// The permission values the adapter merges into its own arguments and
+    /// settings (SAC-M6).
+    pub fn permissions(&self) -> Option<&permissions::NativePermissions> {
+        self.delivery.permissions.as_ref()
+    }
+}
+
+/// What a launch tells the emitters beyond where it runs
+/// ([`delivery::DeliveryContext`]).
+#[derive(Clone, Debug, Default)]
+pub struct LaunchFacts {
+    /// The model the launch itself names (`--model`, a `default-agents`
+    /// entry's `model`): a configured default model then stays unused, and
+    /// the effort is clamped to this model's levels
+    /// (`specs/Shared-Agent-Configuration/Session-Settings.md` § Model and
+    /// reasoning effort).
+    pub model: Option<String>,
+    /// The launch drives the agent over ACP on stdio (an `acp_binary` or
+    /// `acp_stdio_command` launch), whose command line takes only the flags
+    /// the facet records for it (`session_settings::ACP_LAUNCH_FLAGS`).
+    pub acp_stdio: bool,
+    /// How the launcher runs the agent when no `approval-mode` is configured
+    /// ([`permissions::launcher_approval`] of the launch's configuration):
+    /// the posture permission rules compose with (SAC-M6). `None` reads as a
+    /// default `ah <agent>` launch ([`permissions::default_launcher_approval`]),
+    /// as `ah agent-config preview` plans.
+    pub launcher_approval: Option<permissions::LauncherApproval>,
+    /// The variables the launch sets for the agent over the environment it
+    /// inherits from `ah` (`AgentLaunchConfig::env_vars`), the later of two
+    /// entries for one name winning. Permission rules read the agent's own
+    /// configuration locations from them (`OPENCODE_CONFIG`,
+    /// `GEMINI_CLI_HOME`, …; [`permissions::launch_var`]), so the report can
+    /// say when a native rule outside the launch outranks a delivered one
+    /// (SAC-M6).
+    pub env: Vec<(String, String)>,
+    /// Whether the launch is non-interactive (`--print`, `exec`, a headless
+    /// run): `Some(true)`, an interactive one `Some(false)`, unknown (`ah
+    /// agent-config preview`) `None`. A flag only the other mode takes
+    /// (`config_facet::promoted::LAUNCH_MODE_FLAGS`) cannot carry its value
+    /// in this launch, which reports it `unsupported`; the value itself
+    /// never depends on the mode.
+    pub non_interactive: Option<bool>,
+}
+
+impl LaunchFacts {
+    /// The launcher's approval posture for `agent` in this launch.
+    pub fn launcher_approval_for(&self, agent: AgentSoftware) -> permissions::LauncherApproval {
+        self.launcher_approval
+            .unwrap_or_else(|| permissions::default_launcher_approval(agent))
+    }
 }
 
 /// Translate everything for `target` under `context`, writing nothing.
@@ -305,8 +375,19 @@ pub fn plan(
     target: &TargetAgent,
     context: &DeliveryContext,
 ) -> AgentConfigPlan {
+    plan_for_launch(inputs, target, context, &LaunchFacts::default())
+}
+
+/// [`plan`] with what the launch knows ([`LaunchFacts`]).
+pub fn plan_for_launch(
+    inputs: &AgentConfigInputs<'_>,
+    target: &TargetAgent,
+    context: &DeliveryContext,
+    launch: &LaunchFacts,
+) -> AgentConfigPlan {
     let mut report = LaunchReport::new(target.agent.cli_arg(), target.version.clone());
     let mut planner = DeliveryPlanner::new(context);
+    planner.set_launch(launch.clone());
     for emitter in EMITTERS {
         emitter.plan(inputs, target, &mut planner, &mut report);
     }

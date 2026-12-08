@@ -28,14 +28,15 @@
 //! for the scope table CKS-M1 introduces.
 
 pub mod defaults;
+pub mod launcher_env;
 pub mod resolve;
 pub mod schema;
 pub mod validate;
 
 pub use resolve::{
     AgentConfigFault, AgentConfigResolution, ConsentLookup, ConsentQuery, IgnoredValue, LayerRef,
-    NoConsent, RemovedItem, ResolvedItem, SecurityCriticalValue, SecurityState, Sourced,
-    resolve_agent_config,
+    NoConsent, RemovedItem, ResolvedAgentSandbox, ResolvedItem, ResolvedLsp,
+    ResolvedToolEnvironment, SecurityCriticalValue, SecurityState, Sourced, resolve_agent_config,
 };
 pub use schema::*;
 
@@ -100,7 +101,9 @@ named_entry!(
     RuleEntry,
     SkillEntry,
     McpServerEntry,
-    SubagentEntry
+    SubagentEntry,
+    OutputStyleEntry,
+    LspServerEntry
 );
 
 impl NamedEntry for HookEntry {

@@ -1138,6 +1138,14 @@ impl ExecutorPresenceRegistry {
         rows.resolve_value(executor_id, scope).map(|(_, record)| record.clone())
     }
 
+    /// Every presence row, of every organization: for a reader that
+    /// enumerates the fleet rather than looking one executor up (the fleet
+    /// balance's aggregator, `crate::fleet_balance`), which then keeps the
+    /// rows of the organization it computes for.
+    pub async fn records(&self) -> Vec<ExecutorRecord> {
+        self.rows.read().await.values().cloned().collect()
+    }
+
     /// Every organization's row under `executor_id`. For a caller that asks
     /// about the physical host behind an id rather than about one
     /// organization's executor (the reconciler's lease liveness).

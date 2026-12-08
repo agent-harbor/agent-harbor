@@ -146,6 +146,10 @@ pub fn plan_approve(items: &[InboxItem], item_id: &str) -> Result<InboxAct> {
              the gate's route, POST /api/v1/sessions/{{id}}/sudo-approvals/{{requestId}}/decision \
              or …/domain-approvals/{{requestId}}/decision, or on the session's page"
         ),
+        InboxItemKind::CallVerdict => anyhow::bail!(
+            "inbox item {item_id} is a call_verdict: the user confirms, edits or discards it, \
+             POST /api/v1/voice/calls/{{callId}}/verdicts/{{n}}, or in the call's panel"
+        ),
         InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
         | InboxItemKind::AreqApproval => anyhow::bail!(
@@ -583,6 +587,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::SecurityApproval => "security approval",
         InboxItemKind::AreqApproval => "AREQ approval",
         InboxItemKind::InteractiveCommand => "interactive command",
+        InboxItemKind::CallVerdict => "call verdict",
     }
 }
 
@@ -744,6 +749,7 @@ mod tests {
             security: None,
             areq: None,
             command: None,
+            call: None,
             last_message: None,
             manager_disposition: None,
         };

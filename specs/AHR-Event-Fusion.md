@@ -307,6 +307,8 @@ For a local launch, native discovery is fail-closed and requires all of:
    not followed. An agent whose sub-agent declares its parent only inside the
    file (Codex) passes rules 1 and 2 as a session does.
 
+   _Approved 2026-12-07 by ZK (sub-agent lineage rule), relayed by fm-mgr._
+
 3. **Every recording follows its own child's sessions, and each native
    session is followed by one recording** (operator decision, 2026-11-12).
    A shared native home can hold the sessions of several live agents of the

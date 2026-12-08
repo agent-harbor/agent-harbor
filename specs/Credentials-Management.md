@@ -2267,9 +2267,11 @@ made no inference request yet is the manager's proposal, not the operator's word
   - _Rationale_: a session waiting for its user is not load on the account, and a session that
     only reconnects or answers auth requests is not working; counting either against the cap
     turns working accounts away (LSM8 D13).
-  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule; a
-    proposed split of it by idle bucket (EWS14) shows how many live sessions are within 5 minutes,
-    30 minutes and 3 hours of their last inference.
+  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule;
+    `ah_llm_proxy_account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4, approved by
+    observability-mgr on 2026-12-07) shows how many of them are within 5 minutes (`lt_5m`), 30
+    minutes (`lt_30m`) and 3 hours (`lt_3h`) of their last inference, in cumulative buckets; a
+    session live only by the grace is in none (Remote-LLM-Proxy.md, the metrics table).
 
 #### Design invariants (structural, must hold in any implementation)
 
