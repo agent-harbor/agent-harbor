@@ -970,7 +970,7 @@ hand-over refuses it until the hand-over publishes its successor's identity.
 2026-12-08 (the first, which refused a session without a session cgroup, was
 changed the same day: pause must work on every operating system, also where
 cgroups cannot be used); this text approved by the operator on 2026-12-08,
-except the per-thread reading marked below._ This is an authoritative
+the per-thread reading marked below by the manager._ This is an authoritative
 requirement for every supervised session the daemon launched or adopted, on
 every platform:
 
@@ -1002,7 +1002,8 @@ every platform:
   kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`), every
   thread of every member found reads as stopped (state `T` in
   `/proc/<pid>/task/<tid>/stat` on Linux; _amendment (M4 review, 2026-12-08),
-  pending the operator's review: every thread, not only the main thread_,
+  approved by the manager on the operator's decision of 2026-12-08, checked
+  against the diff: every thread, not only the main thread_,
   where a thread stopped by its tracer (`t`) or exited (`Z`) cannot run
   either; a process's own `/proc/<pid>/stat` shows only its main thread,
   which can read `T` while another thread has not stopped; the equivalent
