@@ -291,6 +291,9 @@ def dock_rows(t: float, th: Theme, m: Motion, x: int, w: int) -> list:
             body = [(" Turn complete", Style(fg=tx, bold=True)), ("  ∙  your turn", Style(fg=mu))]
         right = [(S.fmt_clock(S.elapsed(t)), meta(th, bg))] if st in ("working", "waiting") else []
         rows.append(Row(segs=[(x + 3, [(g, gst)] + body), (-(x + w - 3), right)]))
+    # One padding row of the band above and below while anything runs or the session waits; at rest, one line.
+    if running or S.state(t) in ("working", "waiting"):
+        rows = [Row()] + rows + [Row()]
     return surface(rows, x + 1, x + w - 1, bg, th)
 
 

@@ -839,7 +839,13 @@ multiplexer's centre), top to bottom:
   no half-cell caps or rounded corners anywhere in the column, the menu or
   the sidebars.
 - **Dock**: a raised band directly on top of the composer (no gap: the two
-  read as one unit, as in Dock), one line per running thing,
+  read as one unit, as in Dock). While anything runs (a call, the thought,
+  a background command or monitor, the agent writing) or the session waits
+  for you, its lines have one padding row of the band above and one below,
+  so it is two rows taller than its lines; at rest (`◦ Ready` before the
+  first prompt, `✓ Turn complete` after a turn) it is its one line, unpadded.
+  The feed ends one blank row above it and gives up the rows the dock takes.
+  One line per running thing,
   in start order: the swell, the activity in the present tense (`Running`,
   `Reading`, `Thinking`, `Watching` with a static `◆` for a monitor), the subject in
   secondary text, its latest output line, its seconds right. When nothing
