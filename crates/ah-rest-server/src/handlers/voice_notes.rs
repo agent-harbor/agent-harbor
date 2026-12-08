@@ -277,8 +277,13 @@ pub async fn upload_note(
         .into_response())
 }
 
+/// `GET /api/v1/voice/notes`: the caller's own notes ([`note_user`]), the
+/// ones the caller's inbox lists as `unreviewed_note` items; on a
+/// single-user hub, every note.
 pub async fn list_notes(
     Extension(tenant): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    axum::extract::State(state): axum::extract::State<AppState>,
     Query(query): Query<NoteListQuery>,
 ) -> ServerResult<Json<NoteListResponse>> {
     let filter = match query.status.as_deref().unwrap_or("unreviewed") {
@@ -292,10 +297,11 @@ pub async fn list_notes(
         }
     };
     let store = store_for(&tenant)?;
+    let user = note_user(&state, principal.as_deref());
     let retention = notes_settings().await.retention_days;
     let notes = blocking(move || {
         store.purge_expired_audio(Utc::now(), retention)?;
-        store.list(filter)
+        store.list_of(filter, user.as_deref())
     })
     .await?;
     Ok(Json(NoteListResponse {
