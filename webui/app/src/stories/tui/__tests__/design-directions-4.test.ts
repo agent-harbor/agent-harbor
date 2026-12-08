@@ -34,8 +34,10 @@ const STATIC_MARKS = [
   'menu',
   'pinned',
   'open',
+  'hex dump',
   'sidebar',
   'answer form',
+  'sidebar toggled',
   'end',
 ];
 const NAMES = [

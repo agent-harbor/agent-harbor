@@ -18,11 +18,12 @@ Nothing blinks (the cursor is steady) and nothing changes size over time.
 
 from __future__ import annotations
 
+import pipe4 as P
 import session4 as S
 from castkit import DEFAULT, Canvas, Motion, Style, mix, wrap
 from feed3 import Row, ink_on, trunc
 from harbor import Theme, best_ink
-from harbor4 import CLOSED, KIND_MARK, OPEN, ease, fade, meta_style, state_mark, swell, sym
+from harbor4 import CLOSED, KIND_MARK, OPEN, ease, fade, meta_ink, meta_style, state_mark, swell, sym
 
 MODEL = "sonnet-4.5"
 # Reverse video of the terminal's own default pair (never of a band's colour): the no-colour rung's surface.
@@ -67,12 +68,51 @@ def _landing(rows: list, t: float, t1: float, th: Theme, m: Motion, x: int, w: i
             r.tint = (x + 1, x + w - 1, tint)
 
 
+def command_rows(e, t: float, th: Theme, m: Motion, x: int, w: int) -> list:
+    """A shell command or pipeline (§30): `◆ Ran $ …` wrapped at its operators, the state in words on the right;
+    the stage names and the byte counters are clickable items (their cells are the rows' `hits`)."""
+    stages = S.PIPES[e.id]
+    words, failed = P.summary(stages)
+    ink = P.Ink(th, None)
+    opened = S.open_card(t)
+    open_hit = opened[1] if opened and opened[0] == e.id else None
+    hov = S.hover_hit(t)
+    hover = hov[1] if hov and hov[0] == e.id else None
+    recovered = failed and words.startswith("stage")
+    mark = KIND_MARK["failed"] if failed and not recovered else KIND_MARK[e.tool]
+    mcol = th.kind["failed"] if failed and not recovered else (th.kind["delete"] if recovered else th.kind.get(e.tool, th.kind["search"]))
+    right = meta(th, th.page, th.hover)
+    word_st = Style(fg=th.fail_ink, bold=True) if failed else right
+    disc = OPEN if open_hit else CLOSED
+    tail = [(words, word_st), ("  " + disc, right)]
+    x0 = x + 5 + len(e.verb) + 1
+    width = (x + w - 3) - x0 - sum(len(a) for a, _ in tail) - 2
+    lines = P.layout(stages, width, ink, t, m, open_hit=open_hit, hover_hit=hover)
+    rows = []
+    for k, line in enumerate(lines):
+        segs, hits, col = [], {}, x0
+        for text, st, hit in line:
+            if hit:
+                hits[hit] = col
+            col += len(text)
+        segs.append((x0, [(text, st) for text, st, _ in line]))
+        if k == 0:
+            segs.insert(0, (x + 3, [(mark, Style(fg=mcol, bold=True)), (" ", Style()), (e.verb, Style(fg=th.text, bold=True))]))
+            segs.append((-(x + w - 3), tail))
+        r = Row(segs=segs, item=e.id)
+        r.hits = hits
+        rows.append(r)
+    return rows
+
+
 def tool_rows(e, t: float, th: Theme, m: Motion, x: int, w: int, hover_link: bool) -> list:
+    if e.id in S.PIPES:
+        return command_rows(e, t, th, m, x, w)
     mark = KIND_MARK["failed"] if e.failed else KIND_MARK[e.tool]
     mcol = th.kind["failed"] if e.failed else th.kind.get(e.tool, th.kind["search"])
     mu = th.muted
     has_body = bool(e.output or e.body)
-    disc = (OPEN if S.open_card(t) == e.id else CLOSED) if has_body else " "
+    disc = CLOSED if has_body else " "
     subj = trunc(e.subject, w - 24 - len(e.verb) - len(e.meta))
     if e.link and e.link in subj:
         pre, _, post = subj.partition(e.link)
@@ -95,20 +135,90 @@ def tool_rows(e, t: float, th: Theme, m: Motion, x: int, w: int, hover_link: boo
 
 
 def open_rows(e, t: float, th: Theme, m: Motion, x: int, w: int) -> list:
-    """An opened card, as in Tide: one empty row under its header, then a well (the inset surface, a padding row
-    above and below its lines, the same margin on both sides), then one empty row. Its colour fades in (160 ms);
-    nothing above it moves."""
-    if S.open_card(t) != e.id:
+    """An opened stage or pipe, as in Tide: one empty row under the line, then a well (the inset surface, a padding
+    row above and below, the same margin on both sides), then one empty row. Its colour fades in (160 ms); nothing
+    above it moves. A stage: its exit, duration, bytes in and out, its output with line numbers, stderr marked `!`.
+    A pipe: its bytes as text with line numbers, or as a hex dump with an ASCII column."""
+    opened = S.open_card(t)
+    if not opened or opened[0] != e.id:
         return []
+    kind, i = opened[1]
+    stages = S.PIPES[e.id]
+    at = S.OPEN_AT if kind == "stage" else S.HEX_AT
     inset = th.inset if th.inset is not None else th.raised  # ANSI 0 on a 16-colour dark palette
-    well = fade(th, th.page, inset, m.progress(t, S.OPEN_AT, 160)) if rgb_theme(th) else inset
+    well = fade(th, th.page, inset, m.progress(t, at, 160)) if rgb_theme(th) else inset
     text = ink_on(th, th.text, inset)
+    mu, _ = meta_ink(th, inset if inset is not None else th.page)
+    mu_st = Style(fg=mu if not (th.ansi and inset is None) else th.muted)
     band = (x + 3, x + w - 3, well)
+    inner = w - 12
+    body: list = []
+
+    def numbered(lines, errs=()):
+        digits = len(str(max(1, len(lines) + len(errs))))
+        n = 0
+        for ln in lines:
+            n += 1
+            body.append([(f"  {n:>{digits}}  ", mu_st), (P_trunc(ln, inner - digits - 4), Style(fg=text))])
+        for ln in errs:
+            n += 1
+            body.append([("! ", Style(fg=th.state["failed"] if rgb_theme(th) else text, bold=True)), (f"{n:>{digits}}  ", mu_st),
+                         (P_trunc(ln, inner - digits - 4), Style(fg=text))])
+
+    if kind == "stage":
+        st = stages[i]
+        prev = stages[i - 1] if i and stages[i].op == "|" else None
+        state = {"success": f"exit {st.exit}", "failure": f"exit {st.exit}", "skipped": "not executed",
+                 "running": "running"}[st.status]
+        bad = st.status == "failure"
+        facts = [] if st.status == "skipped" else [f"{st.ms} ms", f"in {P.format_bytes(prev.out) if prev and prev.out is not None else '0 B'}",
+                                                     f"out {P.format_bytes(st.out or 0)}"]
+        head = [(f"stage {i + 1}  ", Style(fg=text, bold=True)), (P_trunc(st.cmd, inner - 40), mu_st)]
+        right = [(state, Style(fg=th.fail_ink if bad and not th.ansi else text, bold=True))] + \
+                [(f"  ∙  {f}", mu_st) for f in facts]
+        body.append(("head", head, right))
+        out = st.stdout or ([ln for ln in (st.data or b"").decode("utf-8", "replace").splitlines()] if st.data and P.is_text(st.data) else [])
+        if st.status == "skipped":
+            body.append([("  not run: ", mu_st), (f"{stages[i - 1].cmd.split()[0]} exited {stages[i - 1].exit}", Style(fg=text))])
+        elif out or st.stderr:
+            numbered(out[:6], st.stderr)
+        else:
+            body.append([("  no output", mu_st)])
+    else:
+        st = stages[i]
+        data = st.data or b""
+        nxt = stages[i + 1].cmd.split()[0] if i + 1 < len(stages) else ""
+        binary = not P.is_text(data)
+        head = [(f"pipe {i + 1}", Style(fg=text, bold=True)), (f"  {st.cmd.split()[0]} | {nxt}", mu_st)]
+        right = [(f"{len(data):,} bytes", Style(fg=text, bold=True)), ("  ∙  binary" if binary else "  ∙  text", mu_st)]
+        body.append(("head", head, right))
+        shown = 8
+        if binary:
+            per = 16 if inner >= 78 else 8
+            dump = P.hexdump(data[: P.PREVIEW], per)
+            for off, hexpart, asc in dump[:shown]:
+                body.append([(f"  {off}  ", mu_st), (hexpart, Style(fg=text)), ("  ", Style()), (asc, mu_st)])
+            left = len(data) - min(len(data), shown * per)
+        else:
+            lines = data.decode("utf-8").splitlines()
+            numbered(lines[:shown])
+            left = len("\n".join(lines[shown:]).encode())
+        if left > 0:
+            body.append([(f"  ... {left:,} more bytes", mu_st)])
     rows = [Row(item=e.id), Row(fill=band, item=e.id)]
-    for line in e.output:
-        rows.append(Row(segs=[(x + 6, [(trunc(line, w - 12), Style(fg=text))])], fill=band, item=e.id))
+    for b in body:
+        if isinstance(b, tuple):
+            _, head, right = b
+            rows.append(Row(segs=[(x + 6, head), (-(x + w - 6), right)], fill=band, item=e.id))
+            rows.append(Row(fill=band, item=e.id))
+        else:
+            rows.append(Row(segs=[(x + 5, b)], fill=band, item=e.id))
     rows += [Row(fill=band, item=e.id), Row(item=e.id)]
     return rows
+
+
+def P_trunc(text: str, width: int) -> str:
+    return trunc(text, max(4, width))
 
 
 def document(t: float, th: Theme, m: Motion, x: int, w: int, with_open: bool = True) -> list:
@@ -271,6 +381,11 @@ def dock_rows(t: float, th: Theme, m: Motion, x: int, w: int) -> list:
                 out = [f"+{n} lines"]
             detail = [("  ∙  " + out[-1], Style(fg=mu))] if out else []
             detail = [(trunc("".join(s for s, _ in detail), w - 30 - len(label) - len(subj)), Style(fg=mu))] if detail else []
+        if e.id in S.PIPES:  # a running command: its live line, the counters growing
+            frac = max(0.0, min(1.0, (t - e.t0) / max(0.01, e.t1 - e.t0)))
+            live = [P.Stage(st.cmd, op=st.op, status="running", exit=None, out=st.out) for st in S.PIPES[e.id]]
+            line = P.layout(live, w - 24 - len(label), P.Ink(th, bg), t, m, frac=frac, wrap=False)[0]
+            subj, detail = "", [(text, st) for text, st, _ in line]
         rows.append(Row(segs=[(x + 3, [(g, gst), (" ", Style()), (label, Style(fg=tx, bold=True)), ("  ", Style()),
                                        (subj, Style(fg=mu))] + detail),
                               (-(x + w - 3), [(secs, meta(th, bg))])]))
@@ -359,7 +474,7 @@ def column(c: Canvas, t: float, th: Theme, m: Motion, x: int, w: int, top: int, 
     doc = document(t, th, m, x, w)
     follow = max(0, len(base) - height)
     u1 = next((i for i, r in enumerate(base) if r.item == "u1"), 0)
-    pipe = next((i for i, r in enumerate(base) if r.item == "pipe"), None)
+    pipe = next((i for i, r in enumerate(base) if r.item == "bin"), None)
     rest = max(0, follow - u1)
     mid = max(0, min(rest, follow - (pipe - 6))) if pipe is not None else 0
     if S.SCROLL_UP[0] <= t < S.SCROLL_DOWN[0]:
@@ -388,8 +503,11 @@ def column(c: Canvas, t: float, th: Theme, m: Motion, x: int, w: int, top: int, 
         off += 1
     for i, rr in enumerate(doc[off: off + height]):
         rr.paint(c, ftop + i)
-        if rr.item == "pipe" and "pipe" not in targets:
-            targets["pipe"] = (ftop + i, x + 12)
+        for hit, col in getattr(rr, "hits", {}).items():
+            if rr.item == "mid" and hit == ("stage", 1):
+                targets["stage"] = (ftop + i, col + 1)
+            if rr.item == "bin" and hit == ("bytes", 1):
+                targets["counter"] = (ftop + i, col + 2)
         if rr.item == "edit" and "link" not in targets:
             targets["link"] = (ftop + i, x + 16)
     targets["outside"] = (ftop + height // 2, x + w // 2 + 10)
@@ -530,6 +648,18 @@ def tui_menu(c: Canvas, row_bottom: int, t: float, th: Theme, m: Motion, targets
     surface(rows, x0, x0 + width, f(menu_bg) if menu_bg is not None else None, th)
     for i, r in enumerate(rows):
         r.paint(c, top - 1 + i)
+
+
+def sidebar_toggle(c: Canvas, row: int, col: int, side: str, on: bool, th: Theme, bg, targets: dict) -> None:
+    """A sidebar's toggle (the WebUI's top-bar toggles, mirror images): ` ◧ ` / ` ◨ `, on the hover surface in the
+    link colour while its sidebar shows, the meta ink on the bar while it is hidden; reverse video without colour."""
+    glyph = "◧" if side == "left" else "◨"
+    if on:
+        st = REV(bold=True) if (mono(th) or th.ansi) else Style(fg=best_ink(th, th.hover, th.link), bg=th.hover, bold=True)
+    else:
+        st = meta(th, bg)
+    c.put(row, col, f" {glyph} ", st)
+    targets["ltoggle" if side == "left" else "rtoggle"] = (row, col + 1)
 
 
 def pointer(c: Canvas, t: float, targets: dict) -> None:

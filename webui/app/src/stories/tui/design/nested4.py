@@ -16,7 +16,7 @@ from __future__ import annotations
 import session4 as S
 from castkit import Canvas, Motion, Style
 from feed3 import ink_on
-from feed4 import column, pointer, status_bar, tui_menu
+from feed4 import column, pointer, sidebar_toggle, status_bar, tui_menu
 from harbor import Theme
 from harbor4 import degrade, state_mark
 from nested import TITLE, context_sidebar
@@ -33,8 +33,10 @@ def render(t: float, th: Theme, m: Motion, cols: int = 120, rows: int = 40):
     g, gst = state_mark(t, st, th, m, th.chrome, animate=False)
     c.spans(0, 1, [(g, gst), (" ", Style()), (TITLE, Style(fg=ink_on(th, th.heading, th.chrome), bold=True)),
                    ("  ∙  demo-project  ∙  claude", Style(fg=th.muted if not th.ansi else ink_on(th, None, th.chrome)))])
-    c.right(0, cols - 1, [(S.fmt_clock(S.elapsed(t)), Style(fg=th.muted if not th.ansi else ink_on(th, None, th.chrome)))])
-    sw = cols * 46 // 100 if S.sidebar_open(t) else 0
+    right_on = S.nested_right(t)
+    c.right(0, cols - 4, [(S.fmt_clock(S.elapsed(t)), Style(fg=th.muted if not th.ansi else ink_on(th, None, th.chrome)))])
+    sidebar_toggle(c, 0, cols - 3, "right", right_on, th, th.chrome, targets)
+    sw = cols * 46 // 100 if right_on else 0
     nav = S.MENU_1 <= t < S.Q_OPEN
     region = column(c, t, th, m, 0, cols - sw, 1, rows - 2, targets, focus=not nav)
     if sw:

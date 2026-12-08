@@ -91,6 +91,13 @@
     "missing": ""
   },
   {
+    "glyph": "◧ ◨",
+    "name": "sidebar toggles",
+    "meaning": "The left and right sidebar's toggle (the WebUI's panel-left and panel-right buttons); on: on the hover surface",
+    "fallback": "[ ]",
+    "missing": "Liberation Mono"
+  },
+  {
     "glyph": "⏎",
     "name": "enter",
     "meaning": "The Enter key on the composer's send button",

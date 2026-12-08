@@ -57,6 +57,8 @@ VOCABULARY4 = [
     ("▪ ▫", "priority pips", "Priority: lit pips of three", "* .", ""),
     ("▐", "half cell", "Half a cell of the deliverables' waterline (surfaces have square ends)", "(a full cell)", ""),
     ("−", "minus", "Lines removed", "-", ""),
+    ("◧ ◨", "sidebar toggles", "The left and right sidebar's toggle (the WebUI's panel-left and panel-right buttons); "
+     "on: on the hover surface", "[ ]", "Liberation Mono"),
     ("⏎", "enter", "The Enter key on the composer's send button", "(omitted)", "Liberation Mono, Noto Sans Mono"),
 ]
 
@@ -72,7 +74,7 @@ CLOSED, OPEN = "▸", "▾"
 
 # One cell to one cell; block elements become a space painted in the glyph's own colour (square corners).
 ASCII = {"◉": "@", "◦": "o", "✓": "v", "✕": "x", "◆": "*", "▸": ">", "▾": "v", "›": ">", "∙": ".", "▪": "*",
-         "▫": ".", "−": "-", "⏎": " ", SWELL_REST: "-"}
+         "▫": ".", "−": "-", "⏎": " ", "◧": "[", "◨": "]", SWELL_REST: "-"}
 ASCII.update({g: a for g, a in zip(SWELL, SWELL_ASCII)})
 BLOCKS = set("▐▗▖▝▘▌▀▄")
 
@@ -148,14 +150,14 @@ def swell(t: float, m: Motion, t0: float = 0.0) -> str:
     return SWELL[m.frame(t, SWELL_MS, 8, t0)]
 
 
-def ease(th: Theme, colour, surface, t: float, m: Motion, period_ms: float = 2400) -> object:
+def ease(th: Theme, colour, surface, t: float, m: Motion, period_ms: float = 2400, floor: float = 3.2) -> object:
     """A colour easing toward `surface` and back (8 steps), never below 3:1 on it; steady unless motion is full."""
     if not m.full or getattr(th, "level", "truecolor") != "truecolor" or not isinstance(colour, str) \
             or not isinstance(surface, str):
         return colour
     deepest = 0.0
     for step in range(1, 11):
-        if contrast(mix(colour, surface, step / 20), surface) < 3.2:
+        if contrast(mix(colour, surface, step / 20), surface) < floor:
             break
         deepest = step / 20
     period = m.interval(period_ms)

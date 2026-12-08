@@ -42,7 +42,7 @@ def lamp_mark(th: Theme, m: Motion):
     return lambda t, state, surface=None, t0=0.0: (lamp(t, state, m, t0), Style(fg=th.state[state], bold=True))
 
 
-def top_bar(c: Canvas, cols: int, t: float, th: Theme, m: Motion, S, mark) -> None:
+def top_bar(c: Canvas, cols: int, t: float, th: Theme, m: Motion, S, mark, lead: int = 0, trail: int = 0) -> None:
     """Crumbs, title, the state mark with the deliverables' waterline, priority, the agent, search."""
     st = S.state(t)
     mu = th.muted
@@ -55,8 +55,8 @@ def top_bar(c: Canvas, cols: int, t: float, th: Theme, m: Motion, S, mark) -> No
     left += [(f" {deliverables(t, S)} of 5", Style(fg=ink_on(th, th.text, th.chrome))),
              ("   ▪▪", Style(fg=th.state["waiting"])), ("▫", Style(fg=mu)), (" high", Style(fg=mu)),
              ("   claude", Style(fg=ink_on(th, th.text, th.chrome)))]
-    c.spans(0, 1, left)
-    c.right(0, cols - 1, [("Ctrl+K ", Style(fg=ink_on(th, th.text, th.chrome), bold=True)), ("search", Style(fg=mu))])
+    c.spans(0, 1 + lead, left)
+    c.right(0, cols - 1 - trail, [("Ctrl+K ", Style(fg=ink_on(th, th.text, th.chrome), bold=True)), ("search", Style(fg=mu))])
 
 
 def _band(row: Row, square: bool) -> Row:

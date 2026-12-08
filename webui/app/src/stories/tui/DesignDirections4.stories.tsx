@@ -44,7 +44,8 @@ const VERSIONS = {
   },
   'mux-120x40': {
     title: '(b) Native multiplexer · 120x40',
-    summary: 'The same page at 120 columns: the sessions sidebar folds to a rail of state marks.',
+    summary:
+      'The same page at 120 columns: only one sidebar fits beside the centre, so the sessions sidebar starts hidden and opening either sidebar by its toggle hides the other.',
   },
 } as const;
 type Version = keyof typeof VERSIONS;
@@ -399,7 +400,7 @@ export const Nested: Story = { args: { version: 'nested' } };
 /** (b) Native multiplexer: the WebUI's task details page, 160x48, beside round 3. */
 export const Multiplexer: Story = { args: { version: 'mux-160x48' } };
 
-/** (b) at 120x40: the sessions sidebar folds to a rail. */
+/** (b) at 120x40: one sidebar at a time beside the centre. */
 export const Multiplexer120: Story = { args: { version: 'mux-120x40', compare: 'none' } };
 
 /** (a) beside round 2's Dock, whose feed round 4 takes. */
