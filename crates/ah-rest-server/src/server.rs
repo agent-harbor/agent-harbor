@@ -1556,6 +1556,12 @@ impl Server {
                 "/voice/rings/events",
                 get(handlers::voice_rings::stream_ring_events),
             )
+            // The user's surfaces and their capabilities (VCP-M1i).
+            .route("/voice/surfaces", get(handlers::voice_rings::list_surfaces))
+            .route(
+                "/voice/surfaces/:surface_id",
+                put(handlers::voice_rings::declare_surface),
+            )
             // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
             .route(
                 "/voice/calls/:call_id/events",
