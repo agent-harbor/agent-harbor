@@ -252,6 +252,42 @@ palette classes.
 - Shadow: theme-dependent (see theme files); popups only.
 - Background: `bg-surface-elevated` (cards), `bg-surface-section` (panels)
 
+### Composers wrap and grow upwards
+
+<a id="ds-composer-grow"></a>
+
+Operator, 2026-12-08: "In all of our UIs, entering a long line should wrap and
+make the composer grow upwards". A composer is any box where the user writes
+a prompt, a reply or a comment: the WebUI's composers (the home page's draft
+card, the task details composer, the question strip's typed answer, the
+changes sidebar's selection comment), the TUI's task entry and the Agent
+Activity composer, and the launcher window
+([Slint-Tier1-Launcher-PRD.md](../Slint-Tier1-Launcher-PRD.md)).
+
+- **Wrap.** A line longer than the box wraps at a word boundary, or inside the
+  word when one word is wider than the box. The box never scrolls
+  sideways. The wrap is display only: the text that is sent has no newlines
+  the user did not type.
+- **Grow upwards.** The box is one line tall when empty (the launcher keeps
+  its own minimum height) and grows by whole lines as the text wraps or the user adds lines. Its bottom edge, and the
+  controls and status line below it, stay where they are. The content above
+  gives way: a feed or transcript above shrinks and keeps its newest line
+  in view; a launcher window keeps its bottom edge and grows its top.
+- **Cap, then scroll.** Growth stops at a cap: in the WebUI 40% of the
+  viewport's height, in the TUI half of the terminal's rows, never fewer than
+  three lines. Past the cap the box scrolls inside itself and keeps the cursor
+  line in view.
+- **Shrink back.** Deleting text shrinks the box by the same rule, and sending
+  returns it to one line.
+- **Motion.** Each step of growth is immediate. The cursor's line must never
+  be hidden while the height animates, so there is no height transition,
+  whatever `ui.motion` is.
+- _Observed by:_ for each composer, a test that types a line three times the
+  box's width and checks that the line wraps with no sideways scroll, that
+  the box's bottom edge did not move while its top did, and that sending
+  shrinks it back. These are WebUI component tests, TUI TestBackend tests
+  and a launcher layout test.
+
 ### Buttons
 
 - Primary (`.btn-primary`): the brand fill, no separate edge.
