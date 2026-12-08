@@ -128,6 +128,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        session_listener: Default::default(),
         session_exporters: Default::default(),
         ui_auth: Default::default(),
         data_access: Default::default(),
