@@ -676,6 +676,12 @@ pub async fn register_direct_session(
         Some(update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?)
     };
     publish_lifecycle(&state, &tenant_ctx, &session_id, previous).await;
+    // The first registration claims the session's handle, which may take a
+    // bound one over (`--replace`): each responsibility's standing digest
+    // entry follows its holder (Agent-Notification-Channel.md ANC-AREQ3).
+    if created && registration.name.is_some() {
+        crate::responsibility_feed::restate_every_bound(&state, &org_id);
+    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -1017,6 +1023,10 @@ pub async fn daemon_channel_stream(
     // made meanwhile is sent at least once.
     crate::session_deletion::tell_the_origin_what_it_missed(&state, &org_id, &origin, generation)
         .await;
+    // And the standing entry of every responsibility whose holder it
+    // registered here: a digest published or acknowledged while it was away
+    // (Agent-Notification-Channel.md ANC-AREQ3).
+    crate::responsibility_feed::tell_the_holders_on(&state, &org_id, &origin);
     info!(
         component = "daemon-channel",
         event = "daemon_channel_opened",
