@@ -3821,7 +3821,7 @@ mutants-sandbox-isolation *args:
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
-test-sandbox-isolation *args: build-sandbox-isolation-tests
+test-sandbox-isolation *args: build-sandbox-isolation-tests check-sandbox-musl
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_nested_linux --test sandbox_jobs_rest "$@"
 
@@ -5449,6 +5449,13 @@ test-electron-playwright-package *cases:
 # Build the actual custody crate for musl and run its real ancillary-message tests.
 test-key-custody-musl:
     nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
+
+# Compile the sandbox crates (sandbox-fs, sandbox-cgroups, sandbox-core,
+# sbx-helper) for the static musl target the release builds, and run the
+# sandbox-fs and sandbox-cgroups unit tests against musl. A libc call that
+# exists for glibc only fails here instead of in the release build. Linux only.
+check-sandbox-musl:
+    nix build .#checks.{{arch()}}-linux.sandbox-crates-musl --no-link --print-out-paths
 
 # Run production daemon socket cleanup regressions with the pinned musl libc.
 test-server-socket-cleanup-musl:
