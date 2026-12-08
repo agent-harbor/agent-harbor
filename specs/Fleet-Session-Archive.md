@@ -2281,7 +2281,10 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     session whose read or conversion finds only the agent's own
     non-conversational records, or a store session with no record
     (Native-Session-Migration.md R2), as the upload excludes it (§3
-    "Exclusions"). The audit does not apply the "recorded by Agent Harbor"
+    "Exclusions"). A ZCode store, read as one source until it is planned
+    session by session, is `empty` when its most recently updated session
+    holds no message; one with no session is left out as `empty-store`.
+    The audit does not apply the "recorded by Agent Harbor"
     rules; the upload does (§3 "Bulk import").
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
