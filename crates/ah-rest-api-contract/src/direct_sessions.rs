@@ -279,8 +279,11 @@ pub struct DirectSessionRegistration {
     /// claims it in the registration's host scope; when a live session there
     /// holds it and [`Self::replace`] is not set, it gives the session a
     /// generated name instead and answers with that one (SH-AREQ5). Only the
-    /// first registration claims a name: a re-registration never changes the
-    /// handle the server gave.
+    /// first registration claims a name. A re-registration carrying another
+    /// name than the one the session holds on the server says the session
+    /// was renamed on its machine (SH-AREQ8): the server moves the session's
+    /// handle to it when no live session of the scope holds it, and otherwise
+    /// keeps the name it gave. A superseded session's name is never moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The launch passed `--replace`: take the name over from the live
@@ -326,6 +329,38 @@ pub struct DirectSessionRegistration {
     /// from a daemon that predates it, which the server records as `unknown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
+}
+
+/// What the server answers `400` to a `PUT /api/v1/sessions/{id}/direct`
+/// whose path names no safe session id.
+pub const INVALID_DIRECT_SESSION_ID: &str = "invalid session id";
+
+/// How every `400` a server gives a direct session's registration for one of
+/// its own rules begins ([`DirectSessionRegistration::validate`],
+/// [`DirectSessionDaemon::validate`], [`INVALID_DIRECT_SESSION_ID`]): the
+/// problem's `detail`. A daemon tells such a refusal (a rule it and the
+/// server disagree on: permanent) from any other `400` (a JSON or proxy
+/// rejection, a server of another version: retried a bounded number of
+/// times) by these, so both sides read them from here
+/// (`crates/ah-server` `direct_upstream`, (b) B3).
+pub const DIRECT_REGISTRATION_REFUSALS: &[&str] = &[
+    INVALID_DIRECT_SESSION_ID,
+    "agent must be ",
+    "agentVersion must be ",
+    "model must be ",
+    "host must be ",
+    "description must be one trimmed line",
+    "name is not a session name",
+    "daemonVersion must be ",
+    "daemonCommit must be ",
+    "daemonInstance must be ",
+];
+
+/// Whether `detail`, a `400`'s problem detail, is one of a server's own rules
+/// for a direct session's registration ([`DIRECT_REGISTRATION_REFUSALS`]).
+#[must_use]
+pub fn is_direct_registration_refusal(detail: &str) -> bool {
+    DIRECT_REGISTRATION_REFUSALS.iter().any(|rule| detail.starts_with(rule))
 }
 
 impl DirectSessionRegistration {
@@ -446,6 +481,7 @@ impl DirectSessionRegistration {
             model: self.model.clone(),
             host: self.host.clone(),
             description: self.description.clone(),
+            name: self.name.clone(),
             daemon: self.daemon.clone(),
         }
     }
@@ -459,6 +495,9 @@ pub struct DirectSessionIdentity {
     pub model: Option<String>,
     pub host: Option<String>,
     pub description: Option<String>,
+    /// The session's name on its machine: a rename there registers the
+    /// session again, which moves its name on the server (SH-AREQ8).
+    pub name: Option<String>,
     pub daemon: DirectSessionDaemon,
 }
 
@@ -594,6 +633,101 @@ pub struct DaemonFileContent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (b) B3: every rule a server refuses a direct session's registration
+    /// by gives a detail that starts with one of
+    /// [`DIRECT_REGISTRATION_REFUSALS`], so a daemon tells it from any other
+    /// `400`; an unknown detail (a JSON rejection) is not one of them.
+    #[test]
+    fn every_registration_rule_refusal_is_a_listed_one() {
+        let base = || DirectSessionRegistration::bare(SessionStatus::Running);
+        let cases: Vec<(&str, DirectSessionRegistration)> = vec![
+            (
+                "agent",
+                DirectSessionRegistration {
+                    agent: Some("bad agent!".into()),
+                    ..base()
+                },
+            ),
+            (
+                "agentVersion",
+                DirectSessionRegistration {
+                    agent_version: Some(String::new()),
+                    ..base()
+                },
+            ),
+            (
+                "model",
+                DirectSessionRegistration {
+                    model: Some(String::new()),
+                    ..base()
+                },
+            ),
+            (
+                "host",
+                DirectSessionRegistration {
+                    host: Some("bad host!".into()),
+                    ..base()
+                },
+            ),
+            (
+                "description",
+                DirectSessionRegistration {
+                    description: Some(" untrimmed".into()),
+                    ..base()
+                },
+            ),
+            (
+                "name",
+                DirectSessionRegistration {
+                    name: Some("Not A Name!".into()),
+                    ..base()
+                },
+            ),
+            (
+                "daemonVersion",
+                DirectSessionRegistration {
+                    daemon: DirectSessionDaemon {
+                        version: Some("bad version!".into()),
+                        ..DirectSessionDaemon::default()
+                    },
+                    ..base()
+                },
+            ),
+            (
+                "daemonCommit",
+                DirectSessionRegistration {
+                    daemon: DirectSessionDaemon {
+                        commit: Some("XYZ".into()),
+                        ..DirectSessionDaemon::default()
+                    },
+                    ..base()
+                },
+            ),
+            (
+                "daemonInstance",
+                DirectSessionRegistration {
+                    daemon: DirectSessionDaemon {
+                        instance: Some("bad instance!".into()),
+                        ..DirectSessionDaemon::default()
+                    },
+                    ..base()
+                },
+            ),
+        ];
+        for (field, registration) in cases {
+            let detail = registration.validate().expect_err(field);
+            assert!(
+                is_direct_registration_refusal(&detail),
+                "{field}: the server's refusal {detail:?} is not a listed registration refusal"
+            );
+        }
+        assert!(is_direct_registration_refusal(INVALID_DIRECT_SESSION_ID));
+        assert!(!is_direct_registration_refusal(
+            "Failed to deserialize the JSON body into the target type"
+        ));
+        assert!(!is_direct_registration_refusal(""));
+    }
 
     fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
         let now = std::time::SystemTime::now()

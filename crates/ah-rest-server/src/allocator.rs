@@ -1,8 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The server process's heap bound (`specs/Fleet-Session-Archive.md` §4,
-//! "Memory while indexing (FSA13)").
+//! The heap bound of the server and of every long-lived `ah` process
+//! (`specs/Fleet-Session-Archive.md` §4, "Memory while indexing (FSA13)";
+//! `specs/Process-Memory-Bounds.md` PMB-AREQ5, the agent wrappers).
 //!
 //! glibc's `malloc` gives each thread that contends for the heap its own
 //! arena, up to eight per core (`M_ARENA_MAX`,
@@ -13,13 +14,20 @@
 //! blocking thread grew an arena of its own and kept it: measured on FSA13's
 //! throwaway store, about 20 arenas held some 650 MiB of the server's
 //! 860 MiB while it indexed its backlog, and 465 MiB with two arenas over the
-//! same work.
+//! same work. An `ah claude` wrapper had the same pattern: 62 arena heaps of
+//! 64 MiB over 56 threads, 5.49 GB resident after 15 hours (bare-001,
+//! 2026-11-29).
+//!
+//! `mallopt` changes only the calling process, so the bound does not reach a
+//! program the process executes (an agent): that would take
+//! `MALLOC_ARENA_MAX` in its environment, which nothing here sets.
 
-/// The arenas the server's `malloc` may use.
+/// The arenas the `malloc` of the server and of a long-lived `ah` process
+/// may use.
 pub const SERVER_MALLOC_ARENAS: i32 = 2;
 
 /// Bound glibc's `malloc` to [`SERVER_MALLOC_ARENAS`] arenas. Call it first
-/// in a server process, before its threads start; a no-op where the C
+/// in the process, before its threads start; a no-op where the C
 /// library is not glibc. Returns whether the bound was set.
 pub fn bound_malloc_arenas() -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

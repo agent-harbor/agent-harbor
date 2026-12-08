@@ -76,6 +76,10 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
+        TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
+        TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
     }
 }
 
@@ -2685,6 +2689,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
                             "SessionAwaitingInputKind".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbedReason(_) => {
+                            "ProxyRateLimitAbsorbedReason".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionResumedKind(_) => {
+                            "SessionResumedKind".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitAttributed(_) => {
                             "SessionGitCommitAttributed".to_string()
                         }
@@ -2723,6 +2733,21 @@ impl GenericLocalTaskManager {
                         }
                         ah_rest_api_contract::types::SessionEvent::PreventedHalts(_) => {
                             "PreventedHalts".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::RunnerReport(_) => {
+                            "RunnerReport".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionAccountHandoff(_) => {
+                            "SessionAccountHandoff".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::CommandHandedToPerson(_) => {
+                            "CommandHandedToPerson".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::CommandReturned(_) => {
+                            "CommandReturned".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionSupervision(_) => {
+                            "SessionSupervision".to_string()
                         }
                     };
                     tracing::trace!(
@@ -3055,7 +3080,11 @@ impl GenericLocalTaskManager {
                     | TaskManagerMessage::SessionControlAck(_)
                     | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                     | TaskManagerMessage::NativeWatchVerdict(_)
-                    | TaskManagerMessage::NativeFilesChanged(_),
+                    | TaskManagerMessage::NativeFilesChanged(_)
+                    | TaskManagerMessage::EventsAcknowledged(_)
+                    | TaskManagerMessage::InterruptTurn(_)
+                    | TaskManagerMessage::RegisterTurnControl(_)
+                    | TaskManagerMessage::GateDecision(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.
@@ -3745,6 +3774,7 @@ impl TaskManager for GenericLocalTaskManager {
                     activity: Vec::new(),
                     delivery_status: Vec::new(),
                     working_dir: None,
+                    handle: None,
                 })
                 .collect()
         };
@@ -4352,6 +4382,9 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
         | ApiSessionEvent::SessionAccountSwitched(_)
+        // The account handoff is what a migration or a seed reads from the
+        // recording, not a timeline item.
+        | ApiSessionEvent::SessionAccountHandoff(_)
         // Captured LLM traffic is evidence for the AHR reader, not a timeline item.
         | ApiSessionEvent::LlmTraffic(_)
         | ApiSessionEvent::LlmTrafficCapReached(_)
@@ -4361,6 +4394,8 @@ fn convert_api_session_event(
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::SessionActivityObservation(_)
+        | ApiSessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | ApiSessionEvent::SessionResumedKind(_)
         | ApiSessionEvent::InvestigationVerdict(_)
         // Badge attribution facts feed analytics, not the timeline.
         | ApiSessionEvent::SessionGitCommitAttributed(_)
@@ -4378,6 +4413,7 @@ fn convert_api_session_event(
         // and never recomputed here.
         ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as
@@ -4395,6 +4431,17 @@ fn convert_api_session_event(
         // A task-manager connection's carrier (a `SessionEventSeq` frame,
         // which this socket ignores); never an event of its own.
         ApiSessionEvent::LlmUsageTiming(_) => None,
+        // A runner's report travels the same way (Agent Session Supervision
+        // §3.3); never an event of its own.
+        ApiSessionEvent::RunnerReport(_) => None,
+        // A command handed to a person and its return (ICH1 D0) feed the
+        // inbox's `interactive_command` item, which the REST server folds
+        // from the session's events; the in-process task model has no view
+        // of them yet, so they are not bridged.
+        ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => None,
+        // A supervision record (Agent Session Supervision §10.1); the
+        // in-process task model has no view of it.
+        ApiSessionEvent::SessionSupervision(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

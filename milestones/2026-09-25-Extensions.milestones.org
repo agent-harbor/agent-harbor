@@ -91,7 +91,7 @@
     - [X] Rename the session provenance file `<home>/.ah/extras/effective-set.json` (written in `crates/ah-cli/src/agent/start.rs`) to `.ah/extensions/`, together with the `ExtrasProvenance` type and the `ah::agent::extras` log target. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
     - [X] Fix stale `crates/ah-extras/...` file citations in `milestones/Active-Proxy-Campaign.plan.org`. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
     - [X] Update consuming crates (`ah-cli`, `ah-agents`, `ah-rest-server`, and integration tests). Done with the type rename above.
-    - [ ] Verify crate compilation and all unit/integration tests pass.
+    - [ ] Verify crate compilation and all unit/integration tests pass. Ticked by the first agents-to-dev promotion run whose head contains =075c011ee8bd= (the last M9g rename piece), when that run passes; not run one binary at a time under the heavy lock (manager, 2026-12-01). None has run yet: the open promotion is #663 (2026-10-29).
 
 *** Verification
     - test_name: cargo nextest run -p ah-extensions
@@ -114,7 +114,7 @@
     - [X] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)`. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
     - [X] Rename `crates/ah-cli/src/extras.rs` (or `crates/ah-cli/src/extras/`) -> `src/extensions/` and update command text/help strings. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28). Help text says Extensions with the UI text (M6).
     - [X] Establish canonical CLI command `ah extensions` and remove legacy `ah extras` command. Done in milestone M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28): no =extras= alias is kept; the module is still =src/extras/= until that milestone's code rename.
-    - [ ] Run CLI test suite.
+    - [ ] Run CLI test suite. Ticked by the first agents-to-dev promotion run whose head contains =075c011ee8bd= (the last M9g rename piece), when that run passes; not run one binary at a time under the heavy lock (manager, 2026-12-01). None has run yet: the open promotion is #663 (2026-10-29).
 
 *** Verification
     - test_name: cargo nextest run -p ah-cli
@@ -137,7 +137,7 @@
     - [x] Update cache directory resolution to `~/.agent-harbor/extensions/`. `extras/` remains a legacy read fallback.
     - [X] Rename the org marketplace store path `.ah/org/extras/` to `.ah/org/extensions/`. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
     - [X] Ensure request payloads use `extensions` fields. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28): `CreateTaskRequest.extensions` with no read alias; a body that still sends `extras` is refused with `400` naming the new key, and the `20261128000300_task_request_extensions_key` migration (SQLite and PostgreSQL) rewrote the stored requests (each session's request for its relaunches, each scheduled task's payload).
-    - [ ] Run REST server test suite.
+    - [ ] Run REST server test suite. Ticked by the first agents-to-dev promotion run whose head contains =075c011ee8bd= (the last M9g rename piece), when that run passes; not run one binary at a time under the heavy lock (manager, 2026-12-01). None has run yet: the open promotion is #663 (2026-10-29).
 
 *** Verification
     - test_name: cargo nextest run -p ah-rest-server
@@ -150,15 +150,15 @@
 
 ** M6: UI Rebranding (TUI & WebUI)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M4, M5
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] In `crates/ah-tui`, update settings dialog labels, launch options modal, and status views from "Extras" to "Extensions".
-    - [ ] In `webui/app/src/`, update routes, launch options modals, settings tabs, and stories (`ExtensionsDefaultEditors.stories.tsx`, etc.).
-    - [ ] Run TUI tests and WebUI story/component checks.
+    - [x] In `crates/ah-tui`, update settings dialog labels, launch options modal, and status views from "Extras" to "Extensions". Done (2026-12-01): no "Extras" label or help text is left in `crates/ah-tui/src`; the settings dialog's internal `extras` state keeps its name.
+    - [x] In `webui/app/src/`, update routes, launch options modals, settings tabs, and stories (`ExtensionsDefaultEditors.stories.tsx`, etc.). Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (=status-bar-m9g2=, =status-bar-m9g3=, 2026-12-01): `listExtensions`, the `extensions` tab ids, services, test ids and launch-options props.
+    - [ ] Run TUI tests and WebUI story/component checks. The WebUI half ran on 2026-12-01 (the marketplace, settings, launch-options, draft-card, accessibility, SSR and page-architecture tests, 143 passing; `webui/shared` 254 passing); the TUI suite has not run.
 
 *** Verification
     - test_name: cargo nextest run -p ah-tui

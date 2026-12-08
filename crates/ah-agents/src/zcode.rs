@@ -195,6 +195,16 @@ impl ZcodeAgent {
         }
     }
 
+    /// The file [`detect_version`](AgentExecutor::detect_version) would run:
+    /// `binary_path` itself when it names a path, else its `PATH` match.
+    fn probe_executable(&self) -> AgentResult<PathBuf> {
+        let path = Path::new(&self.binary_path);
+        if path.components().count() > 1 || path.is_absolute() {
+            return Ok(path.to_path_buf());
+        }
+        which::which(path).map_err(|_| AgentError::AgentNotFound(self.binary_path.clone()))
+    }
+
     /// Parse `zcode --version` output.
     ///
     /// The CLI prints its build version alone on a line (`run.ts`:
@@ -701,8 +711,14 @@ impl AgentExecutor for ZcodeAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        // Never start the ZCode desktop app: its launcher opens the GUI for
+        // any argument (`crate::zcode_probe`). The executable is inspected
+        // without running it, and only `--version` is ever passed.
+        let executable = self.probe_executable()?;
+        crate::zcode_probe::check_probe_target(&executable)
+            .map_err(AgentError::VersionDetectionFailed)?;
         let output = binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
+            .args(crate::zcode_probe::ZCODE_VERSION_PROBE_ARGS)
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output()

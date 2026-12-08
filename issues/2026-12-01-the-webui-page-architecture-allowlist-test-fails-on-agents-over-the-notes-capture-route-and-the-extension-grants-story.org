@@ -1,0 +1,63 @@
+#+TITLE: The WebUI page-architecture allowlist test fails on agents over the notes capture route and the extension grants story
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor call-surfaces at 72370d4525 (a merge of agents d734a11cb7); the paths involved are identical to agents
+  :area: webui/app/src/architecture (WTA-AREQ6, the page-architecture allowlist)
+  :END:
+
+* Observed
+
+  =yarn vitest run src/architecture= in =webui/app= fails one test:
+  =page architecture (repository scan) > wta_areq6_allowlist_only_shrinks=.
+  The current violators include two files that =page-architecture-allowlist.json=
+  does not list:
+
+  - =routes/(app)/notes/new.tsx= under =route=, from 9add29fd8b "feat(webui): the
+    rough-note capture page (PHN-M4)", 2026-11-29;
+  - =components/marketplace/ExtensionGrants.stories.tsx= under =componentStory=, from
+    48da7e8c03 "feat(extensions): one install path, the org owner grants record, and
+    intent grants (M9f, M9d)", 2026-11-27.
+
+  The two files, the allowlist and the architecture test are byte-identical on
+  call-surfaces and on agents d734a11cb7 (=git diff --quiet origin/agents HEAD -- …=), so
+  the failure is on agents itself. call-surfaces' own WebUI tests (the rings ViewModel,
+  the ring toast, the production calls services) pass in the same run (51 of 52).
+
+* Expected
+
+  WTA-AREQ6 (specs/WebUI-Testing-Architecture.md): a page follows the page architecture
+  (a route renders a View over a ViewModel and services; a component story lives in its
+  page's stories), and the allowlist of existing exceptions only shrinks. A new route or
+  component story either follows the architecture or, if an exception is justified, is
+  added to the allowlist in the same change, with the reason.
+
+* Impact
+
+  Every branch that runs the WebUI's architecture tests after merging agents fails on this
+  test, independently of its own change. The landing queue's gate runs them too, so the
+  failure is either masked there or bounces unrelated landings.
+
+* Suggested fix
+
+  The owners of the two changes (mobile-pwa@voice-mgr for PHN-M4's notes route; the
+  extensions plan for M9f/M9d's grants story) move the route onto a View and ViewModel and
+  the story into its page's stories, or add each to the allowlist with its reason. Either
+  way, add a regression check that runs =src/architecture= in the change's own gate.
+
+* Further observations (2026-12-03, HSS4 review, gpu-server-002)
+
+  On =agents= at 33a2ca55d2, =wta_areq6_allowlist_only_shrinks= also fails
+  over two more =componentStory= violators that the allowlist does not list:
+
+  - =webui/app/src/components/task-details/AgentAvatar.stories.tsx=, from
+    ae3c6d871e "fix(webui): compact role discs widen into capsules to fit
+    their glyph", 2026-12-01;
+  - =webui/app/src/stories/design-system/FocusRing.stories.tsx=, from
+    369c6e3d76 "feat(webui): make the keyboard focus ring a Design System
+    token", 2026-12-01.
+
+  It fails the same way on =hss-search=, whose change (HSS4) touches none of
+  these files. So the list of violators on =agents= is still growing.

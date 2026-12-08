@@ -105,3 +105,35 @@
   =extras=, a hosted placement as an Extension bundle the executor daemon
   installs), and refuses the task, naming the selection, where it cannot.
   This issue stays open, and is closed when M8 completes.
+
+* Progress (2026-11-29, M8 slice B1)
+
+  Two of the three hand-offs are fixed; the hosted and bring-your-own
+  placement remains (M8 slice B2, decision D3), so this issue stays open.
+
+  - *Remote REST hand-off.* =remote_rest_create_task_request_for_session=
+    now sends the session's stored selection (=stored_task_extras_request=)
+    as the target's =extras=, with =without= and =roles=; an unreadable
+    stored selection refuses the hand-off. Regression test:
+    =a_remote_rest_handoff_delivers_the_tasks_extension_selection=
+    (crates/ah-rest-server/tests/remote_rest_handoff_extension_selection.rs),
+    two real REST servers.
+  - *=ah agent start= against a server.* =build_direct_remote_task_request=
+    now sends =--with=, =--without=, =--role-with= and =--role-without= as
+    the task's =extras=; a selector that does not parse refuses the launch.
+    Regression test:
+    =agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_extras=
+    (crates/ah-cli/tests/direct_remote_extension_selection.rs), the real =ah=
+    binary against a real REST server. With =--executor <id>= the server
+    places the task on a hosted executor, which still drops the selection
+    until B2.
+  - Both paths also apply decisions D2 (a session under a third-party grant
+    is refused a remote REST target before anything is sent, and
+    =ah agent start= against a server is refused with or without
+    =--executor=, as platform rule 11 says) and D4 (a bundle over 1 MiB, measured
+    as the serialized =extras=, is refused before anything is sent), through
+    =ah_extensions::handoff=.
+  - A hosted placement of a task with a selection is neither delivered nor
+    refused yet: refusing it at the hub would break Enabled-Practices EP2,
+    which places such tasks and delivers a prompt-only selection through the
+    assembled prompt. B2 delivers the bundle.

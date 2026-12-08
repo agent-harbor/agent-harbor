@@ -118,7 +118,11 @@ outside `UsageBreakdown` and outside this spec.
   the proxy relayed, with `usage` = `reported` (the response carried a usage object), `estimated` (a stream
   cut before its final usage event: the counts it carried are added to the token counters, but a count the
   proxy estimated from streamed text, LRC-AREQ1, is **not**; only wire-reported numbers are counted), or
-  `absent` (a non-2xx answer, or a body with no usage object). One upstream response is one exchange; a request
+  `absent` (a non-2xx answer, or a body with no usage object). A stream is cut when the provider breaks it off
+  or when the agent cancels it (closes the connection, resets its HTTP/2 stream, or closes a WebSocket during a
+  turn): the provider billed what it generated, so a cancelled stream is one exchange like any other, and the
+  proxy stops reading the provider's stream once the agent is gone. A Responses turn reports its usage only in
+  its terminal event, so a turn cancelled before it counts `absent`. One upstream response is one exchange; a request
   retried on another account is two exchanges, each under its own account, because each consumed upstream usage.
   The account is the one the attempt was sent on, even when the answer to it switched the session to another.
   Only inference requests are exchanges, as for the usage record (LRC-AREQ1): a `count_tokens` call is none,
@@ -128,7 +132,9 @@ outside `UsageBreakdown` and outside this spec.
   absorbs and retries without the agent seeing it (an overload answer, or a stream that failed before any output)
   is an upstream response too, counted under the account it was sent on.
 - _Measure_: [RUM-T-2](#rum-tests): a cut stream counts `estimated` and adds no estimated output; a 429 counts
-  `absent`.
+  `absent`. A stream the agent cancels over HTTP/1.1 or HTTP/2, or the provider cuts, is one `estimated`
+  exchange and one served request; a WebSocket turn the agent closes is one exchange
+  (`tests/remote_cancelled_streams.rs`).
 - _Rationale_: a total shown without its coverage is a guess; the dashboard shows the share beside every
   total.
 - _Note_: `absent` includes every non-2xx answer, so a burst of rate-limit answers lowers the share exactly as a
@@ -226,6 +232,10 @@ outside `UsageBreakdown` and outside this spec.
 - **RUM-INV3.** A token counter holds only wire-reported numbers; the dollar counter holds only list-price or
   provider-reported dollars; neither is derived from the other in the proxy's output.
 - **RUM-INV4.** No credential, token, prompt text or response text reaches a label or a value.
+- **RUM-INV5.** A rate-limit reading (RUM-AREQ4) holds only until its own reset: once
+  `..._ratelimit_reset_timestamp_seconds` is in the past, the provider's window has restarted and a consumer
+  treats that resource's `limit` and `remaining` as unknown, not as the current headroom, until a newer response
+  sets them again.
 
 <a id="rum-code"></a>
 

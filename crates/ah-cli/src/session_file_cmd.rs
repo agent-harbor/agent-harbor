@@ -254,6 +254,16 @@ pub struct SessionFileInspectAhrArgs {
     /// Maximum number of events to print with --events.
     #[arg(long)]
     pub limit: Option<usize>,
+    /// List the prevented-halt episodes the recorded session counted (time,
+    /// leaf key and name, source event, dedup key), then the per-leaf totals
+    /// (`specs/Prevented-Halts-Metric.md` § "The developer tool"). It runs the
+    /// prevented-halts fold itself, so the totals equal what the session
+    /// published.
+    #[arg(
+        long = "prevented-halts",
+        conflicts_with_all = ["events", "raw_records", "limit"]
+    )]
+    pub prevented_halts: bool,
 }
 
 #[derive(
@@ -861,7 +871,18 @@ impl SessionFileConvertArgs {
 
 impl SessionFileInspectAhrArgs {
     async fn run(self, json: bool) -> Result<()> {
-        if self.raw_records {
+        if self.prevented_halts {
+            require_ahr_block_header(&self.path)?;
+            let events = read_ahr_events(&self.path)?;
+            let report = PreventedHaltsReport::from_episodes(
+                &ah_tui::replay::recording_prevented_halt_episodes(&events),
+            );
+            if json {
+                print_json(&report)
+            } else {
+                write_stdout(format_prevented_halts_report(&report))
+            }
+        } else if self.raw_records {
             let records = read_ahr_records(&self.path)?;
             let iter = records.iter().enumerate().take(self.limit.unwrap_or(usize::MAX));
             if json {
@@ -1557,6 +1578,104 @@ pub(crate) fn ahr_events_to_timeline_with_coverage(
     Ok((timeline, identity, coverage))
 }
 
+/// Where an AHR recording's **latest completed turn** ends, the cut a seed
+/// takes (`specs/Persistent-Agents.md` § Seeding a session, "The cut, the
+/// task and the loss notice"): the prefix ending at the last agent message
+/// that follows a user input with no tool call of that turn still open.
+///
+/// A turn runs from one user input to the next. Its last agent message ends
+/// it as a completed turn when no call the turn opened is still open there
+/// and the turn opens no call after it; a turn that ends with an open call or
+/// with no agent message after its last call is in flight, and is left out
+/// with everything after the previous completed turn. A later user input
+/// with no answer yet is left out too. Thinking is not an agent message.
+///
+/// Events are decoded with the reader every import uses
+/// ([`ahr_events_to_timeline_with_coverage`]), so a call and its result are
+/// paired by `tool_execution_id` exactly as the import pairs them.
+///
+/// Returns `(end, event_idx)`: the cut is `events[..end]`, and `event_idx`
+/// is its highest agent-event sequence, the seed's covered sequence. `None`
+/// for a recording with no completed turn.
+///
+/// # Errors
+///
+/// An agent-event payload the reader cannot decode.
+pub(crate) fn latest_completed_turn_cut(events: &[AhrEvent]) -> Result<Option<(usize, u64)>> {
+    // The candidate end of the turn being read: the position and sequence of
+    // its last agent message, valid only while no call opened after it.
+    let mut candidate: Option<(usize, u64)> = None;
+    let mut completed: Option<(usize, u64)> = None;
+    let mut in_turn = false;
+    let mut open_calls: HashSet<String> = HashSet::new();
+    // Calls without a `tool_execution_id` cannot be paired; one counts as
+    // open until the turn ends.
+    let mut unnamed_open_calls = 0usize;
+    let settle = |candidate: Option<(usize, u64)>,
+                  open: &HashSet<String>,
+                  unnamed: usize,
+                  completed: &mut Option<(usize, u64)>| {
+        if let Some(end) = candidate.filter(|_| open.is_empty() && unnamed == 0) {
+            *completed = Some(end);
+        }
+    };
+    for (index, event) in events.iter().enumerate() {
+        let AhrEvent::AgentEvent {
+            event_idx,
+            event_kind_tag,
+            payload,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let decoded = match ahr_agent_event_payload_to_observed_kind(*event_kind_tag, payload)? {
+            DecodedAhrPayload::Kind(kind) => kind,
+            DecodedAhrPayload::ToolUse { execution_id, .. } => {
+                if in_turn {
+                    if execution_id.is_empty() {
+                        unnamed_open_calls += 1;
+                    } else {
+                        open_calls.insert(execution_id);
+                    }
+                    // A call after the candidate means the turn went on.
+                    candidate = None;
+                }
+                continue;
+            }
+            DecodedAhrPayload::RawNativeRecord | DecodedAhrPayload::NotImported(_) => continue,
+        };
+        if let Some(call) = decoded.tool_result_call_id() {
+            open_calls.remove(call);
+            continue;
+        }
+        match decoded {
+            ObservedEventKind::UserMessage { .. } => {
+                if in_turn {
+                    settle(candidate, &open_calls, unnamed_open_calls, &mut completed);
+                }
+                in_turn = true;
+                candidate = None;
+                open_calls.clear();
+                unnamed_open_calls = 0;
+            }
+            ObservedEventKind::AgentMessage {
+                is_thinking: false, ..
+            } if in_turn => {
+                // An answer given while a call is still open does not end
+                // the turn.
+                candidate = (open_calls.is_empty() && unnamed_open_calls == 0)
+                    .then(|| (index + 1, u64::from(*event_idx)));
+            }
+            _ => {}
+        }
+    }
+    if in_turn {
+        settle(candidate, &open_calls, unnamed_open_calls, &mut completed);
+    }
+    Ok(completed)
+}
+
 /// What one AHR agent-event payload is to the timeline.
 enum DecodedAhrPayload {
     /// A timeline event.
@@ -1773,6 +1892,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
         | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | SessionEvent::SessionResumedKind(_)
         | SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
@@ -1783,10 +1904,19 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
+        | SessionEvent::RunnerReport(_)
+        | SessionEvent::SessionAccountHandoff(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         // The derived prevented-halts level (PHM-AREQ1), not a timeline item.
-        | SessionEvent::PreventedHalts(_) => None,
+        | SessionEvent::PreventedHalts(_)
+        // A command handed to a person and its return (ICH1 D0) are a wait
+        // on a person, like the approval and login requests above; an
+        // observed-session import has no kind for them.
+        | SessionEvent::CommandHandedToPerson(_)
+        | SessionEvent::CommandReturned(_)
+        // A supervision record (§10.1) is the supervisor's, not the agent's.
+        | SessionEvent::SessionSupervision(_) => None,
     }
 }
 
@@ -2188,10 +2318,12 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 /// Does this agent read `path` as JSONL? Formats whose native store really is
 /// SQLite are exempt from sniffing: OpenCode always (its stores are SQLite or
-/// single JSON documents), and Goose's current `sessions.db`.
+/// single JSON documents), ZCode always (one `.zcode/cli/db/db.sqlite` per
+/// home, read through `ah_agents::session_watchers::zcode`), and Goose's
+/// current `sessions.db` (`specs/Native-Session-Migration.md` R2).
 pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
     match agent {
-        SessionFileAgent::Opencode => false,
+        SessionFileAgent::Opencode | SessionFileAgent::Zcode => false,
         SessionFileAgent::Goose => path.extension().is_none_or(|extension| extension != "db"),
         // A pre-0.4x session is one JSON document, read whole.
         SessionFileAgent::Gemini => !ah_agents::session_watchers::is_legacy_session_document(path),
@@ -3488,6 +3620,169 @@ fn format_native_session_summary(summary: &NativeSessionSummary) -> String {
     out
 }
 
+/// What `ah session-file inspect-ahr --prevented-halts --json` prints: the
+/// prevented-halt episodes a recording's session counted and the per-leaf
+/// totals (`specs/Prevented-Halts-Metric.md` § "The developer tool"; the
+/// schema is documented in `specs/CLI/session.md` § "ah session-file").
+///
+/// The output is deterministic: fields serialize in declaration order,
+/// `episodes` are in the order the fold first counted them (recorded order),
+/// and `leaves` in the order of the leaf table, exactly as the session's
+/// publication lists them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreventedHaltsReport {
+    /// The recorded session's id (its last `session_metadata` event), or
+    /// `null` when the recording names none.
+    pub session_id: Option<String>,
+    /// The number of counted episodes: the published `count`.
+    pub count: u64,
+    /// Every counted episode, each in its final leaf.
+    pub episodes: Vec<PreventedHaltEpisodeRow>,
+    /// The published per-leaf totals, non-zero leaves only.
+    pub leaves: Vec<PreventedHaltLeafTotal>,
+}
+
+/// One counted episode in a [`PreventedHaltsReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreventedHaltEpisodeRow {
+    /// The `timestamp` of the source event the episode was counted from.
+    pub timestamp: u64,
+    /// The leaf key the episode ends in (after any later refinement).
+    pub leaf: String,
+    /// The leaf's user-facing name, from the leaf table.
+    pub name: String,
+    /// The Counted-Events row the episode was selected by
+    /// (`ah_analytics::prevented_halts::source`).
+    pub source: String,
+    /// The episode's dedup key after the session id, one string per
+    /// component.
+    pub dedup_key: Vec<String>,
+}
+
+/// One leaf's total in a [`PreventedHaltsReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreventedHaltLeafTotal {
+    /// The leaf key.
+    pub leaf: String,
+    /// The leaf's user-facing name, from the leaf table.
+    pub name: String,
+    /// The episodes counted in the leaf.
+    pub count: u64,
+}
+
+impl PreventedHaltsReport {
+    /// The report of `found`: its episodes as listed, and the totals and
+    /// count of its publication, which is the level the session's host
+    /// publishes for the same history.
+    fn from_episodes(found: &ah_analytics::PreventedHaltEpisodes) -> Self {
+        let (count, leaves) = match &found.publication {
+            SessionEvent::PreventedHalts(level) => (
+                level.count,
+                level
+                    .leaves
+                    .iter()
+                    .map(|entry| {
+                        let leaf = String::from_utf8_lossy(&entry.leaf).into_owned();
+                        PreventedHaltLeafTotal {
+                            name: prevented_halt_leaf_name(&leaf),
+                            leaf,
+                            count: entry.count,
+                        }
+                    })
+                    .collect(),
+            ),
+            // `episodes_of_history` always publishes the level; anything else
+            // would be a defect there, and reporting no totals keeps it
+            // visible next to the episode list rather than hiding it.
+            _ => (0, Vec::new()),
+        };
+        Self {
+            session_id: Some(found.session_id.clone()).filter(|id| !id.is_empty()),
+            count,
+            episodes: found
+                .episodes
+                .iter()
+                .map(|episode| PreventedHaltEpisodeRow {
+                    timestamp: episode.timestamp,
+                    leaf: episode.leaf.key.to_string(),
+                    name: episode.leaf.name.to_string(),
+                    source: episode.source.to_string(),
+                    dedup_key: episode.dedup_key_parts().into_iter().map(str::to_string).collect(),
+                })
+                .collect(),
+            leaves,
+        }
+    }
+}
+
+/// The user-facing name of the leaf `key`, from the one leaf table; the key
+/// itself for a key the table does not hold (which the fold never produces).
+fn prevented_halt_leaf_name(key: &str) -> String {
+    ah_analytics::prevented_halts::leaf::name_of(key).unwrap_or(key).to_string()
+}
+
+/// The text form of [`PreventedHaltsReport`]: the total, one line per
+/// episode, then the per-leaf totals written `<count> × <name> (<key>)`.
+fn format_prevented_halts_report(report: &PreventedHaltsReport) -> String {
+    let mut out = format!("Prevented halts: {}", report.count);
+    match &report.session_id {
+        Some(id) => out.push_str(&format!(" (session {id})\n")),
+        None => out.push_str(" (the recording names no session)\n"),
+    }
+    if report.episodes.is_empty() {
+        out.push_str("\nEpisodes: none\n");
+    } else {
+        out.push_str("\nEpisodes:\n");
+        for episode in &report.episodes {
+            out.push_str(&format!(
+                "  t={}  {}  {}  source={}  dedup={}\n",
+                episode.timestamp,
+                episode.leaf,
+                episode.name,
+                episode.source,
+                episode.dedup_key.join(","),
+            ));
+        }
+    }
+    if report.leaves.is_empty() {
+        out.push_str("\nTotals: none\n");
+    } else {
+        out.push_str("\nTotals:\n");
+        for total in &report.leaves {
+            out.push_str(&format!(
+                "  {} × {} ({})\n",
+                total.count, total.name, total.leaf
+            ));
+        }
+    }
+    out
+}
+
+/// Refuse a file too short to hold one AHR block header (a 0-byte file
+/// among them): it is not an AHR recording.
+///
+/// The AHR reader treats an end of file where a block header should start
+/// as the end of the recording, so on its own it reads such a file as an
+/// empty recording. That is right for the plain `inspect-ahr` summary, which
+/// reports what the file holds, but `--prevented-halts` would then report
+/// "0 prevented halts" for a file that holds no session at all
+/// (`specs/CLI/session.md` § "ah session-file"). A missing file is left to
+/// the reader, whose error already names it.
+fn require_ahr_block_header(path: &Path) -> Result<()> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let header = ah_recorder::format::BLOCK_HEADER_SIZE as u64;
+    if metadata.is_file() && metadata.len() < header {
+        bail!(
+            "{} is not an AHR recording: it is {} bytes long, shorter than one AHR block header ({header} bytes)",
+            path.display(),
+            metadata.len()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {
     reject_json_recording_file(path)?;
     let mut reader = AhrReader::new(path)
@@ -3889,7 +4184,7 @@ impl SessionFileAgent {
         }
     }
 
-    fn from_agent_type(agent_type: &AgentType) -> Option<Self> {
+    pub(crate) fn from_agent_type(agent_type: &AgentType) -> Option<Self> {
         match agent_type {
             AgentType::ClaudeCode => Some(SessionFileAgent::ClaudeCode),
             AgentType::Codex => Some(SessionFileAgent::Codex),
@@ -4673,6 +4968,10 @@ mod tests {
             SessionFileAgent::Goose,
             Path::new("/x/goose/sessions/20250101_000000.jsonl")
         ));
+        assert!(!reads_jsonl(
+            SessionFileAgent::Zcode,
+            Path::new("/x/.zcode/cli/db/db.sqlite")
+        ));
         for agent in [
             SessionFileAgent::ClaudeCode,
             SessionFileAgent::Codex,
@@ -4684,6 +4983,73 @@ mod tests {
                 "{agent:?}"
             );
         }
+    }
+
+    /// FSA8 (m4's dry run, 2026-12-05): a ZCode store, which is always one
+    /// SQLite database (`.zcode/cli/db/db.sqlite`), is read through the
+    /// ZCode watcher, not sniffed as JSONL. Before the fix every ZCode store
+    /// was refused as `sqlite-not-jsonl`, so `ah session import` reported
+    /// each one `unconvertible`. The store holds a prompt and a reply in
+    /// ZCode 0.18.0's shape (the columns and fields the watcher reads, as in
+    /// `ah_agents::session_watchers::zcode`'s own fixture).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_zcode_store_is_read_through_its_watcher_not_sniffed_as_jsonl() -> Result<()> {
+        let log = SessionFileTestLog::new("zcode-store-not-sniffed-as-jsonl")?;
+        let temp = TempDir::new()?;
+        let store = temp.path().join(".zcode/cli/db/db.sqlite");
+        std::fs::create_dir_all(store.parent().expect("store directory"))?;
+        let conn = rusqlite::Connection::open(&store)?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session (
+                id text primary key, project_id text not null, parent_id text,
+                slug text not null, directory text not null, title text not null,
+                version text not null, time_created integer not null,
+                time_updated integer not null);
+            CREATE TABLE message (
+                id text primary key, session_id text not null,
+                time_created integer not null, time_updated integer not null,
+                data text not null, sequence integer);
+            CREATE TABLE part (
+                id text primary key, message_id text not null, session_id text not null,
+                time_created integer not null, time_updated integer not null,
+                data text not null, sequence integer);
+            INSERT INTO session VALUES ('ses_z', 'project', NULL, 'ses_z', '/workspace',
+                'say ok', '0.18.0', 1000, 2000);
+            INSERT INTO message VALUES ('msg_a', 'ses_z', 1001, 1001,
+                '{"role":"user","semantics":{"kind":"user_prompt"}}', 0);
+            INSERT INTO message VALUES ('msg_b', 'ses_z', 1002, 1002,
+                '{"role":"assistant","parentID":"msg_a","modelId":"glm-5.3"}', 1);
+            INSERT INTO part VALUES ('prt_a0', 'msg_a', 'ses_z', 1001, 1001,
+                '{"type":"text","text":"say ok","time":{"start":1,"end":1}}', 0);
+            INSERT INTO part VALUES ('prt_b0', 'msg_b', 'ses_z', 1002, 1002,
+                '{"type":"step-start"}', 0);
+            INSERT INTO part VALUES ('prt_b1', 'msg_b', 'ses_z', 1002, 1002,
+                '{"type":"text","text":"ok","blockIndex":0,"time":{"start":2,"end":3}}', 1);
+            INSERT INTO part VALUES ('prt_b2', 'msg_b', 'ses_z', 1002, 1002,
+                '{"type":"step-finish","reason":"stop"}', 2);
+            "#,
+        )?;
+        drop(conn);
+
+        let session = read_native_session(
+            &store,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::Zcode),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await
+        .with_context(|| format!("read the ZCode store; {}", log.hint()))?;
+        log.append(format!("events={:#?}", session.events))?;
+        assert_eq!(
+            timeline_conversation(&session.timeline),
+            vec!["user:say ok", "assistant:ok"],
+            "{}",
+            log.hint()
+        );
+        Ok(())
     }
 
     /// FSA2m class M2: `ah session-file list` over an OpenCode data

@@ -358,6 +358,7 @@ fn stop_before_spawn(test: &str, signal: libc::c_int, expected: &str) {
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "claude",
             "--fs-snapshots",

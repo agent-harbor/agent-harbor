@@ -134,6 +134,40 @@ pub const USAGE_LEDGERS_KEPT: usize = 256;
 /// session's whole history.
 pub const USAGE_WINDOW: usize = 256;
 
+/// A usage fill of a recording at least this long says its start at INFO,
+/// a smaller one at DEBUG (S4): many fills are of short recordings, and
+/// every long one is in the INFO log from its start.
+const USAGE_FILL_START_INFO_BYTES: u64 = 64 * 1024 * 1024;
+
+/// [`USAGE_FILL_START_INFO_BYTES`], which a test sets smaller.
+#[cfg(test)]
+static USAGE_FILL_START_INFO_BYTES_FOR_TESTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(USAGE_FILL_START_INFO_BYTES);
+
+fn usage_fill_start_info_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        USAGE_FILL_START_INFO_BYTES_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        USAGE_FILL_START_INFO_BYTES
+    }
+}
+
+/// A recording's length in a log line: its bytes, or `unknown` when it could
+/// not be read.
+struct RecordingBytes(Option<u64>);
+
+impl std::fmt::Display for RecordingBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(bytes) => write!(f, "{bytes}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
 /// The pause between two background usage fills, each one recording folded
 /// from its start: the fill never takes more than one recording at a time.
 pub const USAGE_FILL_GAP: Duration = Duration::from_millis(250);
@@ -647,10 +681,11 @@ impl RecordingSummaryMaintainer {
             let Some(current) = maintainer.upgrade() else {
                 return;
             };
-            let next = {
+            let (next, queued) = {
                 let mut fill =
                     current.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
                 let next = fill.order.pop_front();
+                let queued = fill.order.len();
                 if let Some(session_id) = &next {
                     fill.queued.remove(session_id);
                     fill.began.insert(session_id.clone(), Instant::now());
@@ -662,7 +697,7 @@ impl RecordingSummaryMaintainer {
                         *fill.fills.entry(session_id.clone()).or_default() += 1;
                     }
                 }
-                next
+                (next, queued)
             };
             let Some(session_id) = next else {
                 // Waits without holding the maintainer, so that dropping it
@@ -682,6 +717,31 @@ impl RecordingSummaryMaintainer {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(session_id.clone());
+            // Said when it starts too: a fill of a long recording takes
+            // minutes, and its end line was the only one (S4, home-pc
+            // 2026-12-06). The level comes from the size, the only measure
+            // of its length known before it runs.
+            let recording_bytes = std::fs::metadata(ahr_events::events_ahr_path(
+                &current.recordings_dir,
+                &session_id,
+            ))
+            .ok()
+            .map(|metadata| metadata.len());
+            if recording_bytes.is_some_and(|bytes| bytes >= usage_fill_start_info_bytes()) {
+                tracing::info!(
+                    session_id = %session_id,
+                    recording_bytes = %RecordingBytes(recording_bytes),
+                    queued,
+                    "filling a session's usage fold from its recording"
+                );
+            } else {
+                debug!(
+                    session_id = %session_id,
+                    recording_bytes = %RecordingBytes(recording_bytes),
+                    queued,
+                    "filling a session's usage fold from its recording"
+                );
+            }
             let started = Instant::now();
             current.notify(&session_id);
             while current
@@ -702,12 +762,14 @@ impl RecordingSummaryMaintainer {
                 tracing::info!(
                     session_id = %session_id,
                     elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    recording_bytes = %RecordingBytes(recording_bytes),
                     "filled a session's usage fold from its recording"
                 );
             } else {
                 debug!(
                     session_id = %session_id,
                     elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    recording_bytes = %RecordingBytes(recording_bytes),
                     "filled a session's usage fold from its recording"
                 );
             }
@@ -928,6 +990,7 @@ impl RecordingSummaryMaintainer {
         let wait_base = WaitBase {
             version: wait_row.as_ref().map(|row| row.version),
             mark: wait_row.as_ref().map_or(0, |row| row.recording_seq),
+            record: wait_row,
         };
         let recordings_dir = self.recordings_dir.clone();
         let owned_id = session_id.to_string();
@@ -1378,7 +1441,10 @@ impl RecordingSummaryMaintainer {
         let pace = crate::background_pace::Pace::new(Some(self.pool.clone()));
         for (folded, (_, session_id)) in to_fold.into_iter().enumerate() {
             // The maintainer was dropped (its registry is gone): this pass,
-            // which may run for hours on a large hub, holds it no longer.
+            // which may run for hours on a large hub, holds it no longer. A
+            // caller holds its own reference for the pass, as the start's
+            // task does (an upgraded one) and [`Self::catch_up`] does: the
+            // registry's alone is not this pass's.
             if Arc::strong_count(self) <= 1 {
                 return Ok(());
             }
@@ -1446,8 +1512,13 @@ impl RecordingSummaryMaintainer {
     /// [`Self::backfill`], then [`Self::settle`]: every row matches its
     /// recording as the recordings directory is now.
     pub async fn catch_up(self: &Arc<Self>) -> anyhow::Result<()> {
-        self.backfill().await?;
-        self.settle().await;
+        // Its own reference for the pass: called with the registry's
+        // (`AhrEventWriterRegistry::recording_summaries` lends it), the
+        // backfill took a count of one for a dropped maintainer and folded
+        // nothing whenever the start's task was between passes.
+        let this = Arc::clone(self);
+        this.backfill().await?;
+        this.settle().await;
         Ok(())
     }
 }
@@ -1581,12 +1652,15 @@ enum Folded {
 
 /// The session's wait-state row as [`RecordingSummaryMaintainer::read_fold`]
 /// found it before reading the recording.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct WaitBase {
     /// Its version; `None`: no row.
     version: Option<i64>,
     /// Its recording mark (0 without a row).
     mark: i64,
+    /// The row itself, which the fold folds the recording's wait-relevant
+    /// events into as it reads them ([`crate::wait_state::RecordingWaitFold`]).
+    record: Option<ah_local_db::SessionWaitStateRecord>,
 }
 
 /// A session with no wait-state row, for tests that fold a recording alone
@@ -1595,6 +1669,7 @@ struct WaitBase {
 const NO_WAIT_ROW: WaitBase = WaitBase {
     version: None,
     mark: 0,
+    record: None,
 };
 
 /// A recording's fold: the summary and the agent events of every kind in the
@@ -1756,7 +1831,16 @@ fn fold_recording_with_usage(
         restarted: false,
         untrusted: false,
         events: Vec::new(),
+        folded: None,
     };
+    // The wait-relevant events are folded as they are read, not kept: a fold
+    // from the start of a long recording held every one of them (decoded)
+    // until its write (hub and daemon memory climbs, 2026-12-06).
+    let mut wait_fold = crate::wait_state::RecordingWaitFold::new(
+        session_id,
+        wait_base.record.as_ref(),
+        from_start && wait_base.version.is_none(),
+    );
     let mut wait_mark = wait_base.mark;
     // Whether the tail had a place in the file when it restarted: a tail
     // that starts from the beginning reports a restart before its first
@@ -1771,7 +1855,7 @@ fn fold_recording_with_usage(
                 usage_state = Some(UsageFoldState::default());
                 window_changed = true;
             }
-            wait.events.clear();
+            wait_fold.restart(placed);
             wait.untrusted = false;
             if placed {
                 // Another file than the one folded: its events are numbered
@@ -1804,7 +1888,7 @@ fn fold_recording_with_usage(
                             // rebuilds the row (`RecordingBlocks::untrusted`).
                             wait.untrusted = true;
                         } else {
-                            wait.events.push((pos, event));
+                            wait_fold.apply(pos, &event);
                         }
                     }
                 },
@@ -1812,6 +1896,7 @@ fn fold_recording_with_usage(
         }
     });
     tail.release_file();
+    wait.folded = Some(Box::new(wait_fold.finish()));
     if let Err(error) = read {
         if !tail.is_stalled() {
             // Not the recording's contents (it could not be opened or read
@@ -2332,17 +2417,68 @@ pub(crate) async fn listed_summaries(
     if session_ids.is_empty() {
         return HashMap::new();
     }
-    match RecordingSummaries::listable(state.db.pool(), session_ids).await {
-        Ok(rows) => rows
-            .iter()
-            .filter_map(|row| Some((row.session_id.clone(), listed_summary_of(row)?)))
-            .collect(),
+    // The newest recordings' summaries from memory (production 0.6.18 HF7,
+    // [`crate::recent_recordings`]); only the others are read.
+    if let Some(topics) = state.session_store.active_sessions() {
+        if let Some((mut held, missing)) =
+            topics.recent_recordings.summaries(state, session_ids).await
+        {
+            if !missing.is_empty() {
+                held.extend(listed_summaries_from_store(state, &missing).await);
+            }
+            return held;
+        }
+    }
+    listed_summaries_from_store(state, session_ids).await
+}
+
+/// How many times [`listed_summaries`] read the store (tests: each test runs in
+/// its own process under the runner).
+#[cfg(test)]
+static STORE_SUMMARY_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`listed_summaries`] read from the store.
+async fn listed_summaries_from_store(
+    state: &AppState,
+    session_ids: &[String],
+) -> HashMap<String, LegacySessionEventSummary> {
+    #[cfg(test)]
+    STORE_SUMMARY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match RecordingSummaries::listed(state.db.pool(), session_ids).await {
+        // Parsed on the blocking pool: a list's page of rows, each fold state
+        // parsed one after another, held an async worker for 100-700 ms on
+        // production (0.6.18, 2026-11-30, two lists in flight on its workers).
+        Ok(rows) => match tokio::task::spawn_blocking(move || parse_listed(&rows)).await {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                warn!("parsing the recording summaries failed: {error}");
+                HashMap::new()
+            }
+        },
         Err(error) => {
             warn!("reading the recording summaries failed: {error:#}");
             HashMap::new()
         }
     }
 }
+
+/// The summaries of the listable `rows` ([`listed_summaries`]). Blocking:
+/// one fold state parse per row.
+fn parse_listed(rows: &[RecordingSummaryRecord]) -> HashMap<String, LegacySessionEventSummary> {
+    #[cfg(test)]
+    PARSE_THREADS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(std::thread::current().name().unwrap_or_default().to_string());
+    rows.iter()
+        .filter_map(|row| Some((row.session_id.clone(), listed_summary_of(row)?)))
+        .collect()
+}
+
+/// The thread each [`parse_listed`] ran on (tests).
+#[cfg(test)]
+pub(crate) static PARSE_THREADS: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// The sessions with a listable recording summary, newest recording first:
 /// those whose recording was modified at or after `modified_since` when it
@@ -2359,6 +2495,13 @@ pub(crate) async fn listable_session_ids(
             .and_then(|age| i64::try_from(age.as_millis()).ok())
             .unwrap_or(0)
     });
+    // From memory when the newest recordings answer it (production 0.6.18
+    // HF7, [`crate::recent_recordings`]).
+    if let Some(topics) = state.session_store.active_sessions() {
+        if let Some(ids) = topics.recent_recordings.listable_ids(state, since_ms, limit).await {
+            return ids;
+        }
+    }
     match RecordingSummaries::listable_ids(state.db.pool(), since_ms, limit).await {
         Ok(ids) => ids,
         Err(error) => {
@@ -2501,6 +2644,124 @@ mod tests {
         );
         assert!(registry.set_recording_summaries(Arc::clone(&maintainer)));
         (db, maintainer, registry)
+    }
+
+    /// What a test's thread logged (S4), one line per event: its level, its
+    /// message and its fields as `name=value`.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+    impl CapturedLogs {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!(" {value:?}"));
+                    } else {
+                        self.0.push_str(&format!(" {}={value:?}", field.name()));
+                    }
+                }
+            }
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line.0);
+        }
+    }
+
+    /// A usage fill says when it starts, with its recording's size, before its
+    /// end line: at INFO for a recording at least
+    /// [`USAGE_FILL_START_INFO_BYTES`] long, at DEBUG for a smaller one (S4).
+    #[tokio::test]
+    async fn a_usage_fill_says_its_start_with_its_recording_size() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db, maintainer, registry) = maintained(tmp.path()).await;
+        for (index, request) in (0_u32..).zip(["req_a", "req_b", "req_c"]) {
+            let event = usage(request, "local-proxy", 1_000, u64::from(index) + 1);
+            registry.write_event("long", &event, index).expect("write event");
+        }
+        registry
+            .write_event("short", &usage("req_a", "local-proxy", 1_000, 1), 0)
+            .expect("write event");
+        registry.flush_session("long");
+        registry.flush_session("short");
+        maintainer.settle().await;
+        let length = |session: &str| {
+            std::fs::metadata(ahr_events::events_ahr_path(tmp.path(), session))
+                .unwrap()
+                .len()
+        };
+        let (long, short) = (length("long"), length("short"));
+        assert!(short < long, "the short recording is shorter");
+        USAGE_FILL_START_INFO_BYTES_FOR_TESTS.store(long, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(RecordingSummaryMaintainer::fill_usage(
+            Arc::downgrade(&maintainer),
+            Arc::clone(&maintainer.dropped),
+        ));
+        maintainer.want_usage("long", true);
+        maintainer.want_usage("short", false);
+        let ended = |session: &str| {
+            logs.lines().iter().any(|line| {
+                line.contains("filled a session's usage fold from its recording")
+                    && line.contains(&format!("session_id={session}"))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(ended("long") && ended("short")) {
+            assert!(
+                Instant::now() < deadline,
+                "both fills end: {:#?}",
+                logs.lines()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let lines = logs.lines();
+        let position = |session: &str, message: &str| {
+            lines.iter().position(|line| {
+                line.contains(message) && line.contains(&format!("session_id={session}"))
+            })
+        };
+        const START: &str = "filling a session's usage fold from its recording";
+        const END: &str = "filled a session's usage fold from its recording";
+        let start = position("long", START)
+            .unwrap_or_else(|| panic!("no start line before the fill's end: {lines:#?}"));
+        assert!(
+            start < position("long", END).unwrap(),
+            "the start line comes first"
+        );
+        assert!(lines[start].starts_with("INFO"), "{}", lines[start]);
+        assert!(
+            lines[start].contains(&format!("recording_bytes={long}")),
+            "{}",
+            lines[start]
+        );
+        let short_start = position("short", START).expect("the short fill's start line");
+        assert!(
+            lines[short_start].starts_with("DEBUG"),
+            "{}",
+            lines[short_start]
+        );
     }
 
     /// A usage record of `request_id`, from `source` (`local-proxy`,
@@ -2850,6 +3111,67 @@ mod tests {
         let released = get().await;
         assert!(!released.needs_input, "the input released the park");
         assert_eq!(released.recording_seq, 6);
+    }
+
+    /// S2 (hub and daemon memory climbs, 2026-12-06): a fold of a long
+    /// recording from its start (no wait row: a new summary row, a usage
+    /// fill, a refold) holds none of its wait-relevant events until its
+    /// write: each is folded into the one row as it is read. It held every
+    /// one of them, decoded, before.
+    #[cfg(unix)]
+    #[test]
+    fn a_fold_from_the_start_holds_no_wait_event_until_its_write() {
+        use ah_rest_api_contract::{SessionAgentQuestionKind, SessionDeliverer, SessionEvent};
+        const RELEVANT: usize = 100_000;
+        const BATCH: usize = 1_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let event = |index: usize| {
+            let ts = 1_000_000 + u64::try_from(index).unwrap();
+            if index.is_multiple_of(2) {
+                SessionEvent::agent_question(
+                    "q-1",
+                    SessionAgentQuestionKind::FreeForm,
+                    "Which branch?",
+                    &[],
+                    ts,
+                )
+            } else {
+                SessionEvent::session_resumed(SessionDeliverer::Human, ts)
+            }
+        };
+        for first in (0..RELEVANT).step_by(BATCH) {
+            let batch: Vec<SessionEvent> = (first..first + BATCH).map(event).collect();
+            registry.append_events("sess", &batch).expect("append").expect("written");
+        }
+        registry.flush_session("sess");
+
+        let Folded::Row(_, blocks) = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW) else {
+            panic!("a row");
+        };
+        assert!(
+            blocks.events.len() <= 1,
+            "a from-start fold held {} wait events at once",
+            blocks.events.len()
+        );
+        let folded = blocks.folded.expect("the read folds the wait events");
+        assert_eq!(
+            folded.seen, RELEVANT,
+            "every wait-relevant event was folded"
+        );
+        let row = folded.row.expect("a row");
+        assert_eq!(
+            row.recording_seq,
+            i64::try_from(RELEVANT).unwrap(),
+            "the row is folded to the file's last event"
+        );
+        assert!(
+            !row.to_record().unwrap().needs_input,
+            "the last event resumed it"
+        );
     }
 
     /// 25.2 staging (2026-11-27): a new FOLD_VERSION made every recording of a
@@ -3458,6 +3780,30 @@ mod tests {
         assert_eq!(folds_at_once(None), FOLDS_AT_ONCE);
     }
 
+    /// `catch_up` with only the registry's reference to the maintainer (the
+    /// start's task between passes, holding none) still folds: its backfill
+    /// read a count of one as a dropped maintainer and returned at once, so
+    /// `handlers::sessions::tests::the_backfill_builds_refolds_and_removes_recording_summaries`
+    /// failed about one run in three.
+    #[tokio::test]
+    async fn catch_up_through_the_registrys_reference_folds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        maintainer.settle().await;
+        drop(maintainer);
+        sqlx::query("UPDATE recording_summaries SET fold_version = 1 WHERE session_id = ?")
+            .bind("sess")
+            .execute(db.pool())
+            .await
+            .expect("make the row's version one that is not current");
+        let lent = registry.recording_summaries().expect("the registry's maintainer");
+        assert_eq!(Arc::strong_count(lent), 1, "the registry's reference alone");
+        lent.catch_up().await.expect("catch up");
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        assert_eq!(row.fold_version, FOLD_VERSION, "folded again");
+    }
+
     /// A row written with 16-byte windows resumes after an append without a
     /// fold from the start, and the next row it writes has the wide windows.
     #[tokio::test]
@@ -3546,5 +3892,113 @@ mod tests {
             None,
             "the old recording's row is not left behind"
         );
+    }
+}
+
+#[cfg(test)]
+mod recent_recordings_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    fn listable_row(session_id: &str, modified_ms: i64) -> RecordingSummaryRecord {
+        let fold = Fold {
+            agent_events: 3,
+            ..Fold::default()
+        };
+        let position = TailPosition {
+            file_identity: "identity".to_string(),
+            head: vec![0; 16],
+            boundary: vec![0; 16],
+            offset: 16,
+            stalled: false,
+            len: 16,
+        };
+        row_of(session_id, &fold, &position, modified_ms)
+    }
+
+    /// Production 0.6.18 HF7: a session list's recording candidates and their
+    /// summaries come from the newest recordings held in memory. After the
+    /// first, 20 lists of 200 (the sidebar's page) make no store read of the
+    /// summaries and load nothing again. A fold of a new recording (the
+    /// maintainer's commit hook) is the next list's newest candidate, and a
+    /// removed recording leaves the next list at once, neither by a reload.
+    ///
+    /// Revert check: answer nothing from memory (`listable_ids` and
+    /// `summaries` returning `None`), and every list reads the store's
+    /// summaries, with no load.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn lists_read_the_newest_recordings_from_memory() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        state.db = Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &tmp.path().join("hub.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .expect("a file database"),
+        );
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        let topics = state.session_store.active_sessions().expect("a store with a roster");
+        for index in 0..300_i64 {
+            RecordingSummaries::upsert(
+                state.db.pool(),
+                ah_local_db::DEFAULT_TENANT_ID,
+                &listable_row(&format!("rec-{index:03}"), 1_000 + index),
+            )
+            .await
+            .expect("a row");
+        }
+
+        let first = listable_session_ids(&state, None, Some(200)).await;
+        assert_eq!(first.len(), 200);
+        assert_eq!(
+            first[0], "rec-299",
+            "newest first, as the store orders them"
+        );
+        assert_eq!(first[199], "rec-100");
+        let summaries = listed_summaries(&state, &first).await;
+        assert_eq!(summaries.len(), 200, "every candidate's summary");
+        let reads = STORE_SUMMARY_READS.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            let ids = listable_session_ids(&state, None, Some(200)).await;
+            assert_eq!(ids, first);
+            assert_eq!(listed_summaries(&state, &ids).await.len(), 200);
+        }
+        assert_eq!(
+            STORE_SUMMARY_READS.load(Ordering::Relaxed),
+            reads,
+            "20 lists read no summary from the store"
+        );
+        assert_eq!(topics.recent_recordings.loads(), 1, "one load");
+
+        // The maintainer folds a new recording: committed, then its hook.
+        let new_row = listable_row("rec-new", 9_999);
+        RecordingSummaries::upsert(state.db.pool(), ah_local_db::DEFAULT_TENANT_ID, &new_row)
+            .await
+            .expect("the new row");
+        crate::roster::recording_folded(Some(&topics), "rec-new", Some(&new_row));
+        let ids = listable_session_ids(&state, None, Some(200)).await;
+        assert_eq!(ids[0], "rec-new", "the new recording, by the next list");
+        assert!(listed_summaries(&state, &ids).await.contains_key("rec-new"));
+
+        // The maintainer removes a recording's row: it leaves at once.
+        RecordingSummaries::delete(state.db.pool(), "rec-299").await.expect("delete");
+        crate::roster::recording_folded(Some(&topics), "rec-299", None);
+        let ids = listable_session_ids(&state, None, Some(200)).await;
+        assert!(
+            !ids.contains(&"rec-299".to_string()),
+            "a removed recording leaves at once"
+        );
+        assert_eq!(topics.recent_recordings.loads(), 1, "no reload for either");
     }
 }

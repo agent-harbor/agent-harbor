@@ -1,7 +1,7 @@
 ---
 title: Notification Routing
 status: Draft
-last_updated: 2026-11-27
+last_updated: 2026-12-07
 ---
 
 # Notification Routing
@@ -146,7 +146,7 @@ WebUI-edited preferences are fully expressive.
 | `chat_user_bindings.last_seen_at` | [External-Conversation-Routing.md](External-Conversation-Routing.md)                                          | Read by the presence resolver to find the chat channel the user last wrote from (`last_seen_channel`).                                                                                      |
 | AMPA `attention_capability`       | [Agent-Messaging-and-Presence-Adapters.md](Agent-Messaging-and-Presence-Adapters.md)                          | Unchanged. AMPA describes the per-network surface; Notification Routing decides which channel AH sends to.                                                                                  |
 | Human Feedback API                | [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md)                                                 | Wrapped: a `feedback_request` becomes a `NotificationKind::FeedbackRequest`, and the existing REST endpoint becomes one of the response-ingestion paths.                                    |
-| AccountMenu presence sub-menu     | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                    | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
+| Account menu presence sub-menu    | [WebUI-PRD.md](WebUI-PRD.md) lines 880-988                                                                    | Continues to display per-`(network, tenant)` presence. A new notification badge surfaces unread Notifications from the inbox.                                                               |
 
 ## Notification Data Model
 
@@ -281,6 +281,15 @@ pub enum ResponsePayload {
 
 pub enum DraftDecision { Approve, Reject, EditAndApprove }
 ```
+
+**A bare `Acknowledge` is not an answer.**
+🚧 ([gap](../issues/2026-12-07-respond-accepts-a-bare-acknowledge-as-the-answer-to-a-notification-that-expects-a-response.org)) On a notification with `expect_response=true`,
+`/respond` refuses an `Acknowledge` payload (`400`) and records nothing: the
+notification stays `awaiting_response`, its deliveries keep their state, and its
+failover goes on. This holds for every `kind`, with or without a
+`response_schema`, so no consumer reads `Acknowledge` as an approval. A
+responder that has seen the notification and does not answer it calls
+`/acknowledge` ([Notifications](#notifications)).
 
 ## Sink Trait
 
@@ -670,6 +679,17 @@ install, the desktop app's data directory, a TUI's state directory), and
 `client_id` one per running client (a tab, a window, a TUI process). Neither
 is derived from hardware identifiers or account names.
 
+On a single-user daemon, which authenticates nobody, the operator's user id is
+`local-user`. Reports that name no user count for it
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports, "Whose report"). Operator-facing publishers
+address the user they act for, resolved at publish time rather than written
+as a constant: an urgent call addresses `User(<the owning session's user
+id>)`, which on a single-user daemon is `local-user`. Presence, push and the
+reach order then find the operator's devices, and a multi-user daemon rings
+the session's own user.
+_Approved 2026-12-02 by ZK (notif-routing q5)._
+
 The tracker derives, per device:
 
 - **at the screen:** some client on the device is visible, the session is not
@@ -693,7 +713,12 @@ bounds their `last_input_at`. ah-background's camera presence applies to the
 same linked clients. Like their own camera presence, it stands in for input
 and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
-sessions, where it can read 0), idle counts as unknown, never as active.
+sessions, where it can read 0), idle counts as unknown, never as active: the
+background report carries `last_input_at: null`, which gives no linked client
+any input (approved 2026-12-04 by ZK, the ah-background owner's request).
+Where it exposes no lock state (Linux without logind's `LockedHint`), the
+lock counts as unknown, never as unlocked (approved 2026-12-04 by ZK, the
+ah-background owner's A.12 condition).
 
 _A.12 approved 2026-11-27 by ZK (notif-routing question 2).
 Camera presence (milestone A.13) approved 2026-11-30 by ZK
@@ -882,6 +907,9 @@ retrieval command — never the response itself
 ([Agent-Notification-Channel.md § 3](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent)).
 When an awaiter consumed the response, the raising command hands the answer back
 itself, so no pointer is added.
+
+`/respond` refuses a bare `Acknowledge` on a notification that expects a
+response ([Response payload types](#response-payload-types)).
 
 `/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
 It moves that delivery only: a notification with `expect_response=true` keeps
@@ -1488,7 +1516,7 @@ JSON, at most 3072 bytes before encryption:
 ```json
 {
   "v": 1,
-  "kind": "notify",
+  "kind": "notification",
   "id": "<notification id>",
   "delivery_id": "<delivery id>",
   "tag": "<notification id>",
@@ -1496,20 +1524,26 @@ JSON, at most 3072 bytes before encryption:
   "body": "…",
   "url": "<WebUI path: sink_config.url_template with {id}, else /?notification=<id>>",
   "urgency": "low|medium|high|critical",
-  "actions": [{ "id": "answer", "title": "Answer" }],
+  "actions": [{ "action": "answer", "title": "Answer" }],
   "badge": 3,
   "expires_at": "<RFC 3339>"
 }
 ```
 
-`kind` is `notify` or `retract`; `actions`, `badge` and `expires_at` are
-optional. HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
+`kind` is `call` for an `UrgentCall`, which the PWA's service worker keeps
+showing until it is answered, declined or retracted; `notification` for every
+other notification; and `retract` to withdraw one. These are the kinds the
+service worker reads, and each action is `{action, title}` as the
+[Notifications API](https://notifications.spec.whatwg.org/#dictdef-notificationaction)
+names it ([Phone-PWA.md](Phone-PWA.md) § Push). `actions`, `badge` and
+`expires_at` are optional, and the worker ignores fields it does not read.
+_Push kinds and actions approved 2026-11-30 by ZK (notif-routing q8)._ HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
 `Urgency: high` and a `TTL` equal to the target's timeout (the route's
 `ttl_secs`, else 45 s) for High and Critical notifications, which include
 every `UrgentCall`, `Urgency: normal` and `ttl_secs` otherwise; `Topic` is
 the notification id without hyphens (RFC 8030 § 5.4 allows at most 32
 characters of the base64url alphabet), so a push service replaces an
-undelivered notify with its retract.
+undelivered notification or call with its retract.
 The body is encrypted with `aes128gcm`
 ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)) and the request carries a
 VAPID JWT ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)).
@@ -1735,6 +1769,9 @@ prove.
     report.
 24. A user's reach order set through `/api/v1/notification-preferences` is
     the order the next presence-aware notification follows.
+25. `/respond` with `Acknowledge` on an `expect_response=true` notification,
+    with or without a `response_schema`, is refused; the notification stays
+    `awaiting_response` and a `publish_and_await` on it stays blocked.
 
 ## Cross-References
 
@@ -1754,7 +1791,7 @@ prove.
   Human Feedback mechanism is one `NotificationKind` and shares storage.
 - [Manager Agent](Manager-Agent.md) — the largest source of
   Notifications; reads inbox via the same REST surface.
-- [WebUI-PRD.md](WebUI-PRD.md) — the AccountMenu notification panel and
+- [WebUI-PRD.md](WebUI-PRD.md) — the account menu (to be built into the hamburger menu) and the
   per-user routing configuration UI consume this REST surface.
 - [Browser Automation](Browser-Automation/README.md) — exposes
   `requestHumanAttention` from automation scripts.

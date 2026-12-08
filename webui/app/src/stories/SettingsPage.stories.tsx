@@ -25,6 +25,7 @@ import {
 } from '../stand-ins/settings';
 import { AppPageFrame } from './app-page-frame';
 import { StorybookProviders } from './MockProviders';
+import { phoneStory } from './phone-frame';
 
 /** The page over the stand-ins, in the app frame, as routes/(app).tsx renders it. */
 function page(initialTab?: TabId, options: StandInSettingsOptions = {}) {
@@ -70,8 +71,8 @@ export const ActiveAgents: Story = { render: () => page('active') };
  */
 export const Extensions: Story = {
   render: () =>
-    page('extras', {
-      extras: {
+    page('extensions', {
+      extensions: {
         default: ['spec-review', 'figma-wireframing'],
         installed: ['spec-review', 'repo-guard', 'figma-wireframing'],
         clamped: ['figma-wireframing'],
@@ -81,7 +82,8 @@ export const Extensions: Story = {
 
 /** The Extensions tab when the hub cannot list the Extensions. */
 export const ExtensionsError: Story = {
-  render: () => page('extras', { extrasError: { status: 503, detail: 'The hub is restarting.' } }),
+  render: () =>
+    page('extensions', { extensionsError: { status: 503, detail: 'The hub is restarting.' } }),
 };
 
 /** The Telemetry tab: a configured export, every process reporting, nothing dropped. */
@@ -187,3 +189,12 @@ export const PublicBadgeCopyFailed: Story = {
     await canvas.findByTestId('telemetry-badge-copy-error');
   },
 };
+
+/** The Notifications tab on an iPhone 13, its safe areas shown (WUI-PHONE-AREQ1). */
+export const NotificationsIPhone: Story = {
+  render: () => page('notifications'),
+  ...phoneStory('iphone13'),
+};
+
+/** The General tab on a Pixel 7. */
+export const GeneralPixel: Story = { render: () => page(), ...phoneStory('pixel7') };

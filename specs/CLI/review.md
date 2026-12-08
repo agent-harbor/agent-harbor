@@ -402,7 +402,11 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
   1. Every conflicting file is checked for leftover conflict markers. A file that
      still holds them refuses the resolution; nothing is staged.
   2. Exactly the conflicting paths are staged, and git is asked again whether any
-     unmerged path remains.
+     unmerged path remains. The resolution may change only the conflicting
+     paths: a modified, deleted or untracked file anywhere else in the
+     coordinator worktree, or a difference outside those paths between a merge
+     the resolver committed itself and the conflicted merge, refuses it. The
+     tree step 3 verifies is therefore the tree step 4 commits.
   3. The verification command runs in the coordinator worktree (see
      `--resolution-check`). A non-zero exit refuses the resolution.
   4. Only then is the merge committed, with Agent Harbor's own author and
@@ -415,8 +419,8 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
   A refusal at any step rewinds the coordinator branch to the conflicted merge
   and produces `rigid`'s outcome: preserved reviewer branches, the manual
   resolution instruction, and a non-zero exit. An agent that commits the merge
-  itself despite the prompt is not refused; its commit is amended to carry
-  Agent Harbor's identity and message.
+  itself despite the prompt is not refused for that; its commit passes the same
+  steps and is amended to carry Agent Harbor's identity and message.
 
   The resolver's rendered prompt is written to
   `<run-dir>/conflict-resolution.prompt.md` so a reader can audit what the agent
@@ -591,8 +595,8 @@ so a seeded session's first request is a cache write. The same applies to the
 option under `ah review milestone` below. Approved 2026-11-29 by the operator
 (relayed by fm-mgr; FM2 Spec Changes record 12). Record 12 offered two remedies: name the fork mechanisms for the cache claim,
 or drop the claim and keep `--seed-from`. The operator approved the record without
-choosing one; this text applies the first, and that choice is pending fm-mgr's
-confirmation.
+choosing one; this text applies the first, a choice confirmed 2026-11-29 by the
+operator (relayed by fm-mgr).
 
 ### ah review milestone
 
@@ -663,9 +667,9 @@ EXAMPLES
 The planned `--shared-context-fork` above forks each reviewer by a mechanism of
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made),
 not `--seed-from`, as the same flag of COMMON REVIEW OPTIONS does (approved
-2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 12; which
-of the record's two remedies applies is pending fm-mgr's confirmation, as the note
-after COMMON REVIEW OPTIONS says).
+2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 12; the
+first of the record's two remedies applies, confirmed 2026-11-29 by the operator,
+relayed by fm-mgr, as the note after COMMON REVIEW OPTIONS says).
 
 On pass it also announces the boundary on the agent notification channel: one
 `workflow.milestone_landed` into the queue of the session that launched the workflow, with

@@ -9,15 +9,24 @@ pub mod canonical_launch;
 pub mod capability_selection;
 pub mod inventory;
 pub mod launch;
+pub mod launch_authority;
 pub mod model_check;
 pub mod oom_evidence;
 pub mod production_inventory;
 pub mod production_launch;
+#[cfg(target_os = "linux")]
+pub mod recorded_execution;
 pub mod recovery_decision;
 pub mod recovery_instruction_text;
 pub mod recovery_registry_report;
 pub mod requirements;
+#[cfg(target_os = "linux")]
+pub mod runner_adoption;
+pub mod runner_reports;
+pub mod runner_settings;
 pub mod runtime;
+#[cfg(target_os = "linux")]
+pub mod session_oom;
 
 pub use canonical_launch::{
     CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, WORKSPACE_BINDING_SETTING, WORKSPACE_BOUND,

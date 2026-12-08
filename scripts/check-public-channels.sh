@@ -8,7 +8,13 @@
 #
 # Usage:
 #   scripts/check-public-channels.sh [<version>]
+#   scripts/check-public-channels.sh --prefix _staging/<run id> <version>
 #
+# --prefix   run only the channel 3 Windows checks (windows/latest/SHA256SUMS
+#            and the files it names), against <prefix>/windows/ instead of
+#            windows/: what a release dry run uploads with
+#            scripts/upload-windows-cloudflare.sh --staging-run-id <run id>.
+#            The version is required.
 # <version>  the release to expect, with or without a leading "v" (0.6.17,
 #            v0.6.17). Default: the highest vX.Y.Z tag of the product
 #            repository, read with `git ls-remote` using YOUR git credentials
@@ -68,12 +74,26 @@ format_record() {
 }
 
 main() {
-  local expected="" scratch records count info not_ok reason
+  local expected="" scratch records count info not_ok reason prefix=""
 
   case "${1:-}" in
   -h | --help)
     usage
     return 0
+    ;;
+  --prefix)
+    prefix="${2:-}"
+    # A dry run's staging prefix only: never the published windows/ tree, and
+    # nothing that could name another directory.
+    if ! [[ "$prefix" =~ ^_staging/[A-Za-z0-9_-]+$ ]]; then
+      echo "check-public-channels: --prefix must be _staging/<run id> (got '${prefix}')" >&2
+      return 2
+    fi
+    if [ "$#" -ne 3 ]; then
+      usage >&2
+      return 2
+    fi
+    shift 2
     ;;
   esac
   if [ "$#" -gt 1 ]; then
@@ -100,8 +120,13 @@ main() {
     echo "check-public-channels: cannot create a scratch directory" >&2
     return 2
   }
-  echo "# probing public channels for v${expected}" >&2
-  records="$(run_all_probes "$scratch" "$expected")"
+  if [ -n "$prefix" ]; then
+    echo "# probing the Windows feed under ${PC_DOWNLOADS_URL}/${prefix}/windows for v${expected}" >&2
+    records="$(probe_downloads_windows "$scratch" "$expected" "${PC_DOWNLOADS_URL}/${prefix}/windows")"
+  else
+    echo "# probing public channels for v${expected}" >&2
+    records="$(run_all_probes "$scratch" "$expected")"
+  fi
   rm -rf -- "${scratch:?}"
 
   printf '%s\n' "$records" | format_record

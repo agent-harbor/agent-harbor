@@ -134,7 +134,7 @@ ah ssh <user@host[:port]> \
        [--key <PATH> | --password | --agent-auth] \
        [--os <linux|macos|windows>] \
        [--workdir <PATH>] \
-       [--agentharborfs | --sandbox <PROFILE>] \
+       [--agentharborfs | --sandbox[=<PROFILE>] | --sandbox-profile <PROFILE>] \
        [--starting-point <MODE|ID> | --from-snapshot <ID>] \
        --agent <AGENT> -- "<TASK>"
 
@@ -158,27 +158,35 @@ in M6.
 the remote's real filesystem under `--workdir` (default: the remote login
 directory). No overlay, no workspace population.
 
-| Flag                            | Meaning                                                                                                               |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `<user@host[:port]>`            | Remote target (positional). Port defaults to 22.                                                                      |
-| `--key <PATH>`                  | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                          |
-| `--password`                    | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                            |
-| `--agent-auth`                  | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                             |
-| `--os <OS>`                     | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                      |
-| `--workdir <PATH>`              | Remote working directory the session operates in (in-place root / overlay root).                                      |
-| `--agentharborfs`               | Mode knob: select the AgentHarborFS overlay backend (copy-on-write + snapshots) instead of in-place.                  |
-| `--sandbox <PROFILE>`           | Mode knob: select the sandboxed backend (overlay + named platform profile). See note below.                           |
-| `--starting-point <MODE or ID>` | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentHarborFS/sandbox mode. |
-| `--from-snapshot <ID>`          | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                       |
+| Flag                                                                   | Meaning                                                                                                                                                                                                                                                                               |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<user@host[:port]>`                                                   | Remote target (positional). Port defaults to 22.                                                                                                                                                                                                                                      |
+| `--key <PATH>`                                                         | Authenticate with the given SSH private key (maps to `AuthMethod::KeyFile`).                                                                                                                                                                                                          |
+| `--password`                                                           | Authenticate with a password read from the `AH_REMOTE_PASSWORD` env var (never from argv).                                                                                                                                                                                            |
+| `--agent-auth`                                                         | Authenticate via the running SSH agent (`SSH_AUTH_SOCK`).                                                                                                                                                                                                                             |
+| `--os <OS>`                                                            | Remote OS hint (`linux`/`macos`/`windows`); probed when omitted.                                                                                                                                                                                                                      |
+| `--workdir <PATH>`                                                     | Remote working directory the session operates in (in-place root / overlay root).                                                                                                                                                                                                      |
+| `--agentharborfs`                                                      | Mode knob: select the AgentHarborFS overlay backend (copy-on-write + snapshots) instead of in-place.                                                                                                                                                                                  |
+| `--sandbox[=<PROFILE>]`, `--sandbox-profile <PROFILE>`, `--no-sandbox` | The shared [sandbox selection and override flags](sandbox.md#sandbox-profile-selection-and-shared-flags): the spec the session's agent runs under. An explicit selection is also the mode knob that selects the sandboxed backend (overlay + named platform profile). See note below. |
+| `--starting-point <MODE or ID>`                                        | Managed starting-point selector. Rejected in in-place mode; explicitly deferred in remote AgentHarborFS/sandbox mode.                                                                                                                                                                 |
+| `--from-snapshot <ID>`                                                 | Managed snapshot selector. Same remote boundary behavior as `--starting-point`.                                                                                                                                                                                                       |
 
 **Mode knobs (off by default).** `--agentharborfs` runs the remote daemon with the
-AgentHarborFS overlay; `--sandbox <profile>` selects the sandboxed backend. The two are
-mutually exclusive. `--sandbox` runs the remote agent in the overlay backend,
-confined by the named platform sandbox profile. An explicit sandbox request fails
-closed: when the remote cannot apply the profile (an unknown profile, a platform
-without that sandbox, a daemon that does not support it), the launch is refused
-before the agent starts, with an error naming the profile and the reason, and the
-session's recorded mode is `sandbox` only when the profile is in force.
+AgentHarborFS overlay; an explicit sandbox selection (`--sandbox[=<profile>]`,
+`--sandbox-profile <profile>`) selects the sandboxed backend. The two are
+mutually exclusive. The selection and override flags also give the session's
+agent its spec, as they do for `ah task create`; with no selection it is the
+built-in `disabled` profile, so the agent runs unsandboxed like the in-place
+session (the one exception to the commands' `local` default,
+[sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)), and a bare
+`--sandbox` gives it `local`. An explicit
+selection runs the remote agent in the overlay backend, confined by the named
+platform sandbox profile. An explicit sandbox request fails closed: when the
+remote cannot apply the profile (an unknown profile, a platform without that
+sandbox, a daemon that does not support it), the launch is refused before the
+agent starts, with an error naming the profile and the reason, and the session's
+recorded mode is `sandbox` only when the profile is in force.
+_Approved 2026-12-01 by ZK (which profile an ah ssh / ah winrm session selects by default: disabled, as SSH-Remote-Sessions §1.3 says, or local like the other commands?)._
 
 **Starting-point boundaries.** Remote project sessions are not generic SSH/WinRM
 administration commands, and default in-place mode is not a managed dirty
@@ -397,8 +405,16 @@ OPTIONS
   --agent <TYPE>[@VERSION]           Agent type and optional version (repeatable)
   --model <NAME>                     LLM model for the last --agent
   --instances <N>                    Instance count for the last --agent
-  --sandbox <local|devcontainer|vm|disabled>
-                                     Sandbox profile to use
+  --sandbox-profile <NAME>           Sandbox profile the task's agents run under
+                                     (default: the built-in `local`)
+  --sandbox[=<NAME>]                 Same as --sandbox-profile; the value may
+                                     also follow as a separate word
+  --no-sandbox                       Run the agents unsandboxed (deprecated
+                                     spelling: --sandbox none)
+  --print-sandbox-spec               Print the resolved sandbox spec and exit
+  --mode, --allow-network, --mount-rw, --pids-max, …
+                                     The shared sandbox override flags
+                                     ([sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags))
   --devcontainer <PATH|TAG>          Devcontainer path or image/tag
   --labels k=v ...                   Key-value labels for the task
   --delivery <pr|branch|patch>       Delivery method for results
@@ -468,6 +484,14 @@ OPTIONS
                                      Default is engine-derived (see note). Maps to the Manager's
                                      ConsentBoundary; see Configuration.md and
                                      Agent-Question-Automation.md.
+  --completion-criteria <FILE>       The task's completion criteria: a JSON file, or TOML
+                                     when FILE ends in `.toml`, holding the REST
+                                     `completionCriteria` object (required paths and a
+                                     validator command). The task runs on a REST server:
+                                     the one named, else this machine's daemon, which
+                                     `--execution auto` then selects; `--execution local`
+                                     refuses it. See
+                                     [Task-Completion-Criteria.md](../Task-Completion-Criteria.md).
   --priority <LEVEL>                 Priority of the sessions this task creates: urgent,
                                      high, normal or low. Precedence-participating:
                                      --priority > AH_PRIORITY > [inbox] default-priority
@@ -562,7 +586,7 @@ Behavior overview:
 
 - Local vs Remote: With a configured/provided `remote-server`, AH calls the server's REST API to create/manage the task. Otherwise, AH runs locally.
 - Third‑party clouds: Some agents can run on external clouds (e.g., Google Jules, OpenAI Cloud Codex). In such cases, flags like `--instances`, `--browser-*`, or `--codex-workspace` apply only when supported by the selected agent/platform. AH surfaces capabilities via discovery and validates flags accordingly.
-- Sandbox/runtime: Local runs honor `--sandbox`: `devcontainer` (when available), `local` (default, process sandbox/profile using namespaces/seccomp on Linux or Seatbelt profiles on macOS), or `disabled` (policy‑gated, direct host process execution). See [Sandbox-Profiles](../Sandbox-Profiles.md) and [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
+- Sandbox/runtime: `ah task create` reduces the shared sandbox selection and override flags ([sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)), `AH_SANDBOX_*` and the configuration to one spec before it creates anything, and hands that spec to each agent process it launches (`--resolved-sandbox-spec`, a file in the session directory; the agent does not resolve again). With no selection the spec is the built-in `local` profile (process sandbox using namespaces/seccomp on Linux or Seatbelt profiles on macOS); `--no-sandbox` (`disabled`, policy‑gated) runs the agents directly on the host. Local runs host the `local` and `disabled` kinds; another kind is refused before launch. A task routed to a server does not carry the spec yet. See [Sandbox-Profiles](../Sandbox-Profiles.md) and [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
 - Target branch: `--target-branch` specifies the branch where agent results should be delivered/pushed (used with `--delivery branch` or `--delivery pr` modes).
 
 #### Preserved `agent-task` Behaviors

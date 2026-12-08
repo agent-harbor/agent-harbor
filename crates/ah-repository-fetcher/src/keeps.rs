@@ -663,6 +663,33 @@ impl RepositoryFetcher {
             .await?)
     }
 
+    /// The live (unexpired) interests `consumer` holds in `org_id`'s remotes,
+    /// for a capability layer that bounds a consumer's interests (the
+    /// fetcher itself has no per-consumer cap; `repositories.read` counts
+    /// a plugin's, `specs/Repository-State-Fetcher.md` § "Promotion monitor").
+    pub async fn live_interests_of(
+        &self,
+        org_id: &str,
+        consumer: &str,
+    ) -> anyhow::Result<Vec<InterestRecord>> {
+        let mut interests = self.live_interests_in(org_id).await?;
+        interests.retain(|interest| interest.consumer == consumer);
+        Ok(interests)
+    }
+
+    /// Every live (unexpired) interest any consumer holds in `org_id`'s
+    /// remotes: whom to tell when one of them changes (`repositories.read`
+    /// sends its change notices to the plugins holding one,
+    /// `specs/Repository-State-Fetcher.md` § "Promotion monitor, part two").
+    pub async fn live_interests_in(&self, org_id: &str) -> anyhow::Result<Vec<InterestRecord>> {
+        Ok(RepositoryFetcherStore::new(self.db.pool())
+            .live_interests()
+            .await?
+            .into_iter()
+            .filter(|interest| interest.org_id == org_id)
+            .collect())
+    }
+
     /// Withdraw `consumer`'s interest `key` in a remote.
     pub async fn release_interest(
         &self,

@@ -147,6 +147,7 @@ impl MockRestClient {
             activity: vec![],        // Would be populated from events
             delivery_status: vec![], // Would be populated based on status
             working_dir: None,
+            handle: None,
         }
     }
 
@@ -328,6 +329,7 @@ impl TaskManager for MockRestClient {
                 ],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             });
 
             tasks.push(TaskExecution {
@@ -343,6 +345,7 @@ impl TaskManager for MockRestClient {
                 activity: vec!["Reviewing current database schema".to_string()],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             });
 
             // Add 1 completed task
@@ -370,6 +373,7 @@ impl TaskManager for MockRestClient {
                     },
                 ],
                 working_dir: None,
+                handle: None,
             });
 
             // Add 1 merged task
@@ -399,6 +403,7 @@ impl TaskManager for MockRestClient {
                     DeliveryStatus::PullRequestMerged { pr_number: 456 },
                 ],
                 working_dir: None,
+                handle: None,
             });
         }
 
@@ -1047,8 +1052,11 @@ impl ah_core::RestApiClient for MockRestClient {
                         // have a wire form: it IS a contract event, projected
                         // back 1:1 so a mock host publishes what a real one
                         // does.
-                        ah_core::SessionEvent::PreventedHalts { count, .. } => {
-                            ah_rest_api_contract::SessionEvent::prevented_halts(count, timestamp)
+                        ah_core::SessionEvent::PreventedHalts { leaves, .. } => {
+                            ah_rest_api_contract::SessionEvent::prevented_halts(
+                                leaves.iter().map(Into::into).collect(),
+                                timestamp,
+                            )
                         }
                     };
 
@@ -1105,6 +1113,9 @@ impl ah_core::RestApiClient for MockRestClient {
                         resources: None,
                     },
                     workspace: ah_rest_api_contract::WorkspaceInfo {
+                        branch_id: None,
+                        continuous_snapshots: None,
+                        transport: None,
                         snapshot_provider: "none".to_string(),
                         snapshot_preference: Vec::new(),
                         mount_path: "/tmp".to_string(),

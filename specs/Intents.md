@@ -199,6 +199,10 @@ in the relay notice's place for 10 seconds, and opens nothing.
   answered in 60 seconds is cancelled. While one confirmation from `os` is
   open, a further intent from `os` is refused and logged, so a page cannot
   stack dialogs. There is no "always allow" for `os` ([D2](#decisions)).
+  With no surface to show it in (no viewer, no app), `ah open` asks on its own
+  terminal under the same rules, and `ah-url-handler`, which has none, refuses
+  with a notification (operator 2026-12-04,
+  [Handling-AH-URL-Scheme.md AUL-AREQ5](Handling-AH-URL-Scheme.md#aul-areq5-a-confirmation-with-no-surface-to-show-it-in-asks-on-ah-opens-terminal-or-refuses)).
 - **Refusing.** A refused intent runs nothing. The sender is told why when it
   can be told (an Extension gets a result code), and the refusal is logged
   with the origin, the form and the reason. A user-visible refusal from `os`
@@ -379,7 +383,11 @@ must ask first.
   daemon's viewer registry (`ah session popup <id> <popup>`, or `ah session
 switch-account <id> [--to <account>]` for Switch Account): the viewer most
   recently focused takes it, and the answer is `delivered` or `no-viewer`.
-  `no-viewer` opens the task page with the matching `?panel=`. The live
+  `no-viewer` opens the task page with the matching `?panel=`: in the app when
+  it is installed, else in the browser on a running WebUI, else nowhere, with a
+  notification naming `ah tui` and `ah webui`; no WebUI is started for a link
+  (operator 2026-12-04,
+  [Handling-AH-URL-Scheme.md AUL-AREQ4](Handling-AH-URL-Scheme.md#aul-areq4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one)). The live
   viewers are `ah session view` (which registers, and shows the popup or the
   Switch Account confirmation with the account preselected). The replay
   viewer is to register under the recording's session id; until it does, a
@@ -507,14 +515,20 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
     the per-viewer plugin-frame stream it already reads (the viewer routing of
     M9b part 1, Plugin-Framework.md § Per-viewer slot content). No new
     connection is opened.
-  - `any`, an intent about another session of the tenant: the server pushes it
-    to the user's daemon, which delivers it to that session's registered viewer
-    through the registry of
-    [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed),
-    or, with no live viewer, the session's task page at the matching panel.
-    Neither path is built yet. Milestone M9h builds both and the end-to-end
-    popup test of M9d; until it lands, the core answers a granted popup
-    `unavailable` with the reason that no surface it can reach shows the session.
+  - `any`, an intent about another session of the tenant: the server sends the
+    decided intent down the reverse stream of the device that runs that session,
+    the session's origin, as it routes a prompt or a Manager decision (the daemon-channel
+    kind `viewerIntent`, [REST-Service/API.md](REST-Service/API.md), Auto-Daemonization.md
+    § "Daemon as local proxy", item 6). The origin's daemon delivers it to the live
+    viewers of that session through its viewer registry
+    ([Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed))
+    and answers `delivered` or `no-viewer`. The server answers the Extension
+    `ok` for `delivered`, and `unavailable` with the reason for `no-viewer`, for no
+    reverse stream from that origin, and for a session this server runs itself, which
+    has no origin daemon to route it through (not built). Amendment 2026-12-01 (M9h):
+    an Extension's intent opens no page itself, so the task-page fallback above applies
+    to the intent links the app opens, not to Extension intents, whose `no-viewer` is
+    `unavailable`.
 
 ## Testing strategy
 

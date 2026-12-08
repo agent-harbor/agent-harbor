@@ -65,17 +65,10 @@ pub fn operation_capability(extension: &str, top: &str, tool: &str) -> String {
     )
 }
 
-/// The level of a capability (§ "Capability sets", "The three levels").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CapabilityLevel {
-    /// A family capability or a write's named capability: a name of
-    /// [`CONNECTOR_CAPABILITIES`].
-    Top,
-    /// `<top-level capability>.<connector segment>`.
-    Connector,
-    /// `<connector capability>.<tool segment>`.
-    Tool,
-}
+/// The level of a capability (§ "Capability sets", "The three levels"): the
+/// generic layer's, so a [`CapabilityRecord`] and its registry entry carry
+/// one value.
+pub use ah_rest_api_contract::CapabilityLevel;
 
 /// One capability of a set, at any of the three levels, as the installed
 /// connectors give it.
@@ -160,6 +153,9 @@ impl CapabilityRecord {
         let mut entry = self.top_level.registry_entry(&self.tiers, self.has_webhook_dispatch);
         entry.name = self.name.clone();
         entry.refines = self.refines.clone();
+        entry.level = Some(self.level);
+        entry.member_of = self.member_of.clone();
+        entry.members = self.members.iter().cloned().collect();
         entry
     }
 }
@@ -503,6 +499,10 @@ fn is_registered_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "capability_set_resolution_tests.rs"]
+mod resolution_tests;
+
+#[cfg(test)]
 mod tests {
     //! Tests of the capability-set derivation and its names
     //! (`specs/Department-SaaS-Connectors.md` § "Capability sets: families,
@@ -517,19 +517,19 @@ mod tests {
 
     use super::*;
     use crate::builtin::BuiltinCatalog;
-    use crate::connector_capability::connector_registry_entries;
+    use crate::connector_capability::capability_set_registry_entries;
     use crate::schema::SAAS_CONNECTOR_CATEGORY;
     use ah_lib_loader::AhLib;
     use ah_rest_api_contract::CapabilityRegistry;
 
-    fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
+    pub(super) fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
         let cache = tempfile::tempdir().expect("a temporary cache directory");
         let catalog = BuiltinCatalog::discover(&AhLib::embedded())
             .with_cache_root(cache.path().to_path_buf());
         (catalog, cache)
     }
 
-    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtensionManifest> {
+    pub(super) fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtensionManifest> {
         catalog
             .entries()
             .filter(|entry| entry.manifest.has_category(SAAS_CONNECTOR_CATEGORY))
@@ -572,7 +572,7 @@ mod tests {
         (connector_level, tool_level)
     }
 
-    fn manifest(text: &str) -> ExtensionManifest {
+    pub(super) fn manifest(text: &str) -> ExtensionManifest {
         let manifest: ExtensionManifest =
             toml::from_str(text).expect("the fixture manifest parses");
         manifest.validate().expect("the fixture manifest validates");
@@ -583,7 +583,7 @@ mod tests {
     /// its names are the spec's examples: a read, a reply rule escalating to
     /// `docs.suggest.legal`, a rule naming `docs.suggest.legal` alone, and a
     /// webhook adapter on a family none of its tools names.
-    const DOCS: &str = r#"
+    pub(super) const DOCS: &str = r#"
 name = "google-workspace-docs"
 version = "1.0.0"
 description = "A synthetic Google Docs connector for the capability-set tests"
@@ -1017,11 +1017,7 @@ write_gated_tools = [
             15 + 64 + connector_writes.len() + tool_writes.len()
         );
         let registry = CapabilityRegistry::steps()
-            .with(
-                connector_registry_entries(connectors.iter().copied())
-                    .into_iter()
-                    .chain(entries),
-            )
+            .with(capability_set_registry_entries(connectors.iter().copied()))
             .expect("the generic layer accepts the derived entries");
         let refund = registry
             .get("payments.refund.stripe_finance.stripe_refunds_create")
@@ -1047,11 +1043,7 @@ write_gated_tools = [
         connectors.push(&legal);
         let sets = derive_capability_sets(connectors.iter().copied());
         let registry = CapabilityRegistry::steps()
-            .with(
-                connector_registry_entries(connectors.iter().copied())
-                    .into_iter()
-                    .chain(sets.registry_entries()),
-            )
+            .with(capability_set_registry_entries(connectors.iter().copied()))
             .expect("the generic layer accepts the derived entries");
         assert_eq!(
             registry

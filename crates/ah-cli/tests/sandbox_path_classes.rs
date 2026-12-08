@@ -338,10 +338,27 @@ fn require_provider(name: &str) {
 /// ([`user_profile::user_profile_env`]), and before it starts its workload it
 /// writes the built-in Extensions into `$AH_HOME/cache/builtin-extensions`,
 /// which without `AH_HOME` is the developer's own configuration directory.
+///
+/// On Linux it also pins the snapshots daemon the sandbox's AgentHarborFS host is
+/// asked for (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`) to the one this test process
+/// resolves. Under the test runner (`AH_DEV_MODE=1`) the default socket is
+/// per worktree, derived from the working directory's git top level
+/// (`ah_domain_types::workspace::get_worktree_suffix`); each `ah sandbox` here
+/// runs in a fresh temporary repository, which would make it look for a
+/// daemon named after that repository, which never exists. The test process
+/// runs in this checkout, so it resolves this checkout's test daemon (or the
+/// override the caller already set).
 fn sandbox_profile_env(command: &mut Command, profile: &Path) {
     let ah_home = profile.join("ah-home");
     std::fs::create_dir_all(&ah_home).expect("create the sandbox's AH_HOME");
     command.env("AH_HOME", ah_home).envs(user_profile::user_profile_env(profile));
+    // Linux only: the FUSE host is the daemon's there; the other platforms'
+    // providers were not diagnosed with this defect.
+    #[cfg(target_os = "linux")]
+    command.env(
+        "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+        ah_domain_types::get_default_socket_path(),
+    );
 }
 
 fn probe_provider_availability() -> Result<(), String> {

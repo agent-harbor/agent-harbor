@@ -74,6 +74,11 @@ pub struct HubMetrics {
     pub job_duration_seconds: Family<Histogram>,
     // The hot paths' known costs (HHP audit X1, X2).
     pub history_loads_total: Family<Counter>,
+    /// Prompts relayed to a direct session's origin, by how the origin
+    /// answered (G1 f4): `answered` (accepted), `queued` (its answer budget
+    /// ran out while it still delivers), `refused` (not accepted), `busy`
+    /// (its cap on in-flight relayed prompts), `error` (no answer).
+    pub direct_prompt_relays_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     /// Bounded reads of a session's history gap, and the events they read
     /// (HHP-M6: a topic's catch-up from a cursor).
@@ -106,6 +111,9 @@ pub struct HubMetrics {
     pub ended_cards_dropped_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
+    // The session store's in-memory event cache (HF-mem, 0.6.18).
+    pub session_event_cache_sessions: Family<Gauge>,
+    pub session_event_cache_events: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -272,6 +280,12 @@ impl HubMetrics {
                 &["job", "outcome"],
                 || Histogram::new(JOB_BOUNDS),
             ),
+            direct_prompt_relays_total: Family::new(
+                "ah_hub_direct_prompt_relays_total",
+                "Prompts relayed to a direct session's origin, by its answer (answered, queued, refused, busy, error).",
+                &["outcome"],
+                Counter::default,
+            ),
             history_loads_total: Family::new(
                 "ah_hub_history_loads_total",
                 "Whole-history reads of a session, by source (the recording, the database).",
@@ -350,6 +364,18 @@ impl HubMetrics {
             ended_cards_entries: Family::new(
                 "ah_hub_ended_cards_entries",
                 "Ended cards the cache holds, over every database.",
+                &[],
+                Gauge::default,
+            ),
+            session_event_cache_sessions: Family::new(
+                "ah_hub_session_event_cache_sessions",
+                "Sessions whose event history the session store keeps in memory.",
+                &[],
+                Gauge::default,
+            ),
+            session_event_cache_events: Family::new(
+                "ah_hub_session_event_cache_events",
+                "Events the session store keeps in memory, over every session.",
                 &[],
                 Gauge::default,
             ),
@@ -439,6 +465,7 @@ impl HubMetrics {
             &self.runtime_global_queue_depth,
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
+            &self.direct_prompt_relays_total,
             &self.history_loads_total,
             &self.history_load_events_total,
             &self.history_gap_reads_total,
@@ -460,6 +487,8 @@ impl HubMetrics {
             &self.ended_cards_dropped_total,
             &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
+            &self.session_event_cache_sessions,
+            &self.session_event_cache_events,
             &BuildInfo,
         ]
     }
@@ -531,6 +560,10 @@ impl HubMetrics {
             self.wait_facts_dropped_total.with(&[reason]);
         }
         self.wait_facts_watched.with(&[]);
+        // G1 f4: every relay outcome, from 0.
+        for outcome in ["answered", "queued", "refused", "busy", "error"] {
+            self.direct_prompt_relays_total.with(&[outcome]);
+        }
         // HHP-M3: the ended-card cache.
         for result in ["hit", "miss"] {
             self.ended_cards_lookups_total.with(&[result]);
@@ -542,6 +575,8 @@ impl HubMetrics {
             self.ended_cards_unchanged_writes_total.with(&[writer]);
         }
         self.ended_cards_entries.with(&[]);
+        self.session_event_cache_sessions.with(&[]);
+        self.session_event_cache_events.with(&[]);
     }
 }
 

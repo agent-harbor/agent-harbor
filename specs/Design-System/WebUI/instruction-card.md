@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Codex composer's ux-home attachmentmanager contextwindowindicator drafttaskcard drafttaskcardview filecontextselectorpanel instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
+<!-- cspell:words AREQ AREQs Codex composer's ux-home contextwindowindicator drafttaskcardview instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
 
 # The instruction card — design brief
 
@@ -51,8 +51,7 @@ Go/Stop, save status, fork-point label),
 `instructions-card-host`), `webui/shared/src/components/task-details/StatusRowChips.tsx`
 (the chip group, the cost, context and account popups),
 `TaskHealthChips.tsx` (halts prevented, changes recorded),
-`ModelSwitchDialog.tsx`, `AttachmentManager.tsx`,
-`FileContextSelectorPanel.tsx`, `VoicePanel.tsx`,
+`ModelSwitchDialog.tsx`, `VoicePanel.tsx`,
 `webui/shared/src/components/task-feed/draft/` (`DraftTaskCard*`,
 `SaveStatus`, `LaunchOptionsModal`), `components/common/ModelsDropdown`.
 
@@ -191,7 +190,8 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-15** `N halts prevented` and `N changes recorded · S` have no
   symbol before N (TDP-AREQ24), are shown only when their condition holds
   (halts > 0; snapshots enabled, SVSB-AREQ1), and are buttons with a
-  tooltip naming what they open (Analytics; the recorded-changes browser).
+  tooltip naming what they open (the halts popup, SVSB-AREQ19; the
+  recorded-changes browser).
 
 ### 2.4 The popups and the model dialog
 
@@ -241,9 +241,13 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-23** **Go** is the primary action: the shared primary button style
   (filled brand in both themes when enabled), label "Go" or "Send" at
   ≥ 12 px (today 10 px), with the Enter hint as a tooltip or a muted kbd
-  glyph; while the agent works it becomes **Stop** (a stop glyph and the
-  word, the danger or neutral style, not the brand style), and while
-  submitting it shows a spinner without changing width.
+  glyph; while submitting it shows a spinner without changing width. While
+  the agent works, **Stop** (a stop glyph and the word, the danger or
+  neutral style, not the brand style) takes Go's place when the text area
+  is empty; once the operator types, Go returns as the primary action and
+  sends the instruction as queued (CARD-33), and Stop stays beside it as a
+  secondary button, so neither pointer nor keyboard needs the other's
+  action.
 - **CARD-24** Disabled Go (empty text) is visibly disabled (≤ 50 % opacity
   or a muted fill) yet its label is ≥ 3:1, with a `not-allowed` cursor and a
   tooltip "Type an instruction first".
@@ -263,15 +267,20 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   text area's content with the corrected transcript, corrections marked
   (underline plus colour), with OK and Cancel; `task-details-voicepanel--*`
   covers the panel's idle, listening, thinking and transcript states.
-- **CARD-28** **File context selector** (`FileContextSelectorPanel`): a
+- **CARD-28** **File context selector** (to be built: the earlier
+  `FileContextSelectorPanel` was removed 2026-11-26, no route rendered it;
+  the agent's context files are the task page's `ContextFilesPanel`): a
   searchable list with checkboxes in the shared style, each file's token
   cost right-aligned, the budget as a bar with remaining tokens, the
   over-budget state in warning colour and words, keyboard navigation
   (↑/↓, Space toggles, Enter confirms).
-- **CARD-29** **Attachment manager** (`AttachmentManager`): drop zone with a
-  dashed ≥ 3:1 boundary and a "Drop files or browse" affordance, per-file
-  rows with size and token estimate, limits stated before the user hits
-  them, a collapsed state that shows the count.
+- **CARD-29** **Attachments** are the composer's own: Attach adds files,
+  each shown as a chip above the bottom row (`attachmentChips`,
+  `instructions-attachments`) with its name and a remove button, an error
+  stated in the same place. The separate `AttachmentManager` panel (drop
+  zone, per-file token estimate, limits), which no route rendered, was
+  removed 2026-11-26; a drop zone and stated limits are to be built into
+  the chips' row.
 
 ### 2.6 States of the card
 
@@ -289,9 +298,11 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   "Submitted successfully" pill appear above the card: they must not cover
   the feed's last row, use status tokens, and disappear within 2 s
   (confirmed) or stay with a Retry (failed).
-- **CARD-33 Agent working** (`--session-processing`): Go becomes Stop
-  (CARD-23); typing is still allowed (the instruction is queued) and the
-  card says so in the placeholder or a muted note.
+- **CARD-33 Agent working** (`--session-processing`): Stop and Go as
+  CARD-23 says; typing is still allowed, and an instruction sent now (Go or
+  Enter) is queued: it shows as a pending row at the end of the feed and
+  the agent receives it when its current turn ends, or at once if the turn
+  has already ended. The card says so in the placeholder or a muted note.
 - **CARD-34 Disabled** (`--disabled`: the session ended or the viewer has
   no write access): the text area and buttons are disabled with one short
   reason visible in the card ("Session ended — branch to continue", "View
@@ -356,7 +367,7 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   saved — Retry"), ≥ 11 px (today 9 px), the error with a retry action;
   "saving" never pulses under reduced motion.
 - **CARD-39 Draft card (dashboard, new-task page)**
-  (`components-drafttaskcard--*`, `components-drafttaskcardview--*`,
+  (`components-drafttaskcardview--*`,
   `task-details-instructionscard--{new-task-page,task-feed-*}`): the agent
   selector (`ModelsDropdown`) shows selected agents as chips with −/+/×
   and per-agent counts, a consistent height empty or full, arena modes at
@@ -446,7 +457,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
 - **CARD-40** Text area focus: a visible focus state on the card or the
   field (≥ 3:1 ring or border change), never only a caret.
 - **CARD-41** Icon buttons and chips: rest, hover (fill), pressed, focus
-  (2 px ring ≥ 3:1), disabled, and "open" (the chip whose popup is open
+  (the focus ring, 3 px `--focus-ring-width`, ≥ 3:1), disabled, and "open" (the chip whose popup is open
   shows a pressed or selected state while open).
 - **CARD-52** Keyboard: Tab order is view switch → verbosity → chips (model,
   spend, context, halts, changes) → attach → record → options → Go; the
@@ -509,11 +520,8 @@ Component stories at 1280 × dark, light:
 
 - `task-details-instructionscard--{autocomplete-files,autocomplete-workflows,autocomplete-shell-commands,autocomplete-session-files,autocomplete-session-commands,autocomplete-loading,autocomplete-empty,autocomplete-unavailable,autocomplete-ghost,send-and-stay}`
 - `task-details-instructionscard--{session-idle,session-with-text,session-processing,submitting,unconfirmed,confirmed,disabled,fork-mode,long-text,with-validation-errors,save-unsaved,save-saving,save-saved,save-error,context-low,context-medium,context-high,full-featured-session,new-task-page,task-feed-empty,task-feed-ready,task-feed-multi-model,task-feed-arena-mode,full-featured-task-feed,with-remove-button}`
-- `components-drafttaskcard--{empty-draft,draft-focused,draft-with-prompt-and-agents,draft-with-multiple-agents,draft-with-long-prompt,draft-saving,draft-saved,draft-with-validation-errors,draft-in-edit-mode}`
-- `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error}`
+- `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error,with-validation-errors,long-prompt,selected}` (the one story file of `DraftTaskCardView`; `Components/DraftTaskCard`, a second file of the same component, was merged into it 2026-11-27)
 - `components-taskfeed-draft-savestatus--{unsaved,saving,saved,save-error}`
-- `components-taskdetails-attachmentmanager--{empty,collapsed,with-token-budget,with-type-restriction,small-limits}`
-- `components-taskdetails-filecontextselectorpanel--{default,closed,large-file-list,limited-budget,no-budget}`
 - `task-details-voicepanel--{idle,listening,thinking,with-transcript}`
 - `common-modelsdropdown--{default,empty,single-model,multiple-models,arena-mode,compact,compact-arena}`
 - `task-feed-launchoptionsmodal--{default,with-extras}` (also in `popups`)

@@ -10,15 +10,16 @@ deployment.
 
 ## 1. Assets
 
-| Asset                                                                                               | Value to an attacker                                                                         | Lifetime / revocation                                                 |
-| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)                         | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover    | ~1 year; revocable in the provider account                            |
-| OAuth logins (rotating: Codex/ChatGPT, Claude Code, `grok login`; non-rotating: Gemini/Google, agy) | Session-level access to provider features the CLI uses                                       | Rotating, or (Google) until revoked or unused for 6 months; revocable |
-| Hard credentials (TOTP seeds, soft-passkeys)                                                        | **Account takeover** together with a password, or alone (passkey)                            | Until removed from the account                                        |
-| Vault passphrase                                                                                    | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                                                         |
-| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys)              | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                                            |
-| Server API key (OSS)                                                                                | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                                           |
-| A REST task's own LLM API key (`llmProvider.apiKey`)                                                | Inference on the provider account the task named                                             | The session's lifetime (control 14)                                   |
+| Asset                                                                                               | Value to an attacker                                                                                                           | Lifetime / revocation                                                 |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)                         | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover                                      | ~1 year; revocable in the provider account                            |
+| OAuth logins (rotating: Codex/ChatGPT, Claude Code, `grok login`; non-rotating: Gemini/Google, agy) | Session-level access to provider features the CLI uses                                                                         | Rotating, or (Google) until revoked or unused for 6 months; revocable |
+| Hard credentials (TOTP seeds, soft-passkeys)                                                        | **Account takeover** together with a password, or alone (passkey)                                                              | Until removed from the account                                        |
+| Vault passphrase                                                                                    | With the device's `umk.json`, decrypts every vault object                                                                      | Until rotated                                                         |
+| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys)              | With the passphrase, everything; without it, nothing (Argon2id)                                                                | Per device                                                            |
+| Server API key (OSS)                                                                                | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors                                   | Until rotated on the server                                           |
+| A REST task's own LLM API key (`llmProvider.apiKey`)                                                | Inference on the provider account the task named                                                                               | The session's lifetime (control 14)                                   |
+| An AWS provisioner credential (an IAM user's access key, or a Roles Anywhere certificate and key)   | Can only ask for sessions of the provisioner role, and (static key) rotate itself; the role is bounded by the account contract | Until rotated (control 16); revocable in IAM                          |
 
 Hard credentials raise the stakes from inference abuse to losing accounts:
 controls that are optional for issued tokens are required before the product
@@ -202,3 +203,27 @@ rotating it everywhere.
     them; a launch that needs a value is handed it on a one-shot descriptor
     ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) § What a server-launched `ah`
     receives) (T4b-4, T5).
+
+16. **Credential isolation for the AWS provisioner.** The long-lived material of
+    an `aws-provisioner` credential (a static access key, or a Roles Anywhere
+    certificate's private key) exists only in the vault and, for the duration
+    of one minting, in the memory of the process that mints a session
+    ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md),
+    AWC-AREQ2). It is sealed like every vault object (control 1) and:
+    - is signed with in-process, never handed to a child process, an
+      environment variable or a file: a launch's `RunInstances` and every
+      later call are signed with a one-hour STS session that is named after
+      the launch and narrowed by a session policy to the launch's own run
+      tag, so a stolen session token touches no other run's resources (T4b-4);
+    - never reaches user-data, a guest, a log line, the session's files, the
+      run's resource ledger or Terraform state: the Extras injector and the
+      endpoint brokers refuse the kind, and a launch's output (the ledger file
+      included) is scanned for the key and its secret half in the tests that
+      guard this control;
+    - belongs to an IAM user (or certificate role) that can only assume the
+      provisioner role and rotate its own key, so what a thief of the vault
+      entry gains is bounded by the provisioner role, the permission boundary
+      and the budget guard of the contract, and ends when the key is rotated
+      (`ah credentials aws rotate`, or at mint time once the key is older than
+      `credential.rotate_after_days`: the replacement is verified and stored
+      before the old key is deleted, and a failed rotation keeps the old key).

@@ -750,6 +750,84 @@ async fn e2e_agy_fork_conversation_prefix() -> Result<()> {
     }
 }
 
+/// The Manager's production agy agent (`AgyForkAgent`, `specs/Manager-Agent.md`
+/// § "The long-lived ACP agent host", "Forks through the agent's own fork")
+/// over a real `agy acp`: a baseline of two turns, two forks of it made
+/// through the language server's `ForkConversation`, opened with
+/// `session/load` (and `session/set_model` when the fork does not run on the
+/// baseline's model) and prompted at once, then closed, which deletes their
+/// conversations (`DeleteCascadeTrajectory`).
+///
+/// Needs agy 1.5.5 or later (`AH_TEST_AGY`, or `agy` on `PATH`).
+///
+/// @tag e2e
+/// @spec specs/Manager-Agent.md#the-long-lived-acp-agent-host
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_the_managers_agy_agent_forks_prompts_and_deletes() -> Result<()> {
+    use ah_agents::agent_fork::agy::AgyLanguageServer;
+    use ah_rest_server::manager_acp_host::ManagerAcpAgent;
+    use ah_rest_server::manager_acp_launch::AgyForkAgent;
+    let run = ForkRun::start("mgr-agy-agent", HarnessAgent::AntiGravity).await?;
+    let result = async {
+        let host = AcpForkHost::start(run.agy_acp()?).await?;
+        let agent = AgyForkAgent::new(host, run.work.clone(), run.agy_log());
+        let baseline = agent.new_session().await?;
+        for n in 1..=2 {
+            let turn = agent.prompt(&baseline, &format!("PARENT-TURN-{n}")).await?;
+            ensure!(
+                turn.text == format!("PARENT-ANSWER-{n}"),
+                "baseline turn {n}: {turn:?}"
+            );
+        }
+        let baseline_model = agent.session_model(&baseline);
+        info!(?baseline_model, "the baseline's model as agy reports it");
+        let (first, second) = tokio::try_join!(agent.fork(&baseline), agent.fork(&baseline))?;
+        ensure!(
+            first != second && first != baseline && second != baseline,
+            "each fork is a conversation of its own: {first}, {second}, {baseline}"
+        );
+        if let Some(model) = &baseline_model {
+            for fork in [&first, &second] {
+                ensure!(
+                    agent.session_model(fork).as_ref() == Some(model),
+                    "the fork {fork} runs on the baseline's model {model}"
+                );
+            }
+        }
+        // The forks' turns run at once.
+        let (one, two) = tokio::try_join!(
+            agent.prompt(&first, "FORK-QUESTION-ya: what do you hold?"),
+            agent.prompt(&second, "FORK-QUESTION-yb: what do you hold?"),
+        )?;
+        ensure!(one.text == "FORK-ANSWER-ya", "first fork: {one:?}");
+        ensure!(two.text == "FORK-ANSWER-yb", "second fork: {two:?}");
+        agent.close(&first).await;
+        agent.close(&second).await;
+        // A deleted conversation can no longer be forked; the baseline can.
+        let server = AgyLanguageServer::from_log(&run.agy_log(), Duration::from_secs(30)).await?;
+        for fork in [&first, &second] {
+            ensure!(
+                server.fork_conversation(fork, &run.work).await.is_err(),
+                "the closed fork {fork} is deleted"
+            );
+        }
+        let again = agent.fork(&baseline).await?;
+        let turn = agent.prompt(&again, "FORK-QUESTION-yc: what do you hold?").await?;
+        ensure!(turn.text == "FORK-ANSWER-yc", "a later fork: {turn:?}");
+        ensure!(agent.is_alive(), "the agent still runs");
+        agent.shutdown().await;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => run.finish().await,
+        Err(error) => {
+            let kept = run.keep().await;
+            Err(error.context(format!("run directory kept at {}", kept.display())))
+        }
+    }
+}
+
 /// What one agy fork through the production prefix-normalization stage
 /// sent: the parent's last request and the fork's first, as the mock saw
 /// them, and the stage's ledger records.

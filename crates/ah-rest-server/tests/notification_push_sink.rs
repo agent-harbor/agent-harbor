@@ -291,13 +291,20 @@ async fn webpush_payload_decrypts_and_vapid_verifies() {
     assert!(plain.len() <= 3072, "payload ceiling");
     let payload: Value = serde_json::from_slice(&plain).expect("payload is JSON");
     assert_eq!(payload["v"], 1);
-    assert_eq!(payload["kind"], "notify");
+    // The kinds the PWA's service worker reads (Phone-PWA.md § Push): a
+    // notification that is not an UrgentCall is a `notification`.
+    assert_eq!(payload["kind"], "notification");
     assert_eq!(payload["id"], id);
     assert_eq!(payload["tag"], id);
     assert_eq!(payload["title"], "Build broke on agents");
     assert_eq!(payload["urgency"], "medium");
     assert_eq!(payload["url"], format!("/?notification={id}"));
-    assert_eq!(payload["actions"][0]["id"], "open");
+    // Actions in the Notifications API's shape, `{action, title}`, whatever
+    // key the publisher used for the action's name.
+    assert_eq!(
+        payload["actions"],
+        json!([{ "action": "open", "title": "Open" }])
+    );
     assert!(payload["delivery_id"].is_string());
 
     // A High notification: high urgency and a short TTL.
@@ -505,7 +512,15 @@ async fn push_subscription_api_is_per_user_and_idempotent() {
         .unwrap();
     assert_eq!(test.status(), 202);
     assert_eq!(test.json::<Value>().await.unwrap()["status"], "accepted");
-    requests(&push_service, 1).await;
+    let got = requests(&push_service, 1).await;
+    // The test push is a `notification` the PWA's service worker shows with
+    // its title (Phone-PWA.md § Push), not a kind it would replace with its
+    // generic fallback.
+    let plain = decrypt_for_subscriber(&got[0].body, &sub.private, &sub.auth)
+        .expect("the subscriber can decrypt the test push");
+    let payload: Value = serde_json::from_slice(&plain).expect("the test push is JSON");
+    assert_eq!(payload["kind"], "notification");
+    assert_eq!(payload["title"], "Agent Harbor test notification");
 
     // Malformed subscriptions are refused up front.
     let bad = http

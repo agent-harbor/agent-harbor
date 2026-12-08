@@ -51,10 +51,14 @@
 //! REST handler continues to await enrollment via the presence registry
 //! (the VM enrolls after the worker creates it).
 //!
-//! Teardown is symmetric: [`CloudVmSessionLauncher::teardown`] flips the
-//! lease goal to `terminated` and enqueues a `delete` op; the worker
-//! performs the delete, confirms the resource is gone via inventory, and
-//! only then marks the lease terminal (**I3**).
+//! Teardown is symmetric: [`CloudVmSessionLauncher::teardown_via_outbox`]
+//! flips the lease goal to `terminated` and enqueues a `delete` op; the
+//! worker performs the delete, confirms the resource is gone via inventory,
+//! and only then marks the lease terminal (**I3**). The inline
+//! [`CloudVmSessionLauncher::teardown`] makes the same delete itself; on an
+//! AWS adapter that mints contract sessions both remove the run's resources
+//! from its ledger and verify the run's teardown
+//! ([`crate::agent::operations_worker::aws_run_teardown`]).
 //!
 //! The legacy inline [`CloudVmSessionLauncher::intend_and_create`] path
 //! is retained **only** for callers/tests that deliberately do not run an
@@ -720,7 +724,37 @@ impl CloudVmSessionLauncher {
         // image — NEVER `vm_name` (a resource name), which makes GCP/OCI/
         // Hetzner/Azure/DO/OpenStack fail with image-not-found.
         let base_image = spec.base_image.clone().unwrap_or_else(|| "default".to_string());
+        let launch_lease = lease_id.clone();
+        let session_id = spec.session_id.clone();
+        // The session's lifetime deadline (not a requested one): an AWS
+        // launch tags what it creates with it, clamped to
+        // `limits.max_deadline` (`aws_adapter_for_launch`).
+        let deadline = spec
+            .session_deadline_unix
+            .map(|unix| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(unix, 0).ok_or_else(|| {
+                    CloudLaunchError::Substrate(ah_vm::VmError::OperationFailed(format!(
+                        "the session's deadline {unix} is not a valid time"
+                    )))
+                })
+            })
+            .transpose()?;
         let vm_id = tokio::task::spawn_blocking(move || {
+            // A shared AWS adapter mints this launch its own session, named
+            // after its session and narrowed to its run (AWC-AREQ2).
+            let aws_launch = match orchestrator.as_aws_ec2() {
+                Some(aws) => crate::agent::operations_worker::aws_adapter_for_launch(
+                    aws,
+                    &launch_lease,
+                    session_id.as_deref(),
+                    deadline,
+                )?,
+                None => None,
+            };
+            let orchestrator: &dyn CloudOrchestrator = match &aws_launch {
+                Some(aws) => aws,
+                None => orchestrator.as_ref(),
+            };
             let opts = VmCreateOptions {
                 name: Some(vm_name.as_str()),
                 image: base_image.as_str(),
@@ -1025,17 +1059,48 @@ impl CloudVmSessionLauncher {
     /// §5 steps 4–5: the teardown tail.
     ///
     /// 4. [`LeaseStore::mark_desired_terminated`] flips the goal.
-    /// 5. [`VmOrchestrator::delete_vm`] is issued; a follow-up
-    ///    `list_vms` must confirm the resource is gone before
-    ///    [`LeaseStore::mark_terminated`] moves `state` terminal
-    ///    (**I3**). If the resource is still listed, the lease is left
-    ///    untouched and [`CloudLaunchError::StillPresent`] is returned so
-    ///    the reconciler retries.
-    pub async fn teardown(&self, handle: &CloudLaunchHandle) -> Result<(), CloudLaunchError> {
+    /// 5. The instance is deleted; a follow-up `list_vms` must confirm the
+    ///    resource is gone before [`LeaseStore::mark_terminated`] moves
+    ///    `state` terminal (**I3**). If the resource is still listed, the
+    ///    lease is left untouched and [`CloudLaunchError::StillPresent`] is
+    ///    returned so the reconciler retries.
+    ///
+    /// On an AWS adapter that mints contract sessions the delete is the
+    /// run's ledger teardown, as the operations worker's delete makes it
+    /// (`specs/Cloud-VM-AWS-Account-Contract.md`, AWC-AREQ5 L1, "The
+    /// ledger"; [`crate::agent::operations_worker::aws_run_teardown`]): every
+    /// instance and image the run's ledger holds open is removed and closed
+    /// there, under the launch's own session, not only the lease's instance.
+    /// Once the lease is terminal the run's teardown is verified
+    /// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::verify_run_teardown`]: the
+    /// run's security group deleted, then every kind described by the run
+    /// tag) and the report is returned, so the session's end status carries
+    /// it; an unverified report (logged as an error by the verification)
+    /// never turns the instance's teardown into a failure. Every other substrate, and the
+    /// legacy AWS chain, deletes the lease's instance with
+    /// [`VmOrchestrator::delete_vm`] as before and returns no report.
+    pub async fn teardown(
+        &self,
+        handle: &CloudLaunchHandle,
+    ) -> Result<Option<ah_cloud_vm::aws_teardown::TeardownReport>, CloudLaunchError> {
+        self.teardown_with_policy(handle, ah_cloud_vm::aws_teardown::TeardownPolicy::default())
+            .await
+    }
+
+    /// [`Self::teardown`] with the teardown verification's retry `policy`
+    /// (tests shorten its backoff).
+    pub async fn teardown_with_policy(
+        &self,
+        handle: &CloudLaunchHandle,
+        policy: ah_cloud_vm::aws_teardown::TeardownPolicy,
+    ) -> Result<Option<ah_cloud_vm::aws_teardown::TeardownReport>, CloudLaunchError> {
         let store = LeaseStore::new(&self.pool);
 
         // ---- (4) flip the goal to terminated. ----
         store.mark_desired_terminated(&handle.lease_id).await?;
+        // The session the launch's STS session was named after: the
+        // teardown runs under the launch's own session (AWC-AREQ2).
+        let session_id = store.get(&handle.lease_id).await?.and_then(|lease| lease.session_id);
 
         // ---- (5) issue the delete, then CONFIRM gone via inventory. ----
         // `force=true`: the session VM may still be running when the
@@ -1043,13 +1108,27 @@ impl CloudVmSessionLauncher {
         // blocking thread, matching the create path above.
         let orchestrator = self.orchestrator.clone();
         let vm_id = handle.vm_id.clone();
+        let lease_id = handle.lease_id.clone();
+        let teardown_session = session_id.clone();
         let confirmed_gone =
             tokio::task::spawn_blocking(move || -> Result<bool, ah_vm::VmError> {
-                orchestrator.delete_vm(&vm_id, true)?;
+                let aws_launch = crate::agent::operations_worker::aws_run_teardown(
+                    orchestrator.as_ref(),
+                    &lease_id,
+                    session_id.as_deref(),
+                    &vm_id,
+                )?;
+                let confirming: &dyn CloudOrchestrator = match &aws_launch {
+                    Some(aws) => aws,
+                    None => {
+                        orchestrator.delete_vm(&vm_id, true)?;
+                        orchestrator.as_ref()
+                    }
+                };
                 // I3: only a fresh inventory that no longer shows the resource
                 // is proof it is gone. We never optimistically trust delete's
                 // return value.
-                let listed = orchestrator.list_vms()?;
+                let listed = confirming.list_vms()?;
                 Ok(!listed.iter().any(|v| v.id == vm_id))
             })
             .await
@@ -1074,7 +1153,32 @@ impl CloudVmSessionLauncher {
             vm_id = %handle.vm_id,
             "M2: lease terminal after delete + list confirmed absence (I3)"
         );
-        Ok(())
+
+        // AWC-AREQ5 L1: the run's teardown is finished and proven after the
+        // instance's termination, which is recorded above as it is; what
+        // remains is reported apart from it.
+        let orchestrator = self.orchestrator.clone();
+        let lease_id = handle.lease_id.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::agent::operations_worker::aws_teardown_report(
+                orchestrator.as_ref(),
+                &lease_id,
+                teardown_session.as_deref(),
+                &policy,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                lease_id = %handle.lease_id,
+                error = %e,
+                "the run's teardown verification did not finish"
+            );
+            None
+        });
+        // `verify_run_teardown` logs the report itself (an unverified one as
+        // an error).
+        Ok(report)
     }
 }
 
@@ -1408,11 +1512,152 @@ pub fn aws_ec2_config_from(
 ) -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Config> {
     let launch = ah_cloud_vm::aws::AwsLaunchOptions::from_config_table(table)
         .map_err(|e| anyhow::anyhow!("invalid AWS launch configuration: {e}"))?;
+    // `[cloud.aws.credential]`: which credential source mints the launch's
+    // session (AWC-AREQ2). Absent, the vault decides
+    // (`CredentialSelection::ContractDefault`, see `aws_ec2_orchestrator`).
+    let credential = ah_cloud_vm::aws_session::AwsCredentialConfig::from_config_table(
+        table.get("credential").unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid AWS credential configuration: {e}"))?;
+    // `[cloud.aws.limits]`: the limits `ah` enforces itself (AWC-AREQ5 L5),
+    // `limits.max_deadline` among them.
+    let limits = ah_cloud_vm::aws_tags::AwsLimits::from_config_table(
+        table.get("limits").unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid AWS limits configuration: {e}"))?;
+    // `[cloud.aws.network]`: what a contract launch's per-run security group
+    // admits (`ingress`).
+    let network = ah_cloud_vm::aws_launch_contract::AwsNetwork::from_config_table(
+        table.get("network").unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid AWS network configuration: {e}"))?;
+    // `[cloud.aws.reaper]`, `.budget`, `.boundary`, `.doctor`: what the
+    // doctor checks the account against (read here so a malformed table
+    // fails like the others), and `doctor.max_age` for the launch gate.
+    let doctor = ah_cloud_vm::aws_doctor::DoctorParameters::from_config_table(table)
+        .map_err(|e| anyhow::anyhow!("invalid AWS doctor configuration: {e}"))?;
+    let endpoint_override = endpoint.filter(|ep| !ep.trim().is_empty());
+    // The doctor's launch gate (AWC-AREQ6) applies to every real launch: one
+    // to AWS's own EC2 endpoint. An endpoint override is a mock-cloud lane or
+    // a test, never an account, and is not gated.
+    let launch_gate =
+        endpoint_override.is_none().then(|| ah_cloud_vm::aws_doctor_gate::LaunchGate {
+            dir: ah_cloud_vm::aws_doctor_gate::default_doctor_dir(),
+            max_age: doctor.max_age,
+            config_fingerprint: aws_config_fingerprint(table),
+            require_live: true,
+        });
     Ok(ah_cloud_vm::aws::AwsEc2Config {
-        endpoint_override: endpoint.filter(|ep| !ep.trim().is_empty()),
+        endpoint_override,
         launch,
+        credential,
+        limits,
+        network,
+        launch_gate,
         ..ah_cloud_vm::aws::AwsEc2Config::default()
     })
+}
+
+/// The fingerprint of a host's `[cloud.aws]` table: the SHA-256 of its JSON
+/// text. The doctor stores it with its result, and the launch gate refuses a
+/// result taken for another configuration (`config-changed`).
+pub fn aws_config_fingerprint(table: &serde_json::Value) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(table.to_string().as_bytes()))
+}
+
+/// Build the AWS adapter for `config`: the configured credential source
+/// mints the launch's session. The two vault sources (`vault-static-key`,
+/// `roles-anywhere`) read the `aws-provisioner` credential from this
+/// device's vault, which must unlock without a prompt (the passphrase
+/// environment variable, the systemd credential or the OS keystore): a launch
+/// has no terminal to ask.
+///
+/// With no `[cloud.aws.credential]` table the compatibility rule of
+/// `credential.source` applies (the manager's decision of 2026-11-27,
+/// `specs/Cloud-VM-AWS-Account-Contract.md` "Configuration"): when the vault
+/// may hold a credential of kind `aws-provisioner` (it holds a service
+/// credential under the `aws` service, whatever its name), the vault must
+/// unlock as above and the adapter finds the credential by its kind
+/// (`ah_cloud_vm::aws_provisioner::find_provisioner_credential`): the
+/// contract's default `vault-static-key` with the only one, an error naming
+/// them with several, the legacy chain with none. Only when the vault holds
+/// no such credential (or this device has no vault) does the legacy chain run
+/// without unlocking, logged as `legacy-ambient (not contract-conformant)`.
+pub fn aws_ec2_orchestrator(
+    config: ah_cloud_vm::aws::AwsEc2Config,
+) -> anyhow::Result<ah_cloud_vm::aws::AwsEc2Orchestrator> {
+    use ah_cloud_vm::aws::{AwsEc2Orchestrator, AwsEnvironment};
+    use ah_cloud_vm::aws_session::{AwsCredentialSource, CredentialSelection};
+
+    let selection = config.credential.selection;
+    let needs_vault = matches!(
+        selection,
+        CredentialSelection::Session(
+            AwsCredentialSource::VaultStaticKey | AwsCredentialSource::RolesAnywhere
+        )
+    );
+    let contract_default = selection == CredentialSelection::ContractDefault;
+    let without_vault = |config| {
+        AwsEc2Orchestrator::from_credential_config(AwsEnvironment::from_process(), config, None)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    };
+    if !needs_vault && !contract_default {
+        return without_vault(config);
+    }
+    let dir = match crate::config::load_host_config().and_then(|host| {
+        let credentials = crate::credentials::commands::credentials_config_for(&host)?;
+        credentials
+            .storage_dir()
+            .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))
+    }) {
+        Ok(dir) => dir,
+        Err(err) if contract_default => {
+            // No table and no vault this process can locate: nothing can
+            // hold the credential, so the labelled legacy chain runs.
+            tracing::warn!(error = %err, "no vault located for the AWS credential source");
+            return without_vault(config);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut vault = ah_vault::Vault::open(&dir);
+    if contract_default {
+        // Read from the object ids, so a locked vault answers too: a vault
+        // that may hold the credential must then unlock, never be bypassed.
+        // The kind is sealed, so the adapter decides by kind once unlocked.
+        let holds = vault.is_initialized()
+            && ah_cloud_vm::aws_provisioner::vault_may_hold_provisioner_credential(&vault)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !holds {
+            return without_vault(config);
+        }
+    } else if !vault.is_initialized() {
+        anyhow::bail!(
+            "credential.source `{}` reads the aws-provisioner credential from the vault, and \
+             this device has none (run `ah login`, then `ah credentials aws add`)",
+            match selection {
+                CredentialSelection::Session(s) => s.as_str(),
+                CredentialSelection::Legacy(_) | CredentialSelection::ContractDefault => "legacy",
+            }
+        );
+    }
+    let unlocked = crate::credentials::vault_unlock::try_unlock_vault(
+        &mut vault,
+        None,
+        crate::credentials::vault_unlock::PromptPolicy::Never,
+    )?;
+    if unlocked.is_none() {
+        anyhow::bail!(
+            "the vault holds the aws-provisioner credential and is locked, and a launch cannot \
+             prompt: provide AH_VAULT_PASSPHRASE, the systemd credential or an OS keystore unlock \
+             method"
+        );
+    }
+    let store = std::sync::Arc::new(ah_cloud_vm::aws_provisioner::VaultProvisionerStore::new(
+        vault,
+    ));
+    AwsEc2Orchestrator::from_credential_config(AwsEnvironment::from_process(), config, Some(store))
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Construct the [`CloudOrchestrator`] for a cloud orchestrator id from
@@ -1427,8 +1672,7 @@ pub fn resolve_cloud_orchestrator(id: &str) -> anyhow::Result<Arc<dyn CloudOrche
     use std::env::var;
     let orch: Arc<dyn CloudOrchestrator> = match id {
         "aws-ec2" => {
-            use ah_cloud_vm::aws::AwsEc2Orchestrator;
-            let o = AwsEc2Orchestrator::from_default_chain_with_config(aws_ec2_config_from_host()?)
+            let o = aws_ec2_orchestrator(aws_ec2_config_from_host()?)
                 .map_err(|e| anyhow::anyhow!("AWS EC2 orchestrator failed to initialize: {e}"))?;
             async_safe_cloud_orchestrator(o)
         }
@@ -1786,6 +2030,13 @@ impl VmSessionLauncher for DaemonCloudVmSessionLauncher {
         VmSessionLauncher::reserve_instance_lease(launcher.as_ref(), spec).await
     }
 
+    /// An orchestrator that cannot be resolved admits any deadline here: the
+    /// launch that follows fails on it.
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        let launcher = self.launcher_for(spec).await.ok()?;
+        VmSessionLauncher::max_instance_deadline(launcher.as_ref(), spec).await
+    }
+
     async fn on_enrolled(
         &self,
         spec: &VmLaunchSpec,
@@ -1843,6 +2094,19 @@ impl VmSessionLauncher for CloudVmSessionLauncher {
                 spec.vm_orchestrator, spec.vm_name
             )
         })
+    }
+
+    /// An AWS adapter that mints contract sessions admits no deadline later
+    /// than the request plus its `limits.max_deadline` (AWC-AREQ5 L5), so the
+    /// handler clamps the session's deadline to that before the lease and the
+    /// token are recorded. Every other orchestrator, and an AWS adapter on the
+    /// legacy chain, has no such limit.
+    async fn max_instance_deadline(&self, spec: &VmLaunchSpec) -> Option<std::time::Duration> {
+        let _ = spec;
+        self.orchestrator
+            .as_aws_ec2()
+            .filter(|aws| aws.mints_sessions())
+            .map(ah_cloud_vm::aws::AwsEc2Orchestrator::max_deadline)
     }
 
     /// §5 step 3: drive the durable lease to `running` once the handler

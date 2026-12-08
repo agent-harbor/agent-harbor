@@ -26,7 +26,7 @@ _Approved 2026-11-21 by ZK._
   `auto_submit` is set for that surface, or the user closed the dictation with a go-ahead-now
   phrase ([Closing phrases](#closing-phrases)).
 - A keyboard path to edit and confirm the read-back, always: voice is never the only way.
-- Read-back latency measured, from the end of input to the read-back shown and to its first audible sample.
+- Read-back latency measured, from the true end of speech to the read-back shown and to its first audible sample.
 
 ## Non-Goals
 
@@ -47,7 +47,26 @@ memo, a channel message), the action and the text are spoken or sent as a messag
 use the TTS content adaptation ([Voice Backend System](Voice-Backend-System.md)): identifiers are
 spelled or pronounced from the vocabulary, code is never read aloud.
 
-_Approved 2026-11-26 by ZK (S-1, G1; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G1)._
+
+**A call's verdict** ([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call))
+is read back on a surface with no screen, and on a large screen
+([Voice-Channel.md → The verdict, by surface](Voice-Channel.md#the-verdict-by-surface)). What is
+spoken is short: the question in a few words, the decision, then each condition and open item in
+one sentence each. A low confidence is said first ("I'm not sure I understood this one"). It ends
+with "Confirm, change, or discard?". The answer is parsed as any read-back answer
+([Answering a Read-Back](#answering-a-read-back)):
+
+- confirm words confirm it;
+- a correction ("change it to Friday", "not Alice, Bob") amends the verdict, and the amended
+  verdict is read back again;
+- "discard" or "drop it", alone, discards it: the record is kept and nothing is relayed;
+- "later" leaves it to confirm, as an inbox item.
+
+Doubt never confirms and never discards. A confirm or a discard is followed by "Done. Say undo to
+take it back", and "undo" within 10 s reverses it.
+
+_The call's verdict: approved 2026-11-30 by ZK (call-surfaces q4)._
 
 ## When the Read-Back Comes
 
@@ -180,7 +199,7 @@ by that word, and is asked about. A word that is not in `confirm_words`, such as
 confirmation: the answer goes to the model. _(The VUC-R3 parser's choices; approved 2026-11-23 by ZK.)_ The answer's ASR prompt is the read-back text plus the original prompt. The keyboard can
 edit the read-back at any time; voice is never the only way.
 
-_Approved 2026-11-26 by ZK (S-1, G5, G6, G7; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G5, G6, G7)._
 
 ## Committing
 
@@ -217,7 +236,7 @@ The whole `CorrectionResult` is recorded with the commit (§ Committing).
 `Anchor` is specified in
 [Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback).
 
-_Approved 2026-11-26 by ZK (S-1, G3, G4; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (S-1, G3, G4)._
 
 ## Measurements
 
@@ -231,15 +250,27 @@ What is measured so far, in the voice prototypes:
 The share confirmed with no correction and the rounds to OK are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 
-- read-back latency: from the end of input to the read-back shown, and to its first audible
+- read-back latency: from the true end of speech to the read-back shown, and to its first audible
   sample: the first 20 ms of its audio with an RMS above 300, as in VUC-R2. With voice-tts this
-  is its first audio sample (VUC-R1), with a per-stage breakdown. The read-back budget runs from the moment input ends, whatever the
-  context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
-  the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
+  is its first audio sample (VUC-R1), with a per-stage breakdown. It counts from the true end of
+  speech, what the user experiences, so it includes the wait for the end of input, whatever the
+  context's end rule is (a key release, a closing phrase, a turn end or a silence); that wait is
+  also reported on its own (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
   speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
-  after a 0.6 s turn end. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2; relayed by voice-mgr)._
+  from the true end of speech, a 0.6 s turn end included. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
+
+The bars a build must meet before it ships, as starting points that evidence may revise:
+
+- **Read-back latency:** the read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s, and its first audible
+  sample p50 ≤ 2.5 s and p90 ≤ 4.0 s, after the true end of speech. The turn-end wait and the rest
+  of the per-stage breakdown are reported, with no bar per stage. _Approved 2026-12-07 by ZK
+  (read-back latency from end of speech)._
+- **The model fallback for answers** ([Answering a Read-Back](#answering-a-read-back)), on answers
+  no pattern matches: at least 80 % interpreted right (a correction, a confirmation or a cancel), at
+  most 15 % asked about, no wrong commit (an answer that is not OK taken as OK), and latency p90 ≤
+  1.5 s. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ## Configuration
 

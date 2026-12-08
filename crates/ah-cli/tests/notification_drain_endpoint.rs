@@ -461,7 +461,15 @@ fn run_agent_in_static_sandbox(
         ])
         .arg(&agents)
         .args(declared_session.map(|session| format!("--session-id={session}")))
-        .args(["--", AH, "agent", "start", "--agent", "codex"])
+        .args([
+            "--",
+            AH,
+            "agent",
+            "start",
+            "--no-sandbox",
+            "--agent",
+            "codex",
+        ])
         .args(["--prompt", "do the task", "--working-copy", "in-place"]);
     command
         .current_dir(&workspace)

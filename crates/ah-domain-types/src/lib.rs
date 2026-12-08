@@ -23,6 +23,7 @@ pub mod canonical_json;
 pub mod capture_dir;
 pub mod cli;
 pub mod client_stores;
+pub mod cloud_account;
 pub mod cloud_session;
 pub mod command_diagnostics;
 pub mod compaction;
@@ -126,8 +127,8 @@ pub use session_account::{
 pub use session_event::{
     AgentSessionReport, CostLineage, DelegationKind, LlmUsageRecord, ModalityTokenUsage,
     OrchestrationKind, OutputStats, PermissionOptionKind, PipelineSegmentStatus, PlanEntry,
-    PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
-    TokenUsage, TokenUsagePhase, TokenUsageSource,
+    PlanEntryStatus, PreventedHaltLeafCount, SessionAgentQuestionKind, SessionAgentQuestionOption,
+    SessionEvent, TokenUsage, TokenUsagePhase, TokenUsageSource,
 };
 pub use session_execution_profile::{
     ProfileChangeKind, ProfileSubject, ProfileVersionRef, SESSION_EXECUTION_PROFILE_CHANGED_EVENT,

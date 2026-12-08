@@ -63,12 +63,10 @@ shown and clickable, "like Lazygit"). Top workflows:
   task details pages: no Prev button, no "Your input needed" label, no
   feedback indicator, no branch name, no recorded-changes, cost, context,
   halts, agent or priority chip, no starting-point chips, no launch-editor
-  picker, no "N docs", **no session handle chip, no upgrade badges, no inbox
-  warmth/explanation strip and no session selector** (TDP-AREQ21 "Not in
-  it"; the Header model). Today the task page portals the handle chip, the
-  upgrade badges, the inline `InboxItemStrip` and a session `<select>` into
-  the left group from 1536 px (`2xl`), so they appear in the 1600 and 1920
-  captures — fail. The compact inbox position beside the bell ("1 of 3",
+  picker, no "N docs", **no session handle chip, no upgrade badges and no
+  session selector** (TDP-AREQ21 "Not in it"; the Header model). The one page
+  chip is the inbox strip of STAT-22, shown only after arriving through Next.
+  The compact inbox position beside the bell ("1 of 3",
   below 1536 px while an inbox item is current; STAT-22) is part of the
   inbox group, not one of these chips. The token-usage readout (`↓ N total out`) appears only on
   pages without a page bar (dashboard).
@@ -89,7 +87,8 @@ shown and clickable, "like Lazygit"). Top workflows:
 - **STAT-7** States, shared with the bar icon buttons (WUI-HF-8): rest (key
   `--text-secondary`, label at AA — the current label colour `--text-muted`
   #475c85 is **2.59:1** on the bar: fail WUI-HF-4), hover (`--surface-hover`
-  fill, both parts `--text-heading`), focus-visible (2 px brand ring, not
+  fill, both parts `--text-heading`), focus-visible (the focus ring, 3 px
+  `--focus-ring-width` in `--border-active`, not
   clipped by the row's `overflow-hidden`), active (pressed fill), disabled
   (not hidden: muted, no hover fill, `cursor-not-allowed`, still legible —
   one disabled style, not `opacity-40` for the inbox buttons and
@@ -216,12 +215,21 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
 - **STAT-25 1280 px:** the full left group and the focused element's hints
   (2–4 hints) right-aligned; ≥ 64 px of free space between the groups.
 - **STAT-26 1600 / 1920 px:** the same as 1280 with more free space; **no
-  chips appear** at these widths (STAT-3).
+  chips appear** at these widths except the inbox strip of STAT-22 (STAT-3).
 - **STAT-27** The bar's left padding equals the top bar's left padding, so
   the bell lines up with the left sidebar toggle above (± 2 px); the bar's
   right end lines up with the right sidebar toggle.
 - **STAT-28** Vertical economy: 32 px total; the bar never grows for a
-  status line, a two-digit count or a focused hint set.
+  status line, a two-digit count or a focused hint set (on a coarse pointer
+  it is 44 px, STAT-29).
+- **STAT-29 On a phone** ([WebUI-PRD.md WUI-PHONE-AREQ1](../../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)).
+  On a coarse pointer the bar, and the running-items line above it, are 44 px
+  tall (`--touch-target`), so each hint is a full touch target. The bottom
+  band (TDP-AREQ21: call bar, running-items line, status bar) pads its last
+  row by `env(safe-area-inset-bottom)`, once for the band, and its sides by
+  the left and right insets. The band hides while the on-screen keyboard is
+  up, except a live call's bar, which stays on the keyboard's top edge
+  (WebUI-PRD WUI-PHONE-AREQ1, WCALL-AREQ4).
 
 ## 4. Typography
 
@@ -298,8 +306,7 @@ buttons), `states-status-bar`, `themes`.
 
 The `shell-top-bar--status-bar-row` story passes a stand-in chip
 ("warm · 4 min left") into the bar's `start`; it is shown only from `2xl`
-and documents today's chip slot. Under STAT-3 it must disappear (or the
-story be renamed to show it as an anti-pattern).
+and stands for the slot's one chip, the inbox strip of STAT-22 (STAT-3).
 
 **Popup-open stories.** They exist (2026-11-26), over the stand-in inbox's
 options (`stand-ins/inbox.tsx`: items, `readStatus`, `loaded`,

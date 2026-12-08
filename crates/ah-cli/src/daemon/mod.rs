@@ -55,6 +55,8 @@ pub fn this_process_exits_after_the_daemon() {
 }
 pub mod footprint;
 pub mod handover;
+#[cfg(test)]
+mod host_config_tests;
 pub mod hub_database;
 pub mod idle;
 pub mod launchd_start;
@@ -69,6 +71,7 @@ pub mod session_writer;
 pub(crate) mod shutdown;
 pub(crate) mod startup_progress;
 pub mod status;
+pub mod supervision_settings;
 pub mod test_run_binding;
 pub mod upgrade;
 // The activation coordinator's fork of an overlapping successor: not on

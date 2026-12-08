@@ -219,7 +219,7 @@ fn test_deadline_step_delivers_only_what_the_boundary_permits() {
         // A permitted answer is delivered, held or not.
         assert_eq!(
             deadline_step(&permitted.evaluate(answer.clone()), held),
-            DeadlineStep::Deliver(answer.clone()),
+            DeadlineStep::Deliver(Box::new(answer.clone())),
             "held={held}"
         );
         // An answer outside the boundary is never delivered.
@@ -232,7 +232,7 @@ fn test_deadline_step_delivers_only_what_the_boundary_permits() {
     // A steer reaches a session that can take it...
     assert_eq!(
         deadline_step(&not_permitted.evaluate(steer.clone()), false),
-        DeadlineStep::Deliver(steer.clone())
+        DeadlineStep::Deliver(Box::new(steer.clone()))
     );
     // ...but not one held on the question, under any boundary.
     for boundary in [&permitted, &not_permitted] {
@@ -240,6 +240,39 @@ fn test_deadline_step_delivers_only_what_the_boundary_permits() {
             deadline_step(&boundary.evaluate(steer.clone()), true),
             DeadlineStep::Nothing
         );
+    }
+}
+
+/// FM-AREQ55: a reframe and a pass-on are carried out at every evaluation,
+/// a session held on its question included, under any boundary: they send
+/// nothing into the session, so nothing is taken as the question's reply.
+///
+/// @tag unit
+/// @spec specs/Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55
+#[test]
+fn test_deadline_step_carries_out_reframe_and_pass_on_at_a_held_question() {
+    use crate::decision::{ConsentBoundary, ManagerAction, consent_boundary_from_categories};
+
+    let reframe =
+        ManagerAction::parse(r#"{"action":"reframe","reason":"gap","reframed_request_id":"7"}"#)
+            .expect("reframe");
+    let pass_on = ManagerAction::parse(r#"{"action":"pass_on","reason":"the developer's call"}"#)
+        .expect("pass_on");
+    for action in [reframe, pass_on] {
+        for boundary in [
+            ConsentBoundary::permissive(),
+            ConsentBoundary::conservative(),
+            consent_boundary_from_categories(&[]),
+        ] {
+            for held in [true, false] {
+                assert_eq!(
+                    deadline_step(&boundary.evaluate(action.clone()), held),
+                    DeadlineStep::Deliver(Box::new(action.clone())),
+                    "{:?} held={held} under {boundary:?}",
+                    action.kind()
+                );
+            }
+        }
     }
 }
 

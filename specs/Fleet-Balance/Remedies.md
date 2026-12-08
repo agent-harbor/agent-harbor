@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-11-26
+last_updated: 2026-12-05
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
@@ -256,8 +256,10 @@ stateDiagram-v2
   in_progress --> failed
   done --> verified: the pool's supply moved
   done --> unverified: verification window passed without the move
+  done --> inconclusive: the action's own verification could not judge
   verified --> [*]
   unverified --> [*]
+  inconclusive --> [*]
   failed --> [*]
   dismissed --> [*]
   expired --> [*]
@@ -283,6 +285,9 @@ stateDiagram-v2
   session, or ready work that has been counted. Otherwise it ends `unverified`.
   Unverified remedies lower the ranking of their action for that pool until the
   next success, so an action that does not help stops being offered first.
+  An action's catalogue may define its own verification instead;
+  [Away-Hours.md → Lifecycle](Away-Hours.md#lifecycle) does, and adds the
+  `inconclusive` end for a window whose evidence cannot judge the remedy.
 
 ## Autonomy
 
@@ -292,10 +297,12 @@ stateDiagram-v2
 | `prepare`   | Every step up to the one that needs a person, then raises a request | The decision, login or payment, in that request |
 | `execute`   | The whole action, then reports it                                   | Nothing; may reverse it                         |
 
-Each action in the catalogues declares the highest level it supports. The
-operator can lower any action's level with
-`fleet.balance.remedies.<action>.autonomy`. An action runs at `execute` only
-when all of these hold:
+Each action in the catalogues declares the highest level it supports, and
+its default level when that is lower than the highest. The operator sets an
+action's level, up to its highest, with
+`fleet.balance.remedies.<action>.autonomy`; a level above the highest is
+refused. _Amended 2026-12-01 (☐ proposed): the default level._ An action runs
+at `execute` only when all of these hold:
 
 - it is free, or it costs money under a **remedy policy** (below);
 - it is reversible or self-limiting, such as a rental that auto-stops when idle;

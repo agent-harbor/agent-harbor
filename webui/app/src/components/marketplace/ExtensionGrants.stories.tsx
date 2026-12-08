@@ -8,9 +8,30 @@
  * shows what is approved, with approve, deny and revoke-one-grant
  * (`specs/Extensions.md` § Capability-bearing parts and grants;
  * `specs/Intents.md` § Capabilities).
+ *
+ * WTA-AREQ6 rule 6: the screen is reached the way the product reaches it. Each
+ * story renders the production `MarketplacePageView` over the production
+ * `createMarketplacePageVM` and the stand-in Marketplace services
+ * (`stand-ins/marketplace.ts`), then opens the screen with the page's own
+ * Install or Grants button. A variant is a fixture (what the services answer)
+ * and the clicks that reach the state, never hand-written props.
  */
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import type { ExtensionPartGrant } from '@agent-harbor/rest-client';
+import { expect, userEvent, within } from 'storybook/test';
+
+import { MarketplacePageView } from '../../pages/marketplace/MarketplacePageView';
+import { createMarketplacePageVM } from '../../pages/marketplace/marketplace-page-vm';
+import { standInServices } from '../../stand-ins';
+import {
+  ACME_COST_ANY_SESSION_REQUESTS,
+  ACME_COST_CATALOG,
+  ACME_COST_REQUESTS,
+  ACME_COST_RUN_CODE_ONLY,
+  createStandInDepartmentConnectorsServices,
+  createStandInMarketplaceApi,
+  type StandInMarketplaceOptions,
+} from '../../stand-ins/marketplace';
+import { StorybookProviders } from '../../stories/MockProviders';
 import { ExtensionGrants } from './ExtensionGrants';
 
 export default {
@@ -23,66 +44,51 @@ export default {
 } satisfies Meta<typeof ExtensionGrants>;
 
 type Story = StoryObj<typeof ExtensionGrants>;
+type Canvas = { canvasElement: HTMLElement };
 
-const POPUP_VIEWED = {
-  name: 'intent.session.open-popup',
-  scope: { kind: 'intent-sessions', sessions: 'viewed' },
-};
-const POPUP_ANY = {
-  name: 'intent.session.open-popup',
-  scope: { kind: 'intent-sessions', sessions: 'any' },
-};
-const SWITCH_VIEWED = {
-  name: 'intent.account.switch',
-  scope: { kind: 'intent-sessions', sessions: 'viewed' },
-};
-const OPEN_TASK = { name: 'intent.open-page', scope: { kind: 'named', id: 'task' } };
-const RUN_CODE = { name: 'packaged-code.execute', scope: { kind: 'packaged-code' } };
-const FIGMA = {
-  name: 'network.connect',
-  scope: { kind: 'network-endpoint', host: 'api.figma.com', port: 443 },
-};
+/** The Marketplace page's Extensions tab over the `acme-cost` catalog. */
+function marketplace(options: StandInMarketplaceOptions = {}) {
+  const vm = createMarketplacePageVM(
+    standInServices({
+      extensions: createStandInMarketplaceApi({
+        browse: ACME_COST_CATALOG,
+        requests: ACME_COST_REQUESTS,
+        ...options,
+      }),
+      connectors: createStandInDepartmentConnectorsServices(),
+    }),
+    { tab: 'extensions' },
+  );
+  return (
+    <StorybookProviders>
+      <MarketplacePageView vm={vm} />
+    </StorybookProviders>
+  );
+}
 
-/** A cost widget's UI plugin asking for three intent forms, and an MCP server. */
-const UI_PART: ExtensionPartGrant = {
-  partType: 'ui-plugin',
-  partId: 'cost-widget',
-  pluginId: 'acme-cost-widget',
-  requested: [RUN_CODE, POPUP_VIEWED, SWITCH_VIEWED, OPEN_TASK],
-  required: [RUN_CODE, POPUP_VIEWED],
-  approved: [],
-  effective: [],
-  missingRequired: [],
-};
-const MCP_PART: ExtensionPartGrant = {
-  partType: 'mcp-server',
-  partId: 'figma',
-  requested: [FIGMA],
-  required: [FIGMA],
-  approved: [],
-  effective: [],
-  missingRequired: [],
-};
-const PARTS: ExtensionPartGrant[] = [UI_PART, MCP_PART];
+/** Clicks the catalog's Install, which opens the screen over the install plan. */
+async function openInstall({ canvasElement }: Canvas) {
+  const canvas = within(canvasElement);
+  await userEvent.click(await canvas.findByRole('button', { name: 'Install acme-cost' }));
+  return canvas.findByTestId('extension-grants');
+}
 
-const noop = () => {};
+/** Clicks an installed Extension's Grants, which opens the screen over its grants. */
+async function openGrants({ canvasElement }: Canvas) {
+  const canvas = within(canvasElement);
+  await userEvent.click(await canvas.findByRole('button', { name: 'Grants of acme-cost' }));
+  return canvas.findByTestId('extension-grants');
+}
 
 /**
  * Install: every request starts approved; unticking one narrows the approval,
  * "Deny" approves nothing of a part, and Install sends the approvals.
  */
 export const InstallApproval: Story = {
-  render: () => (
-    <ExtensionGrants
-      mode="install"
-      extension="acme-cost"
-      version="1.4.0"
-      publisher="acme"
-      parts={PARTS}
-      onInstall={noop}
-      onCancel={noop}
-    />
-  ),
+  render: () => marketplace(),
+  play: async context => {
+    await expect(await openInstall(context)).toBeVisible();
+  },
 };
 
 /**
@@ -90,103 +96,73 @@ export const InstallApproval: Story = {
  * will not load (`grant-blocked`) before anything is installed.
  */
 export const InstallWithRequiredDenied: Story = {
-  render: () => (
-    <ExtensionGrants
-      mode="install"
-      extension="acme-cost"
-      version="1.4.0"
-      publisher="acme"
-      parts={PARTS}
-      initialDenied={[{ partType: 'ui-plugin', partId: 'cost-widget', access: POPUP_VIEWED }]}
-      onInstall={noop}
-      onCancel={noop}
-    />
-  ),
+  render: () => marketplace(),
+  play: async context => {
+    const screen = within(await openInstall(context));
+    await userEvent.click(
+      await screen.findByRole('checkbox', {
+        name: "Open a session's status-row popup — only the session its widget shows (ui-plugin:cost-widget)",
+      }),
+    );
+    await expect(
+      await screen.findByTestId('grants-will-block-ui-plugin:cost-widget'),
+    ).toBeVisible();
+  },
 };
 
-/** Installing: the request is in flight. */
+/** Installing: the approved install is in flight. */
 export const Installing: Story = {
-  render: () => (
-    <ExtensionGrants
-      mode="install"
-      extension="acme-cost"
-      version="1.4.0"
-      publisher="acme"
-      parts={PARTS}
-      busy
-      onInstall={noop}
-      onCancel={noop}
-    />
-  ),
+  render: () => marketplace({ install: 'pending' }),
+  play: async context => {
+    const screen = within(await openInstall(context));
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Install acme-cost with these approvals' }),
+    );
+    await expect(await screen.findByText('Installing…')).toBeVisible();
+  },
 };
 
 /**
- * Installed: the UI plugin's popup intent is approved for the viewed session
- * only; each approved grant can be revoked on its own, and a request not
- * approved can be approved.
+ * Installed: every request is approved; each approved grant can be revoked on
+ * its own, and a request not approved can be approved.
  */
 export const Installed: Story = {
-  render: () => (
-    <ExtensionGrants
-      mode="installed"
-      extension="acme-cost"
-      version="1.4.0"
-      publisher="acme"
-      parts={[
-        {
-          ...UI_PART,
-          approved: [RUN_CODE, POPUP_VIEWED, OPEN_TASK],
-          effective: [RUN_CODE, POPUP_VIEWED, OPEN_TASK],
-          state: 'granted',
-        },
-        { ...MCP_PART, approved: [FIGMA], effective: [FIGMA], state: 'granted' },
-      ]}
-      onSetApproval={noop}
-      onRevoke={noop}
-    />
-  ),
+  render: () => marketplace({ effectiveDefault: ['acme-cost'] }),
+  play: async context => {
+    await expect(await openGrants(context)).toBeVisible();
+  },
 };
 
 /**
- * Installed with a required grant revoked: the part is `grant-blocked` and
- * names what it is missing.
+ * Installed with a required grant missing: the UI plugin asks for its popup
+ * intent for any session and holds only the right to run its code, so it is
+ * `grant-blocked` and names what it is missing.
  */
 export const InstalledGrantBlocked: Story = {
-  render: () => (
-    <ExtensionGrants
-      mode="installed"
-      extension="acme-cost"
-      version="1.4.0"
-      publisher="acme"
-      parts={[
-        {
-          ...UI_PART,
-          requested: [RUN_CODE, POPUP_ANY],
-          required: [RUN_CODE, POPUP_ANY],
-          approved: [RUN_CODE],
-          effective: [RUN_CODE],
-          state: 'grant-blocked',
-          missingRequired: [POPUP_ANY],
-        },
-      ]}
-      onSetApproval={noop}
-      onRevoke={noop}
-    />
-  ),
+  render: () =>
+    marketplace({
+      effectiveDefault: ['acme-cost'],
+      requests: ACME_COST_ANY_SESSION_REQUESTS,
+      approved: ACME_COST_RUN_CODE_ONLY,
+    }),
+  play: async context => {
+    const screen = within(await openGrants(context));
+    await expect(await screen.findByTestId('grants-state-ui-plugin:cost-widget')).toHaveTextContent(
+      'grant-blocked',
+    );
+  },
 };
 
 /** A change was refused: the server's reason is shown above the parts. */
 export const ChangeRefused: Story = {
-  render: () => (
-    <ExtensionGrants
-      mode="installed"
-      extension="acme-cost"
-      version="1.4.0"
-      publisher="acme"
-      parts={[{ ...UI_PART, approved: [RUN_CODE], effective: [RUN_CODE], state: 'granted' }]}
-      error="installing an Extension or changing its grants needs the organization owner or operator role"
-      onSetApproval={noop}
-      onRevoke={noop}
-    />
-  ),
+  render: () => marketplace({ effectiveDefault: ['acme-cost'], grantChanges: 'refused' }),
+  play: async context => {
+    const screen = within(await openGrants(context));
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Revoke intent.open-page for ui-plugin:cost-widget',
+      }),
+    );
+    await expect(await screen.findByTestId('extension-grants-error')).toBeVisible();
+  },
 };

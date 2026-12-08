@@ -17,14 +17,29 @@
  * closes it. `dismissible={false}` (an operation in flight) ignores Escape,
  * the backdrop and disables the close button.
  *
+ * `animateSize`: the panel's height follows its content smoothly (a tree
+ * of details opening and closing, Design-System.md "Motion" → Size
+ * changes) and, once open, its top edge stays where it opened, so the row
+ * the user clicked does not move; it grows downward and moves up only when
+ * the viewport's bottom margin stops it (then the body scrolls).
+ *
  * The panel sets its own sans family, size and weight, so a dialog mounted
  * under a `font-mono` ancestor (the task page's composer) does not inherit
  * them.
  */
 
-import { Show, children, createUniqueId, onCleanup, onMount, type JSX } from 'solid-js';
+import {
+  Show,
+  children,
+  createSignal,
+  createUniqueId,
+  onCleanup,
+  onMount,
+  type JSX,
+} from 'solid-js';
 import { Portal } from 'solid-js/web';
 
+import { animateHeightChanges } from '../../lib/motion.js';
 import { barIconButtonClass } from '../task-details/bar-icon-button.js';
 
 /** The widths of POP-19: 448, 672, 896 and 1024 px (never wider than the viewport less 32 px). */
@@ -93,6 +108,13 @@ export interface ModalProps {
   closeTestId?: string;
   /** Extension attributes on the panel (data-*). */
   panelAttrs?: Record<string, string | undefined>;
+  /**
+   * The panel's height animates as its content changes and its top edge
+   * stays where the dialog opened (it grows downward). The children are
+   * wrapped in one block inside the body, so `bodyClass` is the body's
+   * padding; lay the children out in a child of their own.
+   */
+  animateSize?: boolean;
 }
 
 export function Modal(props: ModalProps): JSX.Element {
@@ -100,6 +122,11 @@ export function Modal(props: ModalProps): JSX.Element {
   const me = Symbol('modal');
   const dismissible = () => props.dismissible !== false;
   let panel: HTMLDivElement | undefined;
+  let body: HTMLDivElement | undefined;
+  let content: HTMLDivElement | undefined;
+  let topSpacer: HTMLDivElement | undefined;
+  /** With `animateSize`, the panel's top once open (px below the backdrop's padding). */
+  const [pinnedTop, setPinnedTop] = createSignal<number | undefined>();
   // Each slot resolved once: reading a JSX prop twice would build it twice.
   const headerStart = children(() => props.headerStart);
   const subtitle = children(() => props.subtitle);
@@ -124,6 +151,15 @@ export function Modal(props: ModalProps): JSX.Element {
     queueMicrotask(() => {
       if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
     });
+    if (props.animateSize && panel && content) {
+      // Opened centred; from the first frame on, the top stays where it is
+      // on screen (re-pinned after each change, as the bottom margin may
+      // have pushed it up).
+      const pin = () => setPinnedTop(topSpacer?.getBoundingClientRect().height);
+      onCleanup(animateHeightChanges(panel, content, { clip: body, holdEdge: pin }));
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(pin);
+      else pin();
+    }
   });
   onCleanup(() => {
     const index = openModals.indexOf(me);
@@ -146,7 +182,9 @@ export function Modal(props: ModalProps): JSX.Element {
   return (
     <Portal>
       <div
-        class="modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
+        class={`modal-backdrop fixed inset-0 z-[60] flex p-4 ${
+          props.animateSize ? 'flex-col items-center' : 'items-center justify-center'
+        }`}
         data-testid={props.backdropTestId}
         onClick={event => {
           // A click inside a modal is not a click on what lies beneath it (the
@@ -156,6 +194,16 @@ export function Modal(props: ModalProps): JSX.Element {
           if (dismissible()) props.onClose();
         }}
       >
+        <Show when={props.animateSize}>
+          {/* Above the panel: half the free space while it opens, then its
+              top, shrinking only when the panel would pass the bottom. */}
+          <div
+            ref={topSpacer}
+            class="min-h-0"
+            style={{ flex: pinnedTop() === undefined ? '1 1 0' : `0 1 ${pinnedTop()}px` }}
+            aria-hidden="true"
+          />
+        </Show>
         <div
           ref={el => {
             panel = el;
@@ -166,7 +214,7 @@ export function Modal(props: ModalProps): JSX.Element {
           aria-labelledby={props.ariaLabel ? undefined : titleId}
           aria-label={props.ariaLabel}
           tabindex="-1"
-          class={`popup-surface flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl text-left font-manrope text-sm font-normal text-primary outline-none ${WIDTH[props.size ?? 'md']} ${props.class ?? ''}`}
+          class={`popup-surface flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl text-left font-manrope text-sm font-normal text-primary outline-none ${props.animateSize ? 'shrink-0' : ''} ${WIDTH[props.size ?? 'md']} ${props.class ?? ''}`}
           data-testid={props.testId}
           onKeyDown={props.onKeyDown}
           {...props.panelAttrs}
@@ -212,8 +260,10 @@ export function Modal(props: ModalProps): JSX.Element {
               </svg>
             </button>
           </header>
-          <div class={`popup-scroll flex-1 ${props.bodyClass ?? 'px-5 py-4'}`}>
-            {props.children}
+          <div ref={body} class={`popup-scroll flex-1 ${props.bodyClass ?? 'px-5 py-4'}`}>
+            <Show when={props.animateSize} fallback={props.children}>
+              <div ref={content}>{props.children}</div>
+            </Show>
           </div>
           <Show when={footer() || footerStart()}>
             <footer class="flex flex-none items-center justify-end gap-2 border-t border-bdr px-5 py-3">
@@ -224,6 +274,9 @@ export function Modal(props: ModalProps): JSX.Element {
             </footer>
           </Show>
         </div>
+        <Show when={props.animateSize}>
+          <div class="min-h-0 flex-[1_1_0]" aria-hidden="true" />
+        </Show>
         {props.after}
       </div>
     </Portal>

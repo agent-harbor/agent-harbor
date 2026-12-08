@@ -1,0 +1,51 @@
+#+TITLE: In PostgreSQL mode the GitHub-Channel stores query tables PostgreSQL does not have
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-04
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ 004a92ac856
+  :area: crates/ah-rest-server/src/dependencies.rs, ah-bot-manager
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M4, a prerequisite of the cutover)
+  :found_by: hub-ha-nixos (FHA-M5 schema survey)
+  :END:
+
+* Observed
+
+  =chat_project_bindings= and =chat_webhook_deliveries= exist only in the
+  SQLite migrations. The PostgreSQL genesis doesn't create them. The server
+  builds both stores on its main database with no backend guard
+  (=crates/ah-rest-server/src/dependencies.rs:5789-5792=:
+  =ChatProjectBindingStore::new(db)=, =ChatWebhookDeliveryStore::new(db)=).
+  So a single-owner hub on PostgreSQL (=AH_HUB_POSTGRES_URL=) fails every
+  GitHub-Channel project binding and webhook de-duplication query.
+
+  A deployment that cuts over from SQLite would also lose these rows: the copy
+  tool (FHA-M5) has nowhere to put them, and refuses while they are non-empty.
+
+* Expected
+
+  Both tables exist in the PostgreSQL migrations with the same columns (plus
+  =org_id= where the hosted schema requires it). Both stores work on either
+  backend, and a test runs them on PostgreSQL.
+
+* Plan
+
+  FHA-M4 of [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], under FHA-AREQ3 (every table a PostgreSQL hub
+  uses lives in PostgreSQL). GitHub-Channel has no live owner, so agent-upgrades and
+  main-manager gave the work to the hub-HA campaign on 2026-12-01. The
+  executor is =hub-ha-legacy=, after FHA-M2. The work is the PostgreSQL
+  migration and the store paths, test-first, with the feature's tests run on
+  both backends. The copy tool gets the tables' delta rules once they exist.
+  This issue is closed with the landing sha.
+
+* Resolution 2026-12-04
+
+  Landed on agents as 5dc5de09e578 (=fha-m4-pg-tables=, 603dcb33c1, by
+  =hub-ha-legacy=). Migration =20261204000100_github_channel_postgres_stores=
+  creates both tables on PostgreSQL with the SQLite columns, and the two
+  stores run on either backend; =github_channel_stores_on_both_backends=
+  runs them on both. A hosted plane does not serve the two tables
+  (=hosted_github_channel_tables_are_unserved=). The copy tool's rules for
+  them are added by whichever of FHA-M5 and this change landed second.

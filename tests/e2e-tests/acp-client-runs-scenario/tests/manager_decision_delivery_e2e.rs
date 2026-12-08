@@ -177,6 +177,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -239,6 +240,7 @@ async fn e2e_manager_decision_delivered_live_and_dormant() {
         let fstore = FeedbackRequestStore::new(db.pool(), &tenant);
         fstore
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: dormant_id.clone(),
                 feedback_type: FeedbackType::Question,
                 // The scenario matches this marker in the assembled prompt.

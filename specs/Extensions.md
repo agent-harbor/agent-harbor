@@ -229,6 +229,21 @@ skills = true
   registered only while the Extension's enablement comes from configured-tier
   layers alone; an Extension a checkout's own configuration enables contributes
   no materializer.
+- **`[[commands]]`, `[[instructions]]`, `[[subagents]]` and `[[hooks]]`**
+  carry [Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)
+  items: a slash command, a scoped instruction rule, a custom subagent and a
+  lifecycle hook. Each entry has the fields of the configuration key it
+  mirrors (`agent-config.commands.<name>`, `agent-config.rules.<name>`,
+  `agent-config.subagents.<name>`, `[[agent-config.hooks]]`), spelled
+  `snake_case`, plus its `name` (a hook's `id`); a template or prompt may come
+  from an Extension-relative file (`prompt_file`, `file`). The same validation
+  as the configuration's applies (name syntax, the template grammar, neutral
+  tool names, hook matchers). They derive `affects_sessions = true`. A
+  `[[hooks]]` entry, and a `[[commands]]` entry whose template may run a shell
+  command (`!{…}` inline, or a `prompt_file` the manifest check cannot read),
+  are code-bearing and derive the `privileged` warning. The configuration's
+  item of the same name shadows an Extension's, and the launch report names
+  the Extension.
 - **`[[options]]`** is the typed options schema (below); values
   interpolate into any piece via `${options.<key>}`.
 - **`superseded_by`** is an optional author-side deprecation pointer to a
@@ -244,10 +259,11 @@ An Extension's configuration keys are `extensions.<name>.*`, in the same table
 as the `[extensions]` section's own keys. The section's keys are therefore
 **reserved names** that no Extension may take:
 
-| Reserved name | The section key it would collide with                                                 |
-| ------------- | ------------------------------------------------------------------------------------- |
-| `default`     | `extensions.default`, the default-set list                                            |
-| `trust`       | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`) |
+| Reserved name  | The section key it would collide with                                                                                                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `default`      | `extensions.default`, the default-set list                                                                                                                                                                          |
+| `trust`        | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`)                                                                                                                               |
+| `agent-config` | the implicit Extension the `[agent-config]` configuration section becomes at launch ([Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)) |
 
 A name must also be one key segment, so it may not contain `.`. The manifest
 validator refuses a reserved or dotted `name` wherever a manifest is
@@ -631,6 +647,13 @@ Constructing an authority does not authenticate an approver or verify a signed
 manifest. Typed part adapters, trusted configuration writes, persisted approval
 provenance, launch projection, and broker enforcement remain EX18 integration
 work; the compatibility `privileged` flag is not an input to this resolver.
+
+A gated executor (a connector that ships route, command or tool maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors))
+requests, besides the names above, `gate.operations`, whose scope is the
+canonical set of operations, tiers and capabilities its maps reach, so that a
+route moved to a more permissive tier changes the envelope that update
+authorization compares. _(Approved 2026-12-01 by ZK (drop-in package).)_
 
 ### Per-plugin update authorization
 
@@ -1202,12 +1225,12 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
-| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
-| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex                            |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | -------------------------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | `.cursor/skills/…` | (unverified)              | `.agents/skills/<name>/SKILL.md` |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml`                    |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —                                |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain                     |
 
 **Claude Code's MCP servers are not written into the workspace.** A local or
 REST launch of Claude Code delivers an Extension's MCP servers through the
@@ -1223,10 +1246,40 @@ this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
 chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
 native MCP file only for `McpDelivery::NativeFile`.
 
+Beyond the four columns above (facets re-checked against the configuration
+survey of 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`, in
+Shared Agent Configuration milestone SAC-M0): Gemini CLI, Copilot CLI and Amp
+take skills at `.agents/skills/<name>/SKILL.md`, the location each of them
+reads at both the project and the user scope, so the same path is right for a
+workspace root and for a delivery home. Gemini CLI's MCP servers reach it
+through its launcher's `settings.json` `mcpServers`, Amp's through
+`amp --mcp-config` and Muse's through `muse -c mcpServers.<name>=…`. Goose,
+Muse, OpenCode, Qwen Code, Grok Build, ZCode, MiniMax Code and Antigravity can
+host skills, but Agent Harbor writes none for them yet, so their skill facet is
+_unverified_, as are the MCP facets of Copilot CLI (its launch flag is not in
+the current command reference), OpenCode, Qwen Code, Grok Build, ZCode and
+MiniMax Code. The authoritative records of skills and MCP servers are the
+`skills` and `mcp-servers` entries of the
+[Agent Capability Model's configuration facet](Agent-Capability-Model.md#configuration-facet)
+(`crates/ah-scenario-format/src/agent_question/config_facet_records.rs`),
+pinned to the survey by the test `sac_m0_capability_facets_match_survey`;
+the plugin facet stays in `AgentSoftware::extra_translation_capability` in
+`crates/ah-domain-types`.
+
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
-(`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
-that cannot host a piece yields an honest _unsupported_ result, surfaced
-to the user, never a silent no-op.
+(`extension_piece_support`: the configuration facet for skills and MCP
+servers, read at the version in `extra_translation_capability`, and the
+plugin facet) to decide feasibility; an agent that cannot host a piece yields
+an honest _unsupported_ result, surfaced to the user, never a silent no-op.
+
+The Shared Agent Configuration pieces (`[[commands]]`, `[[instructions]]`,
+`[[subagents]]`, `[[hooks]]`) are translated with the implicit `agent-config`
+Extension by `ah_agents::agent_config`, one module per concept, under the
+delivery rules and capability facets of
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go);
+each launch reports them in its launch report. Commands have emitters
+([Commands.md](Shared-Agent-Configuration/Commands.md)); the other three are
+reported `unsupported` until their milestones add them.
 
 ## Site packs (SITE-AREQ1–SITE-AREQ6)
 
@@ -2168,6 +2221,17 @@ domain-fronting, a shared-CDN edge IP reused by an unintended origin (the
 shared-IP class), or a guest that does its own **DoH/DoT** resolution can still
 reach an origin the allowlist did not intend. Tier 3 (SNI inspection in the
 netns) closes that gap and is the ultimate hardening step.
+
+For the hosts of a gated executor (a connector that ships route maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)),
+the resolver answers with the netns loopback address (and an empty answer for
+`AAAA` and `HTTPS` records), and an in-netns relay, which reads only the TLS
+server name, carries the connection to the session's broker. That path is the
+SNI-aware tier-3 hop for those hosts alone, and it applies to a session that has
+a gate listener (not a `third_party_no_store` session); for those hosts the
+broker does terminate TLS, so "no TLS MITM is required" above holds for every
+other host. The allowed-IP set gains no address for them. _(Agent-proposed within the operator's
+ruling of 2026-12-01 (DI2), approved with the drop-in package.)_
 
 ## Cross-References
 

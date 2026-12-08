@@ -823,6 +823,6 @@ synthetic-load probe is rerun, and the M33 + M37 statuses move from
 - `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org` — campaign-level context (M33–M37).
 - `agent-harbor/nix/vm-recipes/ah-test-guest/README.md` — the M34 guest image, including its update procedure when AH flake inputs change.
 - `.config/nextest.toml` — the empirical scheduling table this document codifies.
-- `scripts/run-test-suite.sh` — the canonical workspace wrapper (cgroup limit + worktree-isolated tmux socket).
+- `scripts/run-test-suite.sh` — the canonical workspace wrapper (one RunQuota `jobserver` lease for the run, whose grant sets the nextest and libtest thread counts and whose `AH_TEST_MEMORY_LIMIT` is a memory reservation, not a cap; worktree-isolated tmux socket).
 - `scripts/check-test-resource-guard.sh` — the `nextest` setup-script that enforces the wrapper-only invocation contract.
 - [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ3 — the shared Linux test host `nixos-ci-bare-001` (62 GiB) and how a cargo build or test runs on it: the repository's dev shell at normal parallelism (the shared `flock` and the cap of 4 apply to `nixos-ci-bare-004` only).

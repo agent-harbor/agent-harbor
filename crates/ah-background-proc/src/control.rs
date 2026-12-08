@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The **recorder control endpoint**: how `ah agent pty-snapshot|send-keys|
-//! kill|list-background`, running in an `ah` process of their own, reach the
+//! kill|list-background|ask-user` (and the REST service's hand-back), running in an `ah` process of their own, reach the
 //! [`BackgroundProcessManager`](crate::BackgroundProcessManager) that owns a
 //! session's taken-over commands.
 //!
@@ -77,6 +77,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::handover::{HandoverItem, HandoverRefusal};
 use crate::keys::KeySequence;
 
 /// The wire version. A client and a recorder of different versions refuse
@@ -96,10 +97,10 @@ pub const CLIENT_DEADLINE: Duration = Duration::from_secs(20);
 /// The most connections the endpoint holds at once.
 pub const MAX_CONNECTIONS: usize = 16;
 
-/// How long the accept loop waits on the socket before re-reading its stop
-/// flag — so dropping the endpoint is noticed promptly without the loop
-/// spinning while nothing connects.
-const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 250;
+/// The accept loop's `poll` timeout: none. It sleeps until a client connects
+/// or the endpoint is dropped, which closes the wake descriptor it also
+/// watches. An idle recorder's accept thread is therefore never scheduled.
+const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = -1;
 
 /// How long the accept loop waits after an error that says this process is
 /// out of a resource (descriptors, memory), rather than spinning on it.
@@ -133,6 +134,25 @@ pub enum ControlOp {
     },
     /// Terminate one of them and its tree (`ah agent kill`).
     Kill {
+        /// The command id, or a unique prefix of it.
+        id: String,
+    },
+    /// Hand one of them to a person (`ah agent ask-user`): it becomes an
+    /// `interactive_command` inbox item and its auto-termination deadline is
+    /// suspended. Answered at once with the item
+    /// ([`ControlAnswer::HandedToPerson`]); nothing waits for the person.
+    AskUser {
+        /// The command id, or a unique prefix of it.
+        id: String,
+        /// Why a person is needed (`--reason`); absent for the default, the
+        /// command's last output line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Hand one of them back from the person to the agent ("Hand back to
+    /// the agent" on the inbox card): its deadline runs again, from the full
+    /// timeout.
+    HandBack {
         /// The command id, or a unique prefix of it.
         id: String,
     },
@@ -177,7 +197,12 @@ impl ControlOp {
     #[must_use]
     pub fn steers(&self) -> bool {
         match self {
-            ControlOp::SendKeys { .. } | ControlOp::Kill { .. } => true,
+            // Handing a command over or back changes who may drive it and
+            // whether it is ever auto-terminated: steering, not reading.
+            ControlOp::SendKeys { .. }
+            | ControlOp::Kill { .. }
+            | ControlOp::AskUser { .. }
+            | ControlOp::HandBack { .. } => true,
             ControlOp::ListBackground {} | ControlOp::PtySnapshot { .. } => false,
         }
     }
@@ -190,6 +215,8 @@ impl ControlOp {
             ControlOp::PtySnapshot { .. } => "pty-snapshot",
             ControlOp::SendKeys { .. } => "send-keys",
             ControlOp::Kill { .. } => "kill",
+            ControlOp::AskUser { .. } => "ask-user",
+            ControlOp::HandBack { .. } => "hand-back",
         }
     }
 }
@@ -215,6 +242,13 @@ pub struct BackgroundEntry {
     pub auto_terminate_in_secs: u64,
     /// Its status, as the manager tracks it.
     pub status: String,
+    /// When it was handed to a person (`ask-user`), in milliseconds since the
+    /// Unix epoch ([`HandoverItem::handed_over_at_ms`]), while it is with
+    /// them; its deadline is then suspended and `auto_terminate_in_secs` is
+    /// the full timeout it gets back when handed back. Absent while it is the
+    /// agent's. No inbox item id: the inbox assigns that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_person_since_ms: Option<u64>,
 }
 
 /// What an operation produced.
@@ -251,6 +285,35 @@ pub enum ControlAnswer {
         /// Pids still alive after the termination sequence (empty on
         /// success); reported rather than hidden.
         survivors: Vec<u32>,
+    },
+    /// A process was handed to a person (`ask-user`).
+    HandedToPerson {
+        /// The id resolved from the request's.
+        id: String,
+        /// The hand-over (session, command and millisecond) and everything
+        /// the inbox item shows.
+        item: HandoverItem,
+    },
+    /// A process was handed back to the agent (`hand-back`).
+    HandedBack {
+        /// The id resolved from the request's.
+        id: String,
+        /// The session the command belongs to.
+        session_id: String,
+        /// When the hand-over that ended was made
+        /// ([`HandoverItem::handed_over_at_ms`]).
+        handed_over_at_ms: u64,
+        /// The restarted deadline: seconds until it is auto-terminated
+        /// without interaction.
+        auto_terminate_in_secs: u64,
+    },
+    /// `ask-user` or `hand-back` was refused, with a code for each reason so
+    /// the CLI can give each its own exit status.
+    HandoverRefused {
+        /// Why, as a code.
+        refusal: HandoverRefusal,
+        /// Why, for a human.
+        message: String,
     },
     /// The operation was refused. The message is for a human (and for the
     /// agent reading the command's output), never a reason to retry.
@@ -406,6 +469,8 @@ pub fn sessions() -> Vec<(String, PathBuf)> {
 pub struct ControlEndpoint {
     path: PathBuf,
     stopping: Arc<AtomicBool>,
+    /// Dropping this wakes the accept loop out of its wait.
+    wake: Option<UnixStream>,
     accept: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -468,12 +533,15 @@ impl ControlEndpoint {
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
         let stopping = Arc::new(AtomicBool::new(false));
+        // The accept loop waits on the listener and on `wake_rx`. Dropping
+        // `wake_tx` (see `Drop`) hangs `wake_rx` up, which ends the wait.
+        let (wake_tx, wake_rx) = UnixStream::pair()?;
         let accept = {
             let stopping = Arc::clone(&stopping);
             let handler = Arc::clone(&handler);
             std::thread::Builder::new()
                 .name("ah-background-control".into())
-                .spawn(move || serve(&listener, &stopping, &handler))?
+                .spawn(move || serve(&listener, &wake_rx, &stopping, &handler))?
         };
         tracing::info!(
             component = "ah-background-proc",
@@ -486,6 +554,7 @@ impl ControlEndpoint {
         Ok(Self {
             path,
             stopping,
+            wake: Some(wake_tx),
             accept: Some(accept),
         })
     }
@@ -500,8 +569,9 @@ impl ControlEndpoint {
 impl Drop for ControlEndpoint {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
-        // The accept loop polls the flag between accepts; removing the socket
-        // makes a late client fail fast rather than hang.
+        // Closing the wake descriptor wakes the accept loop out of its wait;
+        // removing the socket makes a late client fail fast rather than hang.
+        self.wake = None;
         let _ = std::fs::remove_file(&self.path);
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
@@ -560,7 +630,12 @@ fn injected_accept_error() -> Option<std::io::Error> {
 }
 
 /// Accept and answer connections until the endpoint is dropped.
-fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn BackgroundControl>) {
+fn serve(
+    listener: &UnixListener,
+    wake: &UnixStream,
+    stopping: &AtomicBool,
+    handler: &Arc<dyn BackgroundControl>,
+) {
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stopping.load(Ordering::SeqCst) {
         let accepted = match injected_accept_error() {
@@ -596,16 +671,24 @@ fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn Backg
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                // Wait on the socket rather than spinning: an idle recorder
-                // wakes this thread only when a client connects, and the
-                // timeout is only how long `Drop` waits to be noticed.
-                let mut poll = libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: one live pollfd, owned by this thread's listener.
-                unsafe { libc::poll(&mut poll, 1, ACCEPT_POLL_TIMEOUT_MS) };
+                // Wait on the socket and the wake descriptor rather than
+                // spinning: an idle recorder wakes this thread only when a
+                // client connects or the endpoint is dropped.
+                let mut polls = [
+                    libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: two live pollfds, owned by this thread's listener
+                // and wake stream.
+                unsafe { libc::poll(polls.as_mut_ptr(), 2, ACCEPT_POLL_TIMEOUT_MS) };
             }
             Err(error) => {
                 // An accept error must never end the endpoint silently: the
@@ -888,6 +971,16 @@ mod tests {
                     id,
                     survivors: Vec::new(),
                 },
+                ControlOp::AskUser { id, .. } => ControlAnswer::HandoverRefused {
+                    refusal: HandoverRefusal::NoTerminal,
+                    message: format!("{id} has no terminal"),
+                },
+                ControlOp::HandBack { id } => ControlAnswer::HandedBack {
+                    id,
+                    session_id: "ses".to_string(),
+                    handed_over_at_ms: 1,
+                    auto_terminate_in_secs: 300,
+                },
             }
         }
     }
@@ -953,11 +1046,15 @@ mod tests {
             ControlOp::Kill {
                 id: "cmd-abc".to_string(),
             },
+            ControlOp::AskUser {
+                id: "cmd-abc".to_string(),
+                reason: None,
+            },
+            ControlOp::HandBack {
+                id: "cmd-abc".to_string(),
+            },
         ] {
-            let name = match steering {
-                ControlOp::SendKeys { .. } => "send-keys",
-                _ => "kill",
-            };
+            let name = steering.name();
             match from_a_sandbox(steering) {
                 ControlAnswer::Refused { message } => {
                     assert!(
@@ -1087,6 +1184,13 @@ mod tests {
             ControlOp::Kill {
                 id: "cmd-abc".to_string(),
             },
+            ControlOp::AskUser {
+                id: "cmd-abc".to_string(),
+                reason: Some("npm asks for the package name".to_string()),
+            },
+            ControlOp::HandBack {
+                id: "cmd-abc".to_string(),
+            },
         ]
         .into_iter()
         .map(|op| request(&socket, op).expect("the recorder answers"))
@@ -1105,9 +1209,31 @@ mod tests {
             Some(ControlAnswer::KeysSent { bytes, .. }) if *bytes == keys.to_bytes().len()
         ));
         assert!(matches!(answers.get(3), Some(ControlAnswer::Killed { .. })));
+        assert!(matches!(
+            answers.get(4),
+            Some(ControlAnswer::HandoverRefused {
+                refusal: HandoverRefusal::NoTerminal,
+                ..
+            })
+        ));
+        assert!(matches!(
+            answers.get(5),
+            Some(ControlAnswer::HandedBack {
+                auto_terminate_in_secs: 300,
+                ..
+            })
+        ));
 
         let seen = handler.seen.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-        assert_eq!(seen.len(), 4, "every request reached the handler");
+        assert_eq!(seen.len(), 6, "every request reached the handler");
+        assert_eq!(
+            seen.get(4),
+            Some(&ControlOp::AskUser {
+                id: "cmd-abc".to_string(),
+                reason: Some("npm asks for the package name".to_string()),
+            }),
+            "the reason crosses the wire unchanged"
+        );
         assert_eq!(
             seen.get(2),
             Some(&ControlOp::SendKeys {
@@ -1128,6 +1254,8 @@ mod tests {
             // A key inside it.
             r#"{"version":1,"op":{"kind":"kill","id":"cmd-a","pid":4242}}"#,
             r#"{"version":1,"op":{"kind":"list_background","database":"/tmp/x.sqlite"}}"#,
+            r#"{"version":1,"op":{"kind":"ask_user","id":"cmd-a","session_id":"ses_other"}}"#,
+            r#"{"version":1,"op":{"kind":"hand_back","id":"cmd-a","timeout":0}}"#,
         ] {
             let parsed: Result<ControlRequest, _> = serde_json::from_str(line);
             assert!(
@@ -1142,6 +1270,22 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ControlRequest>(&wire).expect("round trip"),
             request
+        );
+
+        // `ask_user` without a reason leaves the key out, and a recorder
+        // reads its absence as the default reason.
+        let ask = ControlRequest::new(ControlOp::AskUser {
+            id: "cmd-a".to_string(),
+            reason: None,
+        });
+        let wire = serde_json::to_string(&ask).expect("serialize");
+        assert_eq!(
+            wire,
+            r#"{"version":1,"op":{"kind":"ask_user","id":"cmd-a"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlRequest>(&wire).expect("round trip"),
+            ask
         );
     }
 

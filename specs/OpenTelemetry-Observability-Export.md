@@ -372,7 +372,7 @@ The recorder (`ah agent record`) emits three span kinds through its session's
   (or an unknown deliverer) after a park closes the turn at the park and opens the
   next one. The last turn ends at session end (at its park, if parked). A prevented
   halt counted during a turn adds an `ah.anti_halting.recovery_confirmed` event with
-  `ah.recovery.source`.
+  `ah.prevented_halts.leaf` and `ah.recovery.source`.
 - **`ah.command_exec`**: one of the agent's commands — a command-string shell the
   agent starts, as the Anti-Halting Monitor defines a command and the shim
   snapshot trigger selects it (`specs/AHR-Event-Fusion.md` § "How the shim
@@ -453,16 +453,16 @@ when the recording ends, on every exit path.
 `crates/ah-analytics` and `crates/llm-api-proxy` export the following OTel metrics
 over OTLP (and optional Prometheus `/metrics` scrape on the daemon/server):
 
-| Metric Name                        | Instrument  | Unit         | Attributes                                                                                                                                                                             |
-| ---------------------------------- | ----------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gen_ai.client.token.usage`        | `Histogram` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`), `ah.role`, `ah.campaign_id` |
-| `gen_ai.client.operation.duration` | `Histogram` | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                                             |
-| `ah.llm.cost.usd`                  | `Counter`   | `USD`        | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                                                     |
-| `ah.prevented_halts.count`         | `Counter`   | `{recovery}` | `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role`                                 |
-| `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                   |
-| `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                          |
-| `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                   |
-| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`)                                                                                    |
+| Metric Name                        | Instrument  | Unit         | Attributes                                                                                                                                                                                                                |
+| ---------------------------------- | ----------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gen_ai.client.token.usage`        | `Histogram` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`), `ah.role`, `ah.campaign_id`                                    |
+| `gen_ai.client.operation.duration` | `Histogram` | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                                                                                |
+| `ah.llm.cost.usd`                  | `Counter`   | `USD`        | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                                                                                        |
+| `ah.prevented_halts.count`         | `Counter`   | `{recovery}` | `ah.prevented_halts.leaf` (the leaf key), `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `proxy_overload_resume`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role` |
+| `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                                                      |
+| `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                                                             |
+| `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                                                      |
+| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`, `rejected`)                                                                                                           |
 
 How the metrics are derived (`crates/ah-analytics/src/otel.rs`,
 `SessionMetricsBridge`, behind the crate's optional `otel` feature — which the
@@ -482,10 +482,18 @@ records):
 - `ah.prevented_halts.count` counts the episodes `PreventedHaltsDerivation` counts —
   each dedup key of the [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)
   Counted-Events table once, through the same `first_sighting` rule the Analytics
-  store uses — with `ah.recovery.source` mapped from the derivation's source kind
-  (`proxy_rotation` → `proxy_credential_rotation`, `proxy_rate_limit` →
-  `proxy_rate_limit_absorb`, `anti_halting` → `anti_halting_resume`,
-  `dispatcher_restart`, `manager_resume` → `manager_reply`) and `ah.role` when known.
+  store uses — in the leaf the store counts it in: `ah.prevented_halts.leaf` is the
+  leaf key of [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md) § "Leaf
+  counters and their names" (`proxy.rate_limit`, `stall.deadlock`, …), the same key
+  the store's `PreventedHalt` counter is keyed by. `ah.recovery.source` stays beside
+  it as the leaf's coarse source, so a dashboard grouping by source keeps working:
+  `proxy.rotation` → `proxy_credential_rotation`; `proxy.rate_limit` and
+  `proxy.overload` → `proxy_rate_limit_absorb`; `proxy.overload_resume` →
+  `proxy_overload_resume` (once that leaf is counted); `loop.dispatcher_restart` →
+  `dispatcher_restart`; `manager.answer` and `manager.continue` → `manager_reply`;
+  every `stall.*` leaf and `safety.prompt` → `anti_halting_resume`
+  (`recovery_source` in `crates/ah-analytics/src/prevented_halts.rs`). `ah.role` is
+  added when known.
   The same count is the session span's `ah.anti_halting.recoveries`.
 - `gen_ai.client.token.usage` records each `LlmRequest`'s tokens per type from the
   dialect-independent split the token derivation stores
@@ -838,13 +846,23 @@ session's secret shield as the telemetry scanner and flushes the exporter, bound
 when the agent exits. A table that fails validation or names an unset variable is
 logged and the proxy runs without export, because telemetry must never stop an
 agent's traffic. The table reaches the proxies by environment inheritance from
-the process that resolved it (see "Exporter Lifecycle").
+the process that resolved it (see "Exporter Lifecycle"). A proxy inside a local
+sandbox gets the table with its session's relay and sends its spans through the
+session listener instead of to the table's endpoint (see "Exporter Lifecycle",
+"Telemetry from inside a sandbox").
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 ### Exporter Lifecycle
 
 Every process that exports runs its own `ExportPipeline` and flushes it, bounded,
-when it ends: no process forwards another's spans, so no new channel or service
-exists between them.
+when it ends. No process forwards another's spans, with one exception: a process
+inside a session's local sandbox exports through the daemon's session listener,
+and the daemon forwards what it receives to the session's collector (below,
+"Telemetry from inside a sandbox"). That is the only channel between exporting
+processes.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 - **Which table a process uses** (`ah_otel::launch::effective_table`): an inherited
   `AH_TELEMETRY_OTEL` wins; otherwise the process's own layered configuration.
@@ -899,8 +917,9 @@ exists between them.
     session's organization, team (its configuration scope), campaign (the root of
     the spawn DAG, which is also the campaign key of the trace), parent session,
     role (the `sdk.role` / `role` task label) and sandbox type (the host's local
-    sandbox — `linux-sandbox`, `macos-seatbelt`, `windows-sandbox` — when the
-    session asked for one, else `unrestricted`). No milestone: the executor does
+    sandbox — `linux-sandbox`, `macos-seatbelt`, `windows-sandbox` — unless the
+    session's task asked for none, `sandbox.profile = "disabled"`, which is
+    `unrestricted`). No milestone: the executor does
     not know one;
   - `AH_TELEMETRY_OTEL`, when the session's own configuration — its organization's
     and team's database layers over the file layers of its workspace
@@ -963,7 +982,108 @@ exists between them.
   from a shell has no launcher attributes, so its recorder exports only what it
   knows itself (tracked by [2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org](../issues/2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org)).
 - **Proxies**: install from `AH_TELEMETRY_OTEL` as above (component
-  `llm-api-proxy`).
+  `llm-api-proxy`). A proxy inside a local sandbox exports through the relay
+  (next item).
+
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
+- **Telemetry from inside a sandbox** (`ah_otel::relay`,
+  `crates/ah-rest-server/src/handlers/telemetry_ingest.rs`). The
+  request-capture wrapper of a sandboxed session runs inside the sandbox
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md) § "LLM spans from inside the
+  sandbox"), and the configured collector is not one of the session's necessary
+  services: its port is never opened to the sandbox, on the host's loopback or
+  elsewhere ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  §7, "Necessary services"). Telemetry from inside leaves only through the daemon's
+  token-only session listener, authenticated as the session, and the daemon exports
+  it:
+  - _Delivery._ For a launch whose sandbox reaches the session listener,
+    `ah agent start` sets `AH_TELEMETRY_RELAY` to the listener's ingest base,
+    `<listener>/api/v1/telemetry/otel/ingest` as the sandbox reaches it, and
+    carries the session's `AH_TELEMETRY_OTEL`, `AH_TRACEPARENT` and
+    `AH_TRACESTATE` across the sandbox's environment allowlist with it. None
+    holds a secret, and the vendor credentials still stop outside. A launch whose
+    sandbox reaches no session listener carries none of them: nothing inside
+    can reach a collector, so nothing inside exports.
+  - _The exporting side._ A process whose environment names a relay installs its
+    exporter from its table as usual. Only the transport changes: OTLP/HTTP with
+    binary protobuf bodies to `<relay>/v1/traces` and `<relay>/v1/metrics`, with
+    the single header `authorization: AhSessionToken <AH_SESSION_TOKEN>`. The
+    table's endpoint, protocol and credential references are not used. A relay
+    without a session token is refused like a table naming an unset variable
+    (`SettingsError::MissingEnv`), so the process exports nothing rather than
+    export unauthenticated. Service name, environment, vendor preset (and so its
+    attribute aliases), content policy, shield and queue tuning are the table's
+    and the process's as before.
+  - _Authentication._ The ingest takes the session's capability token and nothing
+    else, as the session's ledger routes do. A call without it, or with an SDK
+    token, which names no single session, is refused `401` on the session listener
+    and on the main port. An ended session's token is still accepted, so a
+    wrapper's last flush as its session ends is not lost. Served by a single-user
+    daemon only.
+  - _The forwarding side._ The body is decoded as the OTLP message of its signal
+    (another media type is `415`, a body that does not decode `400`, a body over
+    16 MiB `413`) and exported to the token's session's **own** collector: the
+    session's `[telemetry.otel]` table resolved as for the campaign span (its
+    organization and team database layers over its workspace files, export
+    settings from trusted layers only), through an exporter the daemon keeps per
+    distinct table (status component `ah-server`). It is never exported with the
+    daemon's host table or to a destination the request names. On the way the
+    daemon:
+    - re-applies the session table's content policy, which removes every content
+      attribute and event the table does not request, and every content attribute
+      of a metric point whatever the policy;
+    - runs the recorder's telemetry shield over every string, including the
+      resource's and each instrumentation scope's name, version and attributes,
+      and removes every attribute holding bytes, which the shield cannot scan;
+    - stamps every span `ah.session_id` = the token's session, replacing any value
+      the sender set, and so does an event's copy of it (a preset's alias).
+      The sender cannot name a session anywhere else: `ah.session_id` is removed
+      from the resource, from links and from metric points. Metric points get no
+      session attribute, which would multiply every series by the sessions
+      reporting it;
+    - sets the resource's `service.name` and `deployment.environment.name` to the
+      table's.
+
+    Everything else is kept as the sender exported it: the rest of the resource,
+    the scopes, and every span's trace and span ids, parent id, `tracestate`,
+    flags, times, kind, status, events and links. A relayed span therefore sits
+    in the session's trace exactly where it would have been exported directly.
+    The forwarded telemetry waits in a second bounded queue of the pipeline
+    (`max_queue_size` items, the oldest request dropped first, counted as
+    `queue_full`) and never makes the request wait on the collector.
+
+  - _Answers._ `200` with the OTLP response message once queued; `200` with a
+    partial success rejecting every item when the session's configuration
+    exports nothing (disabled, unset or refused), so the exporter does not
+    retry; `503` when the configuration cannot be resolved or the exporter
+    cannot start ([OTLP/HTTP response](https://opentelemetry.io/docs/specs/otlp/#otlphttp-response)).
+  - _When the listener is unreachable_ (the daemon stopped, the session
+    listener's port refused): the exporter treats it as an unreachable
+    collector. The batch is dropped and counted (`upstream_error` or
+    `timeout`), the exporter backs off, and the agent's traffic never waits on
+    it. Nothing is buffered on disk.
+  - _What the session can do with it._ The session's agent shares the
+    wrapper's environment, so it can export through the relay too, as can an
+    `ah` it starts. Everything it sends is attributed to its own session, scrubbed
+    and filtered as above, and reaches only the collector its own configuration
+    names. It gains no route to the collector and no vendor credential. The
+    daemon does not check a span's trace id against the session's: a span the
+    agent invents can claim any trace, but it carries the agent's session id.
+
+  Why OTLP/HTTP itself: it is the protocol the pipeline already speaks, so a
+  sandboxed exporter changes only its endpoint and one header, and the daemon
+  decodes the official `opentelemetry-proto` messages, keeping the sender's
+  resource and trace context without a translation of its own. Binary protobuf
+  only, because no exporter of Agent Harbor's sends OTLP/JSON. Rejected: the
+  notification sink the wrapper already connects to (the recorder would need an
+  exporter for another process's spans and a framing of its own, and a
+  session's sink takes one connection); and opening the collector as a further
+  necessary service (the operator's decision of 2026-12-04: a collector, local
+  or remote, is never reachable from the sandbox).
+
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 - With no table, or `enabled = false`, no process starts an exporter.
 - **Vendor credentials stop at the exporters** (milestone M8). The variables
   that can hold a vendor credential are the presets' defaults
@@ -1041,6 +1161,11 @@ thread with its own runtime, in batches of at most `max_export_batch_size` every
 (`upstream_error`, or `timeout` past `export_timeout_ms`), and the worker backs off
 exponentially (from `scheduled_delay_ms`, capped at 60 s) while the queue keeps
 absorbing and dropping; the next accepted export ends the back-off.
+A transport success (2xx, gRPC `OK`) whose response carries an OTLP
+`partial_success` with `rejected_spans` (`rejected_data_points` for metrics) above
+zero is accepted only in part: the rejected count is dropped and counted
+(`ah.otel.reason = "rejected"`), the collector's `error_message` is logged and kept
+as the status file's last error, and only the rest count as exported.
 `ah.otel.exporter.dropped_items` is exported as a cumulative, monotonic OTLP `Sum`
 whenever it changed. The worker also wakes at least once a second to refresh the
 process's status file (see "CLI Diagnostic Surface"); the hot path never touches it.
@@ -1147,7 +1272,10 @@ shields the trace with a scanner that knows the canary as a session secret
 (replacement `[REDACTED]`); exports the prompt event for this trace only, so the
 replacement is visible at the collector; records the token and cost metrics inside
 the LLM span; flushes; and succeeds when the shield replaced the canary and the
-collector accepted all three spans with nothing dropped. The self-test is
+collector accepted all three spans: every export of the self-test's own pipeline
+was a transport success with no spans rejected in its `partial_success`, and
+nothing was dropped. A partial rejection fails the self-test with the collector's
+message. The self-test is
 `ah_otel::self_test::test_export`, which the REST route below runs too.
 
 ### REST and WebUI Diagnostic Surface

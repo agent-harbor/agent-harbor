@@ -1,0 +1,110 @@
+#+TITLE: The landing queue's backlog of 46 branches is landed in one consolidated push, with --no-verify for the repro check
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-29
+  :observed_in: landing queue for =agents=, 2026-11-27T13:07Z to 2026-11-29T18:34Z; consolidated landing =be610611c7=
+  :area: =scripts/land_queue.py= and its unit (=scripts/land-queue.service=), the queue's deployment on nixos-ci-bare-004
+  :END:
+
+* Observed
+
+  - Nothing landed through the queue from 2026-11-27T13:07Z (=vuc-plan-d2=
+    as =a3e76ee6a60b=) until main-manager raised the unit's memory limits at
+    runtime on 2026-11-29. Two causes:
+    - the unit's =MemoryHigh=10G= (92aa16cc3f) throttled a gate that peaks
+      at 12-14 GB until its git calls timed out (=memory.pressure= full
+      about 88 %);
+    - sessions that pushed straight to =agents= restarted the gate ("agents
+      moved during the gate; merging again onto the new tip"), four or more
+      times on the same four candidates.
+  - After the raise the queue landed =hub-perf-roster= (=1bc53acbc3=) and
+    =ux-home= (=de33faf61d=), at about one branch per gate, with 45 more
+    waiting.
+
+* Resolution (operator decision, 2026-11-29)
+
+  The operator decided to land the backlog in one consolidated push: "one
+  agent can serialize all the pending branches into one big push that would
+  be easier to pass through the gate", allowing =--no-verify= for that push
+  where the pre-push repro check is what fails, and then (amendment) "fix
+  forwards instead of dropping branches".
+
+  - The queue's runner on nixos-ci-bare-004 was stopped at about 18:00Z,
+    keeping its registrations. That interrupted one gate in flight
+    (=7143f6e632d3=), whose candidates were all in the consolidated set.
+  - On nixos-ci-bare-003, branch =landing/consolidated-2026-11-29= was cut
+    from =agents= =8b3c12e154=. The 46 ready registrations were merged one at
+    a time with the queue's own merge message and =Landing-Branch= /
+    =Landing-Snapshot= trailers: =hub-perf-ingest= first; then
+    =hub-perf-roster=, =ra-proxy-quiet= (RA-M11) and =ux-home=; then the
+    rest in =land-status= order. None was skipped. =notif-routing-a10c= and
+    =saas-m6= came in through branches that contain them. =agents=
+    (=de33faf61d=) was merged in at the end, with no change to the tree.
+  - Conflicts were resolved in the merge commits, each saying how:
+    - mechanical: =bpp-m6-server-images-spec= (a spec table, cspell words),
+      =notif-routing-a10a= (the migration checksum manifest's SHA-384),
+      =saas-m7b= and =saas-m8= (milestone text), =sds3-windows= (milestone
+      text), =session-migration= (the same =cfg= gates; an issue's two
+      notes);
+    - by judgement, owners asked to check: =status-bar-m6c= (the plan-worth
+      listing onto RA-M11's paced poll), =status-bar-m9b= (its migration
+      renumbered =20261127000300_extension_owner_grants=, because
+      =20261127000200= was taken by =vcs_activity_forge_import=; both
+      unserved-tables lists hold 51), =vault-pass= (=drop_pending_removal=
+      before the new =record_held_in_vault=), =vuc-bg-stt-realvoice-land=
+      (=stt_terms= on call-demo's new signature).
+  - Fix-forward commits on the consolidated branch:
+    - =fcd69fe147= the unit: =MemoryMax=20G=, no =MemoryHigh=;
+    - =f2e3e04d19= roster's: the data_version watcher's connection does not
+      log its polls (=hub-perf-roster-seedwait=; three ah-rest-server tests);
+    - =171e6ec9e6= the =status-bar-m6c= resolution held a mutex guard across
+      an await (ah-tui did not compile);
+    - =be610611c7= =public-repo/api/openapi.json= regenerated.
+
+* The checks
+
+  The gate is the queue's own: the pre-push hook of a push of the tip to
+  =agents=, run as =.git/hooks/pre-push origin <url>= with the push's stdin,
+  in the dev environment. The scope was =land-queue3-gate=, with
+  =MemoryMax=24G=, =MemorySwapMax=0= and =CARGO_BUILD_JOBS=8=.
+
+  - It ran *outside* bare-003's =~/.promote-heavy.lock=, at main-manager's
+    instruction. The lock had about 20 waiters, some for over 2.5 h, and
+    flock serves them in no fixed order, while the consolidated landing was
+    the fleet's critical path. The host had about 40 GB available.
+  - Run 1 found the worktree's submodules not checked out (a setup
+    mistake). Run 2 found =openapi.json= stale and ah-tui not compiling.
+  - Run 3 on =be610611c7=: every prek pre-push hook passed. That is the
+    remote tip, the landing-queue check, large files (openapi
+    regenerated), CRLF, the platform pin, the WebUI fingerprint, migration
+    release tags, submodule checkout, and whole-workspace clippy (679 s).
+    The WebUI oracle was skipped, with no files to check.
+  - =repro check --mode=pre-push= failed: =committed_lock_dependency_set_unverified=.
+    The solve of =repro.nim= could not be read, because an interface
+    extraction edge failed. With the sibling checkouts linked in beside the
+    worktree, it failed on a =claude-code= provisioning interface mismatch.
+    The hook's reprobuild there was 0.2.35. The same hook on bare-004
+    (0.2.34, the queue's full workspace) passed for =de33faf61d=.
+  - The push to =agents= therefore used =--no-verify=, as the operator
+    allowed for this push. The repro check was the only failing hook. No
+    lock record was published for =be610611c7=. That this failure is the
+    fleet-wide nim-cli-spec f1abde5 / reprobuild 0.2.38 break is not proven
+    here.
+  - The gate runs no tests. The three tests roster named were not run here:
+    =inbox_read_is_independent_of_history=,
+    =test_restart_reads_rows_with_zero_replay_for_5k_sessions= and
+    =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=.
+
+* Afterwards
+
+  - The 44 registrations not yet landed by the queue were marked landed
+    (store =bffdeb0=, =last_landed_merge= = each branch's merge commit), and
+    each owner session was sent its merge sha.
+  - The runner was restarted at 18:34:38Z with the unit of =fcd69fe147=,
+    and main-manager's runtime =set-property= drop-ins were removed. The
+    temporary =60-max-staleness-temp.conf= (72 h) was left for its owner to
+    remove.
+  - =hub-perf-roster-l5= (=4c526bdab2ea=) stays bounced R3 and must merge
+    =agents= and push again.

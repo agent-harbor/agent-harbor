@@ -10,8 +10,10 @@
 //! real EX18 transaction into a file-backed owner layer classified as the
 //! organization's owner grants record; the core's real `decide` reads it
 //! through the real runtime grant broker, and the viewer's session comes from
-//! the real plugin frame hub's kept opens. A granted intent is `unavailable`,
-//! not delivered: nothing can deliver a popup to a viewer before M9e.
+//! the real plugin frame hub's kept opens. A granted popup of the viewer's own
+//! session is delivered down that viewer's stream (the `viewed` path,
+//! `specs/Intents.md` § Where the layer runs); one about another session needs
+//! the `any` path: the origin daemon's registry delivers it, or it is `unavailable`.
 
 #[path = "support/test_log.rs"]
 mod test_log;
@@ -30,10 +32,12 @@ use ah_extensions::{
     RuntimeSupport, TrustedGrants, TrustedScope, install_verified_extension, load_extension,
     regrant_installed,
 };
-use ah_plugin_protocol::messages::{INTENT_ERROR_NOT_GRANTED, INTENT_ERROR_UNAVAILABLE};
+use ah_plugin_protocol::messages::INTENT_ERROR_NOT_GRANTED;
+use ah_plugin_protocol::relay::VIEWER_INTENT_EVENT;
+use ah_rest_server::plugin_frames::tui_event_is_for;
 use ah_rest_server::plugin_frames::{ViewerOpenRecord, plugin_frame_hub};
 use ah_rest_server::plugin_intent_grants::TenantIntentGrants;
-use ah_rest_server::plugin_intents::{IntentLine, decide};
+use ah_rest_server::plugin_intents::{IntentLine, answer_viewed, decide};
 use serde_json::json;
 
 const PLUGIN: &str = "ci-status-panel";
@@ -162,9 +166,12 @@ fn outcome_logged(
     log.record(format!("{params} -> {line:?}"));
     match line {
         IntentLine::Answer { result, .. } => {
-            assert!(!result.ok, "nothing is delivered before M9e");
+            assert!(!result.ok, "a refused intent is not run");
             result.error.expect("a code").code
         }
+        IntentLine::Deliver { .. } => "deliver".to_string(),
+        IntentLine::DeliverSession { .. } => "deliver-session".to_string(),
+        IntentLine::SwitchAccount { .. } => "switch".to_string(),
         IntentLine::Drop => "drop".to_string(),
     }
 }
@@ -187,12 +194,9 @@ fn a_linked_plugins_intent_is_decided_by_its_installed_grant() {
     let (fragment, store_dir) = install(tmp.path(), "viewed", |_| true);
     let linked = grants(&fragment);
 
-    // Granted for the session its viewer shows: the core decides to run it,
-    // and with no delivery path yet answers `unavailable`.
-    assert_eq!(
-        outcome(&linked, PLUGIN, VIEWED, Some(VIEWER)),
-        INTENT_ERROR_UNAVAILABLE
-    );
+    // Granted for the session its viewer shows: the core decides to run it and
+    // delivers it down the viewer's stream (the `viewed` path).
+    assert_eq!(outcome(&linked, PLUGIN, VIEWED, Some(VIEWER)), "deliver");
     // A `viewed` grant does not cover another session, nor a session without
     // the viewer that shows it.
     assert_eq!(
@@ -277,14 +281,10 @@ fn an_any_grant_covers_every_session() {
     let tmp = tempfile::tempdir().unwrap();
     let (fragment, _) = install(tmp.path(), "any", |_| true);
     let linked = grants(&fragment);
-    assert_eq!(
-        outcome(&linked, PLUGIN, VIEWED, Some(VIEWER)),
-        INTENT_ERROR_UNAVAILABLE
-    );
-    assert_eq!(
-        outcome(&linked, PLUGIN, OTHER, None),
-        INTENT_ERROR_UNAVAILABLE
-    );
+    // The viewer's own session is the `viewed` path: delivered down the stream.
+    assert_eq!(outcome(&linked, PLUGIN, VIEWED, Some(VIEWER)), "deliver");
+    // Another session is the `any` path: sent to its origin daemon.
+    assert_eq!(outcome(&linked, PLUGIN, OTHER, None), "deliver-session");
 }
 
 /// Negative control: the manifest declares the form, but the install approved
@@ -299,5 +299,54 @@ fn a_declared_form_without_an_approved_grant_is_refused() {
     assert_eq!(
         outcome(&grants(&fragment), PLUGIN, VIEWED, Some(VIEWER)),
         INTENT_ERROR_NOT_GRANTED
+    );
+}
+
+/// The `viewed` path, end to end on the real hub: a granted popup of the
+/// viewer's own session is delivered to that viewer's stream and to no other
+/// viewer's, and an intent about another session of the same grant waits for
+/// the `any` path, so it is `unavailable`.
+#[test]
+fn a_granted_popup_reaches_the_viewer_that_showed_it_and_no_other() {
+    open_widget();
+    let tmp = tempfile::tempdir().unwrap();
+    let (fragment, _) = install(tmp.path(), "viewed", |_| true);
+    let linked = grants(&fragment);
+    let mut viewer_stream = plugin_frame_hub().subscribe_tui_for_viewer("t1", Some(VIEWER)).1;
+
+    let params = json!({
+        "requestId": "p:t1:9",
+        "plugin": PLUGIN,
+        "url": format!("agent-harbor://session/{VIEWED}/popup/cost"),
+        "viewer": VIEWER,
+    });
+    let IntentLine::Deliver {
+        tenant,
+        viewer,
+        intent,
+        result,
+    } = decide(Some("tenant"), Some("t1"), &params, &linked)
+    else {
+        panic!("a granted popup of the viewer's own session is delivered");
+    };
+    assert_eq!((tenant.as_str(), viewer.as_str()), ("t1", VIEWER));
+    assert!(answer_viewed(&tenant, &viewer, &intent, *result).ok);
+
+    // The viewer's own stream receives the intent, addressed to it alone.
+    let event = viewer_stream.try_recv().expect("the viewer's stream takes the intent");
+    assert_eq!(event.event, VIEWER_INTENT_EVENT);
+    let data: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+    assert_eq!(data["viewer"], VIEWER);
+    assert_eq!(data["intent"], json!({ "kind": "popup", "popup": "cost" }));
+    assert!(tui_event_is_for(&event, Some(VIEWER)));
+    assert!(!tui_event_is_for(&event, Some("v-another-viewer")));
+
+    // An intent about another session is the `any` path, to its origin daemon.
+    let tmp_any = tempfile::tempdir().unwrap();
+    let (other_fragment, _) = install(tmp_any.path(), "any", |_| true);
+    let any = grants(&other_fragment);
+    assert_eq!(
+        outcome(&any, PLUGIN, OTHER, Some(VIEWER)),
+        "deliver-session"
     );
 }

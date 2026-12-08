@@ -56,11 +56,12 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { Tooltip } from '@agent-harbor/webui-shared/components/common/Tooltip/Tooltip';
 import {
-  inboxSessionLabel,
+  inboxItemKey,
   liveExplanation,
   type InboxIndexing,
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
-import { useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
+import { inboxPagePath, useInbox, type InboxReadStatus } from '../../contexts/InboxContext';
+import { InboxItemSummary } from '../inbox/InboxItemSummary';
 import { InputRequiredIndicator } from '@agent-harbor/webui-shared/components/common/InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 import { ShortcutButton } from '../layout/status-bar-shortcuts';
@@ -282,7 +283,7 @@ export function StatusBarInbox(): JSX.Element {
                 <span class="inline-flex 2xl:hidden" data-testid="inbox-position-compact">
                   <Tooltip content={place().reason} position="top" maxWidth="360px">
                     <span
-                      class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60`}
+                      class={`${STATUS_BAR_CHIP_CLASS} font-sans tabular-nums focus-ring `}
                       tabindex="0"
                       role="note"
                       aria-label={`Inbox item ${place().index} of ${place().total}: ${place().explanation}`}
@@ -316,7 +317,20 @@ export function StatusBarInbox(): JSX.Element {
                 {/* The rows scroll inside the frame, with a fade while more
                     are below (.popup-scroll). */}
                 <div class="popup-scroll popup-list">
-                  <h3 class="popup-section-label">Waiting for you</h3>
+                  {/* The heading, and the way to the inbox page: every item
+                      as a long list of cards, the focused one's contents in
+                      the right sidebar (WINBOX-AREQ1). */}
+                  <div class="flex items-center justify-between gap-2 pr-1.5">
+                    <h3 class="popup-section-label">Waiting for you</h3>
+                    <a
+                      href={inboxPagePath()}
+                      class="inline-flex h-6 items-center rounded px-1.5 text-xs text-secondary transition-colors hover:text-brand focus-ring"
+                      data-testid="inbox-list-show-all"
+                      onClick={() => setOpen(false)}
+                    >
+                      Show all
+                    </a>
+                  </div>
                   {statusLine('list')}
                   {indexingLine('list')}
                   <For each={inbox().degraded()}>
@@ -350,53 +364,35 @@ export function StatusBarInbox(): JSX.Element {
                             role="menuitem"
                             class="popup-item flex-col items-start gap-0.5"
                             data-testid="inbox-list-item"
-                            data-session-id={item.session.id}
+                            data-session-id={item.session?.id}
+                            data-item-key={inboxItemKey(item)}
                             onClick={() => {
                               setOpen(false);
                               inbox().open(item);
                             }}
                           >
-                            <span class="flex w-full min-w-0 items-baseline gap-2">
-                              <span class="w-5 shrink-0 text-right tabular-nums text-secondary">
-                                {item.position}.
-                              </span>
-                              <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
-                                {inboxSessionLabel(item.session)}
-                              </span>
-                              <Show when={item.server}>
-                                {server => (
-                                  <span
-                                    class="popup-item-meta shrink-0 font-mono"
-                                    data-testid="inbox-list-item-server"
-                                  >
-                                    on {server()}
-                                  </span>
-                                )}
-                              </Show>
-                            </span>
-                            <span class="self-stretch pl-7 pr-1 text-xs text-secondary">
-                              {liveExplanation(item, inbox().serverNow())}
-                            </span>
-                            <Show when={item.question}>
-                              {question => (
-                                <span class="popup-item-meta line-clamp-2 self-stretch pl-7 pr-1 [overflow-wrap:anywhere]">
-                                  {question()}
-                                </span>
-                              )}
-                            </Show>
+                            <InboxItemSummary item={item} serverNowMs={inbox().serverNow()} />
                           </button>
                           {/* A budget pause is approved from the list too: the
                           one-click top-ups beside its item (the actions are
                           not inside the item's button). */}
-                          <Show when={item.kind === 'budget_approval_required' && item.budget}>
-                            <BudgetPauseCard
-                              compact
-                              sessionId={item.session.id}
-                              item={item}
-                              serverNowMs={inbox().serverNow()}
-                              approve={request => inbox().approveBudget(item.session.id, request)}
-                              onStale={() => inbox().refresh()}
-                            />
+                          <Show
+                            when={
+                              item.kind === 'budget_approval_required' &&
+                              item.budget &&
+                              item.session
+                            }
+                          >
+                            {session => (
+                              <BudgetPauseCard
+                                compact
+                                sessionId={session().id}
+                                item={item}
+                                serverNowMs={inbox().serverNow()}
+                                approve={request => inbox().approveBudget(session().id, request)}
+                                onStale={() => inbox().refresh()}
+                              />
+                            )}
                           </Show>
                         </div>
                       )}

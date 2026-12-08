@@ -50,6 +50,8 @@ ah-recovery-capability = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
+# Validating the runner a restarted daemon adopts (`recorder::admit_runner`).
+ah-session-supervision = { workspace = true }
 # Background vault credential sync (M14): the daemon drives `run_interval` /
 # `sync_once` on a config-driven timer for an enrolled, logged-in host.
 ah-vault-sync-client = { workspace = true }
@@ -87,6 +89,8 @@ tokio = { workspace = true, features = [
 ] }
 tracing = { workspace = true }
 url = { workspace = true }
+# Agent Session Supervision §3.2: a front-end's `control_command_id`.
+uuid = { workspace = true }
 
 [dev-dependencies]
 # Badge M6 (D6): `tests/badge_observations_reach_streamed_servers.rs` runs the

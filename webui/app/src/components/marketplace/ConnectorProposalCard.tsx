@@ -164,7 +164,7 @@ function DecisionActions(props: {
             Note (optional)
             <input
               type="text"
-              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-ring"
               value={note()}
               onInput={event => setNote(event.currentTarget.value)}
               disabled={busy()}
@@ -203,7 +203,7 @@ function DecisionActions(props: {
           <label class="block text-[11px] text-secondary">
             Feedback for the agent (required)
             <textarea
-              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-ring"
               rows={3}
               value={feedback()}
               onInput={event => setFeedback(event.currentTarget.value)}

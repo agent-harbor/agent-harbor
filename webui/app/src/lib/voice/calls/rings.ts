@@ -18,47 +18,37 @@
 
 import { batch, createSignal, type Accessor } from 'solid-js';
 
+import type {
+  VoiceRing,
+  VoiceRingEvent,
+  VoiceRingKind,
+  VoiceRingOutcome,
+  VoiceRingRespondResult,
+  VoiceRingResponse,
+  VoiceSurface,
+} from '@agent-harbor/rest-client';
+
 /** The surface that gives a response: this browser tab, the app, a phone. */
-export interface Surface {
-  id: string;
-  label: string;
-}
-
-export type RingKind = 'call_request' | 'urgent_call';
-
+export type Surface = VoiceSurface;
+export type RingKind = VoiceRingKind;
 /** A ringing call, as `GET /api/v1/voice/rings` lists it. */
-export interface Ring {
-  ringId: string;
-  kind: RingKind;
-  title: string;
-  situation: string;
-  whoAsks?: string | undefined;
-  reason?: string | undefined;
-  urgency?: string | undefined;
-  whyNow?: string | undefined;
-  firstQuestion?: string | undefined;
-  /** ISO time the ring ends unanswered. */
-  ringEndsAt: string;
-  engineReady: boolean;
-}
-
-export type RingOutcome = 'answered' | 'declined' | 'later' | 'text_me' | 'unanswered';
-export type RingResponse = 'answer' | 'decline' | 'later' | 'text_me';
-
+export type Ring = VoiceRing;
+export type RingOutcome = VoiceRingOutcome;
+export type RingResponse = VoiceRingResponse;
 /** A frame of `GET /api/v1/voice/rings/events`. */
-export type RingEvent =
-  | { event: 'ring_started'; ring: Ring }
-  | { event: 'ring_updated'; ring: Ring }
-  | { event: 'ring_ended'; ringId: string; outcome: RingOutcome; by?: Surface | undefined };
+export type RingEvent = VoiceRingEvent;
 
-/** What a response came to. */
-export type RespondResult =
-  | { won: true; outcome: RingOutcome; callId?: string | undefined }
-  | { won: false; outcome: RingOutcome; by?: Surface | undefined };
+/** What a response came to: won, or lost to an earlier response. */
+export type RespondResult = VoiceRingRespondResult;
 
 /** The microphone, when asked for on Answer. */
 export type MicrophoneResult =
-  | { granted: true; release: () => void }
+  | {
+      granted: true;
+      release: () => void;
+      /** The stream, which the call captures from (absent in stand-ins). */
+      stream?: MediaStream;
+    }
   | { granted: false; reason: 'denied' | 'unavailable' };
 
 export interface CallsServices {
@@ -97,6 +87,8 @@ export interface AnsweredCall {
   callId: string;
   /** The microphone granted for the call; the call releases it. */
   releaseMicrophone: () => void;
+  /** Its stream, which the call captures from, so it is opened once. */
+  microphone?: MediaStream;
 }
 
 /** Whether a shown ring still rings: no notice, or one that leaves it ringing
@@ -262,6 +254,7 @@ export function createRingsVM(services: CallsServices, options: RingsVMOptions =
           ring: item.ring,
           callId: result.callId,
           releaseMicrophone: microphone.release,
+          ...(microphone.stream ? { microphone: microphone.stream } : {}),
         });
         return;
       }

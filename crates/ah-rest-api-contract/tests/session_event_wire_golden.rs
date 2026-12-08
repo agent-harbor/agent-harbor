@@ -643,6 +643,9 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 first_usage_at_ms: 0,
                 // JSON only, like the time above: an SSZ round trip reads None.
                 context_window_tokens: None,
+                // JSON only too (see
+                // `the_record_number_is_json_only_and_keeps_the_pinned_layout`).
+                number: None,
             }),
         ),
         (
@@ -748,9 +751,86 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
         ),
         (
             "PreventedHalts",
+            // Not in the fixture (no fleet pin shipped it), so its sample
+            // follows the current layout: the nested leaves filled in.
             SessionEvent::PreventedHalts(SessionPreventedHaltsEvent {
                 count: 1022,
+                leaves: vec![SessionPreventedHaltLeafCount {
+                    leaf: b"leaf".to_vec(),
+                    count: 1022,
+                }],
                 timestamp: 1023,
+            }),
+        ),
+        (
+            "RunnerReport",
+            SessionEvent::RunnerReport(SessionRunnerReportEvent {
+                report_json: b"report_json".to_vec(),
+                timestamp: 1024,
+            }),
+        ),
+        (
+            "SessionAccountHandoff",
+            SessionEvent::SessionAccountHandoff(SessionAccountHandoffEvent {
+                handoff: b"{\"associated_account\":\"account\"}".to_vec(),
+                timestamp: 1025,
+            }),
+        ),
+        (
+            "CommandHandedToPerson",
+            SessionEvent::CommandHandedToPerson(SessionCommandHandedToPersonEvent {
+                command: SessionHandedOverCommand {
+                    id: b"cmd-1".to_vec(),
+                    command_line: b"command_line".to_vec(),
+                    classification: b"classification".to_vec(),
+                    reason: b"reason".to_vec(),
+                    last_output: vec![b"line 1".to_vec(), b"line 2".to_vec()],
+                    pty: b"pty".to_vec(),
+                },
+                ts: 1026,
+            }),
+        ),
+        (
+            "CommandReturned",
+            SessionEvent::CommandReturned(SessionCommandReturnedEvent {
+                command_id: b"cmd-1".to_vec(),
+                outcome: CommandReturnOutcome::Killed,
+                exit_status: Some(1027),
+                last_output: vec![b"line 3".to_vec()],
+                ts: 1028,
+            }),
+        ),
+        (
+            "ProxyRateLimitAbsorbedReason",
+            SessionEvent::ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent {
+                upstream_request_id: b"upstream_request_id".to_vec(),
+                reason: ProxyHoldReason::Overload,
+                timestamp: 1029,
+            }),
+        ),
+        (
+            "SessionResumedKind",
+            SessionEvent::SessionResumedKind(SessionResumedKindEvent {
+                kind: AwaitingInputKind::Unknown,
+                timestamp: 1030,
+            }),
+        ),
+        (
+            "SessionSupervision",
+            SessionEvent::SessionSupervision(SessionSupervisionEvent {
+                incident_id: b"incident_id".to_vec(),
+                recovery_generation: 1029,
+                phase: b"phase".to_vec(),
+                subject: b"subject".to_vec(),
+                cause: b"cause".to_vec(),
+                evidence_kind: b"evidence_kind".to_vec(),
+                previous_epoch: 1030,
+                current_epoch: 1031,
+                desired_progress: b"desired_progress".to_vec(),
+                observed_execution: b"observed_execution".to_vec(),
+                presentation_key: b"presentation_key".to_vec(),
+                severity: b"severity".to_vec(),
+                timestamp: 1032,
             }),
         ),
     ]
@@ -1012,6 +1092,55 @@ fn the_first_usage_time_is_json_only_and_keeps_the_pinned_layout() {
     assert_eq!(older.first_usage_at_ms, 0);
 }
 
+/// A record's number and its capture session (`specs/LLM-Request-Capture.md`
+/// LRC-AREQ1, "Record numbers") are keys of its JSON form only, the form of
+/// the hub's stream: the shipped SSZ layout stays the pinned build's, an SSZ
+/// round trip drops them, and a record without them (an older hub or proxy)
+/// reads with none.
+#[test]
+fn the_record_number_is_json_only_and_keeps_the_pinned_layout() {
+    let pinned = golden()
+        .into_iter()
+        .find(|(name, _)| name == "LlmUsage")
+        .map(|(_, bytes)| bytes)
+        .expect("the golden pins LlmUsage (fleet pin 48a07b0ca)");
+    let Some((_, SessionEvent::LlmUsage(mut record))) =
+        samples().into_iter().find(|(name, _)| *name == "LlmUsage")
+    else {
+        panic!("a LlmUsage sample");
+    };
+    record.number = Some(Box::new(UsageRecordNumber {
+        capture_session_id: b"cs-1".to_vec(),
+        seq: 7,
+    }));
+    let numbered = SessionEvent::LlmUsage(record);
+    assert_eq!(
+        to_hex(&numbered.as_ssz_bytes()),
+        to_hex(&pinned),
+        "the record number changed the shipped SSZ layout"
+    );
+    let SessionEvent::LlmUsage(decoded) =
+        SessionEvent::from_ssz_bytes(&numbered.as_ssz_bytes()).expect("decode")
+    else {
+        panic!("decodes as LlmUsage");
+    };
+    assert_eq!(decoded.number, None, "SSZ does not carry them");
+
+    let json = serde_json::to_value(&numbered).expect("JSON");
+    assert_eq!(json["seq"], 7);
+    assert_eq!(json["captureSessionId"], "cs-1");
+    let back: SessionEvent = serde_json::from_value(json.clone()).expect("JSON back");
+    assert_eq!(back, numbered, "JSON carries them");
+    let mut older = json;
+    let fields = older.as_object_mut().expect("object");
+    fields.remove("seq");
+    fields.remove("captureSessionId");
+    let SessionEvent::LlmUsage(older) = serde_json::from_value(older).expect("older JSON") else {
+        panic!("decodes as LlmUsage");
+    };
+    assert_eq!(older.number, None);
+}
+
 /// A runner's task-manager connection carries a record's first-usage time in
 /// a `LlmUsageTiming` carrier sent just before it, which the connection's
 /// reader folds into the record (`specs/LLM-Request-Capture.md` LRC-AREQ2
@@ -1087,6 +1216,104 @@ fn the_usage_timing_carrier_round_trips_over_ssz() {
         SessionEvent::LlmUsage(anonymous).usage_timing_carrier(),
         None
     );
+}
+
+/// The JSON wire form of the two hand-over events, as agreed with the inbox
+/// fold that reads them (2026-12-04; `specs/REST-Service/API.md` § Inbox, the
+/// `interactive_command` item; `specs/Inbox-Prioritization.md` § Inbox
+/// Items): the field names, `lastOutput` an array of strings, `pty` the
+/// command's PTY stream path, `exitStatus` present only when known, and the
+/// timestamp in milliseconds under `ts`.
+#[test]
+fn the_hand_over_events_have_the_agreed_json_form() {
+    let lines = vec!["[sudo] password for dev:".to_string(), "".to_string()];
+    let over = SessionEvent::command_handed_to_person(
+        "sess-1",
+        HandedOverCommandFields {
+            id: "cmd-7",
+            command_line: "sudo apt upgrade",
+            classification: "interactive",
+            reason: "needs the sudo password",
+            last_output: &lines,
+        },
+        1_764_800_000_123,
+    );
+    assert_eq!(
+        serde_json::to_value(&over).expect("JSON"),
+        serde_json::json!({
+            "type": "command_handed_to_person",
+            "command": {
+                "id": "cmd-7",
+                "commandLine": "sudo apt upgrade",
+                "classification": "interactive",
+                "reason": "needs the sudo password",
+                "lastOutput": ["[sudo] password for dev:", ""],
+                "pty": "/api/v1/sessions/sess-1/commands/cmd-7/pty"
+            },
+            "ts": 1_764_800_000_123_u64
+        })
+    );
+    assert_eq!(over.timestamp(), 1_764_800_000_123);
+    // An id with a character a path segment cannot hold is encoded, so the
+    // path still names one session and one command.
+    assert_eq!(
+        command_pty_path("a/b c", "cmd-1"),
+        "/api/v1/sessions/a%2Fb%20c/commands/cmd-1/pty"
+    );
+
+    let exited = SessionEvent::command_returned(
+        "cmd-7",
+        CommandReturnOutcome::Exited,
+        Some(0),
+        &["done".to_string()],
+        1_764_800_005_000,
+    );
+    assert_eq!(
+        serde_json::to_value(&exited).expect("JSON"),
+        serde_json::json!({
+            "type": "command_returned",
+            "commandId": "cmd-7",
+            "outcome": "exited",
+            "exitStatus": 0,
+            "lastOutput": ["done"],
+            "ts": 1_764_800_005_000_u64
+        })
+    );
+    // A Windows status read as signed is the unsigned value Windows reports.
+    let crashed = SessionEvent::command_returned(
+        "cmd-7",
+        CommandReturnOutcome::Exited,
+        Some(-1_073_741_819),
+        &[],
+        1,
+    );
+    assert_eq!(
+        serde_json::to_value(&crashed).expect("JSON")["exitStatus"],
+        0xC000_0005_u32
+    );
+    for (outcome, wire) in [
+        (CommandReturnOutcome::HandedBack, "handed_back"),
+        (CommandReturnOutcome::Killed, "killed"),
+    ] {
+        // Only an exit has an exit status.
+        let returned = SessionEvent::command_returned("cmd-7", outcome, Some(9), &[], 2);
+        let json = serde_json::to_value(&returned).expect("JSON");
+        assert_eq!(json["outcome"], wire);
+        assert!(json.get("exitStatus").is_none(), "{json}");
+        assert_eq!(json["lastOutput"], serde_json::json!([]));
+        let back: SessionEvent = serde_json::from_value(json).expect("JSON back");
+        assert_eq!(back, returned);
+    }
+    for event in [over, exited] {
+        let back: SessionEvent =
+            serde_json::from_value(serde_json::to_value(&event).expect("JSON")).expect("JSON back");
+        assert_eq!(back, event);
+        let (kind, _) = durable_session_event(&event).expect("durable form");
+        assert!(
+            kind == "command_handed_to_person" || kind == "command_returned",
+            "{kind}"
+        );
+    }
 }
 
 /// Appends the variants the golden lacks, under the header named by

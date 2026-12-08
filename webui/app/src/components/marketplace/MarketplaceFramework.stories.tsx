@@ -52,7 +52,7 @@ export const Loading: Story = {
 export const Empty: Story = {
   render: () => (
     <MarketplaceFramework
-      api={createStandInMarketplaceApi({ browse: { registry: '/srv/market', extras: [] } })}
+      api={createStandInMarketplaceApi({ browse: { registry: '/srv/market', extensions: [] } })}
     />
   ),
 };

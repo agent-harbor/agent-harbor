@@ -6,12 +6,14 @@
  * `specs/Workspace-Templates.md` "WebUI Surface" item 1).
  *
  * Shows the granted `RequestCategory` permissions, the bound communication
- * channels, the spend envelope and the held approval proposals of a role or a
- * person. The projection carries the first three; it does NOT carry per-role
- * spend utilisation (no per-role ledger exists) or the proposals held at an
- * escalation gate (no approval-proposal source is joined), so those two rows say
- * "not available" and why instead of showing a number or an empty list that
- * would read as "none".
+ * channels, the spend envelope, a role's spend utilisation this month and the
+ * held approval proposals of a role or a person. A role's utilisation comes
+ * from `periodSpend` (Spend-Circuit-Breakers M8) as a share of its envelope,
+ * never a dollar amount; without it (the ledger was not read), for a person
+ * (the ledger records spend by role) and for the proposals held at an
+ * escalation gate (no approval-proposal source is joined) the row says "not
+ * available" and why instead of showing a number or an empty list that would
+ * read as "none".
  */
 
 import { For, Show } from 'solid-js';
@@ -25,6 +27,8 @@ import {
   REQUEST_CATEGORIES,
   envelopeLabel,
   peopleHoldingRole,
+  roleUtilisation,
+  UTILISATION_NOT_PER_PERSON,
   type Selection,
 } from '~/viewmodel/org-chart-vm';
 
@@ -34,8 +38,6 @@ export interface OrgInspectionDrawerProps {
   onClose: () => void;
 }
 
-const NOT_AVAILABLE_UTILISATION =
-  'Not available: the projection has no per-role spend ledger, so utilisation of this envelope is unknown.';
 const NOT_AVAILABLE_PROPOSALS =
   'Not available: the projection does not include the approval proposals held at escalation gates.';
 
@@ -47,6 +49,45 @@ const Row = (props: { label: string; testId: string; children: any }) => (
     </dd>
   </div>
 );
+
+/** A role's utilisation: a meter and its words when measured, else the reason. */
+const RoleUtilisationLine = (props: { role: OrgRoleNode }) => {
+  const utilisation = () => roleUtilisation(props.role);
+  const measured = () => {
+    const u = utilisation();
+    return u.kind === 'measured' ? u : undefined;
+  };
+  return (
+    <>
+      <span
+        class="mt-1 block text-xs"
+        classList={{
+          'text-secondary': utilisation().kind === 'measured',
+          'text-muted': utilisation().kind !== 'measured',
+        }}
+        data-testid="drawer-utilisation"
+      >
+        {utilisation().text}
+      </span>
+      <Show when={measured()}>
+        {m => (
+          <div
+            class="mt-1 h-1.5 overflow-hidden rounded bg-surface-hover"
+            role="progressbar"
+            aria-label="Envelope used this month"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(m().percent)}
+            aria-valuetext={m().text}
+            data-testid="drawer-utilisation-meter"
+          >
+            <div class="h-full bg-status-success" style={{ width: `${m().percent}%` }} />
+          </div>
+        )}
+      </Show>
+    </>
+  );
+};
 
 const RoleDetails = (props: { role: OrgRoleNode; chart: WorkspaceOrgChartResponse }) => {
   const holders = () => peopleHoldingRole(props.chart.people, props.role.id);
@@ -83,9 +124,7 @@ const RoleDetails = (props: { role: OrgRoleNode; chart: WorkspaceOrgChartRespons
       </Row>
       <Row label="Spend envelope" testId="drawer-envelope">
         <span>{envelopeLabel(props.role.spendEnvelope)}</span>
-        <span class="mt-1 block text-xs text-muted" data-testid="drawer-utilisation">
-          {NOT_AVAILABLE_UTILISATION}
-        </span>
+        <RoleUtilisationLine role={props.role} />
       </Row>
       <Row label="Held approval proposals" testId="drawer-proposals">
         <span class="text-xs text-muted">{NOT_AVAILABLE_PROPOSALS}</span>
@@ -126,7 +165,7 @@ const PersonDetails = (props: { person: OrgPersonNode; chart: WorkspaceOrgChartR
       <Row label="Spend envelope" testId="drawer-envelope">
         <span>{envelopeLabel(props.person.spendEnvelope)}</span>
         <span class="mt-1 block text-xs text-muted" data-testid="drawer-utilisation">
-          {NOT_AVAILABLE_UTILISATION}
+          {UTILISATION_NOT_PER_PERSON}
         </span>
       </Row>
       <Row label="Held approval proposals" testId="drawer-proposals">
@@ -164,7 +203,7 @@ export const OrgInspectionDrawer = (props: OrgInspectionDrawerProps) => {
         </div>
         <button
           type="button"
-          class="rounded p-1 text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+          class="rounded p-1 text-secondary hover:text-heading focus-ring"
           aria-label="Close inspection drawer"
           data-testid="drawer-close"
           onClick={() => props.onClose()}

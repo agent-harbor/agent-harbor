@@ -10,8 +10,8 @@
  * (`SessionViewerViewModel::resolve_fs_snapshot_for_moment` /
  * `current_fs_snapshot_id`, see `crates/ah-tui/src/view_model/session_viewer_model.rs`):
  *
- *   - map the M13 `RecordingMomentIndex` onto the generic
- *     `SessionTimelineScrubber` timeline model (incl. the FS correlation), and
+ *   - map the M13 `RecordingMomentIndex` onto the task page's activity strip
+ *     (`ActivityStrip`), and find the moment a seek to a time lands on, and
  *   - resolve the AgentHarborFS filesystem snapshot a follower should browse/diff for
  *     a scrubbed moment — exact PTY-anchor correlation first, otherwise the
  *     nearest by |anchor byte| then |timestamp|.
@@ -20,7 +20,7 @@
  * stay pure so they can be tested without a browser or a live server.
  */
 
-import type { SessionMoment, SessionTimeline } from './timeline-vm.js';
+import type { ActivityEvent, IdleSpan } from './activity-strip-vm.js';
 import type {
   RecordingMoment,
   RecordingMomentIndex,
@@ -28,46 +28,61 @@ import type {
 } from '../lib/recording-api.js';
 
 const NS_PER_MS = 1_000_000;
-const NS_PER_SEC = 1_000_000_000;
 
-/** Convert a nanosecond UNIX timestamp to an ISO-8601 string (ms precision). */
-export function tsNsToIso(tsNs: number): string {
-  return new Date(Math.round(tsNs / NS_PER_MS)).toISOString();
+/** Nanoseconds since the UNIX epoch, in milliseconds. */
+export function tsNsToMs(tsNs: number): number {
+  return Math.round(tsNs / NS_PER_MS);
+}
+
+/** What the activity strip (`ActivityStrip`, TDP-AREQ7) draws for a recording. */
+export interface RecordingStrip {
+  startMs: number;
+  endMs: number;
+  /** The recording has no idle model: none. */
+  idleSpans: IdleSpan[];
+  /** One `moment` tick per recorded moment (a click seeks to it). */
+  events: ActivityEvent[];
 }
 
 /**
- * Map an M13 moment index onto the generic scrubber `SessionTimeline`.
- *
- * The FS correlation rides along as `SessionMoment.snapshotId` (a moment
- * carrying an `fsSnapshotId` is one a follower can browse/diff at). Markers are
- * NOT flagged `isBranchPoint`: the read-only viewer exposes no branch-creation
- * affordance, so the scrubber renders no "Fork here" menu here.
- *
- * `currentMomentId` selects the highlighted marker; it defaults to the last
- * (newest) moment, matching a viewer that opens at the tail of the recording.
+ * Map an M13 moment index onto the task page's activity strip: the span from
+ * the first moment to the last, one moment tick each. A moment's FS
+ * correlation is NOT passed as its `snapshotId`: on the strip that offers
+ * "Fork here", and the read-only viewer starts no branch. Null when the
+ * recording has no moment.
  */
-export function momentIndexToTimeline(
-  index: RecordingMomentIndex,
-  currentMomentId?: string,
-): SessionTimeline {
-  const moments: SessionMoment[] = index.moments.map(m => ({
-    id: m.id,
-    sessionId: index.sessionId,
-    label: m.label && m.label.length > 0 ? m.label : `Moment ${m.index + 1}`,
-    timestamp: tsNsToIso(m.tsNs),
-    ...(m.fsSnapshotId !== undefined ? { snapshotId: m.fsSnapshotId } : {}),
-    isBranchPoint: false,
-  }));
-
+export function momentIndexToStrip(index: RecordingMomentIndex): RecordingStrip | null {
   const first = index.moments[0];
   const last = index.moments[index.moments.length - 1];
-  const totalDuration = first && last ? Math.max(0, (last.tsNs - first.tsNs) / NS_PER_SEC) : 0;
-
+  if (!first || !last) return null;
   return {
-    moments,
-    currentMomentId: currentMomentId ?? last?.id ?? '',
-    totalDuration,
+    startMs: tsNsToMs(first.tsNs),
+    endMs: tsNsToMs(last.tsNs),
+    idleSpans: [],
+    events: index.moments.map(m => ({
+      id: `moment-${m.id}`,
+      kind: 'moment',
+      tMs: tsNsToMs(m.tsNs),
+      label: m.label && m.label.length > 0 ? m.label : `Moment ${m.index + 1}`,
+      momentId: m.id,
+    })),
   };
+}
+
+/**
+ * The moment a seek to `ms` lands on: the last moment at or before it, the
+ * first when `ms` precedes them all. Undefined for an empty recording.
+ */
+export function momentAt(
+  moments: readonly RecordingMoment[],
+  ms: number,
+): RecordingMoment | undefined {
+  let found = moments[0];
+  for (const moment of moments) {
+    if (tsNsToMs(moment.tsNs) <= ms) found = moment;
+    else break;
+  }
+  return found;
 }
 
 /**

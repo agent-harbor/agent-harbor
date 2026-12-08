@@ -1,4 +1,4 @@
-<!-- cspell:words channelsettings executorsummary extrasdefaulteditors scroller voicepanel configuraton -->
+<!-- cspell:words executorsummary extrasdefaulteditors scroller voicepanel configuraton -->
 
 # Settings, account limits and the shared secondary-page controls (SET)
 
@@ -91,8 +91,7 @@ Top workflows the surfaces must make fast:
   an optional 32–40 px line icon at ≥ 3:1, a one-line title (14 px, 500,
   `--text-primary`), one line saying what to do next (13 px,
   `--text-secondary`), and the primary action when one exists. Never text
-  dimmed with `opacity-30/60` on top of `--text-muted` (ChannelSettings does
-  this today: the hint is under 2:1).
+  dimmed with `opacity-30/60` on top of `--text-muted`.
 - **SET-7 Loading.** Skeleton rows of the final layout's height (no layout
   shift > 8 px when data arrives) or one inline "Loading …" line in
   `--text-secondary`; a spinner only for actions. Skeleton pulse stops with
@@ -132,7 +131,8 @@ Top workflows the surfaces must make fast:
   12 px, `--status-error` at ≥ 4.5:1 on its background, with a 14 px error
   icon, linked by `aria-describedby`, and the control's border turns
   `--status-error` (≥ 3:1). Never 10 px error text.
-- **SET-14 Focus.** Every control shows a 2 px focus ring at ≥ 3:1 against
+- **SET-14 Focus.** Every control shows the focus ring (3 px
+  `--focus-ring-width`, 6 px in large-screen mode) at ≥ 3:1 against
   both the control and the page (`--border-active` dark is 50 % cyan: verify
   ≥ 3:1 on `#111a2e`, else use solid `--brand-primary`), offset 1–2 px, on
   `:focus-visible` only. No control removes the outline without a ring
@@ -154,7 +154,7 @@ Top workflows the surfaces must make fast:
   `--surface-hover` on `--surface-overlay`, 1.15:1: invisible); on:
   `--brand-primary` fill with a knob ≥ 3:1 against it. The state is also said
   in words or by position plus an accessible name ("Enable Codex"). One
-  switch component everywhere (Settings, ChannelSettings, Badge panel).
+  switch component everywhere (Settings, notification channels, Badge panel).
 - **SET-18 Checkbox.** 16 px box, boundary ≥ 3:1, checked fill
   `--brand-primary` with a `--text-inverse` check ≥ 4.5:1; label clickable;
   24 px row target. The sign-in `KeepSignedInCheckbox` is the reference.
@@ -275,7 +275,7 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     its sample card (the page, card, button, input and chips are fills of
     that theme). The chosen card is the card's own edge and fill: a 2 px
     `--brand-primary` border and a 12 % brand tint, with the leading check
-    (not colour alone); hover fills `--surface-hover`; focus shows the 2 px
+    (not colour alone); hover fills `--surface-hover`; focus shows the
     focus ring. (Until 2026-11-24 the card had the control edge and the
     preview its own hairline frame 7 px inside it, four frames deep.)
   - Semantics as SET-19: a `role="radiogroup"` named "Theme" of `radio`s
@@ -388,10 +388,13 @@ Spec: [default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per
   that scopes add up. Empty scope: "No defaults at this scope." with the
   effective union still shown (spec).
 
-### 2.6 Notification channel settings (`Components/Portal/ChannelSettings`)
+### 2.6 Notification channel settings (to be built)
 
-Spec: [Communication-Channels.md](../../Communication-Channels.md#webui-channel)
-(the component is exported but not routed today; see §9).
+Spec: [Communication-Channels.md](../../Communication-Channels.md#webui-channel).
+No page lists the notification channels yet. The earlier
+`ChannelSettings` component, which no route rendered, was removed
+(2026-11-26); the panel is to be built in the Settings page over its
+services, to SET-70..SET-74.
 
 - **SET-70** Header: title (14–16 px 600, sans, not mono for a heading),
   description, and an "Add channel" primary button whose label is
@@ -522,8 +525,7 @@ Limits`, in the portal frame over the stand-in daemon
 
 - **SET-110** Manrope for UI; JetBrains Mono only for code, key caps,
   commands, ids, endpoints, numbers in dense tables. Headings and labels are
-  not mono (the ChannelSettings title is `font-mono`: fails consistency with
-  the Settings headings).
+  not mono.
 - **SET-111 Sizes.** Page title 20–24 px / 1.3; section heading 14–16 px 600;
   label 14 px 500; body and values 14 px / 1.45; descriptions and helper
   12–13 px; table header 11–12 px; badges 11–12 px; minimum anywhere 11 px,
@@ -625,7 +627,6 @@ The family side by side at 1280 and 1600:
 | `pages-settings--agent-settings`                    | 1280                  |             |
 | `pages-settings--voice-settings`                    | 1280, 1600            |             |
 | `components-settings-extrasdefaulteditors--default` | 1280                  |             |
-| `components-portal-channelsettings--default`        | 1280                  |             |
 
 plus the representative stories named in the other three briefs.
 
@@ -643,10 +644,6 @@ plus the representative stories named in the other three briefs.
 | `components-settings-extrasdefaulteditors--default`              | 900, 1280 |
 | `components-settings-extrasdefaulteditors--empty`                | 1280      |
 | `components-settings-extrasdefaulteditors--disabled-remediation` | 900, 1280 |
-| `components-portal-channelsettings--default`                     | 900, 1280 |
-| `components-portal-channelsettings--all-disconnected`            | 1280      |
-| `components-portal-channelsettings--empty`                       | 1280      |
-| `components-portal-channelsettings--test-success`                | 1280      |
 | `components-layout-executorsummary--empty`                       | 1280      |
 | `components-layout-executorsummary--single-os`                   | 1280      |
 | `components-layout-executorsummary--multi-os`                    | 1280      |
@@ -673,10 +670,8 @@ production hard-coding):
   `Pages/Settings` story renders in the shell's frame, `AppPageFrame`. The
   `popups` group lists `components-layout-executorsummary--multi-os-open`
   and `--all-unavailable-open`.)
-- `components-portal-channelsettings--add-menu-open` and `--test-failed`:
-  deferred. `ChannelSettings` is rendered by no route today; its stories
-  are hand-written props (on the WTA-AREQ10 rule-6 allowlist), and a state
-  is added once a page renders it over stand-in services;
+- the notification channels panel's states (default, empty, add menu
+  open, test success and failure): once the panel is built (§2.6);
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the

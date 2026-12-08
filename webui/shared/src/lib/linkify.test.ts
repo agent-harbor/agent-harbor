@@ -7,6 +7,7 @@ import { SPAN_ACTIVITY, SPAN_TERMINAL, type LinkSpan } from './hit-test.js';
 import {
   linkifyActivityText,
   hasActivityLinks,
+  isWebUrl,
   normalizeLinkSpans,
   type LinkSpanWire,
 } from './linkify.js';
@@ -79,5 +80,45 @@ describe('linkifyActivityText', () => {
     expect(span!.anchorByte).toBe(5);
     expect(span!.targets[0]!.modifiedInSession).toBe(true);
     expect(span!.targets[0]!.line).toBe(3);
+  });
+});
+
+describe('linkifyActivityText with web addresses', () => {
+  it('interleaves URL runs with file runs in text order', () => {
+    const text = 'See https://example.com/rfc and src/foo.rs.';
+    const url = { start: 4, end: 27, url: 'https://example.com/rfc' };
+    const file = activitySpan(32, 42, ['src/foo.rs']);
+    const segments = linkifyActivityText(text, [file], [url]);
+    expect(segments.map(s => s.text).join('')).toBe(text);
+    expect(segments.map(s => (s.url ? 'url' : s.span ? 'file' : 'text'))).toEqual([
+      'text',
+      'url',
+      'text',
+      'file',
+      'text',
+    ]);
+    expect(segments[1]!.url).toBe('https://example.com/rfc');
+  });
+
+  it('keeps only http and https addresses as links', () => {
+    const text = 'javascript:alert(1)';
+    const segments = linkifyActivityText(text, [], [{ start: 0, end: text.length, url: text }]);
+    expect(segments).toEqual([{ text }]);
+    expect(isWebUrl('https://example.com')).toBe(true);
+    expect(isWebUrl('http://example.com')).toBe(true);
+    expect(isWebUrl('data:text/html,x')).toBe(false);
+    expect(isWebUrl('/relative')).toBe(false);
+  });
+
+  it('drops a URL that overlaps an earlier file link', () => {
+    const text = 'src/foo.rs';
+    const segments = linkifyActivityText(
+      text,
+      [activitySpan(0, 10, ['src/foo.rs'])],
+      [{ start: 4, end: 10, url: 'https://foo.rs' }],
+    );
+    expect(segments).toHaveLength(1);
+    expect(segments[0]!.span).toBeDefined();
+    expect(segments[0]!.url).toBeUndefined();
   });
 });

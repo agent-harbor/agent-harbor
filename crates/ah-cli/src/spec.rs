@@ -1376,12 +1376,14 @@ impl SpecNewArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
             description: None,
             name: None,
             manager: None,
+            payload_fields: serde_json::Map::new(),
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

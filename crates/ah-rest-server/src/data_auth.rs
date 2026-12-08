@@ -8,7 +8,9 @@
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
 //! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
-//! source (the credential registry's accounts), and the reads of the session search
+//! source (the credential registry's accounts), the reads of the fleet balance
+//! (`/api/v1/fleet/balance`, `/api/v1/fleet/events`), which serve it as well
+//! (the fleet's accounts and their verdicts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -29,7 +31,9 @@
 //! The daemon also serves the application on a second, **token-only** loopback
 //! port, the *session listener* ([`session_listener_gate`]). It is the only
 //! daemon port a sandbox can reach: the main port's other routes are
-//! unauthenticated, so exposing it would expose them all.
+//! unauthenticated, so exposing it would expose them all. Every server that
+//! launches sessions serves one and tells each session it launches its
+//! address ([`SessionListenerSlot`]).
 //!
 //! The design and its rationale are in `specs/Sensitive-Data-Sources.md`,
 //! § "Daemon authentication as implemented (SDS5)".
@@ -278,6 +282,24 @@ pub fn is_session_ledger_route(path: &str) -> bool {
     })
 }
 
+/// The base of the session telemetry ingest
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Exporter Lifecycle",
+/// "Telemetry from inside a sandbox"): a process inside a session's sandbox
+/// exports OTLP/HTTP here (`…/v1/traces`, `…/v1/metrics`) with the session's
+/// capability token, and the daemon forwards it to the session's collector
+/// ([`crate::handlers::telemetry_ingest`]). It is what a sandboxed session's
+/// `AH_TELEMETRY_RELAY` names.
+pub const SESSION_TELEMETRY_INGEST_PATH: &str = "/api/v1/telemetry/otel/ingest";
+
+/// Whether `path` is one of the session telemetry ingest's two routes
+/// ([`SESSION_TELEMETRY_INGEST_PATH`] `/v1/traces` and `/v1/metrics`). Like
+/// the session ledger routes they take a session capability token and nothing
+/// else, and the handlers attribute everything to the token's session.
+pub fn is_session_telemetry_route(path: &str) -> bool {
+    path.strip_prefix(SESSION_TELEMETRY_INGEST_PATH)
+        .is_some_and(|signal| signal == "/v1/traces" || signal == "/v1/metrics")
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -421,6 +443,13 @@ pub enum IngestCaller {
 /// M12 actions, which keep the tenant middleware's owner model (the daemon's
 /// registry-backed provider refuses them all), so they are not data endpoints.
 ///
+/// The fleet balance's reads (`GET`, `HEAD` of `/api/v1/fleet/balance[/…]`
+/// and `/api/v1/fleet/events`, FBAL-M2) serve the `account-limits` source
+/// too: the snapshot's account rows and its `perishable` entries name the
+/// accounts the account limits store holds, with their verdicts. Without this
+/// a single-user daemon with no REST credential would serve them to any local
+/// process. The rest of `/api/v1/fleet/…` is not a data endpoint.
+///
 /// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
 /// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
 /// `session-history` source: the full text of every recorded session, through
@@ -441,11 +470,22 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+    const READ_ONLY_TREES: [(&str, &[&str]); 4] = [
         ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
         // The account picker's items are the account-limits data and the
         // registry's account names, as the picker lists them (ACCP-AREQ1).
         ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+        // The fleet balance (FBAL-M2) and its event stream name every
+        // account, its verdict and the quota resetting unused on it, all
+        // read from the account limits store.
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_BALANCE_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
+        (
+            ah_rest_api_contract::fleet_balance::FLEET_EVENTS_PATH,
+            ACCOUNT_LIMITS_SOURCES,
+        ),
     ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
@@ -1468,7 +1508,7 @@ pub async fn data_endpoint_auth_middleware(
     if is_session_browser_route(&path) {
         return authorize_session_browser_route(&state, req, next, &path).await;
     }
-    if is_session_ledger_route(&path) {
+    if is_session_ledger_route(&path) || is_session_telemetry_route(&path) {
         return authorize_session_ledger_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
@@ -2198,11 +2238,13 @@ async fn authorize_session_browser_route(
 }
 
 /// Admit a request to a session ledger route ([`is_session_ledger_route`])
-/// only with a session capability token of a recorded session, on a
-/// single-user daemon. The layer requires no data source: the routes serve
-/// the token's own session's rows and nothing else. An ended session's token
-/// is admitted: its own monitor reads the end of its stream here, and the
-/// handlers act only on that session's rows. Every other credential, and
+/// or to the session telemetry ingest ([`is_session_telemetry_route`]) only
+/// with a session capability token of a recorded session, on a single-user
+/// daemon. The layer requires no data source: the routes serve the token's
+/// own session's rows, or forward its own telemetry, and nothing else. An
+/// ended session's token is admitted: its own monitor reads the end of its
+/// stream here, a capture wrapper flushes its last spans as the session ends,
+/// and the handlers act only on that session. Every other credential, and
 /// none, is refused (`401`).
 async fn authorize_session_ledger_route(
     state: &AppState,
@@ -2212,7 +2254,8 @@ async fn authorize_session_ledger_route(
 ) -> Response {
     let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         Err(ServerError::DataAuthRequired(
-            "a session's own ledger is served by a single-user daemon only".to_string(),
+            "a session's own ledger and telemetry ingest are served by a single-user daemon only"
+                .to_string(),
         ))
     } else {
         match presented_credential(req.headers()) {
@@ -2220,8 +2263,8 @@ async fn authorize_session_ledger_route(
                 authorize_session_token_of(state, token, &[], true, SessionState::Recorded).await
             }
             _ => Err(ServerError::DataAuthRequired(
-                "a session's own ledger routes take the session's capability token \
-                 (AH_SESSION_TOKEN)"
+                "a session's own ledger and telemetry ingest routes take the session's \
+                 capability token (AH_SESSION_TOKEN)"
                     .to_string(),
             )),
         }
@@ -2310,6 +2353,20 @@ fn principal_session(principal: &DataPrincipal) -> &str {
     }
 }
 
+/// Whether a session capability token is admitted on `method` `path` at the
+/// session listener at all: a data endpoint, or one of the session's tool,
+/// browser, ledger, telemetry or Manager routes. Task and session creation
+/// are not among them, so nothing inside a sandbox can create a task with a
+/// session token (Task-Completion-Criteria.md TCC-AREQ9).
+pub fn session_token_route(method: &Method, path: &str) -> bool {
+    data_endpoint_sources(method, path).is_some()
+        || is_session_tool_route(method, path)
+        || is_session_browser_route(path)
+        || is_session_ledger_route(path)
+        || is_session_telemetry_route(path)
+        || is_session_manager_route(method, path)
+}
+
 /// The outermost layer of the session listener: only a session capability
 /// token (on a data endpoint) or an SDK token gets through. Everything else,
 /// including requests with no credential, a malformed one, a REST credential
@@ -2327,12 +2384,7 @@ pub async fn session_listener_gate(
 ) -> Response {
     let refusal = match presented_credential(req.headers()) {
         Presented::SessionToken(token) => {
-            if data_endpoint_sources(req.method(), req.uri().path()).is_none()
-                && !is_session_tool_route(req.method(), req.uri().path())
-                && !is_session_browser_route(req.uri().path())
-                && !is_session_ledger_route(req.uri().path())
-                && !is_session_manager_route(req.method(), req.uri().path())
-            {
+            if !session_token_route(req.method(), req.uri().path()) {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
                 )
@@ -2453,13 +2505,133 @@ pub fn session_listener_root(base: &str) -> Result<String, url::ParseError> {
     Ok(url.to_string())
 }
 
+/// SDS5: the session listener whose address the sessions a server launches
+/// are told ([`SESSION_URL_ENV`]), shared by the executor that tells them
+/// ([`SessionCapabilities`]) and the server that serves it
+/// ([`crate::server::Server::bind`]), so the address a session is told is
+/// always the listener that is served.
+///
+/// Every server that launches sessions serves one, because a sandboxed
+/// session reaches the daemon through it alone, and a sandboxed launch that
+/// cannot report its narrowed browser network there does not start its agent
+/// (`specs/Browser-Automation/Browser-Command.md`). Where it comes from:
+///
+/// - an embedder that binds the listener itself names its address in
+///   [`crate::config::ServerConfig::session_listener_addr`] and serves it
+///   ([`Self::named`]): `ah daemon`, which must keep the same port across an
+///   in-place exec, through `BoundServer::with_session_listener`, and `ah acp`,
+///   which serves no REST port, through `Server::spawn_session_listener`;
+/// - otherwise a server whose executor launches sessions binds its own
+///   ([`Self::bind_own`]) when its dependencies are built, before the
+///   executor starts (it may relaunch persisted sessions at once), and
+///   `Server::bind` serves it. Connections a session makes before then wait
+///   in the listener's backlog.
+///
+/// A server that launches no session (a read-only replay server, the mock
+/// dependencies) has none and tells nobody one.
+#[derive(Clone, Default)]
+pub struct SessionListenerSlot(std::sync::Arc<Mutex<SessionListenerSlotInner>>);
+
+#[derive(Default)]
+struct SessionListenerSlotInner {
+    /// The address launched sessions are told.
+    addr: Option<std::net::SocketAddr>,
+    /// The listener the server bound itself, until `Server::bind` takes it.
+    own: Option<std::net::TcpListener>,
+}
+
+impl std::fmt::Debug for SessionListenerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionListenerSlot")
+            .field("addr", &self.addr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionListenerSlot {
+    /// The listener at `addr`, which the embedder binds and serves itself;
+    /// `None` names none.
+    pub fn named(addr: Option<std::net::SocketAddr>) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(SessionListenerSlotInner {
+            addr,
+            own: None,
+        })))
+    }
+
+    /// Bind the server's own session listener: always loopback, on an
+    /// OS-assigned port, as `ah daemon` binds its own. It is bound now, not
+    /// when it is served, so its address is final before any session is told
+    /// it (no port can be taken in between). A failure is the server's: it
+    /// cannot launch the sessions it runs.
+    pub fn bind_own() -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Tokio serves it (`tokio::net::TcpListener::from_std`).
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        Ok(Self(std::sync::Arc::new(Mutex::new(
+            SessionListenerSlotInner {
+                addr: Some(addr),
+                own: Some(listener),
+            },
+        ))))
+    }
+
+    /// The address launched sessions are told, if any.
+    pub fn addr(&self) -> Option<std::net::SocketAddr> {
+        self.lock().addr
+    }
+
+    /// The listener the server bound itself, for `Server::bind` to serve;
+    /// `None` when the embedder serves the listener, or it was taken already.
+    pub(crate) fn take_own(&self) -> Option<std::net::TcpListener> {
+        self.lock().own.take()
+    }
+
+    /// The embedder serves the listener whose address is `addr` instead
+    /// (`BoundServer::with_session_listener`): sessions launched from now on
+    /// are told it, and a listener of the server's own not yet served is
+    /// closed.
+    ///
+    /// When the attached listener's address cannot be read, no address is
+    /// told any more: the one held before may name a listener that is no
+    /// longer served (the server's own, which the attached one replaces), and
+    /// a session told an unserved address would wait on it. A session
+    /// launched without one fails closed instead: its launcher refuses a
+    /// session token without a listener (`ah agent start`). Returns the
+    /// error so the embedder can report it.
+    pub(crate) fn serve_attached(
+        &self,
+        addr: std::io::Result<std::net::SocketAddr>,
+    ) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        inner.own = None;
+        match addr {
+            Ok(addr) => {
+                inner.addr = Some(addr);
+                Ok(())
+            }
+            Err(error) => {
+                inner.addr = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionListenerSlotInner> {
+        // The guarded state is two plain fields, each written whole.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Mints the session capability environment of a session the executor
-/// launches: [`SESSION_TOKEN_ENV`] and, when the daemon runs a session
-/// listener, [`SESSION_URL_ENV`].
+/// launches: [`SESSION_TOKEN_ENV`] and, when the server serves a session
+/// listener ([`SessionListenerSlot`]), [`SESSION_URL_ENV`].
 #[derive(Clone)]
 pub struct SessionCapabilities {
     issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
-    session_url: Option<String>,
+    /// Read at each launch: the listener's address may be named after the
+    /// executor is built (`BoundServer::with_session_listener`).
+    session_listener: SessionListenerSlot,
     /// SDS7: which sources the configuration offers to agent sessions
     /// (`agent-access = "granted"`). A grant naming any other source is
     /// dropped from the token.
@@ -2474,21 +2646,31 @@ pub struct SessionCapabilities {
 impl std::fmt::Debug for SessionCapabilities {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionCapabilities")
-            .field("session_url", &self.session_url)
+            .field("session_listener", &self.session_listener)
             .finish_non_exhaustive()
     }
 }
 
 impl SessionCapabilities {
     /// Capabilities with the default data-source policy, which offers no
-    /// source to agents; see [`Self::with_data_access_policy`].
+    /// source to agents; see [`Self::with_data_access_policy`]. Sessions are
+    /// told the session listener at `session_listener`, if any.
     pub fn new(
         issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
         session_listener: Option<std::net::SocketAddr>,
     ) -> Self {
+        Self::for_listener(issuer, SessionListenerSlot::named(session_listener))
+    }
+
+    /// [`Self::new`], telling sessions the listener `session_listener` holds
+    /// when each is launched (the server's, [`crate::state::AppState::session_listener`]).
+    pub fn for_listener(
+        issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
+        session_listener: SessionListenerSlot,
+    ) -> Self {
         Self {
             issuer,
-            session_url: session_listener.map(session_listener_url),
+            session_listener,
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
             manager_credentials: None,
@@ -2572,8 +2754,8 @@ impl SessionCapabilities {
                 ServerError::Internal(format!("encode the data-source grant: {error}"))
             })?,
         ));
-        if let Some(url) = &self.session_url {
-            env.push((SESSION_URL_ENV.to_string(), url.clone()));
+        if let Some(addr) = self.session_listener.addr() {
+            env.push((SESSION_URL_ENV.to_string(), session_listener_url(addr)));
         }
         // SDS10: every granted endpoint gets its broker and its secret-free
         // URL. A launch whose endpoint cannot be brokered fails, rather than
@@ -2667,6 +2849,29 @@ mod tests {
             (Method::GET, "/areqs"),
         ] {
             assert!(!is_areq_ledger_read_route(&method, path), "{method} {path}");
+        }
+    }
+
+    /// The session telemetry ingest is exactly its two signal routes: nothing
+    /// under or beside them takes the session-token-only gate by accident.
+    #[test]
+    fn the_session_telemetry_ingest_is_its_two_signal_routes_only() {
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/traces"
+        ));
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/metrics"
+        ));
+        for path in [
+            "/api/v1/telemetry/otel/ingest",
+            "/api/v1/telemetry/otel/ingest/",
+            "/api/v1/telemetry/otel/ingest/v1/logs",
+            "/api/v1/telemetry/otel/ingest/v1/traces/",
+            "/api/v1/telemetry/otel/ingest/v1/traces/x",
+            "/api/v1/telemetry/otel/test-export",
+            "/telemetry/otel/ingest/v1/traces",
+        ] {
+            assert!(!is_session_telemetry_route(path), "{path}");
         }
     }
 
@@ -2796,6 +3001,38 @@ mod tests {
             "/api/v1/account-pickers",
             "/account-picker",
             "/api/v2/account-picker",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// The fleet balance (FBAL-M2) names every account of the fleet, its
+    /// verdict and the quota resetting unused on it, which is the
+    /// `account-limits` source's data, so `GET /api/v1/fleet/balance` and the
+    /// fleet event stream are read data endpoints of that source (SDS-AREQ5),
+    /// and nothing else under `/api/v1/fleet` becomes one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_fleet_balance_and_its_stream_are_read_data_endpoints_of_the_account_limits_source() {
+        for path in [
+            "/api/v1/fleet/balance",
+            "/api/v1/fleet/events",
+            "/api/v1/fleet/balance/history",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(ACCOUNT_LIMITS_SOURCES),
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/fleet",
+            "/api/v1/fleet/servers",
+            "/api/v1/fleet/balancex",
+            "/api/v1/fleet/eventsx",
+            "/api/v2/fleet/balance",
         ] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }
@@ -3206,6 +3443,48 @@ mod tests {
         let without_listener = SessionCapabilities::new(issuer.clone(), None);
         let env = without_listener.environment("ses-7", &[]).expect("env");
         assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
+    }
+
+    /// SDS5: a listener attached in place of the server's own is the one
+    /// sessions are told from then on; one whose address cannot be read
+    /// leaves sessions told none (they fail closed), never the replaced
+    /// listener's address, which is no longer served.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_attached_session_listener_replaces_the_servers_own_or_none_is_told() {
+        let issuer = std::sync::Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral());
+        let url_of = |capabilities: &SessionCapabilities| {
+            capabilities
+                .environment("ses-7", &[])
+                .expect("env")
+                .into_iter()
+                .find(|(key, _)| key == SESSION_URL_ENV)
+                .map(|(_, value)| value)
+        };
+
+        let slot = SessionListenerSlot::bind_own().expect("bind the server's own listener");
+        let own = slot.addr().expect("the server's own listener has an address");
+        assert!(
+            own.ip().is_loopback(),
+            "the server's own listener is loopback: {own}"
+        );
+        assert_ne!(own.port(), 0, "the OS assigned the port");
+        let capabilities = SessionCapabilities::for_listener(issuer, slot.clone());
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(own)));
+
+        let attached: std::net::SocketAddr = "127.0.0.1:4243".parse().expect("addr");
+        slot.serve_attached(Ok(attached)).expect("an attached address");
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(attached)));
+        assert!(slot.take_own().is_none(), "the replaced listener is closed");
+
+        let unreadable = std::io::Error::other("no address");
+        assert!(slot.serve_attached(Err(unreadable)).is_err());
+        assert_eq!(slot.addr(), None);
+        assert_eq!(
+            url_of(&capabilities),
+            None,
+            "an unreadable attached listener leaves sessions told no address"
+        );
     }
 
     fn origin_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {

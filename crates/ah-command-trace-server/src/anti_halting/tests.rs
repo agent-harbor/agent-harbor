@@ -2775,6 +2775,8 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         auto_terminate_in: Duration::from_secs(5 * 60),
         alternatives: vec!["Run non-interactively: add --yes".to_string()],
         show_alternatives: true,
+        // The tree above has no terminal (a bare `sh -c 'sleep …'`).
+        on_pseudo_terminal: false,
     };
     let rendered = block.render();
     log.line(&rendered);

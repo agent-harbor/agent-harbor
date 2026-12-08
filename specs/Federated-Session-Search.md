@@ -92,9 +92,9 @@ sequenceDiagram
             Daemon->>LocalScanner: Convert local native file -> AHR / SessionEvents on the fly
             Daemon-->>Dev: Render Session Viewer / Timeline
         else Session is Remote Native
-            Dev->>Daemon: ah session inspect <hit-remote-id>
-            Daemon->>Server: GET /api/v1/sessions/<hit-remote-id>/events
-            Server->>Exec: RPC StreamNativeSessionEvents(hit.path)
+            Dev->>Daemon: ah session inspect <hit.native_ref>
+            Daemon->>Server: GET /api/v1/native-sessions/<native_ref>/events
+            Server->>Exec: RPC StreamNativeSessionEvents(native_ref)
             Exec->>Exec: Convert native JSONL -> AHR / SessionEvents on the fly
             Exec-->>Server: Stream<SessionEvent>
             Server-->>Daemon: Stream<SessionEvent>
@@ -141,7 +141,8 @@ Search results are delivered **asynchronously with streaming** as soon as they a
    - Event types:
      - `event: hit` — Emitted whenever a node (local scanner, local AH index, or remote executor) finds a matching session.
      - `event: progress` — Emitted when an individual node completes its search (e.g. `{"node": "local", "status": "completed", "duration_ms": 12}`).
-     - `event: done` — Emitted when all nodes (Tier 1 and Tier 2) have completed or reached their timeout deadline.
+     - `event: done` — Emitted when all nodes (Tier 1 and Tier 2) have completed, failed or reached their timeout deadline. It counts each outcome (`completed_nodes`, `timed_out_nodes`, `failed_nodes`), so a client tells a complete search from a partial one.
+   - A query is its stream. A client that replaces a query closes the old stream, and a closed stream cancels the query: the server cancels its outstanding executor requests rather than letting them run to `timeout_ms`.
 
 ```http
 GET /api/v1/search/sessions?q=<query>&stream=true&include_native=true HTTP/1.1
@@ -158,7 +159,7 @@ event: hit
 data: {"session_kind":"agent_native","session_id":"codex-20260924","source_agent":"codex","title":"Refactor router","origin_node":"exec-gpu-01","origin_server":"prod-east",...}
 
 event: done
-data: {"total_hits":3,"completed_nodes":4,"timed_out_nodes":0,"elapsed_ms":142}
+data: {"total_hits":3,"completed_nodes":4,"timed_out_nodes":0,"failed_nodes":0,"elapsed_ms":142}
 ```
 
 ### 3.2 Tier 1: Client / Local Daemon to Local Node & Upstream Servers
@@ -177,7 +178,7 @@ The local daemon initiates parallel streaming searches across:
 
 When an Agent Harbor server receives a session search request, it executes two concurrent operations:
 
-1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry their provenance: origin node and host, native id and path (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant, which covers every recorded session in full (Fleet-Session-Archive.md §4 specifies the index, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`query`, `hits`, `total_hits`, `truncated`, `elapsed_ms`); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
+1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry their provenance: origin node and host, native id and path (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant (Fleet-Session-Archive.md §4 specifies the index, what it covers and within which bounds, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`SessionSearchResponse`, Fleet-Session-Archive.md §4); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
 2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
 
 ```protobuf
@@ -197,7 +198,7 @@ message SearchNativeSessionsResponse {
 }
 ```
 
-As each executor finishes or streams back hits, the server immediately forwards them to the downstream local daemon stream without waiting for other executors. If an individual executor is slow or fails to respond within `timeout_ms`, the server logs a warning, skips that executor, and completes the stream without failing the developer's search.
+As each executor finishes or streams back hits, the server immediately forwards them to the downstream local daemon stream without waiting for other executors. If an individual executor is slow or fails to respond within `timeout_ms`, the server logs a warning, skips that executor (its hits already forwarded stay), counts it in `done` as timed out or failed, and completes the stream without failing the developer's search.
 
 ---
 
@@ -396,6 +397,7 @@ pub enum SessionSearchHit {
         origin_server: Option<String>,// None for local, Some("work-server") for remote
         node_hostname: String,
         native_file_path: String,
+        native_ref: Option<String>,   // a remote hit's inspection reference (§6); None for local
         working_directory: Option<String>,
         created_at: Option<DateTime<Utc>>,
         updated_at: DateTime<Utc>,
@@ -501,6 +503,27 @@ When a developer clicks or inspects an `agent_native` session hit, Agent Harbor 
                  [UI View / Timeline] (Fully populated!)
 ```
 
+### Addressing a remote native session
+
+A remote native session is not a recorded session, so it has no session id on
+the server and is never read through `/api/v1/sessions/{id}`. The server that
+forwards a remote `agent_native` hit gives it a `native_ref`: an opaque
+reference the server issues and keeps, naming the executor, the native store
+root the executor's scanner found the file under, the file, its size and
+modification time when the hit was made, and the caller and scope the search
+ran for. A reference expires with the search's result set.
+
+`GET /api/v1/native-sessions/{native_ref}/events` streams the session's
+converted events. The server authorizes every request again, as the caller the
+reference was issued to, against the scope the search was allowed (an unknown,
+expired or foreign reference is `404`), and calls `StreamNativeSessionEvents`
+with the reference's executor, root and file, never with a path a client sent.
+The executor reads the file only when it lies inside one of the native store
+roots of §4 after symbolic links are resolved, and answers
+`409 native-session-changed` when the file's size or modification time no
+longer match the reference, so the caller searches again rather than reading
+a transcript the hit did not describe.
+
 ### Conversion Mechanics & Existing Code Reuse
 
 The on-the-fly streaming pipeline reuses Agent Harbor's battle-tested session conversion and watcher infrastructure rather than reimplementing parsers:
@@ -551,7 +574,7 @@ Because native sessions were executed without Agent Harbor's copy-on-write files
 
 #### Mandatory Disclaimer Policy
 
-Whenever an `agent_native` session is forked, the system MUST enforce an explicit warning:
+The warning follows the session's snapshots, not its kind. Whenever a session without filesystem snapshots is forked, that is every `agent_native` session and every `agent_harbor` session whose `has_filesystem_snapshots` is `false` (an imported session, for one), the system MUST enforce an explicit warning, and the fork starts from the current files of the target workspace:
 
 > **⚠️ Warning: Forking Native Agent Session Without Filesystem Snapshots**
 >
@@ -576,7 +599,7 @@ For non-interactive scripts and CI workflows, the disclaimer can be acknowledged
 
 #### TUI & WebUI Modal
 
-In the TUI and WebUI, clicking **Fork** or pressing `F` on an `agent_native` task card opens a modal dialog featuring an amber caution icon, explaining the snapshotless condition, with `[Proceed with Fork]` and `[Cancel]` buttons.
+In the TUI and WebUI, clicking **Fork** or pressing `F` on the card of a session without filesystem snapshots opens a modal dialog featuring an amber caution icon, explaining the snapshotless condition, with `[Proceed with Fork]` and `[Cancel]` buttons.
 
 ---
 
@@ -584,30 +607,11 @@ In the TUI and WebUI, clicking **Fork** or pressing `F` on an `agent_native` tas
 
 ### 8.1 `ah search --sessions`
 
-```text
-ah search --sessions [OPTIONS] <QUERY>
+`ah search --sessions <QUERY>` searches all Agent Harbor and agent-native
+sessions across the local machine, connected upstream servers, and enrolled
+executors. Its options and output formats are specified in
+[CLI/search.md](CLI/search.md) § `ah search`.
 
-DESCRIPTION
-  Search across all Agent Harbor and agent-native sessions across the local
-  machine, connected upstream servers, and enrolled executors.
-
-OPTIONS
-  --agent <AGENT>            Filter by agent type (e.g. claude-code, codex, opencode)
-  --server <NAME|all>        Target specific upstream server (default: all)
-  --executor <NAME|all>      Target specific executor (default: all)
-  --include-native <BOOL>    Include external agent-native sessions (default: true)
-  --limit <N>                Maximum results to return (default: 20)
-  --format <text|json>       Output format (default: text)
-  --timeout <SECS>           Search timeout per executor in seconds (default: 3)
-```
-
-Built so far (FSA5, [Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4):
-`--server <NAME|URL>` (one server; without it, this machine's daemon),
-`--agent`, `--limit` and `--format text|table|json` (`table` is the same
-table as `text`: one row per hit, then where it matched and the snippet).
-The server answers from its own index. `--server all`, `--executor`,
-`--include-native` and `--timeout` need the executors' fan-out and the merge
-of several servers, which are planned; so is the example output below.
 `ah session show <ID> --around <QUERY> [--context <N>]` prints the turns of
 one session around the turns that match.
 

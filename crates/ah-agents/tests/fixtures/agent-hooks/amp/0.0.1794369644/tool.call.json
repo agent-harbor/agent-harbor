@@ -1,0 +1,93 @@
+{
+  "event": {
+    "thread": {
+      "id": "T-22ca0891-d942-4a56-9285-1a74bccdd947"
+    },
+    "toolUseID": "TU-641c9d9db94f41a19180cf",
+    "tool": "Bash",
+    "input": {
+      "cmd": "echo ah-deny-me"
+    }
+  },
+  "ctx": {
+    "tools": {},
+    "ui": {},
+    "ai": {},
+    "system": {
+      "workspaceRoot": {
+        "scheme": "file",
+        "authority": "",
+        "path": "/WORKSPACE",
+        "query": "",
+        "fragment": ""
+      },
+      "cacheDirectory": "/HOME/.cache/amp/plugin-cache/ah-capture",
+      "ampURL": "http://127.0.0.1:18931/",
+      "user": {
+        "email": "auth-bypass-user@example.com",
+        "workspace": null
+      },
+      "executor": {
+        "kind": "local"
+      }
+    },
+    "logger": {},
+    "thread": {
+      "id": "T-22ca0891-d942-4a56-9285-1a74bccdd947",
+      "title": {
+        "options": {
+          "getMethod": "thread.title",
+          "subscribeMethod": "thread.title.subscribe",
+          "unsubscribeMethod": "thread.title.unsubscribe",
+          "requestOptions": {
+            "invocation": {
+              "kind": "tool",
+              "id": "TU-641c9d9db94f41a19180cf"
+            }
+          }
+        },
+        "hasCurrentValue": false,
+        "currentValue": null,
+        "subscribers": {},
+        "subscriptionID": null
+      },
+      "state": {
+        "options": {
+          "getMethod": "thread.state",
+          "subscribeMethod": "thread.state.subscribe",
+          "unsubscribeMethod": "thread.state.unsubscribe",
+          "requestOptions": {
+            "invocation": {
+              "kind": "tool",
+              "id": "TU-641c9d9db94f41a19180cf"
+            }
+          }
+        },
+        "hasCurrentValue": false,
+        "currentValue": null,
+        "subscribers": {},
+        "subscriptionID": null
+      },
+      "executor": {
+        "connected": {
+          "options": {
+            "initialValueFromSubscription": true,
+            "getMethod": "thread.executor.connected",
+            "subscribeMethod": "thread.executor.connected.subscribe",
+            "unsubscribeMethod": "thread.executor.connected.unsubscribe",
+            "requestOptions": {
+              "invocation": {
+                "kind": "tool",
+                "id": "TU-641c9d9db94f41a19180cf"
+              }
+            }
+          },
+          "hasCurrentValue": false,
+          "currentValue": null,
+          "subscribers": {},
+          "subscriptionID": null
+        }
+      }
+    }
+  }
+}

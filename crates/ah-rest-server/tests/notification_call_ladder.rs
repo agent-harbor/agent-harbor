@@ -25,7 +25,9 @@ use ah_bot_manager::MockTelegramApiClient;
 use ah_core::communication::{ChannelRouter, CommunicationChannel};
 use ah_core::telegram_channel::TelegramChannel;
 use ah_local_db::DEFAULT_TENANT_ID;
-use ah_notification_routing::webpush_crypto::{VapidKey, b64url_encode, subscriber_keypair};
+use ah_notification_routing::webpush_crypto::{
+    VapidKey, b64url_encode, decrypt_for_subscriber, subscriber_keypair,
+};
 use ah_notification_routing::{NewPushSubscription, PushProvider, PushSink, Sink, WebPushProvider};
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
@@ -54,6 +56,9 @@ struct Booted {
     state: ah_rest_server::state::AppState,
     telegram: Arc<MockTelegramApiClient>,
     push_service: MockServer,
+    /// The phone's subscription keys, to read what the hub pushed to it.
+    subscriber_private: String,
+    subscriber_auth: String,
     _serve: tokio::task::JoinHandle<()>,
 }
 
@@ -90,7 +95,8 @@ async fn boot() -> Booted {
         vec![provider.clone() as Arc<dyn PushProvider>],
     )) as Arc<dyn Sink>);
     state.notification_webpush = Some(provider);
-    let (_, p256dh) = subscriber_keypair();
+    let (subscriber_private, p256dh) = subscriber_keypair();
+    let subscriber_auth = b64url_encode(uuid::Uuid::new_v4().as_bytes());
     store
         .register_push_subscription(
             DEFAULT_TENANT_ID,
@@ -102,7 +108,7 @@ async fn boot() -> Booted {
                 provider: "webpush".into(),
                 endpoint: format!("{}/wpush/alice", push_service.uri()),
                 p256dh,
-                auth_secret: b64url_encode(uuid::Uuid::new_v4().as_bytes()),
+                auth_secret: subscriber_auth.clone(),
             },
         )
         .await
@@ -119,6 +125,8 @@ async fn boot() -> Booted {
         state,
         telegram,
         push_service,
+        subscriber_private,
+        subscriber_auth,
         _serve: serve,
     };
     // The operator's order: screen, phone, Telegram.
@@ -228,13 +236,43 @@ async fn publish_call(boot: &Booted) -> String {
     v["id"].as_str().unwrap().to_string()
 }
 
+/// The payloads the phone received, decrypted as its browser would.
+async fn push_payloads(boot: &Booted) -> Vec<Value> {
+    boot.push_service
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|req| {
+            let plain =
+                decrypt_for_subscriber(&req.body, &boot.subscriber_private, &boot.subscriber_auth)
+                    .expect("the phone can decrypt its push");
+            serde_json::from_slice(&plain).expect("a push payload is JSON")
+        })
+        .collect()
+}
+
 async fn pushes(boot: &Booted) -> usize {
     boot.push_service.received_requests().await.unwrap().len()
 }
 
-async fn sweep_at(boot: &Booted, secs_from_now: i64) {
+/// Sweep `offset_secs` after the call's current step deadline (negative:
+/// before it), as recorded in its escalation row. Relative to the recorded
+/// deadline rather than the wall clock: on a loaded host more than a second
+/// can pass between publishing and sweeping, and a sweep at "now + 44 s" then
+/// lands after a 45 s deadline set at publish time.
+async fn sweep_at_deadline(boot: &Booted, id: &str, offset_secs: i64) {
+    let store = boot.state.notification_routes.as_ref().expect("the notification store");
+    let row = store
+        .get_escalation(
+            DEFAULT_TENANT_ID,
+            uuid::Uuid::parse_str(id).expect("a notification id"),
+        )
+        .await
+        .expect("read the escalation")
+        .expect("the call's walk is recorded");
     let esc = boot.state.notification_sinks.escalator().expect("escalator");
-    esc.run_once_at(Utc::now() + chrono::Duration::seconds(secs_from_now))
+    esc.run_once_at(row.deadline + chrono::Duration::seconds(offset_secs))
         .await
         .expect("sweep");
 }
@@ -264,14 +302,14 @@ async fn urgent_call_rings_screen_then_phone_then_channel_in_turn() {
     assert!(boot.telegram.outbox().is_empty());
 
     // Within the screen's 45 s nothing else moves; after them, the phone.
-    sweep_at(&boot, 44).await;
+    sweep_at_deadline(&boot, &id, -1).await;
     assert_eq!(pushes(&boot).await, 0);
-    sweep_at(&boot, 46).await;
+    sweep_at_deadline(&boot, &id, 1).await;
     assert_eq!(pushes(&boot).await, 1, "then the phone");
     assert!(boot.telegram.outbox().is_empty());
 
     // After the phone's 45 s, Telegram — once, with the call link.
-    sweep_at(&boot, 46 + 46).await;
+    sweep_at_deadline(&boot, &id, 1).await;
     let sent = boot.telegram.outbox();
     assert_eq!(sent.len(), 1, "then the chat channel");
     assert_eq!(pushes(&boot).await, 1);
@@ -287,8 +325,8 @@ async fn answer_on_phone_retracts_screen_and_channel_within_one_second() {
     let mut stream = Stream::open(&boot, "tab-1").await;
     let id = publish_call(&boot).await;
     let (_, delivered) = stream.next(Duration::from_secs(5)).await.expect("rings");
-    sweep_at(&boot, 46).await;
-    sweep_at(&boot, 92).await;
+    sweep_at_deadline(&boot, &id, 1).await;
+    sweep_at_deadline(&boot, &id, 1).await;
     assert_eq!((pushes(&boot).await, boot.telegram.outbox().len()), (1, 1));
 
     let started = Instant::now();
@@ -334,4 +372,13 @@ async fn away_user_goes_straight_to_push() {
     publish_call(&boot).await;
     assert_eq!(pushes(&boot).await, 1, "the first ring is the phone");
     assert!(boot.telegram.outbox().is_empty());
+    // An UrgentCall reaches the phone as a `call`, which the PWA's service
+    // worker keeps showing until it is answered, declined or retracted, with
+    // its actions in the Notifications API's shape (Phone-PWA.md § Push).
+    let payload = &push_payloads(&boot).await[0];
+    assert_eq!(payload["kind"], "call");
+    assert_eq!(
+        payload["actions"],
+        json!([{ "action": "answer", "title": "Answer" }, { "action": "decline", "title": "Decline" }])
+    );
 }

@@ -4,7 +4,7 @@
  *
  * Open-source fallback for the commercial Marketplace feature-slot (PM2).
  *
- * The in-product Marketplace (per-Extra SKU catalog, entitlement state, paid
+ * The in-product Marketplace (per-Extension SKU catalog, entitlement state, paid
  * purchase via Stripe Checkout) is a platform (commercial) feature. The
  * open-dashboard route shell renders the real page ONLY when the platform
  * `billing` capability is enabled (`PlatformOnly`); in local/OSS mode the shell

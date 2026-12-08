@@ -5,7 +5,7 @@
 :current_milestone: HSS1
 :manager: @session-search-mgr
 :next_steps: HSS1 is the current milestone; see its entry below. (Added 2026-11-29 so the milestone lint passes; the manager may replace it.)
-:last_updated: 2026-11-23
+:last_updated: 2026-12-04
 :executive_summary: Operator request 2026-11-17: every agent session and chat from every device is indexed on the hub and searchable from any device: in the WebUI (search box in the storybook position of the dashboard and task-details pages) and in a CLI with sophisticated query operators for humans and agents. Scope decided: OSS hub (tenant zero, macbook-2012) first; commercial tenants later.
 :END:
 
@@ -13,7 +13,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 
 | Host            | Queue                  | Notes                                                              |
 |-----------------+------------------------+--------------------------------------------------------------------|
-| gpu-server-002  | HSS2 HSS3 HSS4 HSS5    | platform-neutral Rust and WebUI; same host as the FSA driver       |
+| gpu-server-002  | HSS2 HSS3 HSS4 HSS8 HSS5 | platform-neutral Rust and WebUI; same host as the FSA driver       |
 | m4              | HSS1 HSS6              | rollout, macOS stores, browser-automation chats; verifies on a Mac |
 | high-mem-server | HSS7                   | acceptance runbook against the live hub                            |
 
@@ -23,7 +23,7 @@ Executor table (old-school tmux fleet campaign, manager =session-search-mgr= on 
 :related_specs: Fleet-Session-Archive.md, Federated-Session-Search.md, CLI/search.md, Encrypted-Chat-History-Database.md, Design-System/WebUI/dashboard.md, Design-System/WebUI/task-details.md, WebUI-PRD.md (WHOME-AREQ9)
 :END:
 
-The governing requirements are HSS-AREQ1 to HSS-AREQ6 in
+The governing requirements are HSS-AREQ1 to HSS-AREQ9 in
 [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]; the
 decisions below are recorded there.
 
@@ -36,6 +36,17 @@ decisions below are recorded there.
   history) belong to the FSA campaign. HSS1 waits on FSA13 being deployed.
 - =ah search --sessions= takes free text, =--agent=, =--server=, =--format=.
   It has no query operators.
+
+** Ordering with SDS30 (fsa-mgr, operator decision 2026-12-01)
+SDS30 "Drop the blind indices; search from FTS5 inside the encrypted
+databases" (driver nixos-ci-bare-002:sds-blind-drop@fsa-mgr) lands before the
+backend work of HSS2, HSS3, HSS4 and HSS8. Those milestones query only the
+FTS5 store interfaces (=SessionIndexStore=, =ChatSessionStore= on
+=Fts5HistoryStore=), never the blind-index tables. The filter-language parser,
+the key catalogue and the WebUI box with its =?= menu do not touch storage and
+start in parallel. HSS drivers leave =build_session_blind_index=, the blind-index
+tables, the BM25 ranker, the encrypted FTS snapshot and =ah chat-history search=
+to SDS30, and merge =origin/agents= before starting backend work.
 
 ** Operator decisions (to be recorded in the governing spec as authoritative)
 1. Scope: OSS hub first, commercial tenants later. Per-tenant database and
@@ -54,26 +65,207 @@ decisions below are recorded there.
 
 ** HSS1: Hub deployed with FSA13 and the whole fleet's history uploaded
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA13 in the dotfiles =agent-harbor= pin
 :complexity: medium
 :END:
 *** Deliverables
-- [ ] Pin carries FSA13 (=cafcc2e7c7=); macbook-2012 switched to it.
+- [x] Pin carries FSA13 (=cafcc2e7c7=); macbook-2012 switched to it.
+  Done by agent-upgrades: pin 25.3, which carries FSA13, has run on the hub
+  since 2026-12-01 00:55. The hub now runs the 25.3 hotfix line (Build F).
+  Recorded from the manager's report of 2026-12-02.
 - [ ] m4's import retried: the 2,909 refused sessions upload, no
   =database is locked= errors.
+  The manager runs it from a shell after hub-hff4 (see "State on
+  2026-12-02"). m4's hourly launchd import cannot reach the hub, so it
+  cannot retry them
+  ([[file:../issues/2026-12-01-the-macos-hourly-session-import-cannot-reach-the-hub-no-route-to-host.org][issue]],
+  owned by agent-upgrades).
 - [ ] Staggered rollout of the enabled import: small batches, home-pc last,
   hub load and database growth checked between batches; eli-pc via
-  =home-switch.ps1=.
-- [ ] Per-host count of local sessions against hub-held sessions.
+  =home-switch.ps1=. The plan is "Rollout plan" below.
+- [x] Per-host count of local sessions against hub-held sessions.
+  =ah session import --count= (=specs/CLI/session.md=) asks the hub
+  through =POST /api/v1/sessions/import/held=. That is the bounded,
+  read-only route the operator approved on 2026-12-02
+  ([[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3,
+  "Which of a host's sessions the server holds"). It resolves the issue
+  =issues/2026-12-02-the-hub-has-no-read-only-route-that-says-which-of-a-hosts-imported-sessions-it-holds.org=,
+  which is deleted, as resolved issues are.
+  The route reaches the hub only with a hub build after hub-hff4, which is
+  agent-upgrades' lane. Until then the hub refuses the lookup, so the
+  count exits non-zero and reports nothing.
+- [x] Per-host limits on the two import routes, and the client's pacing
+  (agent-upgrades, 2026-12-03 and 2026-12-04; the operator may overrule):
+  =POST /api/v1/sessions/import/held= admits 12 requests a minute per host
+  and =POST /api/v1/sessions/import= 120. Past that the server answers =429=
+  with =Retry-After=, before it reads the body or the database. A
+  =session_import= token is counted under its executor. The owner's
+  credential, which every fleet host uses on the hub, is counted per device
+  named in the =X-AH-Device-Id= header, and also in a tenant-wide backstop
+  of 600 registrations and 60 lookups a minute. Without the header a
+  request shares one "unknown device" bucket as large as the backstop (600
+  and 60), so hosts on an older =ah= are not held to one device's limit; a
+  malformed header is =400=. A multi-tenant server refuses the owner's
+  credential with =403= before it reads the header or counts the request.
+  The header is trusted: it guards against one host's buggy loop, not a
+  hostile host. Tokens are not counted in the backstop. The upload and
+  =--count= send the header and wait out a =429= (1 to 60 s a wait, 20
+  retries a request, each wait logged) instead of failing, so a backfill is
+  paced. The append and finalize routes are not limited. Recorded in
+  [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3,
+  "Request limits of the import routes". Per-host enrollment tokens
+  (agent-upgrades' enrollment work) are to replace the device header. The
+  hub has these limits only once a hub build carries them (agent-upgrades'
+  lane).
 *** Verification
 - test_name: hub session count per host
   description: After every host's first import, =ah search --sessions --format json= lists sessions from each host and none of the uploads were refused.
   status: pending
+- test_name: the_count_sorts_every_session_into_its_category
+  description: Against a real server and real imports, =ah session import --count= sorts each session into one category. One is held as it is now, one was appended to since its upload (held but older), one was left unfinished by a killed run, one was never uploaded, and one the server refused (missing, with its retry marker). The test checks the per-agent and total counts, the bounded missing sample, the JSON shape, the table, and the same answer in batches of two keys.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
+- test_name: a_grown_session_whose_finalize_waits_counts_as_growing
+  description: A session that grew after its upload, whose finalize the import deferred because its file changed within six hours (design choice: session-search-mgr, 2026-12-05; Fleet-Session-Archive.md §3 "Finalize of a grown session"), is counted as =growing= (finalize deferred), not as held or =upload_unfinished=, in the JSON and the table. A first upload a killed run left unfinished still counts as =upload_unfinished=.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
+- test_name: an_unreachable_server_fails_the_count_without_a_report
+  description: A server that cannot be reached fails the count with a non-zero exit and a message that says so, and prints no report.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
+- test_name: held_lookup_answers_every_state_from_the_rows_alone
+  description: =POST /api/v1/sessions/import/held= answers held and finalized, held but unfinished, and not held. It is keyed under the caller's own origin (device or token). It still answers after the session's recording is deleted, so it reads no recording, and it writes nothing.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_is_bounded_and_validated
+  description: 500 keys are answered; 501 are refused with =400= naming the bound. A malformed key or a missing device id is =400=, and a request with no credential is =401=.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_is_confined_to_the_tokens_tenant_and_executor
+  description: On a multi-tenant server a =session_import= token sees only its own executor's keys in its own tenant. The same key under another executor, or under the same executor id in another tenant, is not held. A user's JWT, the API key and a token on behalf of no user are refused.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_plans_are_key_lookups_on_sqlite
+  description: On SQLite with 3,000 imports, =EXPLAIN QUERY PLAN= of the statements the route runs shows only keyed searches: the unique key of =imported_sessions= and the primary keys, with no table scan.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_admits_twelve_a_minute_per_token
+  description: At the default limits (asserted: 12 and 120 a minute per host, 60 and 600 per backstop), one =session_import= token's 13th held lookup in a minute is =429= with a =Retry-After= within the minute, and so is a new token of the same executor. Another executor's token and the owner's API key are admitted, and the registration counts in its own buckets.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: registration_admits_120_a_minute_per_credential
+  description: At the default limits, one token's 121st registration in a minute is =429=; the 120 before it reach the handler (malformed, =400=), and another token still registers.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: over_limit_requests_do_no_database_work_and_the_window_recovers
+  description: With lowered limits on a manual limiter clock, an over-limit registration with a malformed body is =429=, not =400=, and a valid over-limit one creates no session. Token registrations are not counted in the owner's backstop. Once the clock passes the window, both routes admit the token again.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: owner_devices_have_their_own_buckets_under_a_tenant_backstop
+  description: With the owner's key, each =X-AH-Device-Id= device has its own limit, and one device being limited does not limit another. The tenant backstop limits the sum across devices, refusing a device that still has room. Neither the body's =device_id= nor =X-User-Id= changes the bucket. Both routes are checked, and both recover past the window.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: the_unknown_device_has_the_backstops_size_under_the_same_backstop
+  description: Requests without the header share the unknown device's bucket whatever their body names. It admits past the per-device limit and is refused at the backstop's size; a named device is still held to the per-device limit, and the unknown device and the named devices together are capped by the backstop, on both routes.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_malformed_device_header_is_refused_and_counted_nowhere
+  description: On a single-user server a header that is not a device id is =400= on both routes and is counted in no bucket. A token's request does not read the header.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_multi_tenant_server_refuses_owner_credentials_before_the_header
+  description: On a multi-tenant server a user's JWT is =403= on both routes, not =400=, even with a malformed =X-AH-Device-Id=, and is counted in no bucket, so past every limit it is still =403=, never =429=.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_request_in_two_buckets_needs_both
+  description: A request counting in a device bucket and the backstop is admitted only when both admit it and is then counted in both; a refusal by either counts in neither and waits the longer wait.
+  status: passing
+  file: crates/ah-rest-server/src/middleware/rate_limit.rs
+- test_name: two_devices_with_the_owner_key_are_counted_apart
+  description: Two devices uploading with the same owner key through the upload engine, against three registrations per device on a clock that never moves, both complete with no =429=. Afterwards each device's bucket is full, so the upload sent each device's id in =X-AH-Device-Id=, and a request without the header (the unknown device) is still admitted.
+  status: passing
+  file: crates/ah-cli/tests/session_import_upload.rs
+- test_name: sliding_window_memory_is_bounded_by_its_key_bound
+  description: The limiter keeps at most its bound of keys whatever number of distinct keys arrive (10,000 in one window against a bound of 100). Idle keys are dropped first, then the key whose latest request is the oldest.
+  status: passing
+  file: crates/ah-rest-server/src/middleware/rate_limit.rs
+- test_name: an_upload_over_the_registration_limit_is_paced_not_failed
+  description: Against a server that admits two registrations per 2-second window, =ah session import --upload= of five sessions waits out the =429= answers, uploads all five with none =failed=, and logs each wait.
+  status: passing
+  file: crates/ah-cli/tests/session_import_upload.rs
+- test_name: a_server_that_keeps_refusing_ends_the_session_failed_not_hung
+  description: A server that never admits the registration ends the session =failed= with the =429= after the bounded retries (lowered to two by the test hook), each wait and the giving up logged, and the run exits non-zero instead of hanging.
+  status: passing
+  file: crates/ah-cli/tests/session_import_upload.rs
+- test_name: the_count_paces_its_lookups_to_the_servers_limit
+  description: Against a server that admits two held lookups per 2-second window, =ah session import --count --batch-size 1= over five sessions makes its five lookups by waiting out the =429= answers, logs each wait, and reports all five held.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
+- test_name: held_lookup_plans_are_key_lookups_on_postgres
+  description: On the ephemeral PostgreSQL cluster with 3,000 imports, analyzed, =EXPLAIN= of the same statements uses =imported_sessions_key= and =recordings_index_pkey=, with no sequential scan.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_held_api.rs
+*** Implementation Details
+**** State on 2026-12-02 (manager's report)
+- The hub (macbook-2012) has run pin 25.3, which carries FSA13, since
+  2026-12-01 00:55. It now runs the 25.3 hotfix line (Build F).
+- The hub's history writes have failed since 2026-12-01 01:58, blocked by a
+  stuck SDS3 segment-upgrade transaction. The fix is hotfix hub-hff4,
+  followed by a paced catch-up. Until both are done, every count read from
+  the hub is unreliable: sessions uploaded since 01:58 may be missing from
+  the index while their uploads succeeded.
+- The macOS hosts' hourly launchd import cannot reach the hub ("No route to
+  host"; the issue linked from the m4 row is owned by agent-upgrades). m4's
+  retry is therefore a shell run by the manager after hub-hff4.
+**** Rollout plan
+The switch is on for every host: dotfiles =config/session-import.json= has
+=enable: true=, =excludeHosts: []=. A host starts importing at its next
+=home-switch=, and its first run uploads its whole history. The rollout
+therefore stages the switches. The switch is read at =home-switch= time,
+so listing a host in =excludeHosts= stops its import only once the host is
+switched again. Every switch is made by the manager or by agent-upgrades,
+never by a driver.
+
+1. *Before the first batch.* hub-hff4 is deployed and its paced catch-up
+   has finished. The hub's history writes succeed again, and no
+   =database is locked= or pool-timeout errors are in its log. Record the
+   baseline: the database size, the blob store size and the hub's memory.
+   It is recommended, not required, that the hosts get the =ah= that sends
+   =X-AH-Device-Id= and waits out a =429= before, or together with, the
+   hub build that carries the import routes' request limits. An older =ah=
+   sends no device header, so all such hosts share one "unknown device"
+   limit as large as the backstop, 600 registrations a minute, and only
+   past that fail sessions until their next hourly run; the new =ah= holds
+   each host to its own limit instead (Fleet-Session-Archive.md §3, "Hosts
+   on an older =ah=").
+2. *m4 first.* The manager's shell run of
+   =ah session import --upload --server macbook-2012= on m4 retries the
+   2,909 refused sessions. The m4 row closes when that run reports no
+   =failed= session.
+3. *Small batches, one or two hosts each:* the Linux servers first, then
+   the remaining macOS hosts. Each macOS host is run from a shell until the
+   launchd issue is fixed. Then eli-pc, through =home-switch.ps1=, which
+   installs the hourly scheduled task. home-pc goes last, alone.
+4. *For each host in a batch:* run the per-host count before the switch.
+   Switch the host (or run the import from a shell), wait for its first
+   run to finish, and read its import log. Then run the count again. The
+   count is =ah session import --count --server macbook-2012 --format json=,
+   which writes nothing. It needs the hub build after hub-hff4 that carries
+   its route. Before that, the host's own report
+   (=ah session import --upload --dry-run --all --json=, which writes
+   nothing) gives the local side only.
+5. *Between batches:* check the hub's load. Its device-token introspection
+   answered throughout, there were no pool timeouts or
+   =database is locked= errors, and its memory stayed bounded. Check the
+   database and blob-store growth against the sizes the batch uploaded. The
+   next batch starts only after the hub has stayed healthy through one
+   full hourly cycle of every host switched so far. If a check fails, stop:
+   list the batch's hosts in =excludeHosts= and switch them again.
 
 ** HSS2: Extend the shared filter language for session search
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA5
 :complexity: large
 :END:
@@ -83,38 +275,194 @@ the History search box: =key:value= terms, the sigils =#=, =@= and =!=, =-=
 negation, =?= opening the menu of keys, =?key:= as an alias of =key:=. One
 grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 *** Deliverables
-- [ ] Read the amendment's current key set and sigil meanings; list the gaps
+- [X] Read the amendment's current key set and sigil meanings; list the gaps
   for session search.
-- [ ] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
+- [X] Add the scope keys of HSS-AREQ7: =title:=, =session:=, =content:=,
+  =issue:=, =milestone:=; a query with no scope searches every kind.
+- [X] Add keys: =agent:=, =host:=, =repo:=, =branch:=, =cwd:=, =model:=,
   =tool:=, =file:=, =url:=, =pr:=, =role:=, =source:= (native, imported, chat,
   browser), =has:=; time keys =after:=, =before:=, =since:= with relative
   forms (=7d=). Keys already in the language keep their meaning.
-- [ ] Add phrases, =OR=, grouping, wildcards and regular expressions
-  (=pg_trgm=-backed) where the language lacks them.
-- [ ] One parser, shared by the hub, the CLI and the WebUI (a Rust crate
-  compiled to WASM for completion, or a served key catalogue); the key
-  catalogue also feeds the =?= menu so help and completion cannot drift.
-- [ ] Bad queries return an error naming the operator and position.
+- [X] The text operators are those the FTS5 store supports (SDS30,
+  Encrypted-Chat-History-Database.md): phrases, =prefix*=, and substring
+  match through trigrams. There is NO regular-expression operator; the
+  grammar does not define one, and a query that uses one gets the HSS2
+  error naming the operator. Typo tolerance appears only as suggestions
+  ("did you mean"), never as matches. Boolean =OR=, =-term= negation and
+  grouping are kept only if the store runs them natively; SDS30's spec
+  decides, and this plan follows it. PostgreSQL with =pg_trgm= is the hosted
+  platform's direction (FSA12), not today's hub.
+- [X] One parser: the Rust parser (=crates/ah-search-query=) is
+  authoritative for the hub and the CLI; the WebUI's TypeScript reading
+  (=session-search-query.ts=) is for completion only and is kept in step by
+  the shared conformance fixtures
+  (=crates/ah-search-query/tests/fixtures/session_query_conformance.json=,
+  162 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
+  and the vitest suite =session-search-query.test.ts=); one key catalogue
+  feeds the parser and the =?= menu so help and completion cannot drift.
+  Approved by the operator on 2026-12-03 (no WebAssembly).
+- [X] Bad queries return an error naming the operator and position.
+- [X] =-term= is an exclusion, per session (operator decision 2026-12-05,
+  spec "Exclusion" under "Text operators"): the parser, its AST
+  (=TermKind::Exclusion=, =SessionQuery::excluded=), the WebUI's reading,
+  the conformance fixtures, =--help-query= and the agents' guide. The CLI
+  refuses it as =not_served= and the box leaves it out of =q= until the hub
+  evaluates it (the next deliverable).
+- [ ] Backend, after SDS30: the hub evaluates exclusions. An FTS5 =NOT=
+  within the query's column scope and a session-level anti-join
+  (=session_id NOT IN (SELECT session_id FROM <index> WHERE <index> MATCH
+  word)=), so a session that holds the term anywhere is dropped with all its
+  hits; paging by keyset cursors, so the exclusion stays correct across
+  pages. Then =HubCapabilities= serves it in the CLI and the box sends it.
+*** Implementation Notes
+- 2026-12-02 (parser and catalogue pass, no backend; the backend waits for
+  SDS30). The deliverables ticked above are the language, the parser and the
+  catalogue; none is wired to a store or to =GET /api/v1/search/sessions=,
+  so the verification below stays pending.
+- Spec: [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]
+  section "The session-search query language (HSS2)": the gap list, the key
+  catalogue, scopes, text operators, regular-expression rejection, the error
+  shape, and the design (one JSON catalogue, Rust parser, conformance
+  fixtures, no WebAssembly). The decisions it records are marked /Decision/
+  for the operator's review.
+- Catalogue: =webui/shared/src/lib/session-search-catalogue.json=, embedded
+  by the Rust crate and imported by the WebUI.
+- Parser: =crates/ah-search-query= (=parse=, =SessionQuery::parse=,
+  =QueryErrors::reports=). Tests: unit tests in =src/{catalogue,lex,text,values}.rs=,
+  =tests/session_query.rs=, =tests/conformance.rs=
+  (=conformance_fixtures_parse_as_expected=, over
+  =tests/fixtures/session_query_conformance.json=, 126 cases).
+- WebUI: =webui/shared/src/lib/session-search-query.ts= (parse, canonical
+  form, completion language with the scope keys first in the =?= menu);
+  =filter-language.ts= gains the =regex_unsupported= and =prefix_too_short=
+  codes and the offset of an unclosed quote. =session-search-query.test.ts=:
+  143 tests, including every conformance fixture; run with
+  =cd webui/shared && node ../../node_modules/vitest/vitest.mjs run src/lib/session-search-query.test.ts=.
+- The "One parser" deliverable stays open: the design implemented (one JSON
+  catalogue embedded by the Rust crate and imported by the WebUI, a Rust
+  parser for the hub and the CLI, the WebUI's TypeScript reading checked
+  against the same conformance fixtures, no WebAssembly) is neither of the
+  plan's two options, and the spec records it as a Proposed /Decision/
+  awaiting the operator.
+- 2026-12-03 review run (only =ah-search-query= built; disk exception
+  approved by the manager):
+  =scripts/run-test-suite.sh cargo nextest run -p ah-search-query=: exit 0,
+  40 tests passed, 0 skipped (24 unit, 15 in =tests/session_query.rs=, 1 in
+  =tests/conformance.rs=). The conformance test compares all 126 fixtures: a
+  copy of the fixture file with every case altered made it report
+  "126 cases differ". =cargo clippy -p ah-search-query --all-targets -- -D
+  warnings=: exit 0, no findings. vitest (=session-search-query=,
+  =filter-language=, =history-query=, =history-query-edit=,
+  =history-completion=): 5 files, 182 tests passed; =tsc --noEmit -p
+  webui/shared=: exit 0. Not run: the =milestone-lint= hook, which builds
+  =ah-cli= (disk).
+- Not done here: HSS3 (CLI wiring) and HSS4 (the search box) consume this;
+  the operator matrix needs the backend.
+- 2026-12-03, operator decision (relayed by session-search-mgr): the
+  Rust-authoritative design without WebAssembly is approved (the hub and the
+  CLI parse with =crates/ah-search-query=; the WebUI's reading, kept in line
+  by the shared conformance fixtures, is for completion only), so the "One
+  parser" deliverable is ticked. The operator also approved the section's
+  other rules (sigils, negation, =since:=, the items of =issue:= and
+  =milestone:=, scopes, regex rejection); the spec marks each "approved
+  2026-12-03 by the operator". The free-text =-word= rule is not decided and
+  stays Proposed. The status stays =in_progress=: the verification needs the
+  backend.
+- 2026-12-03, manager decision (HSS3 review): URLs are text. A URL-shaped
+  term (=scheme://…=, scheme =[A-Za-z][A-Za-z0-9+.-]*=, at least one character
+  after =://=, no double quote) is a literal free-text term, never a key, not
+  checked for regular expressions (spec "Terms", "URLs are text").
+  Implemented in =crates/ah-search-query= (=is_url_shaped=, =TextKind::Url=)
+  and =session-search-query.ts= (=isUrlShaped=, kind =url=); the fixture
+  =https://example.com= now reads as a URL instead of the unknown key
+  =https=, and 11 URL cases were added (http and https PR URLs, query string
+  and fragment, beside words, beside a filter, as a scope's term, and the near
+  misses =https:=, =https:/x=, =https://=, =url:https://…=, =-https://…=).
+  Run by the HSS3 review (below): the Rust tests and vitest pass.
+- 2026-12-05, operator decision (relayed by session-search-mgr): =-word= is
+  an exclusion, per session, evaluated on the hub (FTS5 =NOT= within a
+  column scope, a session-level anti-join, keyset cursors). Recorded in the
+  spec as approved, replacing the Proposed literal-word rule. The parser
+  part landed now; the design details it needed are marked as such in the
+  spec, and one is ☐ Proposed for the operator: a query of exclusions alone
+  is the error =exclusion_only=. =-https://…= is now the URL's exclusion
+  instead of the unknown key =-https:=. 22 fixture cases added (162 in
+  all). The hub's evaluation waits for SDS30 (deliverable above).
 *** Verification
+- test_name: exclusion drops whole sessions across pages
+  description: Against a seeded index, =flaky -draft= finds no session holding =draft= anywhere (title, handle or a turn other than the matching one), each paging through keyset cursors returns the same set as one page, and =-"phrase"=, =-prefix*= and =-URL= drop what the positive term would find.
+  status: pending
 - test_name: query operator matrix against a seeded index
   description: Each key, sigil and a representative combination finds exactly the seeded sessions it should; =?key:= and =key:= parse identically.
   status: pending
 
 ** HSS3: CLI for humans and agents
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: HSS2
 :complexity: medium
 :END:
 *** Deliverables
 - [ ] =ah search --sessions= accepts the HSS2 language (=?key:= accepted as =key:=); =--agent= and the
   other flags become shorthands for operators.
-- [ ] Machine-readable output: =--format json|jsonl= with stable fields, exit
+  Not ticked: the CLI parses the whole language (=?key:= is =key:=,
+  =--agent= is =agent:=), but today's hub serves only words, URLs and one
+  =agent:= value, so every other operator is refused as =not_served=; the
+  language is accepted end to end only when the backend reads it (after
+  SDS30), which the verification below checks.
+- [X] Machine-readable output: =--format json|jsonl= with stable fields, exit
   codes that distinguish no hits from an error, =--count=, =--ids-only=.
-- [ ] =ah session show <id> --around <query>= and a resume hand-off that
+- [X] =ah session show <id> --around <query>= and a resume hand-off that
   prints the command to continue the hit (FSA7).
-- [ ] =ah search --help-query= prints the grammar with examples; a
+- [X] =ah search --help-query= prints the grammar with examples; a
   skill-style one-page guide so agents use it correctly.
+*** Implementation Notes
+- 2026-12-03 (client only; the hub's reading of the language is backend work
+  after SDS30). Spec: [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]
+  new section "The CLI (HSS3)" (each choice marked decided 2026-12-03 by
+  the manager),
+  and [[file:../specs/CLI/search.md][CLI/search.md]] ("Session search query",
+  "Session search output", "Exit status").
+- Code: =crates/ah-cli/src/session_search_query.rs= (parse with
+  =ah-search-query=, map onto what the hub serves: words as =q=, one
+  =agent:= as =agent=; every other operator refused as =not_served=, the hub
+  not asked), =crates/ah-cli/src/session_search_cmd.rs= (=--format
+  table|json|jsonl=, =schema_version= 1, =--count=, =--ids-only=, exit 0/3/2/1,
+  =resume_command=), =crates/ah-cli/src/search.rs= (flags, =--help-query=),
+  =crates/ah-search-query/src/help.rs= (the language's help, key table from
+  the catalogue, examples checked by tests). Guide:
+  =ah-lib/skills/Session-Search.md=. =sort:= added to the catalogue (operator
+  2026-12-03), refused by the CLI until the hub serves it.
+- URLs (manager decision 2026-12-03, recorded in the HSS2 section): a
+  URL-shaped term is literal text, sent in =q= as today's hub already matches
+  it (FSA5's PR-URL case); =the_cli_finds_a_session_by_an_unquoted_pr_url=
+  covers it. "The CLI (HSS3)" is no longer Proposed: its choices are marked
+  decided 2026-12-03 by the manager, and its "URL cannot be searched"
+  consequence is gone.
+- =--around= is served by today's excerpt endpoint (words only); the resume
+  hand-off needs no hub change (FSA7's =ah session resume --agent=).
+- Tests run 2026-12-03 by the HSS3 review, each through
+  =scripts/run-test-suite.sh= under heavy-slot: =cargo nextest run -p
+  ah-search-query=: exit 0, 45 passed (the conformance test checked all 140
+  fixture cases); vitest =session-search-query=, =session-search-results=,
+  =filter-language=, =history-query=, =history-query-edit=,
+  =history-completion=, =search-shortcuts=: exit 0, 7 files, 217 passed
+  (all 140 fixture cases run); =tsc --noEmit -p webui/shared=: exit 0;
+  =cargo nextest run -p ah-cli --lib session_search_query=: exit 0, 14
+  passed; =cargo nextest run -p ah-cli --test session_search_server= (the
+  whole binary, PostgreSQL from =with-ephemeral-postgres.sh=): exit 0, 15
+  passed, FSA5's tests and the HSS3 =the_cli_= tests among them, including
+  =the_cli_finds_a_session_by_an_unquoted_pr_url=. No other =ah-cli= test
+  binary drives =ah search --sessions= or =ah session show --around=.
+  =cargo fmt --check=, =cargo sort --check= (=crates/ah-cli=,
+  =crates/ah-search-query=, root) and =cargo clippy --all-targets -- -D
+  warnings= on =ah-cli= and =ah-search-query=: exit 0.
+- Review fixes: =every_filter_key_parses= failed with "sort untested" (its
+  guard that every catalogue key has a case); a =sort:Recent= case was
+  added. =the_agents_guide_starts_with_a_served_query= failed because the
+  guide did not name =request_failed=; the guide's exit table now does, as
+  CLI/search.md's "Exit status" says. The conformance test now prints how
+  many cases it checked.
 *** Verification
 - test_name: ah search --sessions operators end to end
   description: Human table output and JSON output both honour every HSS2 operator against a test hub.
@@ -122,26 +470,128 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
 
 ** HSS4: WebUI search box with the ? completion practice
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: HSS2
 :complexity: large
 :END:
 Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
-- [ ] Search box on the dashboard and on task details at the position drawn
+- [X] Search box on the dashboard and on task details at the position drawn
   in the storybook (the sidebar filter box).
-- [ ] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
+- [X] The box is the upper-right search box and searches everything
+  (HSS-AREQ7); typing =?= proposes the scope keys first (HSS-AREQ8).
+- [X] Global shortcuts (HSS-AREQ9): Ctrl/Cmd+K focuses the box with no
+  scope, Ctrl/Cmd+Shift+K with =title:= entered; the other scopes only
+  through the =?= completion. Listed in the Keyboard Shortcuts settings table.
+- [X] Typing =?= opens the completion menu of keys (=agent:=, =host:=, ...)
   from the HSS2 catalogue; choosing one inserts =key:= without the question
   mark; =?key:= typed by hand is accepted as an alias and collapses to =key:=.
 - [ ] After =key:=, the menu completes values (hosts, agents, repos, sources
   known to the hub).
-- [ ] Placeholder ends with "Type ? for help"; the box shares the one
+- [X] Placeholder ends with "Type ? for help"; the box shares the one
   background token of the other filter boxes and has the same vertical
   position as the right sidebar's (RS-AREQ19).
-- [ ] Results: hit list with excerpts, source and host badges, a link to the
+- [X] Results: hit list with excerpts, source and host badges, a link to the
   session and its recording.
-- [ ] Storybook stories: empty, ? menu open, value completion, loading,
+- [X] Storybook stories: empty, ? menu open, value completion, loading,
   results, error, no hits; light and dark.
+*** Implementation Notes
+- 2026-12-03 (WebUI only; no Rust or backend change). Spec amended first:
+  [[file:../specs/Hub-Synced-Session-Search.md][Hub-Synced-Session-Search.md]]
+  new section "The search box (HSS4)", marked Proposed: where the box is (the
+  top bar's search box, upper right, on every page that has one; the
+  RS-AREQ19 alignment is between the two sidebars' filter boxes, which only
+  task details has), the kinds-of-item model (a source per catalogue =items=
+  value; a page's own kind answers free text alone), what the box sends, the
+  hits, the keys and the value sources.
+- Code: =webui/shared/src/components/task-details/SessionSearchBox.tsx= (the
+  box: =HistorySearch= at the bar's 28 px with =density="bar"=, the hits
+  dropdown, the shortcuts), =webui/shared/src/lib/session-search-results.ts=
+  (results model, =planSearch=, =sourcesForQuery=, =runSearch=, session hit
+  mapping, value loading), =webui/shared/src/lib/search-shortcuts.ts= (the one
+  registry of the two keys, printed by the settings table and the status
+  bar's All shortcuts list), =js-libs/rest-client= (=searchSessions=,
+  =listRegisteredExecutors=, the hit types). The box uses the HSS2 parser and
+  catalogue (=session-search-query.ts=) unchanged. It sends =GET
+  /api/v1/search/sessions?q=<valid terms, canonical>&limit=20=; a newer query
+  aborts the older request and drops its late answer, and a query whose
+  canonical form was the last one sent is not sent again.
+- The shortcuts are global (HSS-AREQ9), so the box replaced the old
+  =TopBarSearch= on every page with the upper-right search: the shell bar
+  (=Navbar=/=AppShell=: the dashboard and every shell page), the home and
+  Manager conversation pages, the workspace index, and task details. On the
+  first three the box searches the hub's sessions and the tree's Manager
+  conversations (=treeSearchBoxSources=, =components/sidebar/tree-search.ts=);
+  on task details the sessions and the workspace's documents (the semantic
+  search the bar served before). Each page's =search= service is the REST
+  client in production and =stand-ins/session-search.ts= in stories and tests.
+- Values after =key:= use only existing endpoints: =agent:= from
+  =GET /api/v1/agents=, =host:= from =GET /api/v1/executors=, =repo:= from
+  =GET /api/v1/repos=, =source:= from the catalogue. Left unticked: no
+  endpoint lists the hosts, agents and repositories of the /indexed/ sessions
+  (a facets route like =GET /api/v1/chat-history/facets=), so a host that only
+  imported sessions and is not a registered executor is not offered. The spec
+  ("Keys and values") states this gap and the interim source. That route is
+  backend work and waits for SDS30.
+- Tests (2026-12-03, real exit codes, run in the dev shell of this checkout):
+  - vitest, =webui/shared= (whole package): exit 0, 61 files, 726 passed (1
+    todo, =terminal-local-echo.test.ts=, not in this change).
+  - vitest, =js-libs/rest-client= (whole package): exit 1, 297 passed, 1
+    failed: =tests/approval-requests.test.ts= (=ApprovalRequest= fields against
+    the OpenAPI schema), which fails the same way on a clean =origin/agents=
+    (33a2ca55d2); this change does not touch it.
+  - vitest, =webui/app=: the touched files (=SessionSearchBox=, home page,
+    workspace index, task-details top bar, the shell and Navbar tests,
+    =task-details-terminal-switch=, =shell-top-bar-stories=, which runs every
+    =Shell/Top bar= story and its play function) pass. The whole package
+    (recordings made by =scripts/record-webui-fixtures.sh= under heavy-slot):
+    exit 1, 6810 passed, 23 failed; every failure but one also fails on
+    =origin/agents= (=page-architecture= =wta_areq6_allowlist_only_shrinks=,
+    =task-details-parity=, the task-details model-name test,
+    =activity-presentation= =claude_code_all_events=, =portal-admin-stories=
+    ApiKeys, =CapabilityPolicy=, =app-layout-task-header=,
+    =hosted-auth-boundary=, =local-mode-shell=) or passes alone
+    (=task-details-fork=, a timeout under load). The one that was this change's,
+    the task-details search test, waited 1 s for hits that take up to ~1.5 s
+    on that heavy page; it now waits 3 s, as for the list.
+  - =tsc -b= (=webui/app=), =tsc --noEmit= (=webui/shared=,
+    =js-libs/rest-client=): exit 0. eslint on every changed file: exit 0.
+  - =just webui-storybook-build-check=: exit 0, "the preview builds".
+  - The stories in a real browser (=just webui-test-storybook= on
+    =Shell/Top bar=, =Pages/Dashboard=, =Pages/Home=, =Pages/Workspace index=):
+    85 of 89 pass, among them every search story, dark (the default theme) and
+    light: =SearchEmpty=, =SearchKeyMenu=, =SearchValueCompletion=,
+    =SearchLoading=, =SearchCompletions= (the results), =SearchFails=,
+    =SearchNoMatches= and each =...Light=; =Pages/Dashboard=
+    =SearchResults= and =SearchResultsLight=. The 4 failures are the
+    =HamburgerOpen*= stories (the Theme submenu is not found), which fail the
+    same way on =origin/agents= (24 of 28 there).
+  - Playwright through =webui/e2e-tests/start-servers.sh= (this checkout's
+    =mock_server=, =ah-admin-api= and =ah-breakage-ingest=, =--retries 0=):
+    =tests/session-search-box.spec.ts=: exit 0, 27 of 27 on the first attempt
+    (dashboard, task details, home and workspace index: placeholder, =?= menu
+    with the scope keys first and an =agent:= value filtering the hits,
+    =?host:x= sending what =host:x= sends, Ctrl+K, Ctrl+Shift+K, neither in
+    another field; on task details neither in the terminal and the two filter
+    boxes' top edges equal; on the dashboard no right filter box).
+    =tests/layout-navigation.spec.ts=: its first test ("Simplified
+    task-centric layout") fails, as on =origin/agents=, and the serial file
+    skips the rest; the test this change edits ("Task details header keeps
+    long VM session controls from overlapping") passes run alone.
+    =tests/history-sidebar-filters.spec.ts=, 5 repeats with no retries: 52 of
+    55 here, 50 of 55 on =origin/agents=; =history_search_completion_keyboard=
+    and =history_advanced_panel_two_way_sync= are flaky there too, so the
+    flake predates this change and it does not worsen it.
+- The e2e run stubs the backend: =GET /api/v1/search/sessions= and the value
+  reads are answered by =page.route= in the spec (justified in its header),
+  because the hub's reading of the query operators is HSS2/HSS3 backend work
+  that waits for SDS30. The stub stands in for the hub; every test asserts the
+  exact =q= and =limit= the box sent. So the Verification below stays
+  =pending=: it names seeded hits, which need the backend.
+- Remaining: value completion from the hub's indexed sessions (a facets
+  endpoint, after SDS30); the hub reading the operators (HSS2/HSS3 backend,
+  after SDS30), after which the Verification runs against a seeded backend
+  instead of the stub.
 *** Verification
 - test_name: WebUI session search e2e (Playwright)
   description: On both pages, typing ? opens the key menu; picking agent: then a value filters the seeded hits; ?host:x equals host:x; placeholder ends with "Type ? for help"; the two filter boxes' top edges are equal.
@@ -175,12 +625,50 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [ ] Investigate the old HMS chat store (key-storage failure through Secret
   Service): recover it, or record why it cannot be and re-import instead.
+  Operator decisions 2026-12-07: specs/Hub-Synced-Session-Search.md
+  HSS-AREQ3. Findings (2026-12-07), all read only:
+  - high-mem-server's own =daemon.sqlite= holds no chat rows. There is no
+    =history.sqlite= and no chat backup. The Secret Service keyring cannot
+    prompt, and there is no key file.
+  - The staging copy of the production hub (=~/ah-hub-staging-25.3=),
+    counted on a copy: 0 web chats. Its =history.sqlite= has 10,093 coding
+    sessions and its =daemon.sqlite= 7,648. All chat-account, sync and
+    =conversations= tables are empty. Nothing there is missing from the
+    hub or the bundles.
+  - Bundles on nixos-ci-bare-001 (=~/history-export=): hbr6 holds 1846
+    sessions (ChatGPT 1346, Claude 30, Gemini 66, Grok 404). hbr5 p1 holds
+    1507, the same chats minus about 339 Grok.
+  - The live hub was not counted: no light read-only path exists without
+    a data credential.
+  - Blocker: all three bundles are format version 1, and import refuses
+    version 1 (=unsupported-version=; Encrypted-Chat-History-Database.md
+    "Format version 2"). The re-import needs a new export after the source
+    store's account-key migration (Chat-History-Account-Key-Migration.md
+    §3 step 11). That is HBR8's outstanding operator step in
+    milestones/2026-10-18-History-Backfill-Robustness.milestones.org.
 - [ ] =ah chat-history sync [--service chatgpt|...]=: an on-demand
   operation that imports exported or scraped chats into the hub index, safe
   to re-run (no duplicates).
 - [ ] Chats Agent Harbor creates through its own browser automation are
   indexed on the hub at creation.
 - [ ] Source labels so the search can restrict to =source:chat=.
+- [X] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
+  nixos-ci-bare-003). Today =PgContentStore=
+  (=crates/ah-local-db/src/history/pg_store.rs=) answers InvalidArgument to
+  bundle import (=import_target=, =upsert_imported_session=,
+  =bundle_session_ids=) and to the backfill sync state (=sync_state=,
+  =apply_envelope_page=, =store_sync_read=); add them there, with the same
+  tests as the SQLite store. The hourly =ah session import --upload= is not
+  affected: it goes through the session index, which PostgreSQL serves.
+  Governed by specs/Encrypted-Chat-History-Database.md, "A single-owner hub
+  on PostgreSQL serves them" (single-owner only; a multi-tenant server keeps
+  answering InvalidArgument). Landed 2026-12-07: =cc1b4f3bffa7= (merged as
+  =0a5285f8368b=); tests =backfill_sync_state_and_bundle_import_conform_on_both_backends=
+  and =a_multi_tenant_postgres_store_still_refuses_import_and_sync_state=.
+- [ ] Read issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org:
+  the hits and their order agree across the two stores but the bm25 scores
+  differ; the HSS3 JSON output must not promise a score that is comparable
+  across hubs unless that issue is fixed.
 *** Verification
 - test_name: chat sync idempotence
   description: Two runs of the sync over the same export produce one hub entry per chat; an automated browser chat is searchable without running the sync.
@@ -189,7 +677,7 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 ** HSS7: Acceptance runbook on the hub
 :PROPERTIES:
 :status: planned
-:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6
+:depends_on: HSS1 HSS3 HSS4 HSS5 HSS6 HSS8
 :complexity: medium
 :END:
 *** Deliverables
@@ -200,4 +688,24 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Verification
 - test_name: a session found from a second device
   description: From a second device, the CLI and the WebUI find a session that ran on another host, with the same hits. (Restated from the first deliverable on 2026-11-29 so the milestone lint passes; the manager may replace it.)
+  status: pending
+
+** HSS8: Issues and milestones in the search
+:PROPERTIES:
+:status: planned
+:depends_on: HSS2
+:complexity: medium
+:END:
+*** Deliverables
+- [ ] The =issue:= and =milestone:= scopes (HSS-AREQ7) are served from the
+  daemon's workspace index: its in-memory issue index and the milestone
+  files it already reads (Agentic-Issue-Tracking.md).
+- [ ] The search box merges their hits with the session hits when no scope is
+  given, labelled by kind, and links each to its page.
+- [ ] A scope-only query (=issue:= alone) lists the newest items.
+- [ ] Hosted tenants see only their own checkout's items (tenant scoping as in
+  FSA11).
+*** Verification
+- test_name: non-session scopes e2e
+  description: Against a seeded workspace, =issue:= and =milestone:= find the seeded items, an unscoped query finds sessions and items together, and another tenant's items never appear.
   status: pending

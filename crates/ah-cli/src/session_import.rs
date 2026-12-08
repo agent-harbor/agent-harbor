@@ -140,7 +140,10 @@ use crate::session_file_cmd::{
 ///
 /// Raise it whenever the frames a native session converts to change, for the
 /// same input: a new mapping, a changed payload, a record that used to be
-/// carried raw and is now mapped. The server stores the version each imported
+/// carried raw and is now mapped. The reason stored with a record carried raw
+/// ([`RawRecordReason`]) is diagnostic and does not count: a record type the
+/// converter learns but still carries raw keeps the version, and nothing is
+/// re-uploaded (approved 2026-12-06). The server stores the version each imported
 /// session was converted with and re-imports a session when a higher version
 /// registers it, so the archive picks up converter fixes; it refuses a lower
 /// one (`specs/Fleet-Session-Archive.md` §3 "`converter_version`"). The AHR

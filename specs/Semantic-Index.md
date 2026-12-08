@@ -1,7 +1,7 @@
 ---
 title: Semantic Index
 status: Draft
-last_updated: 2026-11-26
+last_updated: 2026-12-03
 ---
 
 # Semantic Index
@@ -74,9 +74,11 @@ The baseline is the keyword-only configuration (`ah search --mode keyword`) over
 
 | Query class      | Queries | Recall@5     | Recall@10    |
 | ---------------- | ------- | ------------ | ------------ |
-| natural_language | 21      | 9/21 (0.43)  | 10/21 (0.48) |
+| natural_language | 21      | 8/21 (0.38)  | 10/21 (0.48) |
 | identifier       | 16      | 16/16 (1.00) | 16/16 (1.00) |
 | exact_phrase     | 13      | 13/13 (1.00) | 13/13 (1.00) |
+
+Re-recorded 2026-12-03: spec changes since the first record moved one natural-language target from the top five to the second five; recall@10, which the margin is set on, is unchanged.
 
 Margin (natural_language, recall@10): 0.25
 
@@ -144,6 +146,7 @@ Only configurations that can actually run are evaluated. Asking for hybrid or se
 - [chunking.rs](../crates/ah-semantic-index/src/chunking.rs): headings, sections and anchors, which the scoring shares with the index.
 - [embedding.rs](../crates/ah-semantic-index/src/embedding.rs): the local and OpenAI-compatible providers, and the endpoint's validation.
 - [settings.rs](../crates/ah-semantic-index/src/settings.rs) and [semantic_index.rs](../crates/ah-config-types/src/semantic_index.rs): the `[semantic-index]` section, its trusted-scope rules and the settings they produce.
+- [workspace.rs](../crates/ah-semantic-index/src/workspace.rs): the indexes of a workspace's repositories, queried as one ([Workspace Search](#workspace-search)).
 - [evaluate.rs](../crates/ah-semantic-index/examples/evaluate.rs), run as `just eval-semantic-index [--misses] [--ranks]`: prints the report of the current checkout, and optionally the queries not found or every query's rank.
 
 ### Key Integration Tests
@@ -152,6 +155,8 @@ Only configurations that can actually run are evaluated. Asking for hybrid or se
 - [sie2_chunking.rs](../crates/ah-semantic-index/tests/sie2_chunking.rs): a term defined deep in a long spec finds its section, a mirrored document appears once, an index built before chunking is chunked when opened, and re-indexing replaces a document's chunks.
 - [sie3_embeddings.rs](../crates/ah-semantic-index/tests/sie3_embeddings.rs): hybrid search through an endpoint with its key, the keyword-only notice when the endpoint refuses connections, a repository's endpoint refused with nothing sent to it, a change of model re-embedding every chunk and comparing only vectors of the new model, the evaluation of SI-AREQ5 through the endpoint provider over this repository's specs, and (run explicitly) the recorded result of the offline default.
 - [semantic_index_floor.rs](../crates/ah-config-types/tests/semantic_index_floor.rs): the trusted-scope rule through the real configuration loader.
+- [sie5_workspace.rs](../crates/ah-semantic-index/tests/sie5_workspace.rs): one query over three repositories returns sections of each, named by repository and ordered by fused score; a document one repository links from another is listed once, under its own repository; a repository without vectors makes the query keyword-only and is named.
+- [sie5_workspace_search.rs](../crates/ah-cli/tests/sie5_workspace_search.rs): `ah search` in a Reprobuild workspace lists its repositories with the real `repro`, indexes each outside its checkout and names the repository of each result; outside a workspace it searches the one repository.
 
 ## Architecture
 
@@ -329,7 +334,19 @@ Each chunk carries its section: the heading text, the anchor and the heading pat
 
 Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
 
-The scanner lists each document once, under its real path. A file reached through a symbolic link into the repository, such as `specs/Public` pointing back at `specs/`, is the file the link resolves to, and a directory is read once however many links reach it, so a link to an ancestor does not recurse. A file outside the repository reached through a link keeps the path it was found at. Directories are read in name order, so the listing does not depend on the filesystem.
+The scanner lists each document once, under its real path. A file reached through a symbolic link into the repository, such as `specs/Public` pointing back at `specs/`, is the file the link resolves to, and a directory is read once however many links reach it, so a link to an ancestor does not recurse. A file outside the repository reached through a link keeps the path it was found at, unless its real path is inside another repository of the workspace ([Workspace Search](#workspace-search)): it is then that repository's document, listed in its index only, and a directory inside another repository is not read. A file belongs to the repository whose root is the longest prefix of its real path, so a repository checked out inside another is its own. Directories are read in name order, so the listing does not depend on the filesystem.
+
+### Workspace Search
+
+Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
+
+`ah search` run inside a Reprobuild workspace searches every repository of it. The workspace is the nearest directory at or above the directory `ah search` runs in that holds `repro-workspace.toml`, and its repositories are those `repro ws repos list --enabled --json` lists ([Reprobuild workspace CLI](https://github.com/metacraft-labs/reprobuild)), each under its name and checkout path, skipping one that is not checked out. Reprobuild owns the workspace's membership, so the index does not read its manifests itself. When the listing fails (no `repro` on `PATH`, a manifest error) or lists no repository, `ah search` prints `note: searching this repository only: <why>` on stderr and works as outside a workspace. Outside a workspace it searches the one repository, as before.
+
+Each repository keeps its own index, scanned from its own root ([Scanning](#scanning)). In a workspace the indexes live in the user cache, `<user cache>/agent-harbor/semantic-index/<repository>-<hash>.db`, where the hash is of the repository's real path, never in the checkouts, whose working trees the pre-push gate requires clean; `db-path` names the index of a search outside a workspace. Docset entries ([Integration with Local-Docs](#integration-with-local-docs)) belong to no repository: in a workspace they have an index of their own, labelled `docsets`. `ah search reindex` brings every index up to date, and a search builds any that is missing first. One embedding provider serves every index, so the model is loaded once and the query embedded once.
+
+A query asks each index that has chunks for its keyword and vector candidates (Query Flow, steps 1 and 2) and fuses them as one list: each leg's scores are normalised over the candidates of every repository together, so the fused scores are comparable across repositories, and the results are the best sections of the workspace whatever their repository. BM25's inverse document frequency is still each repository's own, so a word rare in one repository weighs more there. A query ranks by vectors only when every index with chunks can; when one cannot, the whole query ranks by keywords and `ah search` prints the reason with the repository's name (`keyword-only: <reason> (in <repository>)`), since a repository whose sections score on one leg only would rank below the rest. The vector coverage `ah search` reports is the sum over the repositories.
+
+Each result names its repository. The text output prints `<repository>: <path>#<anchor>`, which with the repository's checkout path opens the section; in the JSON output each result has a `repository` field beside the fields of `RankedResult`.
 
 ## Embedding Providers
 

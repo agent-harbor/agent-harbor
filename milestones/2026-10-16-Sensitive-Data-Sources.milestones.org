@@ -608,15 +608,17 @@ Manager decisions (fsa-mgr; reversible by the operator):
     14. the recorder's injection claimer.
     Also still to wire: the key handoff to =ah branch create --branch-id=, the =ah sandbox= jobs and the executor's =ah agent record=. Under (3c') they load the key themselves instead, unless sandboxed.
     - [X] Plan step 1, self-loading openers (Linux, 2026-11-24): =ah_local_db::daemon_db_key::key_for_open= decides every open of =Database::open= (and its variants), =open_sqlite_read_only= and the notification store's connect hook. Outside an agent's sandbox, a daemon database (identity of =Database::default_daemon_path=, a declared file, or one with an installed key; never by name) that is encrypted, or created while keying is on, gets the key loaded once with the daemon's loader (existing key only, except a creating =ah= process, which may provision as the daemon would) and installed in the registry; a plaintext file opens unkeyed with no load, and an installed or loaded key never converts (only the daemon's explicit start-time open does). =ah= installs the loader factory (host =[history] key-storage=, =load_host_config=; the daemon now reads the same host layers). Raw openers moved onto the keyed helpers: =ah agent monitor='s two pools, the notification drain's write probe, =isolated.rs::live_sessions= (declared as that daemon's database), =MonitorPresence::open_read_only= (connect hook, which the standalone =llm-api-proxy= now installs too). Left: =hub_selection::sqlite_holds_hub_state= (opens only a file with the plaintext header). =Error::EncryptedWithoutKey= now carries the reason. Spec amendments: Encrypted-Chat-History-Database.md § "Who loads the daemon key", "Built on Linux (2026-11-24 …)". Tests: =ah-local-db= =tests/sds3_daemon_db_keying.rs= (=a_process_the_daemon_did_not_start_loads_the_key_itself=, =a_sandboxed_process_never_calls_the_loader=, =a_plaintext_daemon_database_opens_without_a_key_load=, =a_file_that_is_not_the_daemon_database_is_never_loaded_for=, =a_daemon_database_created_while_keying_is_on_is_encrypted=, =an_installed_key_never_converts_a_plaintext_file=, =the_sandbox_markers_are_recognized=): 16 run, 16 passed, with the earlier keying tests. =ah-cli= =tests/sds3_daemon_db_keying.rs= (=ah server start= three times) passes with the change. Verification on gpu-server-002, 2026-11-24 (Linux): =cargo fmt --check= and =cargo clippy --tests -D warnings= on ah-local-db, ah-domain-types, sandbox-core, ah-notification-routing, llm-api-proxy and ah-cli; package suites ah-local-db 929/929, ah-domain-types 389/390, sandbox-core 172/173 (the environment test, extended for the new marker, fails only for the command tracer of the session that ran it: =issues/2026-11-24-the-sandbox-environment-test-fails-under-a-command-traced-session.org=), ah-notification-routing 318/319, llm-api-proxy 1632/1634; ah-cli =sds3_daemon_db_keying=, =sandbox_repository_boundary=, =agent_monitor=, =notification_drain_endpoint=, =monitor_bootstrap_harness=, =chat_history_status_e2e= 56/65. Every other failure is recorded and unrelated: =issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org=, =issues/2026-11-24-the-parked-safety-prompt-test-expects-the-old-refusal-wording.org= (new), =issues/2026-11-17-the-proxy-switch-coordinator-test-still-calls-claude-code-2-1-317-unmeasured.org=, =issues/2026-11-17-the-remote-server-verifier-revoked-token-test-overflows-its-stack.org=, =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org= (the monitor's log file, the MITM tunnel, the pinned claude-code, and five tests that need the unmounted ZFS test dataset), and =issues/2026-11-24-the-sds8-sandbox-e2e-test-gets-503-from-the-history-sources-route.org= (new; fails the same with the change stashed).
-    - [-] Plan step 2, the sandbox's reach (Linux, 2026-11-24): the sandbox marker =AH_AGENT_SANDBOX=1= (=ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV=) is set by =sandbox-core='s setup helper for every sandboxed workload, after the caller's environment and after a cleared one; =container=agent-harbor-sandbox= is read as the marker too. The measurement found =daemon-db.key= readable in the sandbox (it was not in the sensitive-state set); it is now in =SENSITIVE_STATE_FILE_NAMES= and beside an =AH_DAEMON_DB_PATH= database. Test: =ah-cli= =sandbox_repository_boundary= =sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked= (real sandbox, both postures, release, development and named-daemon layouts, with a readable sibling control). Passes, with =sds7_the_state_of_a_named_daemon_is_hidden= and the rest of the binary's SDS3/SDS7 tests. Open: the macOS and Windows launchers do not set the marker, and their keystore items' reach is not measured.
-    - [X] Plan step 3, the daemon endpoints of items 8 and 9 (Linux, 2026-11-25): the daemon serves a sandboxed session's own rows on its token-only session listener, session capability token only, single-user daemon only, ended sessions admitted (=data_auth::is_session_ledger_route=). Item 9: =POST /api/v1/session-queue/{native-hook|monitor}= speaks the drain endpoint's protocol for the two stateless readers (=ah_rest_server::session_queue=), answered by the code the launch's endpoint now shares (=ah_notification_routing::session_reader=: =phase_of=, =answer=, the client =DrainRoute= / =exchange_route=). =ah agent notification-hook= and =ah agent monitor= marked sandboxed take the launch's endpoint, then the daemon route (=notification_drain::daemon_queue_route=), then nothing: the in-sandbox database fallback is removed (the monitor refuses, =refusal_in_sandbox=; its presence has no database fallback there, =OwnReaderPresence::route_only=). Item 8: =/api/v1/session-snapshot-intents= commits, reads, records and closes only a retained ZFS snapshot's exact intent (=ah_rest_server::session_snapshot_intents=; client =ah_snapshot_service::session_intents::SessionSnapshotIntents= with =provision= / =retire=); =take_snapshot= / =delete_snapshot= of a durable ZFS snapshot use it when the process is marked sandboxed (no teardown fence across the daemon: the intent is persistent; the opportunistic leak-GC pass is skipped there). Spec amendments: Encrypted-Chat-History-Database.md § "Who loads the daemon key", "Built on Linux (2026-11-25, plan steps 3 and 4 …)"; Agent-Notification-Channel.md § "The drain endpoint" ("Which route the hook takes") and the monitor endpoint list. Tests: =ah-cli= =tests/sds3_sandboxed_daemon_routes.rs= (=a_sandboxed_hook_drains_through_the_daemon_without_opening_the_file=, =a_sandboxed_monitor_streams_and_reports_presence_through_the_daemon=, =a_sandboxed_snapshot_intent_is_committed_and_closed_through_the_daemon=, =a_sandboxed_reader_never_falls_back_to_the_file=): 4/4 passed; =ah-notification-routing= =session_reader= unit tests; =ah-snapshot-service= =session_intents= unit tests. Open: the Gemini hook's sanitized environment may withhold =AH_SESSION_TOKEN= from the hook (then only the launch's endpoint serves it); the two-phase readers in a sandbox (=proxy-inject=, =tui-inject=) still have only their launch's endpoint; macOS and Windows set no marker yet. Also: =ah-notification-routing= session-reader unit tests 3/3, =ah-snapshot-service= (zfs feature) 8/8, the ah-cli =notification_drain_endpoint= and =agent_monitor= binaries with the lib monitor, hook and drain tests 32/33 (the one failure, =test_monitor_writes_no_diagnostics_to_stdout=, is recorded in =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=; =test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint= passes with the =llm-api-proxy= helper built). Not covered: an actual ZFS snapshot through the daemon (no usable ZFS test dataset on this host), a sandbox with no uplink to the session listener, =proxy-inject= and =tui-inject= inside a sandbox, macOS and Windows.
+    - [-] Plan step 2, the sandbox's reach (Linux, 2026-11-24): the sandbox marker =AH_AGENT_SANDBOX=1= (=ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV=) is set by =sandbox-core='s setup helper for every sandboxed workload, after the caller's environment and after a cleared one; =container=agent-harbor-sandbox= is read as the marker too. The measurement found =daemon-db.key= readable in the sandbox (it was not in the sensitive-state set); it is now in =SENSITIVE_STATE_FILE_NAMES= and beside an =AH_DAEMON_DB_PATH= database. Test: =ah-cli= =sandbox_repository_boundary= =sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked= (real sandbox, both postures, release, development and named-daemon layouts, with a readable sibling control). Passes, with =sds7_the_state_of_a_named_daemon_is_hidden= and the rest of the binary's SDS3/SDS7 tests. macOS (m3, 2026-12-01; landed as =ac90cb894c=): every macOS launch path sets the marker (=ah_macos_launcher='s =stand_in_command= and =launch_in_sandbox=, the snapshots daemon's =handle_launch_agentharborfs_sandbox=), and the operator-approved Keychain measurement found the login Keychain's directory in an =ah agent start= workload's reach, now denied to every macOS profile (SDS-AREQ16; tests =ah-macos-launcher= =sandbox_marker=, =ah-cli= =every_macos_launch_path_marks_its_workload_as_sandboxed=, =every_macos_profile_denies_the_users_keychains= and the ignored =a_keychain_item_is_out_of_a_sandboxed_workloads_reach=, which passes after the change). Windows sets the marker (2026-11-27). Open: the Windows Credential Manager's reach (=issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org=).
+    - [X] Plan step 3, the daemon endpoints of items 8 and 9 (Linux, 2026-11-25): the daemon serves a sandboxed session's own rows on its token-only session listener, session capability token only, single-user daemon only, ended sessions admitted (=data_auth::is_session_ledger_route=). Item 9: =POST /api/v1/session-queue/{native-hook|monitor}= speaks the drain endpoint's protocol for the two stateless readers (=ah_rest_server::session_queue=), answered by the code the launch's endpoint now shares (=ah_notification_routing::session_reader=: =phase_of=, =answer=, the client =DrainRoute= / =exchange_route=). =ah agent notification-hook= and =ah agent monitor= marked sandboxed take the launch's endpoint, then the daemon route (=notification_drain::daemon_queue_route=), then nothing: the in-sandbox database fallback is removed (the monitor refuses, =refusal_in_sandbox=; its presence has no database fallback there, =OwnReaderPresence::route_only=). Item 8: =/api/v1/session-snapshot-intents= commits, reads, records and closes only a retained ZFS snapshot's exact intent (=ah_rest_server::session_snapshot_intents=; client =ah_snapshot_service::session_intents::SessionSnapshotIntents= with =provision= / =retire=); =take_snapshot= / =delete_snapshot= of a durable ZFS snapshot use it when the process is marked sandboxed (no teardown fence across the daemon: the intent is persistent; the opportunistic leak-GC pass is skipped there). Spec amendments: Encrypted-Chat-History-Database.md § "Who loads the daemon key", "Built on Linux (2026-11-25, plan steps 3 and 4 …)"; Agent-Notification-Channel.md § "The drain endpoint" ("Which route the hook takes") and the monitor endpoint list. Tests: =ah-cli= =tests/sds3_sandboxed_daemon_routes.rs= (=a_sandboxed_hook_drains_through_the_daemon_without_opening_the_file=, =a_sandboxed_monitor_streams_and_reports_presence_through_the_daemon=, =a_sandboxed_snapshot_intent_is_committed_and_closed_through_the_daemon=, =a_sandboxed_reader_never_falls_back_to_the_file=): 4/4 passed; =ah-notification-routing= =session_reader= unit tests; =ah-snapshot-service= =session_intents= unit tests. Open: the Gemini hook's sanitized environment may withhold =AH_SESSION_TOKEN= from the hook (then only the launch's endpoint serves it); the two-phase readers in a sandbox (=proxy-inject=, =tui-inject=) still have only their launch's endpoint; macOS and Windows set no marker yet (both do since: Windows 2026-11-27, macOS 2026-12-01). Also: =ah-notification-routing= session-reader unit tests 3/3, =ah-snapshot-service= (zfs feature) 8/8, the ah-cli =notification_drain_endpoint= and =agent_monitor= binaries with the lib monitor, hook and drain tests 32/33 (the one failure, =test_monitor_writes_no_diagnostics_to_stdout=, is recorded in =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=; =test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint= passes with the =llm-api-proxy= helper built). Not covered: an actual ZFS snapshot through the daemon (no usable ZFS test dataset on this host), a sandbox with no uplink to the session listener, =proxy-inject= and =tui-inject= inside a sandbox, macOS and Windows.
     - [X] Plan step 4, the fleet-hub backup and the access point's open (Linux, 2026-11-25): =ah server backup-database --db-path <file> --output <new file>= opens the file read-only, keyed as any opener (declared a daemon database; key loaded read-only from the host's storage) and runs =VACUUM INTO=; the copy is encrypted under the same key, or plaintext for a plaintext source, checked against the source's header. =nix/nixos-modules/ah-fleet-hub.nix='s =ah-hub-sqlite-backup= runs it instead of =sqlite3 … VACUUM INTO=, with the hub's =AH_HOME=, =HOME= and =AH_DAEMON_DB_PATH=. =ah server start= with an access point keys =daemon.sqlite= (=daemon::runtime::key_daemon_database_before_opening=, once per file per process) before =open_fleet_database=. Tests: =ah-cli= =tests/sds3_daemon_db_keying.rs= =the_backup_command_copies_the_database_encrypted_under_the_same_key=, =the_hub_start_keys_a_plaintext_database_named_by_db_path= (3/3 with the existing test); flake checks =ah-fleet-hub-volume-eval-test= (new check: the snapshot job has the hub's database and home) and =ah-fleet-hub-alone-eval-test= build. clippy =-D warnings= on ah-fs-snapshots, ah-snapshot-service, ah-notification-routing (lib and tests), the ah-rest-server lib and the ah-cli lib with the two SDS3 test targets.
     - [X] Plan step 5, the end-to-end run (Linux, 2026-11-26): one run with keying on (debug test hook, injected keys) against one =daemon.sqlite=; no opener was refused and none had to change. =ah server start= encrypts a plaintext file and serves on it. A direct sandboxed =ah claude --non-interactive= launch (stand-in agent) loads the key itself, registers, serves its monitor endpoint and settles its session in the file. In the real Linux sandbox the agent is marked, reads neither key file nor the database, its =ah agent monitor= streams a queued event through the launch's endpoint and its =ah agent notification-hook= (no endpoint, no daemon route there) does nothing. Marked processes with a daemon-minted token then drain and stream through the daemon's session-queue route. With the daemon stopped, =ah credentials status --json= (offline) loads the key itself and reads the file. No refusal in any log, no key load by a sandboxed or marked process, no plaintext header or row. Test: =ah-cli= =tests/sds3_keying_end_to_end.rs= =the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one_keyed_file=: 1/1 passed (62.7 s). Spec amendment: Encrypted-Chat-History-Database.md § "Who loads the daemon key", "Built on Linux (2026-11-26, plan step 5)" (the session-queue route serves only a recorded session; a sandboxed direct launch has no daemon route today), and plan step 5 marked built. Found: a direct launch's AQ6 browser session is always refused because the launch registers its session first (=issues/2026-11-26-a-direct-launch-gets-no-browser-session-because-the-launch-registered-its-session-first.org=, owner AQ6); the test plays the launcher's request itself. Not covered: =ah agent fs snapshot= (no ZFS dataset; its route is step 3's cell), a daemon-launched (executor) session's sandboxed hooks over a real slirp uplink, macOS and Windows.
-    - [X] Plan step 6, the switch (Linux, 2026-11-30): =daemon_db_key::keying_enabled= is true in a release build on Linux (=RELEASE_BUILD_KEYS_DAEMON_DATABASE= = =cfg!(target_os = "linux")=) and false in macOS and Windows release builds; a debug build follows only the test hook, so tests stay unkeyed unless they inject keys. Test: =ah-local-db= =sds3_daemon_db_keying= (=keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds=). Spec: Encrypted-Chat-History-Database.md, "The switch" and plan step 6. macOS and Windows: each a separate change once their suites pass (the platform items below).
+    - [X] Plan step 6, the switch (Linux, 2026-11-30; Windows, 2026-12-01; macOS, 2026-12-06): =daemon_db_key::keying_enabled= is true in a release build on Linux, Windows and macOS (=RELEASE_BUILD_KEYS_DAEMON_DATABASE= = =cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos"))=); a debug build follows only the test hook, so tests stay unkeyed unless they inject keys. Test: =ah-local-db= =sds3_daemon_db_keying= (=keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds=, extended for Windows before the constant changed, red then green). Spec: Encrypted-Chat-History-Database.md, "The switch" and plan step 6, and =ECHD-AREQ1= ("Who loads the daemon key", Windows part). macOS: switched on 2026-12-06 by the macOS driver on m3 once its suites passed and the Keychain was out of a workload's reach (the platform item below; ECHD "Who loads the daemon key", macOS part); like Linux and Windows it converts nothing at start (SDS-AREQ14). *Landing order (operator, 2026-12-01, relayed by fsa-mgr):* SDS30's gated conversion landed first (=89fd6433c2=), so this switch converts nothing at start: an existing plaintext =daemon.sqlite= stays plaintext (SDS-AREQ14), and only the gated =ah server encrypt-database= converts it. Landed on =agents= 2026-12-06 (=83ac091714=), from Linux by sds3-land@fsa-mgr (see =ECHD-AREQ1= and the issue note below).
+    - [ ] Windows: whether =escape_unit_argument= still draws =dead_code= under =-D warnings= on Windows. The =sds3-win-keying= series' patch 09 (=#[cfg(unix)]= on =ah-server='s =escape_unit_argument=) was not landed: =9b5358187a= had moved the function to =ah_proc_contain::runner_env= (now public, imported by =ah-server/src/spawn.rs=), so the patch had nothing to apply to. Whether the warning survives at its new home, or as an unused import in =spawn.rs=, needs a Windows clippy run.
 - [x] Invoke =migrate_history= on daemon startup/upgrade when the legacy =chat_sessions= tables are present, and page the copy for stores larger than =MAX_SCAN= (2000) conversations. — 2026-11-17: paging done and tested with 2,050 conversations, cursors and adapter ids carried; invoking it waits for (a) above, because it drops =chat_sessions=, which the chat-history readers still use. — 2026-11-30 (status update): superseded by decision (4) of 2026-11-17 and done: the migration runs on the first history open after an upgrade, not at daemon start, so a keychain prompt never blocks startup (=history::open_history_backend=: lock, backup, paged copy, drop last; =history/open.rs=). A store larger than =MAX_SCAN= is copied in pages (tested with 2,050 conversations).
-- [ ] macOS and Windows: build and run the SDS3 suites on those platforms (the code is platform-neutral; SQLCipher's CommonCrypto/OpenSSL providers are SDS2's pending-CI item).
-  - [ ] macOS (executor: m3, m3:sds3-macos@fsa-mgr, new driver 2026-11-27): build and run the SDS3 suites (history.sqlite, daemon.sqlite keying, the foreign helper, the segment index and its format upgrade) and fix what is platform-specific; the macOS sandbox marker and the Keychain item's reach (plan step 2).
+- [X] macOS and Windows: build and run the SDS3 suites on those platforms (the code is platform-neutral; SQLCipher's CommonCrypto/OpenSSL providers are SDS2's pending-CI item).
+  - [X] macOS (executor: m3, m3:sds3-macos@fsa-mgr, new driver 2026-11-27): build and run the SDS3 suites (history.sqlite, daemon.sqlite keying, the foreign helper, the segment index and its format upgrade) and fix what is platform-specific; the macOS sandbox marker and the Keychain item's reach (plan step 2).
     - [X] Result of the first macOS run (m3, Darwin 25.5 arm64, 2026-11-27): the SDS3 suites build and pass with =just test-rust-package-focused= (injected keys, no Keychain access). =ah-local-db= =sds3_migration=, =sds3_daemon_encrypt=, =sds3_key_logging=, =sds3_history_store_seam=, =sds3_chat_session_seam=, =sds3_session_index_seam=, =sds3_session_index_features=, =sds3_history_fts5=, =sds3_daemon_keyed_open=, =sds3_daemon_db_keying=, =sds3_test_key_custody_guard=, =in_process_open_keeps_sqlite_locks=, =migration_policy=: 73/73 passed (SQLCipher with FTS5 builds and opens on macOS). =ah-cli= =sds3_daemon_db_keying=, =sds3_sandboxed_daemon_routes=, =sds3_keying_end_to_end=, =sds3_foreign_helper=, =sds3_session_writer_helper=, =session_search_server=: 22 run, 22 passed, 1 skipped (the =#[ignore]=d sandboxed child of the snapshot-intent test, which its parent spawns). =ah-foreign-helper= =helper_fail_closed=: 2/2. *Not covered on macOS:* =sds3_keying_end_to_end= is =#![cfg(target_os = "linux")]= (it needs the real Linux sandbox), so it compiles to zero tests here, as do the Linux-only parts of =session_search_server=; the macOS launchers still set no =AH_AGENT_SANDBOX= marker (=issues/2026-11-27-the-macos-launchers-do-not-set-the-sandbox-marker-ah-agent-sandbox.org=), and the Keychain item's reach from a sandboxed agent is unmeasured (=issues/2026-11-27-the-keychain-items-reach-from-a-sandboxed-macos-agent-is-not-measured.org=; plan step 2). The segment-format upgrade test (=sds3_segment_format_upgrade=) had not landed, so it is not run. A fresh checkout needs =git submodule update --init platform= before cargo can load the workspace.
+    - [X] Second macOS run and the keying switch (m3, Darwin 25.5 arm64, 2026-12-06, on =origin/agents= =6bb24e2450=, after the marker and Keychain fix =ac90cb894c=): =keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds= was extended for macOS first and failed against the unmodified constant, then =RELEASE_BUILD_KEYS_DAEMON_DATABASE= gained =target_os = "macos"= and it passed. With the switch on: =ah-local-db= =sds3_daemon_db_keying=, =sds3_segment_format_upgrade=, =sds3_migration=, =sds3_daemon_encrypt=, =sds3_key_logging=, =sds3_history_store_seam=, =sds3_chat_session_seam=, =sds3_session_index_seam=, =sds3_session_index_features=, =sds3_history_fts5=, =sds3_daemon_keyed_open=, =sds3_test_key_custody_guard=, =in_process_open_keeps_sqlite_locks=, =migration_policy=: 73/73 passed. =ah-cli= =sds3_daemon_db_keying=, =sds3_sandboxed_daemon_routes=, =sds3_keying_end_to_end= (Linux-only, zero tests here), =sds3_foreign_helper=, =sds3_session_writer_helper=, =session_search_server=: 28 run, 28 passed, 1 skipped. =ah-foreign-helper= =helper_fail_closed=: 2/2. =cargo clippy -p ah-local-db -p ah-proc-contain --all-targets -- -D warnings= is clean, after a macOS-only =unnecessary_lazy_evaluations= in =ah-proc-contain='s =parent_pid= (from =13b394e0d6=) was fixed in its own commit. Spec: Encrypted-Chat-History-Database.md, "The switch", plan step 6 and "Who loads the daemon key" (macOS part). The marker and Keychain issues are closed by this change.
   - [X] Windows (executor: eli-pc, eli-pc:sds3-windows@fsa-mgr, new driver 2026-11-27): built and ran every listed suite natively on eli-pc (plain =cargo=/=just= in the dev env, the standing operator exception; =repro run setup-strawberry-perl= once, so =openssl-src= compiles under a native perl instead of failing under the ambient MSYS one, per =repro.nim='s own diagnostic). =CARGO_TARGET_DIR= and the test temp root pointed at the host's spare data volume (=AH_TEST_TMPDIR_BASE=), never the system drive. =ah-local-db=: =sds3_migration= 10/10, =sds3_daemon_encrypt= 1/1 (first real run of the close-before-rename path below), =sds3_key_logging=, =sds3_history_store_seam=, =sds3_chat_session_seam=, =sds3_session_index_seam=, =sds3_session_index_features=, =sds3_history_fts5=, =sds3_daemon_keyed_open=, =sds3_daemon_db_keying=, =sds3_test_key_custody_guard=, =migration_policy= all green after the fixes below; =in_process_open_keeps_sqlite_locks= is =#![cfg(unix)]= by design (POSIX advisory locks are process-wide and closing any descriptor drops them all; Windows locks are per-handle, so the bug class the test pins cannot occur there) and correctly builds to zero tests. =sds3_segment_format_upgrade= is session-archive's (not landed on =agents= yet; owner has =fts_segment_upgrade.rs=, "Do not collide"), so it is not in this run. =ah-cli=: =sds3_foreign_helper= 1/1, =sds3_session_writer_helper= and =session_search_server= green after the fixes below; =sds3_daemon_db_keying= (=#![cfg(unix)]=), =sds3_sandboxed_daemon_routes= (=#![cfg(unix)]=) and =sds3_keying_end_to_end= (=#![cfg(target_os = "linux")]=) each build to zero tests, by the same design as Linux's own keying-on work being Linux-first. =ah-foreign-helper= =helper_fail_closed= 1/1.
 
     Four Windows-only bugs found and fixed, none in product code: (1)
@@ -707,6 +709,55 @@ Manager decisions (fsa-mgr; reversible by the operator):
     =windows-shell= wrapper and thus the dev env's auto-detection) passed
     clean: exit 0, zero warnings, across this workspace and the =platform=
     submodule. =cargo sort= has nothing to check (no =Cargo.toml= touched).
+
+    - [X] Plan step 6, the keying switch itself (Windows, 2026-12-01, new
+      driver eli-pc:sds3-win-keying@fsa-mgr): extended
+      =keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds=
+      to assert =RELEASE_BUILD_KEYS_DAEMON_DATABASE == cfg!(any(target_os =
+      "linux", target_os = "windows"))= (red against the unmodified constant,
+      confirmed by a run before the change), then made
+      =RELEASE_BUILD_KEYS_DAEMON_DATABASE= =cfg!(any(target_os = "linux",
+      target_os = "windows"))= in =crates/ah-local-db/src/daemon_db_key.rs=
+      (green). No change to the decision-3b conversion path itself (see the
+      landing-order note above and =ECHD-AREQ1=): that logic is shared with
+      Linux, already shipped and tested, and this change only extends which
+      platform's release builds reach it. Re-ran the Nov 27 suite list plus
+      =sds3_segment_format_upgrade= (landed on =agents= since, owned by
+      session-archive): =ah-local-db= via
+      =just test-rust-package-focused ah-local-db -E
+      "binary(=sds3_migration) or binary(=sds3_daemon_encrypt) or
+      binary(=sds3_key_logging) or binary(=sds3_history_store_seam) or
+      binary(=sds3_chat_session_seam) or binary(=sds3_session_index_seam)
+      or binary(=sds3_session_index_features) or
+      binary(=sds3_history_fts5) or binary(=sds3_daemon_keyed_open) or
+      binary(=sds3_daemon_db_keying) or
+      binary(=sds3_test_key_custody_guard) or binary(=migration_policy)
+      or binary(=in_process_open_keeps_sqlite_locks) or
+      binary(=sds3_segment_format_upgrade)"=: 63/63 passed across 14
+      binaries (105.3s, injected keys, no Credential Manager access).
+      =ah-cli= (=sds3_foreign_helper=, =sds3_session_writer_helper=,
+      =session_search_server=, plus the three =#![cfg(unix)]=/
+      =#![cfg(target_os = "linux")]= binaries that build to zero tests on
+      Windows by design): 14/14 passed across 6 binaries. =ah-foreign-helper=
+      =helper_fail_closed=: 2/2. =cargo fmt --check -p ah-local-db= clean.
+      =cargo clippy -p ah-local-db --no-deps --tests -- -D warnings= clean.
+      Spec amendment: Encrypted-Chat-History-Database.md § "Who loads the
+      daemon key", new =ECHD-AREQ1= (the operator's 2026-12-01 decision to
+      switch Windows release keying on now, with the Credential Manager
+      reach gap staying open, and the SDS30 landing-order dependency).
+      Issue note added (not closed):
+      =issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org=.
+      *This driver's own dev-env friction, not filed as new issues (matches
+      the three already filed 2026-11-29):* =repro exec -- cargo ...=
+      answers "could not find real cargo.exe in PATH" though plain =cargo=
+      on the ambient PATH works fine; a focused =just test-rust-package-focused=
+      run is fast and narrow, but the non-focused =just test-rust-package=
+      (used here once by mistake) pulls in =build-loop-driver=, which
+      re-resolves repro's dev env once per =js-libs/*= package (the known
+      x86_64-windows tarball-realization gap), several minutes of pure
+      overhead for a Rust-only change — a reason to prefer
+      =test-rust-package-focused= even more strongly than the existing
+      guidance already says.
 - [x] Decide the retention/removal of the SDS8 =history_sync_cursors= sealing path once cursors live in the page-encrypted =history.sqlite= (the new store stores positions in the clear within the encrypted file). — 2026-11-17: settled by the spec (page encryption drops the per-row AEAD envelope, and a sealed position is one): =history.sqlite= keeps positions in the clear; the sealing path stays only in the SDS8 store, which the migration reads, and is retired with it. Recorded in specs/Encrypted-Chat-History-Database.md.
 
 ** SDS4: Lockable history key, sealed ingest spool, recorder sealing
@@ -2904,3 +2955,167 @@ send the source's content anywhere over a shell or HTTP.
 - test_name: accept_open_egress_admits_the_grant_and_is_audited
   description: The refused launch above with =accept-open-egress = true= starts, and the data-access audit records the grant with the flag.
   status: pending
+
+** SDS30: Drop the blind indices; gated at-rest conversion and key escrow
+:PROPERTIES:
+:status: completed
+:depends_on: SDS3
+:complexity: large
+:executor: nixos-ci-bare-002:sds-blind-drop@fsa-mgr
+:END:
+
+Implements SDS-AREQ13, SDS-AREQ14, SDS-AREQ15 and SDS-AREQ17
+([[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]]
+§ Authoritative Requirements; design in § "Dropping the blind indices
+(SDS30)" and § "Converting an existing database is a gated step"). Operator
+decisions of 2026-12-01, relayed by agent-upgrades. Since pin 25.3
+=history.sqlite= and =daemon.sqlite= are both page-encrypted with SQLCipher, so
+the blind indices protect nothing the page encryption does not; they are heavy
+and complicate the session import that Hub-Synced Session Search depends on.
+Pin 25.3 also converted the fleet hub's 42 GB =daemon.sqlite= at its first
+start with no switch, no backup and no escrow (53 minutes down, no rollback).
+
+Order (fsa-mgr, 2026-12-01): the gated conversion lands first, ahead of the
+blind-index removal; agent-upgrades holds the dotfiles pin bump, and the m3
+and eli-pc keying switches wait, until it is on =agents=. SDS30's blind-index
+removal lands before the backend queries of HSS2, HSS3, HSS4 and HSS8
+([[file:2026-11-23-Hub-Synced-Session-Search.milestones.org][Hub-Synced Session Search]]),
+which use only =SessionIndexStore= and =ChatSessionStore= on
+=Fts5HistoryStore=. The FTS5 segment index (=crates/ah-local-db/src/history/fts_*.rs=)
+and FSA8's import code are changed only after asking fsa-mgr.
+
+*** Deliverables
+
+- [x] No implicit at-rest conversion (SDS-AREQ14): =Database::open_daemon_database=
+  and =Database::open_sqlite_path_keyed= never convert an existing plaintext
+  file, on any platform; the daemon start opens it plaintext and does not load
+  the key for it. New files may be created encrypted. — Landed 2026-12-01 (=89fd6433c2=).
+- [x] The gated conversion (SDS-AREQ14): =ah server encrypt-database --db-path
+  --backup --key-escrow=, over =ah_local_db::daemon_db_conversion::convert_database=.
+  It runs only with the database unused, writes the backup under the
+  exclusive lock and verifies it (=integrity_check=, row counts per table)
+  before it changes anything, checks the encrypted copy's row counts before
+  the rename, and logs each phase and the bytes written while it runs. — Landed 2026-12-01 (=89fd6433c2=).
+- [x] Key escrow checked (SDS-AREQ15): the conversion refuses an escrow that
+  is missing, inside the database's directory, or holding another key. The
+  infra side (agenix secret for the hub's =daemon-db.key=, the hub module
+  installing it) is agent-upgrades' deploy lane, not this milestone. — Landed 2026-12-01 (=89fd6433c2=).
+- [x] Workstation key escrow (SDS-AREQ15, operator decision 2026-12-01):
+  =ah server export-key --age <recipients> --out <file>= writes the daemon
+  key age-encrypted plus its fingerprint, and =encrypt-database
+  --key-escrow-declared <file>= accepts that secret once it is committed and
+  published in its repository. — Landed 2026-12-01 (=1df5ef979e=).
+- [x] Remove =build_session_blind_index=, the HMAC blind-index tables
+  (=chat_blind_index=, =history_blind_index=), the BM25-over-blind-index
+  ranker and the encrypted FTS snapshot (=chat_fts_snapshots=), with a
+  migration that drops them (SQLite; PostgreSQL: see the open question). — SQLite, 2026-12-02: no blind token, HMAC table or snapshot is written or read; the retired tables are dropped at open when under 64 MiB (=chat_history::retired_tables=), else by the offline step. 2026-12-03: chat-history search (=ChatSessionStore::search= and the structured search) ranks from the index (SDS-AREQ17); the BM25 over decrypted candidates remains only in the SDS8 store and the PostgreSQL chat store. 2026-12-05: coding-session search ranks by the same rule (SDS-AREQ17).
+- [x] Search served from FTS5 inside the encrypted databases: the segment
+  index, option (b) (=words= + =full-trigrams=) by default; the chat-history
+  candidate rule no longer checks blind-index tokens. — 2026-12-02: =record_candidates= is the segment lookup alone.
+- [x] =ah chat-history search= moved onto the FTS5 store only. — It opens =history.sqlite= (=Fts5HistoryStore=); the SDS8 store answers only in-memory databases, by a bounded scan.
+- [x] The import path simplified: an imported or indexed session writes its
+  payload and segments only, no blind tokens. — 2026-12-02: no tokens are computed for an imported or indexed session.
+- [x] One ranking for chat-history and coding-session search (SDS-AREQ17,
+  approved 2026-12-03): filters first on plaintext columns, every word
+  verified by the index, score = sum of the best FTS5 =bm25()= per word
+  (title 3, substring-only half), ties by recency then id, only the hits
+  returned decompressed; it replaces the session index's tiered
+  =index_rank=. — Chat history done 2026-12-03 (SQLite; the PostgreSQL chat
+  store applies the rule in memory, decided 2026-12-05). Coding sessions
+  done 2026-12-05: class weights (created 4, authored 2, observed 1, URL
+  list ½), =bm25()= on SQLite and =ts_rank_cd= on PostgreSQL, the backends
+  compared on hit sets (operator decisions 2026-12-05).
+- [x] The supported query operators written into the spec for HSS (phrases,
+  prefixes, substrings through trigrams, no regular expressions, typo
+  tolerance only as suggestions with =vocabulary-trigrams=). Done in the spec
+  2026-12-01.
+
+*** Open questions
+
+- PostgreSQL (decided 2026-12-01, fsa-mgr relaying the operator): out of
+  SDS30's scope. The PostgreSQL blind index (=chat_blind_index= in the
+  PostgreSQL schema) is dropped only with FSA12's per-tenant PostgreSQL
+  search design over =pg_trgm=; SDS30 depends on FSA12 for that part and
+  removes the SQLite side only.
+- Escrow for an OS-keystore key: decided 2026-12-01 (operator, relayed by
+  fsa-mgr): an agenix secret in infra, as for the hub; see the deliverable
+  below.
+
+*** Verification
+
+- test_name: a_daemon_start_never_converts_an_existing_plaintext_database
+  file: crates/ah-local-db/tests/sds3_daemon_db_keying.rs
+  description: =open_daemon_database= with the key on an existing plaintext database returns =LeftPlaintext=, leaves the file plaintext and serves its rows; an explicitly keyed open of it fails with =PlaintextNotConverted= and leaves the file byte-identical. Control: a new file is created encrypted.
+  status: passing 2026-12-01 (Linux)
+- test_name: the_gated_conversion_refuses_without_a_valid_escrow_or_a_new_backup_path
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: The conversion refuses a missing escrow, an escrow inside the database's directory, an escrow holding another key, an existing backup path and a database another process holds open; each time the database is byte-identical afterwards and no backup is left.
+  status: passing 2026-12-01 (Linux)
+- test_name: the_gated_conversion_writes_a_verified_backup_then_encrypts
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: With a matching escrow outside the directory, the conversion writes a plaintext backup that passes =integrity_check= and holds every row, then the database is encrypted under the key, holds no plaintext, opens keyed and reads every row; progress reports name each phase in order.
+  status: passing 2026-12-01 (Linux)
+- test_name: the_daemon_start_leaves_a_plaintext_database_and_encrypt_database_converts_it
+  file: crates/ah-cli/tests/sds3_daemon_db_keying.rs
+  description: =ah server start= with keying on leaves a plaintext =daemon.sqlite= plaintext and serves; =ah server encrypt-database= with the daemon stopped converts it, after which a start serves it keyed.
+  status: passing 2026-12-01 (Linux)
+- test_name: a_declared_escrow_is_accepted_only_when_committed_published_and_of_this_key
+  file: crates/ah-local-db/tests/sds30_gated_conversion.rs
+  description: A declared escrow (an age file and its fingerprint) is refused when its fingerprint is another key's, when it is untracked, modified, or committed but on no remote-tracking branch, and when it lies inside the database's directory; committed and pushed to a fixture remote, the conversion runs.
+  status: passing 2026-12-01 (Linux)
+- test_name: export_key_writes_an_age_secret_that_decrypts_to_the_key
+  file: crates/ah-cli/tests/sds30_export_key.rs
+  description: ah server export-key encrypts the daemon key to an X25519 and an ssh-ed25519 recipient; each identity decrypts it to the 32 key bytes; the fingerprint file matches; the key appears in neither file nor the output; existing outputs are refused.
+  status: passing 2026-12-01 (Linux)
+- test_name: a_chat_history_search_finds_a_word_past_the_blind_index_cap
+  file: crates/ah-local-db/tests/sds30_blind_index_dropped.rs
+  description: A chat-history search on the FTS5 store finds a word that appears only after the blind index's per-session cap of distinct words.
+  status: passing 2026-12-02 (Linux)
+- test_name: opening_the_store_creates_no_blind_index_table
+  file: crates/ah-local-db/tests/sds30_blind_index_dropped.rs
+  description: Opening daemon.sqlite and the chat-history store leaves none of the retired tables (the frozen migration's empty chat_blind_index is dropped).
+  status: passing 2026-12-02 (Linux)
+- test_name: retired_tables_are_dropped_when_small_and_reported_when_not
+  file: crates/ah-local-db/tests/sds30_blind_index_dropped.rs
+  description: Small retired tables are dropped; tables over the threshold are kept and reported with a size of at least the threshold.
+  status: passing 2026-12-02 (Linux)
+- test_name: the_filters_apply_before_any_record_is_decompressed
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: A provider filter excludes a record whose payload frame cannot be decompressed, and the search succeeds without reading it.
+  status: passing 2026-12-03 (Linux)
+- test_name: only_the_returned_hits_are_decompressed
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: With limit 1, the title match is returned and the lower-ranked record, whose payload cannot be decompressed, is never read; the hit's turn and snippet hold the word.
+  status: passing 2026-12-03 (Linux)
+- test_name: a_record_missing_a_query_word_is_not_a_hit
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: Of two records, only the one holding both query words is a hit.
+  status: passing 2026-12-03 (Linux)
+- test_name: the_title_weighs_more_than_the_body
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: The same word in a title ranks above it in a body of a more recent record; both scores are positive.
+  status: passing 2026-12-03 (Linux)
+- test_name: a_substring_only_match_ranks_after_a_word_match
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: A record holding the word ranks above a more recent one holding it only inside a longer word, which is still a hit.
+  status: passing 2026-12-03 (Linux)
+- test_name: without_full_trigrams_a_substring_only_word_finds_nothing
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: With the words table only, a substring-only record is not found.
+  status: passing 2026-12-03 (Linux)
+- test_name: ties_go_to_the_most_recent_record_then_the_id
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: Equal records order by recency, then id, with equal scores.
+  status: passing 2026-12-03 (Linux)
+- test_name: the_structured_search_ranks_from_the_index_too
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: The structured search's provider filter excludes an unreadable record unread, and with limit 1 the lower-ranked unreadable record is never read.
+  status: passing 2026-12-03 (Linux)
+- test_name: session_search_ranks_by_class_weighted_score_then_recency_on_both_backends
+  file: crates/ah-local-db/tests/sds3_session_index_features.rs
+  description: On SQLite and PostgreSQL, one word in a pull-request call, a user message and tool output ranks created, authored, observed although recency is the reverse; each hit reports its tier; equal entries order by recency, then id.
+  status: passing 2026-12-05 (Linux)
+- test_name: sqlite_and_postgres_answer_every_read_the_same_for_each_feature_set
+  file: crates/ah-local-db/tests/sds3_session_index_features.rs
+  description: Amended 2026-12-05 (operator decision): the two backends' searches are compared on hit sets and each hit's details, not on order or scores.
+  status: passing 2026-12-05 (Linux)

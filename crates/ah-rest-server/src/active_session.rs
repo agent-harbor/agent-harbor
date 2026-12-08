@@ -19,7 +19,11 @@
 //!   numbers, bounded by count and by bytes, from which a reconnect or a late
 //!   joiner resumes ([`ActiveSession::subscribe`]);
 //! - the slot of the session's recording writer and the byte offset of its last
-//!   durable event (owned by ingest, HHP-M5).
+//!   durable event (owned by ingest, HHP-M5);
+//! - the session's prevented-halts level (`specs/Prevented-Halts-Metric.md`
+//!   PHM-AREQ1), folded over every event the topic publishes, so a follower
+//!   takes it from the topic instead of reading the history before its
+//!   cursor ([`ActiveSession::seed_prevented_halts`]).
 //!
 //! [`ActiveSessions`] is the sharded map of topics (no registry-wide lock): the
 //! roster of active sessions (HHP-M3) is its entries.
@@ -49,7 +53,9 @@
 //!   does not block) or a ring copy. Never across `.await`, I/O, or another
 //!   topic. The publisher never waits for a subscriber: one that falls behind
 //!   the channel is told so ([`Delivery::Lagged`]) and resumes from the ring
-//!   or from history.
+//!   or from history. A push also folds the event into the topic's
+//!   prevented-halts level, which takes the fold's own leaf mutex
+//!   (`ah_analytics`), never one of this module's.
 //! - An event's frame cache ([`EncodedEvent::frame`]): the encoder runs
 //!   outside it.
 //! - The metadata `watch`: the closures given to
@@ -297,6 +303,11 @@ pub struct EncodedEvent {
     /// The encoded SSE `data` payload per redaction policy; a handful of
     /// policies at most, so a short list.
     frames: Mutex<Vec<(RedactionPolicy, Bytes)>>,
+    /// The publication of the session's prevented-halts level after this
+    /// event, when the event changed the level the topic knows
+    /// ([`TopicPreventedHalts`]); folded once, at the push, for every
+    /// follower.
+    prevented_halts: Option<SessionEvent>,
 }
 
 impl EncodedEvent {
@@ -308,7 +319,15 @@ impl EncodedEvent {
             event,
             size_hint,
             frames: Mutex::new(Vec::new()),
+            prevented_halts: None,
         }
+    }
+
+    /// The publication of the session's prevented-halts level to send after
+    /// this event: `Some` only when the event changed the level, and only on
+    /// a topic that knows the level ([`ActiveSession::seed_prevented_halts`]).
+    pub fn prevented_halts_after(&self) -> Option<&SessionEvent> {
+        self.prevented_halts.as_ref()
     }
 
     /// The event's id, its SSE `id`.
@@ -430,6 +449,14 @@ pub struct Subscription {
     /// The topic serves its followers from history only: `history` is
     /// open-ended, and the follower reads the session's log instead.
     pub history_only: Option<HistoryOnlyReason>,
+    /// The publication of the session's prevented-halts level after the last
+    /// event of `history` and `backlog`, taken under the same lock as them:
+    /// the level a follower publishes once it has sent them, before its live
+    /// events (each of which carries the level after it when it changed it,
+    /// [`EncodedEvent::prevented_halts_after`]). `None` when the topic does
+    /// not know the level, or when `history` is open-ended (its end is not
+    /// the topic's latest event, so no level matches it).
+    pub prevented_halts: Option<SessionEvent>,
     rx: broadcast::Receiver<Arc<EncodedEvent>>,
     /// The topic's numbering when the subscription was taken: an event of
     /// another ([`ActiveSession::publish_as`] renumbered the topic) is
@@ -490,6 +517,51 @@ impl Subscription {
     }
 }
 
+/// The session's prevented-halts level as a topic knows it
+/// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1, § "Publication of the
+/// leaves"): the one fold, [`ah_analytics::SessionPreventedHalts`], over every
+/// event of the session up to the topic's latest. The topic owns it so a
+/// follower never reads the history before its cursor to learn the level.
+#[derive(Debug)]
+pub struct TopicPreventedHalts {
+    fold: ah_analytics::SessionPreventedHalts,
+    /// The newest timestamp folded, which stamps a snapshot's publication.
+    timestamp: u64,
+}
+
+impl TopicPreventedHalts {
+    /// Nothing folded: the level of a session with no events.
+    fn new(session_id: &str) -> Self {
+        Self {
+            fold: ah_analytics::SessionPreventedHalts::new(session_id),
+            timestamp: 0,
+        }
+    }
+
+    /// `events`, a session's events from its first, folded: the seed of a
+    /// topic entered mid-session ([`ActiveSession::seed_prevented_halts`]).
+    /// Folded by the caller, outside the topic's lock.
+    pub fn of_history(session_id: &str, events: &[SessionEvent]) -> Self {
+        let mut halts = Self::new(session_id);
+        for event in events {
+            halts.timestamp = halts.timestamp.max(event.timestamp());
+            halts.fold.fold(event);
+        }
+        halts
+    }
+
+    /// Fold `event`; the publication to send after it when the level changed.
+    fn publish_after(&mut self, event: &SessionEvent) -> Option<SessionEvent> {
+        self.timestamp = self.timestamp.max(event.timestamp());
+        self.fold.publish_after(event)
+    }
+
+    /// The publication of the level folded so far.
+    fn publication(&self) -> SessionEvent {
+        self.fold.publication(self.timestamp)
+    }
+}
+
 struct Fanout {
     /// The sequence number the next published event gets;
     /// [`SEQ_UNKNOWN`] while the topic is unsequenced.
@@ -511,6 +583,11 @@ struct Fanout {
     /// A producer topic's latest producer sequence number (`None`: none
     /// known yet).
     producer_last: Option<EventSeq>,
+    /// The session's prevented-halts level over every event up to the
+    /// topic's latest; `None` while the topic does not know the events
+    /// before it was entered (or renumbered) and nobody seeded it
+    /// ([`Fanout::known_halts`]).
+    halts: Option<TopicPreventedHalts>,
 }
 
 impl Fanout {
@@ -533,6 +610,7 @@ impl Fanout {
         );
         ah_hub_metrics::hub().topic_history_only_total.with(&[reason.as_str()]).inc();
         self.history_only = Some(reason);
+        self.halts = None;
         self.epoch += 1;
         self.ring.clear();
         self.ring_bytes = 0;
@@ -551,6 +629,25 @@ impl Fanout {
         Arc::new(EncodedEvent::new(id, self.epoch, event, size_hint))
     }
 
+    /// The topic's prevented-halts level, if it knows it. A sequenced topic
+    /// that has published nothing and knows of no event before its next one
+    /// (no floor) holds the session from its first event, so its level is
+    /// known: nothing folded yet. That is the same claim the ring makes to a
+    /// subscriber (no history gap), so the level and the ring agree. An
+    /// unsequenced topic knows nothing of the log, and any other topic knows
+    /// the level only once seeded ([`ActiveSession::seed_prevented_halts`]).
+    fn known_halts(&mut self, session_id: &str) -> Option<&mut TopicPreventedHalts> {
+        if self.halts.is_none()
+            && self.history_only.is_none()
+            && self.next_seq != SEQ_UNKNOWN
+            && self.last_id.is_none()
+            && self.floor.is_none()
+        {
+            self.halts = Some(TopicPreventedHalts::new(session_id));
+        }
+        self.halts.as_mut()
+    }
+
     /// The floor of a topic whose next event gets `next_seq`: the log holds
     /// the events before it.
     fn floor_before(next_seq: EventSeq) -> Option<EventId> {
@@ -563,6 +660,7 @@ impl Fanout {
     /// channel, never both and never neither.
     fn push(
         &mut self,
+        session_id: &str,
         config: &ActiveSessionConfig,
         tx: &broadcast::Sender<Arc<EncodedEvent>>,
         event: SessionEvent,
@@ -570,20 +668,27 @@ impl Fanout {
     ) -> Arc<EncodedEvent> {
         let id = EventId::from(self.next_seq);
         self.next_seq += 1;
-        self.push_id(config, tx, id, event, size_hint)
+        self.push_id(session_id, config, tx, id, event, size_hint)
     }
 
     /// [`Fanout::push`] at a given id, which the caller has checked is past
     /// every id the topic published.
     fn push_id(
         &mut self,
+        session_id: &str,
         config: &ActiveSessionConfig,
         tx: &broadcast::Sender<Arc<EncodedEvent>>,
         id: EventId,
         event: SessionEvent,
         size_hint: usize,
     ) -> Arc<EncodedEvent> {
-        let encoded = Arc::new(EncodedEvent::new(id, self.epoch, event, size_hint));
+        // Folded under the topic's lock, with the push: the level a
+        // subscription snapshots ([`ActiveSession::subscribe`]) is then always
+        // the level after the ring's latest event.
+        let halts = self.known_halts(session_id).and_then(|halts| halts.publish_after(&event));
+        let mut encoded = EncodedEvent::new(id, self.epoch, event, size_hint);
+        encoded.prevented_halts = halts;
+        let encoded = Arc::new(encoded);
         self.last_id = Some(id);
         self.ring_bytes += size_hint;
         self.ring.push_back(Arc::clone(&encoded));
@@ -668,6 +773,7 @@ impl ActiveSession {
                 numbering: None,
                 history_only: None,
                 producer_last: None,
+                halts: None,
             }),
             tx,
             durable_offset: AtomicU64::new(0),
@@ -734,7 +840,7 @@ impl ActiveSession {
                 );
                 fanout.next_seq = 1;
             }
-            fanout.push(&self.config, &self.tx, event, size_hint)
+            fanout.push(&self.id, &self.config, &self.tx, event, size_hint)
         };
         self.published();
         encoded
@@ -803,8 +909,12 @@ impl ActiveSession {
                 fanout.floor = Fanout::floor_before(seq);
                 fanout.ring.clear();
                 fanout.ring_bytes = 0;
+                // The topic missed events or was numbered wrongly, so its
+                // level may lack some too: unknown until the store seeds it
+                // again.
+                fanout.halts = None;
             }
-            fanout.push(&self.config, &self.tx, event, size_hint)
+            fanout.push(&self.id, &self.config, &self.tx, event, size_hint)
         };
         self.published();
         encoded
@@ -854,7 +964,14 @@ impl ActiveSession {
             }
             fanout.producer_last = Some(seq);
             fanout.next_seq = seq + 1;
-            fanout.push_id(&self.config, &self.tx, EventId::from(seq), event, size_hint)
+            fanout.push_id(
+                &self.id,
+                &self.config,
+                &self.tx,
+                EventId::from(seq),
+                event,
+                size_hint,
+            )
         };
         self.published();
         Some(encoded)
@@ -885,7 +1002,7 @@ impl ActiveSession {
                 fanout.turn_history_only(&self.id, &self.tx, HistoryOnlyReason::Gap);
                 return fanout.unpublished(id, event, size_hint);
             }
-            fanout.push_id(&self.config, &self.tx, id, event, size_hint)
+            fanout.push_id(&self.id, &self.config, &self.tx, id, event, size_hint)
         };
         self.published();
         encoded
@@ -967,7 +1084,7 @@ impl ActiveSession {
     /// live has no gap and no duplicate. Events older than the ring are named
     /// in [`Subscription::history`].
     pub fn subscribe(&self, after: Option<EventId>) -> Subscription {
-        let fanout = lock(&self.fanout);
+        let mut fanout = lock(&self.fanout);
         let rx = self.tx.subscribe();
         let epoch = fanout.epoch;
         if let Some(reason) = fanout.history_only {
@@ -979,6 +1096,7 @@ impl ActiveSession {
                 backlog: Vec::new(),
                 cursor_ahead: false,
                 history_only: Some(reason),
+                prevented_halts: None,
                 rx,
                 epoch,
                 last: after,
@@ -997,6 +1115,7 @@ impl ActiveSession {
                 backlog: Vec::new(),
                 cursor_ahead: false,
                 history_only: None,
+                prevented_halts: None,
                 rx,
                 epoch,
                 last: after,
@@ -1031,15 +1150,61 @@ impl ActiveSession {
             .map(|e| e.id)
             .or_else(|| history.and_then(|gap| gap.through))
             .or(after);
+        let prevented_halts = fanout.known_halts(&self.id).map(|halts| halts.publication());
         Subscription {
             history,
             backlog,
             cursor_ahead,
             history_only: None,
+            prevented_halts,
             rx,
             epoch,
             last,
         }
+    }
+
+    /// Seed the topic's prevented-halts level with `halts`, the session's
+    /// events before `next_seq` folded ([`TopicPreventedHalts::of_history`]).
+    /// The store calls this under the session's append lock, from the events
+    /// it holds, before it publishes the event at `next_seq` to a topic that
+    /// does not know the level (one entered mid-session: after an eviction,
+    /// a restart, or by the roster or a follower before the session's next
+    /// event). No follower reads anything for it.
+    ///
+    /// Returns whether it was taken. A topic that knows its level already,
+    /// serves from history only, is producer-numbered (the store does not
+    /// hold a direct session's uploads), or whose next event is not
+    /// `next_seq` (the fold would not end where the topic does) keeps what
+    /// it has.
+    pub fn seed_prevented_halts(&self, next_seq: EventSeq, halts: TopicPreventedHalts) -> bool {
+        let mut fanout = lock(&self.fanout);
+        if fanout.known_halts(&self.id).is_some()
+            || fanout.history_only.is_some()
+            || fanout.numbering == Some(Numbering::Producer)
+            || (fanout.next_seq != SEQ_UNKNOWN && fanout.next_seq != next_seq)
+        {
+            return false;
+        }
+        fanout.halts = Some(halts);
+        true
+    }
+
+    /// Whether the topic knows the session's prevented-halts level.
+    pub fn knows_prevented_halts(&self) -> bool {
+        lock(&self.fanout).known_halts(&self.id).is_some()
+    }
+
+    /// The publication of the session's prevented-halts level, when the
+    /// topic knows it and its latest event is `at`: a follower that has
+    /// passed `at` and nothing after it publishes this, consistent with what
+    /// it was sent. `None` when the topic has published past `at` (the
+    /// follower is told the level after a later event), or does not know it.
+    pub fn prevented_halts_at(&self, at: Option<EventId>) -> Option<SessionEvent> {
+        let mut fanout = lock(&self.fanout);
+        if fanout.last_id.or(fanout.floor) != at {
+            return None;
+        }
+        fanout.known_halts(&self.id).map(|halts| halts.publication())
     }
 
     /// Set the next sequence number of an unsequenced topic (from the
@@ -1174,6 +1339,10 @@ pub struct ActiveSessions {
     /// instead of polling (HHP-M6, a watch card opened before its session
     /// has a topic).
     entered: tokio::sync::watch::Sender<u64>,
+    /// The newest listable recordings and their summaries (production 0.6.18
+    /// HF7, [`crate::recent_recordings`]), kept current by the summary
+    /// maintainer through [`crate::roster::recording_folded`].
+    pub recent_recordings: crate::recent_recordings::RecentRecordings,
 }
 
 impl ActiveSessions {
@@ -1183,6 +1352,7 @@ impl ActiveSessions {
             config,
             roster: Default::default(),
             entered: Default::default(),
+            recent_recordings: Default::default(),
         }
     }
 

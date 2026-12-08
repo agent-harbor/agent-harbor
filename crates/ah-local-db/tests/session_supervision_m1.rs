@@ -54,6 +54,9 @@ mod effect_namespace_upgrade;
 #[path = "support/m3_instruction_delivery_and_races.rs"]
 mod m3_instruction_delivery_and_races;
 
+#[path = "support/m3_recovery_evidence.rs"]
+mod m3_recovery_evidence;
+
 static IDS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +799,24 @@ fn crash_instruction(
         }),
     )
     .expect("a crash instruction")
+}
+
+/// Store the evidence of [`crash_instruction`] in `session_id`'s
+/// recovery-evidence ledger, as the supervisor must before it persists an
+/// instruction that refers to it (Agent Session Supervision §5
+/// "Persistence"). A repeated call replays the same record.
+async fn record_crash_evidence(store: &SessionObligationStore, session_id: &str) -> Result<()> {
+    let instruction = crash_instruction(session_id, 1, None);
+    store
+        .record_recovery_evidence(&ah_local_db::NewRecoveryEvidence {
+            evidence_record_id: format!("crash-evidence:{session_id}"),
+            session_id: session_id.to_string(),
+            execution_epoch: 0,
+            source: "test-supervisor".to_string(),
+            evidence: instruction.evidence().clone(),
+        })
+        .await?;
+    Ok(())
 }
 
 fn digest(hex: char) -> String {
@@ -3178,6 +3199,93 @@ async fn test_session_supervision_allocation_fence_one_shot_and_terminal_exclusi
     result.with_context(|| log.hint())
 }
 
+/// Task-Completion-Criteria.md TCC-AREQ6: a launch that published no live
+/// identity (macOS and Windows until M4m/M4w) leaves its consumed fence
+/// outstanding, so `commit_terminal` refuses the authorized action
+/// `complete` that a met completion check carries. The executor, which
+/// reaped the launcher, resolves the session's own outstanding fence without
+/// the admission record (`resolve_current_launch_fence_absent`); the commit
+/// then wins. The resolution is bound to the fence's epoch, and a session
+/// with no outstanding fence has nothing to resolve.
+#[tokio::test]
+async fn test_tcc_an_outstanding_launch_fence_is_resolved_for_a_completion() -> Result<()> {
+    let log = TestLog::new("test_tcc_an_outstanding_launch_fence_is_resolved_for_a_completion");
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+            let activation = TestActivation::new()?;
+            let session_id = unique(&format!("tcc-fence-{backend}"));
+            let launch_admission = activation.bind(admission(
+                &session_id,
+                nonterminal_state(
+                    &session_id,
+                    0,
+                    DesiredProgress::Progressing,
+                    ObservedExecution::Absent,
+                ),
+            ));
+            let receipt = pin_start_payloads(&store, &activation, &launch_admission).await?;
+            store
+                .authorize_first_allocation(&launch_admission, Some(&receipt), |effect_id| async move {
+                    Ok((
+                        AllocatedStart {
+                            execution_id: effect_id,
+                            executor_id: "tcc-fence-executor".to_string(),
+                            vm_id: None,
+                            container_id: None,
+                        },
+                        (),
+                    ))
+                })
+                .await?;
+            let (_, fence) = store.issue_launch_fence(&launch_admission).await?;
+            store.consume_launch_fence(&launch_admission, &fence).await?;
+            let complete = authorized_terminal_state(
+                &session_id,
+                0,
+                ObservedExecution::Absent,
+                TerminalActionKind::Complete,
+            );
+            assert!(
+                !store.commit_terminal(&complete, 0).await?,
+                "{backend}: the outstanding fence refuses `complete`, as it refuses any terminal record"
+            );
+
+            let wrong_epoch =
+                LaunchFenceAbsenceProof::new(fence.execution_epoch() + 1, "executor-reaped-launcher", "check:1")?;
+            assert!(
+                store
+                    .resolve_current_launch_fence_absent(&session_id, &wrong_epoch)
+                    .await
+                    .is_err(),
+                "{backend}: a proof for another epoch resolves nothing"
+            );
+            let proof =
+                LaunchFenceAbsenceProof::new(fence.execution_epoch(), "executor-reaped-launcher", "check:1")?;
+            let resolved = store
+                .resolve_current_launch_fence_absent(&session_id, &proof)
+                .await?
+                .expect("the outstanding fence is resolved");
+            assert!(!resolved.launch_fence.as_ref().expect("fence").is_outstanding());
+            assert_eq!(
+                store.resolve_current_launch_fence_absent(&session_id, &proof).await?,
+                None,
+                "{backend}: a resolved fence leaves nothing to resolve"
+            );
+            assert!(
+                store.commit_terminal(&complete, 0).await?,
+                "{backend}: with the fence resolved, `complete` commits"
+            );
+            let terminal = store.get(&session_id).await?.expect("obligation");
+            assert_eq!(terminal.desired_progress(), DesiredProgress::Terminal);
+            log.record(format!("{backend}: an outstanding fence was resolved for `complete`"));
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
 #[tokio::test]
 async fn test_session_supervision_launch_fence_one_shot_and_terminal_exclusion() -> Result<()> {
     let log = TestLog::new("test_session_supervision_launch_fence_one_shot_and_terminal_exclusion");
@@ -3584,6 +3692,7 @@ async fn test_session_supervision_claim_compare_and_swap() -> Result<()> {
                     .await
                     .is_err()
             );
+            record_crash_evidence(&store, &session_id).await?;
             let attempt = store
                 .record_recovery_attempt(
                     &session_id,
@@ -6385,6 +6494,340 @@ async fn test_session_supervision_continuation_obligation_matrix() -> Result<()>
             log.record(format!(
                 "{backend}: checked transition/model-switch/fork matrix passed"
             ));
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
+/// A runner report of `kind` for `session_id` under `epoch` (Agent Session
+/// Supervision §3.3).
+fn runner_report(
+    session_id: &str,
+    epoch: Option<u64>,
+    kind: ah_domain_types::session_supervision::RunnerReportKind,
+    sent_at_ms: u64,
+) -> ah_domain_types::session_supervision::RunnerReport {
+    use ah_domain_types::session_supervision::{
+        RUNNER_REPORT_SCHEMA, RunnerContainmentState, RunnerReport, RunnerReportKind,
+    };
+    RunnerReport {
+        schema: RUNNER_REPORT_SCHEMA,
+        kind,
+        session_id: session_id.to_string(),
+        execution_epoch: epoch,
+        runner_pid: 4242,
+        host_boot_id: "boot-fixture".to_string(),
+        sent_at_ms,
+        containment: RunnerContainmentState {
+            cgroup: Some("/sys/fs/cgroup/user.slice/ah-runner-s-1/session".to_string()),
+            populated: Some(kind == RunnerReportKind::Heartbeat),
+            oom_kill: Some(0),
+            oom_group_kill: Some(0),
+            unavailable: None,
+        },
+        end: (kind == RunnerReportKind::Ended)
+            .then(|| serde_json::json!({"evidence": {"class": "vanished_process"}})),
+    }
+}
+
+/// Agent Session Supervision §3.3 (operator decision 2026-11-25), on SQLite
+/// and PostgreSQL: the latest runner report is stored in the obligation only
+/// for its current execution epoch; an end record is not replaced by a
+/// heartbeat of its epoch; storing a report leaves `revision` alone, so a
+/// concurrent recovery claim still wins its compare-and-swap, and a report of
+/// the superseded epoch is then refused; a terminal obligation takes none.
+#[tokio::test]
+async fn test_session_supervision_runner_report_is_stored_for_the_current_epoch() -> Result<()> {
+    use ah_domain_types::session_supervision::RunnerReportKind::{Ended, Heartbeat};
+    use ah_local_db::RunnerReportRecording as Recorded;
+    let log =
+        TestLog::new("test_session_supervision_runner_report_is_stored_for_the_current_epoch");
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+            let session_id = unique(&format!("runner-report-{backend}"));
+            store
+                .admit_start(&admission(
+                    &session_id,
+                    nonterminal_state(
+                        &session_id,
+                        9,
+                        DesiredProgress::Progressing,
+                        ObservedExecution::Absent,
+                    ),
+                ))
+                .await?;
+            let before = store.get(&session_id).await?.expect("admitted row");
+
+            let outcome = store
+                .record_runner_report(&runner_report(&session_id, None, Heartbeat, 1))
+                .await?;
+            log.record(format!("{backend}: no epoch -> {outcome:?}"));
+            anyhow::ensure!(outcome == Recorded::NoEpoch, "{backend}: {outcome:?}");
+            let outcome = store
+                .record_runner_report(&runner_report(&session_id, Some(8), Heartbeat, 1))
+                .await?;
+            log.record(format!("{backend}: epoch 8 -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::OtherEpoch { current: 9 },
+                "{backend}: a report of another epoch: {outcome:?}"
+            );
+            anyhow::ensure!(
+                store.latest_runner_report(&session_id).await?.is_none(),
+                "{backend}: a refused report was stored"
+            );
+
+            let first = runner_report(&session_id, Some(9), Heartbeat, 1);
+            anyhow::ensure!(store.record_runner_report(&first).await? == Recorded::Stored);
+            let (stored, at) =
+                store.latest_runner_report(&session_id).await?.expect("stored heartbeat");
+            anyhow::ensure!(
+                stored == first && at.is_some(),
+                "{backend}: {stored:?} at {at:?}"
+            );
+            anyhow::ensure!(
+                store.record_runner_report(&first).await? == Recorded::Unchanged,
+                "{backend}: a repeated report is not unchanged"
+            );
+            let row = store.get(&session_id).await?.expect("row after heartbeat");
+            anyhow::ensure!(
+                row.revision == before.revision
+                    && row.observed_execution() == before.observed_execution(),
+                "{backend}: a heartbeat changed the revision or the observed state"
+            );
+            anyhow::ensure!(
+                row.latest_heartbeat_at.is_some(),
+                "{backend}: no arrival time"
+            );
+
+            let end = runner_report(&session_id, Some(9), Ended, 2);
+            anyhow::ensure!(store.record_runner_report(&end).await? == Recorded::Stored);
+            let late = runner_report(&session_id, Some(9), Heartbeat, 3);
+            let outcome = store.record_runner_report(&late).await?;
+            log.record(format!("{backend}: heartbeat after the end -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::EndAlreadyRecorded,
+                "{backend}: a heartbeat replaced the end record: {outcome:?}"
+            );
+            let (stored, _) = store.latest_runner_report(&session_id).await?.expect("end");
+            anyhow::ensure!(stored == end, "{backend}: the end record is not kept");
+
+            // A claim that advances the epoch still wins after the reports,
+            // and the superseded epoch's reports are refused afterwards.
+            let claim = store
+                .claim_recovery(&session_id, 9, "supervisor", 60, RecoveryCause::AgentCrash)
+                .await?;
+            anyhow::ensure!(claim.claimed(), "{backend}: the claim lost to a report");
+            let outcome = store
+                .record_runner_report(&runner_report(&session_id, Some(9), Ended, 4))
+                .await?;
+            log.record(format!("{backend}: superseded epoch -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::OtherEpoch { current: 10 },
+                "{backend}: a superseded epoch's report: {outcome:?}"
+            );
+            let outcome = store
+                .record_runner_report(&runner_report(&unique("no-such"), Some(1), Heartbeat, 1))
+                .await?;
+            anyhow::ensure!(outcome == Recorded::NoObligation, "{backend}: {outcome:?}");
+
+            // A terminal obligation takes no report, even of its own epoch.
+            let closed = unique(&format!("runner-report-terminal-{backend}"));
+            store
+                .admit_start(&admission(
+                    &closed,
+                    terminal_state(&closed, 3, ObservedExecution::Absent),
+                ))
+                .await?;
+            let outcome = store
+                .record_runner_report(&runner_report(&closed, Some(3), Heartbeat, 1))
+                .await?;
+            log.record(format!("{backend}: terminal obligation -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::Terminal,
+                "{backend}: a terminal obligation took a report: {outcome:?}"
+            );
+            anyhow::ensure!(
+                store.latest_runner_report(&closed).await?.is_none(),
+                "{backend}: a report was stored for a terminal obligation"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    result.map_err(|error| anyhow::anyhow!("{error:#}\n{}", log.hint()))
+}
+
+/// The obligation's `daemon_boot_id` and the session's durable
+/// `session_supervision` events, read for the adoption test.
+async fn adoption_state(db: &Database, session_id: &str) -> Result<(Option<String>, Vec<String>)> {
+    let bind = match db.backend() {
+        DatabaseBackend::Sqlite => "?",
+        DatabaseBackend::Postgres => "$1",
+    };
+    let boot: Option<String> = sqlx::query(&format!(
+        "SELECT daemon_boot_id FROM session_obligations WHERE session_id = {bind}"
+    ))
+    .bind(session_id)
+    .fetch_one(db.pool())
+    .await?
+    .try_get("daemon_boot_id")?;
+    let events = sqlx::query(&format!(
+        "SELECT payload FROM session_events WHERE session_id = {bind} \
+         AND kind = 'session_supervision' ORDER BY seq"
+    ))
+    .bind(session_id)
+    .fetch_all(db.pool())
+    .await?
+    .iter()
+    .map(|row| row.try_get::<Option<String>, _>("payload").map(Option::unwrap_or_default))
+    .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok((boot, events))
+}
+
+/// Make every insert of a `session_events` row for `session_id` fail, with a
+/// trigger named `name`; or remove it again.
+async fn fail_event_inserts(db: &Database, name: &str, session_id: &str, on: bool) -> Result<()> {
+    let statements: Vec<String> = match (db.backend(), on) {
+        (DatabaseBackend::Sqlite, true) => vec![format!(
+            "CREATE TRIGGER {name} BEFORE INSERT ON session_events \
+             WHEN NEW.session_id = '{session_id}' BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        )],
+        (DatabaseBackend::Sqlite, false) => vec![format!("DROP TRIGGER {name}")],
+        (DatabaseBackend::Postgres, true) => vec![
+            format!(
+                "CREATE FUNCTION {name}() RETURNS trigger AS $$ BEGIN \
+                 IF NEW.session_id = '{session_id}' THEN RAISE EXCEPTION 'injected'; END IF; \
+                 RETURN NEW; END $$ LANGUAGE plpgsql"
+            ),
+            format!(
+                "CREATE TRIGGER {name} BEFORE INSERT ON session_events FOR EACH ROW \
+                 EXECUTE FUNCTION {name}()"
+            ),
+        ],
+        (DatabaseBackend::Postgres, false) => vec![
+            format!("DROP TRIGGER {name} ON session_events"),
+            format!("DROP FUNCTION {name}()"),
+        ],
+    };
+    for statement in statements {
+        sqlx::query(&statement).execute(db.pool()).await?;
+    }
+    Ok(())
+}
+
+/// Agent Session Supervision §4, operator decision 2026-12-06, requirement
+/// 3, on SQLite and PostgreSQL: adopting a surviving execution records the
+/// adopting daemon's boot id as the obligation's `daemon_boot_id` and appends
+/// the `execution_adopted` event in one transaction. An adoption of an
+/// execution the obligation no longer names writes neither; and when the
+/// event cannot be appended (a trigger makes the insert fail, a real database
+/// fault), the boot id is not changed either: both are present or neither is.
+/// The epoch and the published identity are kept.
+#[tokio::test]
+async fn test_session_supervision_execution_adoption_is_atomic() -> Result<()> {
+    let log = TestLog::new("test_session_supervision_execution_adoption_is_atomic");
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+            let session_id = unique(&format!("adoption-{backend}"));
+            store
+                .admit_start(&admission(
+                    &session_id,
+                    nonterminal_state(
+                        &session_id,
+                        5,
+                        DesiredProgress::Progressing,
+                        ObservedExecution::Absent,
+                    ),
+                ))
+                .await?;
+            // The published identity of the execution a launch made live,
+            // set directly: what this test checks is the adoption, not the
+            // launch that publishes it.
+            let (a, b, c, d) = match db.backend() {
+                DatabaseBackend::Sqlite => ("?", "?", "?", "?"),
+                DatabaseBackend::Postgres => ("$1", "$2", "$3", "$4"),
+            };
+            sqlx::query(&format!(
+                "UPDATE session_obligations SET process_id = {a}, process_birth_identity = {b}, \
+                 daemon_boot_id = {c} WHERE session_id = {d}"
+            ))
+            .bind(4242_i64)
+            .bind("linux-starttime:777")
+            .bind("daemon-boot:first")
+            .bind(&session_id)
+            .execute(db.pool())
+            .await?;
+            let before = store.get(&session_id).await?.expect("admitted row");
+            let payload = r#"{"type":"session_supervision","phase":"execution_adopted"}"#;
+            let adoption = ah_local_db::ExecutionAdoption {
+                session_id: &session_id,
+                execution_epoch: before.execution_epoch,
+                process_id: 4242,
+                process_birth_identity: "linux-starttime:777",
+                adopting_daemon_boot_id: "daemon-boot:second",
+                event_kind: "session_supervision",
+                event_payload: payload,
+            };
+
+            // Another start time: not the execution the obligation names.
+            let stale = store
+                .record_execution_adopted(&ah_local_db::ExecutionAdoption {
+                    process_birth_identity: "linux-starttime:778",
+                    ..adoption
+                })
+                .await;
+            let state = adoption_state(&db, &session_id).await?;
+            log.record(format!("{backend}: stale -> {stale:?}, {state:?}"));
+            anyhow::ensure!(stale.is_err(), "{backend}: a stale adoption was recorded");
+            anyhow::ensure!(
+                state == (Some("daemon-boot:first".to_string()), Vec::new()),
+                "{backend}: a refused adoption wrote {state:?}"
+            );
+
+            // The event cannot be appended: nothing is written.
+            let trigger = format!("fail_adoption_{backend}_{}", std::process::id());
+            fail_event_inserts(&db, &trigger, &session_id, true).await?;
+            let failed = store.record_execution_adopted(&adoption).await;
+            fail_event_inserts(&db, &trigger, &session_id, false).await?;
+            let state = adoption_state(&db, &session_id).await?;
+            log.record(format!(
+                "{backend}: injected fault -> {failed:?}, {state:?}"
+            ));
+            anyhow::ensure!(
+                failed.is_err(),
+                "{backend}: the injected fault was not seen"
+            );
+            anyhow::ensure!(
+                state == (Some("daemon-boot:first".to_string()), Vec::new()),
+                "{backend}: the boot id changed without its event: {state:?}"
+            );
+
+            // The adoption: both, and the execution unchanged.
+            let seq = store.record_execution_adopted(&adoption).await?;
+            let state = adoption_state(&db, &session_id).await?;
+            let after = store.get(&session_id).await?.expect("row");
+            log.record(format!("{backend}: adopted seq {seq}, {state:?}"));
+            anyhow::ensure!(
+                state
+                    == (
+                        Some("daemon-boot:second".to_string()),
+                        vec![payload.to_string()]
+                    ),
+                "{backend}: adoption wrote {state:?}"
+            );
+            anyhow::ensure!(
+                after.execution_epoch == before.execution_epoch
+                    && after.revision == before.revision + 1,
+                "{backend}: epoch {} -> {}, revision {} -> {}",
+                before.execution_epoch,
+                after.execution_epoch,
+                before.revision,
+                after.revision
+            );
         }
         Ok(())
     }
