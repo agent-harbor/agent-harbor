@@ -263,6 +263,13 @@ const preview: Preview = {
         },
         // A small Android, for keyboard-up phone stories only, where the small
         // height is the point (WUI-PHONE-AREQ1); the rest use iphone13/pixel7.
+        // A TV or a monitor seen across a room: large-screen mode's stories
+        // (WebUI-PRD.md WCALL-AREQ9), which size their type for 1920 × 1080.
+        tv1080: {
+          name: 'TV (1920 × 1080)',
+          styles: { width: '1920px', height: '1080px' },
+          type: 'desktop',
+        },
         phone360: {
           name: 'Small Android (360 × 640)',
           styles: { width: '360px', height: '640px' },
