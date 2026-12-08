@@ -4212,6 +4212,21 @@ Responses:
   `delivered`, `rejected`, `uncertain` or `reconciled`.
 - `accepted` is `true` for `pending`, `claimed`, `acknowledged` and `delivered` — the message
   is committed and either delivered or still owned by a materializer that will deliver it.
+- `promptStatus` (**proposed amendment, 2026-12-08, for the operator's review**) says how far the
+  message got into the agent, separately from the durable state:
+  - `accepted`: committed, with no evidence yet that the agent received it. This covers a
+    message still queued, one in flight, and one written to the terminal of a recorder that
+    predates boundary delivery, where nothing confirms the submit.
+  - `delivered`: the agent received it as a turn of its own. Either a structured consumer
+    acknowledged it, or the session's recorder submitted it at the prompt boundary
+    ([Session-Lifecycle.md § Unified Delivery](../Session-Lifecycle.md#unified-delivery)).
+  - `processed`: the agent started the turn the message submitted, as its recorder observed.
+
+  It is absent when `accepted` is `false`. A response usually says `delivered`, because the
+  recorder reports the turn start after the submit. A retry with the same `operationId`
+  answers the settled operation, and then says `processed` once the turn has started.
+  `ah session prompt` prints it on success (`accepted` when the server predates the field).
+
 - When `accepted` is `false` the body carries a `stopReason`, one of
   `structured_prompt_unavailable` (no transport could reach the session),
   `delivery_rejected` (a registered consumer explicitly refused the frame),

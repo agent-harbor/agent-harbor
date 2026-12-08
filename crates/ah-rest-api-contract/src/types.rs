@@ -3016,6 +3016,16 @@ pub struct SessionPromptResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub delivery_state: Option<String>,
+    /// How far the message got into the agent: `accepted`, `delivered` or
+    /// `processed` (`specs/REST-Service/API.md` § Send Prompt to Existing
+    /// Session, `promptStatus`, a proposed amendment of 2026-12-08). Absent
+    /// when the prompt was not accepted, and from servers that predate it.
+    #[serde(
+        rename = "promptStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_status: Option<String>,
     #[serde(rename = "stopReason", skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     /// Human-readable cause behind a `stopReason`, when the server knows one:

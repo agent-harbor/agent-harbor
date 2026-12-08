@@ -40,6 +40,7 @@ pub mod binding_ledger;
 pub mod blocking_question_bridge;
 pub mod bootstrap_token;
 pub mod bot_supervisor;
+pub mod boundary_prompts;
 pub mod branch_git;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
