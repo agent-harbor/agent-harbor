@@ -1184,8 +1184,9 @@ call only an explicit allowlist of routes and every other route answers `403` (p
 driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and this is the interim,
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
-Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
-to any session of its tenant; every feedback route (`/tasks/{id}/feedback…`), as for any
+Manager's own conversation routes, the consent-guarded acts above, `POST /sessions/{id}/messages`
+to any session of its tenant, its own claim on an inbox item (_Approved 2026-12-06 by ZK (Manager session's own claim)._; [REST-Service/API.md → A Manager session's own
+claim](REST-Service/API.md#a-manager-sessions-own-claim)); every feedback route (`/tasks/{id}/feedback…`), as for any
 session token (§ A sub-agent's question; approved 2026-11-27 by ZK (ah-manager-questions q2):
 "The manager should be able to create feedback requests", FM-AREQ55;
 _Approved 2026-12-02 by ZK (FM-AREQ55 simplified: Manager sends reframes, full feedback
@@ -4046,7 +4047,12 @@ was given, and so it does not schedule evaluations.
     neither an agent nor a page acts as a Manager's scheduler
     ([REST-Service/API.md → Claim an inbox item](REST-Service/API.md#claim-an-inbox-item),
     "Who may claim"). A campaign manager's claim under its own session id
-    ("No double decisions" above) is not one of these calls. A hub that relays a claim or a decision to a direct
+    ("No double decisions" above) is not one of these calls, and neither is a
+    Manager session's own claim: with its own Manager token, a Manager session
+    claims, renews and releases an item of a session that consented to the
+    item's act, under its session id, on the server its token is for
+    ([REST-Service/API.md → A Manager session's own claim](REST-Service/API.md#a-manager-sessions-own-claim);
+    _Approved 2026-12-06 by ZK (Manager session's own claim)._). A hub that relays a claim or a decision to a direct
     session's origin is the origin's caller: the origin trusts the hub's
     reverse stream and the claimant the hub relays, as it does for a relayed
     prompt, and never sees the original caller's credential.
