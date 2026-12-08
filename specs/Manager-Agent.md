@@ -1920,8 +1920,10 @@ agent's environment ahead of those the launch sets itself, which win),
 `appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
 after its own arguments) and `pinnedExecutor` (the executor every process runs on,
 without executor selection: a resume or a fork finds the baseline's transcript only
-on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
-default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
+on the host and in the directory that wrote it), `sandbox` (`"local"`, the
+default, or `"none"`; § The seed script, "The sandbox") and `account` (the stored
+account every process runs on, as `--account` names it: the event forks' task
+requests carry it as `settings.account`; § The seed script, "One account"). Each part is optional. A malformed
 one fails the launch, naming the part
 (`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
 carries a launch configuration runs in the launching user's own home
@@ -2164,6 +2166,28 @@ Claude Code keeps a conversation under its working directory, so a fork started
 anywhere else wouldn't find S. S's own requests never reach the model, but its warm
 calls do, and they warm only the prefix the forks share if S was launched the same
 way.
+
+<a id="the-seeded-launch-account"></a>
+
+**One account** (operator ruling, 2026-12-07). Anthropic's prompt cache is per account, so
+a fork reads S's cached prefix only on S's account (§ "The native fork works
+only on one account"). The launcher runs S, the operator's fork and every event
+fork on one stored account. `ah manager tui --account <NAME>` names it. Without
+it, in local mode, the launcher chooses it before S starts, by the selection
+policy a host-home launch of Claude Code in the same sandbox posture uses
+(`--accounts-strategy`, else the configured strategy, `balanced` for the
+prompting default; [Credentials-Management.md § Stored accounts with the host
+HOME](Credentials-Management.md#stored-accounts-with-the-host-home)). It passes `--account` to S and the operator's
+fork and registers the account in the launch configuration (`launchConfig.account`), so the
+host starts each event fork on it. When there is no stored account to choose,
+nothing is pinned and every process keeps Claude Code's own login; the command
+says so. In remote
+mode the fleet proxy chooses, and keeps each continuation on the account that
+served the conversation it continues (decision Q119 of
+[Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#decisions)),
+so the launcher pins an account only when `--account` names one.
+
+_Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
 
 <a id="the-seeded-launch-sandbox"></a>
 

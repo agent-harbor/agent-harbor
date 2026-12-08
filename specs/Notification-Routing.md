@@ -987,9 +987,15 @@ As implemented, the route publishes under the caller's tenant and marks every
 notification it accepts `trust: external`, whatever the body claims. Without a
 source token its recipients are users, roles and services only. With one, or
 with a session recipient, it follows § Publish from outside the substrate
-below, up to storing the notification: its delivery to the holder's daemon by
-the feed, and the standing entry in the session's queue, are not implemented
-yet, so such a notification stays `pending` and no sink receives it.
+below. Such a notification stays `pending` and no sink receives it. The hub
+sends the holder's daemon the responsibility's standing entry (the count of
+open digests and the newest one's id, as the daemon-channel request
+`standingDigest`) down the reverse stream that daemon opened, whenever a
+digest is published or acknowledged and on each new stream of that daemon,
+and the daemon writes, replaces or retracts the entry in the session's queue.
+Only a holder a daemon registered with the hub (a direct session) is reached
+this way; the hub keeps no journal of these lines and they carry no `eid`,
+since the fleet feed they would be deduplicated against does not exist yet.
 
 The wire shapes of that section as implemented: the recipient is
 `{"kind": "session", "id": {"reference": "responsibility:main-manager"}}`, the
@@ -1084,6 +1090,31 @@ amendment for lines whose origin is the hub). The hub never writes into a
 daemon's database. A daemon that is not connected receives the line when it
 reconnects, until `expires_at`.
 
+The line carries the condition, never a delta: the count of the
+responsibility's open, unexpired digests, whichever session the reference
+named when each was published. The hub recomputes it and sends it to the
+session that holds the responsibility **now** (the reference resolved as a
+publish resolves it, a live session only). Every other session an open or
+recent digest of the responsibility was addressed to, a former holder, is
+sent a count of zero, so the entry standing in its queue is retracted. With
+no live holder (the label unbound, its handle released, the holder ended)
+each of them is sent zero, and the digests stay pending. The hub restates the
+condition when:
+
+- a digest of the responsibility is published, acknowledged, answered
+  (`/respond`), or expired by the TTL reaper;
+- the responsibility is bound or unbound, or a session registered by its
+  daemon claims a handle (a relaunch with `--replace` may take over the
+  bound one);
+- a daemon opens its connection to the hub: it is sent the lines for its own
+  sessions of every responsibility that is bound, or had a digest published
+  within the longest digest expiry (72 hours), so an entry left standing
+  while it was away (an unbind, a move) is retracted too.
+
+Changes that arrive while a restatement of the same responsibility waits to
+run are folded into it; it reads the condition only once it runs, so no
+change is lost.
+
 **What the agent sees.** Only what
 [Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
 admits for the kind: one standing pointer whose summary Agent Harbor composes
@@ -1119,7 +1150,11 @@ _Observed by:_ `nr_publish_refuses_a_kind_or_recipient_the_token_does_not_name`,
 `nr_publish_digest_gets_a_default_expiry`,
 `nr_publish_reaches_the_holder_by_the_feed`,
 `nr_publish_show_reads_and_only_ack_acknowledges`,
-`nr_publish_pending_without_a_monitor_and_never_pages`.
+`nr_publish_pending_without_a_monitor_and_never_pages`,
+`anc_areq3_a_new_holder_takes_the_entry_and_the_old_one_is_retracted`,
+`anc_areq3_answering_one_digest_restates_the_count`,
+`anc_areq3_an_expired_digest_leaves_the_count`,
+`anc_areq3_unbinding_retracts_the_entry_after_a_reconnect`.
 
 ## Rust API for Sources
 

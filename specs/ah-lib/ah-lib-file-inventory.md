@@ -406,3 +406,17 @@ Self-contained add-on bundles shipped with the standard library:
 | `session-completion.test.ts`            | Tests session exit code handling, output capture, and completion notification.             |
 | `session-double.ts`                     | Test double fixture providing controlled mock LLM responses for Vitest runs.               |
 | `supervisor-launch.test.ts`             | Validates supervisor session parameterization, prompt assembly, and tool gating.           |
+
+---
+
+## 13. World Data (`world-data/`)
+
+Data files describing the world outside Agent Harbor, updated independently of
+Agent Harbor releases (AHLIB-AREQ1). Each file names its schema and schema
+version, and every fact carries its `as-of` date and `source`; Agent Harbor
+refuses and reports a schema version it does not read. The contract is
+[`ah-lib-overview.md` § 5](ah-lib-overview.md#5-world-data-world-data).
+
+| File Path                              | Schema            | Purpose & Contract                                                                                                                                                                                                                                                                   |
+| :------------------------------------- | :---------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `world-data/providers/<provider>.toml` | `provider-models` | One upstream LLM provider's current models with their prices, the models filling each model tier (`fast`, `balanced`, `strongest`) in order of preference, and the catalog's refresh interval. Read by the Shared Agent Configuration's model-tier resolver and the freshness check. |

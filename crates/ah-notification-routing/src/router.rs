@@ -428,9 +428,10 @@ impl BasicNotificationRouter {
         // (`specs/Notification-Routing.md` § Publish from outside the
         // substrate, "When nobody reads it"), which the route resolution
         // below would do for a recipient no agent sink takes.
-        // TODO(phase C, Agent-Notification-Channel.md ANC-AREQ3): the hub's
-        // feed carries it to the holder's daemon, which writes the standing
-        // entry into the session's queue.
+        // Its holder is reached outside the router: the hub sends the holder's
+        // daemon the responsibility's standing entry, which that daemon
+        // writes into the session's queue (Agent-Notification-Channel.md
+        // ANC-AREQ3, `crate::agent_session_duties`).
         if matches!(notif.recipient, NotificationRecipient::Session { .. }) {
             tracing::debug!(
                 notification_id = %notif.id,

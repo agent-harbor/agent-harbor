@@ -77,14 +77,50 @@ enum Control {
 
 /// A verdict's review state (API.md, `GET /voice/calls/{callId}/verdicts`;
 /// `specs/WebUI-PRD.md` WCALL-AREQ5). `failed` is a verdict the engine could
-/// not write: there is nothing to confirm.
+/// not write: there is nothing to confirm. `delegated` is a decision the user
+/// delegated, recorded as made: nothing to confirm either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictState {
     ToConfirm,
     Confirmed,
     Discarded,
+    Delegated,
     Failed,
+}
+
+/// The assistant's confidence that it understood the user, from the
+/// verdict's own Confidence section: its level and the turns it cites
+/// (`specs/Voice-Channel.md` § The Prepared Call, "How it ends").
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerdictConfidence {
+    /// `high`, `medium` or `low`.
+    pub level: String,
+    /// The turns it cites, ascending, each once.
+    pub turns: Vec<u64>,
+}
+
+impl VerdictConfidence {
+    /// The engine's `confidence` (`{level, turns}`), or `None` when it names
+    /// no level the spec knows.
+    fn from_frame(value: Option<&Value>) -> Option<Self> {
+        let value = value?;
+        let level = value.get("level").and_then(Value::as_str)?;
+        if !matches!(level, "high" | "medium" | "low") {
+            return None;
+        }
+        let mut turns: Vec<u64> = value
+            .get("turns")
+            .and_then(Value::as_array)
+            .map(|turns| turns.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        turns.sort_unstable();
+        turns.dedup();
+        Some(Self {
+            level: level.to_string(),
+            turns,
+        })
+    }
 }
 
 /// One of a call's verdicts, as the hub keeps it: one for a call, one per
@@ -98,6 +134,9 @@ pub struct CallVerdict {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The assistant's confidence, when the verdict names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<VerdictConfidence>,
     /// The engine's own number for it (`null` for a call's one verdict), which
     /// its `verdict_answer` must carry.
     #[serde(skip)]
@@ -266,7 +305,9 @@ impl EngineCall {
     }
 
     /// Keeps an engine `verdict` frame (`{n, state: written|failed, text?,
-    /// error?}`; older scripts said `status`) as the call's verdict to review,
+    /// error?, confidence?, delegated?}`; older scripts said `status`) as the
+    /// call's verdict to review: `to_confirm`, or `delegated` when the engine
+    /// says the user delegated the decision it records,
     /// replacing an earlier one with the same number, and returns the stream
     /// frame that carries it.
     fn keep_verdict(&self, value: &Value) -> CallFrame {
@@ -275,15 +316,23 @@ impl EngineCall {
         let written = value.get("state").or_else(|| value.get("status")).and_then(Value::as_str)
             == Some("written");
         let text = value.get("text").and_then(Value::as_str).map(str::to_owned);
+        let written = written && text.is_some();
+        let delegated = value.get("delegated").and_then(Value::as_bool) == Some(true);
         let verdict = CallVerdict {
             n,
-            state: if written && text.is_some() {
-                VerdictState::ToConfirm
-            } else {
-                VerdictState::Failed
+            state: match (written, delegated) {
+                (true, true) => VerdictState::Delegated,
+                (true, false) => VerdictState::ToConfirm,
+                (false, _) => VerdictState::Failed,
             },
             text,
             error: value.get("error").and_then(Value::as_str).map(str::to_owned),
+            // A verdict the engine could not write has no confidence.
+            confidence: if written {
+                VerdictConfidence::from_frame(value.get("confidence"))
+            } else {
+                None
+            },
             engine_n,
         };
         let mut verdicts = self.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -370,6 +419,8 @@ fn verdict_frame(verdict: &CallVerdict) -> CallFrame {
 pub struct VoiceCalls {
     pub rings: Arc<RingStore>,
     pub engine: Arc<VoiceEngine>,
+    /// The user's surfaces and their capabilities (VCP-M1i).
+    pub surfaces: Arc<crate::voice_surfaces::SurfaceRegistry>,
 }
 
 impl VoiceCalls {
@@ -380,7 +431,11 @@ impl VoiceCalls {
             config.engine_token.clone(),
             Arc::clone(&rings),
         );
-        Arc::new(Self { rings, engine })
+        Arc::new(Self {
+            rings,
+            engine,
+            surfaces: Arc::new(crate::voice_surfaces::SurfaceRegistry::default()),
+        })
     }
 }
 

@@ -1004,6 +1004,44 @@ impl NotificationStore {
         Ok(rows.iter().map(|row| (row.get("id"), row.get("org_id"))).collect())
     }
 
+    /// The distinct `responsibility:<label>` references `org_id`'s
+    /// `AlertsDigest` notifications created at or after `since` were addressed
+    /// to, whatever their state: the responsibilities a daemon reconnecting
+    /// to the hub may hold a standing entry of
+    /// (Agent-Notification-Channel.md ANC-AREQ3).
+    pub async fn digest_references_since(
+        &self,
+        org_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        let kind = notification_kind_as_str(NotificationKind::AlertsDigest);
+        let recipient_ids: Vec<String> = if let InboxBackend::Postgres(pg) = &self.inbox {
+            crate::postgres_inbox::session_recipient_ids_since(pg, org_id, kind, since).await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT DISTINCT recipient_id FROM notifications \
+                 WHERE org_id = ? AND recipient_kind = 'session' AND kind = ? \
+                   AND created_at >= ?",
+            )
+            .bind(org_id)
+            .bind(kind)
+            .bind(since.to_rfc3339())
+            .fetch_all(&self.pool)
+            .await?
+        };
+        // `recipient_id` is `<session id>/<reference>`
+        // (`NotificationRecipient::id_str`).
+        let mut references: Vec<String> = recipient_ids
+            .iter()
+            .filter_map(|id| id.split_once('/').map(|(_, reference)| reference))
+            .filter(|reference| reference.starts_with("responsibility:"))
+            .map(str::to_string)
+            .collect();
+        references.sort();
+        references.dedup();
+        Ok(references)
+    }
+
     /// Convenience constructor that opens a SqlitePool against the
     /// supplied database URL (a `sqlite:...` URL or a raw filesystem
     /// path) and runs the embedded migrations.  Used by the rest-server

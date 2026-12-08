@@ -1037,6 +1037,13 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
         // Before the first spawn starts the Manager's process.
         store_agy_account(harness.ah_home().context("the server's isolated AH_HOME")?).await?;
     }
+    // The server's record of the narrowed browser networks its sessions
+    // reported (`POST /api/v1/browser-network`): the harness keeps the
+    // server's state because the test configures the server.
+    let direct_sessions = harness
+        .app_state()
+        .map(|state| Arc::clone(&state.direct_sessions))
+        .context("the harness keeps the configured server's state")?;
 
     // The leaf's id once it exists, so the cleanup can stop it: an
     // interactive session never ends by itself, and the harness stops only
@@ -1112,6 +1119,16 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
                 .await?;
             }
         }
+        // The leaf names no sandbox, so its launcher ran it under `local`
+        // with no browser network and, before its agent started, reported
+        // that narrowing to the server through the session listener the
+        // server told it (`AH_DAEMON_SESSION_URL`); a launch that cannot
+        // report it never starts its agent.
+        ensure!(
+            direct_sessions.narrowed_networks().is_narrowed(&leaf),
+            "the leaf's launch did not report its narrowed browser network to the server"
+        );
+        progress.record("the leaf's narrowed browser network reached the server");
         // Moved only once the wait is an inbox item: an item first seen after
         // the move would be timed from the moved clock, and its acting point
         // would be as far on again.

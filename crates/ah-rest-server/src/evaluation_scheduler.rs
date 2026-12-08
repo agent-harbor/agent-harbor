@@ -972,7 +972,9 @@ pub(crate) fn boundary_covers(
         | InboxItemKind::AreqApproval
         | InboxItemKind::InteractiveCommand
         // A call's verdict is what the user said; only the user confirms it.
-        | InboxItemKind::CallVerdict => false,
+        | InboxItemKind::CallVerdict
+        // A rough note is the user's own; only the user reviews it.
+        | InboxItemKind::UnreviewedNote => false,
     }
 }
 
@@ -1573,7 +1575,8 @@ impl ManagerItemEvaluator {
             | InboxItemKind::SecurityApproval
             | InboxItemKind::AreqApproval
             | InboxItemKind::InteractiveCommand
-            | InboxItemKind::CallVerdict => {
+            | InboxItemKind::CallVerdict
+            | InboxItemKind::UnreviewedNote => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
                 ));
@@ -1938,6 +1941,7 @@ impl ManagerItemEvaluator {
                     state.session_store.as_ref(),
                     state.config.recordings_dir.as_deref(),
                     &item.session_id,
+                    "evaluation_still_waiting",
                 )
                 .await
             })
@@ -2074,7 +2078,10 @@ impl ManagerItemEvaluator {
                 listed.id == item.id
                     && crate::inbox::inbox_kind(listed.kind) == item.kind
                     && listed.request_id == item.request_id
-                    && !crate::inbox::status_ends_wait(item.kind, &listed.session.status)
+                    // An item no session raised is never one the scheduler holds.
+                    && listed.session.as_ref().is_some_and(|session| {
+                        !crate::inbox::status_ends_wait(item.kind, &session.status)
+                    })
             }),
             Ok(Err(error)) => {
                 tracing::warn!(item = %item.id, %server, error = %crate::error::ServerError::from(error), "evaluation scheduler: could not re-read the owner's inbox before delivery");
@@ -2757,6 +2764,7 @@ async fn sync(
                 | InboxItemKind::AreqApproval
                 | InboxItemKind::InteractiveCommand
                 | InboxItemKind::CallVerdict
+                | InboxItemKind::UnreviewedNote
         ) || managers_own_wait(&item)
         {
             let was_tracked = tracked.remove(&item.id).is_some();
