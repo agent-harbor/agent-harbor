@@ -223,9 +223,14 @@ pub struct Server {
 /// ```
 pub struct BoundServer {
     listener: TcpListener,
-    /// SDS5: the token-only session listener, when the embedding daemon
-    /// attached one ([`BoundServer::with_session_listener`]).
+    /// SDS5: the token-only session listener: the server's own, bound with
+    /// its dependencies ([`crate::data_auth::SessionListenerSlot`]), or the
+    /// one the embedding daemon attached
+    /// ([`BoundServer::with_session_listener`]).
     session_listener: Option<TcpListener>,
+    /// The address the executor tells launched sessions; an attached
+    /// listener replaces it.
+    session_listener_slot: crate::data_auth::SessionListenerSlot,
     /// HTTPS for the main listener (`--rest-tls-dir`); `None` serves plain HTTP.
     tls: Option<std::sync::Arc<crate::tls_serve::TlsDirSource>>,
     /// The deployment's token issuer, with which the session listener's gate
@@ -4416,6 +4421,11 @@ impl Server {
     /// starts accepting connections. This is particularly useful when binding to
     /// port 0 for dynamic port allocation.
     ///
+    /// SDS5: a server whose executor launches sessions also serves its
+    /// token-only session listener ([`crate::data_auth::SessionListenerSlot`]),
+    /// the loopback port it bound with its dependencies and told those
+    /// sessions.
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -4527,6 +4537,30 @@ impl Server {
     }
 
     async fn finish_bind(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
+        // SDS5: the session listener the server bound with its dependencies,
+        // whose address its executor already tells the sessions it launches,
+        // is served from here on with the main listener. An embedder that
+        // serves its own (`ah daemon`) named it in the configuration, so the
+        // server bound none and there is nothing to take.
+        let session_listener_slot = self.pending_state.session_listener.clone();
+        let session_listener = match session_listener_slot.take_own() {
+            Some(own) => match TcpListener::from_std(own) {
+                Ok(own) => Some(own),
+                Err(error) => {
+                    let hosted_cell = self.hosted_cell.take();
+                    let product_pools = self.stop_product_tasks_and_pools();
+                    return Err(shutdown_hosted_cell_after_failure(
+                        hosted_cell,
+                        Some(product_pools),
+                        "session listener registration",
+                        error.into(),
+                    )
+                    .await);
+                }
+            },
+            None => None,
+        };
+
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
@@ -4600,7 +4634,8 @@ impl Server {
         );
         Ok(BoundServer {
             listener,
-            session_listener: None,
+            session_listener,
+            session_listener_slot,
             tls: None,
             session_tokens: std::sync::Arc::clone(&self.pending_state.sdk_tokens),
             app: self.app,
@@ -5859,7 +5894,24 @@ impl BoundServer {
     /// daemon port a sandbox is allowed to reach (the Linux per-port exception,
     /// the macOS Seatbelt carve-out), because the main port's other routes
     /// take the unauthenticated tenant-zero path.
+    ///
+    /// `ah daemon` attaches the listener it bound before the server was built
+    /// (it keeps that port across an in-place exec) and names it in
+    /// [`crate::config::ServerConfig::session_listener_addr`], so the server
+    /// bound none of its own. A listener attached to a server that did bind
+    /// its own replaces it: sessions launched from now on are told the
+    /// attached one, never two listeners.
     pub fn with_session_listener(mut self, listener: TcpListener) -> Self {
+        // An address that cannot be read leaves later sessions told none, so
+        // their launches fail closed rather than wait on an unserved port
+        // (`SessionListenerSlot::serve_attached`).
+        if let Err(error) = self.session_listener_slot.serve_attached(listener.local_addr()) {
+            tracing::error!(
+                %error,
+                "cannot read the attached session listener's address; sessions launched \
+                 from now on are told no session listener and refuse to start"
+            );
+        }
         self.session_listener = Some(listener);
         self
     }
@@ -5977,6 +6029,7 @@ impl BoundServer {
         let BoundServer {
             listener,
             session_listener,
+            session_listener_slot: _,
             tls,
             session_tokens,
             app,

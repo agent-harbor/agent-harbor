@@ -5596,12 +5596,11 @@ impl AgentStartArgs {
 
     /// Report to the daemon that this launch's sandbox has no network for
     /// the session's browser ([`executor_session_must_narrow_browser_network`]).
-    /// A launch without a session token or listener has nothing to narrow
-    /// ([`crate::browser_session::SessionBrowserClient::for_narrowing`]).
-    /// Any failure stops the launch: starting the agent un-narrowed would
-    /// let its browser reach a network its sandbox does not.
+    /// A launch without a session token (no daemon session) has nothing to
+    /// narrow. Any failure stops the launch: starting the agent un-narrowed
+    /// would let its browser reach a network its sandbox does not.
     async fn narrow_executor_session_browser_network(&self) -> anyhow::Result<()> {
-        let Some(client) = crate::browser_session::SessionBrowserClient::for_narrowing()? else {
+        let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
             return Ok(());
         };
         client.narrow_network().await.map_err(|failure| {
