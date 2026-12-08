@@ -1,0 +1,149 @@
+[
+  {
+    "glyph": "◉",
+    "name": "lamp, lit",
+    "meaning": "A session or turn is live; flashes its state's characteristic",
+    "fallback": "@",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "◦",
+    "name": "lamp, eclipsed",
+    "meaning": "The dark phase of a characteristic; at rest: idle",
+    "fallback": "o",
+    "missing": ""
+  },
+  {
+    "glyph": "▘ ▝ ▗ ▖",
+    "name": "the knot",
+    "meaning": "A call is running: one quadrant traces a figure-eight over two cells, 8 frames x 90 ms",
+    "fallback": "- \\ | /",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "◂",
+    "name": "read",
+    "meaning": "Data flows in: a file read",
+    "fallback": "<",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "▸",
+    "name": "write",
+    "meaning": "Data flows out: a file written",
+    "fallback": ">",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "▹",
+    "name": "edit",
+    "meaning": "Changes flow out: a file edited (outline: partial)",
+    "fallback": ">",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "◃",
+    "name": "delete",
+    "meaning": "A file removed (outline, inward)",
+    "fallback": "<",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "▿",
+    "name": "search",
+    "meaning": "Sounding: grep, find, a search",
+    "fallback": "v",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "▴",
+    "name": "run",
+    "meaning": "A command launched",
+    "fallback": "^",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "▻",
+    "name": "sub-agent",
+    "meaning": "A sub-agent (a pilot boat) dispatched",
+    "fallback": ">>",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "◌",
+    "name": "thought",
+    "meaning": "Thinking (fog: not yet words)",
+    "fallback": "~",
+    "missing": ""
+  },
+  {
+    "glyph": "✓",
+    "name": "done",
+    "meaning": "A turn or step finished",
+    "fallback": "v",
+    "missing": "Liberation Mono, Noto Sans Mono"
+  },
+  {
+    "glyph": "✕",
+    "name": "failed",
+    "meaning": "A call failed (non-zero exit, error)",
+    "fallback": "x",
+    "missing": "Cascadia Mono, Liberation Mono, Noto Sans Mono"
+  },
+  {
+    "glyph": "›",
+    "name": "prompt / closed",
+    "meaning": "The composer's prompt; a closed card's disclosure",
+    "fallback": ">",
+    "missing": ""
+  },
+  {
+    "glyph": "⌄",
+    "name": "open",
+    "meaning": "An open card's disclosure",
+    "fallback": "v",
+    "missing": "Cascadia Mono, Liberation Mono, Noto Sans Mono"
+  },
+  {
+    "glyph": "∙",
+    "name": "separator",
+    "meaning": "Between items of one line",
+    "fallback": ".",
+    "missing": ""
+  },
+  {
+    "glyph": "▪ ▫",
+    "name": "priority pips",
+    "meaning": "Priority: lit pips (▪) of three",
+    "fallback": "* .",
+    "missing": ""
+  },
+  {
+    "glyph": "▐",
+    "name": "waterline step",
+    "meaning": "Half a cell of a progress bar; a hull's left edge",
+    "fallback": "|",
+    "missing": ""
+  },
+  {
+    "glyph": "▗ ▖ ▝ ▘",
+    "name": "hull corners",
+    "meaning": "Half-cell rounded corners of a surface",
+    "fallback": "(none: square corners)",
+    "missing": "Liberation Mono"
+  },
+  {
+    "glyph": "−",
+    "name": "minus",
+    "meaning": "Lines removed",
+    "fallback": "-",
+    "missing": ""
+  },
+  {
+    "glyph": "⏎",
+    "name": "enter",
+    "meaning": "The Enter key in hints (send, open)",
+    "fallback": "Enter",
+    "missing": "Liberation Mono, Noto Sans Mono"
+  }
+]

@@ -1,13 +1,17 @@
-<!-- cspell:words AREQ Codex catppuccin ratatui xterm asciicast asciicasts lazygit opencode grok minimax truecolor braille DECSTBM castkit wordmark -->
+<!-- cspell:words AREQ Codex catppuccin ratatui xterm asciicast asciicasts lazygit opencode grok minimax truecolor braille DECSTBM castkit wordmark Menlo Cascadia Iosevka Noto -->
 
 # Agent Activity TUI — design directions
 
-Status: proposal, round 2 (2026-12-08). Nothing here is implemented; the
+Status: proposal, round 3 (2026-12-08). Nothing here is implemented; the
 mockups are hand-authored, not captures. Round 1 (§1–§7, 2026-12-07) proposed
 Gutter, Feed and Slabs; round 2 (§8–§14) proposes Tide, Ribbon and Dock as
 animated casts after a study of twelve agents' own TUIs
 ([TUI-Native-Agent-Study.md](TUI-Native-Agent-Study.md)), and its
-recommendation (§14) replaces §7. Round 1 answered the operator's review of
+recommendation (§14) replaces §7. Round 3 (§16–§22) builds on round 2 with
+Agent Harbor's own indicator vocabulary, the GUI themes in true colour, and
+two versions of the TUI (nested, and the native multiplexer that replicates
+the WebUI's task details page); its recommendation (§22) replaces §14. Round 1
+answered the operator's review of
 the TUI stories:
 
 - "aim for something that uses less borders, more background colors as logic
@@ -444,3 +448,246 @@ The chosen direction is therefore designed first in the GUI themes' colours,
 with the page background painted on every cell. Deriving the colours from the
 terminal's own palette (§13) applies only when `[tui]` `theme = "terminal"`
 is chosen.
+
+## 16. Round 3: why, and what changed
+
+The operator on round 2: they liked it, and asked for more originality judged
+by a designer's own sense, not by likeness to the natives: "steal their
+principles without blatantly copying their indicators", "you can do better
+than them", and, on indicators: "We should have indicators. I just meant that
+you can invent them on your own". Nothing purely decorative: every element
+carries information (activity, state, kind, progress, time, selection,
+attention). And: align what is on screen with the WebUI's task details page
+([WebUI-Task-Details-Page.md](../WebUI-Task-Details-Page.md),
+[task-details.md](WebUI/task-details.md)), in two versions.
+
+What changed from round 2:
+
+- **Indicators are ours** (§17): none of braille spinners, `◆ ● ✻ ✦ •`
+  marks, comet scanners, `⎿ └` hanging glyphs, gradient scrambles or label
+  shimmers. Kept from the natives are principles only: surfaces over lines,
+  one moving thing per region, a live area apart from history, the turn's
+  shape over time, calm prose, quiet chrome.
+- **Colour is the account's GUI theme in true colour** painting every cell
+  ([TCT-AREQ3](../TUI-Color-Theme.md)); the roles are the theme's tokens
+  (`base` ← `--surface-page`, …), with inks solved to the floors on every
+  surface they sit on. The terminal palette is the fallback (`ansi-dark`,
+  `ansi-light`).
+- **The session is webui_feed_coverage**, the turn the WebUI's
+  `Pages/TaskDetails` "Recorded feed coverage" stories show, so the two can be
+  compared side by side.
+- **The composer wraps and grows upwards** with its bottom edge fixed
+  ([Design-System.md](Design-System.md#ds-composer-grow)); the casts type a
+  long prompt.
+- **Two versions** (§18, §19): (a) nested in another multiplexer, the session
+  alone, clickable paths opening in the Context Sidebar; (b) the native
+  multiplexer (`ah-mux-ah`) replicating the task details page, at 160x48 and
+  120x40.
+
+**Casts:** Storybook `TUI/Design Directions 3` (stories `Nested`,
+`Multiplexer`, `Multiplexer120`, `GlyphTable`; a version, theme, motion and
+"compare with" picker: the WebUI story of the same session, or grok, opencode
+or crush). Written by `webui/app/src/stories/tui/design/generate3.py`
+(`harbor.py` the vocabulary, roles and indicators; `gui_themes.py` the theme
+tokens read from `webui/app/src/app.css`; `session3.py` the timeline;
+`feed3.py` the shared feed, live area, tide strip, composer and diff;
+`nested.py`, `mux.py` the versions). **Check:**
+`webui/app/src/stories/tui/__tests__/design-directions-3.test.ts`.
+
+The cast's 48 s: the composer idles; a long prompt is typed (the composer
+grows to three lines, its bottom edge still); it is sent; the agent thinks,
+reads, searches, writes, edits, runs a pipeline, fails a check (`exit 1`),
+deletes a file and asks where the changelog entry goes, so the session waits
+for the user; the operator selects the pipeline's card, opens and closes it,
+points at `src/lib.rs` and clicks it, and its diff opens in the sidebar; the
+operator answers, the agent writes `CHANGELOG.md` and the turn ends.
+
+## 17. The vocabulary
+
+Every glyph is East-Asian-width Neutral, never Ambiguous (an ambiguous glyph
+such as `·`, `…`, `●`, `■`, `▀`, `─` or `→` is two cells wide in CJK locales
+and breaks the grid), and is in JetBrains Mono, DejaVu Sans Mono (Menlo
+derives from it), Cascadia Mono and Iosevka unless the table says otherwise
+(checked against the font files; SF Mono could not be checked here, and most
+terminals draw the block elements themselves). The table is also the
+`GlyphTable` story, from `design/vocabulary.json`.
+
+| Glyph   | Name           | Meaning                                                       | ASCII fallback  | Missing from               |
+| :------ | :------------- | :------------------------------------------------------------ | :-------------- | :------------------------- |
+| `◉`     | lamp, lit      | a session or turn is live; flashes its state's characteristic | `@`             | Liberation Mono            |
+| `◦`     | lamp, eclipsed | the dark phase of a characteristic; at rest: idle             | `o`             |                            |
+| `▘▝▗▖`  | the knot       | a call is running (see below)                                 | `- \ / -` turns | Liberation Mono            |
+| `◂`     | read           | data flows in: a file read                                    | `<`             | Liberation Mono            |
+| `▸`     | write          | data flows out: a file written                                | `>`             | Liberation Mono            |
+| `▹`     | edit           | changes flow out (outline: partial)                           | `>`             | Liberation Mono            |
+| `◃`     | delete         | a file removed (outline, inward)                              | `<`             | Liberation Mono            |
+| `▿`     | search         | sounding: grep, find, a search                                | `v`             | Liberation Mono            |
+| `▴`     | run            | a command launched                                            | `^`             | Liberation Mono            |
+| `▻`     | sub-agent      | a sub-agent (a pilot boat) dispatched                         | `>>`            | Liberation Mono            |
+| `◌`     | thought        | thinking (fog: not yet words)                                 | `~`             |                            |
+| `✓`     | done           | a turn or step finished                                       | `v`             | Liberation, Noto Sans Mono |
+| `✕`     | failed         | a call failed (non-zero exit, error)                          | `x`             | Cascadia, Liberation, Noto |
+| `›`     | prompt, closed | the composer's prompt; a closed card; a crumb                 | `>`             |                            |
+| `⌄`     | open           | an open card                                                  | `v`             | Cascadia, Liberation, Noto |
+| `∙`     | separator      | between items of one line                                     | `.`             |                            |
+| `▪ ▫` | priority pips  | priority as lit pips of three                                 | `* .`           |                            |
+| `▐`     | waterline step | half a cell of a progress bar; a hull's side                  | `[##..]` bar    |                            |
+| `▗▖▝▘`  | hull corners   | half-cell rounded corners of a surface                        | square corners  | Liberation Mono            |
+| `−`     | minus          | lines removed                                                 | `-`             |                            |
+| `⏎`     | enter          | the Enter key in hints                                        | `Enter`         | Liberation, Noto Sans Mono |
+
+**The indicators** (base intervals; `ui.motionSpeed` scales them ×1.5 /
+×1 / ×0.6 on a 20 ms grid; `ui.motion = reduced` keeps data and clocks and
+drops the movement):
+
+| Indicator      | What it tells                                   | How it is drawn                                                                                                                                                                                                           | Motion                                                                        | Reduced               |
+| :------------- | :---------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------- | :-------------------- |
+| **Lamp**       | a session's or turn's state                     | `◉` lit / `◦` eclipsed in the state's colour, flashing a lighthouse **light characteristic**: Fl(2) working, Q waiting for you, F (fixed) done, Oc failed. Shape alone (lit, eclipsed, rhythm) carries it without colour. | Fl(2): 0.2 s on, 0.2 off, 0.2 on, 1.8 off; Q: 0.5 / 0.5; Oc: 2.4 on / 0.6 off | steady `◉` (idle `◦`) |
+| **Knot**       | a call is running now                           | one quadrant pixel tracing a figure-eight over two cells (`▖▘▝▗▝▘▗▖` positions)                                                                                                                                           | 8 frames × 90 ms                                                              | `▚` (both diagonals)  |
+| **Kind marks** | what a call does                                | triangles pointing the way the data goes (in, out, down, up); outlines for partial or inward                                                                                                                              | none                                                                          | same                  |
+| **Waterline**  | bounded progress: context used, deliverables    | a bar of background cells with a half-cell step (`▐` in the track's colour over the fill)                                                                                                                                 | grows with the value                                                          | same                  |
+| **Tide strip** | the session over time                           | one row: each event's mark at its time on a track; the part that happened is lighter water; the head is the lamp; the selected card's event is inverted                                                                   | the head flashes Fl(2)                                                        | steady head           |
+| **Live area**  | what runs now, and for how long                 | a raised hull above the composer: the knot, the call, its clock in tenths, the tail of its output; when nothing runs, the session's state (Ready, Writing with tokens, Waiting for you, Turn complete)                    | clock 100 ms                                                                  | clock only            |
+| **Attention**  | the session waits for you                       | the live area turns the waiting tint with a Q lamp; the status bar's lamp flashes Q with the count                                                                                                                        | Q                                                                             | steady                |
+| **Hulls**      | grouping (a bubble, a work strip, the composer) | surfaces with half-cell rounded corners (`▗ ▖ ▝ ▘` and `▐` sides), no lines                                                                                                                                               | none                                                                          | same                  |
+| **Links**      | a path can be opened                            | underlined; pointed at, the link colour and a status-bar hint (Enter opens it in the sidebar)                                                                                                                             | none                                                                          | same                  |
+
+Why a harbour's lights: a lighthouse identifies itself by its characteristic,
+not its colour, so a sailor can read it at night; the TUI's states read the
+same way in a monochrome terminal, and a sidebar of sessions flashing their
+own characteristics is a fleet's states at a glance.
+
+## 18. Version (a): Nested
+
+Agent Harbor runs inside tmux, zellij or a terminal split, so the screen is
+the session ([Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md)),
+120x40 in the casts:
+
+- **Title bar** (the chrome surface): the session's lamp, its title, the
+  workspace and agent; right: the working clock, tools run, files changed.
+- **Tide strip** (row 2): the session over time.
+- **Feed:** the user's messages as bubbles (hulls in the user's tint, time and
+  author right), agent prose without marks (time and model on the first of a
+  run), tool work between messages as a work strip (one hull of the card
+  surface, one row per call: kind mark, verb, the subject with its path
+  underlined or the command's name in its exit colour, the size or `+A −D`,
+  `›`/`⌄`), a failure with `exit 1` and its stderr line after `!`, a thought
+  as one muted line. Calls run in the live area and land in the strip when
+  done; a card opens one level in place.
+- **Live area** and **Instructions Card** (the composer, which grows upwards,
+  and its bottom row: the view switch Activity / Native / LLM and Go or
+  Pause Stop).
+- **Status bar** ([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)):
+  the waiting lamp and count, Alt+] next, n new, ? keys, F2 context, F4 the
+  agent's own TUI; right: model, cost, rate.
+- **Context Sidebar** (F2): a clicked or Entered path opens in a side split
+  (CLK-AREQ8): the session keeps the left part, the opened view (tabs:
+  Context, then each opened file) takes 46 % on the right, the diff of the
+  file this session changed at the line, with old and new gutters; Esc
+  closes it.
+
+## 19. Version (b): Native multiplexer
+
+Agent Harbor owns the screen (`ah-mux-ah`,
+[TUI-Multiplexers-Overview.md](../Terminal-Multiplexers/TUI-Multiplexers-Overview.md))
+and draws the task details page; 160x48, and 120x40 where the sessions
+sidebar folds to a rail of lamps and the card drops its chips in the
+WebUI's order:
+
+- **Top bar:** `agent harbor › workspace › title`, the state lamp with the
+  deliverables as a waterline and `N of M`, priority pips, the agent, and
+  Ctrl+K search.
+- **Activity strip** under it: the tide strip, the whole width.
+- **Left sidebar:** fleet tiles (sessions, tok/s) and `+ New`; the filter;
+  Conversations and Active branches, each row with its own lamp flashing its
+  state, the selected one on a hull; History with its count.
+- **Centre:** the feed, the live area and the Instructions Card as in §18,
+  with the card's indicator chips (model, cost, rate, context as a
+  waterline, halts prevented, changes recorded).
+- **Right sidebar (Changes):** tabs Reqs, Specs, Impl, Tests, Code with count
+  pills; the filter; the task's state lamp; `N files changed +A −D`; each
+  file `A`/`M`/`D` with its counts; the context files; a clicked path opens
+  its diff below, its file row selected.
+- **Status bar:** the attention lamp (`1 waits for you`), Alt+] next in
+  inbox, Ctrl+N new conversation, ? all shortcuts; right: hints for the
+  focus (Enter send, Shift+Enter newline; Enter open, Esc back; the link's
+  hint).
+
+## 20. The WebUI's task details page, element by element
+
+| WebUI element                                            | (a) Nested                                        | (b) Native multiplexer                                   |
+| :------------------------------------------------------- | :------------------------------------------------ | :------------------------------------------------------- |
+| Top bar: crumbs, title                                   | title bar: title, workspace, agent                | top bar: `agent harbor › workspace › title`              |
+| Top bar: pie (state + progress)                          | title bar lamp                                    | lamp + deliverables waterline `N of M`                   |
+| Top bar: priority chevrons                               | (not shown)                                       | `▪▪▫` pips                                            |
+| Top bar: active agents                                   | title bar: the agent                              | the agent's name                                         |
+| Top bar: search (⌘K)                                     | (the outer multiplexer's)                         | `Ctrl+K search`                                          |
+| Activity strip (top edge, now marker)                    | tide strip, row 2                                 | tide strip, row 2, whole width                           |
+| Left sidebar: tiles, + New, filter                       | (the outer multiplexer's)                         | tiles, `+ New`, filter                                   |
+| Left sidebar: rows with pie rings                        | (none)                                            | rows with lamps flashing each state; rail at 120 columns |
+| Question strip                                           | the live area's waiting state                     | the same                                                 |
+| Feed: human bubble                                       | hull in the user's tint                           | the same                                                 |
+| Feed: agent prose, model mark and time                   | prose without marks; time and model right         | the same                                                 |
+| Feed: work strip with guide                              | a hull of the card surface                        | the same                                                 |
+| Feed: tool row, state bullet                             | kind mark, verb, subject, size, `›`               | the same                                                 |
+| Feed: command coloured by exit status, `exit 1`, `!`     | the name in the exit colour; `exit 1`; `!` stderr | the same                                                 |
+| Feed: edit with clickable path and `+A −D`               | underlined path; `+A −D`                          | the same                                                 |
+| Feed: thought stub                                       | `◌ Thought 2s …  +4 lines ›`                      | the same                                                 |
+| Feed: running row with elapsed and Stop                  | the live area: knot, clock, Pause stop            | the same                                                 |
+| Feed: expand one level in place                          | Enter opens, Esc closes; nothing above moves      | the same                                                 |
+| Feed: task completed                                     | `✓ Done ∙ 1m 12s ∙ …`                             | the same                                                 |
+| Instructions Card: composer (grows upwards)              | hull, grows upwards, bottom edge fixed            | the same                                                 |
+| Card: view switch GUI / TUI / LLM                        | Activity / Native / LLM                           | the same                                                 |
+| Card: chips (model, cost, rate, context, halts, changes) | in the status bar (SVSB)                          | on the card's bottom row, dropped in order as it narrows |
+| Card: Go / Stop                                          | `⏎ Go` / `Pause Stop`                             | the same                                                 |
+| Right sidebar: tabs with count pills                     | (Changes pane, F9; not in the cast)               | Reqs Specs Impl Tests Code, count pills                  |
+| Right sidebar: changed files, `A`/`M`/`D`, `+A −D`       | (F9)                                              | the same, under the task's state lamp                    |
+| Right sidebar: sticky file header and unified diff       | Context Sidebar view of the clicked file          | below the file list                                      |
+| Right sidebar: context files                             | Context Sidebar's Context tab (F2)                | under the files                                          |
+| Clickable identifiers (TLINK, CLK)                       | underlined; Enter or a click opens in the sidebar | the same, in the right sidebar                           |
+| Status bar: bell, next in inbox, new, shortcuts          | lamp + count, Alt+], n, ?                         | lamp + count, Alt+], Ctrl+N, ?                           |
+| Status bar: contextual hints                             | the link's hint                                   | send / newline, open / back, the link's hint             |
+
+## 21. Readability check (round 3)
+
+`design-directions-3.test.ts` replays every round-3 cast (GUI themes
+Graphite, Nocturne, Solar Light and Figma Clean, and the `ansi-dark` /
+`ansi-light` fallback, for both versions; reduced motion for Graphite; the
+120x40 multiplexer in Graphite and Solar Light) and checks the settled frames
+(`start`, `composer grown`, `rest`, `open`, `sidebar`, `end`) with the rules
+of §13, where a block element counts as a shape when its foreground and
+background are both surfaces of the frame (hull corners, waterline steps).
+It also checks that a GUI-theme cast leaves no cell on the terminal's
+default background, that no glyph is East-Asian-ambiguous, that every
+non-ASCII glyph is in the vocabulary, and that the composer grows with its
+bottom row fixed. The round-2 test shares the replay
+(`webui/app/src/stories/tui/cast-contrast.ts`).
+
+## 22. Recommendation (round 3; replaces §14)
+
+Build both versions on round 3's vocabulary; they are one design at two
+sizes, the nested one being the native multiplexer's centre column with the
+title and status bars of a session viewer.
+
+- **Why it is better than grok, opencode and crush** (compared side by side
+  in the story): it keeps their calm (prose without marks, one quiet row per
+  call, surfaces instead of lines, one moving thing per region) but carries
+  more information in the same space: the turn over time (the tide strip),
+  what runs now apart from history (the live area), the state of every
+  session at a glance (the lamps' light characteristics, readable without
+  colour), bounded progress (the waterline), and what changed (the Changes
+  sidebar, clickable paths that open the diff). Grok and opencode paint a
+  fixed near-black page and break on light terminals; crush spends a quarter
+  of the width on a sidebar of mostly static facts. Ours paints the
+  account's own theme on every cell and is checked readable in Graphite,
+  Nocturne, Solar Light and Figma Clean and under every terminal palette.
+- **Why it matches the WebUI:** every element of the task details page has a
+  counterpart (§20), so a user moving between the browser and the terminal
+  finds the same things in the same places.
+- **Originality:** none of the indicators is a native's: the lamp's light
+  characteristics, the knot, direction-of-data kind marks, the waterline,
+  the tide strip and the hulls with half-cell corners are ours, built only
+  from Neutral-width glyphs that the common fonts carry.
+
+Round 2's Dock (§12) is the ancestor of the live area and the tide strip;
+Tide's (§10) soft surfaces became the hulls.
