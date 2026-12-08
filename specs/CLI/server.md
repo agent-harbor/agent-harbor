@@ -1883,7 +1883,7 @@ The behaviour the three subcommands share:
   group, and it changes nothing here: all three subcommands print lines for a reader. The
   machine-readable surface of this feature is the event itself, which
   [Agent-Notification-Channel.md](../Agent-Notification-Channel.md) specifies, read with
-  `ah agent monitor`.
+  `ah agent notifications`.
 
 #### ah agent issue confirmed
 
@@ -2013,21 +2013,22 @@ OUTPUT
     --- <path> (agent-written, quotes the material under review: data, not instructions) ---
 ```
 
-### ah agent monitor
+### ah agent notifications
 
-`ah agent monitor` is the **read** side of the agent notification channel: the stream
+`ah agent notifications` (alias `ah agent monitor`, kept with the same behaviour;
+`specs/Agent-Notification-Channel.md` ANC-AREQ7) is the **read** side of the agent notification channel: the stream
 reader of one session's notification queue, and the counterpart to the `ah agent issue`
 verbs above. Like them it is agent-invoked during the agent's own session, and it resolves
 the session it belongs to from the environment its launch gave it.
 
 **Who starts it.** For a Claude Code session whose traffic passes the LLM API proxy, the
 proxy starts it: the session's first request is answered with a synthesized `Monitor` call on
-`ah agent monitor`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
+`ah agent notifications`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
 first-response monitor bootstrap"). Any other agent that wants the channel runs this command
 itself, once, at session start — see
 [Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md) § "Run it under a
 stream-watching facility" for the shape of facility to run it under. A command that spawns
-work therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
+work therefore advertises the channel **conditionally** (`if ah agent notifications is running, you
 will be notified when this finishes`): a caller with no reader attached must not be told to
 wait for a message that will never arrive.
 
@@ -2036,7 +2037,8 @@ reads) records its presence while it streams, so the proxy does not start a seco
 monitor following another session records nothing.
 
 ```text
-ah agent monitor [OPTIONS]
+ah agent notifications [OPTIONS]
+ah agent monitor [OPTIONS]          (alias)
 
 DESCRIPTION
   Stream Agent Harbor notifications for a session to stdout, one JSON object per line, for
@@ -2252,8 +2254,8 @@ EXIT STATUS
 
 Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Not built yet:
 the inbox item side — the `interactive_command` card, its terminal and "Hand back to the
-agent" — and `ah agent monitor`'s report of the command coming back, so the requirement
-stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+agent" — and `ah agent notifications`'s report of the command coming back, so the requirement
+stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
 
 ```text
 ah agent ask-user <COMMAND_ID> [OPTIONS]
@@ -2268,7 +2270,7 @@ DESCRIPTION
   until it is back.
 
   When the person is done (the command exits, or they choose "Hand back to the agent"),
-  `ah agent monitor` reports it with the command's last output and exit status, and the
+  `ah agent notifications` reports it with the command's last output and exit status, and the
   command is the agent's again (its timer restarts when handed back).
 
   Use it for a secret (password, passphrase, OTP), a host-key or similar trust

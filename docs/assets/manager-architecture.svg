@@ -110,7 +110,7 @@
       <!-- Live Monitor Bar -->
       <rect x="0" y="262" width="462" height="72" rx="8" fill="#090D16" stroke="#00F5D4" stroke-width="1.2"/>
       <text x="231" y="282" text-anchor="middle" fill="#00F5D4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">
-        ah agent monitor --until-event --scope &lt;all | campaign,repo,fleet&gt;
+        ah agent notifications --until-event --scope &lt;all | campaign,repo,fleet&gt;
       </text>
       <text x="231" y="301" text-anchor="middle" fill="#CBD5E1" font-size="10">
         Streams new journal entries &amp; file-group diffs into the tail of the warm prefix.

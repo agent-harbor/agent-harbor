@@ -78,6 +78,22 @@ pub struct VoiceNotesConfig {
     pub max_duration_secs: u32,
     /// When to distil the unreviewed notes; empty means only on request.
     pub distil_schedule: String,
+    /// The priority a new note's inbox item takes (`inbox_priority`), fixed
+    /// when the note is stored (`specs/Inbox-Prioritization.md` § Inbox
+    /// Items, "unreviewed note").
+    pub inbox_priority: NoteInboxPriority,
+}
+
+/// `[voice.notes] inbox_priority`: `low` (the default), `normal` or `high`.
+/// `urgent` is not offered: it is the user's own level, which nothing sets
+/// automatically (`specs/Inbox-Prioritization.md` § Levels).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteInboxPriority {
+    #[default]
+    Low,
+    Normal,
+    High,
 }
 
 impl Default for VoiceNotesConfig {
@@ -86,6 +102,7 @@ impl Default for VoiceNotesConfig {
             retention_days: 30,
             max_duration_secs: 300,
             distil_schedule: String::new(),
+            inbox_priority: NoteInboxPriority::Low,
         }
     }
 }
@@ -417,6 +434,7 @@ kind = "fixture"
                 retention_days: 30,
                 max_duration_secs: 300,
                 distil_schedule: String::new(),
+                inbox_priority: NoteInboxPriority::Low,
             }
         );
         assert_eq!(
@@ -434,6 +452,38 @@ kind = "fixture"
         assert_eq!(config.notes.retention_days, 7);
         assert_eq!(config.notes.max_duration_secs, 300);
         assert_eq!(config.notes.distil_schedule, "daily 18:00");
+    }
+
+    #[test]
+    fn a_new_notes_inbox_priority_is_low_unless_configured() {
+        let config = VoiceConfig::from_toml_str(&format!("[voice]\n{PIPELINE}")).unwrap();
+        assert_eq!(config.notes.inbox_priority, NoteInboxPriority::Low);
+        for (text, level) in [
+            ("low", NoteInboxPriority::Low),
+            ("normal", NoteInboxPriority::Normal),
+            ("high", NoteInboxPriority::High),
+        ] {
+            let config = VoiceConfig::from_toml_str(&format!(
+                "[voice]\n{PIPELINE}\n[voice.notes]\ninbox_priority = \"{text}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(config.notes.inbox_priority, level, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_notes_inbox_priority_outside_low_normal_high_is_a_parse_error() {
+        // `urgent` is the user's own level: nothing sets it automatically.
+        for text in ["urgent", "Low", "medium"] {
+            let error = VoiceConfig::from_toml_str(&format!(
+                "[voice]\n{PIPELINE}\n[voice.notes]\ninbox_priority = \"{text}\"\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, VoiceConfigError::Parse(_)),
+                "{text}: {error:?}"
+            );
+        }
     }
 
     #[test]

@@ -176,7 +176,7 @@ workspace = true
 
 [dev-dependencies]
 # M10 bridge tests: the prevented-halts derivation the resume-confirmed event
-# feeds, the daemon database `ah agent monitor` reads (and its `sessions`
+# feeds, the daemon database `ah agent notifications` reads (and its `sessions`
 # row), and the built `ah` binary.
 ah-analytics = { workspace = true }
 ah-local-db = { workspace = true }

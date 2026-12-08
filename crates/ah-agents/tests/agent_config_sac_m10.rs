@@ -177,6 +177,7 @@ fn plan_for(resolution: &AgentConfigResolution, target: &TargetAgent) -> AgentCo
         resolution,
         extensions: Vec::new(),
         consent: &NoConsent,
+        hook_runtime: Default::default(),
     };
     plan(&inputs, target, &context)
 }

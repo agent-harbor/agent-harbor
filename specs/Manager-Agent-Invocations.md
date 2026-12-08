@@ -400,7 +400,7 @@ executive-summary publish` after `ah agent executive-summary check`
      If none apply, exit immediately with `NO_DISTILLATION_NEEDED`. If updates are needed, read
      the target file, apply the minimal edit (or stage a pending approval card when `approval =
 "require-approval"`), record a short Manager Journal entry citing the file path, and notify the
-     Manager session (`ah agent command message` + automatic `ah agent monitor` file delta).
+     Manager session (`ah agent command message` + automatic `ah agent notifications` file delta).
 - **Context sufficiency.** The session is spawned from the journal seed (Workspace Index,
   behavior files, journal; `FM-AREQ28`), so it holds no conversation of its own: the message,
   its author and grants, and the conversation id arrive injected, and an invocation missing any
@@ -418,7 +418,7 @@ executive-summary publish` after `ah agent executive-summary check`
 
 - **Where it runs.** When the operator sends a message to a Manager conversation thread that
   has been idle longer than `conversation-stickiness-secs` (or whose parent canonical Manager
-  session has since rolled over or accumulated `ah agent monitor` deltas; `FM-AREQ27`).
+  session has since rolled over or accumulated `ah agent notifications` deltas; `FM-AREQ27`).
 - **Injected context.** Runs as a fresh fork of the **current canonical Manager session** (so
   it holds the latest Workspace Index, Manager Behavior Files, and Manager Journal in its warm
   cache), with `{{PRIOR_SESSION_ID}}`, `{{PRIOR_TRANSCRIPT_PATH}}`, and
@@ -483,7 +483,7 @@ and `ah session new` accepts a handle wherever a `SESSION_ID` is (approved
 ☐ Under `FM-AREQ22` and `FM-AREQ23`, a long-lived Manager session loads the **Workspace
 Index** (`.ah/workspace-index.md`, combining the workspace project overview and the
 spec-index entries) directly into its cached prefix (Group 1) and receives incremental
-diff hunks via `ah agent monitor`. Every Manager fork therefore sees the full spec index
+diff hunks via `ah agent notifications`. Every Manager fork therefore sees the full spec index
 in-context without making an extra `ah spec ask` RPC hop, and is instructed (`FM-AREQ26`)
 to read the relevant spec files directly before deciding. For stateless invocations (when
 long-lived Manager sessions are disabled) or standalone CLI callers, `{{RELEVANT_CONTEXT}}`

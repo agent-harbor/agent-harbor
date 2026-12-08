@@ -1130,9 +1130,26 @@ impl RecordingAggregator {
         let connection_generation = self.register_session_connection(&session_id);
         // A supervised runner this daemon did not launch is validated before
         // its first frame is read: its reports count only once it is adopted.
-        if !self.admit_runner(&session_id, peer_pid, reconnect.previous_daemon).await {
-            lock_unpoisoned(&self.inner.unadopted_runners)
-                .insert(session_id.clone(), connection_generation);
+        match self.admit_runner(&session_id, peer_pid, reconnect.previous_daemon).await {
+            RunnerAdmission::Admitted => {}
+            // The adopted runner is the obligation's execution: the controller
+            // owns it again as it owned the runner it launched (M4,
+            // rehydration), so stop and cancel retire it and join that.
+            RunnerAdmission::Adopted(runner) => {
+                if let Some(controller) = self.prompt_controller.as_ref() {
+                    if let Err(error) = controller.adopt_runner(&session_id, runner).await {
+                        warn!(
+                            session_id = %session_id,
+                            error = %format!("{error:#}"),
+                            "the task controller could not own the adopted runner"
+                        );
+                    }
+                }
+            }
+            RunnerAdmission::Refused => {
+                lock_unpoisoned(&self.inner.unadopted_runners)
+                    .insert(session_id.clone(), connection_generation);
+            }
         }
         // A returning control link makes the session owed to the servers now
         // (G1 f1): an idle session sends its RegisterSession only with its
@@ -1153,6 +1170,22 @@ impl RecordingAggregator {
         let writer_finished_first = loop {
             tokio::select! {
                 read = TaskManagerMessage::read_from(&mut reader) => match read {
+                    // The recorder types delivered prompts at the agent's
+                    // boundary, and answers for each one it was handed
+                    // (`ah_rest_server::boundary_prompts`): both belong to the
+                    // controller that delivers prompts, with this connection.
+                    Ok(TaskManagerMessage::SessionEventSeq(payload))
+                        if payload.is_boundary_prompts_offer() =>
+                    {
+                        if let (true, Some(controller)) = (attached, self.prompt_controller.as_ref()) {
+                            controller.recorder_offers_boundary_prompts(&session_id, &sender).await;
+                        }
+                    }
+                    Ok(TaskManagerMessage::PromptDeliveryAck(ack)) => {
+                        if let (true, Some(controller)) = (attached, self.prompt_controller.as_ref()) {
+                            controller.recorder_prompt_answer(&session_id, &ack).await;
+                        }
+                    }
                     Ok(msg) => {
                         // The control link carries no acknowledgements: its
                         // events are the PTY's, never numbered by a producer.
@@ -1378,11 +1411,10 @@ impl RecordingAggregator {
     /// The startup reconciliation's rule decides whether the recorder is gone
     /// for good: neither its recorded process nor its runner lives. A
     /// recorder still running can reconnect after the marker's grace (its
-    /// control link backs off for up to seconds), and the session it
-    /// reconnects is not revived from this marker, so ending its row would
-    /// free the name of a session that runs on. Its row stays as it was, as
-    /// before; the recording holds the marker, which the session view does
-    /// not let decide while the recorder lives.
+    /// control link backs off for up to seconds), and ending its row would
+    /// free the name of a session that runs on. Its row stays as it was; the
+    /// recording holds the marker, and the recorder's return revives the
+    /// session ([`Self::adopt_reconnected_session`]).
     ///
     /// The check and the write are made under the adoption lock, after
     /// checking again that no recorder connection registered in the
@@ -1638,6 +1670,31 @@ impl RecordingAggregator {
             }
         };
         let Some(stopped_at) = lifecycle.stopped_by_startup_reconciliation_at else {
+            // A session the disconnect marker interrupted while this daemon
+            // ran: its recorder's connections closed for longer than the
+            // grace, and now its recorder is back. The execution was not lost
+            // after all, so the session runs again, as one the start
+            // interrupted does (`specs/Auto-Daemonization.md` § Adoption, step
+            // 3, amended 2026-12-08). Not when the agent's exit is recorded
+            // (it ended) or an operator stopped it (a deliberate stop stays).
+            if lifecycle.latest_status == Some(SessionStatus::Interrupted)
+                && !lifecycle.exited_since_running
+                && !self.session_row_holds_an_operators_stop(session_id).await
+            {
+                let ts = chrono::Utc::now().timestamp_millis() as u64;
+                self.write_event(
+                    session_id,
+                    &SessionEvent::status(SessionStatus::Running, ts),
+                );
+                self.update_session_row(session_id, SessionRowChange::Revived).await;
+                self.sync_recordings_index(session_id).await;
+                tracing::info!(
+                    event = "recorder_reconnected_session_revived",
+                    session_id = %session_id,
+                    "revived a session the disconnect marker had interrupted: its recorder is back, so it runs again"
+                );
+                return AdoptionOutcome::Revived;
+            }
             let status = known.or(lifecycle.latest_status);
             if let Some(status) = status.as_ref() {
                 self.record_session_status_if_unknown(session_id, status.clone());
@@ -2249,8 +2306,10 @@ impl RecordingAggregator {
     /// `session_id` is the execution its obligation published (Agent Session
     /// Supervision §4 step 3 and §9.2: a daemon that restarted salvages the
     /// surviving runner; it never equates the loss of its in-memory handle
-    /// with the loss of the runner). Returns `false` when the runner is
-    /// refused; `true` when it is adopted or there is nothing to adopt.
+    /// with the loss of the runner). Returns [`RunnerAdmission::Refused`]
+    /// when the runner is refused, [`RunnerAdmission::Adopted`] with its
+    /// identity when it is adopted, and [`RunnerAdmission::Admitted`] when
+    /// there is nothing to adopt.
     ///
     /// Nothing to adopt: a session no open managed obligation supervises, and
     /// a runner this daemon launched itself (the published identity names
@@ -2276,7 +2335,7 @@ impl RecordingAggregator {
         session_id: &str,
         peer_pid: Option<u32>,
         found_at_start: bool,
-    ) -> bool {
+    ) -> RunnerAdmission {
         #[cfg(target_os = "linux")]
         {
             use ah_session_supervision::runner_adoption::{
@@ -2284,15 +2343,15 @@ impl RecordingAggregator {
                 validate_runner_adoption,
             };
             let Some(index) = &self.inner.recordings_index else {
-                return true;
+                return RunnerAdmission::Admitted;
             };
             let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
-                return true;
+                return RunnerAdmission::Admitted;
             };
             let store = ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant);
             let obligation = match store.get(session_id).await {
                 Ok(Some(obligation)) if obligation.is_supervised() => obligation,
-                Ok(_) => return true,
+                Ok(_) => return RunnerAdmission::Admitted,
                 Err(error) => {
                     // Not known to be adoptable: refused until a registration
                     // can read the obligation.
@@ -2302,13 +2361,15 @@ impl RecordingAggregator {
                         %error,
                         "cannot read the session's obligation; its runner is not adopted"
                     );
-                    return false;
+                    return RunnerAdmission::Refused;
                 }
             };
             let own_boot = ah_session_supervision::production_launch::daemon_boot_id();
             match &obligation.execution_identity {
-                Some(identity) if identity.daemon_boot_id == own_boot => return true,
-                None if !found_at_start => return true,
+                Some(identity) if identity.daemon_boot_id == own_boot => {
+                    return RunnerAdmission::Admitted;
+                }
+                None if !found_at_start => return RunnerAdmission::Admitted,
                 _ => {}
             }
             // The manifest is where the ledger says it is: the launch
@@ -2318,6 +2379,7 @@ impl RecordingAggregator {
                 .as_ref()
                 .map(|identity| PathBuf::from(&identity.runner_manifest_id))
                 .filter(|path| path.is_absolute());
+            let adopted_manifest = manifest_path.clone();
             let recorded = RecordedRunnerExecution::from_obligation(&obligation);
             let verdict = tokio::task::spawn_blocking(move || {
                 let recorded = recorded?;
@@ -2355,7 +2417,18 @@ impl RecordingAggregator {
                         event_seq,
                         "adopted the surviving runner of the current epoch"
                     );
-                    true
+                    match adopted_manifest {
+                        Some(manifest_path) => {
+                            RunnerAdmission::Adopted(ah_rest_server::dependencies::AdoptedRunner {
+                                pid: adopted.pid,
+                                start_ticks: adopted.start_ticks,
+                                execution_epoch: adopted.execution_epoch,
+                                manifest_path,
+                            })
+                        }
+                        // Unreachable: the manifest was read at this path.
+                        None => RunnerAdmission::Admitted,
+                    }
                 }
                 Err(refusal) => {
                     warn!(
@@ -2365,7 +2438,7 @@ impl RecordingAggregator {
                         reason = %refusal,
                         "the reconnecting runner is not the obligation's execution; not adopted"
                     );
-                    false
+                    RunnerAdmission::Refused
                 }
             }
         }
@@ -2374,7 +2447,7 @@ impl RecordingAggregator {
             // No platform but Linux publishes a process identity yet (M4m,
             // M4w), so there is nothing to validate a runner against.
             let _ = (session_id, peer_pid, found_at_start);
-            true
+            RunnerAdmission::Admitted
         }
     }
 
@@ -3238,8 +3311,20 @@ enum SessionRowChange {
     Revived,
 }
 
-/// The tenant whose row `session_id` is: the recorder names only its session.
-/// `None` when there is no row or it cannot be read.
+/// What [`RecordingAggregator::admit_runner`] decided about a runner's
+/// control link.
+enum RunnerAdmission {
+    /// Nothing to adopt: the runner is this daemon's own launch, the session
+    /// is not supervised, or nothing could be found to validate against.
+    Admitted,
+    /// The runner survived a previous daemon and was validated and adopted;
+    /// the controller is to own it again.
+    Adopted(ah_rest_server::dependencies::AdoptedRunner),
+    /// The runner is not the obligation's execution; its reports are not
+    /// stored.
+    Refused,
+}
+
 /// Lock `mutex`, taking over a poisoned lock as this module's other maps do:
 /// each holds bookkeeping that stays consistent whichever writer panicked.
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -3249,6 +3334,8 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+/// The tenant whose row `session_id` is: the recorder names only its session.
+/// `None` when there is no row or it cannot be read.
 async fn session_tenant(pool: &AnyPool, session_id: &str) -> Option<ah_local_db::TenantContext> {
     match ah_local_db::SessionStore::tenant_id_for_session(pool, session_id).await {
         Ok(Some(org_id)) => match ah_local_db::TenantId::new(org_id) {

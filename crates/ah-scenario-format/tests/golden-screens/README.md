@@ -190,6 +190,18 @@ answered. `test_copilot_folder_trust_dialog_is_not_a_permission_gate` in
 `../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
 those three options, not as a permission gate.
 
+## Claude Code's folder-trust dialog
+
+`claude_2_1_322_folder_trust.screen` is a capture (`tmux capture-pane`, 80×24)
+of Claude Code 2.1.322 started in a new temporary folder: the "Accessing
+workspace:" dialog naming the folder, its "Quick safety check" question, and
+the unnumbered `❯ No, exit` and `Yes, I trust this folder`. Claude Code shows it
+again at a relaunch whose folder it has not recorded as trusted. The temporary
+folder's path is left as captured. It was dismissed with Esc, so nothing was
+trusted. `test_claude_folder_trust_dialog_is_recognized_as_a_dialog` in
+`../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
+those two options, its heading and its folder, not as a permission gate.
+
 ## Codex CLI's command approval
 
 `codex_0_169_0_permission_prompt.screen` is a capture (`tmux capture-pane`,
@@ -200,3 +212,26 @@ command?" with the reason, the command and three numbered options under its `›
 cursor. Nothing was answered. `test_codex_command_approval_is_a_permission_gate`
 in `../agent_question_tui.rs` asserts the recognizer reads it as a permission
 gate with those three options.
+
+## Codex CLI's sign-in menu
+
+`codex_0_167_1_sign_in.screen` is a capture (`tmux capture-pane`, 80×24) of
+Codex CLI 0.167.1 started with no credentials in a temporary directory. It
+stops at its sign-in menu: a welcome line, "Choose how you want to use Codex."
+and three numbered options with a description under each, the first under the
+`>` cursor. Nothing was chosen. The pane's ten blank rows below the hint are
+left out: a 24-row file ends in a newline that scrolls the 24-row test screen up
+one row, which would push the welcome line off it. `test_codex_sign_in_menu_is_recognized_as_a_dialog`
+in `../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
+those options.
+
+## Gemini CLI's authentication dialog
+
+`gemini_0_68_0_sign_in.screen` is a capture (`tmux capture-pane`, 80×24) of
+Gemini CLI 0.68.0 started with no credentials in a temporary directory. Its
+"Get started" box asks "How would you like to authenticate for this project?"
+with three numbered options, the first under the `●` marker, and shows the
+message of the failed Google sign-in under them. Nothing was chosen.
+`test_gemini_authentication_dialog_is_recognized_as_a_dialog` in
+`../agent_question_tui.rs` asserts the recognizer reads it as a dialog with
+those options and that message.

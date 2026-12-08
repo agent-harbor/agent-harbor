@@ -329,7 +329,7 @@ SESSION IDENTIFIERS:
   still counts zero, and the exit status is 0. `--json` prints the empty page
   unchanged (`{"items":[],"total":0}`) and adds nothing to stderr.
 - Every `<SESSION_ID>` argument of the `ah session` commands (and
-  `ah agent monitor --session`) accepts a unique prefix of the id, as git
+  `ah agent notifications --session`) accepts a unique prefix of the id, as git
   accepts an abbreviated sha — see [Session id prefixes](#session-id-prefixes).
 
 #### Session id prefixes
@@ -394,7 +394,7 @@ Where candidates come from:
   server or an already-running daemon, never starting one.
 - `ah session view` and `ah session attach` stay local-first: a session socket
   on this machine for the argument as given is used with no network call.
-- `ah agent monitor --session` resolves against the session records of the
+- `ah agent notifications --session` resolves against the session records of the
   authenticated organization only.
 - Every candidate _listing_ is bounded by a short timeout, so an unreachable
   server cannot stall a command before its normal path. The resolver is not a
@@ -634,18 +634,23 @@ ah session run <SESSION_ID> <PROCESS> [ARGS...]
 ah session run <SESSION_ID> [--tty] -- <COMMAND>
 
 DESCRIPTION
-  Launch a process (e.g., VS Code, debugger) inside the session namespace to
-  inspect the filesystem and running processes safely.
+  Launch a process (e.g., VS Code, debugger) in the session's workspace and
+  runtime context, as the `--` form below describes, to inspect the filesystem
+  and running processes.
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
-  with the session's workspace as its working directory: directly for a local
-  session (for a snapshot session, whose workspace is a clone bound over the
-  source path, in a path-preserving view of that workspace, where `sudo` is
-  unavailable), inside the container or VM for a devcontainer or VM session, and on
-  the session's executor over its terminal channel for a remote one. `--tty`
-  allocates a terminal for an interactive tool. It runs with the caller's
-  rights, not under the agent's sandbox policy. This is how the session TUI's
-  workspace tools run (TUI-PRD.md "Task Window and Workspace Tools").
+  with the session's workspace as its working directory: for a local session,
+  where its agent sees the workspace (for a session whose workspace is bound
+  over the source path — a ZFS or Btrfs clone, or on Linux an AgentHarborFS
+  branch made through the kernel transport — in the same path-preserving view,
+  at the source path, where `sudo` is unavailable; for any other AgentHarborFS
+  session, interpose or off Linux, in the branch directory its agent works in,
+  with no namespace; otherwise directly in the workspace), inside the container or VM
+  for a devcontainer or VM session, and on the session's executor over its
+  terminal channel for a remote one. `--tty` allocates a terminal for an
+  interactive tool. It runs with the caller's rights, not under the agent's
+  sandbox policy. This is how the session TUI's workspace tools run
+  (TUI-PRD.md "Task Window and Workspace Tools").
 
 ARGS
   PROCESS   Process to launch (e.g., vscode, debugger)
@@ -698,7 +703,7 @@ DESCRIPTION
   [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)) and the failure text, and one `session.finished` published
   on the session's queue. Holding the terminal is not a reason to publish
   nothing: the caller of a foreground launch may itself be an agent waiting on
-  `ah agent monitor`.
+  `ah agent notifications`.
 
   An ID with no stored report is refused, and the refusal says which of two
   things it is. When this installation's daemon database holds a session row
@@ -1895,7 +1900,7 @@ the home dataset bound over the canonical workspace path
 (`--home-isolation`/`--working-copy auto` resolving to a snapshot provider) —
 `show` additionally prints an `Isolated:` line naming the clone's
 dataset/subvolume identifier and the path it is bound at, so an operator (or a
-coordinator watching `ah agent monitor`) can tell a safely isolated run from one
+coordinator watching `ah agent notifications`) can tell a safely isolated run from one
 running in place. An AgentHarborFS workspace has no dataset, so for an
 AgentHarborFS session, bound over the source path or not, the line names the
 branch id and the transport the branch was made through instead
@@ -2861,7 +2866,7 @@ Launch (`ah session new` and every launcher sharing its options):
 No owner or label is recorded: selection uses the mechanically tracked launcher and
 executor only.
 
-Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent monitor`) with the
+Selection, on `ah session list` (and `ah inbox list|watch`, `ah agent notifications`) with the
 same meaning in each. `--launched-by` and `--executor` are defined once, in the
 "ah session list (additions)" block above; this adds:
 
@@ -2904,7 +2909,7 @@ case above. A repeated option id is idempotent. `--text` fills a free-text optio
 This is not the `--prompt <TEXT>` of the resume and summarize forms. Driving needs
 `task.steer` for the session's project (Session-Sharing.md), and, for an agent caller, the
 consent-boundary flag `allow_answer_blocking`; a `login_prompt` is never answered by an agent.
-The call is recorded with the caller. `--since` on `ah agent monitor` takes a cursor a monitor line carried.
+The call is recorded with the caller. `--since` on `ah agent notifications` takes a cursor a monitor line carried.
 
 ---
 

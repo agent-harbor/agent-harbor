@@ -26,7 +26,9 @@ use ah_agents::agent_config::commands::{
 };
 use ah_agents::agent_config::delivery::{AgentHome, DeliveryContext};
 use ah_agents::agent_config::report::ReportResult;
-use ah_agents::agent_config::{AgentConfigInputs, ItemSource, TargetAgent, plan};
+use ah_agents::agent_config::{
+    AgentConfigInputs, ItemSource, LaunchFacts, TargetAgent, plan, plan_for_launch,
+};
 use ah_config_types::agent_config::{
     AgentConfigResolution, ConsentQuery, LayerRef, resolve_agent_config,
 };
@@ -251,6 +253,7 @@ fn sac_m2_command_golden_per_agent() {
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let command = CommandItem {
         name: "review".into(),
@@ -402,6 +405,7 @@ prompt = "Summarise $ARGUMENTS."
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let root = tempfile::tempdir().expect("tempdir");
     let home = root.path().join("home");
@@ -482,6 +486,7 @@ fn sac_m2_configuration_shadows_an_extension_command() {
             manifest: &extension.manifest,
         }],
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     let root = tempfile::tempdir().expect("tempdir");
     fs::create_dir_all(root.path().join("workspace")).unwrap();
@@ -557,6 +562,7 @@ required = true
         resolution: &resolution,
         extensions: Vec::new(),
         consent: &consent,
+        hook_runtime: Default::default(),
     };
     for (agent, expected) in [
         (AgentSoftware::Claude, ReportResult::Ignored),
@@ -586,4 +592,134 @@ required = true
             assert!(launch.delivery.is_empty());
         }
     }
+}
+
+/// SAC-M8 (Copilot CLI 1.0.105, measured on arch 2026-12-08): a command is
+/// a user-invocable skill in the managed home
+/// (`.copilot/skills/<name>/SKILL.md`, `disable-model-invocation: true`,
+/// `$ARGUMENTS` kept), delivered to an interactive launch, `unsupported` in
+/// a headless one (`--prompt` sends the line unexpanded) and `partial` with
+/// that loss where the mode is unknown; a command named like one of Copilot
+/// CLI's own slash commands (`/review` runs its code-review agent) is
+/// reported unsupported with that reason and nothing is written for it.
+#[test]
+fn sac_m8_copilot_command_is_a_skill_unless_a_built_in_shadows_it() {
+    let mut log = TestLog::new("sac_m8_copilot_command_is_a_skill_unless_a_built_in_shadows_it");
+    let resolution = resolve_user(
+        r#"
+[agent-config.commands.review]
+description = "Shadowed by Copilot CLI's own /review"
+prompt = "SHADOWED: Review $ARGUMENTS"
+
+[agent-config.commands.sacm8-review]
+description = "Review a file"
+prompt = "SACM8CMD7Q: Review $ARGUMENTS"
+"#,
+    );
+    let consent = no_consent();
+    let inputs = AgentConfigInputs {
+        resolution: &resolution,
+        extensions: Vec::new(),
+        consent: &consent,
+        hook_runtime: Default::default(),
+    };
+    let root = tempfile::tempdir().expect("tempdir");
+    let home = root.path().join("home");
+    let context = DeliveryContext {
+        session_dir: root.path().join("session"),
+        home: AgentHome::Managed(home.clone()),
+        workspace: root.path().join("workspace"),
+        first_turn: true,
+    };
+    let launch = plan(
+        &inputs,
+        &TargetAgent::new(AgentSoftware::Copilot, Some("1.0.105".to_string())),
+        &context,
+    );
+    log.record("Copilot report", &launch.report);
+    let line = |name: &str| {
+        launch
+            .report
+            .lines
+            .iter()
+            .find(|line| line.kind == "command" && line.name == name)
+            .unwrap_or_else(|| panic!("no line for {name}: {:#?}", launch.report.lines))
+    };
+
+    let shadowed = line("review");
+    assert_eq!(shadowed.result, ReportResult::Unsupported, "{shadowed:?}");
+    assert!(
+        shadowed.detail.contains("`/review` is one of") && shadowed.detail.contains("own commands"),
+        "{shadowed:?}"
+    );
+
+    let unknown_mode = line("sacm8-review");
+    assert_eq!(
+        unknown_mode.result,
+        ReportResult::Partial,
+        "{unknown_mode:?}"
+    );
+    assert!(
+        unknown_mode.detail.contains("`--prompt`"),
+        "{unknown_mode:?}"
+    );
+    assert_eq!(unknown_mode.native_name.as_deref(), Some("/sacm8-review"));
+
+    // The launch's mode decides.
+    for (non_interactive, expected, written) in [
+        (true, ReportResult::Unsupported, 0),
+        (false, ReportResult::Delivered, 1),
+    ] {
+        let facts = LaunchFacts {
+            non_interactive: Some(non_interactive),
+            ..LaunchFacts::default()
+        };
+        let moded = plan_for_launch(
+            &inputs,
+            &TargetAgent::new(AgentSoftware::Copilot, Some("1.0.105".to_string())),
+            &context,
+            &facts,
+        );
+        log.record(
+            &format!("Copilot non_interactive={non_interactive}"),
+            &moded.report,
+        );
+        let line = moded
+            .report
+            .lines
+            .iter()
+            .find(|line| line.kind == "command" && line.name == "sacm8-review")
+            .expect("a line for the command");
+        assert_eq!(line.result, expected, "{line:?}");
+        if non_interactive {
+            assert!(line.detail.contains("`--prompt`"), "{line:?}");
+        }
+        assert_eq!(
+            moded.delivery.files.len(),
+            written,
+            "{:?}",
+            moded.delivery.files
+        );
+    }
+
+    let skills: Vec<_> = launch
+        .delivery
+        .files
+        .iter()
+        .map(|file| file.path.strip_prefix(&home).unwrap_or(&file.path).to_path_buf())
+        .collect();
+    assert_eq!(
+        skills,
+        [PathBuf::from(".copilot/skills/sacm8-review/SKILL.md")],
+        "only the unshadowed command is written"
+    );
+    let contents = String::from_utf8_lossy(&launch.delivery.files[0].contents).into_owned();
+    assert!(
+        contents.contains("disable-model-invocation: true"),
+        "{contents}"
+    );
+    assert!(
+        contents.contains("SACM8CMD7Q: Review $ARGUMENTS"),
+        "{contents}"
+    );
 }

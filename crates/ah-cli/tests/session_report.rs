@@ -19,7 +19,7 @@
 //!     same-process test could pass while the answer was being served from a
 //!     cache, or from a path that happened to still exist because the test held
 //!     a `TempDir` alive;
-//!   * that a producer and the real `ah agent monitor` **agree about the
+//!   * that a producer and the real `ah agent notifications` **agree about the
 //!     queue** — the same file, the same organization, and the same session id a
 //!     caller would pass. That is the whole "observable end to end" claim, and it
 //!     is exactly the kind of thing that can be wrong while every unit test
@@ -60,7 +60,7 @@ use ah_notification_routing::{
 /// The organization every test here acts inside.
 const ORG: &str = "11111111-1111-1111-1111-111111111111";
 
-/// The **recipient**: the parent agent's session, whose queue `ah agent monitor`
+/// The **recipient**: the parent agent's session, whose queue `ah agent notifications`
 /// streams.
 const PARENT: &str = "ses_parent";
 
@@ -178,7 +178,7 @@ impl ReportFixture {
     /// [`Self::record_session`] in a named organization.
     ///
     /// `RunSessions` registers under `TenantContext::default()`, and
-    /// `ah agent monitor` reads a queue under the organization on the **session
+    /// `ah agent notifications` reads a queue under the organization on the **session
     /// record**, so a case that mixes a hand-recorded session with a
     /// product-registered one has to record both in the same organization or
     /// the monitor will answer "no such session" for one of them.
@@ -238,9 +238,9 @@ impl ReportFixture {
         command.env("AH_TENANT_ID", org);
         command.args(["agent", "monitor"]);
         command.args(args);
-        let output = command.reliable_output().expect("run ah agent monitor");
+        let output = command.reliable_output().expect("run ah agent notifications");
         self.log.record(format!(
-            "ah agent monitor {args:?} -> {:?}\nstdout: {}\nstderr: {}",
+            "ah agent notifications {args:?} -> {:?}\nstdout: {}\nstderr: {}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
@@ -378,7 +378,7 @@ fn test_report_store_does_not_leak_private_content_through_temporary_links() {
     }
 }
 
-/// Parse `ah agent monitor` stdout the way a consuming agent does: one JSON
+/// Parse `ah agent notifications` stdout the way a consuming agent does: one JSON
 /// object per line.
 fn events(output: &std::process::Output) -> Vec<serde_json::Value> {
     stdout_of(output)
@@ -555,7 +555,7 @@ async fn test_report_is_readable_after_the_workspace_is_destroyed() {
     );
 }
 
-/// The producer and the real `ah agent monitor` agree about the queue: a subject
+/// The producer and the real `ah agent notifications` agree about the queue: a subject
 /// that runs past its threshold and never finishes surfaces as `session.slow` on
 /// the monitor's stream, while one that finishes surfaces as `session.finished` —
 /// and the finish retracts its own earlier slow entry.
@@ -565,7 +565,7 @@ async fn test_report_is_readable_after_the_workspace_is_destroyed() {
 /// for the thirteen-hour stall in its essential form: the detector runs inside
 /// the real `with_slow_detector` loop, the events go through the real queue, and
 /// the assertions are made on the bytes a supervising agent reads from a real
-/// `ah agent monitor` process — which is the part that "the channel is observable
+/// `ah agent notifications` process — which is the part that "the channel is observable
 /// end to end" actually means. What it does not exercise is `ah review`'s own
 /// launch, fan-out and teardown machinery.
 ///
@@ -1329,7 +1329,7 @@ async fn test_session_report_needs_no_run_id_special_case() {
 ///     REST target's session list, against the product's own server;
 ///   * an ambiguous prefix fails naming the candidates, and an unmatched one
 ///     keeps the command's ordinary not-found error;
-///   * `ah agent monitor --session <prefix>` resolves inside the organization.
+///   * `ah agent notifications --session <prefix>` resolves inside the organization.
 ///
 /// @tag agent-notification-channel
 /// @tag integration
@@ -1438,7 +1438,7 @@ async fn test_a_session_id_prefix_resolves_like_a_git_sha() {
         "stderr: {stderr}"
     );
 
-    // 5. `ah agent monitor --session <prefix>`: an ended session drains and
+    // 5. `ah agent notifications --session <prefix>`: an ended session drains and
     //    exits 0, which it can only do once the prefix resolved.
     let ended = "5e551011-0000-4000-8000-000000000001";
     fixture.record_session(ended, "completed").await;
@@ -1567,6 +1567,7 @@ async fn test_cli_launch_terminal_task_status() {
                 prompt: "terminal status regression".into(),
                 workspace_path: &workspace,
                 workspace_provider: None,
+                continuous_snapshots: None,
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::default(),
@@ -1683,6 +1684,7 @@ async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
         prompt: "member diff regression".into(),
         workspace_path: &workspace,
         workspace_provider: None,
+        continuous_snapshots: None,
         agent: None,
         workers: &[],
         priority: ah_domain_types::SessionPriority::default(),
@@ -1759,6 +1761,7 @@ async fn test_a_held_session_without_a_report_is_not_blamed_on_its_id() {
             prompt: "ah claude: an old foreground launch".into(),
             workspace_path: &fixture.path("caller-repo"),
             workspace_provider: None,
+            continuous_snapshots: None,
             agent: Some(ah_domain_types::AgentSoftware::Claude),
             workers: &[],
             priority: Default::default(),

@@ -122,7 +122,7 @@ pub use session_account::{
     DISJOINT_DATA_SOURCE_POLICY_CODE, DataSourceGovernance, DecodedAccountEvent,
     DisjointDataSourcePolicy, DisjointDataSourceReason, DurableAccountEvent,
     DurableAccountEventCodec, RateLimitWaitMode, RateLimitWaitOutcome, SessionAccountAffinity,
-    SessionAccountEvent, SessionLlmPolicySummary, account_label,
+    SessionAccountEvent, SessionLlmPolicySummary, WorkspaceFacts, account_label,
 };
 pub use session_event::{
     AgentSessionReport, CostLineage, DelegationKind, LlmUsageRecord, ModalityTokenUsage,

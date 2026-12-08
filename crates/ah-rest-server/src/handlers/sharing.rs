@@ -1004,7 +1004,7 @@ pub async fn join_shared_drive(
         collaborator_participant(&grantee_id, params.get("displayName").map(String::as_str));
 
     // Is the grantee already actively on the roster?
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "sharing_join").await;
     let roster = SessionRoster::from_events(&events);
     let already = roster
         .get(&grantee_id)
@@ -1099,7 +1099,7 @@ pub async fn drive_shared(
 
     // Owner authority: a downgraded / removed driver may not steer (M7 Manage
     // panel Remove/Downgrade are the durable roster edits this reads).
-    let events = load_session_events(&state, &session_id).await;
+    let events = load_session_events(&state, &session_id, "sharing_drive").await;
     let roster = SessionRoster::from_events(&events);
     let first_appearance = match roster.get(&grantee_id) {
         Some(entry) => {

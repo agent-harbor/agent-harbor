@@ -490,6 +490,78 @@ fn test_workspace_config_public_contract_omits_execution_host_id() {
     }
 }
 
+/// `WorkspaceInfo::branch_id` is the optional `branchId` key: an
+/// AgentHarborFS workspace record carries it beside `transport` and it
+/// round-trips; every other workspace, and a record written before the key
+/// existed, has none, and it is never serialized as `null` or an empty
+/// string. Both the generated and the published OpenAPI schemas declare it,
+/// with a description, and leave it out of `required`.
+#[test]
+fn test_workspace_info_branch_id_is_optional_and_published() {
+    let agentharborfs: WorkspaceInfo = serde_json::from_value(json!({
+        "snapshotProvider": "agentharborfs",
+        "mountPath": "/home/op/repo",
+        "transport": "fuse",
+        "branchId": "br-fuse-1"
+    }))
+    .expect("deserialize an AgentHarborFS workspace record with a branch id");
+    assert_eq!(agentharborfs.branch_id.as_deref(), Some("br-fuse-1"));
+    let serialized = serde_json::to_value(&agentharborfs).expect("serialize workspace info");
+    assert_eq!(serialized["branchId"], json!("br-fuse-1"));
+    assert_eq!(serialized["transport"], json!("fuse"));
+
+    for (record, what) in [
+        (
+            json!({ "snapshotProvider": "zfs", "mountPath": "/home/op/repo" }),
+            "a ZFS workspace",
+        ),
+        (
+            json!({
+                "snapshotProvider": "agentharborfs",
+                "mountPath": "/home/op/repo",
+                "transport": "fuse"
+            }),
+            "an AgentHarborFS record that predates the key",
+        ),
+    ] {
+        let info: WorkspaceInfo =
+            serde_json::from_value(record).expect("deserialize workspace info");
+        assert_eq!(info.branch_id, None, "{what} has no branch id");
+        let serialized = serde_json::to_value(&info).expect("serialize workspace info");
+        assert!(
+            serialized.get("branchId").is_none(),
+            "{what} serializes without `branchId`: {serialized}"
+        );
+    }
+
+    let published_path = repo_root().join("public-repo/api/openapi.json");
+    let published: Value = serde_json::from_str(
+        &std::fs::read_to_string(&published_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", published_path.display())),
+    )
+    .expect("parse the published OpenAPI document");
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize OpenAPI schema");
+    for (openapi, source) in [(&generated, "generated"), (&published, "published")] {
+        let schema = openapi
+            .pointer("/components/schemas/WorkspaceInfo")
+            .unwrap_or_else(|| panic!("{source} OpenAPI has a WorkspaceInfo schema"));
+        let description = schema
+            .pointer("/properties/branchId/description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !description.trim().is_empty(),
+            "{source} WorkspaceInfo.branchId is declared with a description: {schema}"
+        );
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !required.contains(&json!("branchId")),
+            "{source} WorkspaceInfo.branchId is optional: {schema}"
+        );
+    }
+}
+
 fn assert_no_legacy_host_pin_field(value: &Value) {
     let serialized = serde_json::to_string(value).expect("serialize value");
     assert!(

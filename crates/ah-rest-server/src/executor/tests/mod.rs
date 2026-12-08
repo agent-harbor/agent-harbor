@@ -22,7 +22,7 @@ use ah_process_output::ReliableOutput;
 
 /// M10: the executor hands a session's recorder the organization and the
 /// session database its live Anti-Halting Monitor publishes to — the
-/// pair `ah agent monitor` resolves the session's queue from — and only
+/// pair `ah agent notifications` resolves the session's queue from — and only
 /// the organization when the server's database is not a file another
 /// process could open.
 #[test]
@@ -87,6 +87,23 @@ fn anti_halting_recorder_env_names_the_session_queue() {
         value(&postgres_env, NOTIFICATION_QUEUE_UNAVAILABLE_ENV).len(),
         1
     );
+}
+
+/// [`TaskExecutor::session_telemetry_env`] of `session`, over the
+/// configuration inputs a launch of it gathers (`crate::task_config`).
+async fn session_telemetry_env_of(
+    executor: &TaskExecutor,
+    session: &Session,
+) -> SessionTelemetryEnv {
+    let scope = crate::session_otel::session_scope(&executor.db, session).await;
+    let task = crate::task_config::gather_task_config_inputs(
+        &executor.db,
+        &scope,
+        crate::task_config::session_workspace_root(session).as_deref(),
+    )
+    .await
+    .expect("the task's configuration inputs");
+    executor.session_telemetry_env(session, &task).await
 }
 
 /// Existing bookkeeping fixtures own no OS workload. Keep their original
@@ -284,6 +301,7 @@ fn session_record_with(status: &str, role: Option<&str>) -> SessionRecord {
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -15685,7 +15703,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
     session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
 
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+        session_telemetry_env_of(&executor, &session).await.set.into_iter().collect();
     let attributes: ah_otel::LaunchSessionAttributes =
         serde_json::from_str(env.get(ah_otel::TELEMETRY_SESSION_ENV).expect("attributes"))?;
     assert_eq!(attributes.campaign_key.as_deref(), Some(root.as_str()));
@@ -15705,7 +15723,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
         "[telemetry.otel]\nenabled = true\napi_key = \"inline\"\n",
     )?;
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+        session_telemetry_env_of(&executor, &session).await.set.into_iter().collect();
     let handed: ah_config_types::telemetry::OtelConfig =
         serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("a disabled table"))?;
     assert_eq!(handed, ah_config_types::telemetry::OtelConfig::default());
@@ -16113,7 +16131,7 @@ async fn an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint() -> a
     let session = store.get_session(&session_id).await?.expect("the session").session;
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+        session_telemetry_env_of(&executor, &session).await.set.into_iter().collect();
     let handed: ah_config_types::telemetry::OtelConfig =
         serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("the table"))?;
     assert_eq!(handed.endpoint.as_deref(), Some("https://otel.org.example"));
@@ -16246,7 +16264,7 @@ async fn m6_a_repositorys_telemetry_table_chooses_no_endpoint_or_secret_for_its_
         let executor = &executor;
         let session = session.clone();
         async move {
-            let telemetry = executor.session_telemetry_env(&session).await;
+            let telemetry = session_telemetry_env_of(executor, &session).await;
             let child = launched_child_environment(&telemetry.set, &telemetry.remove).await;
             let handed: ah_config_types::telemetry::OtelConfig = serde_json::from_str(
                 child.get(ah_otel::TELEMETRY_OTEL_ENV).expect("a table is handed over"),

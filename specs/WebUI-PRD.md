@@ -1163,7 +1163,7 @@ question or an approval, worked top to bottom in the cards.
   budget pause and a login request their task-page cards; a security approval
   (sudo or egress) the task page's gate card; an AREQ approval the changes
   sidebar's AREQ card (Approve / Reject / Comment); an interactive command its
-  terminal ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  terminal ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
   Approvals show the decision first (what will happen, Approve / Reject), the
   evidence under **more**. An item the Manager acted on shows its one-line note.
 - **Expanded by default, collapsible.** A toolbar toggle, **Expand all** /

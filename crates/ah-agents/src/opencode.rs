@@ -1172,6 +1172,7 @@ mod tests {
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
             agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

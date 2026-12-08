@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.18"
+    "version": "0.6.19"
   },
   "servers": [
     {
@@ -10287,6 +10287,14 @@
           "attribution"
         ]
       },
+      "ContinuousSnapshots": {
+        "type": "string",
+        "description": "A session's continuous-snapshot opt-in as its workspace record carries it\n(`continuousSnapshots`: `on` or `off`; [`WorkspaceInfo::continuous_snapshots`]).",
+        "enum": [
+          "on",
+          "off"
+        ]
+      },
       "ContractClosure": {
         "type": "object",
         "description": "The dependency closure an admitted contract pins.",
@@ -17222,6 +17230,30 @@
           }
         }
       },
+      "InboxCallVerdict": {
+        "type": "object",
+        "description": "The call a [`InboxItemKind::CallVerdict`] item's verdict is of\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "callId",
+          "n",
+          "title"
+        ],
+        "properties": {
+          "callId": {
+            "type": "string"
+          },
+          "n": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The verdict's number: 1 for a call's one verdict, the item's for an\ninbox voice mode call.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "The call's title."
+          }
+        }
+      },
       "InboxCursorAhead": {
         "type": "object",
         "description": "The targets of the next presses, if nothing changes in between (proposed,\n§ \"Fast Next and Prev\").",
@@ -17412,7 +17444,6 @@
         "required": [
           "id",
           "kind",
-          "session",
           "priority",
           "effectivePriority",
           "position",
@@ -17461,6 +17492,17 @@
               {
                 "$ref": "#/components/schemas/SessionCacheWarmth",
                 "description": "The session's warmth estimate, as on the session list."
+              }
+            ]
+          },
+          "call": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxCallVerdict",
+                "description": "The call of a [`InboxItemKind::CallVerdict`] item."
               }
             ]
           },
@@ -17542,6 +17584,17 @@
             ],
             "description": "The `ah.manager.role` label of a Manager's own session."
           },
+          "note": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxNote",
+                "description": "The note of an [`InboxItemKind::UnreviewedNote`] item."
+              }
+            ]
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -17550,7 +17603,7 @@
           },
           "priority": {
             "$ref": "#/components/schemas/SessionPriority",
-            "description": "The session's user-set level."
+            "description": "The session's user-set level; an item without a session has its own\n(an unreviewed note's is `[voice.notes] inbox_priority` when the note\nwas stored)."
           },
           "question": {
             "type": [
@@ -17585,7 +17638,15 @@
             "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
           },
           "session": {
-            "$ref": "#/components/schemas/InboxSessionSummary"
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxSessionSummary",
+                "description": "The session the item belongs to. Absent on an item no session raised:\nan [`InboxItemKind::UnreviewedNote`], and a\n[`InboxItemKind::CallVerdict`] of a call no session started; the\nitem's `explanation` names it then (`specs/REST-Service/API.md`\n§ Inbox)."
+              }
+            ]
           }
         }
       },
@@ -17602,7 +17663,9 @@
           "budget_approval_required",
           "security_approval",
           "areq_approval",
-          "interactive_command"
+          "interactive_command",
+          "call_verdict",
+          "unreviewed_note"
         ]
       },
       "InboxManagerComposing": {
@@ -17674,6 +17737,37 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "InboxNote": {
+        "type": "object",
+        "description": "The rough note an [`InboxItemKind::UnreviewedNote`] item stands for\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "id",
+          "capturedAt",
+          "surface"
+        ],
+        "properties": {
+          "capturedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the note was captured."
+          },
+          "excerpt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The start of its redacted transcript, at most\n[`INBOX_NOTE_EXCERPT_CHARS`] characters; `None` (`null` on the wire)\nwhen transcription failed."
+          },
+          "id": {
+            "type": "string",
+            "description": "The note's id, the capturing client's UUID; the item's id is\n`note:<id>`."
+          },
+          "surface": {
+            "type": "string",
+            "description": "Where it was captured (`phone-app`, `webui`, …)."
           }
         }
       },
@@ -20619,7 +20713,7 @@
           },
           "spendLedger": {
             "type": "boolean",
-            "description": "The spend ledger (`circuitBreaker` spend fields)."
+            "description": "The spend ledger (`circuitBreaker` spend fields and\n`roles[].periodSpend`)."
           }
         }
       },
@@ -20700,6 +20794,17 @@
           "id": {
             "type": "string",
             "description": "The role id."
+          },
+          "periodSpend": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RoleSpendNode",
+                "description": "The role's accumulated spend in the current period and the share of\nits envelope it used, from the spend ledger. Absent when the ledger\nwas not read (`liveSources.spendLedger` is `false`), never zero-filled."
+              }
+            ]
           },
           "spendEnvelope": {
             "oneOf": [
@@ -24043,6 +24148,36 @@
           }
         }
       },
+      "RoleSpendNode": {
+        "type": "object",
+        "description": "A role's accumulated spend in the current period: the calendar month in\nUTC, the period of its `[org.spend]` envelope. It is the `role` scope's\n`monthly` rollup of the spend ledger (`spend_window_rollups`), the\nledger's priced spend at API-equivalent rates\n(`specs/Spend-Circuit-Breakers.md` §\"Database Tables\").",
+        "required": [
+          "spentUsd"
+        ],
+        "properties": {
+          "envelopeRemainingPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`100 - envelopeUsedPercent`, floored at zero. Absent with\n`envelopeUsedPercent`."
+          },
+          "envelopeUsedPercent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`spent / envelope * 100` (unrounded; a zero envelope reports `100`).\nAbsent when the role has no envelope or an `unlimited` one."
+          },
+          "spentUsd": {
+            "type": "number",
+            "format": "double",
+            "description": "The role's spend this month, USD. `0` when the ledger was read and the\nrole has spent nothing."
+          }
+        }
+      },
       "RosterEntry": {
         "allOf": [
           {
@@ -25032,7 +25167,7 @@
         "properties": {
           "handoff": {
             "type": "object",
-            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`). Stored as JSON bytes so the SSZ union stays\na flat list; the JSON surface renders the object."
+            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`, `workspace_facts`). Stored as JSON bytes so\nthe SSZ union stays a flat list; the JSON surface renders the object."
           },
           "timestamp": {
             "type": "integer",
@@ -31023,6 +31158,13 @@
             ],
             "minimum": 0
           },
+          "promptStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed` (`specs/REST-Service/API.md` § Send Prompt to Existing\nSession, `promptStatus`, a proposed amendment of 2026-12-08). Absent\nwhen the prompt was not accepted, and from servers that predate it."
+          },
           "remainingChars": {
             "type": [
               "integer",
@@ -34807,6 +34949,13 @@
               "type": "string"
             },
             "description": "$\\text{GovernedRepos}(S)$: the repositories whose code is in the\nsession's transcript, which the target continues to be governed by."
+          },
+          "workspace_facts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The workspace facts of the session's launch, recorded beside the\nexposure set (`repositories`, the repositories the workspace includes;\n`view_is_subset`, whether the session's view is a subset of it). They\ndo not decide which accounts may take the session over, and a fork or\nseed does not inherit them: its own launch records its facts. Absent\nfrom a handoff written before they were recorded."
           }
         }
       },
@@ -35130,6 +35279,13 @@
             "type": "string",
             "description": "Session ID."
           },
+          "pauseMechanism": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mechanism that paused a supervised session the daemon launched or\nadopted, one of the containment controller's mechanism names:\n`cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its\nprocess tree was stopped with signals) or `job-suspend` (every\nprocess of its Job Object was suspended). Present only in the answer\nof a pause of such a session."
+          },
           "status": {
             "$ref": "#/components/schemas/SessionStatus",
             "description": "Session status after the operation."
@@ -35185,7 +35341,7 @@
             "items": {
               "$ref": "#/components/schemas/TaskControlFailedSession"
             },
-            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502."
+            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502, or HTTP 409 when no session was\naffected and every failure is a refusal that changed nothing (a pause\nor resume of a daemon-launched session that no mechanism can pause or\nresume)."
           },
           "id": {
             "type": "string",
@@ -36677,6 +36833,24 @@
               }
             ]
           },
+          "branchId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an AgentHarborFS workspace, the `ah branch` id of the branch the\nagent works in: the provider metadata a launch records beside\n[`Self::transport`] as the workspace record's `branchId`\n(`specs/CLI/README.md` § \"Session Workspace Recording\"). `ah session\nshow` names it on the session's `Isolated:` line. It only reads the\nrecord back; the session's own `agentharborfsBranchId`\n([`Session::agentharborfs_branch_id`]) is a separate field and keeps\nits meaning. `None` for every other provider and for a record that\npredates the key."
+          },
+          "continuousSnapshots": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContinuousSnapshots",
+                "description": "Whether the session opted into continuous snapshots: the launch's own\ndecision (the one it exports to its agent as `AH_CONTINUOUS_SNAPSHOTS`),\nor, for a session the REST server creates from a request, `on` when\nthe request names a provider in `snapshot_provider`\n(`specs/CLI/README.md` § \"Session Workspace Recording\",\n`specs/FS-Snapshots/FS-Snapshots-Overview.md` § \"Continuous snapshots\nare opt-in\"). The REST server's automatic per-event snapshots read\nthis, never `snapshot_provider`. Absent (a record written before the\nkey existed, or one that names neither value) means off\n([`Self::continuous_snapshots_on`])."
+              }
+            ]
+          },
           "devcontainerDetails": {
             "oneOf": [
               {
@@ -36705,6 +36879,13 @@
           },
           "snapshotProvider": {
             "type": "string"
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an AgentHarborFS workspace, the transport its branch was made\nthrough (`fuse`, FUSE-T included; `fskit`; `winfsp`; `interpose`),\nprovider metadata recorded beside the branch id\n(`specs/CLI/README.md` § \"Session Workspace Recording\"). Consumers\nthat label the session's snapshots or report what they capture read\nit. `None` for every other provider and for a record that predates\nthe key."
           }
         }
       },

@@ -72,6 +72,11 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah implement (milestone execution)",
         argv: &["implement"],
     },
+    // SAC-M5: the hook shim agents run (`specs/CLI/agent-config.md`).
+    DocumentedCommand {
+        heading: "ah agent-hook run",
+        argv: &["agent-hook", "run"],
+    },
     DocumentedCommand {
         heading: "ah review milestone",
         argv: &["review", "milestone"],
@@ -172,8 +177,8 @@ const COMMANDS: &[DocumentedCommand] = &[
     // started it, which nothing does. A command this guard cannot see is a
     // command whose docs can rot silently, and this one's had.
     DocumentedCommand {
-        heading: "ah agent monitor",
-        argv: &["agent", "monitor"],
+        heading: "ah agent notifications",
+        argv: &["agent", "notifications"],
     },
     // Agent Notification Channel M11 phase 3: the commands the
     // `[AH-ANTI-HALT]` block tells an agent to run when its command has been

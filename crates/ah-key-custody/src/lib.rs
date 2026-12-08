@@ -30,6 +30,7 @@
 //! that is what makes them "different applications" to the custodian.
 
 pub mod budget;
+pub mod decision;
 pub mod key;
 pub mod mask;
 pub mod protocol;

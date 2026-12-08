@@ -111,6 +111,9 @@ pub struct HubMetrics {
     pub ended_cards_dropped_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
+    // The cache-warmth tracker's size (0.6.18 HF-warmth2).
+    pub cache_warmth_tracked_sessions: Family<Gauge>,
+    pub cache_warmth_tracked_requests: Family<Gauge>,
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
@@ -288,8 +291,9 @@ impl HubMetrics {
             ),
             history_loads_total: Family::new(
                 "ah_hub_history_loads_total",
-                "Whole-history reads of a session, by source (the recording, the database).",
-                &["source"],
+                "Whole-history reads of a session, by source (the recording, the database) and \
+                 caller (the call site).",
+                &["source", "caller"],
                 Counter::default,
             ),
             topic_history_only_total: Family::new(
@@ -344,6 +348,20 @@ impl HubMetrics {
                  read; miss: read from the database).",
                 &["result"],
                 Counter::default,
+            ),
+            cache_warmth_tracked_sessions: Family::new(
+                "ah_hub_cache_warmth_tracked_sessions",
+                "Sessions the cache-warmth tracker holds (built, cold tombstones included), as of \
+                 its last sweep.",
+                &[],
+                Gauge::default,
+            ),
+            cache_warmth_tracked_requests: Family::new(
+                "ah_hub_cache_warmth_tracked_requests",
+                "Requests the cache-warmth tracker holds over all its sessions, as of its last \
+                 sweep.",
+                &[],
+                Gauge::default,
             ),
             ended_cards_dropped_total: Family::new(
                 "ah_hub_ended_cards_dropped_total",
@@ -485,6 +503,8 @@ impl HubMetrics {
             &self.wait_facts_watch_tick_seconds,
             &self.ended_cards_lookups_total,
             &self.ended_cards_dropped_total,
+            &self.cache_warmth_tracked_sessions,
+            &self.cache_warmth_tracked_requests,
             &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,

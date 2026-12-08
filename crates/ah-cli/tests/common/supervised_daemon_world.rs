@@ -67,6 +67,9 @@ pub struct World {
     pub stop: PathBuf,
     pub daemon_unit: String,
     pub probe_value: String,
+    /// Variables [`Self::ah`] sets on top of the world's, for the daemon too
+    /// (its environment is [`Self::ah_environment`]).
+    pub extra_env: Vec<(OsString, OsString)>,
 }
 
 impl World {
@@ -98,6 +101,7 @@ impl World {
             agent,
             started,
             stop,
+            extra_env: Vec::new(),
         };
         this.write_agent(&format!(
             "i=0\n\
@@ -136,6 +140,9 @@ impl World {
             .env(PROBE, &self.probe_value)
             .current_dir(&self.repo)
             .stdin(Stdio::null());
+        for (name, value) in &self.extra_env {
+            command.env(name, value);
+        }
         let set_here: Vec<OsString> =
             command.get_envs().map(|(name, _)| name.to_os_string()).collect();
         for (name, _) in std::env::vars_os() {

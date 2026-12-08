@@ -187,6 +187,7 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
+        created_from_request: true,
         extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extensions.as_ref(),
         ),
@@ -205,6 +206,11 @@ pub(crate) fn hosted_task_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
+                    request.working_copy_mode.as_deref().unwrap_or("in_place"),
+                )),
+                transport: None,
                 snapshot_provider: request
                     .working_copy_mode
                     .clone()
@@ -407,6 +413,7 @@ fn task_session_record(
         history_exposed_repositories: Vec::new(),
         priority,
         origin_front_end: origin_front_end.clone(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -616,6 +623,7 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
+        created_from_request: true,
         extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extensions.as_ref(),
         ),
@@ -634,6 +642,11 @@ async fn create_executor_startup_anchor_session(
             agent,
             runtime: request.runtime.clone(),
             workspace: WorkspaceInfo {
+                branch_id: None,
+                continuous_snapshots: Some(crate::auto_snapshot::requested_continuous_snapshots(
+                    request.working_copy_mode.as_deref().unwrap_or("in_place"),
+                )),
+                transport: None,
                 snapshot_provider: request
                     .working_copy_mode
                     .clone()
@@ -3265,7 +3278,7 @@ pub async fn stream_task_events(
     let mut history = Vec::new();
     let mut keys = Vec::new();
     for (session_order, session_id) in session_ids.iter().enumerate() {
-        let events = load_session_events(&state, session_id).await;
+        let events = load_session_events(&state, session_id, "task_events_stream").await;
         // Each session's events are ordered by its own history's keys (a
         // seconds-era budget event is ordered by its millisecond time), then
         // the sessions are interleaved by them.
@@ -4663,6 +4676,27 @@ async fn call_lifecycle_controller(
     }
 }
 
+/// The mechanism recorded with the pause of a supervised session the daemon
+/// launched or adopted (Agent Session Supervision §4, "Pausing and resuming
+/// a daemon-launched session": the answer names the mechanism the recorded
+/// paused state names). `None` for any other session, and when it cannot be
+/// read (the pause itself succeeded; a failed read is logged).
+async fn recorded_pause_mechanism(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<String> {
+    let obligations =
+        ah_local_db::SessionObligationStore::for_database(state.db.as_ref(), tenant_ctx);
+    match obligations.pause_mechanism(session_id).await {
+        Ok(mechanism) => mechanism,
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "the pause mechanism of a paused session could not be read");
+            None
+        }
+    }
+}
+
 async fn task_lifecycle_fanout(
     tenant_ctx: TenantContext,
     state: AppState,
@@ -4695,6 +4729,8 @@ async fn task_lifecycle_fanout(
     let mut affected_sessions = Vec::new();
     let mut skipped_sessions = Vec::new();
     let mut failed_sessions = Vec::new();
+    // How many of the failures are refusals that changed nothing.
+    let mut refused_sessions = 0_usize;
 
     for session in sessions {
         let session_id = session.id.clone();
@@ -4721,6 +4757,26 @@ async fn task_lifecycle_fanout(
         }
 
         if let Err(err) = call_lifecycle_controller(&state, operation, &session_id).await {
+            // A refused pause or resume of a daemon-launched session (no
+            // mechanism could pause or resume its tree, Agent Session
+            // Supervision §4 "Pausing and resuming a daemon-launched
+            // session") leaves the session's state as it was: the
+            // transitional status written above is put back.
+            if err.downcast_ref::<crate::executor::SessionControlRefused>().is_some() {
+                refused_sessions += 1;
+                if operation.transitional_status().is_some() {
+                    if let Err(restore) =
+                        update_lifecycle_session_status(&state, &session_id, session.status.clone())
+                            .await
+                    {
+                        tracing::warn!(
+                            %session_id,
+                            %restore,
+                            "the state of a session whose control was refused could not be restored"
+                        );
+                    }
+                }
+            }
             failed_sessions.push(TaskControlFailedSession {
                 id: session_id.clone(),
                 status: current_session_status(&state, &session_id).await,
@@ -4733,6 +4789,11 @@ async fn task_lifecycle_fanout(
             Ok(status) => affected_sessions.push(TaskControlAffectedSession {
                 id: session_id.clone(),
                 status,
+                pause_mechanism: if matches!(operation, TaskLifecycleOperation::Pause) {
+                    recorded_pause_mechanism(&state, &tenant_ctx, &session_id).await
+                } else {
+                    None
+                },
             }),
             Err(err) => failed_sessions.push(TaskControlFailedSession {
                 id: session_id.clone(),
@@ -4754,6 +4815,10 @@ async fn task_lifecycle_fanout(
 
     let http_status = if failed_sessions.is_empty() {
         StatusCode::OK
+    } else if affected_sessions.is_empty() && refused_sessions == failed_sessions.len() {
+        // Every session refused the control and none changed: the request
+        // conflicts with what the sessions are, it is not a runtime failure.
+        StatusCode::CONFLICT
     } else {
         StatusCode::BAD_GATEWAY
     };

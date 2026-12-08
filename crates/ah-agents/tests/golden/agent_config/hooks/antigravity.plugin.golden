@@ -1,0 +1,32 @@
+=== agent-harbor-hooks-5e55a1d2/plugin.json
+{
+  "description": "Agent Harbor: this session's [agent-config] hooks (generated; removed when the session ends)",
+  "displayName": "Agent Harbor session hooks",
+  "name": "agent-harbor-hooks-5e55a1d2",
+  "version": "1.0.0"
+}
+=== agent-harbor-hooks-5e55a1d2/hooks.json
+{
+  "agent-harbor-hooks-5e55a1d2": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/agent-harbor/bin/ah agent-hook run --session '<ROOT>/sessions/s/hooks/session.json' --digest 'sha256:<HASH>' guard",
+            "timeout": 60,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "SessionStart": [
+      {
+        "command": "/opt/agent-harbor/bin/ah agent-hook run --session '<ROOT>/sessions/s/hooks/session.json' --digest 'sha256:<HASH>' hello",
+        "timeout": 10,
+        "type": "command"
+      }
+    ],
+    "enabled": true
+  }
+}

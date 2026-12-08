@@ -27,6 +27,7 @@ use ah_agents::AgentLaunchConfig;
 use ah_agents::agent_config::delivery::{
     AgentHome, DeliveredAgentConfig, DeliveryContext, DeliveryPlan,
 };
+use ah_agents::agent_config::hooks::HookRuntime;
 use ah_agents::agent_config::report::{LaunchReport, ReportResult};
 use ah_agents::agent_config::{AgentConfigInputs, AgentConfigPlan, ExtensionInput, TargetAgent};
 use ah_config_types::agent_config::{ConsentLookup, ConsentQuery};
@@ -73,6 +74,11 @@ pub fn session_dir(state_root: &Path) -> PathBuf {
 /// nothing: resolve the section over `layers` with the consent `db` records,
 /// translate it and the Extensions' pieces, and answer the consent questions
 /// planning raised.
+// Each argument is one independent input of the plan (what is configured,
+// for which agent, where, under which policy and consent store, what the
+// launch knows, and how hooks run); bundling them into a struct used nowhere
+// else would only rename the list.
+#[allow(clippy::too_many_arguments)]
 pub async fn plan_launch(
     layers: &[ah_config_types::sandbox_profiles::ConfigLayerView],
     extensions: &[ResolvedExtension],
@@ -81,6 +87,7 @@ pub async fn plan_launch(
     session: SessionPolicy,
     db: Option<&ah_local_db::Database>,
     launch: &ah_agents::agent_config::LaunchFacts,
+    hook_runtime: &HookRuntime,
 ) -> PlannedLaunch {
     let resolution = crate::agent_config_consent::resolve_with_store(layers, session, db).await;
     let extension_inputs: Vec<ExtensionInput<'_>> = extensions
@@ -97,6 +104,7 @@ pub async fn plan_launch(
             resolution: &resolution,
             extensions: extension_inputs.clone(),
             consent: &first_consent,
+            hook_runtime: hook_runtime.clone(),
         },
         target,
         context,
@@ -119,6 +127,7 @@ pub async fn plan_launch(
             resolution: &resolution,
             extensions: extension_inputs,
             consent: &answers,
+            hook_runtime: hook_runtime.clone(),
         },
         target,
         context,
@@ -319,6 +328,8 @@ pub struct LaunchFacts<'a> {
     pub layers: &'a [ah_config_types::sandbox_profiles::ConfigLayerView],
     /// The task's enabled Extensions.
     pub extensions: &'a [ResolvedExtension],
+    /// The `ah` hook registrations run and the command execution shell.
+    pub hook_runtime: HookRuntime,
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
@@ -361,6 +372,9 @@ pub async fn apply_to_launch(
         // The variables the launch adds for the agent, over the inherited
         // environment: where the agent reads its own configuration from.
         env: config.env_vars.clone(),
+        // A flag only one launch mode takes (`mcode exec --max-steps`) is
+        // reported unsupported in the other; the value never changes.
+        non_interactive: Some(config.output_config.non_interactive || !config.interactive),
     };
     let mut planned = plan_launch(
         facts.layers,
@@ -370,6 +384,7 @@ pub async fn apply_to_launch(
         session,
         db.as_ref(),
         &launch,
+        &facts.hook_runtime,
     )
     .await;
     // Consent at launch (README § Security): an interactive launch asks about
@@ -385,6 +400,7 @@ pub async fn apply_to_launch(
                 session,
                 Some(db),
                 &launch,
+                &facts.hook_runtime,
             )
             .await;
         }
@@ -431,6 +447,11 @@ pub async fn apply_to_launch(
     // arguments and settings. Set only when a permission value reaches the
     // agent; a launch without one keeps `None` and today's flags.
     config.agent_config_permissions = plan.permissions().cloned();
+    // Hook entries the adapter merges after Agent Harbor's own hooks
+    // (`specs/Shared-Agent-Configuration/Hooks.md` § Native registration);
+    // the session guard of a registration in a shared managed home is one
+    // of the variables above.
+    config.agent_config_hooks = plan.delivery.launch_hooks.clone();
     Ok(Some(AgentConfigSessionGuard { delivered }))
 }
 
@@ -564,10 +585,26 @@ impl start::AgentStartArgs {
                     && std::io::IsTerminal::is_terminal(&std::io::stdin()),
                 layers: config_result.effective.layers(),
                 extensions,
+                hook_runtime: hook_runtime(&config_result),
             },
             config,
         )
         .await
+    }
+}
+
+/// What hook registrations run: this `ah` (by absolute path, so the agent's
+/// `PATH` does not decide it) and the command execution shell the loaded
+/// configuration resolves (`specs/Configuration.md` § Command execution
+/// shell), both fixed into the session's snapshot at launch.
+fn hook_runtime(config: &crate::config::ConfigResult) -> HookRuntime {
+    let shell = crate::config::command_shell(&config.command_execution);
+    let mut command_shell = vec![shell.program().to_string_lossy().into_owned()];
+    command_shell.extend(shell.args().iter().map(|arg| arg.to_string_lossy().into_owned()));
+    HookRuntime {
+        ah_program: ah_core::agent_executor::ah_full_path()
+            .unwrap_or_else(|_| HookRuntime::default().ah_program),
+        command_shell,
     }
 }
 
@@ -719,6 +756,7 @@ impl PreviewArgs {
             db.as_ref(),
             // A preview names no model and is not an ACP launch.
             &ah_agents::agent_config::LaunchFacts::default(),
+            &hook_runtime(&config),
         )
         .await
         .plan;

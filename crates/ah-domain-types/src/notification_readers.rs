@@ -7,7 +7,7 @@
 //!
 //! Every reader keeps its position in `agent_session_reader_cursors` under one
 //! of these names. Several readers can deliver into the same agent — the
-//! session's own `ah agent monitor`, the `native-hook` reader, the Active
+//! session's own `ah agent notifications`, the `native-hook` reader, the Active
 //! Proxy note and TUI injection — and they keep each other from delivering
 //! one event twice by reading each other's positions, so the names are part
 //! of a contract between crates that do not depend on each other (the hook in
@@ -22,7 +22,7 @@ pub use crate::tui_inject::TUI_INJECT_READER;
 /// The `native-hook` reader (`ah agent notification-hook`, milestone M4).
 pub const HOOK_READER: &str = "native-hook";
 
-/// The row a session's own `ah agent monitor` records its presence under.
+/// The row a session's own `ah agent notifications` records its presence under.
 pub const MONITOR_READER: &str = "monitor";
 
 /// The row that keeps the furthest event the session's own monitor has ever

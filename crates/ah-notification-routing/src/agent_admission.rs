@@ -18,7 +18,7 @@
 //!   1. **Default-deny.** A fresh [`AdmissionAllowlist`] admits nothing.
 //!      A kind is delivered because it was registered, never because it
 //!      was not forbidden.
-//!   2. **Exactly three classes.** [`AdmissionClass`] is a closed enum, so
+//!   2. **Exactly four classes.** [`AdmissionClass`] is a closed enum, so
 //!      a kind cannot be registered into an ad-hoc group invented at the
 //!      call site.  Adding a *class* is a spec change and a compile
 //!      error until the spec changes; adding a *kind* is one call, which
@@ -29,8 +29,9 @@
 use crate::agent_event::EventKind;
 use std::collections::BTreeMap;
 
-/// The three classes the spec admits.  Nothing outside them reaches an
-/// agent; it is routed to human sinks only.
+/// The classes the spec admits: its three approved ones, and class 4
+/// (proposed, ANC-AREQ3).  Nothing outside them reaches an agent; it is
+/// routed to human sinks only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AdmissionClass {
     /// Class 1 — halting and stall detection (`Agent-Anti-Halting.md`).
@@ -57,15 +58,24 @@ pub enum AdmissionClass {
     /// comes from a resolvable id, never from the event's
     /// prose.
     MessagesAddressedToThisAgent,
+    /// Class 4 — duties the operator assigned to a responsibility
+    /// (`Agent-Notification-Channel.md` § "4. Duties the operator assigned
+    /// to a responsibility", ANC-AREQ3, proposed).  Admitted only for the
+    /// session holding the responsibility a notification is addressed to,
+    /// as one standing pointer per responsibility whose text Agent Harbor
+    /// composes; the producer's payload stays behind `ah notify show`.
+    /// It never falls through to a person.
+    ResponsibilityDuties,
 }
 
 impl AdmissionClass {
     /// Every class, so a caller can enumerate the registry without
     /// hard-coding the list.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::HaltingAndStalls,
         Self::SpawnedSessionProgress,
         Self::MessagesAddressedToThisAgent,
+        Self::ResponsibilityDuties,
     ];
 
     /// The class number the spec uses in prose ("class 1", "class 2").
@@ -75,6 +85,7 @@ impl AdmissionClass {
             Self::HaltingAndStalls => 1,
             Self::SpawnedSessionProgress => 2,
             Self::MessagesAddressedToThisAgent => 3,
+            Self::ResponsibilityDuties => 4,
         }
     }
 
@@ -85,6 +96,7 @@ impl AdmissionClass {
             Self::HaltingAndStalls => "halting_and_stalls",
             Self::SpawnedSessionProgress => "spawned_session_progress",
             Self::MessagesAddressedToThisAgent => "messages_addressed_to_this_agent",
+            Self::ResponsibilityDuties => "duties_assigned_to_a_responsibility",
         }
     }
 }
@@ -103,7 +115,7 @@ pub enum AdmissionError {
     /// refusal is diagnosable without reading the allowlist source.
     #[error(
         "notification kind `{kind}` is not admitted to the agent notification channel: \
-         the channel is default-deny and this kind is registered in none of the three \
+         the channel is default-deny and this kind is registered in none of its \
          classes (see specs/Agent-Notification-Channel.md § \"Delivery policy\"); \
          it is routed to human sinks only"
     )]
@@ -236,12 +248,12 @@ mod tests {
         assert!(allowlist.kinds_in(AdmissionClass::SpawnedSessionProgress).is_empty());
     }
 
-    /// The registered set is pinned exactly, in both directions: the three
-    /// classes the spec admits and no fourth, and — for a deployment that
+    /// The registered set is pinned exactly, in both directions: the four
+    /// classes the spec admits and no fifth, and — for a deployment that
     /// registers kinds — exactly those kinds in exactly those classes.
     ///
     /// [`AdmissionAllowlist::register`] is public API, so without this a
-    /// fourth class or a quietly added kind would reach agents with no test
+    /// fifth class or a quietly added kind would reach agents with no test
     /// objecting. The failure mode for this channel is not one bad event but
     /// a slow accumulation of individually defensible ones, which is only
     /// visible if the whole set is asserted rather than each addition.
@@ -253,8 +265,9 @@ mod tests {
                 "halting_and_stalls",
                 "spawned_session_progress",
                 "messages_addressed_to_this_agent",
+                "duties_assigned_to_a_responsibility",
             ],
-            "the spec admits exactly these three classes; a fourth is a spec change",
+            "the spec admits exactly these four classes; a fifth is a spec change",
         );
 
         // M1 registers nothing, so the ground state is empty.
@@ -272,6 +285,7 @@ mod tests {
         crate::agent_session_producers::register_issue_confirmed_producer(&mut allowlist);
         crate::agent_session_workflow::register_workflow_milestone_producer(&mut allowlist);
         crate::agent_session_inbound::register_inbound_message_producers(&mut allowlist);
+        crate::agent_session_duties::register_responsibility_duty_producers(&mut allowlist);
 
         let registered: Vec<(String, AdmissionClass)> = AdmissionClass::ALL
             .into_iter()
@@ -342,11 +356,17 @@ mod tests {
                     "notification.responded".to_string(),
                     AdmissionClass::MessagesAddressedToThisAgent
                 ),
+                // Class 4 — duties assigned to a responsibility (proposed,
+                // ANC-AREQ3).
+                (
+                    "alerts.digest".to_string(),
+                    AdmissionClass::ResponsibilityDuties
+                ),
             ],
             "the registered set changed: update the spec's enumerated kinds and this \
              assertion together, deliberately",
         );
-        assert_eq!(allowlist.len(), 12);
+        assert_eq!(allowlist.len(), 13);
 
         // Everything the spec explicitly refuses stays refused — `register`
         // admits a kind, never a neighbourhood of it.
@@ -409,6 +429,7 @@ mod tests {
         for empty_class in [
             AdmissionClass::HaltingAndStalls,
             AdmissionClass::MessagesAddressedToThisAgent,
+            AdmissionClass::ResponsibilityDuties,
         ] {
             assert!(
                 allowlist.kinds_in(empty_class).is_empty(),
@@ -434,10 +455,14 @@ mod tests {
     }
 
     #[test]
-    fn there_are_exactly_three_classes() {
-        // The spec admits three classes and nothing else; a fourth is a
-        // spec change, so pin the count and the numbering here.
-        assert_eq!(AdmissionClass::ALL.len(), 3);
-        assert_eq!(AdmissionClass::ALL.map(|class| class.number()), [1u8, 2, 3]);
+    fn there_are_exactly_four_classes() {
+        // The spec admits three approved classes and the proposed class 4
+        // (ANC-AREQ3), and nothing else; a fifth is a spec change, so pin
+        // the count and the numbering here.
+        assert_eq!(AdmissionClass::ALL.len(), 4);
+        assert_eq!(
+            AdmissionClass::ALL.map(|class| class.number()),
+            [1u8, 2, 3, 4]
+        );
     }
 }

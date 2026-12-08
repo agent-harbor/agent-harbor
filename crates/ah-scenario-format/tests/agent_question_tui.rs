@@ -2502,3 +2502,144 @@ fn claude_question_row_is_not_a_chip() {
     let picker = recognize(QuestionAgent::Claude, parser.screen()).expect("Claude picker");
     assert_eq!(picker.context.title, None);
 }
+
+/// Claude Code 2.1.322's folder-trust dialog (`claude_2_1_322_folder_trust`,
+/// captured with `tmux capture-pane` in a new temporary folder) asks whether to
+/// trust the working folder, at a first launch there and at a relaunch whose
+/// folder Claude Code has not recorded as trusted. It waits on the operator, so
+/// it must be recognized or the session never shows as waiting. It is a dialog,
+/// not a permission gate: no operation is pending
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate"). The
+/// operator's prompt-parity requirement (AQA-AREQ4) asks that the browser
+/// recreate it whole: its heading, the folder it names, its question, and its
+/// two unnumbered options in Claude Code's wording and order, the focused one
+/// first.
+#[test]
+fn test_claude_folder_trust_dialog_is_recognized_as_a_dialog() {
+    let parser = golden_parser("claude_2_1_322_folder_trust");
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the folder-trust dialog waits on the operator and must be recognized");
+    assert_eq!(recognized.agent, QuestionAgent::Claude);
+    assert!(
+        !recognized.gate,
+        "a folder-trust dialog is not a permission gate"
+    );
+    assert_eq!(
+        recognized.prompt,
+        "Quick safety check: Is this a project you created or one you trust? (Like your own \
+         code, a well-known open source project, or work from your team). If not, take a \
+         moment to review what's in this folder first."
+    );
+    assert_eq!(
+        recognized.context.title.as_deref(),
+        Some("Accessing workspace:")
+    );
+    assert_eq!(
+        recognized.context.detail.as_deref(),
+        Some("/private/tmp/ni-m3b-trust.pzUF")
+    );
+    assert_eq!(recognized.context.command, None);
+    let RecognizedKind::Choice {
+        options,
+        multi_select,
+    } = &recognized.kind
+    else {
+        panic!(
+            "expected the dialog's two options, got {:?}",
+            recognized.kind
+        );
+    };
+    assert!(!multi_select);
+    let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, ["No, exit", "Yes, I trust this folder"]);
+    assert_eq!(recognized.focused_index(), Some(0));
+}
+
+/// The labels and descriptions of a recognized choice, in the agent's order.
+fn choice_options(recognized: &RecognizedQuestion) -> Vec<(String, Option<String>)> {
+    let RecognizedKind::Choice { options, .. } = &recognized.kind else {
+        panic!("expected a choice, got {:?}", recognized.kind);
+    };
+    options
+        .iter()
+        .map(|option| (option.label.clone(), option.description.clone()))
+        .collect()
+}
+
+/// Codex CLI 0.167.1's sign-in menu (`codex_0_167_1_sign_in`, captured with no
+/// credentials) waits on the operator like any question, so it reaches the
+/// browser whole (AQA-AREQ4, "login and other dialogs"; Agent-Prompt-Parity
+/// E19): Codex's welcome line as the title, its question as the prompt, and
+/// the three ways to sign in with their descriptions, the focused one first.
+/// It is a dialog, not a permission gate.
+#[test]
+fn test_codex_sign_in_menu_is_recognized_as_a_dialog() {
+    let parser = golden_parser("codex_0_167_1_sign_in");
+    let recognized = recognize(QuestionAgent::Codex, parser.screen())
+        .expect("the sign-in menu waits on the operator and must be recognized");
+    assert!(!recognized.gate, "a sign-in menu is not a permission gate");
+    assert_eq!(recognized.prompt, "Choose how you want to use Codex.");
+    assert_eq!(
+        recognized.context.title.as_deref(),
+        Some("Welcome to Codex, OpenAI's command-line coding agent")
+    );
+    assert_eq!(recognized.context.command, None);
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(
+        choice_options(&recognized),
+        [
+            (
+                "Sign in with ChatGPT".to_string(),
+                some("Usage included with Plus, Pro, Business, and Enterprise plans")
+            ),
+            (
+                "Sign in with Device Code".to_string(),
+                some("Sign in from another device with a one-time code")
+            ),
+            (
+                "Sign in another way".to_string(),
+                some("Use an API key or another provider")
+            ),
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+}
+
+/// Gemini CLI 0.68.0's authentication dialog (`gemini_0_68_0_sign_in`) reaches
+/// the browser whole (AQA-AREQ4; Agent-Prompt-Parity E19): its heading, its
+/// question, the three ways to authenticate, the focused one first, and the
+/// failure message Gemini shows under them, which is why the operator is
+/// being asked again. It is a dialog, not a permission gate.
+#[test]
+fn test_gemini_authentication_dialog_is_recognized_as_a_dialog() {
+    let parser = golden_parser("gemini_0_68_0_sign_in");
+    let recognized = recognize(QuestionAgent::Gemini, parser.screen())
+        .expect("the authentication dialog waits on the operator and must be recognized");
+    assert!(
+        !recognized.gate,
+        "an authentication dialog is not a permission gate"
+    );
+    assert_eq!(
+        recognized.prompt,
+        "How would you like to authenticate for this project?"
+    );
+    assert_eq!(recognized.context.title.as_deref(), Some("Get started"));
+    assert_eq!(
+        recognized.context.detail.as_deref(),
+        Some(
+            "Failed to sign in. Message: This client is no longer supported for Gemini Code \
+             Assist for individuals. To continue using Gemini, please migrate to the \
+             Antigravity suite of products: https://antigravity.google"
+        )
+    );
+    assert_eq!(recognized.context.command, None);
+    assert_eq!(
+        choice_options(&recognized),
+        [
+            ("Sign in with Google".to_string(), None),
+            ("Use Gemini API Key".to_string(), None),
+            ("Vertex AI".to_string(), None),
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+}

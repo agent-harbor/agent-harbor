@@ -5,9 +5,10 @@
 ---
 
 > **Status:** proposed 2026-12-06 by the FES-M2 driver (Note 1044), awaiting
-> the operator's approval. The commands are implemented; no platform key store
-> is yet, so on every platform enrolling and deciding are refused with the
-> reason below. Behaviour is specified in
+> the operator's approval. The commands are implemented. On Linux the key store
+> is the key-custody broker (APR-AREQ14, 2026-12-08); on macOS and Windows none
+> is yet, so enrolling and deciding there are refused with the reason below.
+> Behaviour is specified in
 > [Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ12.
 
 A front-end the operator trusts can decide approval requests itself, without
@@ -21,8 +22,14 @@ half, under the front-end's name.
 The command never holds a decision key in software. On a platform whose key
 store this build cannot use yet, `enrol`, `revoke` and `decide` are refused
 with a reason that names what is missing (`its Secure Enclave key store is not
-implemented`, `the Linux decision helper … is not implemented`), and point to
-Agent Harbor's own app or WebUI.
+implemented`), and point to Agent Harbor's own app or WebUI.
+
+On Linux the command asks the key-custody broker
+(`/run/ah-key-custody/custody.sock`) to create, use and delete the key. A host
+whose broker is not running refuses with a reason that names the decision
+helper and the NixOS option that runs it
+(`services.agent-harbor.key-custody.approvalDecisions`). The broker's own
+refusals name what is missing: `no TPM`, `no polkit agent`, `not confirmed`.
 
 ## ah approvals front-ends enrol
 

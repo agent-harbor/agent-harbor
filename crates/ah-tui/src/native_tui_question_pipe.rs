@@ -265,6 +265,24 @@ pub struct RecorderQuestionPipe {
     settle_runs: u64,
 }
 
+/// Why the pipe refused to drive an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionAnswerRefusalReason {
+    /// The answer names a request that is not the one parked.
+    QuestionNotHeld,
+    /// The answer chooses an option the parked question no longer shows.
+    OptionNotVisible,
+    /// The answer's keystrokes could not be written to the agent's terminal.
+    NotDelivered,
+}
+
+/// A refused answer: why, and a message for the person who sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionAnswerRefusal {
+    pub reason: QuestionAnswerRefusalReason,
+    pub message: String,
+}
+
 /// What the pipe needs in order to decide a safety prompt: the gate, and the
 /// Class 1 seam a parked prompt is published through.
 struct SafetyPromptHandling {
@@ -1003,10 +1021,58 @@ impl RecorderQuestionPipe {
     /// Returns `true` when a question was parked and the keystrokes were
     /// injected; `false` when nothing was parked.
     pub fn deliver_answer_as(&mut self, answer: &str, deliverer: SessionDeliverer) -> bool {
-        let state = std::mem::replace(&mut self.state, PipeState::Idle);
-        let PipeState::Parked { recognized, .. } = state else {
-            self.state = state;
+        // A frame that names no request (one from a server that predates the
+        // request binding) answers whatever is parked now.
+        let Some(request) = self.parked_request().map(str::to_owned) else {
             return false;
+        };
+        self.deliver_answer_for(&request, answer, deliverer).is_ok()
+    }
+
+    /// The request id of the question parked now, while it waits for an
+    /// answer. `None` when nothing is parked or an answer is being confirmed.
+    pub fn parked_request(&self) -> Option<&str> {
+        match &self.state {
+            PipeState::Parked { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Deliver `deliverer`'s answer to the question parked under `request`
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held question).
+    ///
+    /// The answer is driven only while `request` is the question parked now.
+    /// An answer for another request, for a question already answered (its
+    /// confirmation pending or done), or with nothing parked is refused as
+    /// [`QuestionAnswerRefusalReason::QuestionNotHeld`] and nothing is typed:
+    /// a late answer never lands on the next question, and a repeated frame is
+    /// never driven twice. An answer the screen cannot take (an option it no
+    /// longer shows, or a PTY that refused the bytes) is refused and the
+    /// question stays parked under the same request, for a retry.
+    pub fn deliver_answer_for(
+        &mut self,
+        request: &str,
+        answer: &str,
+        deliverer: SessionDeliverer,
+    ) -> Result<(), QuestionAnswerRefusal> {
+        if self.parked_request() != Some(request) {
+            return Err(QuestionAnswerRefusal {
+                reason: QuestionAnswerRefusalReason::QuestionNotHeld,
+                message: format!("{request} is not the question waiting for an answer"),
+            });
+        }
+        let state = std::mem::replace(&mut self.state, PipeState::Idle);
+        let PipeState::Parked {
+            request: parked,
+            recognized,
+        } = state
+        else {
+            // `parked_request` matched only the `Parked` state above.
+            self.state = state;
+            return Err(QuestionAnswerRefusal {
+                reason: QuestionAnswerRefusalReason::QuestionNotHeld,
+                message: format!("{request} is not the question waiting for an answer"),
+            });
         };
         match self.inject_answer(&recognized, answer) {
             Ok(spec) => {
@@ -1016,16 +1082,24 @@ impl RecorderQuestionPipe {
                     deliverer,
                     deadline: Instant::now() + CONFIRM_TIMEOUT,
                 };
-                true
+                Ok(())
             }
             Err(e) => {
                 warn!(error = %e, ?deliverer, "failed to inject the answer's keystrokes");
-                // Re-park so the answer can be retried.
+                let reason = if e.kind() == std::io::ErrorKind::InvalidInput {
+                    QuestionAnswerRefusalReason::OptionNotVisible
+                } else {
+                    QuestionAnswerRefusalReason::NotDelivered
+                };
+                // Re-park under the same request so the answer can be retried.
                 self.state = PipeState::Parked {
-                    request: format!("{}:native-question:{}", self.session_id, self.request_seq),
+                    request: parked,
                     recognized,
                 };
-                false
+                Err(QuestionAnswerRefusal {
+                    reason,
+                    message: e.to_string(),
+                })
             }
         }
     }
@@ -2062,6 +2136,71 @@ mod tests {
             }
             other => panic!("expected a single SessionResumed(Human), got {other:?}"),
         }
+    }
+
+    /// An answer names the request it answers, and the pipe drives it only
+    /// while that request is the one parked (`specs/Agent-Question-Automation.md`
+    /// § Delivering to a held question; AQA-AREQ4, "The terminal first"). An
+    /// answer for another request, and a repeat of one already driven, are
+    /// refused as `question_not_held` with nothing typed, so a late answer never
+    /// lands on the next question.
+    #[test]
+    fn an_answer_drives_only_the_request_it_names() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            false,
+            "sess-bound".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.observe(CODEX_FRAME);
+        pipe.on_settled_at(10);
+        let parked = pipe.parked_request().map(str::to_owned);
+        assert_eq!(parked.as_deref(), Some("sess-bound:native-question:1"));
+        let parked = parked.unwrap_or_default();
+
+        // An answer for an earlier question: refused, nothing typed, still parked.
+        let refusal = pipe
+            .deliver_answer_for(
+                "sess-bound:native-question:0",
+                "JWT (Recommended)",
+                SessionDeliverer::Human,
+            )
+            .expect_err("an answer for another request is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::QuestionNotHeld);
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "nothing typed for another request"
+        );
+        assert_eq!(pipe.parked_request(), Some(parked.as_str()));
+
+        // An option the question does not show: refused, nothing typed, still parked.
+        let refusal = pipe
+            .deliver_answer_for(&parked, "OAuth device flow", SessionDeliverer::Human)
+            .expect_err("an option the screen does not show is refused");
+        assert_eq!(
+            refusal.reason,
+            QuestionAnswerRefusalReason::OptionNotVisible
+        );
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "nothing typed for a missing option"
+        );
+        assert_eq!(pipe.parked_request(), Some(parked.as_str()));
+
+        // Vacuity guard: the request that is parked is driven.
+        pipe.deliver_answer_for(&parked, "JWT (Recommended)", SessionDeliverer::Human)
+            .expect("the parked request takes its answer");
+        assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r");
+
+        // The same frame again, while the first is being confirmed: refused,
+        // and not typed twice.
+        let refusal = pipe
+            .deliver_answer_for(&parked, "JWT (Recommended)", SessionDeliverer::Human)
+            .expect_err("a repeated answer is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::QuestionNotHeld);
+        assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r", "typed once");
     }
 
     /// The Manager's answer to a question the interactive pipe parked (the

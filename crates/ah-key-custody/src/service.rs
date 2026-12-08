@@ -115,6 +115,11 @@ impl CustodyService {
             Request::Search(query) => self.handle_search(query),
             Request::Fetch(id) => self.handle_fetch(*id),
             Request::Debug => self.handle_debug(),
+            // Decision requests go to the broker's decision service, which
+            // needs the requesting process; a custody service has none.
+            Request::DecisionCreate { .. }
+            | Request::DecisionSign { .. }
+            | Request::DecisionDelete { .. } => crate::decision::no_decision_service(),
         }
     }
 
