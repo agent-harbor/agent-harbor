@@ -621,7 +621,7 @@ for each session file:
     The conversion reports each cut as a warning. This is the only place the
     import drops native bytes, and only past 32 MiB in one record. It changes
     no frame a server can already hold (no append of a frame over the old
-    2 MiB limit ever succeeded), so `converter_version` stays 1.
+    2 MiB limit ever succeeded), so it does not raise `converter_version`.
   - The recording's `AgentEvent` payloads are `SessionEvent` JSON
     (`ah_rest_api_contract::SessionEvent`), the type every reader of
     `events.ahr` on the server decodes. A payload of another type is skipped
@@ -647,6 +647,16 @@ for each session file:
     information too: `pr_url`, `pr_number`, `pr_repository`, the keys of the
     session-file reader's `SessionInfo`, so the index reads it as session
     metadata (§4); the `pr-link` record is also kept raw.
+  - Frame 2 is the session's account handoff, a `SessionAccountHandoff`
+    event ([Persistent Agents](Persistent-Agents.md) § Seeding a session, "A
+    seeded parent's history exposure"). An imported session ran under no
+    Agent Harbor account, so the handoff is that of a session with no
+    account: no associated account, no allow-list, and an empty exposure
+    set. Its workspace facts are the import's: the repository the native
+    file names for the session's working directory (none when it names
+    none), and a view that is the whole workspace, since no Agent Harbor
+    workspace parked anything. The handoff is derived from the native file
+    alone, so converting the same file twice gives the same frames.
   - A native record without a `SessionEvent` mapping is a `Log` event at
     `debug` level whose message is the native record verbatim, with
     `ah_import` `{"record": "native", "native_type", "reason"}`. The reason is
@@ -670,9 +680,9 @@ for each session file:
     such a record is carried as `not_understood`.
 
 - **`converter_version`** is the integer constant `CONVERTER_VERSION` in
-  `crates/ah-cli/src/session_import.rs`, beside the import pipeline, and is 1
-  as of FSA3. It is raised whenever the frames a native session converts to
-  change, so that the server re-imports what an older converter produced.
+  `crates/ah-cli/src/session_import.rs`, beside the import pipeline, and is 2
+  (version 2 adds the account handoff, frame 2). It is raised whenever the
+  frames a native session converts to change, so that the server re-imports what an older converter produced.
   The AHR format version (`AHR_VERSION`) is not a substitute: it changes only
   with the file format.
 - **Authentication.**

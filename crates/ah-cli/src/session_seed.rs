@@ -49,9 +49,11 @@
 //! `specs/Persistent-Agents.md` § Seeding a session, "A seeded parent's
 //! history exposure"): the seed reads nothing else of the parent's server for
 //! it, so a parent of this machine's daemon and a parent on another server
-//! hand over the same set. A recording whose cut carries no handoff (one
-//! written before recordings carried it, or one no handoff writer produced,
-//! such as an imported session's) is refused
+//! hand over the same set. A recording that `ah session import` converted
+//! carries one too (FM2 Spec Changes record 24: an account-less handoff with
+//! the import's workspace facts), so an imported session seeds like any
+//! other. A recording whose cut carries no handoff (one written before
+//! recordings carried it, or one no handoff writer produced) is refused
 //! ([`no_account_handoff`]; FM2 Spec Changes record 22): the exposure is not
 //! derived from anything else, such as the parent's row in a daemon database
 //! or the account the server's session view names.
@@ -1215,6 +1217,7 @@ mod tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: Some(vec!["corp-a".to_string(), "corp-b".to_string()]),
             history_exposed_repositories: repositories.iter().map(|r| r.to_string()).collect(),
+            workspace_facts: None,
             governing_data_sources: sources
                 .iter()
                 .map(|source| ah_domain_types::DataSourceGovernance::unrestricted(*source))
@@ -1302,15 +1305,19 @@ mod tests {
     }
 
     /// A session imported with `ah session import` (a native transcript
-    /// recorded outside Agent Harbor) has a recording that carries no account
-    /// handoff, so a seed from it is refused (FM2 Spec Changes record 22).
-    /// This pins today's behaviour: whether an imported recording should
-    /// carry a handoff is an open question for the operator. The recording is
-    /// made by the production importer (`convert_native_session` and
-    /// `write_frames_to_ahr`) from a Claude Code transcript with a completed
-    /// turn, so the refusal is the missing handoff and not the cut.
+    /// recorded outside Agent Harbor) has a recording that carries an account
+    /// handoff, so a seed from it proceeds like any other (FM2 Spec Changes
+    /// record 24; `specs/Persistent-Agents.md` § Seeding a session): the
+    /// handoff of a session with no account (no account, no allow-list, an
+    /// empty exposure set) with the import's workspace facts (a Claude Code
+    /// transcript names no repository; the view is the whole workspace). The
+    /// recording is made by the production importer (`convert_native_session`
+    /// and `write_frames_to_ahr`) from a Claude Code transcript with a
+    /// completed turn. Record 22's refusal of every other recording without a
+    /// handoff is pinned by
+    /// `test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut`.
     #[tokio::test]
-    async fn test_a_seed_from_an_imported_recording_without_a_handoff_is_refused() {
+    async fn test_a_seed_from_an_imported_recording_takes_its_handoff() {
         let dir = tempfile::tempdir().expect("dir");
         let native = dir.path().join(format!("{PARENT_NATIVE}.jsonl"));
         let line = |fields: serde_json::Value| {
@@ -1353,19 +1360,32 @@ mod tests {
             cut_to_latest_completed_turn(events.clone()).is_ok(),
             "the import has a completed turn"
         );
+        let imported = SessionAccountAffinity {
+            workspace_facts: Some(ah_domain_types::WorkspaceFacts::default()),
+            ..SessionAccountAffinity::default()
+        };
         assert_eq!(
             recorded_handoff(&events),
-            None,
-            "the import carries no handoff"
+            Some(imported.clone()),
+            "the import carries the account-less handoff with its workspace facts"
         );
 
-        let error = plan_seed_from_file(
+        let plan = plan_seed_from_file(
             &ahr,
             source(SessionFileAgent::ClaudeCode),
             SessionFileAgent::ClaudeCode,
         )
-        .expect_err("a seed from an imported recording without a handoff is refused");
-        assert_eq!(format!("{error:#}"), no_account_handoff("parent-session"));
+        .unwrap_or_else(|error| panic!("a seed from an imported recording is planned: {error:#}"));
+        assert_eq!(
+            plan.affinity, imported,
+            "the seed takes the imported handoff"
+        );
+        let child = seed_affinity(&plan.affinity, 7);
+        assert_eq!(
+            child,
+            SessionAccountAffinity::default(),
+            "no account, no exposure, and the child's own launch records its facts"
+        );
     }
 
     /// Record `events` for `session_id` through the daemon's real recording

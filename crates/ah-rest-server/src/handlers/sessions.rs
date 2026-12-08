@@ -5390,6 +5390,7 @@ pub async fn create_session(
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: origin_front_end.clone(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     };
 

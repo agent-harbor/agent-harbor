@@ -28,6 +28,16 @@
 //!   `"record": "session_info"`. Frame 1 is always one; another follows
 //!   whenever a later native record reveals or changes a field, so a branch
 //!   switch part-way is kept.
+//! - **The account handoff** is frame 2, a [`SessionEvent::SessionAccountHandoff`]
+//!   (`specs/Fleet-Session-Archive.md` §3 "The frames of an imported
+//!   session"; `specs/Persistent-Agents.md` § Seeding a session): that of a
+//!   session with no account (no associated account, no allow-list, an empty
+//!   exposure set) with the import's workspace facts, the repository the
+//!   native file names for the session's working directory (none when it names
+//!   none) and a view that is the whole workspace. It is written with the
+//!   first record, from what that record states, so it is derived from the
+//!   native file alone and the conversion stays prefix-stable. A seed from the
+//!   imported session takes it, as it takes any recording's handoff.
 //! - **Conversation records** map to `UserInput`, `Thought` (with reasoning
 //!   `session-file:thinking` for thinking text, as the live recorder writes
 //!   it), `ToolUse` and `ToolResult`. A tool result is its own frame, carrying
@@ -149,7 +159,10 @@ use crate::session_file_cmd::{
 /// one (`specs/Fleet-Session-Archive.md` §3 "`converter_version`"). The AHR
 /// format version (`AHR_VERSION`) is unrelated: it changes only with the file
 /// format.
-pub const CONVERTER_VERSION: u32 = 1;
+///
+/// Version 2 adds frame 2, the session's account handoff (FM2 Spec Changes
+/// record 24).
+pub const CONVERTER_VERSION: u32 = 2;
 
 /// The key of the import's extension object in a `SessionEvent` payload.
 pub const IMPORT_EXTENSION_FIELD: &str = "ah_import";
@@ -313,6 +326,9 @@ pub struct ImportStats {
     pub raw_records: u64,
     /// Session-information frames.
     pub session_info_records: u64,
+    /// Account-handoff frames: 1 (frame 2) for a conversion that wrote any
+    /// frame.
+    pub account_handoff_records: u64,
     /// Lines that are not JSON (carried raw).
     pub unparseable_records: u64,
     /// Bytes converted: up to and including the last newline
@@ -942,12 +958,18 @@ impl FrameBuilder {
         // first record names the session and its cwd). It still depends on
         // the first record alone, so the conversion stays prefix-stable.
         let header = self.header_pending.take();
+        let first_record = header.is_some();
         if header.is_some() || !changes.is_empty() {
             let mut extension = header.unwrap_or_default();
             for (key, value) in changes.entries() {
                 extension.insert(key.into(), json!(value));
             }
             self.push_session_info(timestamp, extension);
+        }
+        // Frame 2, with the first record as well: it depends on that record
+        // alone, like frame 1.
+        if first_record {
+            self.push_account_handoff(timestamp, projection.repository.as_deref());
         }
 
         let mut mapped = 0usize;
@@ -1025,6 +1047,32 @@ impl FrameBuilder {
         );
         self.push_event(timestamp, &event, Some(extension));
         self.stats.session_info_records += 1;
+    }
+
+    /// Frame 2: the account handoff of a session that ran under no Agent
+    /// Harbor account (no associated account, no allow-list, an empty
+    /// exposure set), with the import's workspace facts
+    /// (`specs/Fleet-Session-Archive.md` §3 "The frames of an imported
+    /// session"): the repository the native file names for the session's
+    /// working directory, if any, and a view that is the whole workspace,
+    /// since no Agent Harbor workspace parked anything. The repository is
+    /// recorded as repository identity, without URL credentials
+    /// ([`ah_rest_api_contract::redact_remote_url`]); a name that is not a
+    /// URL the redaction can read is left out.
+    fn push_account_handoff(&mut self, timestamp: Option<DateTime<Utc>>, repository: Option<&str>) {
+        let handoff = ah_rest_api_contract::SwitchOsAccountHandoff {
+            workspace_facts: Some(ah_domain_types::WorkspaceFacts {
+                repositories: repository
+                    .and_then(ah_rest_api_contract::redact_remote_url)
+                    .into_iter()
+                    .collect(),
+                view_is_subset: false,
+            }),
+            ..ah_rest_api_contract::SwitchOsAccountHandoff::default()
+        };
+        let event = SessionEvent::session_account_handoff(&handoff, timestamp_ms(timestamp));
+        self.push_event(timestamp, &event, None);
+        self.stats.account_handoff_records += 1;
     }
 
     fn push_event(
@@ -1692,6 +1740,10 @@ struct RecordProjection {
     raw_text: String,
     /// The record projected to a session header.
     names_session: bool,
+    /// The repository the record names for the session's working directory
+    /// (a Codex `session_meta`'s or a Zed thread header's
+    /// `git.repository_url`), as written.
+    repository: Option<String>,
     /// The parser hands the record on only as an `Unknown` event on purpose
     /// (a Codex `task_complete`, say): the format writes it, and the
     /// converter carries it raw by design, so it does not make the file
@@ -1716,6 +1768,7 @@ impl RecordProjection {
             record_type: None,
             raw_text: raw_text.to_string(),
             names_session: false,
+            repository: None,
             carried_by_design: false,
             unconverted_input: false,
         }
@@ -1747,6 +1800,12 @@ impl RecordProjection {
                 fields.agent_version = non_empty_str(metadata.get("copilotVersion"))
                     .or_else(|| non_empty_str(metadata.get("version")));
                 fields.git_branch = non_empty_str(metadata.pointer("/context/branch"));
+                // A header that names the repository of its working
+                // directory (a Zed thread's `git`, an older Codex rollout's
+                // `SessionMetaWithGit`).
+                if let Some(repository) = non_empty_str(metadata.pointer("/git/repository_url")) {
+                    self.repository = Some(repository);
+                }
             }
         }
         self.entries = entries;
@@ -2265,6 +2324,18 @@ fn project_codex_line(
     // of every record, as a header the parser held may have been released
     // onto this one: the check is a few field reads.
     projection.unconverted_input = CodexSessionWatcher::carries_user_input(value);
+    // A pre-0.32 rollout's untyped first line (`SessionMetaWithGit`) names the
+    // repository in `git.repository_url`; the shared parser holds its header
+    // until a later line supplies the working directory, so it is read here,
+    // from the record that states it.
+    if value.get("type").is_none()
+        && value.get("record_type").is_none()
+        && value.get("payload").is_none()
+    {
+        if let Some(repository) = non_empty_str(value.pointer("/git/repository_url")) {
+            projection.repository = Some(repository);
+        }
+    }
     let payload = value.get("payload");
     // The shared parser reads a tool output only when it is a string; an
     // output object (older rollouts write `{"content": …}`) would map to an
@@ -2293,6 +2364,8 @@ fn project_codex_line(
             fields.agent_version = non_empty_str(meta.get("cli_version"));
             fields.git_branch = non_empty_str(payload.pointer("/git/branch"))
                 .or_else(|| non_empty_str(meta.pointer("/git/branch")));
+            projection.repository = non_empty_str(payload.pointer("/git/repository_url"))
+                .or_else(|| non_empty_str(meta.pointer("/git/repository_url")));
             fields.model = non_empty_str(meta.get("model"));
             let spawned_by = non_empty_str(meta.get("parent_thread_id")).or_else(|| {
                 non_empty_str(meta.pointer("/source/subagent/thread_spawn/parent_thread_id"))
@@ -2440,9 +2513,137 @@ mod tests {
         );
         assert_eq!(converted.stats.unparseable_records, 1);
         assert_eq!(converted.stats.raw_records, 1);
-        let raw: Value = serde_json::from_slice(&converted.frames[1].payload).expect("JSON");
+        // Frame 1 is the session information and frame 2 the account
+        // handoff (FM2 Spec Changes record 24); the raw record follows.
+        let raw: Value = serde_json::from_slice(&converted.frames[2].payload).expect("JSON");
         assert_eq!(raw["message"], "not json at all");
         assert_eq!(raw[IMPORT_EXTENSION_FIELD]["reason"], "not_json");
+    }
+
+    /// The account handoff frame 2 of a conversion carries, if any.
+    fn frame_two_handoff(
+        converted: &ConvertedSession,
+    ) -> Option<ah_rest_api_contract::SwitchOsAccountHandoff> {
+        let frame = converted.frames.get(1)?;
+        assert_eq!(frame.seq, 2);
+        serde_json::from_slice::<SessionEvent>(&frame.payload).ok()?.account_handoff()
+    }
+
+    /// FM2 Spec Changes record 24 (`specs/Fleet-Session-Archive.md` § 3,
+    /// "The frames of an imported session"): frame 2 is the session's
+    /// account handoff, that of a session with no account (no associated
+    /// account, no allow-list, an empty exposure set) with the import's
+    /// workspace facts: a Claude Code transcript names no repository for its
+    /// working directory, and the view is the whole workspace. It is written
+    /// with the first record (its timestamp is frame 1's), so the conversion
+    /// stays prefix-stable, and converting the same bytes twice gives the
+    /// same frames.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn frame_two_is_the_account_less_handoff_with_the_imports_workspace_facts() {
+        let bytes = b"{\"type\":\"user\",\"cwd\":\"/work\",\"sessionId\":\"s-1\",\"timestamp\":\"2026-01-02T03:04:05.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n{\"type\":\"user\",\"timestamp\":\"2026-01-02T03:04:06.000Z\",\"message\":{\"role\":\"user\",\"content\":\"again\"}}\n";
+        let format = RecordFormat::ClaudeCode { sub_agent: false };
+        let converted = convert_lines(&header(), format, bytes);
+        let handoff = frame_two_handoff(&converted).expect("frame 2 is the account handoff");
+        assert_eq!(
+            handoff,
+            ah_rest_api_contract::SwitchOsAccountHandoff {
+                workspace_facts: Some(ah_domain_types::WorkspaceFacts::default()),
+                ..ah_rest_api_contract::SwitchOsAccountHandoff::default()
+            }
+        );
+        assert_eq!(
+            converted.frames[1].timestamp_ns,
+            converted.frames[0].timestamp_ns
+        );
+        assert_eq!(
+            converted.frames.iter().map(|frame| frame.seq).collect::<Vec<_>>(),
+            (1..=u32::try_from(converted.frames.len()).expect("few")).collect::<Vec<_>>()
+        );
+        let handoffs = converted
+            .frames
+            .iter()
+            .filter(|frame| {
+                serde_json::from_slice::<SessionEvent>(&frame.payload)
+                    .is_ok_and(|event| event.account_handoff().is_some())
+            })
+            .count();
+        assert_eq!(handoffs, 1, "one handoff, however many records");
+
+        assert_eq!(
+            convert_lines(&header(), format, bytes).frames,
+            converted.frames,
+            "deterministic"
+        );
+        let first_line = &bytes[..=bytes.iter().position(|b| *b == b'\n').expect("a line")];
+        let prefix = convert_lines(&header(), format, first_line);
+        assert_eq!(
+            prefix.frames[..],
+            converted.frames[..prefix.frames.len()],
+            "prefix-stable"
+        );
+    }
+
+    /// Record 24: the handoff names the repository the native file names for
+    /// the session's working directory. A Codex rollout's `session_meta`
+    /// names it (`git.repository_url`); the import records it without URL
+    /// credentials (repository identity, never a clone source), and an older
+    /// rollout's untyped header names it the same way.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_handoff_names_the_repository_a_codex_rollout_names() {
+        let codex_header = ImportHeader {
+            agent: SessionFileAgent::Codex,
+            native_path: PathBuf::from("/synthetic/rollout.jsonl"),
+            origin_host: "synthetic-host".into(),
+            path_session_id: None,
+            known: SessionFields::default(),
+            start_timestamp: None,
+        };
+        let meta = json!({
+            "timestamp": "2026-01-02T03:04:05.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "0199f1c2-0000-7000-8000-000000000001",
+                "timestamp": "2026-01-02T03:04:05.000Z",
+                "cwd": "/work/app",
+                "cli_version": "0.162.1",
+                "git": {
+                    "commit_hash": "abc",
+                    "branch": "main",
+                    "repository_url": "https://user:secret@example.invalid/org/app.git"
+                }
+            }
+        });
+        let bytes = format!("{meta}\n");
+        let converted = convert_lines(&codex_header, RecordFormat::Codex, bytes.as_bytes());
+        let handoff = frame_two_handoff(&converted).expect("frame 2 is the account handoff");
+        assert_eq!(
+            handoff.workspace_facts,
+            Some(ah_domain_types::WorkspaceFacts {
+                repositories: vec!["https://example.invalid/org/app.git".to_string()],
+                view_is_subset: false,
+            })
+        );
+        assert_eq!(handoff.associated_account, None);
+        assert!(handoff.history_exposed_repositories.is_empty());
+
+        let legacy = json!({
+            "id": "0b0e2f8e-1111-4111-8111-00000000c0de",
+            "timestamp": "2025-07-01T10:00:00.000Z",
+            "instructions": null,
+            "git": {"commit_hash": "abc", "branch": "main",
+                    "repository_url": "git@example.invalid:org/app.git"}
+        });
+        let bytes = format!("{legacy}\n");
+        let converted = convert_lines(&codex_header, RecordFormat::Codex, bytes.as_bytes());
+        assert_eq!(
+            frame_two_handoff(&converted).and_then(|handoff| handoff.workspace_facts),
+            Some(ah_domain_types::WorkspaceFacts {
+                repositories: vec!["git@example.invalid:org/app.git".to_string()],
+                view_is_subset: false,
+            })
+        );
     }
 
     #[test]
