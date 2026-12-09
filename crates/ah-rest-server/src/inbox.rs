@@ -1854,9 +1854,9 @@ fn sessionless_name(context: &ItemContext) -> Option<String> {
 /// list it").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoteReader {
-    /// The capturing user the notes are kept for
-    /// ([`crate::handlers::voice_notes::note_user`]).
-    pub user: Option<String>,
+    /// Whose notes the caller reaches
+    /// ([`crate::handlers::voice_notes::note_caller`]).
+    pub caller: crate::handlers::voice_notes::NoteCaller,
 }
 
 /// The caller's unreviewed notes for this read, oldest first; none when the
@@ -1877,7 +1877,10 @@ async fn caller_notes(
         return Vec::new();
     };
     let store = crate::voice_notes::NoteStore::for_org(&root, org_id);
-    let user = reader.user.clone();
+    // A caller with no user (a service token on a hub with users) has none.
+    let Some(user) = reader.caller.record_user().map(|user| user.map(str::to_string)) else {
+        return Vec::new();
+    };
     let read = tokio::task::spawn_blocking(move || {
         store.list_of(crate::voice_notes::NoteFilter::Unreviewed, user.as_deref())
     })

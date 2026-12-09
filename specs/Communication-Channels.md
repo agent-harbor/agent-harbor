@@ -945,6 +945,9 @@ unreviewed notes, into proposals the user reviews.
   - An operator may read those notes and play their audio. Deleting, distilling and reviewing a
     note stay its capturer's alone.
   - On a single-user hub every note is the local owner's, so nothing is hidden.
+  - On a hub with users, a credential that names no user has no notes. A note stored before the
+    hub kept its user waits, `placement_pending`, for an organization owner to place it, and is
+    listed to no one until then ([API.md](REST-Service/API.md#voice-input-tts-and-calls)).
 - **Listing:** the WebUI's Notes page, and one inbox item per unreviewed note
   ([Inbox-Prioritization.md](Inbox-Prioritization.md#inbox-items);
   _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._),

@@ -3143,9 +3143,16 @@ and `project_id` query filters.
   [Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)):
   `server` and `serverOrigin` are present only on a daemon's merged inbox, on an item from
   a connected server. `server` is the `[servers.<name>]` name. `serverOrigin` is that
-  catalog entry's `url`, without userinfo or a trailing `/`, as `GET /api/v1/fleet/servers`
-  lists it. A client opens an item without a `session` there: an `unreviewed_note` at
+  catalog entry's `url`, the base URL as `GET /api/v1/fleet/servers` lists it: scheme,
+  host, port and any path prefix (a hub behind a reverse proxy at `https://h/ah` keeps
+  `/ah`), with no userinfo, query, fragment or trailing `/`. It is a base URL, not a strict
+  origin. A client opens an item without a `session` under it: an `unreviewed_note` at
   `<serverOrigin>/notes?note=<note id>`. An item of the daemon's own has neither field.
+  The URL is the one the daemon reaches the hub at. The client's browser may not reach
+  it (a tunnel, a forwarded port, a LAN-only name) and holds no session there, since
+  the daemon holds the fleet credential. The client opens the link as it is, and the
+  hub's WebUI asks the user to sign in when it needs to. The field only finds the note:
+  the hub still decides who reaches it.
 - `session.label`, when the item has a `session`, is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
@@ -7231,7 +7238,7 @@ this list only names them, so that a client can find them here.
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
 - `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
-- ☐ Proposed (2026-12-08, mobile-pwa; notes are drafts, [Communication Channels → Rough Notes](../Communication-Channels.md#rough-notes) "Ownership"): a route that names a note acts on the caller's own notes. The audio route also serves an organization operator another member's note. A note the caller does not reach is answered `404 Not Found`, as if it did not exist. An operator's delete of another member's note is refused with `403 Forbidden`. A distil names only the caller's notes: one that names another user's note is refused with `404 Not Found`, and one that names none distils the caller's unreviewed notes. The proposals of a distil are its caller's, and only the caller lists, accepts, edits or drops them.
+- ☐ Proposed (2026-12-08, mobile-pwa; notes are drafts, [Communication Channels → Rough Notes](../Communication-Channels.md#rough-notes) "Ownership"): a route that names a note acts on the caller's own notes, resolved as the listing resolves them. The audio route also serves an organization operator another member's note. A note the caller does not reach is answered `404 Not Found`, as if it did not exist. An operator's delete of another member's note is refused with `403 Forbidden`. A distil names only the caller's notes: one that names another user's note is refused with `404 Not Found`, and one that names none distils the caller's unreviewed notes. The proposals of a distil are its caller's, and only the caller lists, accepts, edits or drops them. On a hub with users, a credential that names no user (a service or fleet token) has no notes: its listing is empty, a route that names a note answers `404`, and its upload is refused with `403 Forbidden`. A note stored before the hub kept its user has no owner there. It waits, `placement_pending`, for an organization owner to place it, as [Organizations-and-Teams.md § Resource Ownership](../Organizations-and-Teams.md#resource-ownership) says of a row with no recorded creator. Until then it is listed to no one, no route reaches it, and retention deletes its audio as for any note.
 - `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); approved 2026-12-04 by ZK).
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 

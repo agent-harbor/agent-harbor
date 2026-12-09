@@ -114,7 +114,7 @@ pub async fn stream_inbox_events(
         team: team_ctx.team().map(|team| team.as_str().to_string()),
         allow_unscoped: matches!(state.config.deployment_mode, DeploymentMode::SingleUser),
         notes: crate::inbox::NoteReader {
-            user: crate::handlers::voice_notes::note_user(&state, principal.as_deref()),
+            caller: crate::handlers::voice_notes::note_caller(&state, principal.as_deref()),
         },
         filters: FilterQuery {
             org_id: scope.org_id,

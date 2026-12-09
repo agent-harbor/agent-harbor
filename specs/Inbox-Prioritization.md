@@ -780,7 +780,8 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   the server's: the merge is computed from the served items.
 - **Tagging.** An item from a server carries `server` (the `[servers.<name>]`
   name) and, ☐ proposed 2026-12-08 (mobile-pwa, fleet note links), `serverOrigin`
-  (that catalog entry's `url`, where a client opens an item without a session);
+  (that catalog entry's `url`, a base URL that keeps any path prefix, under which a client
+  opens an item without a session);
   a local item has neither. The pair (`server`, `id`) identifies the item,
   since ids are unique only on their own server.
 - **Order.** The stake that ranks items within a level never leaves a server
