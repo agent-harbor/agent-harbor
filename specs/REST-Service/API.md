@@ -4195,11 +4195,32 @@ Behavior:
     or `agent` on behalf of another identity) is refused by the origin, and the refusal is relayed.
     A prompt without `from` is attributed as a local prompt on that machine is.
   - While no reverse stream of the origin is live the answer is `503`
-    `{"code": "origin_unreachable", "operationId"}`, and nothing was sent. When the origin does
-    not answer in 30 s it is `503` `{"code": "origin_no_answer", "operationId"}`: the message may
-    or may not have been delivered, and a retry with the same `operationId` is answered by the
-    origin's journal, so it is delivered at most once. A daemon that predates the `prompt` request
-    kind ignores it, and is answered `origin_no_answer`.
+    `{"code": "origin_unreachable", "operationId"}`, and nothing was sent.
+  - _Approved 2026-12-09 by ZK (relayed by agent-upgrades): the async prompt route._ The server
+    waits for the origin's answer at most 5 s. An answer in time is relayed as below. With none
+    by then it answers `202 Accepted`
+    `{"sessionId", "operationId", "relayed": true, "deliveryState": "relayed"}`, with no
+    `accepted` and no `promptStatus`: the prompt was handed to the session's machine, which has
+    not answered yet. That is neither a commit nor a refusal, and a slow origin is never a `503`.
+  - The origin's answer, whenever it comes (within 15 minutes), is kept by this server against the
+    `operationId`, in memory: the origin's journal stays the source of truth. It is published on
+    the session's event stream (`GET /api/v1/sessions/{id}/events`) as the SSE event
+    `prompt_delivery` `{"sessionId", "operationId", "status", "answer"}`, `answer` being the
+    origin's response or refusal. Like `cache_warmth` it is never persisted or replayed. A retry
+    with the same `operationId` is answered with the kept answer, without asking the origin again;
+    before the answer came, a retry is relayed again, and the origin's journal delivers it at most
+    once.
+  - `503` `{"code": "origin_no_answer", "operationId"}` means the origin's stream dropped before it
+    answered: the message may or may not have been delivered, and a retry with the same
+    `operationId` is answered by the origin's journal. A stream that drops after the `202` is
+    published as `prompt_delivery` `{"sessionId", "operationId", "status": 503, "code":
+"origin_no_answer"}`. So a client tells a prompt delivered late (a `prompt_delivery` with the
+    origin's answer) from one never answered (`origin_no_answer`, by answer or by event). A daemon
+    that predates the `prompt` request kind ignores it: the caller is answered `202 relayed`, and
+    no answer follows.
+  - `ah session prompt` prints `relayed (operation <id>)` for a `202`; with `--wait` it follows the
+    session's event stream for the answer and reports it as if it had come at once, or says it
+    did not come within `--wait-timeout` (300 s).
   - A success is relayed with the origin's status and body as they are, fields this server does
     not know included. A success whose body is not a JSON object is `503`
     `{"code": "origin_malformed_answer", "operationId"}`: the message may have been delivered, and
@@ -4273,8 +4294,8 @@ Responses:
   operation recorded. `stopReason` is the stable code to branch on; `stopDetail` is
   for the reader deciding what to do next, and its wording is not a contract.
 - `originQueued: true` (a direct session only) says the session's origin is still
-  delivering the prompt: it answers a relayed prompt within its answer budget (10 s,
-  under this server's 30 s wait), and past it answers `accepted: false`,
+  delivering the prompt: it answers a relayed prompt within its answer budget (10 s;
+  past this server's 5 s wait the answer arrives as `prompt_delivery`), and past it answers `accepted: false`,
   `stopReason: delivery_uncertain`, `deliveryState: pending` and the `operationId`
   while the delivery goes on. A retry with that `operationId` gets the settled outcome
   (delivered, or the refusal); a retry while it is still being delivered gets the same

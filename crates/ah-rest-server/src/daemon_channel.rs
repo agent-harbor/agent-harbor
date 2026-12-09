@@ -69,6 +69,24 @@ pub const DAEMON_PANEL_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// than running out of its own time first.
 pub const DAEMON_CLAIM_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// How long the server waits for a direct session's origin to answer a
+/// relayed prompt before it answers the caller `202 relayed` and goes on
+/// waiting in the background (`specs/REST-Service/API.md` § Send Prompt to
+/// Existing Session, "A direct session", approved 2026-12-09). A healthy
+/// origin answers in milliseconds; a busy one is not a `503`.
+pub const PROMPT_RELAY_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a request the server stopped waiting for is remembered: a reply
+/// within it is logged and counted as late (`daemon_channel_late_reply`), and
+/// a relayed prompt's answer within it is kept and published. Past it, the
+/// origin's journal still answers a retry.
+pub const LATE_REPLY_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// The most timed-out requests remembered for their late reply, and the most
+/// relayed prompts' answers kept, so a flood of unanswered requests cannot
+/// grow the hub without bound. The oldest go first.
+const LATE_ENTRIES_KEPT: usize = 4096;
+
 /// The answer timeout for one request. Panel reads get the short
 /// [`DAEMON_PANEL_ANSWER_TIMEOUT`]; logs and file content, whose bodies can be
 /// large, keep the full [`DAEMON_ANSWER_TIMEOUT`].
@@ -332,6 +350,33 @@ pub enum DaemonChannelRequest {
 }
 
 impl DaemonChannelRequest {
+    /// The request's kind, as its wire tag spells it: the `kind` label of
+    /// `ah_hub_daemon_channel_late_replies_total` and of the log lines.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Attach { .. } => "attach",
+            Self::AttachInput { .. } => "attachInput",
+            Self::AttachClose { .. } => "attachClose",
+            Self::Diff { .. } => "diff",
+            Self::Logs { .. } => "logs",
+            Self::Participants { .. } => "participants",
+            Self::FsSnapshots { .. } => "fsSnapshots",
+            Self::Files { .. } => "files",
+            Self::FileMetadata { .. } => "fileMetadata",
+            Self::FileContent { .. } => "fileContent",
+            Self::FileDiff { .. } => "fileDiff",
+            Self::SessionDeleted { .. } => "sessionDeleted",
+            Self::Prompt { .. } => "prompt",
+            Self::ManagerDecision { .. } => "managerDecision",
+            Self::GateDecision { .. } => "gateDecision",
+            Self::ViewerIntent { .. } => "viewerIntent",
+            Self::ClaimItem { .. } => "claimItem",
+            Self::ReleaseClaim { .. } => "releaseClaim",
+            Self::StandingDigest { .. } => "standingDigest",
+            Self::StopManager { .. } => "stopManager",
+        }
+    }
+
     /// The session a request is about; an attachment's input and close name
     /// only their attachment.
     fn session_id(&self) -> Option<&str> {
@@ -388,15 +433,53 @@ impl ChannelError {
 /// Log a relayed request the hub answers `503` (`daemon_channel_request_failed`,
 /// specs/Fleet-Observability.md § 3.3). The error's own text is not logged:
 /// a malformed answer quotes the daemon's bytes, and the reason names the case.
-fn log_request_failed(device_id: &str, session_id: &str, error: &ChannelError) {
+fn log_request_failed(device_id: &str, failed: &FailedRequest) {
+    let FailedRequest {
+        error,
+        session_id,
+        request_id,
+        kind,
+    } = failed;
     warn!(
         component = "daemon-channel",
         event = "daemon_channel_request_failed",
         origin_device_id = %device_id,
         session_id = %session_id,
+        request_id = %request_id,
+        kind = *kind,
         reason = error.log_reason(),
         "a request relayed to a local daemon failed; answering 503"
     );
+}
+
+/// Log and count a reply that came after the server stopped waiting for it
+/// (`daemon_channel_late_reply`, `ah_hub_daemon_channel_late_replies_total`):
+/// the evidence that an origin answers, only too slowly.
+fn log_late_reply(
+    device_id: &str,
+    request_id: &str,
+    facts: &RequestFacts,
+    status: u16,
+    operation_id: Option<&str>,
+) {
+    let late_ms = u64::try_from(facts.sent_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    info!(
+        component = "daemon-channel",
+        event = "daemon_channel_late_reply",
+        origin_device_id = %device_id,
+        request_id = %request_id,
+        session_id = %facts.session_id,
+        kind = facts.kind,
+        operation_id = operation_id.unwrap_or_default(),
+        status,
+        timed_out = true,
+        late_ms,
+        "a daemon answered a request after this server stopped waiting for it"
+    );
+    ah_hub_metrics::hub()
+        .daemon_channel_late_replies_total
+        .with(&[facts.kind])
+        .inc();
 }
 
 /// `(organization, device id)`.
@@ -412,11 +495,45 @@ pub struct AttachDelivery {
     pub done: oneshot::Sender<()>,
 }
 
+/// A request that failed, with what its log line names.
+struct FailedRequest {
+    error: ChannelError,
+    session_id: String,
+    request_id: String,
+    kind: &'static str,
+}
+
+/// What a JSON request is, kept with it so a late reply can be named.
+#[derive(Clone)]
+struct RequestFacts {
+    kind: &'static str,
+    session_id: String,
+    sent_at: tokio::time::Instant,
+    /// The stream it was sent on: when that stream drops, nothing can answer.
+    generation: u64,
+}
+
 enum Pending {
     /// A diff, logs or file request: one JSON answer.
     Json {
         origin: OriginKey,
+        facts: RequestFacts,
         reply: oneshot::Sender<DaemonDiffAnswer>,
+    },
+    /// A JSON request the server stopped waiting for: remembered for
+    /// [`LATE_REPLY_WINDOW`] so its reply is logged and counted as late.
+    Expired {
+        origin: OriginKey,
+        facts: RequestFacts,
+        expired_at: tokio::time::Instant,
+    },
+    /// A prompt answered `202 relayed`: its answer is still wanted, kept and
+    /// published when it comes.
+    Relayed {
+        origin: OriginKey,
+        facts: RequestFacts,
+        operation_id: String,
+        expired_at: tokio::time::Instant,
     },
     Attach {
         origin: OriginKey,
@@ -431,6 +548,8 @@ impl Pending {
     fn origin(&self) -> &OriginKey {
         match self {
             Pending::Json { origin, .. }
+            | Pending::Expired { origin, .. }
+            | Pending::Relayed { origin, .. }
             | Pending::Attach { origin, .. }
             | Pending::Attached { origin } => origin,
         }
@@ -452,6 +571,98 @@ pub const DAEMON_CHANNEL_QUEUE: usize = 256;
 struct Inner {
     streams: HashMap<OriginKey, Slot>,
     pending: HashMap<String, Pending>,
+    /// Ids of `Expired` and `Relayed` entries, oldest first, to bound them.
+    lingering: std::collections::VecDeque<String>,
+    /// Relayed prompts' answers: (org, session, operation) → answer, with
+    /// their insertion order to bound them.
+    relayed_answers: HashMap<(String, String, String), DaemonDiffAnswer>,
+    relayed_order: std::collections::VecDeque<(String, String, String)>,
+}
+
+impl Inner {
+    /// Remember `id` as lingering, dropping the oldest lingering entries past
+    /// the bound and any past [`LATE_REPLY_WINDOW`].
+    fn linger(&mut self, id: String, now: tokio::time::Instant) -> Vec<PublishedPromptDelivery> {
+        self.lingering.push_back(id);
+        let mut unanswered = Vec::new();
+        while let Some(oldest) = self.lingering.front().cloned() {
+            let expired_long_ago = match self.pending.get(&oldest) {
+                Some(Pending::Expired { expired_at, .. } | Pending::Relayed { expired_at, .. }) => {
+                    now.saturating_duration_since(*expired_at) > LATE_REPLY_WINDOW
+                }
+                // Answered meanwhile, or no longer lingering.
+                _ => true,
+            };
+            if !expired_long_ago && self.lingering.len() <= LATE_ENTRIES_KEPT {
+                break;
+            }
+            self.lingering.pop_front();
+            // Only a lingering entry is dropped here; an id answered
+            // meanwhile has none left.
+            match self.pending.remove(&oldest) {
+                Some(Pending::Relayed {
+                    origin,
+                    facts,
+                    operation_id,
+                    ..
+                }) => unanswered.push(PublishedPromptDelivery::unanswered(
+                    &origin,
+                    &facts,
+                    operation_id,
+                )),
+                Some(Pending::Expired { .. }) | None => {}
+                Some(other) => {
+                    self.pending.insert(oldest, other);
+                }
+            }
+        }
+        unanswered
+    }
+
+    fn keep_relayed_answer(&mut self, key: (String, String, String), answer: DaemonDiffAnswer) {
+        if self.relayed_answers.insert(key.clone(), answer).is_none() {
+            self.relayed_order.push_back(key);
+        }
+        while self.relayed_order.len() > LATE_ENTRIES_KEPT {
+            if let Some(oldest) = self.relayed_order.pop_front() {
+                self.relayed_answers.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// A [`ah_rest_api_contract::PromptDeliveryEvent`] with the organization it
+/// belongs to, as [`DaemonChannels::subscribe_prompt_deliveries`] hands it
+/// to the session event streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedPromptDelivery {
+    pub org_id: String,
+    pub delivery: ah_rest_api_contract::PromptDeliveryEvent,
+}
+
+impl PublishedPromptDelivery {
+    fn unanswered(origin: &OriginKey, facts: &RequestFacts, operation_id: String) -> Self {
+        Self {
+            org_id: origin.0.clone(),
+            delivery: ah_rest_api_contract::PromptDeliveryEvent {
+                session_id: facts.session_id.clone(),
+                operation_id,
+                status: 503,
+                answer: None,
+                code: Some("origin_no_answer".to_string()),
+            },
+        }
+    }
+}
+
+/// How a relayed prompt was answered within [`PROMPT_RELAY_WAIT`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptRelay {
+    /// The origin answered in time.
+    Answered(DaemonDiffAnswer),
+    /// The origin has not answered yet; its answer will be kept and
+    /// published ([`DaemonChannels::subscribe_prompt_deliveries`]).
+    Relayed,
 }
 
 /// This hub process's id, sent first on every reverse stream
@@ -464,10 +675,21 @@ pub fn hub_instance_id() -> &'static str {
 }
 
 /// The registry of live reverse streams and of the requests awaiting answers.
-#[derive(Default)]
 pub struct DaemonChannels {
     inner: Mutex<Inner>,
     next_generation: AtomicU64,
+    /// Relayed prompts' outcomes, for the sessions' event streams.
+    prompt_deliveries: tokio::sync::broadcast::Sender<PublishedPromptDelivery>,
+}
+
+impl Default for DaemonChannels {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            next_generation: AtomicU64::default(),
+            prompt_deliveries: tokio::sync::broadcast::channel(256).0,
+        }
+    }
 }
 
 impl std::fmt::Debug for DaemonChannels {
@@ -503,13 +725,49 @@ impl ChannelGuard {
 impl Drop for ChannelGuard {
     fn drop(&mut self) {
         if let Some(channels) = self.channels.upgrade() {
-            let mut inner = channels.lock();
-            if inner
-                .streams
-                .get(&self.origin)
-                .is_some_and(|slot| slot.generation == self.generation)
+            let mut unanswered = Vec::new();
             {
-                inner.streams.remove(&self.origin);
+                let mut inner = channels.lock();
+                if inner
+                    .streams
+                    .get(&self.origin)
+                    .is_some_and(|slot| slot.generation == self.generation)
+                {
+                    inner.streams.remove(&self.origin);
+                }
+                // Nothing sent on this stream can be answered any more: a
+                // waiting request is failed now (dropping its reply sender),
+                // and a relayed prompt is published as unanswered.
+                let sent_here: Vec<String> = inner
+                    .pending
+                    .iter()
+                    .filter(|(_, pending)| match pending {
+                        Pending::Json { origin, facts, .. }
+                        | Pending::Relayed { origin, facts, .. } => {
+                            *origin == self.origin && facts.generation == self.generation
+                        }
+                        _ => false,
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in sent_here {
+                    if let Some(Pending::Relayed {
+                        origin,
+                        facts,
+                        operation_id,
+                        ..
+                    }) = inner.pending.remove(&id)
+                    {
+                        unanswered.push(PublishedPromptDelivery::unanswered(
+                            &origin,
+                            &facts,
+                            operation_id,
+                        ));
+                    }
+                }
+            }
+            for delivery in unanswered {
+                let _ = channels.prompt_deliveries.send(delivery);
             }
         }
     }
@@ -579,13 +837,17 @@ impl DaemonChannels {
     }
 
     fn send_to(&self, origin: &OriginKey, request: DaemonChannelRequest) -> bool {
+        self.send_on(origin, request).is_some()
+    }
+
+    /// [`Self::send_to`], returning the generation of the stream it was sent
+    /// on.
+    fn send_on(&self, origin: &OriginKey, request: DaemonChannelRequest) -> Option<u64> {
         let mut inner = self.lock();
-        let Some(slot) = inner.streams.get(origin) else {
-            return false;
-        };
+        let slot = inner.streams.get(origin)?;
         match slot.tx.try_send(request) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Ok(()) => Some(slot.generation),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // The daemon is not reading its stream: drop it, which ends
                 // its SSE body; the daemon reconnects and is sent afresh.
@@ -599,7 +861,7 @@ impl DaemonChannels {
                     queue = DAEMON_CHANNEL_QUEUE,
                     "a daemon's reverse stream stopped reading; dropped it"
                 );
-                false
+                None
             }
         }
     }
@@ -710,6 +972,78 @@ impl DaemonChannels {
             sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
         })
         .await
+    }
+
+    /// Ask `device_id` to deliver `request` to `session_id`, and wait for its
+    /// answer at most [`PROMPT_RELAY_WAIT`]. Past that the prompt is
+    /// [`PromptRelay::Relayed`]: the origin's answer, whenever it comes within
+    /// [`LATE_REPLY_WINDOW`], is kept against `request.operation_id`
+    /// ([`Self::recorded_prompt_answer`]) and published
+    /// ([`Self::subscribe_prompt_deliveries`]); a stream that drops first is
+    /// published as `origin_no_answer`. The caller sets
+    /// `request.operation_id`; without one the prompt is waited for as
+    /// [`Self::request_prompt`] waits.
+    pub async fn request_prompt_relayed(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<PromptRelay, ChannelError> {
+        let Some(operation_id) = request.operation_id.clone() else {
+            return self
+                .request_prompt(org_id, device_id, session_id, request)
+                .await
+                .map(PromptRelay::Answered);
+        };
+        let outcome = self
+            .request_json_waiting(
+                org_id,
+                device_id,
+                |id| DaemonChannelRequest::Prompt {
+                    id,
+                    session_id: session_id.to_string(),
+                    request,
+                    sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
+                },
+                Some((PROMPT_RELAY_WAIT, operation_id)),
+            )
+            .await;
+        match outcome {
+            Ok(Some(answer)) => Ok(PromptRelay::Answered(answer)),
+            Ok(None) => Ok(PromptRelay::Relayed),
+            Err(failed) => {
+                log_request_failed(device_id, &failed);
+                Err(failed.error)
+            }
+        }
+    }
+
+    /// The answer the origin gave a relayed prompt after its caller was
+    /// answered `202 relayed`, if it has come: what a retry with the same
+    /// operation id is answered.
+    pub fn recorded_prompt_answer(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        operation_id: &str,
+    ) -> Option<DaemonDiffAnswer> {
+        self.lock()
+            .relayed_answers
+            .get(&(
+                org_id.to_string(),
+                session_id.to_string(),
+                operation_id.to_string(),
+            ))
+            .cloned()
+    }
+
+    /// Relayed prompts' outcomes as they come, for the sessions' event
+    /// streams (`prompt_delivery`).
+    pub fn subscribe_prompt_deliveries(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<PublishedPromptDelivery> {
+        self.prompt_deliveries.subscribe()
     }
 
     /// Relay a person's gate decision to the session's daemon
@@ -963,11 +1297,12 @@ impl DaemonChannels {
         device_id: &str,
         build: impl FnOnce(String) -> DaemonChannelRequest,
     ) -> Result<DaemonDiffAnswer, ChannelError> {
-        self.request_json_unlogged(org_id, device_id, build)
+        self.request_json_waiting(org_id, device_id, build, None)
             .await
-            .map_err(|(error, session_id)| {
-                log_request_failed(device_id, &session_id, &error);
-                error
+            .map(|answer| answer.expect("a request without a relay window waits for its answer"))
+            .map_err(|failed| {
+                log_request_failed(device_id, &failed);
+                failed.error
             })
     }
 
@@ -979,29 +1314,118 @@ impl DaemonChannels {
         device_id: &str,
         build: impl FnOnce(String) -> DaemonChannelRequest,
     ) -> Result<DaemonDiffAnswer, (ChannelError, String)> {
+        self.request_json_waiting(org_id, device_id, build, None)
+            .await
+            .map(|answer| answer.expect("a request without a relay window waits for its answer"))
+            .map_err(|failed| (failed.error, failed.session_id))
+    }
+
+    /// Send a JSON request and wait for its answer. With `relay`, wait at most
+    /// its duration and then, rather than failing, leave the request
+    /// [`Pending::Relayed`] under its operation id and return `Ok(None)`.
+    /// Without, wait the request's own timeout and fail with `NoAnswer`,
+    /// leaving it [`Pending::Expired`] so a late reply is recognised.
+    async fn request_json_waiting(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        build: impl FnOnce(String) -> DaemonChannelRequest,
+        relay: Option<(Duration, String)>,
+    ) -> Result<Option<DaemonDiffAnswer>, FailedRequest> {
         let origin = (org_id.to_string(), device_id.to_string());
         let id = Self::new_request_id();
-        let (reply, answer) = oneshot::channel();
+        let request = build(id.clone());
+        let kind = request.kind();
+        let wait = relay.as_ref().map_or_else(|| answer_timeout(&request), |(wait, _)| *wait);
+        let session_id = request.session_id().unwrap_or("not reported").to_string();
+        let failed = |error| FailedRequest {
+            error,
+            session_id: session_id.clone(),
+            request_id: id.clone(),
+            kind,
+        };
+        let (reply, mut answer) = oneshot::channel();
+        // Registered before it is sent, so an answer that beats the send's
+        // return finds it; the generation is set once the send says which
+        // stream carried it.
+        let mut facts = RequestFacts {
+            kind,
+            session_id: session_id.clone(),
+            sent_at: tokio::time::Instant::now(),
+            generation: 0,
+        };
         self.lock().pending.insert(
             id.clone(),
             Pending::Json {
                 origin: origin.clone(),
+                facts: facts.clone(),
                 reply,
             },
         );
-        let request = build(id.clone());
-        let timeout = answer_timeout(&request);
-        let session_id = request.session_id().unwrap_or("not reported").to_string();
-        let sent = self.send_to(&origin, request);
-        if !sent {
+        let Some(generation) = self.send_on(&origin, request) else {
             self.lock().pending.remove(&id);
-            return Err((ChannelError::OriginUnreachable, session_id));
+            return Err(failed(ChannelError::OriginUnreachable));
+        };
+        facts.generation = generation;
+        {
+            let mut inner = self.lock();
+            if let Some(Pending::Json { facts: kept, .. }) = inner.pending.get_mut(&id) {
+                kept.generation = generation;
+            }
+            // The stream may have dropped between the send and now.
+            let stream_gone =
+                inner.streams.get(&origin).is_none_or(|slot| slot.generation != generation);
+            if stream_gone && matches!(inner.pending.get(&id), Some(Pending::Json { .. })) {
+                inner.pending.remove(&id);
+            }
         }
-        let outcome = tokio::time::timeout(timeout, answer).await;
-        self.lock().pending.remove(&id);
-        match outcome {
-            Ok(Ok(answer)) => Ok(answer),
-            _ => Err((ChannelError::NoAnswer, session_id)),
+        match tokio::time::timeout(wait, &mut answer).await {
+            Ok(Ok(answer)) => return Ok(Some(answer)),
+            // The stream dropped: nothing can answer.
+            Ok(Err(_)) => return Err(failed(ChannelError::NoAnswer)),
+            Err(_) => {}
+        }
+        let now = tokio::time::Instant::now();
+        let mut inner = self.lock();
+        match inner.pending.remove(&id) {
+            Some(Pending::Json { origin, facts, .. }) => {
+                let lingering = match relay {
+                    Some((_, operation_id)) => Pending::Relayed {
+                        origin,
+                        facts,
+                        operation_id,
+                        expired_at: now,
+                    },
+                    None => Pending::Expired {
+                        origin,
+                        facts,
+                        expired_at: now,
+                    },
+                };
+                let relayed = matches!(lingering, Pending::Relayed { .. });
+                inner.pending.insert(id.clone(), lingering);
+                let unanswered = inner.linger(id.clone(), now);
+                drop(inner);
+                for delivery in unanswered {
+                    let _ = self.prompt_deliveries.send(delivery);
+                }
+                if relayed {
+                    Ok(None)
+                } else {
+                    Err(failed(ChannelError::NoAnswer))
+                }
+            }
+            other => {
+                // Answered (or failed) as the wait ran out.
+                if let Some(other) = other {
+                    inner.pending.insert(id.clone(), other);
+                }
+                drop(inner);
+                match answer.try_recv() {
+                    Ok(answer) => Ok(Some(answer)),
+                    Err(_) => Err(failed(ChannelError::NoAnswer)),
+                }
+            }
         }
     }
 
@@ -1017,7 +1441,16 @@ impl DaemonChannels {
     ) -> Result<DirectAttachment, AttachRefusal> {
         let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach).await;
         if let Err(AttachRefusal::Channel(error)) = &outcome {
-            log_request_failed(device_id, session_id, error);
+            log_request_failed(
+                device_id,
+                &FailedRequest {
+                    error: error.clone(),
+                    session_id: session_id.to_string(),
+                    // The attach names its request inside the exchange.
+                    request_id: "not reported".to_string(),
+                    kind: "attach",
+                },
+            );
         }
         outcome
     }
@@ -1091,13 +1524,50 @@ impl DaemonChannels {
     ) -> bool {
         let origin = (org_id.to_string(), device_id.to_string());
         let mut inner = self.lock();
-        if !inner.pending.get(id).is_some_and(|pending| {
-            pending.origin() == &origin && matches!(pending, Pending::Json { .. })
-        }) {
+        let ours = inner.pending.get(id).is_some_and(|pending| {
+            pending.origin() == &origin
+                && matches!(
+                    pending,
+                    Pending::Json { .. } | Pending::Expired { .. } | Pending::Relayed { .. }
+                )
+        });
+        if !ours {
             return false;
         }
         match inner.pending.remove(id) {
             Some(Pending::Json { reply, .. }) => reply.send(answer).is_ok(),
+            Some(Pending::Expired { facts, .. }) => {
+                drop(inner);
+                log_late_reply(device_id, id, &facts, answer.status, None);
+                false
+            }
+            Some(Pending::Relayed {
+                facts,
+                operation_id,
+                ..
+            }) => {
+                inner.keep_relayed_answer(
+                    (
+                        org_id.to_string(),
+                        facts.session_id.clone(),
+                        operation_id.clone(),
+                    ),
+                    answer.clone(),
+                );
+                drop(inner);
+                log_late_reply(device_id, id, &facts, answer.status, Some(&operation_id));
+                let _ = self.prompt_deliveries.send(PublishedPromptDelivery {
+                    org_id: org_id.to_string(),
+                    delivery: ah_rest_api_contract::PromptDeliveryEvent {
+                        session_id: facts.session_id,
+                        operation_id,
+                        status: answer.status,
+                        answer: Some(answer.body),
+                        code: None,
+                    },
+                });
+                true
+            }
             _ => false,
         }
     }
@@ -1888,6 +2358,271 @@ mod tests {
         ] {
             assert!(failed[0].contains(field), "{field} missing: {}", failed[0]);
         }
+    }
+
+    /// `ah_hub_daemon_channel_late_replies_total{kind}`, read from the hub's
+    /// registry: process-wide, so tests compare before and after.
+    fn late_replies(kind: &str) -> u64 {
+        ah_hub_metrics::hub()
+            .daemon_channel_late_replies_total
+            .get(&[kind])
+            .map_or(0, |counter| counter.get())
+    }
+
+    /// The request the origin was sent, with its id.
+    async fn next_request(opened: &mut OpenedChannel) -> DaemonChannelRequest {
+        tokio::time::timeout(Duration::from_secs(10), opened.requests.recv())
+            .await
+            .expect("the hub asks the origin")
+            .expect("the stream stays open")
+    }
+
+    /// hub-perf-ingest's issue (2026-12-08): an origin's answer that came
+    /// after the hub stopped waiting vanished. It is now logged at INFO as
+    /// `daemon_channel_late_reply`, with the request id, the origin device,
+    /// the request's kind and session, the answer's status and how late it
+    /// was, and counted by kind; the give-up line names the request id too.
+    /// Real time: about 5 s, the panel read's wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reply_after_the_give_up_is_logged_and_counted() {
+        let log = TestLog::new("late-reply");
+        let channels = Arc::new(DaemonChannels::default());
+        let mut opened = channels.open("org", "device-a");
+        let before = late_replies("files");
+        let asking = {
+            let channels = Arc::clone(&channels);
+            tokio::spawn(async move {
+                channels
+                    .request_files(
+                        "org",
+                        "device-a",
+                        "sess-1",
+                        &ListSessionFilesQuery::default(),
+                    )
+                    .await
+            })
+        };
+        let DaemonChannelRequest::Files { id, .. } = next_request(&mut opened).await else {
+            panic!("expected the files request");
+        };
+        assert_eq!(asking.await.unwrap(), Err(ChannelError::NoAnswer));
+        let gave_up = log.lines("WARN", "daemon_channel_request_failed");
+        assert_eq!(gave_up.len(), 1, "{gave_up:#?}");
+        assert!(
+            gave_up[0].contains(&format!("request_id={id}")),
+            "{}",
+            gave_up[0]
+        );
+
+        // The origin answers anyway.
+        let used = channels.answer_json(
+            "org",
+            "device-a",
+            &id,
+            DaemonDiffAnswer {
+                status: 200,
+                body: serde_json::json!({}),
+            },
+        );
+        assert!(!used, "nobody waits for it any more");
+        assert_eq!(late_replies("files"), before + 1);
+        let late = log.lines("INFO", "daemon_channel_late_reply");
+        assert_eq!(late.len(), 1, "{late:#?}");
+        for field in [
+            format!("request_id={id}"),
+            "origin_device_id=device-a".to_string(),
+            "session_id=sess-1".to_string(),
+            "kind=\"files\"".to_string(),
+            "status=200".to_string(),
+            "late_ms=".to_string(),
+        ] {
+            assert!(late[0].contains(&field), "{field} missing: {}", late[0]);
+        }
+
+        // Another origin cannot pass off an answer as this one's late reply.
+        assert!(!channels.answer_json(
+            "org",
+            "device-b",
+            &id,
+            DaemonDiffAnswer {
+                status: 200,
+                body: serde_json::json!({}),
+            },
+        ));
+        assert_eq!(late_replies("files"), before + 1);
+    }
+
+    /// A request whose origin's stream drops is answered at once, not when
+    /// its wait runs out: nothing can answer it any more.
+    #[tokio::test]
+    async fn a_dropped_stream_fails_the_requests_it_was_sent() {
+        let channels = Arc::new(DaemonChannels::default());
+        let mut opened = channels.open("org", "dev");
+        let started = tokio::time::Instant::now();
+        let asking = {
+            let channels = Arc::clone(&channels);
+            tokio::spawn(async move {
+                channels
+                    .request_logs(
+                        "org",
+                        "dev",
+                        "s",
+                        &LogQuery {
+                            tail: None,
+                            level: None,
+                            since: None,
+                        },
+                    )
+                    .await
+            })
+        };
+        let _request = next_request(&mut opened).await;
+        drop(opened);
+        assert_eq!(asking.await.unwrap(), Err(ChannelError::NoAnswer));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited {:?} for a stream that was gone",
+            started.elapsed()
+        );
+    }
+
+    fn prompt_request(operation_id: &str) -> SessionPromptRequest {
+        SessionPromptRequest {
+            prompt: "hello".to_string(),
+            from: None,
+            operation_id: Some(operation_id.to_string()),
+        }
+    }
+
+    /// The async prompt route (API.md § Send Prompt, "A direct session",
+    /// approved 2026-12-09): a prompt its origin has not answered within
+    /// [`PROMPT_RELAY_WAIT`] is relayed; the origin's answer, whenever it
+    /// comes, is kept against the operation and published as a
+    /// `prompt_delivery`, and counted as a late reply. Real time: about 5 s.
+    #[tokio::test]
+    async fn an_unanswered_prompt_is_relayed_and_its_late_answer_kept_and_published() {
+        let channels = Arc::new(DaemonChannels::default());
+        let mut opened = channels.open("org", "dev");
+        let mut deliveries = channels.subscribe_prompt_deliveries();
+        let before = late_replies("prompt");
+        let started = tokio::time::Instant::now();
+        let asking = {
+            let channels = Arc::clone(&channels);
+            tokio::spawn(async move {
+                channels
+                    .request_prompt_relayed("org", "dev", "sess-1", prompt_request("op-1"))
+                    .await
+            })
+        };
+        let DaemonChannelRequest::Prompt { id, .. } = next_request(&mut opened).await else {
+            panic!("expected the prompt request");
+        };
+        let outcome = asking.await.unwrap();
+        assert_eq!(outcome, Ok(PromptRelay::Relayed));
+        let waited = started.elapsed();
+        assert!(
+            waited >= PROMPT_RELAY_WAIT && waited < PROMPT_RELAY_WAIT + Duration::from_secs(3),
+            "relayed after {waited:?}"
+        );
+        assert_eq!(
+            channels.recorded_prompt_answer("org", "sess-1", "op-1"),
+            None
+        );
+
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"sessionId": "sess-1", "accepted": true, "operationId": "op-1"}),
+        };
+        assert!(
+            channels.answer_json("org", "dev", &id, answer.clone()),
+            "a relayed prompt's late answer is used"
+        );
+        assert_eq!(late_replies("prompt"), before + 1);
+        assert_eq!(
+            channels.recorded_prompt_answer("org", "sess-1", "op-1"),
+            Some(answer.clone())
+        );
+        assert_eq!(
+            channels.recorded_prompt_answer("other-org", "sess-1", "op-1"),
+            None,
+            "kept per organization"
+        );
+        let published = tokio::time::timeout(Duration::from_secs(2), deliveries.recv())
+            .await
+            .expect("published")
+            .expect("a delivery");
+        assert_eq!(published.org_id, "org");
+        assert_eq!(published.delivery.session_id, "sess-1");
+        assert_eq!(published.delivery.operation_id, "op-1");
+        assert_eq!(published.delivery.status, 200);
+        assert_eq!(published.delivery.answer, Some(answer.body));
+        assert_eq!(published.delivery.code, None);
+    }
+
+    /// A prompt answered within the window is answered, as before; one whose
+    /// stream drops within it is `NoAnswer` at once; one whose stream drops
+    /// after it was relayed is published as `origin_no_answer`, so a client
+    /// following the session learns it will hear nothing more.
+    #[tokio::test]
+    async fn a_relayed_prompt_whose_stream_drops_is_published_as_unanswered() {
+        let channels = Arc::new(DaemonChannels::default());
+
+        // Answered in time.
+        let mut opened = channels.open("org", "dev");
+        let asking = {
+            let channels = Arc::clone(&channels);
+            tokio::spawn(async move {
+                channels
+                    .request_prompt_relayed("org", "dev", "s", prompt_request("op-fast"))
+                    .await
+            })
+        };
+        let DaemonChannelRequest::Prompt { id, .. } = next_request(&mut opened).await else {
+            panic!("expected the prompt request");
+        };
+        let answer = DaemonDiffAnswer {
+            status: 200,
+            body: serde_json::json!({"accepted": true}),
+        };
+        assert!(channels.answer_json("org", "dev", &id, answer.clone()));
+        assert_eq!(asking.await.unwrap(), Ok(PromptRelay::Answered(answer)));
+
+        // Dropped within the window.
+        let started = tokio::time::Instant::now();
+        let asking = {
+            let channels = Arc::clone(&channels);
+            tokio::spawn(async move {
+                channels
+                    .request_prompt_relayed("org", "dev", "s", prompt_request("op-dropped"))
+                    .await
+            })
+        };
+        let _ = next_request(&mut opened).await;
+        drop(opened);
+        assert_eq!(asking.await.unwrap(), Err(ChannelError::NoAnswer));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // Dropped after the relay.
+        let mut opened = channels.open("org", "dev");
+        let mut deliveries = channels.subscribe_prompt_deliveries();
+        let asking = {
+            let channels = Arc::clone(&channels);
+            tokio::spawn(async move {
+                channels
+                    .request_prompt_relayed("org", "dev", "s", prompt_request("op-relayed"))
+                    .await
+            })
+        };
+        let _ = next_request(&mut opened).await;
+        assert_eq!(asking.await.unwrap(), Ok(PromptRelay::Relayed));
+        drop(opened);
+        let published = tokio::time::timeout(Duration::from_secs(2), deliveries.recv())
+            .await
+            .expect("published")
+            .expect("a delivery");
+        assert_eq!(published.delivery.operation_id, "op-relayed");
+        assert_eq!(published.delivery.code.as_deref(), Some("origin_no_answer"));
+        assert_eq!(published.delivery.answer, None);
     }
 }
 

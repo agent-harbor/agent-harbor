@@ -11950,6 +11950,7 @@ fn session_prompt_delivery_response(
     SessionPromptResponse {
         session_id,
         accepted,
+        relayed: false,
         operation_id: Some(operation_id),
         delivery_state: Some(state.as_str().to_string()),
         // How far an accepted message got into the agent; nothing for one
@@ -12165,17 +12166,48 @@ async fn relay_direct_session_prompt(
         .operation_id
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
         .clone();
-    let answer = state
-        .daemon_channels
-        .request_prompt(
-            tenant_ctx.org_id().as_str(),
-            origin_device_id,
-            session_id,
-            payload,
-        )
-        .await;
+    // A retry of a prompt the hub answered `202 relayed` for, whose origin
+    // has answered since: answered with that, without asking again.
+    let recorded = state.daemon_channels.recorded_prompt_answer(
+        tenant_ctx.org_id().as_str(),
+        session_id,
+        &operation_id,
+    );
+    let answer = match recorded {
+        Some(answer) => Ok(crate::daemon_channel::PromptRelay::Answered(answer)),
+        None => {
+            state
+                .daemon_channels
+                .request_prompt_relayed(
+                    tenant_ctx.org_id().as_str(),
+                    origin_device_id,
+                    session_id,
+                    payload,
+                )
+                .await
+        }
+    };
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(crate::daemon_channel::PromptRelay::Answered(answer)) => answer,
+        Ok(crate::daemon_channel::PromptRelay::Relayed) => {
+            // Handed to the origin, which has not answered within the short
+            // wait: neither a commit nor a refusal. Its answer arrives on the
+            // session's event stream (`prompt_delivery`) and answers a retry.
+            count_direct_prompt_relay("relayed");
+            // Exactly the approved shape: no `accepted` (nothing is
+            // committed, and a client that predates `relayed` must not read
+            // `accepted: false` as a refusal) and no `promptStatus`.
+            return (
+                axum::http::StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "sessionId": session_id,
+                    "operationId": operation_id,
+                    "relayed": true,
+                    "deliveryState": "relayed",
+                })),
+            )
+                .into_response();
+        }
         Err(error) => {
             count_direct_prompt_relay("error");
             return (
@@ -12276,6 +12308,7 @@ async fn deliver_admitted_prompt(
         return Ok(Json(SessionPromptResponse {
             session_id,
             accepted: false,
+            relayed: false,
             operation_id: None,
             delivery_state: None,
             prompt_status: None,
@@ -12297,6 +12330,7 @@ async fn deliver_admitted_prompt(
             return Ok(Json(SessionPromptResponse {
                 session_id,
                 accepted: false,
+                relayed: false,
                 operation_id: None,
                 delivery_state: None,
                 prompt_status: None,
@@ -15059,6 +15093,7 @@ pub(crate) async fn build_session_event_sse(
     // serve this follower.
     if let Some(topic) = state.session_store.follower_topic(session_id).await {
         let warmth = super::topic_event_stream::topic_warmth(&topic);
+        let deliveries = prompt_delivery_sse_stream(state, session_id);
         let state = state.clone();
         let session_id = session_id.to_string();
         let timeline: LazyTimeline = Box::pin(async move {
@@ -15093,7 +15128,10 @@ pub(crate) async fn build_session_event_sse(
         });
         return Ok(sse_with_keep_alive(merge_lazy_timeline(
             timeline,
-            Box::pin(stream::select(warmth, usage)),
+            Box::pin(stream::select(
+                Box::pin(stream::select(warmth, deliveries)) as SessionSseStream,
+                usage,
+            )),
         )));
     }
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
@@ -15106,7 +15144,10 @@ pub(crate) async fn build_session_event_sse(
     // SSE event type (module `crate::cache_warmth`).
     let side: SessionSseStream = if live_receiver.is_some() {
         Box::pin(stream::select(
-            cache_warmth_sse_stream(state, session_id),
+            Box::pin(stream::select(
+                cache_warmth_sse_stream(state, session_id),
+                prompt_delivery_sse_stream(state, session_id),
+            )) as SessionSseStream,
             usage,
         ))
     } else {
@@ -15359,6 +15400,34 @@ fn cache_warmth_sse_stream(state: &AppState, session_id: &str) -> SessionSseStre
             },
             // Another session's, or a lagged receiver's gap: the next read
             // of the session has the estimate.
+            Ok(_) | Err(_) => None,
+        };
+        async move { frame }
+    }))
+}
+
+/// The session's relayed prompts' outcomes, as their own SSE event type
+/// ([`ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT`]): what a direct
+/// session's machine answered for a prompt this server answered `202
+/// relayed` for. Like `cache_warmth` they carry no id and are never
+/// replayed: a client that missed one retries the prompt under the same
+/// operation id and is answered with the recorded answer.
+pub(crate) fn prompt_delivery_sse_stream(state: &AppState, session_id: &str) -> SessionSseStream {
+    let session_id = session_id.to_string();
+    let deliveries = BroadcastStream::new(state.daemon_channels.subscribe_prompt_deliveries());
+    Box::pin(deliveries.filter_map(move |published| {
+        let frame = match published {
+            Ok(published) if published.delivery.session_id == session_id => {
+                match serde_json::to_string(&published.delivery) {
+                    Ok(payload) => Some(Ok(Event::default()
+                        .event(ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT)
+                        .data(payload))),
+                    Err(error) => {
+                        tracing::warn!(%error, "SSE: could not encode a prompt_delivery");
+                        None
+                    }
+                }
+            }
             Ok(_) | Err(_) => None,
         };
         async move { frame }
