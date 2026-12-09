@@ -3858,8 +3858,9 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced)):
     text is drawn only in `--text-primary` on `--surface-*`, and status only with an icon and a
     word. A theme whose primary text is below 7:1 on its surface is replaced, in this mode, by
-    the matching high-contrast theme. The theme test checks 7:1 for each theme's large-screen
-    pair;
+    its base theme (Neon Cyan or Figma Clean, both above 17:1), since the WebUI has no
+    high-contrast themes. The theme test checks 7:1 for each theme's large-screen pair, and
+    that each theme under it, and only such a theme, is listed as substituted (none is today);
   - no text over images, and no meaning carried by colour alone.
 - **Layout:**
   - one column of at most 40 characters per line;

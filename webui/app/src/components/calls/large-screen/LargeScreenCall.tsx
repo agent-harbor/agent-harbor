@@ -13,13 +13,24 @@
  * label it names ("Audio on Phone"); it has no audio of its own.
  *
  * Layout: one column of at most 40 characters per line, nothing within 5 %
- * of the screen's edges (which a TV may crop).
+ * of the screen's edges (which a TV may crop). A ring is a banner at the top
+ * of that column, in its flow, so it pushes the call down rather than cover
+ * its title, state or microphone line.
+ *
+ * The section marks its subtree as large-screen mode (`data-display="large"`),
+ * which makes the focus ring 6 px (WCALL-AREQ10), and shows the theme's
+ * large-screen substitute when it has one (`large-screen-theme.ts`). Text is
+ * drawn only in `--text-primary` on `--surface-page`
+ * (`__tests__/large-screen-tokens.test.ts`).
  */
 
 import { For, Show, type JSX } from 'solid-js';
 
+import { themeInfo, type ThemeId } from '@agent-harbor/webui-shared/lib/themes';
+
 import { callStateLabel, type CallVM } from '~/lib/voice/calls/call';
 import { MICROPHONE_LABEL, type CallMicrophoneState } from '../CallPanel';
+import { largeScreenTheme } from '~/lib/voice/calls/large-screen-theme';
 import { LargeVerdictCard } from './LargeVerdictCard';
 
 export interface LargeScreenCallProps {
@@ -32,17 +43,37 @@ export interface LargeScreenCallProps {
   audioOn?: string | undefined;
   /** Whether motion is on; default: the `ui.motion` setting. */
   motion?: boolean | undefined;
+  /** A ring while the call shows: a `LargeRingBanner`, at the top of the column. */
+  ring?: JSX.Element | undefined;
+  /** The theme in effect; default: the root element's `data-theme`. */
+  theme?: string | undefined;
+  /** The large-screen substitutes; default: LARGE_SCREEN_THEME_SUBSTITUTES. */
+  substitutes?: Readonly<Partial<Record<string, ThemeId>>> | undefined;
+}
+
+/** The theme the root element shows (`applyTheme` marks it). */
+function rootTheme(): string | undefined {
+  return globalThis.document?.documentElement.getAttribute('data-theme') ?? undefined;
 }
 
 export function LargeScreenCall(props: LargeScreenCallProps): JSX.Element {
   const lastTwo = () => props.vm.transcript().slice(-2);
   const ended = () => props.vm.endedReason() !== undefined;
+  const substitute = () => largeScreenTheme(props.theme ?? rootTheme(), props.substitutes);
   return (
     <section
       class="flex min-h-screen flex-col items-center gap-[2vw] bg-surface-page px-[5vw] py-[5vh] text-[1.667vw] text-primary"
+      classList={{ light: substitute() !== undefined && themeInfo(substitute()!).base === 'light' }}
       aria-label={`Call: ${props.vm.title}`}
+      data-display="large"
+      data-theme={substitute()}
       data-testid="large-call"
     >
+      <Show when={props.ring}>
+        <div class="w-full max-w-[40ch]" data-testid="large-call-ring">
+          {props.ring}
+        </div>
+      </Show>
       <header class="w-full max-w-[40ch] space-y-[0.6vw]">
         <h1 class="text-[2.2vw] font-bold leading-tight">{props.vm.title}</h1>
         <Show when={props.item}>
@@ -55,7 +86,7 @@ export function LargeScreenCall(props: LargeScreenCallProps): JSX.Element {
         <p data-testid="large-call-state" aria-live="polite">
           {callStateLabel(props.vm.state())}
         </p>
-        <p class="text-secondary" data-testid="large-call-microphone">
+        <p data-testid="large-call-microphone">
           {MICROPHONE_LABEL[props.microphone]}
           {props.audioOn ? ` · Audio on ${props.audioOn}` : ''}
         </p>
@@ -66,7 +97,7 @@ export function LargeScreenCall(props: LargeScreenCallProps): JSX.Element {
           <For each={lastTwo()}>
             {line => (
               <li data-testid="large-call-turn" data-role={line.role}>
-                <span class="block text-[1.2vw] font-semibold uppercase tracking-wide text-secondary">
+                <span class="block font-semibold uppercase tracking-wide">
                   {line.role === 'user' ? 'You' : 'Harbor'}
                 </span>
                 {line.text}
