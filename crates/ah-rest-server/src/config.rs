@@ -2680,6 +2680,15 @@ pub struct RateLimitConfig {
 
     /// Burst size
     pub burst_size: u64,
+
+    /// Messages one session may send as itself per minute
+    /// (`specs/REST-Service/API.md` § Send Prompt, "A session as the
+    /// sender"); TOML `rate_limit.session_messages_per_minute`.
+    pub session_messages_per_minute: u32,
+
+    /// Messages from sessions one target session takes per minute; TOML
+    /// `rate_limit.session_messages_per_target_per_minute`.
+    pub session_messages_per_target_per_minute: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -2687,6 +2696,9 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 60,
             burst_size: 10,
+            session_messages_per_minute: crate::session_sender::DEFAULT_MESSAGES_PER_MINUTE,
+            session_messages_per_target_per_minute:
+                crate::session_sender::DEFAULT_MESSAGES_PER_TARGET_PER_MINUTE,
         }
     }
 }
@@ -3275,6 +3287,12 @@ pub struct TomlRateLimitConfig {
 
     /// Burst size
     pub burst_size: Option<u64>,
+
+    /// [`RateLimitConfig::session_messages_per_minute`].
+    pub session_messages_per_minute: Option<u32>,
+
+    /// [`RateLimitConfig::session_messages_per_target_per_minute`].
+    pub session_messages_per_target_per_minute: Option<u32>,
 }
 
 /// Platform section of TOML config
@@ -3762,6 +3780,14 @@ impl ServerConfig {
 
         if let Some(burst) = toml.rate_limit.burst_size {
             config.rate_limit.burst_size = burst;
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_minute {
+            config.rate_limit.session_messages_per_minute = bound.max(1);
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_target_per_minute {
+            config.rate_limit.session_messages_per_target_per_minute = bound.max(1);
         }
 
         // Merge platform config

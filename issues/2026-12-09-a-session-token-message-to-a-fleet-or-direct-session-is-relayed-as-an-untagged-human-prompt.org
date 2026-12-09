@@ -1,0 +1,59 @@
+#+TITLE: A session-token message to a fleet or direct session is relayed as an untagged human prompt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: a code review of agent-harbor =agents= @ 49490328b434 (M17 part 1, cab0f2088520 "feat(anc): a session sends a prompt as itself; agent messages are tagged"); nothing was run
+  :area: =crates/ah-rest-server/src/handlers/sessions.rs= (=prompt_session=, =relay_direct_session_prompt=), =specs/Agent-Notification-Channel.md= ANC-AREQ7
+  :END:
+
+* Observed
+
+  =prompt_session= resolves the sending session from its =AhSessionToken=
+  (=session_sender_of=) and then takes two early exits before it uses that
+  sender:
+  - a target this server does not hold is relayed to the fleet
+    (=fleet_session_of= → =upstream.prompt_session(&entry.server,
+    &entry.session_id, &payload)=);
+  - a direct session is relayed to its origin device
+    (=relay_direct_session_prompt(…, payload)=).
+
+  Both forward only the payload. Its =from= is empty, because a body =from=
+  beside the token is refused. The rate bounds (=session_sender::admit=)
+  are checked only after both exits.
+
+  Scenario: an agent inside session A runs =ah session prompt B "…"=, and B
+  is a session of the fleet or a direct session. The CLI sends to A's own
+  daemon with A's token. It does not add the client tag, which it adds only
+  when it sends to a server other than that daemon. The daemon relays the
+  prompt without a sender, so B receives it as an untagged turn from the
+  operator. The bounds never count it.
+
+* Expected
+
+  ANC-AREQ7, "The fallback mimics the fleet tooling":
+  - an agent's message typed as a turn opens with a tag, "so the turn is
+    never mistaken for the operator's own";
+  - a message from an agent the server cannot authenticate as a session
+    elsewhere carries the client's claim tag,
+    =[agent message from <session name> (<host>), as the sending client says; not typed by the operator]=;
+  - "A human's prompt carries no tag", and only a human's prompt.
+
+  REST-Service/API.md § Send Prompt to Existing Session, "A session as the
+  sender": the per-sender and per-target bounds apply to every message
+  sent with a session token.
+
+  Proposed: before either relay, the daemon applies the bounds and opens the
+  text with the claim tag, built from its own record of the sender. The
+  remote server cannot authenticate the sender, so the claim is the true
+  description there. Or it refuses the relay with an error naming
+  =ah session prompt= against the target's server. Either way, a test sends
+  with a session token to a fleet target and to a direct target and asserts
+  the tag and the bounds.
+
+* Evidence
+
+  - =git show cab0f2088520 -- crates/ah-rest-server/src/handlers/sessions.rs=,
+    and =prompt_session= at =origin/agents= on 2026-12-09.
+  - Owner: ra-cli-start (M17's executor). The fix fits in M17 part 2.

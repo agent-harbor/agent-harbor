@@ -14,7 +14,8 @@
 //!
 //! - `test_cross_agent_message_delivers_to_task_peer` — a `CrossAgentRequest`
 //!   to a peer session in the same task DAG resolves via the task-DAG source and
-//!   delivers into that session, attributed `[from: … (agent)]`.
+//!   delivers into that session, tagged `[agent message from … via Agent Harbor, not typed by
+//!   the operator]` (ANC-AREQ7).
 //! - `test_cross_agent_capability_resolves_executor` — a `by_capability` request
 //!   resolves an advertising executor to its **running session** (bug-fix 3).
 //! - `test_cross_agent_message_to_human_parks_and_resumes` — a message to a
@@ -367,7 +368,10 @@ async fn test_cross_agent_message_delivers_to_task_peer() {
     );
     let injected = controller.injected_for(&peer);
     assert!(
-        injected.iter().any(|m| m.contains("(agent)") && m.contains("please rebase")),
+        injected.iter().any(|m| m.starts_with(
+            "[agent message from Implementation Agent (host not reported) via Agent Harbor, not \
+             typed by the operator]"
+        ) && m.contains("please rebase")),
         "the delivered message is attributed as a peer agent; got {injected:?}"
     );
     assert!(
