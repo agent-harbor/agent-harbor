@@ -10,10 +10,12 @@
 
 * Observed
 
-  A Claude Code session ran a watch loop in its Monitor tool:
-  =for i in …; do ssh host 'grep … log'; sleep 30; done=. The loop spends
-  nearly all its time in =sleep=. After 5 minutes the stall detector
-  published:
+  The process was the session's own Agent Harbor event monitor: =bash -c=
+  running =ah agent monitor --session=… --database=…= (pid 23839, its child
+  23853), which Agent Harbor starts for the session and which waits for
+  events by checking its database. (This issue first named a watch loop of
+  the session's own as the process; the process group shows it was the
+  event monitor.) After 5 minutes the stall detector published:
 
   #+begin_example
   stall.concluded (warning): command pid 23839 … is stalled: CPU-bound infinite loop, concluded at L2 (stack sampling) with degraded evidence after 5m3s
@@ -45,7 +47,11 @@
 
 * Why it matters
 
-  A session that waits on something slow by polling (a build, a CI run, a
-  landing queue) gets told every few minutes that it is in a CPU-bound
-  infinite loop. An agent that believes the event may stop work that is
-  progressing normally.
+  Any process that waits by polling (here the session's own event monitor;
+  equally a script waiting on a build, a CI run or a landing queue) is
+  reported every few minutes as a CPU-bound infinite loop, and then reminded
+  about at 20 minutes ("still stalled after 20m7s: CPU-bound infinite loop").
+  An agent that believes the event may stop work that is progressing
+  normally. That the event monitor is diagnosed at all is the separate issue
+  2026-12-09 "the stall detector concludes the session's own event monitor
+  as a deadlock".
