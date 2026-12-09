@@ -4776,6 +4776,7 @@ version = "0.6.19"
 dependencies = [
  "ah-domain-types",
  "pretty_assertions",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
