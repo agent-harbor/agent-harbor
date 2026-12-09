@@ -2119,9 +2119,25 @@ rows, screen}` (the current screen as the escape sequences that repaint it, base
   is noticed and its connection closed), and `{"kind": "ended"}` when the terminal closes.
   The screen and the watch are taken under the screen's lock, so no chunk falls between
   them. A watcher more than 256 chunks behind is dropped (its connection closes without
-  `ended`). A watch holds one of the endpoint's connections for as long as it lasts.
+  `ended`).
 
-Each refusal is `handover_refused {refusal, message}`, with the codes above. `person_keys`
+**Watching never takes capacity from typing.** The card's keys, kill and hand-back reach the
+recorder through the same endpoint as its PTY stream, so the endpoint counts the two apart:
+at most 16 one-line requests at once, and at most 16 watches of its own. A watch counts as a
+one-line request only while its request line is being read (at most 5 seconds). Once it is a
+watch it counts only among the watches, so open streams, however many, leave every one-line
+request its full 16: `person_keys`, `person_kill`, `hand_back`, `ask_user`, `send_keys`,
+`kill`, `pty_snapshot`, `list_background`. A watch past its limit is answered at once with
+`too_many_watchers {limit, message}` and its connection closes. It never waits for a slot,
+and nothing of it reaches the command's terminal. A watch gives its slot back when it ends,
+whichever way: the terminal closed, the watcher went away (noticed by the next write that
+fails, at most a keep-alive later), it fell behind, or it was refused. A one-line request past
+its own 16 is closed at the door unanswered, as before. (ICH1 D6 first counted a watch among
+the 16 connections for as long as it lasted, so 16 open streams made the person's own keys
+fail; since 2026-12-09 watches have their own limit.)
+
+Each refusal of a command is `handover_refused {refusal, message}`, with the codes above; a
+watch over the watch limit is `too_many_watchers` instead, since no command refused it. `person_keys`
 and `person_kill` steer, like `send-keys` and `kill`, and are refused to a sandboxed peer;
 `watch_terminal` reads, like `pty-snapshot`.
 

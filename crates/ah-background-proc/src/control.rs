@@ -62,18 +62,29 @@
 //! # Bounds
 //!
 //! One request per connection, at most [`MAX_REQUEST_BYTES`] of it, read
-//! within [`READ_DEADLINE`], and at most [`MAX_CONNECTIONS`] connections held
-//! at once. A peer that connects and says nothing therefore costs one thread
-//! for one deadline, and no peer can make the recorder hold descriptors
-//! without bound.
+//! within [`READ_DEADLINE`], at most [`MAX_CONNECTIONS`] one-line requests
+//! and at most [`MAX_TERMINAL_WATCHES`] terminal watches held at once. A peer
+//! that connects and says nothing therefore costs one thread for one
+//! deadline, and no peer can make the recorder hold descriptors without
+//! bound.
 //!
 //! Every request is answered with one line and the connection closes, except
 //! a terminal watch ([`ControlOp::WatchTerminal`]): after its first line, the
 //! connection carries the command's output ([`WatchFrame`]) until the
-//! command's terminal closes or the watcher goes away, holding one of the
-//! [`MAX_CONNECTIONS`] while it lasts. It writes a keep-alive line after
-//! [`WATCH_KEEP_ALIVE`] without output, so a watcher that left is noticed by
-//! the failed write and its connection let go.
+//! command's terminal closes or the watcher goes away. It writes a keep-alive
+//! line after [`WATCH_KEEP_ALIVE`] without output, so a watcher that left is
+//! noticed by the failed write and its connection let go.
+//!
+//! The two are counted apart, because the inbox card's own keys, kill and
+//! hand-back come through this endpoint too, and watching a terminal must
+//! never stop the person typing into it. A connection takes one of the
+//! [`MAX_CONNECTIONS`] when it is accepted (a peer over that is closed at
+//! the door, unanswered); once its request is read and is a watch, it takes
+//! one of the [`MAX_TERMINAL_WATCHES`] and gives the first back, so a watch
+//! costs a one-line slot only while its request is read. A watch over its
+//! limit is answered [`ControlAnswer::TooManyWatchers`] at once, never queued.
+//! Each slot is a `Slot` guard, released when it drops, so every way a
+//! connection ends gives back exactly what it took.
 
 #![cfg(unix)]
 
@@ -82,7 +93,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -104,8 +115,14 @@ pub const READ_DEADLINE: Duration = Duration::from_secs(5);
 /// answer may wait on the recorder's monitor task finishing a diagnosis tick.
 pub const CLIENT_DEADLINE: Duration = Duration::from_secs(20);
 
-/// The most connections the endpoint holds at once.
+/// The most one-line requests the endpoint serves at once (every
+/// operation's but a watch's, and a watch's while its request is read).
 pub const MAX_CONNECTIONS: usize = 16;
+
+/// The most terminal watches ([`ControlOp::WatchTerminal`]) the endpoint
+/// serves at once, counted apart from [`MAX_CONNECTIONS`]: open watches never
+/// take the capacity the person's keys, kill and hand-back need.
+pub const MAX_TERMINAL_WATCHES: usize = 16;
 
 /// How long a terminal watch goes without output before it writes a
 /// keep-alive line ([`WatchFrame::KeepAlive`]).
@@ -375,6 +392,15 @@ pub enum ControlAnswer {
     /// agent reading the command's output), never a reason to retry.
     Refused {
         /// Why.
+        message: String,
+    },
+    /// A terminal watch was refused because the endpoint already serves
+    /// [`MAX_TERMINAL_WATCHES`] of them; the connection closes. Refused at
+    /// once rather than queued.
+    TooManyWatchers {
+        /// The limit ([`MAX_TERMINAL_WATCHES`]).
+        limit: usize,
+        /// Why, for a human.
         message: String,
     },
     /// A terminal watch began ([`ControlOp::WatchTerminal`]); its output
@@ -737,6 +763,38 @@ fn injected_accept_error() -> Option<std::io::Error> {
     None
 }
 
+/// One of a bounded number of places ([`MAX_CONNECTIONS`],
+/// [`MAX_TERMINAL_WATCHES`]), held until the guard drops: whichever way a
+/// connection ends (answered, watch over, watcher gone, refused, its thread
+/// never started), it gives back exactly the slots it took, once.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    /// Take one of `limit` places counted by `count`, or `None` when all are
+    /// taken.
+    fn take(count: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                (held < limit).then_some(held + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(count)))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The endpoint's two counts: one-line requests (and watches while their
+/// request is read), and terminal watches.
+struct Capacity {
+    requests: Arc<AtomicUsize>,
+    watches: Arc<AtomicUsize>,
+}
+
 /// Accept and answer connections until the endpoint is dropped.
 fn serve(
     listener: &UnixListener,
@@ -744,7 +802,10 @@ fn serve(
     stopping: &AtomicBool,
     handler: &Arc<dyn BackgroundControl>,
 ) {
-    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let capacity = Arc::new(Capacity {
+        requests: Arc::new(AtomicUsize::new(0)),
+        watches: Arc::new(AtomicUsize::new(0)),
+    });
     while !stopping.load(Ordering::SeqCst) {
         let accepted = match injected_accept_error() {
             Some(error) => Err(error),
@@ -752,11 +813,12 @@ fn serve(
         };
         match accepted {
             Ok((stream, _)) => {
-                if in_flight.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                let Some(slot) = Slot::take(&capacity.requests, MAX_CONNECTIONS) else {
                     // At the cap, a peer is dropped rather than queued: these
                     // are interactive, one-shot commands, so a client that
                     // finds the endpoint busy is better off being told at
-                    // once than waiting behind a flood.
+                    // once than waiting behind a flood. Open watches are not
+                    // counted here, so they never bring the endpoint to it.
                     tracing::warn!(
                         component = "ah-background-proc",
                         operation = "control_endpoint",
@@ -764,19 +826,14 @@ fn serve(
                     );
                     drop(stream);
                     continue;
-                }
-                in_flight.fetch_add(1, Ordering::SeqCst);
+                };
                 let handler = Arc::clone(handler);
-                let held = Arc::clone(&in_flight);
-                let spawned = std::thread::Builder::new()
+                let capacity = Arc::clone(&capacity);
+                // A thread that cannot be started drops this closure, and
+                // the slot in it with it.
+                let _ = std::thread::Builder::new()
                     .name("ah-background-control-conn".into())
-                    .spawn(move || {
-                        answer_connection(stream, &handler);
-                        held.fetch_sub(1, Ordering::SeqCst);
-                    });
-                if spawned.is_err() {
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
-                }
+                    .spawn(move || answer_connection(stream, &handler, slot, &capacity));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 // Wait on the socket and the wake descriptor rather than
@@ -877,7 +934,14 @@ fn require_unsandboxed_peer(stream: &UnixStream, op: &ControlOp) -> Result<(), S
 }
 
 /// Read one request, answer it, close (a terminal watch: stream it first).
-fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
+/// `slot` is the one-line slot the connection was accepted with; a watch
+/// trades it for a watch slot.
+fn answer_connection(
+    stream: UnixStream,
+    handler: &Arc<dyn BackgroundControl>,
+    slot: Slot,
+    capacity: &Capacity,
+) {
     let response = match read_request(&stream) {
         Ok(request) if request.version != PROTOCOL_VERSION => ControlResponse::refused(format!(
             "this recorder speaks background-control protocol {PROTOCOL_VERSION}, the request \
@@ -887,10 +951,31 @@ fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
         Ok(ControlRequest {
             op: ControlOp::WatchTerminal { id },
             ..
-        }) => {
-            serve_watch(stream, handler, id);
-            return;
-        }
+        }) => match Slot::take(&capacity.watches, MAX_TERMINAL_WATCHES) {
+            Some(watching) => {
+                // From here the watch counts only among the watches.
+                drop(slot);
+                serve_watch(stream, handler, id);
+                drop(watching);
+                return;
+            }
+            None => {
+                tracing::warn!(
+                    component = "ah-background-proc",
+                    operation = "control_endpoint",
+                    "refusing a terminal watch: the endpoint already serves \
+                     {MAX_TERMINAL_WATCHES} of them"
+                );
+                ControlResponse::new(ControlAnswer::TooManyWatchers {
+                    limit: MAX_TERMINAL_WATCHES,
+                    message: format!(
+                        "this recorder already streams {MAX_TERMINAL_WATCHES} terminals of its \
+                         session, the most it serves at once; close another stream and watch \
+                         again"
+                    ),
+                })
+            }
+        },
         Ok(request) => match request.op.steers() {
             true => match require_unsandboxed_peer(&stream, &request.op) {
                 Ok(()) => ControlResponse::new(handler.answer(request.op)),
@@ -913,6 +998,7 @@ fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
         let _ = stream.write_all(&line);
         let _ = stream.flush();
     }
+    drop(slot);
 }
 
 /// Write `value` as one JSON line.
