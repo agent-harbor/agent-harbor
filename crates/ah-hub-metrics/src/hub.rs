@@ -114,6 +114,11 @@ pub struct HubMetrics {
     // The cache-warmth tracker's size (0.6.18 HF-warmth2).
     pub cache_warmth_tracked_sessions: Family<Gauge>,
     pub cache_warmth_tracked_requests: Family<Gauge>,
+    pub cache_warmth_allocator_trims_total: Family<Counter>,
+    pub cache_warmth_install_queue_depth: Family<Gauge>,
+    pub cache_warmth_install_queue_events: Family<Gauge>,
+    pub allocator_trim_seconds: Family<Histogram>,
+    pub allocator_trims_skipped_total: Family<Counter>,
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
@@ -363,6 +368,40 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            cache_warmth_allocator_trims_total: Family::new(
+                "ah_hub_cache_warmth_allocator_trims_total",
+                "Times the cache-warmth tracker gave the allocator's free memory back to the \
+                 system after installing a large history (HF-hydrate-bound).",
+                &[],
+                Counter::default,
+            ),
+            cache_warmth_install_queue_depth: Family::new(
+                "ah_hub_cache_warmth_install_queue_depth",
+                "Cache-warmth installs waiting for the tracker's worker, each holding a whole \
+                 history read (HF-hydrate-bound).",
+                &[],
+                Gauge::default,
+            ),
+            cache_warmth_install_queue_events: Family::new(
+                "ah_hub_cache_warmth_install_queue_events",
+                "History events the waiting cache-warmth installs hold (HF-hydrate-bound).",
+                &[],
+                Gauge::default,
+            ),
+            allocator_trim_seconds: Family::new(
+                "ah_hub_allocator_trim_seconds",
+                "Duration of one malloc_trim(0) (HF-hydrate-bound): it walks every arena chunk \
+                 under the arena lock, stalling allocation meanwhile.",
+                &[],
+                || Histogram::new(JOB_BOUNDS),
+            ),
+            allocator_trims_skipped_total: Family::new(
+                "ah_hub_allocator_trims_skipped_total",
+                "Allocator trims the cache-warmth tracker was due but skipped, by reason (rss: the \
+                 process's resident memory under the safety valve's threshold; HF-hydrate-bound).",
+                &["reason"],
+                Counter::default,
+            ),
             ended_cards_dropped_total: Family::new(
                 "ah_hub_ended_cards_dropped_total",
                 "Ended cards dropped from the cache, by reason (the in-process writer that \
@@ -505,6 +544,11 @@ impl HubMetrics {
             &self.ended_cards_dropped_total,
             &self.cache_warmth_tracked_sessions,
             &self.cache_warmth_tracked_requests,
+            &self.cache_warmth_allocator_trims_total,
+            &self.cache_warmth_install_queue_depth,
+            &self.cache_warmth_install_queue_events,
+            &self.allocator_trim_seconds,
+            &self.allocator_trims_skipped_total,
             &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,
