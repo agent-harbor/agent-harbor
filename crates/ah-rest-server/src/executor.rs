@@ -1144,6 +1144,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
         SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
+        SessionEvent::BudgetConstraintExpired(_) => "budget_constraint_expired",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",

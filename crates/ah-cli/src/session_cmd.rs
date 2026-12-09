@@ -10342,7 +10342,15 @@ mod approve_budget_tests {
                     scope: ah_local_db::FragmentScope::Org,
                     scope_key: String::new(),
                     fragment_name: "m5b-org".to_string(),
-                    document: org(),
+                    // The campaign's $10.00 cap is the server's policy too:
+                    // a pause no current cap blocks is released, not refused
+                    // (`specs/Spend-Circuit-Breakers.md` § "Release when no
+                    // cap blocks").
+                    document: {
+                        let mut document = org();
+                        document["spend"] = serde_json::json!({ "per_campaign_usd": 10 });
+                        document
+                    },
                     enforced: Vec::new(),
                     updated_by: None,
                 },
