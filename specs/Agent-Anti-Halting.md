@@ -1946,8 +1946,9 @@ routing (ICH1 D3, "Routing without the agent" below), and so are the two
 session events the recorder records for it (ICH1 D0), `ah agent ask-user` itself (ICH1 D1,
 [CLI/server.md → `ah agent ask-user`](CLI/server.md#ah-agent-ask-user)) and the block's
 `ASK THE USER` section that offers it (ICH1 D4, § "Agent-Visible Response (Interactive
-Background)"), and the monitor event (ICH1 D5, "The monitor event" below). The inbox item
-and the REST routes are not.
+Background)"), the monitor event (ICH1 D5, "The monitor event" below), and the REST routes
+the inbox card acts through, with the command's PTY stream (ICH1 D6,
+[REST-Service/API.md § Commands Handed to a Person](REST-Service/API.md#commands-handed-to-a-person)).
 
 A taken-over command is **the agent's** or **with a person**. The manager keeps the second
 state beside the command's containment handle and terminal:
@@ -2094,6 +2095,36 @@ the codes above.
 `list_background` gives each entry `with_person_since_ms`, its `handed_over_at_ms`, while
 it is with a person.
 
+The REST server reaches the recorder through the same endpoint for the inbox card's actions
+(ICH1 D6, [REST-Service/API.md § Commands Handed to a Person](REST-Service/API.md#commands-handed-to-a-person)):
+`hand_back` for "Hand back to the agent", and three operations of the person's own:
+
+- `person_keys {id, keys}` types the person's keys (`keys`: the bytes, base64) into a command
+  **with a person**, and is refused otherwise (`not_with_person`, also `unknown`, `ambiguous`
+  and `ended`); the check and the write are one step of the manager, so keys never reach a
+  command that was handed back a moment before. Answered `keys_sent {id, bytes}`. The keys
+  are not an agent action: they start no deadline (the command's is suspended) and the
+  fallback routing does not count them. The manager writes them to the command's terminal
+  and nowhere else: nothing logs them, and the operation's debug representation shows only
+  their length.
+- `person_kill {id}` terminates a command with a person (refused as `person_keys` is), with
+  the same `Ended` transition as `kill`: `command_returned` `killed`. Answered
+  `killed {id, survivors}`.
+- `watch_terminal {id}` streams a command's terminal: any taken-over command on a
+  pseudo-terminal, since it only reads (refused `unknown`, `ambiguous`, `ended`,
+  `no_terminal`). It is the endpoint's one answer that is not one line: `watching {id, cols,
+rows, screen}` (the current screen as the escape sequences that repaint it, base64), then
+  one line per chunk the command writes, `{"kind": "output", "data"}` (base64), a
+  `{"kind": "keep_alive"}` line after 5 seconds without output (so a watcher that went away
+  is noticed and its connection closed), and `{"kind": "ended"}` when the terminal closes.
+  The screen and the watch are taken under the screen's lock, so no chunk falls between
+  them. A watcher more than 256 chunks behind is dropped (its connection closes without
+  `ended`). A watch holds one of the endpoint's connections for as long as it lasts.
+
+Each refusal is `handover_refused {refusal, message}`, with the codes above. `person_keys`
+and `person_kill` steer, like `send-keys` and `kill`, and are refused to a sandboxed peer;
+`watch_terminal` reads, like `pty-snapshot`.
+
 The manager reports each transition to its owner through one observer
 (`BackgroundProcessManager::set_handover_observer`): `HandedOver {item}`, `HandedBack {item,
 last_output, at_ms}`, and `Ended {item, exit, terminated, last_output, at_ms}`. Every `HandedOver`
@@ -2147,7 +2178,8 @@ commands (`LiveAntiHaltingInput::end_taken_over`), then records what that closed
 then lets the recording close. The monitor still stops later, at the same point as before.
 
 **The monitor event** (ICH1 D5). The same observer tells the agent, on `ah agent
-monitor`, when a command it handed to a person comes back: one `command.returned` line
+notifications` (the notification channel; `ah agent monitor` is its alias), when a command
+it handed to a person comes back: one `command.returned` line
 on the session's own queue for each `HandedBack` and each `Ended`, never for a
 `HandedOver` (the agent did that itself, or the block told it the fallback would) and
 never for a command that is the agent's. The recorder publishes it through the session's
