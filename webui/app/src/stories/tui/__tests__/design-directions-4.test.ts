@@ -171,6 +171,32 @@ describe('TUI design directions 4 (casts)', () => {
     },
   );
 
+  it.each(CASTS.filter(f => f.includes('120x40')))(
+    '%s: a hidden sessions sidebar is a rail whose row shows its label on hover (TWK-AREQ6)',
+    file => {
+      const { header, frames } = settledFrames(readGz(join(DESIGN, file)), ['start', 'rail label']);
+      const [start, hover] = frames.map(f => f.cells.map(line => line.map(c => c.ch).join('')));
+      // The rail: four columns, one mark every other row from row 3, nothing else.
+      const rail = start!.slice(3, 12).map(line => line.slice(0, 4));
+      expect(
+        rail.filter((_, i) => i % 2 === 0).every(cell => /^ \S {2}$/.test(cell)),
+        rail.join('|'),
+      ).toBe(true);
+      expect(
+        rail.filter((_, i) => i % 2 === 1).every(cell => cell.trim() === ''),
+        rail.join('|'),
+      ).toBe(true);
+      expect(start![9]).not.toContain('feat/parser-errors');
+      // The pointer on the fourth row: its name and state beside the rail.
+      expect(hover![9]!.slice(4)).toMatch(/^ feat\/parser-errors · failed /);
+      const problems: string[] = [];
+      for (const [id, palette] of palettesFor(file, header.theme)) {
+        problems.push(...failures(frames[1]!.cells, palette, `rail label ${id}`));
+      }
+      expect(problems.slice(0, 10)).toEqual([]);
+    },
+  );
+
   it.each(CASTS)('%s: the fallback ladder holds in its bytes', file => {
     const data = output(readGz(join(DESIGN, file)));
     const params = sgrParams(data);

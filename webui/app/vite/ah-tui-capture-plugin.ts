@@ -6,17 +6,17 @@
  * views to Storybook and Vitest (specs/WebUI-Testing-Architecture.md,
  * WTA-AREQ15).
  *
- *   import capture from 'ah-tui-capture:codex_all_events/bands/solarized-dark/default';
+ *   import capture from 'ah-tui-capture:codex_all_events/solarized-dark/default';
  *   import { themes, scripts, loaders } from 'ah-tui-capture:index';
  *
  * A capture is the real `ah` viewer replaying a scenario's recording (the
  * `session.ahr` that `ah-recording` keeps, recording it first on a miss) in
- * the Agent Activity UI, in one card style (AAT-AREQ3) and one TUI theme,
+ * the Agent Activity UI (its one style, AAT-AREQ7) in one TUI theme,
  * driven by a key script
  * (`webui/app/src/stories/tui/scripts/<script>.json`): each step's screen as
  * ANSI and as plain text. It is produced once by
  * `scripts/capture-tui-stories.sh` and cached under `target/tui-captures/`,
- * keyed by the recording's key, the capture tool, the key script, the style, the theme
+ * keyed by the recording's key, the capture tool, the key script, the theme
  * and the `ah` binary (its path, version, size and modification time, so a
  * worktree's rebuilt `ah` captures again). As with the recordings, nothing
  * falls back to stale or hand-written data.
@@ -46,14 +46,9 @@ import {
   type RecordingCache,
   type RecordingCacheOptions,
 } from './ah-recording-plugin';
-import {
-  TUI_CARD_STYLES,
-  TUI_THEMES,
-  type TuiCapture,
-  type TuiCaptureRef,
-} from '../src/stories/tui/types';
+import { TUI_THEMES, type TuiCapture, type TuiCaptureRef } from '../src/stories/tui/types';
 
-export { TUI_CARD_STYLES, TUI_THEMES };
+export { TUI_THEMES };
 
 const PREFIX = 'ah-tui-capture:';
 const RESOLVED = '\0ah-tui-capture:';
@@ -100,19 +95,19 @@ export interface TuiCaptureCache {
 
 function parseId(id: string): TuiCaptureRef {
   const parts = id.split('/');
-  if (parts.length !== 4 || parts.some(part => part === '')) {
+  if (parts.length !== 3 || parts.some(part => part === '')) {
     throw new Error(
-      `ah-tui-capture:${id}: expected ah-tui-capture:<scenario>/<style>/<theme>/<script> ` +
-        `(styles: ${TUI_CARD_STYLES.join(', ')}; themes: ${TUI_THEMES.join(', ')})`,
+      `ah-tui-capture:${id}: expected ah-tui-capture:<scenario>/<theme>/<script> ` +
+        `(themes: ${TUI_THEMES.join(', ')})`,
     );
   }
-  const [scenario, style, theme, script] = parts as [string, string, string, string];
-  return { scenario, style, theme, script };
+  const [scenario, theme, script] = parts as [string, string, string];
+  return { scenario, theme, script };
 }
 
-/** The module id part of a capture: `<scenario>/<style>/<theme>/<script>`. */
+/** The module id part of a capture: `<scenario>/<theme>/<script>`. */
 export function captureId(ref: TuiCaptureRef): string {
-  return `${ref.scenario}/${ref.style}/${ref.theme}/${ref.script}`;
+  return `${ref.scenario}/${ref.theme}/${ref.script}`;
 }
 
 /** The capture's shape, checked against the script it ran (a wrong file is an error, not data). */
@@ -189,19 +184,12 @@ export function createTuiCaptureCache(options: TuiCaptureCacheOptions): TuiCaptu
   ];
 
   const key = (ref: TuiCaptureRef): string => {
-    const { scenario, style, theme, script } = ref;
+    const { scenario, theme, script } = ref;
     if (!(TUI_THEMES as readonly string[]).includes(theme)) {
       throw new Error(`ah-tui-capture: unknown TUI theme ${theme} (${TUI_THEMES.join(', ')})`);
     }
-    if (!(TUI_CARD_STYLES as readonly string[]).includes(style)) {
-      throw new Error(
-        `ah-tui-capture: unknown card style ${style} (${TUI_CARD_STYLES.join(', ')})`,
-      );
-    }
     const hash = createHash('sha256');
-    hash.update(
-      `recording\0${recordings.key(scenario)}\0style\0${style}\0theme\0${theme}\0script\0${script}\0`,
-    );
+    hash.update(`recording\0${recordings.key(scenario)}\0theme\0${theme}\0script\0${script}\0`);
     for (const file of inputs(scenario, script).slice(recordings.inputs(scenario).length)) {
       if (!existsSync(file)) {
         throw new Error(
@@ -218,7 +206,7 @@ export function createTuiCaptureCache(options: TuiCaptureCacheOptions): TuiCaptu
     const ah = recordings.tool(scenario, 'ah', 'AH');
     const stat = statSync(ah.path);
     hash.update(`ah\0${ah.path}\0${ah.version}\0${stat.size}\0${stat.mtimeMs}\0`);
-    return `${scenario}-${style}-${theme}-${script}-${hash.digest('hex').slice(0, 20)}`;
+    return `${scenario}-${theme}-${script}-${hash.digest('hex').slice(0, 20)}`;
   };
 
   const complete = (dir: string) => existsSync(join(dir, COMPLETE));
@@ -241,7 +229,7 @@ export function createTuiCaptureCache(options: TuiCaptureCacheOptions): TuiCaptu
   const pending = new Map<string, Promise<TuiCapture>>();
 
   const capture = (ref: TuiCaptureRef): Promise<TuiCapture> => {
-    const { scenario, style, theme, script } = ref;
+    const { scenario, theme, script } = ref;
     const id = key(ref);
     let job = pending.get(id);
     if (!job) {
@@ -277,18 +265,7 @@ export function createTuiCaptureCache(options: TuiCaptureCacheOptions): TuiCaptu
             const log = join(captureRoot, `${id}.log`);
             const ah = recordings.tool(scenario, 'ah', 'AH');
             await run(
-              [
-                '--ahr',
-                ahr,
-                '--card-style',
-                style,
-                '--theme',
-                theme,
-                '--script',
-                scriptFile(script),
-                '--out',
-                out,
-              ],
+              ['--ahr', ahr, '--theme', theme, '--script', scriptFile(script), '--out', out],
               ah.path,
               log,
               where,
@@ -342,19 +319,16 @@ export function ahTuiCapturePlugin(options: Partial<TuiCaptureCacheOptions> = {}
         const scripts = cache.scripts();
         const loaders = scenarios
           .flatMap(scenario =>
-            TUI_CARD_STYLES.flatMap(style =>
-              TUI_THEMES.flatMap(theme =>
-                scripts.map(script => {
-                  const ref = captureId({ scenario, style, theme, script });
-                  return `  ${JSON.stringify(ref)}: () => import(${JSON.stringify(PREFIX + ref)}).then(m => m.default),`;
-                }),
-              ),
+            TUI_THEMES.flatMap(theme =>
+              scripts.map(script => {
+                const ref = captureId({ scenario, theme, script });
+                return `  ${JSON.stringify(ref)}: () => import(${JSON.stringify(PREFIX + ref)}).then(m => m.default),`;
+              }),
             ),
           )
           .join('\n');
         return (
           `export const themes = ${JSON.stringify(TUI_THEMES)};\n` +
-          `export const styles = ${JSON.stringify(TUI_CARD_STYLES)};\n` +
           `export const scripts = ${JSON.stringify(scripts)};\n` +
           `export const scenarios = ${JSON.stringify(scenarios)};\n` +
           `export const loaders = {\n${loaders}\n};\n`

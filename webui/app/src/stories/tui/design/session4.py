@@ -118,6 +118,9 @@ TURN2_END = 52.4
 # sessions sidebar, the right one the Changes sidebar; at 120 columns, where only one fits beside the centre,
 # opening one hides the other; nested, the right toggle shows and hides the Context Sidebar.
 TOGGLE_1, TOGGLE_2, TOGGLE_3, TOGGLE_4 = 54.0, 56.4, 58.0, 60.0
+# The multiplexer's sessions rail (TWK-AREQ6): the pointer rests on a rail row and its label shows beside it.
+RAIL_HOVER = (25.0, 27.2)
+RAIL_ROW = 3  # feat/parser-errors (failed)
 
 MARKS = [
     (0.4, "start"),
@@ -152,6 +155,7 @@ MARKS = [
     (TOGGLE_3, "other sidebar toggle"),
     (61.4, "end"),
 ]
+MUX_MARKS = [(RAIL_HOVER[0] + 0.4, "rail label")]  # the multiplexer at 120 columns (at 160 the sidebar shows)
 STATIC_MARKS = ("start", "composer grown", "question", "dock several", "menu", "pinned", "open", "hex dump", "sidebar",
                 "answer form", "sidebar toggled", "end")
 
@@ -214,6 +218,8 @@ def pointer(t: float):
             return what
     if HOVER_AT <= t < CLICK_AT:
         return "link"
+    if RAIL_HOVER[0] <= t < RAIL_HOVER[1]:
+        return "rail"
     return None
 
 

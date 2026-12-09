@@ -5,8 +5,7 @@
  * Every recordable scenario played back over time (WTA-AREQ16), one story per
  * scenario file. The toolbar's "UI" picks what plays: the agent's own TUI
  * (interactive or not) or the Agent Harbor TUI driving the same session;
- * "Palette" the terminal palette, "TUI theme" and "Card style" the Agent
- * Harbor TUI's look. `sessions-stories.test.ts` fails when a recordable
+ * "Palette" the terminal palette, "TUI theme" the Agent Harbor TUI's look. `sessions-stories.test.ts` fails when a recordable
  * scenario has no story here.
  */
 

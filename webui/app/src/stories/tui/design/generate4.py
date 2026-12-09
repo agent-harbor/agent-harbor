@@ -72,7 +72,8 @@ def generate(job: tuple) -> str:
     elif level == "256":
         fg, bg = harbor4.quantize_pair(th.text, th.page, 4.5)
         theme = {"fg": harbor4.CUBE_HEX[fg], "bg": harbor4.CUBE_HEX[bg]}
-    raw, gz = run(lambda t: mod.render(t, th, m, cols, rows), S.DURATION, S.MARKS, path,
+    marks = sorted(S.MARKS + (S.MUX_MARKS if version == "mux4" and cols < 150 else []))
+    raw, gz = run(lambda t: mod.render(t, th, m, cols, rows), S.DURATION, marks, path,
                   f"{version} · {name} · {cols}x{rows}", m, cols=cols, rows=rows, theme=theme)
     return f"{os.path.relpath(path, HERE)}  {raw // 1024} KB, {gz // 1024} KB gzipped"
 
