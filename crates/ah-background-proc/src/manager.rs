@@ -242,6 +242,11 @@ pub struct BackgroundProcessManager {
     #[cfg(unix)]
     last_handover_ms: Option<u64>,
 
+    /// Whether the owner reports each taken-over command's exit
+    /// ([`Self::with_exit_reports`], [`Self::record_exit`]).
+    #[cfg(unix)]
+    exit_reports: bool,
+
     /// The session this manager belongs to ([`Self::with_session_id`]), which
     /// an item the watchdog opens itself names (the fallback routing).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -401,6 +406,8 @@ impl BackgroundProcessManager {
             handover_observer: ObserverSlot::default(),
             #[cfg(unix)]
             last_handover_ms: None,
+            #[cfg(unix)]
+            exit_reports: false,
             session_id: String::new(),
             config,
         }
@@ -1086,6 +1093,51 @@ impl BackgroundProcessManager {
         self.handover_observer = ObserverSlot(Some(observer));
     }
 
+    /// The owner reports how each taken-over command's root ends
+    /// ([`Self::record_exit`]): the live recorder does, from the wait status
+    /// the command's keeper reaps (`ah-command-relay`).
+    ///
+    /// The watchdog then keeps a command **with a person** whose tree it
+    /// found gone open until that exit arrives, for at most
+    /// [`EXIT_REPORT_GRACE`](crate::EXIT_REPORT_GRACE) from the tick that
+    /// first found it gone, so its [`HandoverTransition::Ended`] carries the
+    /// real status (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+    /// person").
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_exit_reports(mut self) -> Self {
+        self.exit_reports = true;
+        self
+    }
+
+    /// Record how the taken-over command whose root is `root_pid` ended.
+    /// Returns `false` when no taken-over tree has that root.
+    ///
+    /// It does not change the command's lifecycle while it is the agent's:
+    /// an exited command stays listed until its deadline, as before, and is
+    /// refused a hand-over as ended. A command **with a person** closes its
+    /// item on the next watchdog pass, with this exit.
+    #[cfg(unix)]
+    pub fn record_exit(&mut self, root_pid: u32, exit: crate::handover::CommandExit) -> bool {
+        let Some((key, entry)) = self
+            .taken_over
+            .iter_mut()
+            .find(|(_, entry)| entry.containment.root_pid() == root_pid)
+        else {
+            return false;
+        };
+        entry.exit = Some(exit);
+        tracing::debug!(
+            component = "ah-background-proc",
+            operation = "record_exit",
+            background_id = %key,
+            pid = root_pid,
+            ?exit,
+            "a taken-over command's root ended"
+        );
+        true
+    }
+
     /// [`Self::set_handover_observer`], builder style.
     #[cfg(unix)]
     #[must_use]
@@ -1161,8 +1213,8 @@ impl BackgroundProcessManager {
         let Some(entry) = self.taken_over.get(&key) else {
             return Err(HandoverError::NoTerminal(command_id));
         };
-        let exit_recorded =
-            self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
+        let exit_recorded = entry.exit.is_some()
+            || self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
         if exit_recorded || entry.has_ended() {
             return Err(HandoverError::Ended(command_id));
         }
@@ -1304,11 +1356,18 @@ impl BackgroundProcessManager {
             return;
         };
         let last_output = entry.last_output(LAST_OUTPUT_LINES);
-        let exit_code = self.processes.get(&key).and_then(|process| process.status.exit_code());
-        let terminated = !entry.has_ended();
+        let exit = entry.exit.or_else(|| {
+            self.processes
+                .get(&key)
+                .and_then(|process| process.status.exit_code())
+                .map(crate::handover::CommandExit::Code)
+        });
+        // A root whose exit was reported ended by itself, even if a member it
+        // left behind is still running (and is terminated with the tree).
+        let terminated = exit.is_none() && !entry.has_ended();
         self.notify(HandoverTransition::Ended {
             item,
-            exit_code,
+            exit,
             terminated,
             last_output,
             at_ms: crate::handover::now_ms(),
@@ -1325,18 +1384,27 @@ impl BackgroundProcessManager {
     /// up).
     #[cfg(unix)]
     fn close_ended_with_person(&mut self) {
+        let now = std::time::Instant::now();
+        let exit_reports = self.exit_reports;
+        let processes = &self.processes;
         let ended: Vec<Uuid> = self
             .taken_over
-            .iter()
-            .filter(|(key, entry)| {
-                entry.with_person.is_some()
-                    && (self
-                        .processes
-                        .get(*key)
-                        .is_some_and(|process| process.status.is_terminated())
-                        || entry.has_ended())
+            .iter_mut()
+            .filter_map(|(key, entry)| {
+                entry.with_person.as_ref()?;
+                if entry.exit.is_some()
+                    || processes.get(key).is_some_and(|process| process.status.is_terminated())
+                {
+                    return Some(*key);
+                }
+                if !entry.has_ended() {
+                    return None;
+                }
+                // The tree is gone. Its keeper reports the root's exit a
+                // moment later; wait for it, within the grace.
+                let waited = now.duration_since(*entry.gone_since.get_or_insert(now));
+                (!exit_reports || waited >= crate::handover::EXIT_REPORT_GRACE).then_some(*key)
             })
-            .map(|(key, _)| *key)
             .collect();
         if ended.is_empty() {
             return;
@@ -5470,6 +5538,115 @@ sleep 100000;
                 "{end}: {log}"
             );
         }
+    }
+
+    /// ICH1 D5: the end of a command with a person carries the exit its owner
+    /// reported (`record_exit`, by the root's pid). An owner that reports
+    /// exits gets a grace for the report to arrive after the tree is gone:
+    /// the item stays open until the exit is recorded, and closes without one
+    /// only once [`EXIT_REPORT_GRACE`] has passed. Real processes on real
+    /// pseudo-terminals.
+    #[test]
+    fn a_reported_exit_closes_a_command_with_a_person_with_it() {
+        use crate::handover::{CommandExit, EXIT_REPORT_GRACE};
+        let mut log = TestLog::new("a_reported_exit_closes_a_command_with_a_person_with_it");
+        let mut tree = ProcessTree::new("bgproc_record_exit");
+        let (manager, transitions) = observed_manager(Duration::from_secs(300));
+        let mut manager = manager.with_exit_reports();
+
+        fn answered_command(
+            manager: &mut BackgroundProcessManager,
+            tree: &mut ProcessTree,
+            log: &mut TestLog,
+            id: &str,
+        ) -> u32 {
+            let (pid, terminal) = spawn_prompt_on_pty(tree, log);
+            let key = manager
+                .take_over_as(pid, "sudo true".to_string(), id, Some(terminal))
+                .expect("take over");
+            manager.ask_user(id, "ses_exit", None).expect("hand over");
+            manager
+                .send_keys(key, &KeySequence::from_text("hunter2").enter())
+                .expect("the person types");
+            assert!(
+                poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid)),
+                "{id} exits once answered: {log}"
+            );
+            pid
+        }
+
+        // Reported: the item waits for the exit, then closes with it.
+        let pid = answered_command(&mut manager, &mut tree, &mut log, "cmd-reported");
+        assert!(manager.cleanup_expired().is_empty());
+        let seen: Vec<HandoverTransition> = transitions.try_iter().collect();
+        assert!(
+            matches!(seen.as_slice(), [HandoverTransition::HandedOver { .. }]),
+            "the tree is gone but no exit is recorded yet: the item stays open: {seen:?} {log}"
+        );
+        assert!(
+            !manager.record_exit(pid + 1_000_000, CommandExit::Code(9)),
+            "{log}"
+        );
+        assert!(manager.record_exit(pid, CommandExit::Code(3)), "{log}");
+        assert!(manager.cleanup_expired().is_empty());
+        let seen: Vec<HandoverTransition> = transitions.try_iter().collect();
+        match seen.as_slice() {
+            [
+                HandoverTransition::Ended {
+                    exit, terminated, ..
+                },
+            ] => {
+                assert_eq!(*exit, Some(CommandExit::Code(3)), "{log}");
+                assert!(!terminated, "it ended by itself: {log}");
+            }
+            other => panic!("the end, with the reported exit: {other:?} {log}"),
+        }
+
+        // Never reported: closed without an exit once the grace has passed,
+        // and not before.
+        let _ = answered_command(&mut manager, &mut tree, &mut log, "cmd-unreported");
+        let gone = Instant::now();
+        let mut ended = Vec::new();
+        while ended.is_empty() && gone.elapsed() < EXIT_REPORT_GRACE * 3 {
+            assert!(manager.cleanup_expired().is_empty());
+            ended = transitions
+                .try_iter()
+                .filter(|transition| matches!(transition, HandoverTransition::Ended { .. }))
+                .collect();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let waited = gone.elapsed();
+        match ended.as_slice() {
+            [
+                HandoverTransition::Ended {
+                    exit, terminated, ..
+                },
+            ] => {
+                assert_eq!(*exit, None, "{log}");
+                assert!(!terminated, "{log}");
+                assert!(
+                    waited >= EXIT_REPORT_GRACE,
+                    "closed only after the grace ({waited:?}): {log}"
+                );
+            }
+            other => panic!("the unreported end after the grace: {other:?} {log}"),
+        }
+    }
+
+    /// A wait status reads as an exit code or a signal, never both.
+    #[test]
+    fn a_wait_status_is_an_exit_code_or_a_signal() {
+        use crate::handover::CommandExit;
+        assert_eq!(
+            CommandExit::from_wait_status(3 << 8),
+            Some(CommandExit::Code(3))
+        );
+        assert_eq!(CommandExit::from_wait_status(0), Some(CommandExit::Code(0)));
+        let killed = CommandExit::from_wait_status(libc::SIGTERM);
+        assert_eq!(killed, Some(CommandExit::Signal(libc::SIGTERM)));
+        assert_eq!(killed.and_then(CommandExit::signal_name), Some("SIGTERM"));
+        assert_eq!(killed.and_then(CommandExit::code), None);
+        assert_eq!(CommandExit::Code(3).signal_name(), None);
     }
 
     /// `ask-user` and `hand-back` over the real control socket, against a

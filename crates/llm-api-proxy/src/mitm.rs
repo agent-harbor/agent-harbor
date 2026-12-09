@@ -464,7 +464,7 @@ pub struct TlsMitmConfig {
     /// ledger (RAR1). `Default` forwards the agent's headers and records
     /// nothing.
     pub account_cache: AccountCacheCapture,
-    /// The session's first-response `ah agent monitor` bootstrap (Agent
+    /// The session's first-response `ah agent notifications` bootstrap (Agent
     /// Notification Channel M9; [`crate::monitor_bootstrap`]). When set, the
     /// session's first qualifying Anthropic Messages request is answered with
     /// the synthesized monitor-launch turn instead of being forwarded. Every
@@ -1328,13 +1328,27 @@ async fn handle_tcp_mitm_connection(
     context: MitmProxyContext,
     unrouted_tls_port: u16,
 ) -> Result<()> {
-    let mut prefix = [0_u8; 8];
-    let read = stream.peek(&mut prefix).await.context("peek MITM connection")?;
-    if prefix[..read].starts_with(b"CONNECT ") {
+    // One deadline covers every byte read before the connection is routed:
+    // the prefix below and the ClientHello after it. A client that connects
+    // and sends nothing (or too little) is closed when it passes.
+    let deadline = tokio::time::Instant::now() + FIRST_BYTES_DEADLINE;
+    const CONNECT_PREFIX: &[u8] = b"CONNECT ";
+    let mut prefix = [0_u8; CONNECT_PREFIX.len()];
+    // Enough bytes to decide: the whole prefix, or bytes that already cannot
+    // begin one (a TLS record starts with 0x16).
+    let read = peek_until(
+        &stream,
+        &mut prefix,
+        deadline,
+        "the connection's first bytes",
+        |bytes| !CONNECT_PREFIX.starts_with(bytes),
+    )
+    .await?;
+    if prefix[..read].starts_with(CONNECT_PREFIX) {
         return handle_connect_proxy_connection(stream, acceptor, context).await;
     }
 
-    if let Some(sni) = peek_client_hello_sni(&stream).await? {
+    if let Some(sni) = peek_client_hello_sni(&stream, deadline).await? {
         let host = normalize_host(&sni);
         if !context.routes.contains_key(&host) {
             if let Some(guard) = &context.collection_mode {
@@ -1363,39 +1377,67 @@ async fn relay_unrouted_tls(mut downstream: TcpStream, host: &str, port: u16) ->
 /// record (2^14 bytes of payload) and its header.
 const MAX_CLIENT_HELLO_PEEK: usize = 5 + 16 * 1024;
 
-/// How long [`peek_client_hello_sni`] waits for a whole ClientHello record
-/// once a connection has started one; a connection that has not finished it
-/// by then is closed.
-const CLIENT_HELLO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long [`handle_tcp_mitm_connection`] waits, from accepting a
+/// connection, for the bytes it routes the connection by: the 8-byte prefix
+/// that tells a `CONNECT` from a raw TLS connection, then the whole
+/// ClientHello record. A connection that has not sent them by then is closed.
+const FIRST_BYTES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Peek at `stream` (without consuming anything) into `buffer` until
+/// `enough` accepts the bytes, the buffer is full, or the peer has closed
+/// (a read of 0 bytes). Returns how many bytes are in `buffer`; fails once
+/// `deadline` passes, naming `what` was awaited.
+///
+/// The deadline is checked on every pass, not only around the read:
+/// `timeout_at` polls its future before its timer, so a `peek` that is always
+/// ready (a short read that never grows) would never time out there and the
+/// loop would spin forever.
+async fn peek_until(
+    stream: &TcpStream,
+    buffer: &mut [u8],
+    deadline: tokio::time::Instant,
+    what: &str,
+    enough: impl Fn(&[u8]) -> bool,
+) -> Result<usize> {
+    loop {
+        let read = tokio::time::timeout_at(deadline, stream.peek(buffer))
+            .await
+            .with_context(|| format!("wait for {what}"))?
+            .with_context(|| format!("peek {what}"))?;
+        if read == 0 || read == buffer.len() || enough(&buffer[..read]) {
+            return Ok(read);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("{what} did not arrive within {FIRST_BYTES_DEADLINE:?}");
+        }
+        // `peek` returns at once with what is buffered; give the rest a
+        // moment to arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
 
 /// The SNI of the TLS ClientHello waiting on `stream`, read without
 /// consuming it (`peek`), so the connection can still be intercepted or
 /// relayed byte for byte. `None` when the client sent no SNI or the bytes
 /// are not a ClientHello (the TLS acceptor then answers them as before).
-async fn peek_client_hello_sni(stream: &TcpStream) -> Result<Option<String>> {
+/// Fails when the whole record has not arrived by `deadline`.
+async fn peek_client_hello_sni(
+    stream: &TcpStream,
+    deadline: tokio::time::Instant,
+) -> Result<Option<String>> {
     let mut buffer = vec![0_u8; MAX_CLIENT_HELLO_PEEK];
-    let deadline = tokio::time::Instant::now() + CLIENT_HELLO_DEADLINE;
-    loop {
-        let read = tokio::time::timeout_at(deadline, stream.peek(&mut buffer))
-            .await
-            .context("wait for the TLS ClientHello")?
-            .context("peek the TLS ClientHello")?;
-        match parse_client_hello_sni(&buffer[..read]) {
-            // `peek` returns at once with what is buffered; give the rest of
-            // the record a moment to arrive. The deadline is checked here:
-            // `timeout_at` polls its future before its timer, so a `peek`
-            // that is always ready (a partial record that never grows) would
-            // never time out there and the loop would spin forever.
-            ClientHelloSni::Incomplete if read > 0 && read < buffer.len() => {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("the TLS ClientHello did not arrive within {CLIENT_HELLO_DEADLINE:?}");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            ClientHelloSni::Sni(name) => return Ok(Some(name)),
-            ClientHelloSni::Incomplete | ClientHelloSni::NoSni | ClientHelloSni::NotClientHello => {
-                return Ok(None);
-            }
+    let read = peek_until(
+        stream,
+        &mut buffer,
+        deadline,
+        "the TLS ClientHello",
+        |bytes| parse_client_hello_sni(bytes) != ClientHelloSni::Incomplete,
+    )
+    .await?;
+    match parse_client_hello_sni(&buffer[..read]) {
+        ClientHelloSni::Sni(name) => Ok(Some(name)),
+        ClientHelloSni::Incomplete | ClientHelloSni::NoSni | ClientHelloSni::NotClientHello => {
+            Ok(None)
         }
     }
 }
@@ -3523,7 +3565,7 @@ where
     }
 
     // Agent Notification Channel M9: the session's first qualifying request is
-    // answered with the synthesized `ah agent monitor` launch turn and never
+    // answered with the synthesized `ah agent notifications` launch turn and never
     // forwarded; every later request has that turn folded out before it goes
     // upstream (and before shielding and recording, which see what the
     // provider is sent).

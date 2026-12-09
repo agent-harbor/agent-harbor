@@ -11,10 +11,22 @@
 //!                     | SEARCH <hex query>
 //!                     | FETCH <decimal id>
 //!                     | DEBUG
+//!                     | DECISION-CREATE <hex name>
+//!                     | DECISION-SIGN <hex name> <hex message> <hex prompt>
+//!                     | DECISION-DELETE <hex name>
 //! custodian -> client   SERVED <hex HMAC-SHA256>
 //!                     | CONTENT <hex masked bytes>
+//!                     | DECISION-KEY <hex SEC1 point>
+//!                     | SIGNATURE <hex r || s>
+//!                     | DONE
 //!                     | REFUSED <code> <detail>
 //! ```
+//!
+//! The `DECISION-*` requests are the Linux decision helper of
+//! `specs/Interactive-Login-Requests.md` APR-AREQ12 and APR-AREQ14: an
+//! approval front-end's decision key lives in the TPM, and the broker signs
+//! with it only after polkit has authenticated the person
+//! ([`crate::decision`]).
 //!
 //! `MAC` is the SDS13 proof that the caller was served a key operation (an
 //! HMAC under the key, never the key). `SEARCH`, `FETCH` and `DEBUG` are the
@@ -38,6 +50,9 @@ pub const MAX_LINE: usize = 4096;
 /// The longest message a `MAC` request may carry.
 pub const MAX_MESSAGE: usize = 1024;
 
+/// The longest prompt a `DECISION-SIGN` request may carry.
+pub const MAX_PROMPT: usize = 512;
+
 /// A client request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -53,6 +68,32 @@ pub enum Request {
     /// that never contains key material, so the presence of a debug verb
     /// cannot be used to extract the key (SDS21).
     Debug,
+    /// Create the decision key of approval front-end `name` (APR-AREQ14).
+    DecisionCreate {
+        /// The front-end's name.
+        name: String,
+    },
+    /// Sign `message` with `name`'s decision key once polkit has
+    /// authenticated the person; `prompt` says what is being decided.
+    DecisionSign {
+        /// The front-end's name.
+        name: String,
+        /// The bytes to sign (ECDSA P-256 with SHA-256).
+        message: Vec<u8>,
+        /// What the person is confirming.
+        prompt: String,
+    },
+    /// Delete `name`'s decision key; nothing to delete is not an error.
+    DecisionDelete {
+        /// The front-end's name.
+        name: String,
+    },
+}
+
+/// Decode a hex field of a request line into UTF-8 text.
+fn hex_text(field: &str, what: &str) -> Result<String, String> {
+    let bytes = hex::decode(field).map_err(|_| format!("the {what} is not hex"))?;
+    String::from_utf8(bytes).map_err(|_| format!("the {what} is not UTF-8"))
 }
 
 impl Request {
@@ -81,6 +122,37 @@ impl Request {
         if line == "DEBUG" {
             return Ok(Self::Debug);
         }
+        if let Some(name) = line.strip_prefix("DECISION-CREATE ") {
+            return Ok(Self::DecisionCreate {
+                name: hex_text(name, "name")?,
+            });
+        }
+        if let Some(name) = line.strip_prefix("DECISION-DELETE ") {
+            return Ok(Self::DecisionDelete {
+                name: hex_text(name, "name")?,
+            });
+        }
+        if let Some(fields) = line.strip_prefix("DECISION-SIGN ") {
+            let mut parts = fields.split(' ');
+            let (Some(name), Some(message), Some(prompt), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err("DECISION-SIGN takes a name, a message and a prompt".to_string());
+            };
+            let message = hex::decode(message).map_err(|_| "the message is not hex".to_string())?;
+            if message.len() > MAX_MESSAGE {
+                return Err(format!("the message exceeds {MAX_MESSAGE} bytes"));
+            }
+            let prompt = hex_text(prompt, "prompt")?;
+            if prompt.len() > MAX_PROMPT {
+                return Err(format!("the prompt exceeds {MAX_PROMPT} bytes"));
+            }
+            return Ok(Self::DecisionSign {
+                name: hex_text(name, "name")?,
+                message,
+                prompt,
+            });
+        }
         Err("unknown request".to_string())
     }
 
@@ -91,6 +163,18 @@ impl Request {
             Self::Search(query) => format!("SEARCH {}", hex::encode(query)),
             Self::Fetch(id) => format!("FETCH {id}"),
             Self::Debug => "DEBUG".to_string(),
+            Self::DecisionCreate { name } => format!("DECISION-CREATE {}", hex::encode(name)),
+            Self::DecisionSign {
+                name,
+                message,
+                prompt,
+            } => format!(
+                "DECISION-SIGN {} {} {}",
+                hex::encode(name),
+                hex::encode(message),
+                hex::encode(prompt)
+            ),
+            Self::DecisionDelete { name } => format!("DECISION-DELETE {}", hex::encode(name)),
         }
     }
 }
@@ -131,6 +215,16 @@ pub enum RefusalCode {
     /// The read needs a step-up the caller has not performed (a human path;
     /// the UIs turn this into a step-up prompt; see SDS6).
     StepUpRequired,
+    /// There is no decision key of that name (APR-AREQ14).
+    NoDecisionKey,
+    /// A decision key of that name exists already.
+    DecisionKeyExists,
+    /// polkit did not authenticate the person, so nothing was signed.
+    NotConfirmed,
+    /// The custodian cannot reach a TPM, or the TPM refused the key.
+    NoTpm,
+    /// No polkit authentication agent can ask the person.
+    NoPolkitAgent,
 }
 
 impl RefusalCode {
@@ -150,11 +244,16 @@ impl RefusalCode {
             Self::NotSigned => "not-signed",
             Self::BudgetExhausted => "budget-exhausted",
             Self::StepUpRequired => "step-up-required",
+            Self::NoDecisionKey => "no-decision-key",
+            Self::DecisionKeyExists => "decision-key-exists",
+            Self::NotConfirmed => "not-confirmed",
+            Self::NoTpm => "no-tpm",
+            Self::NoPolkitAgent => "no-polkit-agent",
         }
     }
 
     /// Every code, for parsing.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 18] = [
         Self::Malformed,
         Self::NoSenderIdentity,
         Self::PeerExited,
@@ -168,6 +267,11 @@ impl RefusalCode {
         Self::NotSigned,
         Self::BudgetExhausted,
         Self::StepUpRequired,
+        Self::NoDecisionKey,
+        Self::DecisionKeyExists,
+        Self::NotConfirmed,
+        Self::NoTpm,
+        Self::NoPolkitAgent,
     ];
 
     /// The code a wire spelling names.
@@ -218,6 +322,12 @@ pub enum Response {
     /// It is hex-encoded so arbitrary masked bytes cannot forge a second line,
     /// and it carries only masked content, never key material.
     Content(Vec<u8>),
+    /// A decision key's public half: a P-256 point, uncompressed SEC1.
+    DecisionKey(Vec<u8>),
+    /// A decision signature: ECDSA P-256, the 64-byte `r || s`.
+    Signature(Vec<u8>),
+    /// The request was done and answers nothing more.
+    Done,
     /// The request was refused.
     Refused(Refusal),
 }
@@ -229,6 +339,9 @@ impl Response {
         match self {
             Self::Served(mac) => format!("SERVED {}", hex::encode(mac)),
             Self::Content(bytes) => format!("CONTENT {}", hex::encode(bytes)),
+            Self::DecisionKey(bytes) => format!("DECISION-KEY {}", hex::encode(bytes)),
+            Self::Signature(bytes) => format!("SIGNATURE {}", hex::encode(bytes)),
+            Self::Done => "DONE".to_string(),
             Self::Refused(refusal) => format!(
                 "REFUSED {} {}",
                 refusal.code,
@@ -249,6 +362,18 @@ impl Response {
             let bytes =
                 hex::decode(hex_content).map_err(|_| "the content is not hex".to_string())?;
             return Ok(Self::Content(bytes));
+        }
+        if let Some(hex_key) = line.strip_prefix("DECISION-KEY ") {
+            let bytes = hex::decode(hex_key).map_err(|_| "the key is not hex".to_string())?;
+            return Ok(Self::DecisionKey(bytes));
+        }
+        if let Some(hex_signature) = line.strip_prefix("SIGNATURE ") {
+            let bytes =
+                hex::decode(hex_signature).map_err(|_| "the signature is not hex".to_string())?;
+            return Ok(Self::Signature(bytes));
+        }
+        if line == "DONE" {
+            return Ok(Self::Done);
         }
         if let Some(rest) = line.strip_prefix("REFUSED ") {
             let (code, detail) = rest.split_once(' ').unwrap_or((rest, ""));

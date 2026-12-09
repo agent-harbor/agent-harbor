@@ -214,6 +214,10 @@ enum Command {
 /// Handle to the control link task.
 pub struct RecorderControlLink {
     commands: mpsc::Sender<Command>,
+    /// Frames for [`Self::queue_frame`], in order, to the forwarder that
+    /// waits for room in `commands` on the caller's behalf.
+    queued: mpsc::UnboundedSender<TaskManagerMessage>,
+    forwarder: tokio::task::JoinHandle<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -253,7 +257,22 @@ impl RecorderControlLink {
     ) -> Self {
         let (commands, receiver) = mpsc::channel(QUEUE_FRAMES);
         let task = tokio::spawn(run(config, routes, receiver, spool, daemon_sockets));
-        Self { commands, task }
+        let (queued, mut to_forward) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        let forwarding = commands.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(frame) = to_forward.recv().await {
+                if forwarding.send(Command::Reliable(Box::new(frame))).await.is_err() {
+                    // The link task has ended (the recorder is closing).
+                    return;
+                }
+            }
+        });
+        Self {
+            commands,
+            queued,
+            forwarder,
+            task,
+        }
     }
 
     /// A cheap handle that hands this link heartbeats ([`Self::report`]),
@@ -327,6 +346,18 @@ impl RecorderControlLink {
         let _ = self.commands.try_send(Command::Frame(Box::new(frame)));
     }
 
+    /// Queue a frame that must not be dropped, without waiting: a caller
+    /// that must not stall (the recorder's loop, which also pumps the
+    /// agent's output) hands it over here, and it is delivered as
+    /// [`Self::send_frame`] delivers, after every frame queued here before
+    /// it. The prompt answers go this way: the output burst a submit starts
+    /// fills the queue just when they are sent. [`Self::close`] delivers
+    /// what was queued before it.
+    pub fn queue_frame(&self, frame: TaskManagerMessage) {
+        // An error means the forwarder has ended with the link.
+        let _ = self.queued.send(frame);
+    }
+
     /// Queue a frame that must not be dropped: it waits for the next
     /// connection if there is none.
     pub async fn send_frame(&self, frame: TaskManagerMessage) {
@@ -360,9 +391,19 @@ impl RecorderControlLink {
 
     /// Deliver what is queued (within `timeout`) and close the connection.
     pub async fn close(self, timeout: Duration) {
+        let Self {
+            commands,
+            queued,
+            forwarder,
+            task,
+        } = self;
+        let forwarder_abort = forwarder.abort_handle();
         let (done_tx, done_rx) = oneshot::channel();
         let delivered = tokio::time::timeout(timeout, async {
-            if self.commands.send(Command::Close(done_tx)).await.is_ok() {
+            // Frames queued with `queue_frame` go before the close.
+            drop(queued);
+            let _ = forwarder.await;
+            if commands.send(Command::Close(done_tx)).await.is_ok() {
                 let _ = done_rx.await;
             }
         })
@@ -370,7 +411,8 @@ impl RecorderControlLink {
         if delivered.is_err() {
             debug!("recorder control link did not drain before the recorder exited");
         }
-        self.task.abort();
+        forwarder_abort.abort();
+        task.abort();
     }
 }
 
@@ -1599,6 +1641,122 @@ mod tests {
         assert!(
             !spool.path().exists(),
             "the spool outlived the delivery of the last report"
+        );
+    }
+
+    /// notif-routing's review of step A (2026-12-08, defect 2): the recorder
+    /// answered for a delivered prompt with a frame that is dropped when the
+    /// link's queue is full, and a submit starts the burst of output that
+    /// fills it. The server then never learned the prompt was delivered and
+    /// held every later delivery to the session behind it. A frame handed to
+    /// [`RecorderControlLink::queue_frame`] waits for room instead, without
+    /// making the caller wait, and arrives after everything queued before it.
+    #[tokio::test]
+    async fn a_queued_frame_survives_a_full_queue_and_keeps_its_order() {
+        use ah_core::task_manager_wire::{PROMPT_ACK_DELIVERED, PromptDeliveryAckPayload};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-acks".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        // Accepted, then not read for a while: the writer blocks and the
+        // queue fills behind it, as under an agent's output burst.
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        let chunk = vec![b'x'; 16 * 1024];
+        let mut offset = 0u64;
+        for _ in 0..(QUEUE_FRAMES * 2) {
+            link.forward_pty(offset, &chunk);
+            offset += chunk.len() as u64;
+            tokio::task::yield_now().await;
+        }
+        // Vacuity: the queue really is full, so a frame that may be dropped
+        // would be.
+        assert_eq!(link.commands.capacity(), 0, "the queue never filled");
+        let ack = |id: &str| {
+            TaskManagerMessage::PromptDeliveryAck(PromptDeliveryAckPayload {
+                operation_id: id.as_bytes().to_vec(),
+                accepted: PROMPT_ACK_DELIVERED,
+                detail: Vec::new(),
+            })
+        };
+        let started = std::time::Instant::now();
+        link.queue_frame(ack("op-1"));
+        link.queue_frame(ack("op-2"));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "queuing a frame made the recorder wait"
+        );
+
+        // The task manager reads again: both answers arrive, in order.
+        let mut answered = Vec::new();
+        while answered.len() < 2 {
+            if let TaskManagerMessage::PromptDeliveryAck(payload) = next_frame(&mut stream).await {
+                answered.push(String::from_utf8(payload.operation_id).expect("utf-8"));
+            }
+        }
+        assert_eq!(answered, ["op-1", "op-2"]);
+        link.close(Duration::from_secs(5)).await;
+    }
+
+    /// The answers queued just before the recorder closes its link reach the
+    /// task manager before the link closes (the recorder abandons the prompts
+    /// it still holds on its way out).
+    #[tokio::test]
+    async fn frames_queued_before_close_are_delivered_by_it() {
+        use ah_core::task_manager_wire::{PROMPT_ACK_NOT_DELIVERED, PromptDeliveryAckPayload};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-closing".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        link.queue_frame(TaskManagerMessage::PromptDeliveryAck(
+            PromptDeliveryAckPayload {
+                operation_id: b"op-held".to_vec(),
+                accepted: PROMPT_ACK_NOT_DELIVERED,
+                detail: b"the recorder ended".to_vec(),
+            },
+        ));
+        let reader = tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    TaskManagerMessage::read_from(&mut stream),
+                )
+                .await
+                {
+                    Ok(Ok(TaskManagerMessage::PromptDeliveryAck(payload))) => {
+                        return Some(payload.operation_id);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => return None,
+                }
+            }
+        });
+        link.close(Duration::from_secs(5)).await;
+        assert_eq!(
+            reader.await.expect("reader").as_deref(),
+            Some(&b"op-held"[..])
         );
     }
 

@@ -1075,8 +1075,9 @@ async fn a_dropped_reader_leaves_the_session_to_the_next_caller() {
 /// Production 0.6.18 HF-warmth: after a restart (a tracker that has built
 /// nothing), a list of sessions that ended more than the longest
 /// prompt-cache lifetime ago ([`cold_after`], 1 h) reads none of their
-/// histories: each is installed cold without a read and marked built, so a
-/// second list reads nothing either. An open session on the same page is
+/// histories: each is answered cold without a read and not tracked at all
+/// (HF-warmth2: its row says so again on the next list), so a second list
+/// reads nothing either. An open session on the same page is
 /// still built from its history, once. Over a real store
 /// ([`CacheWarmthTracker::watch_store`]): each whole-history read is counted
 /// per session (`history_loads_of`).
@@ -1112,10 +1113,10 @@ async fn test_listing_sessions_ended_over_an_hour_ago_reads_no_history() {
 
     tracker.attach_held(&mut listed, true);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !listed.iter().all(|s| tracker.hydrated_warmth(&s.id).is_some()) {
+    while tracker.hydrated_warmth("hf-warmth-live").is_none() {
         assert!(
             std::time::Instant::now() < deadline,
-            "every listed session is built"
+            "the open session is built"
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -1133,6 +1134,7 @@ async fn test_listing_sessions_ended_over_an_hour_ago_reads_no_history() {
             *count, 0,
             "{id}: ended over an hour ago, its history is not read"
         );
+        assert!(tracker.hydrated_warmth(id).is_none(), "{id}: not tracked");
     }
     assert_eq!(
         after_first[ENDED],
@@ -1152,5 +1154,383 @@ async fn test_listing_sessions_ended_over_an_hour_ago_reads_no_history() {
         loads(&listed),
         after_first,
         "a second list reads no history"
+    );
+}
+
+/// Give `session_id` a wait row WRITTEN at `written` (its `updated_at`: a
+/// backfill or a lazy derive writes it now), whose state started at
+/// `state_since` and whose wait started at `entered_at` (its event times;
+/// a fixture row, its other columns minimal).
+async fn wait_row(
+    db: &ah_local_db::Database,
+    session_id: &str,
+    written: DateTime<Utc>,
+    state_since: Option<DateTime<Utc>>,
+    entered_at: Option<DateTime<Utc>>,
+) {
+    let rfc3339 = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query(
+        "INSERT INTO session_wait_state \
+         (session_id, fold, fold_version, origin, state_since, entered_at, updated_at) \
+         VALUES (?, '{}', 1, 'fixture', ?, ?, ?)",
+    )
+    .bind(session_id)
+    .bind(state_since.map(|at| at.timestamp_millis()))
+    .bind(entered_at.map(rfc3339))
+    .bind(rfc3339(written))
+    .execute(db.pool())
+    .await
+    .expect("a wait row");
+}
+
+/// Give `session_id` a recording summary modified at `at` (a fixture row).
+async fn recording_row_at(db: &ah_local_db::Database, session_id: &str, at: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO recording_summaries (session_id, org_id, fold_version, file_identity, \
+         head_bytes, boundary_bytes, folded_offset, recording_len, recording_modified_ms, \
+         agent_event_count, fold_state, updated_at) \
+         VALUES (?, 'org', 1, 'fixture', x'', x'', 0, 0, ?, 0, '{}', ?)",
+    )
+    .bind(session_id)
+    .bind(at.timestamp_millis())
+    .bind(at.to_rfc3339())
+    .execute(db.pool())
+    .await
+    .expect("a recording row");
+}
+
+/// Production 0.6.18 HF-cold-open: an OPEN session (no `ended_at`; on
+/// production about 1,010 `interrupted` and 178 `stopped` rows, most long
+/// dead) idle for longer than [`cold_after`] (1 h) is installed cold, its
+/// history not read, whatever its status. Its last activity is the latest of
+/// its record's `updated_at`, its wait's event times (its state's start and
+/// its wait's start) and its recording's modification time, read from the
+/// database ([`DatabaseSessionActivity`]). Each of those alone keeps a session
+/// active within the hour warm: it is still built from its history. A detail
+/// read of a stale open session reads no history either.
+///
+/// HF-cold-open2: the wait row's WRITE time (`updated_at`) is not activity.
+/// On Build C the wait-state backfill and the lazy derive wrote idle
+/// sessions' rows at list time, so each looked active and was read whole
+/// (`cache_warmth` loads kept rising, ~60 per 5 min). The stale sessions
+/// here have rows written just now.
+///
+/// Revert checks: [`open_cold_by_age`] always `false` (the ended-only rule),
+/// or the wait's `updated_at` read as its activity (HF-cold-open as first
+/// built): the stale sessions are read, and their assertions fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_listing_open_sessions_idle_over_an_hour_reads_no_history() {
+    use crate::handlers::sessions::history_loads_of;
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("a database"));
+    let store: Arc<dyn SessionStore> =
+        Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&db)));
+    let tracker = CacheWarmthTracker::builder()
+        .session_activity(Arc::new(DatabaseSessionActivity::new(Arc::clone(&db))))
+        .build();
+    tracker.watch_store(&store);
+    let now = Utc::now();
+    let ago = |minutes: i64| now - ChronoDuration::minutes(minutes);
+    let open = |id: &str, status: SessionStatus, updated: DateTime<Utc>| {
+        let mut session = claude_session(id, false);
+        session.status = status;
+        session.started_at = Some(ago(600));
+        session.ended_at = None;
+        session.updated_at = updated;
+        session
+    };
+
+    // Stale: every activity over an hour old, or absent. Two have wait rows
+    // a backfill derived just now (written now, HF-cold-open2).
+    let stale_interrupted = open(
+        "hf-co-stale-interrupted",
+        SessionStatus::Interrupted,
+        ago(180),
+    );
+    wait_row(&db, &stale_interrupted.id, ago(0), None, None).await;
+    recording_row_at(&db, &stale_interrupted.id, ago(90)).await;
+    let stale_running = open("hf-co-stale-running", SessionStatus::Running, ago(180));
+    wait_row(&db, &stale_running.id, ago(0), Some(ago(75)), Some(ago(80))).await;
+    let stale_stopped = open("hf-co-stale-stopped", SessionStatus::Stopped, ago(180));
+    // Active within the hour by one source each.
+    let fresh_state = open("hf-co-fresh-state", SessionStatus::Running, ago(180));
+    wait_row(&db, &fresh_state.id, ago(120), Some(ago(5)), None).await;
+    let fresh_wait = open("hf-co-fresh-wait", SessionStatus::Running, ago(180));
+    wait_row(&db, &fresh_wait.id, ago(120), Some(ago(200)), Some(ago(5))).await;
+    let fresh_recording = open(
+        "hf-co-fresh-recording",
+        SessionStatus::Interrupted,
+        ago(180),
+    );
+    wait_row(&db, &fresh_recording.id, ago(0), None, None).await;
+    recording_row_at(&db, &fresh_recording.id, ago(5)).await;
+    let fresh_record = open("hf-co-fresh-record", SessionStatus::Running, ago(10));
+
+    let stale = [stale_interrupted, stale_running, stale_stopped];
+    let fresh = [fresh_state, fresh_wait, fresh_recording, fresh_record];
+    let mut listed: Vec<Session> = stale.iter().chain(fresh.iter()).cloned().collect();
+    let cold_before = tracker.cold_installs();
+
+    tracker.attach_held(&mut listed, true);
+    eventually("every listed session is built", || {
+        listed.iter().all(|session| tracker.hydrated_warmth(&session.id).is_some())
+    })
+    .await;
+    tracker.settled().await;
+
+    for session in &stale {
+        assert_eq!(
+            history_loads_of(&session.id),
+            0,
+            "{}: open, idle over an hour, its history is not read",
+            session.id
+        );
+    }
+    for session in &fresh {
+        assert_eq!(
+            history_loads_of(&session.id),
+            1,
+            "{}: active within the hour, still built from its history",
+            session.id
+        );
+    }
+    assert_eq!(tracker.cold_installs() - cold_before, 3, "installed cold");
+
+    // Built for good: a second list reads nothing.
+    tracker.attach_held(&mut listed, true);
+    tracker.settled().await;
+    for session in stale.iter().chain(fresh.iter()) {
+        assert!(
+            history_loads_of(&session.id) <= 1,
+            "{}: read at most once",
+            session.id
+        );
+    }
+
+    // A detail read of a stale open session the tracker has not seen reads
+    // no history either.
+    let detail = open("hf-co-stale-detail", SessionStatus::Interrupted, ago(180));
+    wait_row(&db, &detail.id, ago(0), Some(ago(100)), None).await;
+    let read = std::sync::atomic::AtomicBool::new(false);
+    let _ = tracker
+        .session_warmth(&detail, || async {
+            read.store(true, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        })
+        .await;
+    assert!(
+        !read.load(std::sync::atomic::Ordering::SeqCst),
+        "a detail read of a stale open session reads no history"
+    );
+}
+
+/// A history source over fixed records that counts its history reads.
+struct CountingHistory {
+    sessions: HashMap<String, Session>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl SessionHistorySource for CountingHistory {
+    async fn session(&self, session_id: &str) -> Option<Session> {
+        self.sessions.get(session_id).cloned()
+    }
+
+    async fn history(&self, _session_id: &str) -> Vec<SessionEvent> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Vec::new()
+    }
+}
+
+/// A tracker on `clock` whose sessions' account `claude:sub` is a
+/// subscription, over `source`.
+fn tracker_over(clock: Arc<ManualWarmthClock>, source: Arc<CountingHistory>) -> CacheWarmthTracker {
+    let tracker = CacheWarmthTracker::builder()
+        .clock(clock)
+        .auth_modes(Arc::new(FixedAuthModes(HashMap::from([(
+            "claude:sub".to_string(),
+            AuthMode::Subscription,
+        )]))))
+        .build();
+    tracker.set_history_source(source);
+    tracker
+}
+
+/// Build `session_id` from live events: a first request starts its
+/// hydration (which reads the history the store holds, here none, so that
+/// request itself is not kept), then `count` more, one a second from
+/// `from_secs`. The clock is the caller's.
+async fn build_with_requests(
+    tracker: &CacheWarmthTracker,
+    session_id: &str,
+    from_secs: i64,
+    count: i64,
+) {
+    tracker.observe(session_id, &llm_request(from_secs, false, Some("sub")));
+    tracker.settled().await;
+    for n in 1..=count {
+        tracker.observe(session_id, &llm_request(from_secs + n, true, Some("sub")));
+    }
+    tracker.settled().await;
+}
+
+/// Wait (at most 30 s) until `done` holds, the tracker's worker running
+/// its sweeps meanwhile.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Production 0.6.18 HF-warmth2: a session that goes cold by age (no
+/// activity for [`cold_after`], 1 h) keeps none of its observations. The
+/// tracker's sweep makes an open session a cold tombstone: still built (no
+/// read queues its history again), no heap of its own, a fixed size per
+/// entry; an ended one it drops (its row says it is cold, HF-warmth). A
+/// live event warms a tombstone again from its record and the event, no
+/// history read.
+///
+/// Revert check: no session cold by age (`TrackedSession::cold_at` always
+/// `false`): each keeps its 1000 requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_session_cold_by_age_keeps_no_observations() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const OPEN: usize = 3;
+    let clock = Arc::new(ManualWarmthClock::new(at(0)));
+    let mut records = (0..OPEN)
+        .map(|n| claude_session(&format!("hf-warmth2-open-{n}"), false))
+        .collect::<Vec<_>>();
+    let mut ended = claude_session("hf-warmth2-ended", false);
+    ended.status = SessionStatus::Completed;
+    ended.ended_at = Some(at(1_000));
+    ended.updated_at = at(1_000);
+    records.push(ended);
+    let source = Arc::new(CountingHistory {
+        sessions: records.iter().map(|s| (s.id.clone(), s.clone())).collect(),
+        loads: Default::default(),
+    });
+    let tracker = tracker_over(Arc::clone(&clock), Arc::clone(&source));
+    for session in &records {
+        build_with_requests(&tracker, &session.id, 0, 1_000).await;
+        assert_eq!(
+            tracker.tracked_requests(&session.id),
+            Some(1_000),
+            "{}",
+            session.id
+        );
+    }
+    clock.set(at(1_000));
+    tracker.settled().await;
+    let loads = source.loads.load(SeqCst);
+    assert_eq!(loads, records.len(), "one history read each, to build it");
+
+    // Past the hour, and past the next sweep.
+    clock.set(at(1_000 + 3_600 + 2 * SWEEP_INTERVAL_SECS));
+    eventually("the sweep drops the cold sessions' observations", || {
+        tracker.tracked_totals().1 == 0
+    })
+    .await;
+    for session in &records[..OPEN] {
+        assert_eq!(
+            tracker.tracked_requests(&session.id),
+            Some(0),
+            "{}",
+            session.id
+        );
+        assert!(
+            tracker.is_heap_free_tombstone(&session.id),
+            "{}: a heap-free tombstone",
+            session.id
+        );
+        assert_eq!(
+            tracker.hydrated_warmth(&session.id),
+            Some(None),
+            "{}: still built, no estimate",
+            session.id
+        );
+    }
+    assert_eq!(
+        tracker.tracked_requests("hf-warmth2-ended"),
+        None,
+        "an ended session's entry is dropped"
+    );
+    assert_eq!(
+        tracker.tracked_totals().0,
+        OPEN,
+        "the open sessions' tombstones only"
+    );
+    // A tombstone costs its key and this, whatever its history was.
+    assert!(
+        CacheWarmthTracker::tombstone_size() <= 2_048,
+        "a tombstone is {} bytes",
+        CacheWarmthTracker::tombstone_size()
+    );
+    // Listing them reads nothing.
+    let mut listed = records[..OPEN].to_vec();
+    tracker.attach_held(&mut listed, true);
+    tracker.settled().await;
+    assert_eq!(source.loads.load(SeqCst), loads, "no history read again");
+
+    // A live event warms one again: its record and the event, no history.
+    let now = 1_000 + 3_600 + 2 * SWEEP_INTERVAL_SECS + 1;
+    tracker.observe(&records[0].id, &llm_request(now, false, Some("sub")));
+    eventually("a live event warms a tombstone", || {
+        tracker.estimate(&records[0].id).is_some()
+    })
+    .await;
+    assert_eq!(tracker.tracked_requests(&records[0].id), Some(1));
+    assert_eq!(
+        source.loads.load(SeqCst),
+        loads,
+        "warmed without a history read"
+    );
+}
+
+/// Production 0.6.18 HF-warmth2: under a long-running workload (two new
+/// sessions a minute, 50 requests each, for three hours of the tracker's
+/// clock), the requests the tracker holds stay bounded by the sessions
+/// active within the last hour (and a sweep), not by every session it ever
+/// saw.
+///
+/// Revert check: no session cold by age: every session's requests are kept,
+/// three times the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_the_tracker_stays_bounded_by_the_last_hours_sessions() {
+    const MINUTES: i64 = 180;
+    const PER_MINUTE: i64 = 2;
+    const REQUESTS: i64 = 50;
+    let clock = Arc::new(ManualWarmthClock::new(at(0)));
+    let ids = (0..MINUTES * PER_MINUTE)
+        .map(|n| format!("hf-warmth2-load-{n}"))
+        .collect::<Vec<_>>();
+    let source = Arc::new(CountingHistory {
+        sessions: ids.iter().map(|id| (id.clone(), claude_session(id, false))).collect(),
+        loads: Default::default(),
+    });
+    let tracker = tracker_over(Arc::clone(&clock), source);
+    let mut most = 0;
+    for minute in 0..MINUTES {
+        clock.set(at(minute * 60));
+        for k in 0..PER_MINUTE {
+            let id = &ids[usize::try_from(minute * PER_MINUTE + k).expect("index")];
+            build_with_requests(&tracker, id, minute * 60, REQUESTS).await;
+        }
+        clock.set(at((minute + 1) * 60));
+        tracker.settled().await;
+        tokio::task::yield_now().await;
+        most = most.max(tracker.tracked_totals().1);
+    }
+    // The last hour's sessions, plus those of the minutes a sweep may lag.
+    let bound = usize::try_from(PER_MINUTE * REQUESTS * (60 + 2 * SWEEP_INTERVAL_SECS / 60 + 2))
+        .expect("bound");
+    let ever = usize::try_from(MINUTES * PER_MINUTE * REQUESTS).expect("ever");
+    eventually("the tracker is bounded by the last hour's sessions", || {
+        tracker.tracked_totals().1 <= bound
+    })
+    .await;
+    assert!(
+        most <= bound + usize::try_from(PER_MINUTE * REQUESTS).expect("one minute"),
+        "at most {most} requests held (bound {bound}, ever {ever})"
     );
 }

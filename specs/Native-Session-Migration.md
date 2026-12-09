@@ -359,6 +359,11 @@ That vocabulary is pinned for five agents:
   event (a prompt of an image only): a file with no conversation event that
   holds one has lost a message, and is refused.
 
+A session file of no bytes at all, which an agent created and never wrote,
+has no record to convert and is an empty session too (FSA8: two Codex
+rollouts and one Goose log on one host). A file whose only line is still
+being written, with no newline yet, is not: its record is not complete.
+
 A file of records the agent does not write is still refused. For every other
 agent, zero conversation events remains a refusal until fixtures pin that
 agent's non-conversational records too. Example: an AntiGravity transcript of

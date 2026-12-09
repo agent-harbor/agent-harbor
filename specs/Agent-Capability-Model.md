@@ -332,7 +332,9 @@ facet says the version can select
     commands);
   - `features`: for a concept with sub-features, each one's support (a command
     template's `arguments`, `positional`, `shell` and `file` placeholders, its
-    per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
+    per-command `model` and its `subagent`, and `headless`: whether a
+    headless launch expands a command, a record listing it `unsupported`
+    delivering commands to interactive launches only; a subagent's `tools`, `model`, `effort`,
     `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
     instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
     a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,

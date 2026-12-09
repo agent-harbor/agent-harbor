@@ -12,7 +12,7 @@
 //! database, whose obligation records a revision of the production recovery
 //! capability registry, so a met verdict goes through the real
 //! `SessionObligationStore::commit_terminal`; a real notification store
-//! (SQLite file), whose queue is the one `ah agent monitor` reads; and real
+//! (SQLite file), whose queue is the one `ah agent notifications` reads; and real
 //! validator processes (POSIX shell commands) run in a real workspace
 //! directory.
 //!

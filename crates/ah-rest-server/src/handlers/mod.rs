@@ -100,6 +100,7 @@ pub mod openapi;
 pub mod platform;
 pub mod projects;
 pub mod proposals;
+pub(crate) mod recorder_liveness;
 pub mod recording;
 pub mod recording_rpc;
 pub mod remote_view;

@@ -27,7 +27,7 @@
 //!   to start a long-running command whose stdout lines reach the
 //!   conversation *as they arrive* while the agent keeps working — per
 //!   [`VERIFIED_STREAM_WATCH_TOOLS`]. It is what the LLM API proxy's
-//!   first-response monitor bootstrap calls `ah agent monitor` under
+//!   first-response monitor bootstrap calls `ah agent notifications` under
 //!   (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 //!   bootstrap"), and each verified row also records **whether the agent can
 //!   receive and act on that output while a foreground command is in
@@ -671,7 +671,7 @@ pub enum TuiTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NotificationTier {
-    /// The agent tails `ah agent monitor` continuously.
+    /// The agent tails `ah agent notifications` continuously.
     NativeStream,
     /// An Agent-Harbor-installed hook drains the queue at the agent's next
     /// tool call or model step.
@@ -844,7 +844,7 @@ impl NotificationCapability {
         }
     }
 
-    /// Whether the agent receives and can act on `ah agent monitor` output
+    /// Whether the agent receives and can act on `ah agent notifications` output
     /// while a foreground command is in flight. `false` unless a verified
     /// stream contract says so: an agent whose tool was not verified for
     /// this version, or that has none, is assumed to be blocked by a
@@ -900,7 +900,7 @@ impl NotificationCapability {
     ///
     /// A verified background stream-watching tool is `native-stream` when the
     /// agent's traffic passes the LLM API proxy: the proxy's first-response
-    /// bootstrap starts `ah agent monitor` under that tool. Unproxied, nothing
+    /// bootstrap starts `ah agent notifications` under that tool. Unproxied, nothing
     /// starts the monitor for the agent, and the tier falls through to the
     /// rest of the chain.
     ///
@@ -1280,7 +1280,7 @@ mod tests {
 
     /// The record's answer for `[anti_halting.process_timeouts] mode = "auto"`
     /// (Agent Notification Channel M11): Claude Code at a verified version
-    /// cannot act on `ah agent monitor` output during a foreground command, so
+    /// cannot act on `ah agent notifications` output during a foreground command, so
     /// its foreground stalls resolve to `auto_background`; neither can an
     /// unverified version or an agent with no verified stream tool; a verified
     /// row that can resolves to `monitor`. Pins the record → resolution path

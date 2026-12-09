@@ -8,7 +8,7 @@ Namespace `AHLIB`.
 
 <a id="ahlib-areq1"></a>
 
-### AHLIB-AREQ1: ah-lib carries world data, updated independently of Agent Harbor releases behind a stable, versioned contract `[status:proposed]`
+### AHLIB-AREQ1: ah-lib carries world data, updated independently of Agent Harbor releases behind a stable, versioned contract `[status:approved]`
 
 Stated by the operator on 2026-12-08:
 
@@ -227,12 +227,19 @@ become a data kind of their own, with their own schema, when they move into
   version can ignore (a new optional field) keeps the version; any other
   change is a new version.
 - **An unknown version is refused and reported, never guessed at.** A file
-  whose schema or schema version the running Agent Harbor does not read, or
-  that does not parse, is not used. The operation that needed it reports the
-  file, its schema and version and the versions this Agent Harbor reads (for
-  the model tiers, a launch report line), and the data that file would have
-  replaced stays in effect: the same file from the next layer down the overlay
-  chain, ending at the copy embedded in the release.
+  whose schema or schema version the running Agent Harbor does not read, that
+  does not parse, or that breaks the rules of its schema version (a tier
+  naming a model the catalog does not list, a file not named after its
+  provider), is not used. The operation that needed it reports the file, its
+  schema and version and the versions this Agent Harbor reads (for the model
+  tiers, a launch report line), and the data that file would have replaced
+  stays in effect: the same file from the next layer down the overlay chain,
+  ending at the copy embedded in the release. The embedded copy ends the
+  chain even when a base `ah-lib` is configured (which replaces the embedded
+  copy of every other asset), because it is the one copy certain to carry a
+  schema version the running Agent Harbor reads. Keys a reader of the file's
+  version does not know are ignored, which is what lets a new optional field
+  keep the version.
 - **Read through the ah-lib overlay chain.** World data is read through the
   ah-lib overlay chain the trusted configuration layers select
   ([Packaging.md § Customization](../Packaging.md#customization),
@@ -262,6 +269,26 @@ which of those models an agent version can select is a static fact of the
 not world data. For example, the OpenAI catalog's tiers as of 2026-12-08,
 which Codex resolves to: `fast` `gpt-6-luna`, `balanced` `gpt-6.1-sol`,
 `strongest` `gpt-6-astra`.
+
+Schema version 1 of `provider-models`:
+
+| Key                                                     | Meaning                                                                                                                                                                                                     |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`, `schema-version`                              | `"provider-models"`, `1`.                                                                                                                                                                                   |
+| `provider`                                              | The provider (`openai`, `anthropic`, `google`); the file is named `<provider>.toml`. A provider name is lowercase ASCII letters, digits and `-`.                                                            |
+| `display-name`                                          | Optional.                                                                                                                                                                                                   |
+| `refresh-interval-days`                                 | How often the catalog's facts must be rechecked (at least 1).                                                                                                                                               |
+| `[[models]]`                                            | One per current model: `id`, optional `aliases` (other names the model is selected by, such as Claude Code's `haiku`; every id and alias is unique in the file), optional `description`, and the fact keys. |
+| `[models.price]`                                        | Optional (a price with no source is left out, not guessed): USD per million tokens, `input` and `output`, optional `cached-input` and `cache-write`, and the fact keys.                                     |
+| `[tiers.fast]`, `[tiers.balanced]`, `[tiers.strongest]` | Optional: `models`, a non-empty list of the catalog's model ids or aliases in order of preference, and the fact keys.                                                                                       |
+| Fact keys                                               | `as-of` (a TOML local date), `source` (non-empty), optional `note` (a qualification, such as a price's prompt-length band).                                                                                 |
+
+One catalog serves every launcher of its provider: a launcher takes, per
+tier, the first listed model its own catalog offers. For example Google's
+`fast` lists `gemini-4-hydrogen` (Antigravity CLI's fast model, per the
+operator on 2026-12-07; agy 1.5.18 offers it as `gemini-4-hydrogen-low`,
+one of the model's aliases) before `gemini-3.1-flash-lite` (Gemini CLI's, which
+offers no Gemini 4 model).
 
 ---
 

@@ -9987,6 +9987,62 @@ fn an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run() 
 /// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
 /// wrapper's connect was refused with `EPERM`.
 ///
+/// SDS7 (operator ruling 2026-12-07): a sandboxed host-home launch withholds
+/// the projection root from the agent. The rule was dropped once without a
+/// test noticing (7915bc0590 discarded `deny_read`'s result; fixed in
+/// 744f6f313a, issue
+/// `2026-12-08-the-macos-launch-drops-the-projection-roots-deny-rule-and-agents-does-not-compile-for-darwin`),
+/// so the generated Seatbelt profile itself is checked: it denies reading and
+/// writing the root by every form Seatbelt matches it by, the path it is
+/// reached through and its resolved form. The root is reached through a
+/// symbolic link, as `/var/folders/…` reaches `/private/var/folders/…`.
+///
+/// @tag sandbox
+/// @spec specs/Sensitive-Data-Sources.md
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_profile_denies_the_host_home_projection_root() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let real = scratch.path().join("real");
+    std::fs::create_dir_all(real.join("projections")).expect("real projection root");
+    let linked = scratch.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let root = linked.join("projections");
+    let home = root.join("codex-1234");
+    std::fs::create_dir_all(&home).expect("a projection home");
+    let exposure = host_home_projection::SandboxProjectionExposure {
+        hidden_root: root.clone(),
+        writable_homes: vec![home],
+    };
+
+    let config = exposure.deny_hidden_root(ah_macos_launcher::LauncherConfig::new(vec![
+        "/usr/bin/true".to_string(),
+    ]));
+    let profile = ah_macos_launcher::seatbelt_profile_text(&config);
+
+    let resolved = root.canonicalize().expect("canonical projection root");
+    assert_ne!(resolved, root, "precondition: the root resolves elsewhere");
+    for form in [&root, &resolved] {
+        for rule in ["file-read*", "file-write*"] {
+            let deny = format!("(deny {rule} (subpath \"{}\"))", form.display());
+            assert!(
+                profile.contains(&deny),
+                "the profile lacks `{deny}`:\n{profile}"
+            );
+        }
+    }
+    // Negative control: a profile built without the exposure denies neither.
+    let bare =
+        ah_macos_launcher::seatbelt_profile_text(&ah_macos_launcher::LauncherConfig::new(vec![
+            "/usr/bin/true".to_string(),
+        ]));
+    assert!(
+        !bare.contains(&resolved.display().to_string()),
+        "anti-vacuity: the bare profile names the root:\n{bare}"
+    );
+}
+
 /// Real directories and socket paths, no mocks: the helper's only input from
 /// the world is how each path resolves.
 ///
@@ -14602,7 +14658,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     );
 }
 
-/// Agent notification channel M9: the first-response `ah agent monitor`
+/// Agent notification channel M9: the first-response `ah agent notifications`
 /// bootstrap is resolved only for a session whose traffic passes an LLM API
 /// proxy and whose agent's background stream-watching tool the capability
 /// record verifies for the version it reports. Nothing else is probed: an
@@ -14681,7 +14737,9 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert!(
         spec.command.contains("--session=ses_m9")
             && spec.command.contains(&format!("--database={}", binding.database().display()))
-            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+            && spec
+                .command
+                .starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent notifications"),
         "{}",
         spec.command
     );
@@ -19917,4 +19975,177 @@ fn every_agent_has_a_distinct_managed_home() {
         assert_eq!(AgentStartArgs::managed_agent_home_name(agent), name);
     }
     assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
+}
+
+/// The seeded Manager launch's up-front choice skips an account the operator
+/// disabled (`ah credentials disable`, MAS-AREQ8), whichever of two Claude
+/// accounts it is; with only a disabled account it pins none (step-0 smoke
+/// 7, 2026-12-08: the launch chose a disabled account twice).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_seeded_launch_never_chooses_a_disabled_account() {
+    use crate::agent::launch_credentials::{SeededLaunchAccount, choose_seeded_launch_account};
+    use ah_credentials::standing::{StandingChange, StandingSource, StandingState, set_standing};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("seeded-launch-disabled-account");
+    let claude: Vec<_> = hl5_accounts()
+        .into_iter()
+        .filter(|(_, agent, _)| *agent == AgentSoftware::Claude)
+        .collect();
+    let disable = |name: &'static str| async move {
+        set_standing(
+            &ah_credentials::CredentialsConfig::default(),
+            name,
+            AgentSoftware::Claude,
+            StandingChange {
+                state: StandingState::Disabled,
+                detail: "organization refuses subscription access".into(),
+                source: StandingSource::Operator,
+                actor: "test/operator".into(),
+            },
+            1_765_152_000_000,
+        )
+        .await
+        .expect("disable the account");
+    };
+    for (disabled, other) in [
+        ("hl5-claude-setup", "hl5-claude-oauth"),
+        ("hl5-claude-oauth", "hl5-claude-setup"),
+    ] {
+        let fixture = Hl5Fixture::with_accounts(claude.clone(), &[]).await;
+        disable(disabled).await;
+        assert_eq!(
+            choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+            SeededLaunchAccount::Chosen(other.into()),
+            "with {disabled} disabled"
+        );
+    }
+    let only: Vec<_> =
+        claude.iter().filter(|(n, _, _)| *n == "hl5-claude-setup").cloned().collect();
+    let fixture = Hl5Fixture::with_accounts(only, &[]).await;
+    disable("hl5-claude-setup").await;
+    assert_eq!(
+        choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+        SeededLaunchAccount::NoStoredAccount
+    );
+}
+
+/// SAC-M8 (`specs/Configuration.md` § "The session preamble of an `assembly`
+/// launch"): the session preamble a launch may carry in the agent's
+/// instruction file is offered only for a launch with a first turn of its
+/// own. An empty start offers none, so nothing writes the preamble into the
+/// file and it rides the first follow-up instead, exactly once. A launch
+/// with a prompt offers the text in front of the prompt, split from the
+/// prompt as typed; an agent with a system-prompt channel (Claude Code) and a
+/// host-home launch offer none.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_empty_start_keeps_its_preamble_for_the_first_follow_up() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["cmd"];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    const TYPED: &str = "/review src/lib.rs";
+
+    // An empty start: no file preamble, and the follow-up carries it.
+    let empty = parse(&["--agent", "codex"]);
+    let config = empty
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert!(config.prompt.is_none(), "an empty start has no first turn");
+    assert_eq!(
+        empty
+            .session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
+            .unwrap(),
+        None,
+        "an empty start offers no preamble for the instruction file"
+    );
+    let follow_up = empty
+        .role_preamble_for_first_follow_up()
+        .unwrap()
+        .expect("a follow-up preamble");
+    assert!(
+        follow_up.starts_with("# Agent Harbor Environment System Instructions"),
+        "the first follow-up carries the preamble: {follow_up}"
+    );
+
+    // A launch with a prompt: the text in front of the prompt, and the
+    // prompt as typed.
+    let typed = parse(&["--agent", "codex", "--prompt", TYPED]);
+    let config = typed
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    let composed = config.prompt.clone().expect("the composed first turn");
+    let preamble = typed
+        .session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
+        .unwrap()
+        .expect("a launch with a prompt offers its preamble");
+    assert_eq!(preamble.typed, TYPED);
+    assert!(
+        preamble.text.starts_with("# Agent Harbor Environment System Instructions"),
+        "{}",
+        preamble.text
+    );
+    assert_eq!(composed, format!("{}\n\n{TYPED}", preamble.text));
+    assert_eq!(
+        typed.role_preamble_for_first_follow_up().unwrap(),
+        None,
+        "a launch with a first turn carries no follow-up preamble"
+    );
+
+    // Claude Code has a system-prompt channel: unchanged.
+    let claude = parse(&["--agent", "claude", "--prompt", TYPED]);
+    let config = claude
+        .build_agent_config(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some(TYPED));
+    assert_eq!(
+        claude
+            .session_preamble_for_instruction_file(AgentSoftware::Claude, &config)
+            .unwrap(),
+        None
+    );
+
+    // The user's own home has no session-private instruction file.
+    let host = parse(&[
+        "--agent",
+        "codex",
+        "--home-isolation",
+        "host",
+        "--prompt",
+        TYPED,
+    ]);
+    let config = host
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        host.session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
+            .unwrap(),
+        None
+    );
 }

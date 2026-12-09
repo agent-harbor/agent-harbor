@@ -987,7 +987,7 @@ async fn test_events_stay_queued_without_a_boundary() {
 }
 
 /// No event reaches the agent twice through two readers. TUI injection's
-/// claims are refused while the session's own `ah agent monitor` is attached
+/// claims are refused while the session's own `ah agent notifications` is attached
 /// and skip what the monitor wrote out, and skip what another tier (the
 /// Active Proxy note of an earlier, proxied launch of the session) delivered.
 ///
@@ -1535,7 +1535,7 @@ async fn test_session_prompt_of_a_proxy_inject_launch_explains_the_harness_eleme
 }
 
 /// A proxied Claude Code inside the verified stream-watching range is
-/// bootstrapped onto `ah agent monitor` (`native-stream`); its prompt explains
+/// bootstrapped onto `ah agent notifications` (`native-stream`); its prompt explains
 /// the monitor's lines, not the note that stands in until the monitor attaches.
 ///
 /// @tag notifications

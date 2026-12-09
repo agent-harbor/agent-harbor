@@ -408,7 +408,7 @@ pub(crate) fn bind_proxy_note_drain_endpoint(
 }
 
 /// Bind a monitor drain endpoint (Agent Notification Channel M5) for
-/// `binding`'s session: the session's own `ah agent monitor`, inside the
+/// `binding`'s session: the session's own `ah agent notifications`, inside the
 /// agent's sandbox, records its presence and its deliveries through it, so
 /// the Active Proxy note and the monitor bootstrap see it
 /// (`crate::notification_drain`, `DrainReader::Monitor`). The scope —
@@ -435,7 +435,7 @@ pub(crate) fn bind_monitor_drain_endpoint(
                 operation = "proxy_note",
                 session_id = binding.session_id(),
                 socket = %endpoint.socket_path().display(),
-                "bound the session's monitor endpoint; its own ah agent monitor records its \
+                "bound the session's monitor endpoint; its own ah agent notifications records its \
                  presence and deliveries through it"
             );
             Some(endpoint)
@@ -452,7 +452,7 @@ pub(crate) fn bind_monitor_drain_endpoint(
     }
 }
 
-/// Whether the session's own `ah agent monitor` can record its presence and
+/// Whether the session's own `ah agent notifications` can record its presence and
 /// deliveries in `database` without a monitor endpoint: never inside this
 /// launch's own Linux local sandbox (`agent_in_local_sandbox`), which may deny
 /// the write, and otherwise only when this process — whose privileges the agent
@@ -537,7 +537,7 @@ pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::A
     AgentType::from_software(software).filter(|agent_type| *agent_type != AgentType::Cursor)
 }
 
-/// Why the `ah agent monitor` a bootstrap would start for `binding` could not
+/// Why the `ah agent notifications` a bootstrap would start for `binding` could not
 /// read its session, when this process can tell it could not; `None` when it
 /// can, and when this process cannot tell
 /// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -842,7 +842,7 @@ pub(crate) fn prefix_normalization_launch_check(
     Ok(())
 }
 
-/// The first-response `ah agent monitor` bootstrap for this launch (Agent
+/// The first-response `ah agent notifications` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 /// bootstrap"): the spec the LLM API proxy is handed, and what the agent must
@@ -900,7 +900,7 @@ pub(crate) async fn monitor_bootstrap_for_launch(
             component = "ah-cli",
             operation = "monitor_bootstrap",
             agent = executor.name(),
-            "no session binding or ah binary for the ah agent monitor bootstrap; the session \
+            "no session binding or ah binary for the ah agent notifications bootstrap; the session \
              is not bootstrapped"
         );
         return None;
@@ -911,7 +911,7 @@ pub(crate) async fn monitor_bootstrap_for_launch(
             operation = "monitor_bootstrap",
             agent = executor.name(),
             session_id = binding.session_id(),
-            "the session is not bootstrapped: the ah agent monitor it would start could not \
+            "the session is not bootstrapped: the ah agent notifications it would start could not \
              read it ({reason})"
         );
         return None;
@@ -1070,7 +1070,7 @@ fn configured_monitor_rearm_bounds(
 ///   note as its delivery. An agent the record does not know falls back here,
 ///   as the spec requires.
 /// - `native-stream` gets the note as its **fallback**: the monitor bootstrap
-///   only starts `ah agent monitor` on a request that offers the stream tool,
+///   only starts `ah agent notifications` on a request that offers the stream tool,
 ///   which the provider can withhold (Claude Code's `Monitor` is gated
 ///   server-side and deferred behind tool search). Until the session's own
 ///   monitor is attached, the note delivers; once it is, the note's claims
@@ -4364,7 +4364,7 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub extra_mcp_servers: Vec<ah_domain_types::mcp::McpServerConfig>,
 
-    /// The first-response `ah agent monitor` bootstrap resolved for this
+    /// The first-response `ah agent notifications` bootstrap resolved for this
     /// launch (Agent Notification Channel M9; [`monitor_bootstrap_for_launch`]),
     /// handed to the LLM API proxy the session's traffic passes: the
     /// transparent-capture wrapper's `--monitor-bootstrap`, or a managed proxy
@@ -4800,7 +4800,7 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_NOTIFICATION_HOLD_REASON",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
-    // of the notification queue (`ah agent monitor`, the notification hook)
+    // of the notification queue (`ah agent notifications`, the notification hook)
     // and its producers resolve the session within it, so dropping it would
     // make a non-default-tenant session invisible to its own agent.
     "AH_TENANT_ID",
@@ -10416,7 +10416,7 @@ impl AgentStartArgs {
 
         // Agent notification channel M9 (`native-stream`): for an agent whose
         // background stream-watching tool is verified, the LLM API proxy the
-        // session passes starts `ah agent monitor` under that tool on the
+        // session passes starts `ah agent notifications` under that tool on the
         // first request. Resolved here, while the binding is at hand; handed
         // to the proxy below (managed proxy) or by the capture wrapper.
         //
@@ -10545,7 +10545,7 @@ impl AgentStartArgs {
             }
         }
 
-        // The session's own `ah agent monitor` runs inside the agent's
+        // The session's own `ah agent notifications` runs inside the agent's
         // sandbox, which may deny it the database write, and the note and the
         // monitor bootstrap rely on the rows it writes (presence, and before
         // every write how far it is about to deliver) to never deliver one
@@ -10612,7 +10612,7 @@ impl AgentStartArgs {
                             component = "ah-cli",
                             operation = "proxy_note",
                             session_id = %spec.session_id,
-                            "the session's own ah agent monitor could record neither its \
+                            "the session's own ah agent notifications could record neither its \
                              presence nor its deliveries (no monitor endpoint, and the daemon \
                              database is not writable here), so the Active Proxy note is \
                              withheld: it would deliver every event the monitor streams"
@@ -10635,7 +10635,7 @@ impl AgentStartArgs {
                     tui_inject.as_mut(),
                 ) {
                     if !own_monitor_can_record(agent_in_local_sandbox, binding.database()).await {
-                        let reason = "the session's own ah agent monitor could record neither \
+                        let reason = "the session's own ah agent notifications could record neither \
                                       its presence nor its deliveries (no monitor endpoint, and \
                                       the daemon database is not writable here), so TUI \
                                       injection is withheld: it would deliver every event the \
@@ -11422,7 +11422,7 @@ impl AgentStartArgs {
                 // note's `proxy-inject` drain and the session's own monitor's.
                 // The profile hides the daemon database (§5.2), so these
                 // sockets are the only route the hook, the transparent-capture
-                // proxy and `ah agent monitor` inside have to the session's
+                // proxy and `ah agent notifications` inside have to the session's
                 // queue. Each is admitted by its exact path, as the Linux arm
                 // carries exactly each endpoint's private directory.
                 let notification_sockets: Vec<PathBuf> = [
@@ -11614,9 +11614,7 @@ impl AgentStartArgs {
                 // launch's own home, a write allowance inside it, is re-opened
                 // (`ah_sandbox_macos::SbplBuilder`).
                 if let Some(exposure) = &projection_exposure {
-                    for form in crate::sandbox::seatbelt_path_forms(&exposure.hidden_root) {
-                        launcher_config.deny_read(form.to_string_lossy().into_owned());
-                    }
+                    launcher_config = exposure.deny_hidden_root(launcher_config);
                 }
                 for path in &self.directory_exposure.hidden {
                     launcher_config =
