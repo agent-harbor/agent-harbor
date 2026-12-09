@@ -67,6 +67,10 @@ pub struct OneShotRow {
     /// has one ([`crate::warm`]).
     #[serde(default)]
     pub warm_args: Vec<String>,
+    /// The message that starts a fresh thread in a warm session, sent before
+    /// every question after the first.
+    #[serde(default)]
+    pub fresh_thread: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +215,8 @@ output = "claude-json"
         }
         let gemini = table.row("gemini", "0.68.0").expect("gemini");
         assert_eq!(gemini.approval_mode.as_deref(), Some("plan"));
+        let claude = table.row("claude", "2.1.322").expect("claude");
+        assert_eq!(claude.fresh_thread.as_deref(), Some("/clear"));
         assert_eq!(
             gemini.env.get("GEMINI_CLI_TRUST_WORKSPACE").map(String::as_str),
             Some("true")
