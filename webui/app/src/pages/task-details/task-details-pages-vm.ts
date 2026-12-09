@@ -50,9 +50,14 @@ function servicesForItem(
   };
 }
 
+import type { TaskPagePanel } from './task-page-panel';
+
 export function createTaskDetailsPagesVM(
   services: TaskDetailsServices,
   neighbours: WarmNeighbours,
+  // The popup the page's `?panel=` names: it opens with the page shown, not with
+  // the neighbours kept mounted off-screen.
+  panel?: TaskPagePanel,
 ) {
   const cache = createWarmItemCache({
     shown: services.router.routeId,
@@ -73,7 +78,11 @@ export function createTaskDetailsPagesVM(
     pageFor(id: string): TaskDetailsPageVM {
       return createTaskDetailsPageVM(
         servicesForItem(services, id, () => cache.isShown(id)),
-        { active: () => cache.isShown(id), viewer },
+        {
+          active: () => cache.isShown(id),
+          viewer,
+          ...(panel && cache.isShown(id) ? { usagePopup: panel } : {}),
+        },
       );
     },
   };

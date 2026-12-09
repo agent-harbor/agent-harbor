@@ -56,7 +56,7 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | Multi-tenant (`NetworkOnly`) mode on the fetcher            | ✓      | RSF-M2                            |
 | Per-tenant repository credentials (multi-tenant)            | ✓      | RSF-M2                            |
 | `MirrorReader` ahead/behind and containment helpers         | ✓      | RSF-M2                            |
-| Plugin capability `repositories.read` (promotion monitor)   | ☐      | RSF-M3                            |
+| Plugin capability `repositories.read` (promotion monitor)   | ✓      | RSF-M3, RSF-M4; monitor PMON-M6   |
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
 | Platform SSH-agent socket discovery                         | ☐      | follow-up issue (§ "Credentials") |
 
@@ -813,19 +813,22 @@ As implemented (amended in RSF-M1 stage 4, approved 2026-11-24 and 2026-11-26 by
   auto-daemonization target, the processes that run the account limits
   scheduler), a server's (`FetcherConfig::server`: one minute, full mirrors)
   on `ah-rest-server` and `ah server start`.
-- **Where the daemon reads it.** The daemon reads the section only from the
-  system file, the account's managed file and the user's own file. A value
-  in any other layer (a repository's `.agents/config.toml`, a workspace file
-  even at its enrolled revision, a database layer, the environment, the
-  command line) is ignored and logged with its scope, because the daemon is a
-  machine-wide background job whose configuration would otherwise depend on
-  the directory it happened to be started from. Every key is also a
-  `TrustedScopesOnly` security-critical key, so `ah config --explain-security`
-  reports a repository's (or an un-enrolled workspace file's) value as
-  ignored. This scope filter is to be replaced by the daemon-wide (`host`)
-  key scope, declared once for every reader and for `--explain-security`
-  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys),
-  proposed; direction approved 2026-11-24 by operator, relayed by fm-mgr).
+- **Where the daemon reads it.** Every key is `host` scope
+  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)),
+  process input not admitted: the loader takes the section only from the
+  system file, the account's managed file and the user's own file, and
+  refuses a value any other layer set (a repository's `.agents/config.toml`,
+  a workspace file even at its enrolled revision, a database layer, the
+  environment, `--config`, the command line), warning once with the key and
+  the layer. The daemon is a machine-wide background job whose configuration
+  would otherwise depend on the directory it happened to be started from.
+  `ah config --explain-security` reports each key's scope, every refused
+  value, and the value the daemon uses as the effective one. Every key is
+  also a `TrustedScopesOnly` security-critical key. `exclude` is
+  `host-narrowable` (a workspace or repository may add exclusions for its own
+  tasks once per-task narrowing is resolved, and is refused until then), and
+  `enabled` and `exclude` are `org-scoped`. (approval: pending: this bullet
+  states the scope in place of amendment 27's filter.)
 - **Ranges.** Durations are strings in the configuration duration syntax
   (`45s`, `30m`, `2h`, `7d`, a bare number of seconds) and must be positive (a
   zero interval would fetch at every pass, a zero timeout kill every round, a
@@ -1233,14 +1236,18 @@ As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, 
 
 ### Promotion monitor (plugin capability `repositories.read`, RSF-M3)
 
-☐ Planned. Decided 2026-11-26 by operator, relayed via
-promotions/main-manager/fm-mgr; the wording below is approval pending.
+✓ The read-only query and interest registration are implemented (RSF-M3,
+2026-11-30); the promotion monitor's use of them is implemented (PMON-M6,
+2026-12-05). Decided
+2026-11-26 by operator. _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._ The "as implemented"
+amendments below: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._
 
 The promotion monitor (the Agent Harbor PMON plugin) reads Git-visible facts,
 such as branches, tips, default branch, freshness and ahead/behind, from the
 fetcher's model instead of fetching on its own. It does this through a new host
-capability, `repositories.read`, in plugin protocol 1.6
-([Plugin-Framework.md](Plugin-Framework.md#host-capabilities)).
+capability, `repositories.read`, in plugin protocol 1.7
+([Plugin-Framework.md](Plugin-Framework.md#repositories-read); planned as
+1.6, numbered 1.7 because the core providers took 1.6 first).
 
 - **Tenant-scoped.** The server answers each query from the fetcher's model of
   the calling plugin's tenant. The tenant maps to an organization, and the
@@ -1269,10 +1276,197 @@ capability, `repositories.read`, in plugin protocol 1.6
   A repository the fetcher has not fetched yet answers "not fetched yet", not
   an empty repository.
 
-Open for the operator (approval pending): how a manifest marks which option
-fields name repositories (proposed: a `repository-url` format on the option's
-schema), and whether the 200 cap counts per tenant or across tenants
-(proposed: per tenant, like every other grant).
+As implemented, the details the text above left open (amended in
+RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
+
+- **The query** is one `repositories/query` naming the URL (at most 2048
+  bytes) and up to 64 relations, answered by one `repositories/result`
+  (`ah_plugin_protocol::repositories`; the core's side in
+  `ah-rest-server/src/plugin_repositories.rs`). A URL with no canonical form
+  (a local path, `file://`) is refused as `invalid`: the capability names
+  forge repositories, so a local-path remote of the model is never reachable
+  through it.
+- **A relation's revisions** are a branch of that remote as the model names
+  it (resolved to its tip from `repository_remote_branches`) or a full commit
+  id (40 or 64 hexadecimal digits). Only such a commit id or a tip read from
+  the model reaches `MirrorReader::ahead_behind` or `contains`, so a plugin
+  can pass no revision expression and no option to Git; any other revision
+  answers unknown. Each relation is answered per remote, and a remote no
+  round has confirmed answers every relation unknown without opening its
+  mirror.
+- **What a remote shows:** `state`, `error` (the stored error with the user
+  info of every `scheme://user[:password]@host` URL in it removed, the
+  redaction `ah workspace repos` applies, now
+  `ah_git_remote_identity::redact_user_info_in_text`), `confirmedAt`,
+  `defaultBranch`, `defaultTip`, and `branches`, at most 1000 by name with
+  `branchesTruncated` when there are more. Not its URLs, identifier, mirror
+  kind, tier or schedule.
+- **"Not fetched yet"** is `fetched: false` on an answer: no remote of that
+  canonical form in the tenant's model, or none confirmed by a round yet (a
+  remote whose rounds all failed is listed with its state and error).
+  **"Unavailable"** is the `unavailable` refusal where no fetcher runs (it is
+  disabled, or the server has no state directory); since RSF-M2 a
+  multi-tenant server with a state directory runs one.
+- **Codes:** `not-granted`, `shared-tier`, `invalid`, `unavailable`, `failed`
+  (the reason in the server log only).
+
+Decided: an option field names a repository when the option's schema marks
+it with `"format": "repository-url"`. _Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ The 200 cap counts per tenant: per
+plugin per tenant, the consumer `plugin-<id>`'s live interests in that
+tenant's organization's model, so one tenant at 200 does not limit another.
+_Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._
+
+Interest as implemented, the details the decisions left open (amended in
+RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
+
+- **The request** is one `repositories/register` naming the URL, answered
+  by one `repositories/register-result` with the canonical form or an error
+  (`not-granted`, `shared-tier`, `invalid`, `not-named`, `limit`,
+  `unavailable`, `failed`). It needs the `repositories.read` grant; there is
+  no separate grant for interest.
+- **"Named by the options"** is checked by the core against the option
+  values the plugin host was last given for that tenant (the host
+  enablement file: the projection of `extensions.<plugin>.options` plus
+  every `plugin/options` sent since) and the option declarations of the
+  plugin's manifest in that tenant's `hello`: each configured value the
+  option's type accepts (else its default, as the host resolves it), and in
+  it the string values at the places of a `json` option's schema marked
+  `format: repository-url` (through `properties`, `additionalProperties`,
+  `items`, `prefixItems` and `anyOf`/`oneOf`/`allOf`; `$ref` is not
+  followed, and a key `patternProperties` may govern is not read), compared
+  by canonical form. A `string` option has no schema and cannot be marked; a
+  plugin wraps a single URL in a `json` option whose schema is
+  `{ "type": "string", "format": "repository-url" }`. The format is an
+  annotation at option validation (neither the Rust nor the TypeScript
+  validator asserts formats); a URL with no canonical form is refused when
+  registered (`invalid`) and is never named.
+- **Registration** is `register_url(org, canonical key, url)` (the URL as the
+  plugin wrote it; there is no credential reference, so a private
+  repository is fetched only if the tenant's enrolment also names it) and
+  `FetcherService::register_interest` under `plugin-<id>` keyed by the
+  canonical form, for one hour. A plugin id that cannot make a consumer name
+  (1 to 64 lowercase letters, digits, `-` and `_` with the prefix) is
+  `invalid`.
+- **The count** is the consumer's live interests in the tenant's
+  organization (`RepositoryFetcher::live_interests_of`), not counting the
+  repository asked (renewing one held is not a new one); registrations are
+  serialized in the server so two cannot both pass the cap.
+- **Renewal and release** (`reconcile_plugin_interests`): every 15 minutes
+  and after a configuration reload changes a plugin's options, each interest
+  this server registered is renewed for another hour while the options name
+  the repository and released when they stop (also when the plugin is
+  disabled, since its options are then gone). Which interests a server
+  registered is kept in memory: after a restart the stored ones lapse within
+  the hour unless the plugin registers them again.
+
+### Promotion monitor, part two: prefixes, comparisons and change notices (RSF-M4)
+
+✓ Implemented 2026-12-01 (RSF-M4, plugin protocol 1.8); the promotion
+monitor's use of it is implemented (PMON-M6, 2026-12-05). The direction (a branch-prefix
+filter, a comparison call and a change notification, as the promotion
+monitor's decision 3 of 2026-11-26 asked):
+_Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._
+The details below: _Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._
+
+RSF-M3 answers one repository's branches and named relations. A monitor
+that shows the state of a promotion needs three more Git-visible facts
+without running Git or polling: the branches whose names start with a
+prefix (for example the `agents-to-dev-*` branches), for each of them how
+many commits the base branch lacks and when its tip was committed, and a
+notice when one of a repository's branches moves. RSF-M4 adds them to
+`repositories.read`, with the same grant, tenant scope and refusals; no new
+capability and no new grant.
+
+- **Branch prefix.** `repositories/query` takes an optional `branchPrefix`
+  (at most 255 bytes). With it, `branches` holds only the branches whose
+  names start with it, at most 1000 by name, with `branchesTruncated` when
+  more match. Without it the answer is RSF-M3's.
+- **Compare.** `repositories/compare` names a repository by forge URL, a
+  `base` revision, and the heads to compare with it: a list of revisions
+  (at most 64) or a `branchPrefix` (the matching branches, at most 1000 by
+  name, `truncated` when more match), not both. Revisions resolve as
+  RSF-M3's relations do: a branch of that remote as the model names it or a
+  full commit id; anything else answers unknown and never reaches Git. It is
+  answered by one `repositories/compare-result` per request: for each remote
+  of the canonical form, the base's resolved tip and, per head, `known`,
+  `ahead` (commits the head has and the base lacks), `behind` (commits the
+  base has and the head lacks) and `committedAt` (the head tip's committer
+  date). The server computes these through `MirrorReader` (`rev-list
+--left-right --count`, `log -1 --format=%cI`) with only model tips or full
+  commit ids passed; the plugin runs no Git, and nothing of a commit beyond
+  its committer date is returned (no author, message or content).
+- **Change notices.** `repositories/changed` is a notification from the core
+  through the host to the plugin's worker (`ctx.repositories.onChanged`),
+  sent for each `RepositoryEvent` of a remote whose canonical form the
+  plugin holds a live interest in for that tenant: the canonical form, the
+  model's `generation`, the names of the branches created, moved or deleted
+  (with their old and new tips), whether the default branch or its tip
+  changed, and the remote's `state` when only the state changed. It goes
+  only to the worker of the tenant whose organization's model changed. It
+  is not durable: a notice the host could not deliver (no worker running,
+  a full queue) is dropped, so a plugin reads again when it starts and
+  whenever it suspects a gap; a notice is a hint to re-read, never the
+  state itself.
+- **Refusals** are RSF-M3's (`not-granted`, `shared-tier`, `invalid`,
+  `unavailable`, `failed`); `invalid` also covers a compare with both or
+  neither of `heads` and `branchPrefix`, more than 64 heads, or a prefix
+  over 255 bytes. A core of protocol 1.7 or older drops `repositories/compare`
+  as an unknown method (the host answers `unavailable` at its timeout) and
+  sends no notices.
+
+As implemented, the details the text above left open (amended in RSF-M4;
+_Approved 2026-12-03 by ZK (RSF-M4 repositories.read prefix, compare and change notices)._):
+
+- **The prefix** is compared byte for byte with the start of each branch
+  name, as Git compares ref names; the empty prefix lists every branch. It
+  narrows `branches` only: a query's relations still resolve against every
+  branch of the model.
+- **The comparison's answer** is `repositories/compare-result` with
+  `canonical` and `fetched` as a query's answer has them (`fetched: false` is
+  "not fetched yet"), and per remote `baseTip` (absent when the base names
+  no branch of the model and is no full commit id; every head is then
+  unknown and Git is not run), `heads` (each
+  `{ head, known, ahead?, behind?, committedAt? }`, the three set only when
+  `known`, in the order listed or by name for a prefix) and `truncated`. A remote no round has
+  confirmed answers every head unknown without opening its mirror, and a
+  full commit id the mirror does not hold answers unknown. `heads: []` is a
+  valid comparison of no heads. `invalid` also covers an empty base or
+  head, or one over 255 bytes (the relations' revision limit).
+- **The Git commands** (`MirrorReader::compare`): one
+  `git log --no-walk=unsorted --ignore-missing --format='%H %cI'` over every
+  resolved head gives which of them the mirror holds and their committer dates, then
+  one `git rev-list --left-right --count <head>...<base>` per held head
+  (`ahead` the left count, `behind` the right). The text above names
+  `log -1`; the batched `log` reads the same date, `%cI`, with one process
+  for up to 1000 heads instead of one per head. Only model tips and full
+  commit ids are arguments; nothing is fetched.
+- **The notice** is `repositories/changed` with `plugin` (the addressee),
+  `canonical`, `generation` (the model's generation after a model change;
+  the remote's current one for a state change), `branches` (each
+  `{ name, old?, new? }`, by name; `old` absent for a created branch, `new` for a
+  deleted one), `defaultChanged` (true when the default branch or its tip
+  changed) and `state` (only when the state alone changed; the error text
+  is not sent). The host hands the worker the notice without `plugin`.
+- **Who receives it**: for each `RepositoryEvent`, the plugins whose
+  consumer `plugin-<id>` holds a live (unexpired) interest keyed by the
+  changed remote's canonical form in that organization's model
+  (`RepositoryFetcher::live_interests_in`; an interest a previous server
+  process registered counts until it lapses), each tagged with that
+  organization's tenant (`t1` for tenant zero). The supervisor writes it
+  only to a running host generation whose `hello` for that tenant granted
+  the plugin `repositories.read`, and the host passes it only to that
+  tenant's worker of the plugin when the tenant has the plugin enabled and
+  the broker grants the capability. A remote with no canonical form sends
+  none.
+- **Not durable, concretely**: an event the server's subscription lagged
+  past, a notice sent while no host generation runs (dropped when the next
+  one starts), one past 1024 waiting in the supervisor, and one for no
+  running worker are dropped.
+- **The host checks first**: a prefix that is not a string of at most 255
+  bytes, and a comparison without a base of 1 to 255 bytes and exactly one
+  of at most 64 heads (each 1 to 255 bytes) and a prefix, are refused
+  `invalid` by the host without asking the core; the core checks them
+  again.
 
 ### Later consumers (not in the first milestones)
 
@@ -1327,7 +1521,13 @@ per-tenant credentials, `credentials.rs` and the anonymous `base_runner`, the
 reader relations in `reader.rs`, the server's `server_fetcher_parts` and
 `StoreCredentials` in `ah-rest-server/src/repository_fetcher.rs`, and the
 workspace feed's producer on the fetcher in `ah-rest-server/src/workspace_feed.rs`
-and `workspace_feed_sweep.rs`; RSF-M3 planned). Crate `crates/ah-repository-fetcher` (the
+and `workspace_feed_sweep.rs`; RSF-M3 in progress: the `repositories.read`
+query and interest registration in `ah-plugin-protocol/src/repositories.rs`
+(and `repository_url_values` in `plugin_options.rs`) and
+`ah-rest-server/src/plugin_repositories.rs`, answered by the plugin host
+supervisor from the fetcher service `server.rs` registers, with the interest
+renewal task beside it, and the JavaScript host's `ctx.repositories.query`
+and `ctx.repositories.registerInterest`). Crate `crates/ah-repository-fetcher` (the
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned

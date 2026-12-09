@@ -31,7 +31,8 @@
 # With no versions, captures every in-window version the Nix matrix builds for
 # this platform. The `just` recipe wraps this script in
 # scripts/run-test-suite.sh, which is what sets the per-worktree tmux socket
-# and the cgroup memory cap that the nextest resource guard exists to enforce.
+# (the isolation the nextest resource guard exists to enforce) and runs the
+# capture under the host's RunQuota lease.
 set -uo pipefail
 
 AGENT="${1:?usage: capture-agent-archives.sh <agent> [version...]}"
@@ -46,7 +47,7 @@ SYS="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
 if [ "${AH_TEST_RESOURCE_GUARD:-}" != "1" ]; then
   echo "error: run this through \`just capture-agent-archive <agent> [version...]\`." >&2
   echo "       It wraps the script in scripts/run-test-suite.sh, which sets the" >&2
-  echo "       per-worktree tmux socket and cgroup cap the nextest guard requires." >&2
+  echo "       per-worktree tmux socket the nextest guard requires." >&2
   exit 2
 fi
 

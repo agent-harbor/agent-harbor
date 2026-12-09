@@ -88,7 +88,8 @@ pub fn classify(event: &SessionEvent) -> DataClass {
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => DataClass::Lifecycle,
+        | SessionEvent::SessionAccountSwitched(_)
+        | SessionEvent::SessionAccountHandoff(_) => DataClass::Lifecycle,
         // Command/tool outcomes + errors — never dropped (audit/command-outcome).
         SessionEvent::ToolResult(_) | SessionEvent::Error(_) | SessionEvent::TurnComplete(_) => {
             DataClass::CommandOutcome
@@ -432,6 +433,8 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -445,6 +448,11 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
+        SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
+        SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
+        SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 
@@ -469,9 +477,16 @@ mod derived_publication_ingest_tests {
         SessionEvent::status(SessionStatus::Running, ts)
     }
 
-    /// The derived publication the hosts send on the live stream.
+    /// The derived publication the hosts send on the live stream: `count`
+    /// episodes, all in one leaf.
     fn publication(count: u64, ts: u64) -> SessionEvent {
-        SessionEvent::prevented_halts(count, ts)
+        SessionEvent::prevented_halts(
+            vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                "stall.deadlock",
+                count,
+            )],
+            ts,
+        )
     }
 
     /// `ingest_durably` refuses the publication, appends no row, advances no

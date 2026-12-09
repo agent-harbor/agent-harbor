@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 completed 2026-11-18. M3: the pre-tenant webhook resolution (GitHub by the App-signed installation.id, GitLab by the per-install hook URL, route tenant-exempt) and its three 2026-11-18 follow-ups (c7160173e6, 1b574b201e) and the finalization-time git merge detection (c1351a2fb0, ee9da7c6dc, 6a8bd8a038, 85a0ef254c) are landed on agents; M3: the four choices of the git-detected merges wording and target-branch choice (a) were approved 2026-11-26 by operator, relayed by fm-mgr; M3's trust note was approved 2026-11-29 by operator (relayed by fm-mgr); M3 stays partially_completed on the external steps (E1 to E3). M6: the periodic detector over the repository fetcher (7fedff5c25 with tests 1be8d107f8, a28f375fef, 133dc33346) and RSF-M1 stage 4's [repository-fetcher] configuration landed on agents 2026-11-24 (3575ee9d58); The D6 and D7 Spec Changes wording was approved 2026-11-26 by operator, relayed by fm-mgr; M6 stays in_progress until RSF-M1 completes (its detector uses the fetcher's keep, and RSF-M1's keep-copy issue issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org awaits an operator decision). External steps: the GitHub App pull_request subscription; re-registering existing GitLab hooks to the per-install URL. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge) M6 completed 2026-11-29: RSF-M1 completed (keep copy 7efd12b724, d060dcab09), so the periodic detector it depends on is whole. M3 waits only on the external steps E1 to E3.
-  :last_updated: 2026-11-26
-  :current_milestone: M6
+  :next_steps: M7, M8 and M9 completed 2026-12-06: built and tested 2026-12-04 (landed b190a1d63f), spec text approved 2026-12-04 and their build amendments approved 2026-12-06 by operator (relayed by fm-mgr). M5 completed 2026-11-18. M3: the pre-tenant webhook resolution (GitHub by the App-signed installation.id, GitLab by the per-install hook URL, route tenant-exempt) and its three 2026-11-18 follow-ups (c7160173e6, 1b574b201e) and the finalization-time git merge detection (c1351a2fb0, ee9da7c6dc, 6a8bd8a038, 85a0ef254c) are landed on agents; M3: the four choices of the git-detected merges wording and target-branch choice (a) were approved 2026-11-26 by operator, relayed by fm-mgr; M3's trust note was approved 2026-11-29 by operator (relayed by fm-mgr); M3 stays partially_completed on the external steps (E1 to E3). M6: the periodic detector over the repository fetcher (7fedff5c25 with tests 1be8d107f8, a28f375fef, 133dc33346) and RSF-M1 stage 4's [repository-fetcher] configuration landed on agents 2026-11-24 (3575ee9d58); The D6 and D7 Spec Changes wording was approved 2026-11-26 by operator, relayed by fm-mgr; M6 stays in_progress until RSF-M1 completes (its detector uses the fetcher's keep, and RSF-M1's keep-copy issue issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org awaits an operator decision). External steps: the GitHub App pull_request subscription; re-registering existing GitLab hooks to the per-install URL. Manual step of M4: acknowledge, merge and apply infra pull request #600 (edge Worker route of the public SVG badge) M6 completed 2026-11-29: RSF-M1 completed (keep copy 7efd12b724, d060dcab09), so the periodic detector it depends on is whole. M3 waits only on the external steps E1 to E3.
+  :last_updated: 2026-12-06
+  :current_milestone: M3
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
   :END:
 
@@ -1143,33 +1143,60 @@
 
 ** M7: Badge policy changes fence every rollup computed before them
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
    =specs/Public-Telemetry-Badges.md= § Badge Scope Across Organizations: a materialization that finds the opt-outs moved after storing its rollup deletes the row and computes again, and never answers with the stale rollup. Today =badge_rollup= in =crates/ah-rest-server/src/telemetry_badges.rs= deletes the row (=rollups.invalidate=) but still returns the view it computed, so that one response, which public caches may keep for 65 minutes, carries the opted-out organization's numbers.
 
+   Spec text (7522b184da): _Approved 2026-12-04 by ZK (badges M7: a rollup computed under a withdrawn policy is never served)._
+
 *** Deliverables
-    - [ ] =badge_rollup= recomputes under the new opt-outs when the post-store re-read differs, and answers only with that.
+    - [X] =badge_rollup= recomputes under the new opt-outs when the post-store re-read differs, and answers only with that. Amended in M7 (_Approved 2026-12-06 by ZK (badges M7: the settings revision and the three-attempt limit)._): the re-read also covers the owner's settings revision (a hide), and after three computations whose policy moved the request fails rather than serve one.
 
 *** Verification
     - test_name: test_badge_opt_out_between_read_and_store_is_not_served
       description: A materialization is paused after reading the opt-outs; an administrator opts the user's organization out; the materialization resumes, and the response it serves and the stored row exclude that organization's sessions. Control: with no change during the pause, the computed rollup is served and stored.
-      status: pending
+      status: passed
+      note: =ah-rest-server telemetry_badge_privacy= 6/6 (the test failed before the fix: the response carried the opted-out organization's numbers), and the badge tests of =badge_forge_webhook=, =badge_periodic_merge_detection= and the library 51/51, on home-pc 2026-12-04. The existing =badge_scope_local_owner_org_opt_out_and_hidden_orgs= now asserts that the raced response excludes the opted-out organization and that a stored row is that response (it asserted no stored row before). Its amendments were approved 2026-12-06; the spec states them in the present tense.
 
 ** M8: Per-organization observations behind each deduplicated ledger row
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2 M6
    :END:
 
    =specs/Public-Telemetry-Badges.md= § 2 "Organization of a row": the ledger keeps one observation per observing organization beside each deduplicated commit and request row, and materialization counts the row under the earliest observation of a feeding organization. Today =badge_attributed_commits= and =badge_attributed_prs= hold one =org_id= per row, which moves only on a later feeding observation (=takeover_predicate= in =crates/ah-local-db/src/telemetry_badges.rs=), and uploaded frames are not replayed, so a row first observed under an organization that then opts out stops counting although another organization observed it.
 
+   Spec text (d880a21325): _Approved 2026-12-04 by ZK (badges M8: per-organization observations behind a deduplicated row)._
+
 *** Deliverables
-    - [ ] A per-organization observation relation (row key, =org_id=, first observation time, line counts) written by the ledger's idempotent writes at ingest and at replay, with a migration that seeds it from each existing row's =org_id=.
-    - [ ] Materialization chooses each row's organization, time and counts from the earliest observation of a feeding organization; =takeover_predicate= and =not_feeding_predicate= are retired.
+    - [X] A per-organization observation relation (row key, =org_id=, first observation time, line counts) written by the ledger's idempotent writes at ingest and at replay, with a migration that seeds it from each existing row's =org_id=. Built as two class B badge relations, =badge_commit_org_observations= and =badge_pr_org_observations= (migration =20261204000200_telemetry_badge_org_observations=, both backends, registered in =HOSTED_BADGE_RELATIONS=), written by =BadgeLedgerStore::record_commit= and =record_pull_request=. Amended in M8 (_Approved 2026-12-06 by ZK (badges M8: observation relations, joining a row, requests, ties)._): a commit observation is keyed by the commit id the organization observed and joins its row by that id or by its patch id, which every observation of the id takes from any that carries it; a request observation carries no line counts and decides only whether and under which organization the request counts; merge observations and forge confirmations record none; a row with no recorded observation of its own =org_id= counts that organization with the row's time and counts (older builds, and a hosted database where the seed cannot read the forced ledger); ties go to the smaller organization id.
+    - [X] Materialization chooses each row's organization, time and counts from the earliest observation of a feeding organization (=BadgeLedgerStore::counted_commits=, =counted_pull_requests=); =takeover_predicate= and =not_feeding_predicate= are retired, and =BadgeObserver= no longer carries the exclusions.
 
 *** Verification
     - test_name: test_badge_commit_seen_by_two_orgs_survives_one_opt_out
       description: Uploaded sessions of organizations A then B record the same commit; A opts out with no further session activity; the next materialization counts the commit once, under B, with B's time and counts; A opts back in and it counts under A again. The same with B observed first. Control: a commit only A observed stops counting while A is opted out.
-      status: pending
+      status: passed
+      note: In =crates/ah-rest-server/tests/telemetry_badge_privacy.rs=, the frames recorded through the production ingest (=record_session_attribution=); "the same with B observed first" is read as the first observer (B) opting out and back in. Before the change it failed at A's opt-out (the commit A then B observed no longer counted). =telemetry_badge_privacy= 7/7, the badge tests of =badge_forge_webhook=, =badge_periodic_merge_detection=, =badge_observations_route= and the library 52/52, =ah-local-db= =telemetry_badges= (SQLite and PostgreSQL), =migration_policy=, =embedded_set= and =newer_build_database=, the five badge tests of =hosted_rls_boot= on PostgreSQL, =ah-analytics= =badge_attribution= and =ah-server= =badge_observations_reach_streamed_servers=, on home-pc 2026-12-04. The =ah-local-db= scenario =ledger_organizations=, which asserted the retired takeover, now asserts the per-organization choice. Its amendments were approved 2026-12-06; the spec states them in the present tense (the rows of older builds and the hosted seed history are recorded here, not in the spec).
+
+** M9: A former member's sessions keep feeding their badge
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+   =specs/Public-Telemetry-Badges.md= § "Badge Scope Across Organizations" (operator decision 2026-11-30, question Q-948): on the hosted plane the badge service reads the owner's sessions in every organization the owner has had a session in, recorded in an owner-scoped badge projection while they are a member and kept after they leave. Today =member_org_ids= (=crates/ah-rest-server/src/telemetry_badges.rs=) reads current memberships through =user_memberships=, and the materialization adds only the organizations the owner's ledger rows count under, so a former member who never committed in an organization loses that organization's sessions from their badge while one who committed keeps them.
+
+   Spec text (7a44df6957): _Approved 2026-12-04 by ZK (badges M9: a former member's sessions keep feeding their badge)._
+
+*** Deliverables
+    - [X] An owner-scoped badge projection relation (owner, =org_id=, first session time), a class-B badge relation written by the badge service path when a session of the owner is recorded or replayed while the owner is a member of its organization, never deleted when the membership ends; a migration seeds it from the owners' existing sessions and ledger rows. Built as =badge_owner_orgs= (=user_id=, =org_id=, =first_recorded_at=; migration =20261204000300_telemetry_badge_owner_orgs=, both backends, registered in =HOSTED_BADGE_RELATIONS= with =SELECT, INSERT= only), through =ah_local_db::BadgeOwnerOrgStore=; written by =hosted_owner_sessions= (materialization and the settings' list) and by =record_session_attribution= (=record_hosted_owner_org=) in =crates/ah-rest-server/src/telemetry_badges.rs=. Amended in M9 (_Approved 2026-12-06 by ZK (badges M9: the badge_owner_orgs projection, the hosted reads and former_member)._): the time is when the badge service first recorded the organization, not a session's start; a live membership the projection lacks is read for recording even when the organization is opted out or hidden; the hosted seed reads nothing under forced row security, so the organizations the owner's ledger names stay read in its place and a member who left before this build with no ledger row there is not recovered; a single-database deployment neither writes nor reads the projection.
+    - [X] Materialization lists the owner's sessions in every organization of the projection (each in that organization's signed request transaction), not in =user_memberships= alone; the organization opt-out and the owner's hidden organizations apply as before. =HostedOwnerOrgs= reads the memberships, the projection and the ledger organizations.
+    - [X] The included-organizations list of the badge settings shows the projection's organizations, a former one marked as such. =BadgeOrgInclusion::former_member= and the REST =TelemetryBadgeOrganization.former_member= (=#[serde(default)]=; not in =openapi.json=, which does not carry the settings response), shown by =ah profile badge --orgs= (=, no longer a member=) and the WebUI list (a note and =data-former-member=). Amended in M9 (_Approved 2026-12-06 by ZK (badges M9: the badge_owner_orgs projection, the hosted reads and former_member)._): the field and its rendering in =specs/Public-Telemetry-Badges.md= §3 and § "WebUI Badge Settings", and =specs/CLI/profile.md=.
+
+*** Verification
+    - test_name: test_badge_keeps_a_former_members_sessions
+      description: On the hosted plane, a user with sessions (and no ledger rows) in organization A leaves A; the next materialization still counts those sessions. A then opts out of badges and they stop counting; the owner hides A instead and they stop counting. Control: the same user before leaving, whose sessions count.
+      status: passed
+      note: In =crates/ah-rest-server/tests/hosted_rls_boot.rs= (real hosted boot on PostgreSQL, the public JSON route, nothing mocked); it also asserts the settings' list shows A, marked a former membership once alice left. Before the change it failed at "former member" (7-day tokens 0, expected 1000; the control counted 1000). After it: the hosted badge tests of =hosted_rls_boot= and =hosted_boot_pg= 6/6, =telemetry_badge_privacy= 7/7, the badge tests of =badge_forge_webhook=, =badge_periodic_merge_detection=, =badge_observations_route= and the library 52/52, =ah-local-db= =telemetry_badges=, the new =telemetry_badge_owner_orgs_migration= (the seed and the store on a populated SQLite and PostgreSQL database), =migration_policy=, =embedded_set= and =newer_build_database= 12/12, =ah-cli= =profile_cmd= and =profile_badge_cli= 12/12, the =ah-domain-types= and =ah-rest-api-contract= badge tests 6/6, the WebUI view model test 25/25, rustfmt and =clippy -D warnings= clean on the five changed crates, on home-pc 2026-12-04. Its amendments were approved 2026-12-06; the spec states them in the present tense (the members who left before the projection existed are recorded here, not in the spec).

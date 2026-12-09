@@ -76,7 +76,23 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// The version of the fold's rules and of what a row holds. Raise it when
 /// [`WaitFold::apply`], [`WaitFold::project`] or the row's columns change:
 /// the backfill then refolds every row of an older version.
-pub const WAIT_FOLD_VERSION: i64 = 2;
+///
+/// Not raised when a login or approval wait began keeping its request
+/// (2026-12-05): a refold replays every session's history and keeps the
+/// inbox's backfill count on the hot path until it finishes, and the field
+/// is only shown; a stored row gains it at its session's next park.
+///
+/// Not raised when the fold began keeping a broker's parked requests apart
+/// (`gates`, 2026-12-05): no recorder emitted an `approval_required` of
+/// category `sudo` or `egress` before, so no stored row holds one as the
+/// session's own wait, and a row gains `gates` at the session's next park.
+///
+/// Raised to 3 when the fold began keeping the commands an agent hands to
+/// a person (`commands`, 2026-12-06) and began applying a later execution's
+/// start live (it cleared a launcher's gates only on a refold before): a row
+/// folded before missed a command still with a person, and could keep the
+/// gates of an execution that ended.
+pub const WAIT_FOLD_VERSION: i64 = 3;
 
 /// The event stream an event came from; each has its own high-water mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +186,17 @@ impl WaitStateRow {
             question: waiting.and_then(|waiting| waiting.question.clone()),
             request_id: waiting.and_then(|waiting| waiting.request_id.clone()),
             wait_source: self.activity.awaiting_input_source.clone(),
+            last_message: waiting
+                .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
+                .and_then(|waiting| waiting.last_message.clone()),
+            gates: {
+                let gates = self.fold.gates().collect::<Vec<_>>();
+                (!gates.is_empty()).then(|| serde_json::to_string(&gates)).transpose()?
+            },
+            commands: {
+                let commands = self.fold.commands().collect::<Vec<_>>();
+                (!commands.is_empty()).then(|| serde_json::to_string(&commands)).transpose()?
+            },
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
             unobservable: self.activity.state_unobservable.as_ref().map(json).transpose()?,
@@ -266,20 +293,38 @@ pub fn advance(
     event: &SessionEvent,
     status: Option<&SessionStatus>,
 ) -> Option<WaitStateRow> {
+    let mut row = row;
+    advance_in_place(&mut row, session_id, stream, pos, event, status)
+        .then_some(row)
+        .flatten()
+}
+
+/// [`advance`] on `row` in place: whether the event changed it (it is left as
+/// it was when not). With no row, one is made as [`advance`] makes it.
+pub fn advance_in_place(
+    row: &mut Option<WaitStateRow>,
+    session_id: &str,
+    stream: Stream,
+    pos: i64,
+    event: &SessionEvent,
+    status: Option<&SessionStatus>,
+) -> bool {
     if !WaitFold::is_relevant(event) {
-        return None;
+        return false;
     }
-    let mut row = match row {
-        Some(row) if pos <= row.mark(stream) => return None,
+    match row.as_ref() {
+        Some(row) if pos <= row.mark(stream) => return false,
         // A tool call or user input releases only the wait of a recorder
         // that never published a state, and once one did it never changes
         // the fold again: skipping it saves a row write per tool call.
         Some(row) if !row.fold.input_releases() && WaitFold::releases_on_input_only(event) => {
-            return None;
+            return false;
         }
-        Some(row) => row,
-        None => WaitStateRow::empty(session_id, None, None, None, WaitStateOrigin::Partial),
-    };
+        _ => {}
+    }
+    let row = row.get_or_insert_with(|| {
+        WaitStateRow::empty(session_id, None, None, None, WaitStateOrigin::Partial)
+    });
     row.fold.apply(event);
     row.set_mark(stream, pos);
     if let Some(status) = status {
@@ -289,7 +334,7 @@ pub fn advance(
     // applied by the current rules does not make an older fold current, and
     // the backfill must still refold it (review finding M7 of milestone M16).
     row.reproject();
-    Some(row)
+    true
 }
 
 /// The row re-projected for a session now in `status`; `None` when the
@@ -464,6 +509,12 @@ pub struct RecordingBlocks {
     /// position ([`Stream::Recording`]). A delivery's events are not among
     /// them ([`Self::untrusted`]).
     pub events: Vec<(i64, SessionEvent)>,
+    /// The same events already folded, as the fold read them
+    /// ([`RecordingWaitFold`]), instead of [`Self::events`]: a fold of a long
+    /// recording from its start holds one row, not every wait-relevant event
+    /// of the file (hub list climbs, 2026-12-06). Applied in place of
+    /// [`Self::events`] when present.
+    pub folded: Option<Box<FoldedWait>>,
     /// The blocks hold a wait-relevant event of a delivery. The delivery
     /// journal commits a delivery in SQL first and projects its events into
     /// the recording afterwards, possibly much later (a recovery after a
@@ -473,6 +524,118 @@ pub struct RecordingBlocks {
     /// rebuilds it from the session's merged history ([`rebuild_row`]) once
     /// the fold is written, leaving it to the backfill if that fails.
     pub untrusted: bool,
+}
+
+/// What a [`RecordingWaitFold`] made of the wait-relevant events it was
+/// given ([`RecordingBlocks::folded`]).
+#[derive(Debug, Clone, Default)]
+pub struct FoldedWait {
+    /// The row the events were folded into, from the row the fold started
+    /// with; `None`: no row and no event made one.
+    pub row: Option<WaitStateRow>,
+    /// An event changed the row ([`advance`] returned a row for it).
+    pub changed: bool,
+    /// How many events were given: the length [`RecordingBlocks::events`]
+    /// would have had.
+    pub seen: usize,
+}
+
+/// The wait-relevant events of one fold of a session's recording, folded as
+/// the fold reads them, into the row the write would replay them into
+/// ([`advance_recording_reporting_in_tx`]): from an empty row when the write
+/// rebuilds it, else from the row as the fold found it (whose version the
+/// write requires). Each event is folded with no status: the status only
+/// selects the projection ([`advance`] sets it, then reprojects), and the
+/// write sets the session's status and reprojects once, so the row it
+/// writes is the one the replay makes.
+#[derive(Debug, Clone)]
+pub struct RecordingWaitFold {
+    session_id: String,
+    /// The row the fold starts from, and starts from again after the tail's
+    /// first restart (before any block).
+    start: Option<WaitStateRow>,
+    row: Option<WaitStateRow>,
+    changed: bool,
+    seen: usize,
+}
+
+impl RecordingWaitFold {
+    /// A fold of `session_id`'s recording whose wait-state row was `base`
+    /// before the recording was read. `rebuild`: the write rebuilds the row
+    /// from this fold's events alone (from the recording's start, no row).
+    pub fn new(session_id: &str, base: Option<&SessionWaitStateRecord>, rebuild: bool) -> Self {
+        let start = if rebuild {
+            Some(WaitStateRow::empty(
+                session_id,
+                None,
+                None,
+                None,
+                WaitStateOrigin::Partial,
+            ))
+        } else {
+            match base.map(WaitStateRow::from_record).transpose() {
+                Ok(row) => row,
+                // A fold this build cannot read: start a `partial` row, which
+                // the backfill rebuilds (as the write does).
+                Err(error) => {
+                    tracing::warn!(
+                        session_id,
+                        "a stored wait-state fold does not decode: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+        Self {
+            session_id: session_id.to_string(),
+            row: start.clone(),
+            start,
+            changed: false,
+            seen: 0,
+        }
+    }
+
+    /// The recording is read again from its start: `placed`, it is another
+    /// file than the one folded, and the row is built from it alone
+    /// ([`RecordingBlocks::restarted`]); else the tail only began there.
+    pub fn restart(&mut self, placed: bool) {
+        self.row = if placed {
+            Some(WaitStateRow::empty(
+                &self.session_id,
+                None,
+                None,
+                None,
+                WaitStateOrigin::Partial,
+            ))
+        } else {
+            self.start.clone()
+        };
+        self.changed = false;
+        self.seen = 0;
+    }
+
+    /// Fold `event`, at position `pos` of the recording stream.
+    pub fn apply(&mut self, pos: i64, event: &SessionEvent) {
+        self.seen += 1;
+        if advance_in_place(
+            &mut self.row,
+            &self.session_id,
+            Stream::Recording,
+            pos,
+            event,
+            None,
+        ) {
+            self.changed = true;
+        }
+    }
+
+    pub fn finish(self) -> FoldedWait {
+        FoldedWait {
+            row: self.row,
+            changed: self.changed,
+            seen: self.seen,
+        }
+    }
 }
 
 /// Advance `session_id`'s row with the blocks one fold of its recording
@@ -516,7 +679,8 @@ pub async fn advance_recording_reporting_in_tx(
     status_hint: Option<&SessionStatus>,
 ) -> anyhow::Result<Option<bool>> {
     let rebuild = blocks.restarted || (blocks.from_start && blocks.base_version.is_none());
-    if !rebuild && blocks.events.is_empty() && !blocks.untrusted {
+    let folded_seen = blocks.folded.as_ref().map_or(0, |folded| folded.seen);
+    if !rebuild && blocks.events.is_empty() && folded_seen == 0 && !blocks.untrusted {
         return Ok(Some(false));
     }
     let current = SessionWaitStateStore::get_in_tx(conn, session_id).await?;
@@ -537,9 +701,21 @@ pub async fn advance_recording_reporting_in_tx(
         } else {
             WaitStateOrigin::Backfill
         };
-        let mut row = WaitStateRow::empty(session_id, None, None, None, origin);
+        // The events already folded into an empty row (the read made it
+        // from them alone), or none yet.
+        let mut row = match blocks.folded.as_ref().and_then(|folded| folded.row.clone()) {
+            Some(mut row) => {
+                row.origin = origin;
+                row
+            }
+            None => WaitStateRow::empty(session_id, None, None, None, origin),
+        };
         row.version = current.as_ref().map_or(0, |row| row.version);
         Some(row)
+    } else if let Some(folded) = &blocks.folded {
+        // Folded from this very row: the version guard above holds the row
+        // the read started from.
+        folded.row.clone()
     } else {
         match current.as_ref().map(WaitStateRow::from_record).transpose() {
             Ok(row) => row,
@@ -554,7 +730,7 @@ pub async fn advance_recording_reporting_in_tx(
             }
         }
     };
-    let mut changed = rebuild;
+    let mut changed = rebuild || blocks.folded.as_ref().is_some_and(|folded| folded.changed);
     for (pos, event) in &blocks.events {
         if let Some(next) = advance(
             row.clone(),
@@ -595,7 +771,9 @@ pub async fn advance_recording_reporting_in_tx(
 
 /// Whether going from `before` to `after` changes what the session waits on
 /// as the inbox lists it: whether it needs input, the item's kind, or the
-/// start of its wait (and so the item's id).
+/// start of its wait (and so the item's id), the commands its agent handed
+/// to a person (each an `interactive_command` item), or the gates its broker parked
+/// (each a `security_approval` item).
 pub fn wait_changed(
     before: Option<&SessionWaitStateRecord>,
     after: Option<&SessionWaitStateRecord>,
@@ -605,7 +783,12 @@ pub fn wait_changed(
             .filter(|record| record.needs_input)
             .map(|record| (record.kind.clone(), record.entered_at.clone()))
     };
+    let gates = |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.gates.clone());
+    let commands =
+        |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.commands.clone());
     key(before) != key(after)
+        || gates(before) != gates(after)
+        || commands(before) != commands(after)
 }
 
 /// Whether `session_id` has events in `session_events`.
@@ -1805,6 +1988,7 @@ pub fn waiting_of(record: &SessionWaitStateRecord) -> Option<Waiting> {
                 question: record.question.clone(),
                 request_id: record.request_id.clone(),
                 budget,
+                last_message: record.last_message.clone(),
             })
         };
     match read() {
@@ -1919,8 +2103,9 @@ async fn history_of(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     session_id: &str,
+    caller: &'static str,
 ) -> anyhow::Result<Option<History>> {
-    crate::handlers::sessions::count_history_load("wait_state", session_id);
+    crate::handlers::sessions::count_history_load("wait_state", caller, session_id);
     match source {
         HistorySource::Store => {
             let events = store_events(pool, session_id).await?;
@@ -1963,9 +2148,10 @@ pub async fn rebuild_row(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     session_id: &str,
+    caller: &'static str,
 ) -> anyhow::Result<Option<RebuiltRow>> {
     let current = SessionWaitStateStore::get(pool, session_id).await?;
-    let Some(history) = history_of(pool, source, session_id).await? else {
+    let Some(history) = history_of(pool, source, session_id, caller).await? else {
         return Ok(None);
     };
     let meta = {
@@ -2044,6 +2230,9 @@ pub struct BackfillPass {
     /// Sessions whose history could not be read now: left for the next idle
     /// period (`skipped`).
     pub unreadable: usize,
+    /// The rests it took ([`crate::background_pace::Pace`]): one after each
+    /// session it read, so the pass is paced like the recordings' backfill.
+    pub rested: usize,
 }
 
 impl BackfillPass {
@@ -2054,20 +2243,44 @@ impl BackfillPass {
 }
 
 /// One pass of the backfill: up to [`BACKFILL_BATCH`] sessions with no row,
-/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`], newest first
-/// (the `sessions` table's, then the recording-only sessions'), each rebuilt
-/// from its history and written over the version it read
-/// ([`rebuild_row`], [`commit_rebuilt`]). Sessions in `skipped` (their history
-/// could not be read in an earlier pass) are passed over, and those this pass
-/// cannot read are added to it.
+/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`]: the active
+/// sessions first (their rows are the ones the inbox and the cards need),
+/// then the rest of the `sessions` table newest first, then the
+/// recording-only sessions. Each is rebuilt from its history and written over
+/// the version it read ([`rebuild_row`], [`commit_rebuilt`]). Sessions in
+/// `skipped` (their history could not be read in an earlier pass) are passed
+/// over, and those this pass cannot read are added to it.
+///
+/// Paced ([`crate::background_pace::Pace`]): one session at a time, with a
+/// rest after each of three times its work (longer while the pool is busy),
+/// so the pass takes about a quarter of a core and of the database. The
+/// first start of a server whose sessions have no rows yet (an upgrade to
+/// the persisted wait state: every session of a hub, ~29.5k on production)
+/// replayed every history back to back, unpaced, and with the recordings'
+/// refolds starved the hub (PIN 25.3, rolled back 2026-11-30).
 pub async fn backfill_pass(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     skipped: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<BackfillPass> {
     let limit = i64::try_from(BACKFILL_BATCH + skipped.len()).unwrap_or(i64::MAX);
-    let mut batch = SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+    let active = crate::roster::active_statuses()
+        .map(crate::models::DatabaseSessionStore::session_status_to_string)
+        .collect::<Vec<_>>();
+    let mut batch = SessionWaitStateStore::missing_or_stale_in_statuses(
+        pool,
+        &active,
+        limit,
+        WAIT_FOLD_VERSION,
+    )
+    .await?;
     batch.retain(|session_id| !skipped.contains(session_id));
+    if batch.len() < BACKFILL_BATCH {
+        let mut rest =
+            SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+        rest.retain(|session_id| !skipped.contains(session_id) && !batch.contains(session_id));
+        batch.extend(rest);
+    }
     if batch.len() < BACKFILL_BATCH {
         let mut recorded =
             SessionWaitStateStore::recording_only_missing_or_stale(pool, limit, WAIT_FOLD_VERSION)
@@ -2076,16 +2289,21 @@ pub async fn backfill_pass(
         batch.extend(recorded);
     }
     batch.truncate(BACKFILL_BATCH);
+    let pace = crate::background_pace::Pace::new(Some(pool.clone()));
     let mut pass = BackfillPass::default();
     for session_id in batch {
-        match rebuild_row(pool, source, &session_id).await? {
-            Some(rebuilt) => {
-                if commit_rebuilt(pool, &rebuilt).await? {
-                    pass.built += 1;
-                } else {
-                    pass.overtaken += 1;
-                }
-            }
+        let started = std::time::Instant::now();
+        // The work: the history's replay and the row's write. `None`: the
+        // history could not be read; `Some(written)`.
+        let outcome = match rebuild_row(pool, source, &session_id, "wait_state_backfill").await? {
+            Some(rebuilt) => Some(commit_rebuilt(pool, &rebuilt).await?),
+            None => None,
+        };
+        pace.rest_after(started.elapsed()).await;
+        pass.rested += 1;
+        match outcome {
+            Some(true) => pass.built += 1,
+            Some(false) => pass.overtaken += 1,
             None => {
                 pass.unreadable += 1;
                 skipped.insert(session_id);
@@ -2372,6 +2590,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: batch.clone(),
+                folded: None,
             })
             .await
         );
@@ -2392,6 +2611,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: batch,
+                folded: None,
             })
             .await
         );
@@ -2409,6 +2629,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: vec![(4, resumed(4))],
+                folded: None,
             })
             .await
         );
@@ -2428,6 +2649,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: vec![(4, resumed(4))],
+                folded: None,
             })
             .await
         );
@@ -2453,6 +2675,7 @@ mod tests {
                 restarted: false,
                 untrusted: false,
                 events: vec![(5, published)],
+                folded: None,
             })
             .await
         );
@@ -2570,6 +2793,7 @@ mod tests {
             restarted: false,
             untrusted: false,
             events: vec![(1, question(1))],
+            folded: None,
         };
         assert!(advance_recording_in_tx(&mut tx, "s", &blocks, None).await.unwrap());
         tx.commit().await.unwrap();
@@ -2588,10 +2812,251 @@ mod tests {
             restarted: false,
             untrusted: false,
             events: vec![(2, resumed(2))],
+            folded: None,
         };
         assert!(!advance_recording_in_tx(&mut tx, "s", &stale, None).await.unwrap());
         tx.rollback().await.unwrap();
         assert!(SessionWaitStateStore::get(db.pool(), "s").await.unwrap().is_none());
+    }
+
+    /// One step of a fold's read: an event at its position, or the tail
+    /// reading the file again from its start (`placed`: another file).
+    #[derive(Clone)]
+    #[allow(
+        clippy::large_enum_variant,
+        reason = "a test's read steps, a handful held in one Vec"
+    )]
+    enum Read {
+        Event(i64, SessionEvent),
+        Restart { placed: bool },
+    }
+
+    /// The blocks one fold's read gives the write, both ways: the events kept
+    /// for the write to replay (the old way), and the same events folded as
+    /// they are read ([`RecordingWaitFold`]).
+    fn blocks_both_ways(
+        base: Option<&SessionWaitStateRecord>,
+        from_start: bool,
+        reads: &[Read],
+    ) -> (RecordingBlocks, RecordingBlocks) {
+        let base_version = base.map(|row| row.version);
+        let mut kept = RecordingBlocks {
+            base_version,
+            from_start,
+            ..RecordingBlocks::default()
+        };
+        let mut fold = RecordingWaitFold::new("s", base, from_start && base_version.is_none());
+        let mut restarted = false;
+        for read in reads {
+            match read {
+                Read::Event(pos, event) => {
+                    kept.events.push((*pos, event.clone()));
+                    fold.apply(*pos, event);
+                }
+                Read::Restart { placed } => {
+                    kept.events.clear();
+                    fold.restart(*placed);
+                    restarted |= *placed;
+                }
+            }
+        }
+        kept.restarted = restarted;
+        let folded = RecordingBlocks {
+            base_version,
+            from_start,
+            restarted,
+            folded: Some(Box::new(fold.finish())),
+            ..RecordingBlocks::default()
+        };
+        (kept, folded)
+    }
+
+    async fn write_blocks(db: &ah_local_db::Database, blocks: &RecordingBlocks) -> Option<bool> {
+        let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
+        let written = advance_recording_reporting_in_tx(&mut tx, "s", blocks, None).await.unwrap();
+        tx.commit().await.unwrap();
+        written
+    }
+
+    /// The stored row without what the store stamps on each write (its
+    /// version, the clock in microseconds or one more, and its time): two
+    /// writes of the same row never share those.
+    async fn stored(db: &ah_local_db::Database) -> Option<SessionWaitStateRecord> {
+        SessionWaitStateStore::get(db.pool(), "s").await.unwrap().map(|row| {
+            SessionWaitStateRecord {
+                version: 0,
+                updated_at: String::new(),
+                ..row
+            }
+        })
+    }
+
+    /// The version `db` stamped on its row, which guards a write made from
+    /// a read of that row: each twin stamps its own.
+    async fn row_version(db: &ah_local_db::Database) -> Option<i64> {
+        SessionWaitStateStore::get(db.pool(), "s").await.unwrap().map(|row| row.version)
+    }
+
+    /// Two databases with the same base row: `base` written as one fold of
+    /// the whole file (none when empty).
+    async fn twin_databases(
+        base: &[(i64, SessionEvent)],
+    ) -> (ah_local_db::Database, ah_local_db::Database) {
+        let (replayed, folded) = (database().await, database().await);
+        if !base.is_empty() {
+            for db in [&replayed, &folded] {
+                let blocks = RecordingBlocks {
+                    from_start: true,
+                    events: base.to_vec(),
+                    ..RecordingBlocks::default()
+                };
+                // Written (`Some`); whether it changed a wait depends on the
+                // history's last event, which the cases do not need.
+                assert!(
+                    write_blocks(db, &blocks).await.is_some(),
+                    "the base row is written"
+                );
+            }
+        }
+        (replayed, folded)
+    }
+
+    /// One shape of a fold for the test below: its name, the row's history
+    /// before the fold, whether the fold reads from the start, and its reads.
+    type FoldCase<'a> = (&'a str, &'a [(i64, SessionEvent)], bool, Vec<Read>);
+
+    /// S2 (hub list climbs, 2026-12-06): a fold's wait-relevant events
+    /// folded as they are read write the row their replay writes, in every
+    /// shape a fold has: the whole file with no row (a rebuild), a fold on
+    /// from a row's mark (some events at or below it), a fold from the start
+    /// over an existing row (a usage fill), a fold whose file turned out to
+    /// be another one halfway (a restart: rebuilt from the new file alone),
+    /// and a tail that reports its start before any block.
+    #[tokio::test]
+    async fn folding_wait_events_as_read_writes_the_row_their_replay_writes() {
+        let history = [
+            (1, parked(1)),
+            (2, resumed(2)),
+            (3, question(3)),
+            (4, resumed(4)),
+        ];
+        let later = vec![
+            Read::Event(3, question(3)),
+            Read::Event(5, parked(5)),
+            Read::Event(6, resumed(6)),
+            Read::Event(7, question(7)),
+        ];
+        let cases: Vec<FoldCase<'_>> = vec![
+            (
+                "the whole file, no row",
+                &[][..],
+                true,
+                history.iter().map(|(pos, event)| Read::Event(*pos, event.clone())).collect(),
+            ),
+            ("on from the row's mark", &history[..], false, later.clone()),
+            (
+                "from the start over a row",
+                &history[..],
+                true,
+                history
+                    .iter()
+                    .map(|(pos, event)| Read::Event(*pos, event.clone()))
+                    .chain(later.clone())
+                    .collect(),
+            ),
+            (
+                "another file halfway",
+                &history[..],
+                false,
+                [
+                    Read::Event(5, parked(5)),
+                    Read::Event(6, resumed(6)),
+                    Read::Restart { placed: true },
+                    Read::Event(1, question(1)),
+                    Read::Event(2, resumed(2)),
+                    Read::Event(3, parked(3)),
+                ]
+                .to_vec(),
+            ),
+            (
+                "the tail's start before any block",
+                &[][..],
+                true,
+                [
+                    Read::Restart { placed: false },
+                    Read::Event(1, question(1)),
+                    Read::Event(2, resumed(2)),
+                ]
+                .to_vec(),
+            ),
+        ];
+        for (case, base, from_start, reads) in cases {
+            let (replayed, folded) = twin_databases(base).await;
+            // The twins' base rows are equal but for what the store stamps
+            // (version, time): the fold starts from the replayed twin's row,
+            // and each write is guarded by its own twin's version.
+            let base_row = SessionWaitStateStore::get(replayed.pool(), "s").await.unwrap();
+            let (kept, mut folding) = blocks_both_ways(base_row.as_ref(), from_start, &reads);
+            folding.base_version = row_version(&folded).await;
+            let replay_answer = write_blocks(&replayed, &kept).await;
+            assert!(replay_answer.is_some(), "{case}: the replay writes");
+            assert_eq!(
+                replay_answer,
+                write_blocks(&folded, &folding).await,
+                "{case}: the same answer"
+            );
+            assert_eq!(
+                stored(&replayed).await,
+                stored(&folded).await,
+                "{case}: the same row"
+            );
+        }
+    }
+
+    /// S2: a row that changed between the fold's read and its write is not
+    /// written either way (the fold runs again), also when none of the
+    /// fold's events changes the row it read; the fold made again from the
+    /// new row writes what the replay writes.
+    #[tokio::test]
+    async fn a_folded_read_of_a_row_that_changed_since_is_not_written() {
+        let history = [(1, parked(1)), (2, resumed(2)), (3, question(3))];
+        let (replayed, folded) = twin_databases(&history).await;
+        let read = SessionWaitStateStore::get(replayed.pool(), "s").await.unwrap();
+        // Only events at or below the row's mark: they change nothing.
+        let stale_reads = [Read::Event(2, resumed(2)), Read::Event(3, question(3))];
+        let (kept, mut folding) = blocks_both_ways(read.as_ref(), false, &stale_reads);
+        folding.base_version = row_version(&folded).await;
+        assert_eq!(
+            folding.folded.as_ref().map(|folded| folded.changed),
+            Some(false)
+        );
+        // The row is forgotten (a re-import) between the read and the write.
+        for db in [&replayed, &folded] {
+            let mut tx = SessionWaitStateStore::begin_write(db.pool()).await.unwrap();
+            reset_recording_in_tx(&mut tx, "s").await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(
+            write_blocks(&replayed, &kept).await,
+            None,
+            "the replay: not written"
+        );
+        assert_eq!(
+            write_blocks(&folded, &folding).await,
+            None,
+            "the fold: not written"
+        );
+        assert_eq!(stored(&replayed).await, None);
+        assert_eq!(stored(&folded).await, None);
+        // The fold made again, from the new (absent) row and the file's start.
+        let again: Vec<Read> =
+            history.iter().map(|(pos, event)| Read::Event(*pos, event.clone())).collect();
+        let (kept, folding) = blocks_both_ways(None, true, &again);
+        let replay_answer = write_blocks(&replayed, &kept).await;
+        assert!(replay_answer.is_some(), "the replay builds the row again");
+        assert_eq!(replay_answer, write_blocks(&folded, &folding).await);
+        assert!(stored(&folded).await.is_some(), "the row is built again");
+        assert_eq!(stored(&replayed).await, stored(&folded).await);
     }
 }
 
@@ -3090,6 +3555,11 @@ mod startup_facts_tests {
             "sqlite:{}?mode=ro",
             tmp.path().join("no-such-dir/hub.sqlite").display()
         );
+        let missing = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy(&missing)
+            .expect("a lazy pool");
         crate::wait_facts_watch::start_at(&state, database_scope(&state), missing)
             .expect("no watcher runs for this database yet")
             .await

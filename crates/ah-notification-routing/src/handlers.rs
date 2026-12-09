@@ -90,12 +90,37 @@ pub fn router(state: NotificationRoutesState) -> Router {
 /// existing client tooling can deserialize it without a special case.
 #[derive(Debug, Serialize)]
 struct ErrorBody {
-    error: &'static str,
+    error: String,
     detail: String,
+    /// The refusal behind a coded error, when it has one of its own (a
+    /// `ResponsibilityRefusal` with its candidates or last holder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal: Option<serde_json::Value>,
+}
+
+/// A refusal with a machine-readable `code` of its own, beside the status:
+/// the codes of `specs/Session-Handles.md` SH-AREQ9 for a responsibility
+/// that names no session, and those of `specs/Notification-Routing.md`
+/// § Publish from outside the substrate for a source token's refusals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodedRefusal {
+    pub(crate) code: String,
+    pub(crate) detail: String,
+    pub(crate) refusal: Option<serde_json::Value>,
+}
+
+impl CodedRefusal {
+    pub(crate) fn new(code: &str, detail: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            detail: detail.into(),
+            refusal: None,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
-enum HandlerError {
+pub(crate) enum HandlerError {
     #[error("not found: {0}")]
     NotFound(String),
     #[error("forbidden: {0}")]
@@ -104,21 +129,68 @@ enum HandlerError {
     BadRequest(String),
     #[error("internal: {0}")]
     Internal(String),
+    /// `401`: no credential, or one that authenticates nothing (a source
+    /// token).
+    #[error("unauthorized: {}", .0.detail)]
+    Unauthorized(CodedRefusal),
+    /// `403` with a code naming what was refused.
+    #[error("forbidden: {}", .0.detail)]
+    CodedForbidden(CodedRefusal),
+    /// `404` with a code (`responsibility_not_bound`, `session_not_found`).
+    #[error("not found: {}", .0.detail)]
+    CodedNotFound(CodedRefusal),
+    /// `409` (`ambiguous_responsibility`, `idempotency_key_in_use`, …).
+    #[error("conflict: {}", .0.detail)]
+    Conflict(CodedRefusal),
+    /// `410` (`responsibility_without_live_holder`).
+    #[error("gone: {}", .0.detail)]
+    Gone(CodedRefusal),
+    /// `422` (`responsibility_names_a_person`, `digest_needs_a_responsibility`).
+    #[error("unprocessable: {}", .0.detail)]
+    Unprocessable(CodedRefusal),
+    /// `503`: the hub cannot do this at all (no session resolver wired).
+    #[error("unavailable: {0}")]
+    ServiceUnavailable(String),
 }
 
 impl IntoResponse for HandlerError {
     fn into_response(self) -> Response {
-        let (status, code, detail) = match self {
-            Self::NotFound(d) => (StatusCode::NOT_FOUND, "not_found", d),
-            Self::Forbidden(d) => (StatusCode::FORBIDDEN, "forbidden", d),
-            Self::BadRequest(d) => (StatusCode::BAD_REQUEST, "bad_request", d),
-            Self::Internal(d) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", d),
+        let plain = |status: StatusCode, code: &str, detail: String| {
+            (
+                status,
+                CodedRefusal {
+                    code: code.to_string(),
+                    detail,
+                    refusal: None,
+                },
+            )
+        };
+        let (status, coded) = match self {
+            Self::NotFound(d) => plain(StatusCode::NOT_FOUND, "not_found", d),
+            Self::Forbidden(d) => plain(StatusCode::FORBIDDEN, "forbidden", d),
+            Self::BadRequest(d) => plain(StatusCode::BAD_REQUEST, "bad_request", d),
+            Self::Internal(d) => plain(StatusCode::INTERNAL_SERVER_ERROR, "internal", d),
+            Self::ServiceUnavailable(d) => plain(StatusCode::SERVICE_UNAVAILABLE, "unavailable", d),
+            Self::Unauthorized(c) => (StatusCode::UNAUTHORIZED, c),
+            Self::CodedForbidden(c) => (StatusCode::FORBIDDEN, c),
+            Self::CodedNotFound(c) => (StatusCode::NOT_FOUND, c),
+            Self::Conflict(c) => (StatusCode::CONFLICT, c),
+            Self::Gone(c) => (StatusCode::GONE, c),
+            Self::Unprocessable(c) => (StatusCode::UNPROCESSABLE_ENTITY, c),
         };
         let body = ErrorBody {
-            error: code,
-            detail,
+            error: coded.code,
+            detail: coded.detail,
+            refusal: coded.refusal,
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static("Bearer"),
+            );
+        }
+        response
     }
 }
 
@@ -146,6 +218,10 @@ impl From<StoreError> for HandlerError {
             StoreError::UnknownEnum { column, value } => {
                 Self::Internal(format!("unknown enum value in {column}: {value}"))
             }
+            StoreError::SourceTokenNameTaken(name) => Self::Conflict(CodedRefusal::new(
+                "source_token_name_taken",
+                format!("a source token named `{name}` is already issued"),
+            )),
             StoreError::Db(e) => Self::Internal(format!("database: {e}")),
         }
     }
@@ -367,9 +443,40 @@ pub struct NotificationApiState {
     /// REST surface still works for fire-and-forget publishes; only
     /// `publish_and_await` callers see awareness of awaiter resolution.
     pub awaiters: Arc<PendingAwaitRegistry>,
+    /// Resolves a session recipient's reference at publish
+    /// ([`crate::source_publish`]). `None`: a session recipient is refused
+    /// `503`, as on a hub that serves no session store.
+    pub session_resolver: Option<Arc<dyn crate::source_publish::SessionRecipientResolver>>,
+    /// Told when the digests of a responsibility change (one published,
+    /// acknowledged or answered), so the holder's standing entry is restated
+    /// (Agent-Notification-Channel.md ANC-AREQ3,
+    /// [`crate::agent_session_duties`]). `None`: the digest stays `pending`
+    /// on the hub and reaches no queue.
+    pub holder_feed: Option<Arc<dyn crate::agent_session_duties::HolderFeed>>,
 }
 
 impl NotificationApiState {
+    /// This state, resolving session recipients with `resolver`.
+    #[must_use]
+    pub fn with_session_resolver(
+        mut self,
+        resolver: Arc<dyn crate::source_publish::SessionRecipientResolver>,
+    ) -> Self {
+        self.session_resolver = Some(resolver);
+        self
+    }
+
+    /// This state, restating a responsibility's standing entry through
+    /// `feed` when its digests change.
+    #[must_use]
+    pub fn with_holder_feed(
+        mut self,
+        feed: Arc<dyn crate::agent_session_duties::HolderFeed>,
+    ) -> Self {
+        self.holder_feed = Some(feed);
+        self
+    }
+
     /// Build a state with the default resolver (the router will build
     /// one from the store on each publish) and a fresh awaiters
     /// registry.
@@ -379,6 +486,8 @@ impl NotificationApiState {
             registry,
             resolver: None,
             awaiters: Arc::new(PendingAwaitRegistry::new()),
+            session_resolver: None,
+            holder_feed: None,
         }
     }
 
@@ -396,6 +505,8 @@ impl NotificationApiState {
             registry,
             resolver: Some(resolver),
             awaiters: Arc::new(PendingAwaitRegistry::new()),
+            session_resolver: None,
+            holder_feed: None,
         }
     }
 
@@ -414,6 +525,8 @@ impl NotificationApiState {
             registry,
             resolver: Some(resolver),
             awaiters,
+            session_resolver: None,
+            holder_feed: None,
         }
     }
 }
@@ -430,12 +543,29 @@ pub fn notifications_router(state: NotificationApiState) -> Router {
             get(get_notification_deliveries),
         )
         .route(
+            "/notifications/:id/correlated",
+            get(get_correlated_notifications),
+        )
+        .route(
             "/notifications/:id/acknowledge",
             post(acknowledge_notification),
         )
         // A.6: typed response + reassign endpoints.
         .route("/notifications/:id/respond", post(respond_notification))
         .route("/notifications/:id/reassign", post(reassign_notification))
+        // Publish from outside the substrate: the operator's source tokens.
+        .route(
+            "/notification-source-tokens",
+            post(crate::source_publish::create_source_token),
+        )
+        .route(
+            "/notification-source-tokens",
+            get(crate::source_publish::list_source_tokens),
+        )
+        .route(
+            "/notification-source-tokens/:name",
+            delete(crate::source_publish::revoke_source_token),
+        )
         .with_state(state)
 }
 
@@ -502,12 +632,41 @@ pub struct AcknowledgeBody {
 async fn create_notification(
     Extension(tenant): Extension<TenantId>,
     State(state): State<NotificationApiState>,
+    headers: axum::http::HeaderMap,
     Json(mut body): Json<NewNotification>,
 ) -> Result<(StatusCode, Json<Notification>), HandlerError> {
     // Authentication authorizes publishing, not claiming that AH authored the
     // payload. The request's source and trust fields are both caller-controlled.
     // Only internal Rust publishers can vouch for substrate-authored prose.
     body.trust = crate::model::Trust::External;
+    // Publish from outside the substrate: a session recipient, or any
+    // request presenting a source token, goes through the token's checks
+    // (`crate::source_publish`), which need a token even on tenant zero's
+    // open path.
+    let token = crate::source_publish::authenticate_presented(&state, &tenant.0, &headers).await?;
+    if token.is_some() || matches!(body.recipient, NotificationRecipient::Session { .. }) {
+        return crate::source_publish::publish_from_outside(&state, &tenant.0, token, body).await;
+    }
+    // Without a token, nothing may claim to be one, and a kind that must
+    // never page a person is refused for a person's recipient.
+    if matches!(
+        body.source,
+        crate::model::NotificationSource::ExternalService { .. }
+    ) {
+        return Err(HandlerError::BadRequest(
+            "source external_service is set by the hub from a source token, never by the body"
+                .to_string(),
+        ));
+    }
+    if body.kind.default_expiry().is_some() {
+        return Err(HandlerError::Unprocessable(CodedRefusal::new(
+            "digest_needs_a_responsibility",
+            format!(
+                "`{}` is published with a source token to `responsibility:<label>` only",
+                crate::store::notification_kind_as_str(body.kind)
+            ),
+        )));
+    }
     let router = build_router(&state, &tenant.0);
     let notif = router.publish(body).await?;
     Ok((StatusCode::CREATED, Json(notif)))
@@ -608,6 +767,7 @@ async fn list_notifications(
         open_only: q.open,
         kind: kind_filter,
         limit: q.limit,
+        any_session_of_reference: false,
     };
     let mut rows = state.store.list_notifications(&tenant.0, &recipient, &filters).await?;
     if person.is_none() {
@@ -638,6 +798,68 @@ async fn get_notification(
         notification: notif,
         deliveries,
     }))
+}
+
+/// `GET /api/v1/notifications/{id}/correlated`: the notification and the
+/// earlier ones printed with it that are still open, oldest first. For a
+/// session recipient those are every one of its kind addressed to the same
+/// reference (Agent-Notification-Channel.md ANC-AREQ3: every unacknowledged
+/// digest of the responsibility, before and after a relaunch); otherwise
+/// those of its correlation (same recipient, same `correlation_id`), and
+/// just the notification when it has no `correlation_id`. What `ah notify show` prints
+/// (`specs/Notification-Routing.md` § Publish from outside the substrate,
+/// "What the agent sees"). Reads only.
+async fn get_correlated_notifications(
+    Extension(tenant): Extension<TenantId>,
+    person: Option<Extension<PersonCredential>>,
+    State(state): State<NotificationApiState>,
+    Path(id_str): Path<String>,
+) -> Result<Json<Vec<Notification>>, HandlerError> {
+    let id = parse_notification_id(&id_str)?;
+    let notif = state
+        .store
+        .get_notification(&tenant.0, id)
+        .await?
+        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // The earlier open notifications printed with it: for a session
+    // recipient, every one of its kind addressed to the same reference,
+    // whichever session the reference resolved to then (ANC-AREQ3: "every
+    // unacknowledged digest of that responsibility", including those
+    // published before its holder was relaunched); otherwise those of the
+    // same correlation. Bounded by `until` in SQL, so a page of newer rows
+    // never hides an older one.
+    let is_session = matches!(notif.recipient, NotificationRecipient::Session { .. });
+    let correlation = notif.correlation_id.clone();
+    let mut rows = if !is_session && correlation.is_none() {
+        vec![notif]
+    } else {
+        let filters = ListNotificationsFilters {
+            open_only: true,
+            until: Some(notif.created_at + chrono::Duration::milliseconds(1)),
+            kind: is_session.then(|| NotificationKindMatcher::AnyOf(vec![notif.kind])),
+            limit: Some(crate::DEFAULT_LIST_LIMIT),
+            any_session_of_reference: is_session,
+            ..ListNotificationsFilters::default()
+        };
+        let mut earlier: Vec<Notification> = state
+            .store
+            .list_notifications(&tenant.0, &notif.recipient, &filters)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.id != notif.id
+                    && row.created_at <= notif.created_at
+                    && (is_session || row.correlation_id == correlation)
+            })
+            .collect();
+        earlier.push(notif);
+        earlier.sort_by_key(|row| (row.created_at, row.id));
+        earlier
+    };
+    if person.is_none() {
+        rows.iter_mut().for_each(redact_person_only_extras);
+    }
+    Ok(Json(rows))
 }
 
 async fn get_notification_deliveries(
@@ -691,6 +913,15 @@ async fn acknowledge_notification(
         .store
         .acknowledge_notification(&tenant.0, id, caller.user_id.as_deref(), hint.as_deref())
         .await?;
+    // An acknowledged digest leaves its responsibility's count: the holder's
+    // standing entry is replaced with the new count, or retracted at zero
+    // (Agent-Notification-Channel.md ANC-AREQ3).
+    if let (Some(feed), Some(reference)) = (
+        state.holder_feed.as_ref(),
+        crate::agent_session_duties::digest_reference(&notif),
+    ) {
+        feed.restate(&tenant.0, reference);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -809,7 +1040,8 @@ async fn respond_notification(
         return Ok((
             StatusCode::CONFLICT,
             Json(ErrorBody {
-                error: "conflict",
+                error: "conflict".to_string(),
+                refusal: None,
                 detail: format!(
                     "notification {id} is already in a terminal state and cannot accept a response"
                 ),
@@ -817,6 +1049,15 @@ async fn respond_notification(
         )
             .into_response());
     };
+
+    // A digest answered here leaves its responsibility's count, as an
+    // acknowledged one does (Agent-Notification-Channel.md ANC-AREQ3).
+    if let (Some(feed), Some(reference)) = (
+        state.holder_feed.as_ref(),
+        crate::agent_session_duties::digest_reference(&notif),
+    ) {
+        feed.restate(&tenant.0, reference);
+    }
 
     // Wake the in-flight publish_and_await awaiter (no-op when no
     // awaiter is registered for this id).
@@ -913,6 +1154,18 @@ async fn reassign_notification(
              the signed-in inbox"
         )));
     }
+    // A session recipient is set at publish only, by a source token, and a
+    // notification addressed to a session never moves to a person (it must
+    // never page one): refuse both directions.
+    if matches!(notif.recipient, NotificationRecipient::Session { .. })
+        || matches!(body.recipient, NotificationRecipient::Session { .. })
+    {
+        return Err(HandlerError::BadRequest(
+            "a session recipient is set only when a source token publishes, and is never \
+             reassigned"
+                .to_string(),
+        ));
+    }
     if matches!(
         notif.state,
         NotificationState::Completed | NotificationState::Failed | NotificationState::Expired
@@ -920,7 +1173,8 @@ async fn reassign_notification(
         return Ok((
             StatusCode::CONFLICT,
             Json(ErrorBody {
-                error: "conflict",
+                error: "conflict".to_string(),
+                refusal: None,
                 detail: format!(
                     "notification {id} is already in a terminal state and cannot be reassigned"
                 ),

@@ -127,7 +127,7 @@ ah task cloud submit --agent <AGENT> --repo <REPO> "<PROMPT>"
 - `--branch <NAME>`: Target branch name (auto-generated if not specified)
 - `--headless`: Run cursor-cloud in headless mode (default: true)
 - `--show`: Show cursor-cloud browser window
-- `--parallel <N>`: Number of parallel attempts for jules-cloud
+- `--parallel <N>`: jules-cloud only: start N sessions (at most 5) for the same task; one "Session ID" line is printed per session
 
 **Examples:**
 
@@ -144,7 +144,7 @@ ah task cloud submit --agent cursor-cloud --show --repo username/myrepo "Add dar
 # Submit with custom branch name
 ah task cloud submit --agent jules-cloud --repo zah/dotfiles --branch feature/vim-plug "Add vim-plug"
 
-# Jules with parallel attempts
+# Jules with parallel sessions (prints three Session IDs)
 ah task cloud submit --agent jules-cloud --repo zah/dotfiles --parallel 3 "Optimize build"
 ```
 

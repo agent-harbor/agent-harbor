@@ -1,0 +1,91 @@
+#+TITLE: Muse launches always pass =--trust-workspace=, and what it admits from the repository is unmeasured (security)
+
+* Issue
+  :PROPERTIES:
+  :status: open; needs a measurement, then possibly a human decision
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ b0ac5bd244 (code read); Muse Code 1.4.15 (the version Hooks.md measured; nothing run for this issue)
+  :area: =crates/ah-agents/src/muse.rs= (=MuseAgent::apply_session_flags=, the =Serve= arm of =prepare_launch_mode=)
+  :kind: security
+  :related: [[file:../specs/Shared-Agent-Configuration/README.md][Shared-Agent-Configuration/README.md]] § Security, [[file:../specs/Configuration.md][Configuration.md]] §"Security-critical keys and the monotonic policy floor", [[file:../specs/Shared-Agent-Configuration/Hooks.md][Hooks.md]] §"Native registration" (Muse row) and §"Gemini CLI and folder trust", [[file:../specs/3rd-Party-Agents/Muse.md][Muse.md]], [[file:2026-12-04-headless-gemini-launches-trust-the-whole-workspace-so-the-repositorys-gemini-hooks-and-mcp-servers-run-without-consent-security.org][2026-12-04 headless Gemini workspace trust]]
+  :END:
+
+* Where it was found
+
+  While preparing SAC-M5 (hooks, [[file:../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org][Shared-Agent-Configuration milestones]]).
+  Hooks.md §"Gemini CLI and folder trust" (landed in b0ac5bd244) found that
+  Gemini's folder trust admits the repository's own settings without consent
+  (the related issue). The Muse row of Hooks.md §"Native registration" was
+  measured with =--trust-workspace= because the launcher always passes it,
+  and says "whether these user-scope hooks need it was not tested". What the
+  same flag admits from the repository was not measured either.
+
+* Observed
+
+  Every Muse launch Agent Harbor makes trusts the workspace:
+
+  - =MuseAgent::apply_session_flags= (=crates/ah-agents/src/muse.rs=), used
+    by the TUI and =exec= launches, begins with
+    =cmd.arg("--trust-workspace")= unconditionally. Its doc comment gives the
+    reason: "an untrusted workspace's skills and rules are not loaded, and
+    trust is not saved".
+  - The =MuseLaunchMode::Serve= arm of =prepare_launch_mode= passes
+    =--trust-workspace= to =muse serve= as well.
+
+  What Muse.md records about the flag (§"How to skip the initial onboarding
+  screens on first launch of the agent?"): an untrusted workspace prints
+  =muse: Agent delegation: auto unavailable: workspace is untrusted.= and
+  does not load the workspace's skills and rules; =--trust-workspace= trusts
+  it for one run without saving. Muse.md also records =mcpServers= in
+  =settings.json= with "A file named =mcp.json= is referenced in strings
+  [inferred project scope]" (§"How to run the agent with a set of MCP
+  servers?"), and that =settings.json= hooks run "*without* an approval step"
+  (§"Support for custom hooks"). Nothing records whether a trusted workspace
+  also contributes repository-level settings, hooks, MCP servers or plugins,
+  and if so whether Muse asks before running them.
+
+* Expected
+
+  [[file:../specs/Shared-Agent-Configuration/README.md][Shared-Agent-Configuration/README.md]] § Security: hooks and MCP server
+  =command= / =url= are security-critical; values a repository or workspace
+  layer introduces "need the user's consent before first use and whenever
+  their text changes"; "Agent Harbor never pre-trusts anything else in the
+  agent's store. A gate wider than one value is never opened to deliver one."
+  [[file:../specs/Configuration.md][Configuration.md]] §"Security-critical
+  keys and the monotonic policy floor": "A workspace is untrusted input."
+
+  If =--trust-workspace= admits repository-level hooks, MCP servers or
+  plugin hooks that then run without a consent step, the launch opens a gate
+  wider than one consented value, the same gap as the Gemini issue. If it
+  admits only skills and rules (instructions, not code), it may be
+  acceptable, and that conclusion belongs in Muse.md.
+
+* What needs measuring
+
+  Against the real binary at the pinned version, in an isolated home with the
+  scenario mock (as =crates/ah-agents/tests/fixtures/agent-hooks/muse/1.4.15/observations.md=
+  does), with and without =--trust-workspace=:
+
+  1. Which repository files Muse reads in a workspace: a project
+     =settings.json= (for example under =.muse/=), =mcp.json=, project
+     plugins, skills and rules, and the foreign Claude/Codex files it imports.
+  2. Whether a repository-level =hooks= entry runs, and whether anything asks
+     first (Muse's plugin path keeps third-party plugin hooks inactive until
+     =muse plugins approve=; the settings path ran user hooks with no step).
+  3. Whether a repository-level =mcpServers= entry (or =mcp.json=) starts its
+     command.
+  4. Whether the user-scope hooks Agent Harbor delivers need the flag at all
+     (the open question in Hooks.md's Muse row); if not, the launcher may not
+     need to trust the workspace to deliver hooks.
+
+  Record the result in Muse.md. If anything from item 2 or 3 runs without
+  consent, the decision is the one the Gemini issue states: how to keep the
+  skills and rules that need trust without admitting the repository's
+  executable configuration, or to record the exception with its cost in SAC
+  § Security.
+
+* Evidence
+
+  Code read only; Muse was not run for this issue. The flag sites are the two
+  named above; the unit tests in =muse.rs= and
+  =session_watchers/muse.rs= expect =--trust-workspace= in the argv.

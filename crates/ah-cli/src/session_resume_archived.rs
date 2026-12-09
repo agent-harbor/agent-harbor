@@ -368,63 +368,14 @@ pub async fn write_resumable_session(
     output: Option<&Path>,
     launch: &LaunchOptions,
 ) -> Result<AhrResumeResult> {
-    let capability = capability_of(agent)?;
     let events = read_ahr_events(ahr)?;
-    let agent_type = agent.to_agent_type();
-    let (mut timeline, source_identity, mut coverage) =
-        ahr_events_to_timeline_with_coverage(ahr, agent_type.clone(), &events)?;
-    record_writer_fidelity(&mut coverage, &capability, &agent_type, &timeline);
-    let has_conversation = timeline.events.iter().any(|event| {
-        matches!(
-            event.kind,
-            ObservedEventKind::UserMessage { .. }
-                | ObservedEventKind::AgentMessage { .. }
-                | ObservedEventKind::ToolExecution { .. }
-        )
-    });
-    if !has_conversation {
-        bail!(
-            "{} holds no conversation to resume ({} agent events, {} raw native records); \
-             inspect it with `ah session-file inspect-ahr {}`",
-            ahr.display(),
-            coverage.agent_events,
-            coverage.raw_native_records,
-            ahr.display()
-        );
-    }
-    let native = capability.mode == AhrImportMode::Native;
-    let mut overrides = overrides.clone();
-    if native && overrides.session_id.is_none() {
-        // Grok Build names its sessions by time-ordered UUIDv7s
-        // (specs/3rd-Party-Agents/Grok-Build.md, "Session ID format").
-        overrides.session_id = Some(match agent {
-            SessionFileAgent::Grok => uuid::Uuid::now_v7().to_string(),
-            _ => uuid::Uuid::new_v4().to_string(),
-        });
-    }
-    let identity = resolve_target_identity(&source_identity, &overrides, agent)?;
-    let target_version = resolve_target_version(agent, target_version).await?;
-    // The import runs under the registry entry of the version it writes for
-    // (§7.3: the capability is versioned), when one holds that version.
-    let capability = ahr_import_capability_for_version(
-        &agent_type,
-        target_version.as_ref().map(|version| version.version.as_str()),
-    )
-    .unwrap_or(capability);
-    let writer = resumable_session_writer(agent, target_version.as_ref())?;
-    timeline.session.session_id = identity.session_id.clone();
-    timeline.session.cwd = identity.cwd_or_empty();
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .with_context(|| {
-            format!(
-                "writing a {} session from {}",
-                agent.as_str(),
-                ahr.display()
-            )
-        })?;
-    print_identity_warnings(&identity);
-
+    let GeneratedSession {
+        capability,
+        coverage,
+        identity,
+        target_version,
+        content,
+    } = generate_resumable_session(ahr, &events, agent, overrides, target_version).await?;
     let program = |name: &str| {
         target_version
             .as_ref()
@@ -505,6 +456,116 @@ pub async fn write_resumable_session(
         identity,
         agent_argv,
     })
+}
+
+/// A session generated from an AHR prefix for `agent`, not yet written
+/// anywhere: what [`generate_resumable_session`] returns, for the caller to
+/// install in the agent's store (an archived resume) or write where a launch
+/// carries it from (a seed, `crate::session_seed`).
+pub struct GeneratedSession {
+    /// The versioned capability the import runs under.
+    pub capability: AhrImportCapability,
+    /// What the read kept and what the target's writer loses.
+    pub coverage: AhrReadCoverage,
+    /// The session's identity (its fresh native ID, its working directory).
+    pub identity: ResolvedIdentity,
+    /// The agent version the session is stamped for.
+    pub target_version: Option<TargetVersion>,
+    /// The session file the production writer generated.
+    pub content: ah_core::SessionFileContent,
+}
+
+/// Steps 1 and 2 of the module documentation, without writing anything:
+/// read `events` (the AHR at `ahr`, or a prefix of it) with the reader every
+/// import uses and generate `agent`'s session through its production
+/// [`ah_core::AgentSessionWriter`].
+///
+/// The session ID is `overrides.session_id`, else a fresh UUID for a native
+/// agent (a resumed session is a new session of the agent, so it never takes
+/// the ID the original has in some store), else the source's own for a
+/// structured-context file. The working directory is `overrides.cwd`, else the
+/// one the recording names, and must exist unless
+/// `overrides.allow_missing_cwd`.
+///
+/// # Errors
+///
+/// `agent` has no capability, the prefix holds no conversation, the identity
+/// cannot be resolved, or the writer fails.
+pub async fn generate_resumable_session(
+    ahr: &Path,
+    events: &[ah_recorder::AhrEvent],
+    agent: SessionFileAgent,
+    overrides: &IdentityOverrides,
+    target_version: Option<&str>,
+) -> Result<GeneratedSession> {
+    let capability = capability_of(agent)?;
+    let agent_type = agent.to_agent_type();
+    let (mut timeline, source_identity, mut coverage) =
+        ahr_events_to_timeline_with_coverage(ahr, agent_type.clone(), events)?;
+    record_writer_fidelity(&mut coverage, &capability, &agent_type, &timeline);
+    let has_conversation = timeline.events.iter().any(|event| {
+        matches!(
+            event.kind,
+            ObservedEventKind::UserMessage { .. }
+                | ObservedEventKind::AgentMessage { .. }
+                | ObservedEventKind::ToolExecution { .. }
+        )
+    });
+    if !has_conversation {
+        bail!(
+            "{} holds no conversation to resume ({} agent events, {} raw native records); \
+             inspect it with `ah session-file inspect-ahr {}`",
+            ahr.display(),
+            coverage.agent_events,
+            coverage.raw_native_records,
+            ahr.display()
+        );
+    }
+    let native = capability.mode == AhrImportMode::Native;
+    let mut overrides = overrides.clone();
+    if native && overrides.session_id.is_none() {
+        overrides.session_id = Some(fresh_native_session_id(agent));
+    }
+    let identity = resolve_target_identity(&source_identity, &overrides, agent)?;
+    let target_version = resolve_target_version(agent, target_version).await?;
+    // The import runs under the registry entry of the version it writes for
+    // (§7.3: the capability is versioned), when one holds that version.
+    let capability = ahr_import_capability_for_version(
+        &agent_type,
+        target_version.as_ref().map(|version| version.version.as_str()),
+    )
+    .unwrap_or(capability);
+    let writer = resumable_session_writer(agent, target_version.as_ref())?;
+    timeline.session.session_id = identity.session_id.clone();
+    timeline.session.cwd = identity.cwd_or_empty();
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .with_context(|| {
+            format!(
+                "writing a {} session from {}",
+                agent.as_str(),
+                ahr.display()
+            )
+        })?;
+    print_identity_warnings(&identity);
+    Ok(GeneratedSession {
+        capability,
+        coverage,
+        identity,
+        target_version,
+        content,
+    })
+}
+
+/// A fresh agent-native session ID for a new session of `agent`: a UUIDv7
+/// for Grok Build, which names its sessions by time-ordered UUIDv7s
+/// (`specs/3rd-Party-Agents/Grok-Build.md`, "Session ID format"), a UUIDv4
+/// otherwise.
+pub fn fresh_native_session_id(agent: SessionFileAgent) -> String {
+    match agent {
+        SessionFileAgent::Grok => uuid::Uuid::now_v7().to_string(),
+        _ => uuid::Uuid::new_v4().to_string(),
+    }
 }
 
 /// The production writer of a session `agent` resumes. It is
@@ -660,17 +721,44 @@ pub fn preflight_continuation_import(
     let agent_type = agent.to_agent_type();
     let capability = continuation_target(&agent_type)?;
     let events = read_ahr_events(ahr)?;
+    preflight_continuation_events(ahr, &events, agent, capability, |_| false)
+}
+
+/// [`preflight_continuation_import`] over `events` (the AHR at `ahr`, or a
+/// prefix of it), for a target whose `capability` the caller has already
+/// looked up with [`continuation_target`]. A refusal for which `exempt`
+/// answers `true` is admitted instead: the waiver of a consumer whose spec
+/// grants one (a same-agent seed, `crate::session_seed`). Nothing is
+/// written.
+///
+/// # Errors
+///
+/// The refusal that is not exempt, or a failure to read the events.
+pub fn preflight_continuation_events(
+    ahr: &Path,
+    events: &[ah_recorder::AhrEvent],
+    agent: SessionFileAgent,
+    capability: AhrImportCapability,
+    exempt: impl Fn(&ah_agents::ahr_import::AhrImportRefusal) -> bool,
+) -> Result<AhrImportPreflight> {
+    let agent_type = agent.to_agent_type();
     let (timeline, _, mut coverage) =
-        ahr_events_to_timeline_with_coverage(ahr, agent_type.clone(), &events)?;
+        ahr_events_to_timeline_with_coverage(ahr, agent_type.clone(), events)?;
     record_writer_fidelity(&mut coverage, &capability, &agent_type, &timeline);
-    capability.admit_under_default_context_policy(
+    match capability.admit_under_default_context_policy(
         &agent_type,
         &AhrImportFidelity {
             lossless: coverage.lossless(),
             // Nothing measures a history in the target model's tokens yet.
             history_tokens: None,
         },
-    )?;
+    ) {
+        Ok(()) => {}
+        Err(refusal) if exempt(&refusal) => {
+            tracing::info!(agent = agent.as_str(), %refusal, "admitted under a waiver");
+        }
+        Err(refusal) => return Err(refusal.into()),
+    }
     Ok(AhrImportPreflight {
         agent,
         capability,
@@ -795,6 +883,20 @@ pub async fn run_under_record(
     recording: &Path,
     output: RecordOutput,
 ) -> Result<RecordedRun> {
+    run_under_record_with_env(resumed, recording, output, &[]).await
+}
+
+/// [`run_under_record`] with `env` added to the environment `ah agent record`
+/// and the resumed agent run with: an executor's resume of a Manager session
+/// gives it the credentials the hub sent (`ResumeAgent.credential_env`, FM23
+/// step 5). The values go into the process environment, never onto a command
+/// line, where any process could read them.
+pub async fn run_under_record_with_env(
+    resumed: &AhrResumeResult,
+    recording: &Path,
+    output: RecordOutput,
+    env: &[(String, String)],
+) -> Result<RecordedRun> {
     let argv = resumed.agent_argv.as_ref().context("only a native session is launched")?;
     let cwd = required_cwd(&resumed.identity)?;
     let launch = RecordLaunch {
@@ -806,6 +908,7 @@ pub async fn run_under_record(
         // of it: the recorder lists it (Fleet-Session-Archive.md §3
         // "Exclusions").
         follow_in_place: false,
+        env,
     };
     run_launch_under_record(&launch, recording, output).await
 }
@@ -825,6 +928,10 @@ pub struct RecordLaunch<'a> {
     /// uploads its history (`specs/Fleet-Session-Archive.md` §3
     /// "Exclusions", `--follow-native-session-in-place`).
     pub follow_in_place: bool,
+    /// Variables added to the environment `ah agent record` and the agent run
+    /// with (a resumed Manager session's credentials; empty otherwise). Passed
+    /// through the process environment only, never as arguments.
+    pub env: &'a [(String, String)],
 }
 
 /// [`run_under_record`] for a launch named directly: the archived resume's
@@ -841,6 +948,7 @@ pub async fn run_launch_under_record(
         cwd,
         follow_native_session,
         follow_in_place,
+        env,
     } = *launch;
     if let Some(parent) = recording.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -875,6 +983,11 @@ pub async fn run_launch_under_record(
         }
     }
     command.arg("--").args(argv).current_dir(cwd);
+    command.envs(
+        env.iter()
+            .filter(|(name, _)| !name.trim().is_empty())
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
     match &output {
         RecordOutput::Terminal => {
             command.stdin(Stdio::inherit());

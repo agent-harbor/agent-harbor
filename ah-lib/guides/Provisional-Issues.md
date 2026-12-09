@@ -47,7 +47,9 @@ from a failing test. Such a record keeps its measurement under `* Evidence`, and
 This holds claim by claim: when some of the claims in `* Observed` were run and others were
 read, the record is `provisional` and says which is which.
 
-Only `open` and `in_progress` issues describe demonstrated defects. Other work may link to a
+Only `open` and `in_progress` issues describe demonstrated defects. An
+`open (awaiting decision)` record is counted with the questions instead
+(§ "Findings with no behaviour behind them"). Other work may link to a
 provisional issue. It must not treat one as established: no workaround is built around it, and
 it is not counted as a defect in a status report.
 
@@ -220,8 +222,9 @@ rule 6.
      make this decision.
    - **The expectation is a proposal** ("Not specified. Proposed:"). The test encodes the
      proposal and says so in its header. It shows what the software does today. Whether that
-     is a defect is still the owner's to say: the record's qualifier says that the expectation
-     is proposed, and the fix begins with the owner accepting it.
+     is a defect is still the owner's to say: once the test fails, the record is
+     `open (awaiting decision)`, `* Expected` keeps "Not specified. Proposed:", and the fix
+     begins with the owner accepting the expectation.
 7. **Write the adversarial test.**
    - It encodes the expected behaviour, and is built to provoke the specific failure the issue
      describes: the second user, the crash between two writes, the planted link, the edit that
@@ -251,7 +254,8 @@ rule 6.
    the demonstrated part becomes `open`, and the rest stays provisional in a record of its own.
    Anything else you measured on the way that bears on the fix goes under `* Evidence`, dated.
    Then set
-   `:status:` to `open`, or to `in_progress` if you are going on to fix it. In an Agent Harbor
+   `:status:` to `open` (`open (awaiting decision)` when the expectation is a proposal,
+   step 6), or to `in_progress` if you are going on to fix it. In an Agent Harbor
    session, announce it as
    [Confirmed-Issues.md](../skills/agentic-development/Confirmed-Issues.md) describes.
 9. **If the behaviour turns out to be correct,** record what was tried, then close the issue as
@@ -375,11 +379,12 @@ A provisional issue is cheap to file and expensive to confirm, so a review can o
 confirmation by orders of magnitude. Unconfirmed findings then bury the tracker's real defects
 and nobody can say how many of them are true.
 
-- **Bound the backlog.** Hold a limit on the provisional issues a project has waiting for a
-  test, and confirm or close before filing more. Agent Harbor's issue-hunting campaigns default
-  to ten ([Issue-Hunting-Campaigns.md](../../specs/Fleet-Balance/Issue-Hunting-Campaigns.md)).
-  A finding that passes its check while the backlog is at the limit waits in the review's
-  ledger, not in the tracker, and is filed when a place frees.
+- **Bound the re-review.** Count the provisional issues waiting for a test per reviewed scope:
+  the documents or modules one review read. While a scope holds the limit, do not review it
+  again; confirm or close its issues first, so that a scope is not reviewed again while its
+  earlier findings are still being addressed. The limit does not hold back filing: every
+  finding that passes its check is filed. Agent Harbor's issue-hunting campaigns default to ten
+  per scope unit ([Issue-Hunting-Campaigns.md](../../specs/Fleet-Balance/Issue-Hunting-Campaigns.md)).
 - **Bound the questions more tightly.** Issues that await a decision wait on one person. Hold a
   smaller limit on those, provisional and open together, and stop looking for more while it is
   reached.

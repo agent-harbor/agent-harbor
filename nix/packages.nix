@@ -28,6 +28,15 @@
         "--features"
         "ah-cli/vault-os-keychain"
       ];
+      # APR-AREQ14/15 (specs/Interactive-Login-Requests.md): the key-custody
+      # broker (`ah server key-custody --decision-keys`) holds approval
+      # front-ends' decision keys in the TPM through tpm2-tss
+      # (`ah-cli`'s `key-custody-tpm` feature). Linux only; tpm2-tss is a
+      # build input of the derivations that pass these flags.
+      linuxKeyCustodyTpmFeatures = pkgs.lib.optionals isLinux [
+        "--features"
+        "ah-cli/key-custody-tpm"
+      ];
       portableLinuxDynamicLinker =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "/lib/ld-linux-aarch64.so.1"
@@ -548,6 +557,11 @@
         ../packaging/sc27-base-images/ubuntu/install-ah-session-services.sh
         ../packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service
         ../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service
+        # ah-search-query embeds the session-search catalogue it shares with
+        # the WebUI with `include_str!` (crates/ah-search-query/src/catalogue.rs).
+        # Select only that file: the rest of webui/ is not a Rust build input,
+        # and without it rustc fails with "couldn't read ...".
+        ../webui/shared/src/lib/session-search-catalogue.json
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
@@ -998,6 +1012,9 @@
         ++ pkgs.lib.optionals isLinux [
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The TPM backend of the key-custody broker's decision keys
+          # (`linuxKeyCustodyTpmFeatures`).
+          pkgs.tpm2-tss
         ];
         env = {
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
@@ -1035,7 +1052,8 @@
           "ah-mcp-connector"
         ]
         # The Secret Service on Linux, as in `ah-binary` below.
-        ++ linuxSecretServiceFeatures;
+        ++ linuxSecretServiceFeatures
+        ++ linuxKeyCustodyTpmFeatures;
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI (unwrapped)";
@@ -1183,6 +1201,9 @@
         ++ pkgs.lib.optionals isLinux [
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The TPM backend of the key-custody broker's decision keys
+          # (`linuxKeyCustodyTpmFeatures`).
+          pkgs.tpm2-tss
         ];
         cargoBuildFlags = [
           # `--bin` alone resolves only within the workspace's default members
@@ -1230,7 +1251,8 @@
         # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody,
         # decision Q52). The store's libdbus is vendored (built from source
         # by `libdbus-sys`), so no system library is added.
-        ++ linuxSecretServiceFeatures;
+        ++ linuxSecretServiceFeatures
+        ++ linuxKeyCustodyTpmFeatures;
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
         env = {
@@ -1299,17 +1321,24 @@
           "ah-fs-snapshots-daemon"
         ];
         doCheck = false; # Skip tests for faster builds
-        # Ship the FUSE host helper *beside* the daemon. The daemon resolves
-        # `agentharborfs-fuse-host` relative to its own `current_exe()`
-        # (`fuse_manager::locate_host_bin`), which on Linux is the real binary
-        # behind `/proc/self/exe` even when the daemon is reached through a
-        # `symlinkJoin` bundle — so the host has to live in this derivation's
-        # own `bin/`, not merely be symlinked next to the daemon in a bundle.
-        # Without it a packaged / fleet daemon can never launch the host
-        # (issue 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-...).
+        # Ship both helpers the daemon spawns *beside* it: the FUSE host
+        # (`agentharborfs-fuse` mounts) and the interpose daemon
+        # (`agentharborfs-interpose` sessions). The daemon resolves each one
+        # relative to its own `current_exe()` (`helper_bin::HelperBinary`),
+        # which on Linux is the real binary behind `/proc/self/exe` even when
+        # the daemon is reached through a `symlinkJoin` bundle — so the
+        # helpers have to live in this derivation's own `bin/`, not merely be
+        # symlinked next to the daemon in a bundle. Without them a packaged /
+        # fleet daemon can never launch either helper
+        # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "How the daemon
+        # resolves its helper binaries"; issues
+        # 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-... and
+        # 2026-12-01-the-fleet-snapshot-daemon-cannot-start-an-interpose-branch-...).
         postInstall = pkgs.lib.optionalString isLinux ''
           install -m 0755 ${agentharborfs-fuse-host-binary}/bin/agentharborfs-fuse-host \
             "$out/bin/agentharborfs-fuse-host"
+          install -m 0755 ${agentharborfs-daemon-binary}/bin/agentharborfs-daemon \
+            "$out/bin/agentharborfs-daemon"
         '';
         meta = with pkgs.lib; {
           description = "Agent Harbor Filesystem Snapshot Daemon";
@@ -1826,6 +1855,11 @@
               # packages in a NixOS system's environment.systemPackages.
               install -Dm0644 ${../packaging/linux/polkit/org.agentharbor.approval.policy} \
                 $out/share/polkit-1/actions/org.agentharbor.approval.policy
+              # APR-AREQ14/15: the polkit action the key-custody broker
+              # authenticates the person with before it signs an approval
+              # front-end's decision (ah_key_custody::decision).
+              install -Dm0644 ${../packaging/linux/polkit/dev.agentharbor.approvals.decide.policy} \
+                $out/share/polkit-1/actions/dev.agentharbor.approvals.decide.policy
             ''}
           '';
 
@@ -3200,6 +3234,68 @@
           LIBSECCOMP_STATIC = "1";
           OPENSSL_NO_VENDOR = "1";
           doCheck = true;
+        };
+
+        # The sandbox crates for the static musl target the release builds
+        # (`ah-musl-static`, `ah-portable-release`): sandbox-fs,
+        # sandbox-cgroups, sandbox-core with every default feature, and
+        # sbx-helper, the binary over sandbox-core. They call the kernel
+        # through `libc` (mount_setattr, openat2, statx, cgroup files),
+        # where glibc and musl differ in what the libc crate defines: a call
+        # that compiles against glibc can fail to compile for musl, which
+        # only the release build used to find. The unit tests of sandbox-fs
+        # and sandbox-cgroups then run against musl too. Gated before a push
+        # by the `sandbox-crates-musl` hook (scripts/hooks/check-sandbox-musl.sh).
+        sandbox-crates-musl = workspaceStaticRustPlatform.buildRustPackage {
+          pname = "ah-sandbox-crates-musl-check";
+          version = agentHarborVersion;
+          src = rustWorkspaceSource;
+          cargoLock = workspaceCargoLock;
+          cargoBuildFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--package"
+            "sandbox-core"
+            "--package"
+            "sbx-helper"
+          ];
+          cargoTestFlags = [
+            "--package"
+            "sandbox-fs"
+            "--package"
+            "sandbox-cgroups"
+            "--lib"
+          ];
+          # Built and linked exactly as `ah-musl` is: for the release's musl
+          # target, fully static.
+          CARGO_BUILD_TARGET = muslRustTarget;
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+          nativeBuildInputs = [ pkgs.pkgsStatic.pkg-config ];
+          buildInputs = with pkgs.pkgsStatic; [
+            libseccomp.dev
+            libseccomp.lib
+            openssl.dev
+            openssl.out
+          ];
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          # Link libseccomp as a static library, after the objects that
+          # use it; as a plain `-lseccomp` it lands after `-lc` and its libc
+          # references (fdopen, fclose) stay unresolved.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${pkgs.pkgsStatic.libseccomp.lib}/lib";
+          LIBSECCOMP_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+          doCheck = true;
+          # A check: nothing to install beyond proof that it built and passed.
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            touch "$out/passed"
+            runHook postInstall
+          '';
         };
 
         agent-harbor-ah-lib-runtime =

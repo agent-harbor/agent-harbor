@@ -116,7 +116,7 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox_body() {
         Some("/keys/id"),
         RemoteModeArgs {
             agentharborfs: true,
-            sandbox: None,
+            ..Default::default()
         },
     );
     let resolved = resolve_for_ssh(&agentharborfs_args);
@@ -133,7 +133,11 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox_body() {
         Some("/keys/id"),
         RemoteModeArgs {
             agentharborfs: false,
-            sandbox: Some("confined".to_string()),
+            sandbox_selection: ah_cli::sandbox_selection::SandboxSelectionArgs {
+                sandbox: Some("confined".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
         },
     );
     let resolved = resolve_for_ssh(&sandbox_args);
@@ -155,7 +159,11 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox_body() {
     // `--agentharborfs` and `--sandbox` are mutually exclusive.
     let conflict = resolve_remote_mode(&RemoteModeArgs {
         agentharborfs: true,
-        sandbox: Some("p".to_string()),
+        sandbox_selection: ah_cli::sandbox_selection::SandboxSelectionArgs {
+            sandbox: Some("p".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
     });
     assert!(
         conflict.is_err(),
@@ -165,7 +173,11 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox_body() {
     // An empty `--sandbox` profile is rejected.
     let empty = resolve_remote_mode(&RemoteModeArgs {
         agentharborfs: false,
-        sandbox: Some("   ".to_string()),
+        sandbox_selection: ah_cli::sandbox_selection::SandboxSelectionArgs {
+            sandbox: Some("   ".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
     });
     assert!(empty.is_err(), "empty --sandbox profile must be rejected");
 }
@@ -379,7 +391,7 @@ fn test_remote_agentharborfs_starting_point_selector_is_explicit_body() {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
             agentharborfs: true,
-            sandbox: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -422,7 +434,11 @@ fn test_remote_agentharborfs_starting_point_selector_is_explicit_body() {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
             agentharborfs: false,
-            sandbox: Some("confined".to_string()),
+            sandbox_selection: ah_cli::sandbox_selection::SandboxSelectionArgs {
+                sandbox: Some("confined".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -462,7 +478,7 @@ fn test_remote_session_metadata_records_starting_point_mode_body() {
         remote: Some("alice@host.example".to_string()),
         mode: RemoteModeArgs {
             agentharborfs: true,
-            sandbox: None,
+            ..Default::default()
         },
         ..Default::default()
     };

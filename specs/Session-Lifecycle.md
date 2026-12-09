@@ -111,16 +111,117 @@ Manager Agent, a channel adapter) sends a message into a session:
 
 - **If `Live`** -- append the message to the durable inbox, then push it to the running
   process. The committed input therefore survives server or launcher process death before
-  consumption. There are two live transports, tried in this order:
+  consumption.
+
+  **A session with an active notification channel takes the message there first**
+  (operator decision, 2026-12-08). The channel is the primary route for one agent's
+  message to another; the terminal below is the fallback. What counts as an active channel,
+  how the message travels in it (a class-3 `session.messaged` event) and its statuses are
+  [Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ7. Until that
+  route is built, every live session takes the fallback.
+
+  Otherwise there are two live transports, tried in this order:
   1. a **registered structured-prompt consumer**, which acknowledges a complete structured
      frame and turns the message into a new agent turn;
-  2. failing that, the **PTY that wraps the session's TUI**, written as terminal input
+  2. when no structured-prompt consumer is registered, the **PTY that wraps the session's
+     TUI**, written as terminal input
      ended with Enter as a terminal sends it, a carriage return (`\r`). A TUI reads its
      terminal in raw mode, where a line feed is Ctrl+J and does not submit (Claude Code
      inserts a line break), and a line-reading program gets the `\r` as `\n` from the
-     terminal (`ICRNL`).
+     terminal (`ICRNL`). The bytes are written only when the agent is at its prompt
+     composer, by the same rule TUI notification injection follows
+     ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn)):
+     at its next prompt boundary, never into a running turn, a permission menu, or a
+     program the agent started in the terminal. Until then the message waits in the
+     durable inbox, in order.
 
-  Canonical delivered history is projected only after the chosen transport succeeds.
+     _Approved 2026-12-08 by ZK (relayed by agent-upgrades): boundary typing
+     through the recorder, its answers (delivered, unconfirmed, not delivered,
+     ambiguous), processed, the queueing of later messages and at-most-once._
+
+     **The recorder types it, through the notification channel's gate.** Only the
+     recorder knows every byte of input the agent received, when its turn ended and what
+     is on its screen, so the server never writes the message as raw terminal input. It
+     hands the message, with its operation id, to the session's recorder over the
+     recorder's control connection (`SendPromptOperation`, the frame a structured
+     consumer takes). The recorder holds it in an ordered queue and types it through
+     the same gate, paste and submit steps as a TUI notice
+     ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn),
+     `crates/ah-tui/src/notification_inject.rs`). The message is typed only when the
+     agent's turn has ended, its composer holds nothing unsent (by the keystroke model
+     and by the composer the screen shows), the person at the
+     terminal has stopped typing, the agent has bracketed-paste mode on, and no question
+     is on its screen. It goes as one bracketed paste of the message, made paste-safe
+     (`ah_domain_types::tui_inject::paste_safe`: no control character can end the paste
+     or submit early). The carriage return follows after the submit delay, and input
+     typed in that gap is written after it. Each message is therefore exactly one turn
+     of its own. It is never appended to text a person left in the composer, and never
+     merged into a notice or into another message.
+
+     **The recorder answers for each message**, with `PromptDeliveryAck` and the
+     operation id:
+     - _delivered_ once the submit is confirmed, as `fleet-campaign send` confirms its
+       Enter. One second after the carriage return, the composer reads empty on the
+       screen, or a turn has started. While the text stays in the composer, the
+       carriage return is pressed again, up to three presses. Operator input that
+       arrives while a submit is being confirmed is held and written after it, so a
+       repeated carriage return never submits text of theirs;
+     - _unconfirmed_ when the carriage return was written and the screen cannot show
+       the composer (an agent with no composer declaration), so nothing confirms the
+       submit and nothing shows the text stayed. Held operator input is written after
+       it;
+     - _not delivered_ when it never pasted the message: the gate stayed closed for the
+       whole hold bound (two minutes from when the recorder received it: the composer
+       kept unsent text, a turn kept running, a question stayed on screen), or the
+       recorder was ending;
+     - _ambiguous_ when the paste was written and the submit cannot be confirmed: the
+       carriage return could not be written, or the text stayed in the composer after
+       the third carriage return. Operator input held meanwhile is then written after
+       the message, where the operator sees both in the composer, with its carriage
+       returns and line feeds left out, so no key of theirs submits the two as one
+       turn.
+
+     A _delivered_ message moves the operation to `acknowledged` and on to `delivered`,
+     like a structured acknowledgement. An _unconfirmed_ one moves the same way, and
+     its prompt status stays _accepted_: it is never reported delivered or processed,
+     and it does not hold the session's later messages. A _not delivered_ one is
+     `rejected`, with the recorder's reason, and the caller may send it again. An
+     _ambiguous_ one is `uncertain` and is never sent again on its own. The server
+     waits for the answer for the hold bound plus 15 s, renewing its claim on the
+     operation meanwhile. With no answer by then the operation is `uncertain`. A later
+     message to the same session waits for an earlier one the recorder holds, for as
+     long as it is in flight, and is typed after it. The recorder sends its answers on
+     its control connection's reliable queue: they wait for room and for a
+     reconnection, and are never dropped under the output a submit starts.
+
+     **Processed.** After a delivered message submitted at the agent's prompt, between
+     turns, the recorder reports the turn it started: the next turn start it observes
+     (Claude Code's `UserPromptSubmit` hook, the turn settle heuristic for an agent
+     without hooks). This is a second `PromptDeliveryAck` for the same operation, which
+     records when the agent began processing it. A turn the recorder never sees start
+     leaves the message delivered, not processed. So does a message a steering agent
+     took into its running turn, and a turn start that more than one delivered message
+     waited for, since it may be either's.
+
+     **At most once.** The recorder keeps each operation's answer for its lifetime. A
+     message with an operation id it already answered gets the same answer again and is
+     not typed twice. One it already holds is not queued a second time. The server sends
+     an operation to the recorder only from the live claim that moved it in flight, so a
+     retry of a delivered, rejected or uncertain operation never reaches the recorder.
+
+     **Recorders that predate it.** A recorder that can do this says so when its control
+     connection opens, with a marker frame that older daemons drop unread
+     (`SessionEventSeqPayload::boundary_prompts_offer`). The server sends
+     `SendPromptOperation` only to a recorder that said so. Older recorders ignore
+     the frame, and older daemons never send it to a recorder. For a recorder that did
+     not say so, the server still writes the message as terminal input. It records that
+     the message reached the terminal and nothing more, so its prompt status stays
+     `accepted` ([REST-Service/API.md](REST-Service/API.md), `promptStatus`).
+
+  Canonical delivered history is projected only after the chosen transport succeeds. A
+  structured delivery whose outcome is ambiguous (the consumer may have taken the frame) is
+  never retried on the PTY or re-dispatched: its operation stays `uncertain` until it is
+  reconciled ([REST-Service/API.md](REST-Service/API.md), `deliveryState`).
 
 - **If `Dormant`** and its status ends only the execution -- append the message to the durable
   inbox and atomically transition to `Resuming`: restore the session (snapshot + session file),
@@ -144,10 +245,13 @@ names every cause; it is never a silent drop.
 
 **The two live transports do not give the same guarantee, and the difference is deliberate.**
 A structured-prompt consumer acknowledges the complete frame, so `delivered` means the agent
-accepted a new turn. The PTY is byte-level and fire-and-forget: a successful write means the
-bytes reached the terminal, and nothing reports whether the agent read them. `delivered` on
-the terminal route therefore means _handed to the terminal_, and no stronger claim is made
-anywhere in the product surface. A recorder or raw terminal connection is still not a
+accepted a new turn. The terminal route through a recorder that types at the prompt boundary
+acknowledges the submit, so `delivered` there means the message was submitted as a turn of
+its own, and _processed_ means the agent started that turn. A raw terminal write, to a
+recorder that predates boundary delivery, is byte-level and fire-and-forget. A successful
+write means only that the bytes reached the terminal, and nothing reports whether the agent
+read them. That route therefore claims _handed to the terminal_ and no more, and no stronger
+claim is made anywhere in the product surface. A recorder or raw terminal connection is still not a
 structured-prompt consumer, and it never acknowledges a structured frame on a consumer's
 behalf; it is a second, weaker transport, not a substitute acknowledgement.
 
@@ -164,7 +268,7 @@ whether an agent process is alive, or which kind of launcher started it; the `Se
 decides whether to push -- over the structured consumer or the terminal -- or to resume.
 In particular, a one-turn `--non-interactive` launcher registers no structured consumer, and
 a follow-up prompt or a feedback answer for such a session is delivered over its terminal
-rather than refused.
+at its prompt boundary, or by resume once the launcher has exited, rather than refused.
 
 Delivery is also **participant-aware**: `deliver` carries the sender as a
 `Participant`, and the injection step renders the message to the agent with an
@@ -197,6 +301,80 @@ provider's); otherwise it is detected from the workspace's path.
   the provider's reason. The session stays `Dormant` (a parked one stays due), and the server
   keeps serving. A resume never ends the server.
 
+**The history a resume continues.** The regenerated session holds the conversation the history
+recorded: the user turns, the agent's messages, and each tool call with its result, the two
+folded into one call by their `tool_execution_id`, under the id the agent gave the call. A call
+recorded twice (started, completed) is one call. A call with no recorded result is dangling and
+handled as the agent's session writer declares. A result whose call the history lacks is left out.
+
+**A lost execution's own transcript.** The history is a projection of the agent's transcript that
+the recorder writes as the agent works. An execution lost mid-turn, its process killed with the
+server under it, can leave a transcript holding turns the history never received, and in the
+worst case the history holds none of them. So a relaunch names the workspace the lost execution
+ran in (`ah <agent> --resume-recover-cwd <dir>`), and the launcher of an agent that can read its
+transcript there resumes the more complete of that transcript and the seeded session.
+
+- Only a transcript positively attributed to one of the session's executions is a candidate. The
+  agent's home is shared: the AH-managed one by every session of the agent, and with
+  `--home-isolation host` the user's own. The directory can therefore hold other sessions'
+  transcripts and the user's own, and none of them is ever taken. Without an attribution nothing
+  is recovered, even when the history is empty, and the relaunch is launched as before.
+- Attributions are kept in `$AH_HOME/session-execution-transcripts.jsonl`, one line per
+  attribution in the format of `recorded-native-sessions.jsonl`. Two writers add to it:
+  - the launcher, for every Claude Code launch of an Agent Harbor session, without changing what
+    Claude Code is given (`--session-id` stays the monitor bootstrap's alone,
+    [Agent-Notification-Channel.md](Agent-Notification-Channel.md)):
+    - a launch whose conversation is named before the agent starts is attributed at once:
+      `<id>.jsonl` under the launch's project key, where `<id>` is the id the monitor bootstrap
+      pins, the session the launch resumes in place, or the id a fork names;
+    - a fresh launch lets Claude Code name its conversation, and its transcript is attributed when
+      it appears, on positive evidence only. It must be:
+      - new since before the agent started;
+      - attributed by no one yet;
+      - opened by a first user message recorded in the launch's working directory whose text ends
+        with the launch's prompt. The launcher puts text only in front of a prompt, so a message
+        that goes on past the prompt is another session's;
+      - the only such transcript when it is seen.
+
+      It is attributed at once. The launcher can be killed a moment after its agent starts (a
+      server restart under a live session), and an attribution that waited would be lost with
+      it. For a settle window of three seconds the launcher keeps watching: a second match in
+      that time means the first was not proven, and the attribution is revoked
+      (`$AH_HOME/session-execution-revocations.jsonl`). A revoked transcript is never a
+      candidate again. A revocation newer than every attribution of the session leaves it with
+      none, so nothing is recovered. Two candidates seen at once, or a launch without a prompt,
+      attribute nothing. Each candidate's head is read once per change, and only up to its first
+      user message.
+
+      The evidence is not proof. Another conversation started in the same working directory
+      whose first message ends with the same prompt, and which appears before this launch's own
+      transcript, is attributed to this launch. It is revoked if this launch's own transcript
+      appears within the settle window, and only if the launcher is still alive then. If this
+      launch's transcript appears later, or the launcher is killed first, the attribution stands,
+      and a relaunch can resume that conversation when the seed does not rule it out. The case
+      needs the same directory, the same prompt and another session started within seconds
+      before this launch's agent writes its first message;
+
+    - a launch that continues a session it does not name (`--continue`, the resume picker) is not
+      attributed;
+
+  - the recorder, whenever its attribution follows a main session (`specs/AHR-Event-Fusion.md`
+    § "Native Session Ownership Invariant", rule 3), forks included.
+
+- For Claude Code, the candidate is the most recently attributed transcript of the session that
+  lies under the lost workspace's project key in the configuration directory this launch uses,
+  holds a conversation and is no larger than 256 MiB.
+- The candidate wins only when it holds every user message, tool call and tool result the seed
+  holds, and more than the seed. A recorded turn is never dropped: a seed holding a turn the
+  transcript lacks, such as one delivered while the session was dormant, is kept. A seed message
+  counts as held when it is contained in a transcript user message, so a first turn the launch
+  composed around the recorded prompt (a prompt snapshot's task fragments) holds that prompt.
+- A winning transcript is installed verbatim, except for its records' `cwd` and `sessionId`, as a
+  new session with a fresh id under the relaunch's project key, and the relaunch resumes that id.
+  The lost transcript is not changed. The relaunch is then a continuation: its prompt is the
+  wake-up as given, and the snapshot's first turn is not composed around it. A relaunch that
+  recovers nothing composes its first turn as any launch does.
+
 **The relaunch runs as the first launch did.** It gets the same sandbox, tool allow-list,
 Extensions, model and the task's LLM provider (endpoint and credential), through the same code
 path.
@@ -212,19 +390,19 @@ path.
 - The entry is removed when the session completes, fails (a launch refused before it started
   included), is cancelled or is deleted. A Dormant session (`stopped`, `paused`) keeps it.
 - The removal is made at the one point every status write passes, the server's session lifecycle
-  journal: its observer forgets the entry on a terminal status or a removal, whichever path wrote it
-  (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
+  journal: its observer forgets the entry on one of those statuses or a removal, whichever path
+  wrote it (a REST update, the status the session's recorder publishes, a deletion). At start-up the server
   also forgets the entry of every session that is gone or has ended (while it was down, or by
   another process).
 - A session's end reaches its durable event log about a second before its row (measured 0.6 to
   1.1 s); the REST API reports the end from the event meanwhile. A daemon stopped in between
   leaves the row `running`. At the next start, before the remaining `running` rows are marked
-  `stopped` (`Dormant`), a `running` row whose latest status event is `completed`, `failed` or
-  `cancelled` takes that status, ended at that event's time
-  (`ah_rest_server::startup_reconciliation`). So a session that finished is not made resumable,
+  `interrupted` (`Dormant`), a `running` row whose latest status event is `completed`, `failed`,
+  `cancelled`, `stopped` or `interrupted`, and newer than the session's latest start or resume,
+  takes that status, ended at that event's time (`ah_rest_server::startup_reconciliation`). So a
+  session that finished is not made resumable, a deliberate stop stays `stopped`,
   the API reports the same end before and after the restart, and the start-up pass above removes
-  its entry. A session interrupted while it ran (its latest status event not terminal) is
-  `Dormant` as before. `GET /api/v1/sessions/{id}` reports `terminalStatusPersisted`: `true` once
+  its entry. A session interrupted while it ran (no such status event) is marked `interrupted`. `GET /api/v1/sessions/{id}` reports `terminalStatusPersisted`: `true` once
   the row holds the terminal status reported, so a client that keeps a record of the finished
   session takes it then, not at the first terminal status it reads.
 
@@ -294,7 +472,14 @@ These events let the UI show live-vs-dormant accurately, let the analytics
 reconstruct idle/non-idle/turn intervals precisely (rather than inferring them only from the
 feedback table), and let the Manager know when a session is parked and resumable. The
 `SessionResumed` deliverer field is what lets analytics distinguish a human-resolved wait from
-a Manager-resolved one. A native terminal question that disappears without an
+a Manager-resolved one. A Manager-resolved resume is followed by `SessionResumedKind { kind, timestamp }`
+(the resume's own timestamp) when the delivery knows what wait it ended: `question_pending`
+when it answered a question the session was blocked on, `turn_ended` when it continued the
+session after a turn end. It is a refinement appended to the event union, so a reader that
+predates it keeps the resume ([Session-Events.md](Session-Events.md) § Wire compatibility of
+the SSZ union); the prevented-halts metric counts the first as `manager.answer` and the second,
+or a resume without a kind, as `manager.continue`
+([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md) § Implementation Status). A native terminal question that disappears without an
 observed delivery uses `unknown`: it may have been answered directly in the terminal
 or withdrawn. Unknown attribution must not claim a system or human delivery and
 must not count as a Manager-prevented halt. Recorder question lifecycle events use

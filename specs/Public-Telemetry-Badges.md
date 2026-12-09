@@ -491,11 +491,11 @@ or `/finalize`:
      `POST /api/v1/user/badge-observations` (§ "HTTP Endpoints & Caching Contract", item 4) under
      the user's own credential, and that server applies the same rule to the caller's own rows
      only. A delivery that fails is retried later; the rule is idempotent, so a repeat changes
-     nothing. It carries no repository, branch or remote name, no URL and no patch id. As
-     amended in M6 (D6, operator decision 2026-11-24 "deliver to the servers the daemon streams
-     sessions to", relayed by fm-mgr; the routing, access and queue rules below: approved
-     2026-11-26 by operator, relayed by fm-mgr), the daemon delivers an observation to **each server that holds one of the
-     request's own sessions, and to no other**:
+     nothing. It carries no repository, branch or remote name, no URL and no patch id. The
+     daemon delivers an observation to **each server that holds one of the request's own
+     sessions, and to no other** (_Approved 2026-11-24 by ZK (badges D6: deliver to the servers
+     the daemon streams sessions to)._ The routing, access and queue rules below: _Approved
+     2026-11-26 by ZK (badges M6: observation routing, access and queue)._):
      - _The request's own sessions_ are the sessions of the candidate's owner whose recorded
        events opened or updated the request or named its base branch (the sessions the fold
        read it from).
@@ -535,7 +535,33 @@ or `/finalize`:
      the current opt-outs and hidden organizations. So a commit that sessions of two
      organizations observed keeps counting when one of them opts out or is hidden, with no
      further session activity, and counts again under the first when it opts back in; one only
-     an excluded organization observed does not count.
+     an excluded organization observed does not count. _Approved 2026-12-04 by ZK (badges M8: per-organization observations behind a deduplicated row)._
+     The observations in detail (_Approved 2026-12-06 by ZK (badges M8: observation relations, joining a row, requests, ties)._):
+     - _Relations._ A commit's observations are `badge_commit_org_observations` (user, repository,
+       the commit id the organization observed, `org_id`, the commit's patch id once known, the
+       first observation time, and the added, removed and documentation line counts of that
+       first observation); a request's are `badge_pr_org_observations` (user, repository, forge,
+       number, `org_id`, the first observation time). Both are badge relations (§ "Badge Scope
+       Across Organizations", hosted posture). A row's own `org_id` stays the organization of its
+       first recorded observation; no observation moves it.
+     - _Joining a commit's observations to its row._ An observation names the commit id it
+       observed, not the row's current id (a rebase moves the row to a newer id, and two rows of
+       one change merge, item 2 above): it belongs to the row with that id or with its patch id.
+       Every observation of a commit id that lacks a patch id takes the one any observation of
+       that id carries, so an observation recorded before the commit's patch id event reached the
+       server still joins the row of a rebased form.
+     - _Requests._ A request has no line counts, and its opening and merge times are the
+       request's own (item 2): its observation decides only whether and under which organization
+       the request counts. `opened`, `merged` and `updated` observations are recorded as the
+       observing organization's (an `updated` one only for a request the ledger has); a merge
+       observed in Git, a session-less merge and a forge confirmation record none, as they leave
+       the row's organization as it is.
+     - _Ties and older rows._ Of two observations with the same time the one of the smaller
+       organization id counts. A row with no recorded observation of its own `org_id` (one the
+       migration's seed could not read, such as on a hosted database whose ledger is under
+       forced row security) counts that organization as an
+       observation with the row's own time and counts; a row without an `org_id` counts once an
+       organization's session observes it.
 3. **Merge State: Git Detection, Optional Forge Verification**:
    A request counts as merged once a session observed its merge in Git (§1 item 5, the ledger
    rule of item 2) or a session merged it through the forge CLI; neither needs a forge webhook.
@@ -736,7 +762,11 @@ and computes again, and never answers with what it computed under the old settin
 an opt-out or a hide, the origin serves no badge computed before it, and a shared cache
 may keep serving an earlier response for at most its `Cache-Control` lifetime
 (`max-age` plus `stale-while-revalidate`, 65 minutes); a copy someone already downloaded
-cannot be withdrawn.
+cannot be withdrawn. _Approved 2026-12-04 by ZK (badges M7: a rollup computed under a withdrawn policy is never served)._
+The read after the store covers the owner's settings revision as well as the opt-outs,
+since a hide is saved with the settings; a request whose three successive computations
+each find the policy moved fails rather than serve any of them. _Approved 2026-12-06 by ZK
+(badges M7: the settings revision and the three-attempt limit)._
 
 The badge settings (the configuration endpoints, `ah profile badge` and the WebUI settings
 page) show the user the **included-organizations list**: every organization their sessions
@@ -744,20 +774,53 @@ ran in or their ledger counts under, and every organization they hid, each marke
 included, hidden by the user, or opted out by the organization, with the option to hide or
 show it. An opted-out organization cannot be shown by the user. Organization ids and names
 appear only in this authenticated, owner-only list, never on the badge or in
-`telemetry-badge.json`.
+`telemetry-badge.json`. On the hosted
+platform the list is the owner's badge projection (below) and the organizations their ledger
+names, plus those they hid; an organization the owner had sessions in and is no longer a
+member of is marked as a former one (`former_member`), whatever its other marks. A
+single-database deployment knows no memberships, so it marks none. _Approved 2026-12-06 by
+ZK (badges M9: former memberships in the included-organizations list)._
 
 On the hosted platform the badge relations (`user_telemetry_badge_configs`,
-`badge_attributed_commits`, `badge_attributed_prs`, `badge_user_rollups` and
-`org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
+`badge_attributed_commits`, `badge_attributed_prs`, the per-organization observations
+`badge_commit_org_observations` and `badge_pr_org_observations` (§2 "Organization of a row"),
+the owner's badge projection `badge_owner_orgs`,
+`badge_user_rollups` and `org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
 spans organizations, and a public badge is resolved from a handle, not from a signed user.
 Only the dedicated badge service path reads or writes them
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B). To serve a badge there, the
-service lists the owner's sessions per organization — the organizations the platform's
-membership resolver (`user_memberships`) names for the owner and those the owner's ledger rows
-count under — in that organization's signed request transaction, and reads their events
-there; the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A
-session in an organization the owner has left and whose ledger names no row there is no
-longer listed.
+service reads the owner's sessions in every organization the owner has had a session in
+(recorded in the owner's badge projection while they are a member, and kept after they
+leave), each in that organization's signed request transaction, and reads their events there;
+the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A former
+member's sessions keep feeding their badge until the organization opts out or the owner hides
+it (_Approved 2026-12-04 by ZK (badges M9: a former member's sessions keep feeding their badge)._). No attribution row grants a session read by itself.
+
+The projection and the hosted reads (_Approved 2026-12-06 by ZK (badges M9: the
+`badge_owner_orgs` projection and the hosted reads)._):
+
+- The projection is `badge_owner_orgs` (`user_id`, `org_id`, `first_recorded_at`), keyed by
+  owner and organization. `first_recorded_at` is when the badge service first recorded the
+  organization for the owner (Unix seconds), not the start of a session: a session's stored
+  start time has no one portable form, and nothing is counted by it. Rows are only inserted,
+  never changed or deleted, so the badge service role holds `SELECT` and `INSERT` on it alone.
+- The badge service records an organization when a materialization or the settings' list
+  finds one of the owner's sessions there while `user_memberships` names it, and when the
+  recording ingest records a session's commits or requests there while it does. A membership
+  the projection lacks is read for this even when the organization opted out or the owner hid
+  it (its sessions are not replayed), so leaving such an organization keeps it should it opt
+  back in or be shown again.
+- The service reads the owner's sessions in the organizations of the projection, those
+  `user_memberships` names now, and those the owner's ledger rows or observations name. The
+  migration's seed of the projection reads every organization an owner's tasks ran sessions in
+  and every one their ledger names; on a hosted database it reads nothing, because forced row
+  security admits no row of `sessions`, `tasks` or the ledger to the migration login, and the
+  ledger's organizations cover what the badge already counts. An organization the owner left
+  before the projection recorded it, and in which the ledger has no row of theirs, is not
+  read.
+- A single-database deployment lists an owner's sessions in every organization with no
+  membership gate, so its former members' sessions count; it neither writes nor reads the
+  projection, which its migration creates and seeds so both backends share one schema.
 
 ### Configuration Schema (`TelemetryBadgeConfig`)
 
@@ -944,7 +1007,9 @@ organization's opt-out through an authenticated organization-scoped endpoint of 
 milestone.
 
 - Both answer `{...TelemetryBadgeConfig, revision, organizations, public_origin}`, where each
-  organization is `{org_id, included, hidden, opted_out}` and `public_origin` is the server's
+  organization is `{org_id, included, hidden, opted_out, former_member}` (`former_member`:
+  the owner is no longer a member of it; a client reads an absent field as `false`;
+  _Approved 2026-12-06 by ZK (badges M9: `former_member` in the REST answer)._) and `public_origin` is the server's
   public origin (`public_base_url`, else the hosted canonical origin) with its scheme and
   without a trailing `/`, or `null` when neither is configured: the origin the embed snippet
   names (§ "Embed Snippet"), so a client that reached the server at another address still
@@ -1125,3 +1190,6 @@ revision it was loaded at (§ 3); a `400` or `409` shows the server's reason. Be
 - **Included organizations**: the included-organizations list, each marked included, hidden
   or opted out by the organization, with a button that hides or shows it (saved with the
   configuration); an opted-out organization's button is disabled and says it cannot be shown.
+  An organization the user is no longer a member of also says so, and that its sessions still
+  count unless it is hidden or opts out. _Approved 2026-12-06 by ZK (badges M9: the WebUI
+  marks a former membership)._

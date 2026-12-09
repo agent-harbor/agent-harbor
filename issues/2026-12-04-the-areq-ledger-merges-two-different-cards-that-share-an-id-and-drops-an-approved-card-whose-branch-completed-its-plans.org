@@ -1,0 +1,68 @@
+#+TITLE: The AREQ ledger merges two different cards that share an id, and drops an approved card whose branch completed its plans
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor agents 25865c771ba (read from the code)
+  :area: crates/ah-areq-ledger/src/ledger.rs (compute, next_number); crates/ah-areq-ledger/src/active_branches.rs (declared_branches); crates/ah-rest-api-contract/src/areq_ledger.rs and the REST approve route; crates/ah-rest-server/tests/areq_ledger_rest.rs
+  :spec: specs/Manager-Agent.md FM-AREQ41 (identity and numbering), FM-AREQ43 (active branches), FM-AREQ44 (the undelivered inventory)
+  :owner: the AREQ ledger
+  :END:
+
+* Observed
+
+  1. Collisions. =ledger::compute= indexes cards by id and merges a
+     second card with the same id from another branch into the first
+     entry (the agentic mainline's version, else the first read, wins).
+     =next_number= already allocates across every branch read, pending
+     =areq/*= writes included, but two concurrent proposals, a
+     hand-written card, or a branch that becomes active later can still
+     give two different cards one id, and the second one is not shown.
+     Approval through the REST route proceeds for an id that two cards
+     share.
+  2. Completed, unlanded branches. =declared_branches= keeps a branch
+     only while a milestones file declaring it is not completed (or a
+     live session works on it). An approved card that exists only on a
+     branch whose plans are all completed, and that has not reached the
+     agentic mainline, leaves the scan set and the undelivered inventory
+     (the test =a_branch_whose_plans_are_all_completed_is_not_active=
+     pins that).
+
+* Expected
+
+  FM-AREQ41: a proposed card takes the next free number of its
+  namespace across every branch the ledger reads, its pending writes
+  included; two different cards with one id on two branches are a
+  collision: the ledger lists both, flagged, and an approval of either
+  waits until the one that lands second is renumbered at its merge.
+  FM-AREQ43: a branch is also active while it holds an approved AREQ
+  card that its repository's agentic mainline does not, until it lands
+  or the operator withdraws the card.
+
+* Work
+
+  1. =compute=: two cards with one id whose text differs are two entries
+     flagged =id_collision= (contract field and surfaces: sidebar,
+     dashboard, =ah agent areq list/show=); the same card on two branches
+     stays one entry.
+  2. The approve route (and =propose --status approved=) refuses an id
+     in collision, naming the other card's branch.
+  3. Active branches gain a second source: a branch holding an approved
+     card absent from its repository's agentic mainline. The ledger reads
+     such branches from the repository's refs, so a branch stays scanned
+     without a milestones file being incomplete; the branch leaves the set
+     when the card reaches the mainline or is no longer approved.
+  4. =a_branch_whose_plans_are_all_completed_is_not_active= is narrowed
+     to a branch that holds no such card.
+
+* Test
+
+  None added: the ledger is a Rust crate and its tests need a cargo
+  build. The tests to write with the fix: (a) two branches each with a
+  different card =FM-AREQ90= yield two entries flagged =id_collision=,
+  and approving either is refused; control: the identical card on both
+  branches yields one unflagged entry. (b) A branch whose milestones are
+  all completed and that holds an approved card the mainline lacks is
+  active and the card is in =--undelivered=; control: the same branch
+  after the card is on the mainline is not active.

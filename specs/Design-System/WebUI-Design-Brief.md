@@ -1,4 +1,4 @@
-<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton -->
+<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton WINBOX -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # WebUI — Design Brief
@@ -297,6 +297,11 @@ prose cards at a reading measure, the diff viewer in Code, range comments
   its own at `/dashboard`, reached from the hamburger menu: the session card
   grid with filters ([Dashboard Layout](../WebUI-PRD.md#dashboard-layout)).
   The maximized left sidebar's card grid must look like a sibling of it.
+- **Inbox** — brief: [WebUI/inbox-page.md](WebUI/inbox-page.md). `/inbox`,
+  reached from **Show all** in the bell's list: every waiting item as a card
+  in the workspace index's card list, in the server's order, the focused
+  item in the right sidebar
+  ([WINBOX-AREQ1](../WebUI-PRD.md#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed)).
 - **Popups and modals** — brief:
   [WebUI/modals-and-popups.md](WebUI/modals-and-popups.md). Every popup has
   the one shared look
@@ -405,7 +410,8 @@ the actual surface the element sits on (the chrome surface
   share one state set, defined once (`barIconButtonClass`):
   rest `--text-secondary` on transparent; hover `--surface-hover` fill and
   `--text-heading`; pressed/on (a shown panel, an open popup) `--brand-primary`
-  glyph; focus-visible a 2 px `--brand` ring at ≥ 3:1; disabled
+  glyph; focus-visible the focus ring (`focus-ring`: 3 px `--focus-ring-width`,
+  6 px in large-screen mode, `--border-active`, ≥ 3:1); disabled
   `--text-muted`, no hover fill, `cursor-not-allowed`. No icon button of the
   same group differs at rest (the operator's "share icon using a different
   color"), no ad-hoc `ring-cyan-400`, no `opacity-40` disabled variant beside
@@ -517,6 +523,20 @@ The `shell` group itself (owned by this brief): `pages-home--new-conversation`,
 and light. It checks WUI-SH-1 to WUI-SH-8 and that the four pages read as one
 product; the same stories at 1280 dark with `--window-controls` `macos`,
 `windows`, `linux-right` and `linux-left` check WUI-SH-9.
+
+The `phone` group (also owned by this brief) is the installed app on a phone
+(WebUI-PRD.md WUI-PHONE-AREQ1): `pages-home--new-conversation-i-phone`,
+`pages-taskdetails--default-i-phone`, `pages-notes--new-note-i-phone` and
+`pages-settings--notifications-i-phone` at `mobile` (390 × 844), and
+`pages-home--new-conversation-pixel`, `pages-taskdetails--default-pixel`,
+`pages-notes--new-note-pixel`, `pages-notes--list-pixel` and
+`pages-settings--general-pixel` at `pixel`
+(412 × 915), and `pages-taskdetails--phone-keyboard-live-call` (a live call
+with a simulated on-screen keyboard) at `phone360` (360 × 640), dark and
+light. Each story sets the shell's
+`--safe-area-inset-*` tokens to its phone's insets, because Storybook cannot
+create real ones. It checks WUI-PHONE-AREQ1: 44 px targets that do not
+overlap, the bands padded once by the insets, and no sideways scroll.
 
 Exit (per group): rating ≥ 8/10, only minor or subjective notes left, every
 state intentional, both themes; at most 4 rounds before escalating to the

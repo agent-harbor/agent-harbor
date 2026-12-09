@@ -61,7 +61,7 @@ pub enum DaemonQueueReader {
     /// The `native-hook` reader: `ah agent notification-hook`'s single-shot
     /// drain.
     Hook,
-    /// The session's own `ah agent monitor`: its reads, presence and
+    /// The session's own `ah agent notifications`: its reads, presence and
     /// delivery records.
     Monitor,
     /// The recorder's injection (`tui-inject`), which only **waits** here for
@@ -497,6 +497,40 @@ impl DaemonQueueRoute {
         }
     }
 
+    /// The route of `reader` for the session this process runs in: the
+    /// capability token (`AH_SESSION_TOKEN`) and the daemon's session
+    /// listener (`AH_DAEMON_SESSION_URL`, the listener's `…/api/v1` or its
+    /// bare origin) of the environment. `None` without a token, without a
+    /// listener, or when the listener is not a plain `http://` URL: a session
+    /// that cannot reach the daemon keeps its other routes.
+    #[must_use]
+    pub fn from_env(reader: DaemonQueueReader) -> Option<Self> {
+        let token = ah_proc_contain::server_secrets::var("AH_SESSION_TOKEN").ok()?;
+        let url = std::env::var("AH_DAEMON_SESSION_URL").ok()?;
+        Self::from_credentials(reader, &url, &token)
+    }
+
+    /// [`Self::from_env`] over explicit values.
+    #[must_use]
+    pub fn from_credentials(reader: DaemonQueueReader, url: &str, token: &str) -> Option<Self> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let mut url = url::Url::parse(url.trim()).ok()?;
+        if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        // The value is the listener's `…/api/v1`; the route's path starts at
+        // the listener's root, so neither spelling doubles the prefix.
+        let path = url.path().trim_end_matches('/').to_string();
+        let path = path.strip_suffix("/api/v1").unwrap_or(&path).to_string();
+        url.set_path(&format!("{path}/"));
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(Self::new(url.to_string(), token, reader))
+    }
+
     /// The URL a request is posted to.
     #[must_use]
     pub fn url(&self) -> String {
@@ -642,6 +676,30 @@ async fn exchange_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The route of the environment is the listener's root whichever way
+    /// the value spells it, and there is none without a token or on a
+    /// listener that is not plain http.
+    #[test]
+    fn the_route_of_the_environment_is_the_listeners_root() {
+        let reader = DaemonQueueReader::TuiInject;
+        for url in [
+            "http://127.0.0.1:9/api/v1",
+            "http://127.0.0.1:9/api/v1/",
+            "http://127.0.0.1:9",
+        ] {
+            let route = DaemonQueueRoute::from_credentials(reader, url, " tok ").expect(url);
+            assert_eq!(
+                route.url(),
+                "http://127.0.0.1:9/api/v1/session-queue/tui-inject",
+                "{url}"
+            );
+        }
+        assert!(DaemonQueueRoute::from_credentials(reader, "http://127.0.0.1:9", " ").is_none());
+        assert!(DaemonQueueRoute::from_credentials(reader, "https://h/api/v1", "t").is_none());
+        assert!(DaemonQueueRoute::from_credentials(reader, "http://u:p@h/", "t").is_none());
+        assert!(DaemonQueueRoute::from_credentials(reader, "not a url", "t").is_none());
+    }
 
     /// The reader is named by the path, by its cursor's name, and nothing
     /// else is a reader the daemon's route serves.

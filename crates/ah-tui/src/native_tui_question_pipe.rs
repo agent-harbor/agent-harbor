@@ -47,8 +47,8 @@
 //!    the next settle the re-read screen is checked with
 //!    [`QuestionDriver::confirm_landed`].
 //! 6. **Resume** — on confirmation the pipe emits `SessionResumed{deliverer}`
-//!    (a Manager release counts as one `manager_resume` prevented halt) and
-//!    un-parks so the SAME real agent continues.
+//!    (a Manager release counts as one prevented halt, in the `manager.continue`
+//!    leaf) and un-parks so the SAME real agent continues.
 //!
 //! # The other screen: a safety prompt
 //!
@@ -256,6 +256,31 @@ pub struct RecorderQuestionPipe {
     /// difference is only that no notification can be published, so the
     /// recorder logs it loudly instead.
     safety: Option<SafetyPromptHandling>,
+    /// Whether the rolling window or the geometry changed since the last
+    /// settle. Recognition is a pure function of the window, the size and the
+    /// agent, so an idle pipe whose inputs did not change has nothing new to
+    /// find: its safety tick skips the vt100 replay (RA-M4, AD-AREQ9 R6).
+    changed_since_settle: bool,
+    /// How many settles actually ran recognition or a state step.
+    settle_runs: u64,
+}
+
+/// Why the pipe refused to drive an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionAnswerRefusalReason {
+    /// The answer names a request that is not the one parked.
+    QuestionNotHeld,
+    /// The answer chooses an option the parked question no longer shows.
+    OptionNotVisible,
+    /// The answer's keystrokes could not be written to the agent's terminal.
+    NotDelivered,
+}
+
+/// A refused answer: why, and a message for the person who sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionAnswerRefusal {
+    pub reason: QuestionAnswerRefusalReason,
+    pub message: String,
 }
 
 /// What the pipe needs in order to decide a safety prompt: the gate, and the
@@ -263,6 +288,24 @@ pub struct RecorderQuestionPipe {
 struct SafetyPromptHandling {
     gate: SafetyPromptGate,
     notifier: Option<Arc<dyn SafetyPromptNotifier>>,
+}
+
+/// The events of a resume whose delivery `deliverer` answered the question
+/// the pipe parked, confirmed on screen. The Manager's answer is followed by
+/// the `SessionResumedKind` that says it answered a pending question
+/// (Session-Analytics M7 D2), which the prevented-halts metric counts as
+/// `manager.answer`; any other deliverer's resume is no prevented halt and is
+/// emitted alone.
+fn answered_question_resume(deliverer: SessionDeliverer, now: u64) -> Vec<SessionEvent> {
+    let resumed = SessionEvent::session_resumed(deliverer, now);
+    if deliverer == SessionDeliverer::Manager {
+        SessionEvent::session_resumed_pair(
+            resumed,
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+        )
+    } else {
+        vec![resumed]
+    }
 }
 
 impl RecorderQuestionPipe {
@@ -290,6 +333,8 @@ impl RecorderQuestionPipe {
             size,
             pending_proxy: None,
             safety: None,
+            changed_since_settle: false,
+            settle_runs: 0,
         }
     }
 
@@ -322,6 +367,22 @@ impl RecorderQuestionPipe {
     /// detection/confirmation runs at the new size.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.size = ScreenSize::new(cols, rows);
+        self.changed_since_settle = true;
+    }
+
+    /// Whether a settle can find anything new: output or a resize arrived
+    /// since the last settle, or a question is parked and its state machine
+    /// has a confirmation or a deadline to look at. The recorder arms its
+    /// safety tick only while this is true, so an idle session's pipe costs
+    /// no wakeups and no vt100 replay.
+    pub fn needs_settle(&self) -> bool {
+        self.changed_since_settle || self.is_parked()
+    }
+
+    /// How many settles ran (the ones skipped by [`Self::needs_settle`] do not
+    /// count). Lets a test prove an idle pipe replays nothing.
+    pub fn settle_runs(&self) -> u64 {
+        self.settle_runs
     }
 
     /// Supply the authoritative question content the LLM API proxy extracted
@@ -371,6 +432,9 @@ impl RecorderQuestionPipe {
     ///
     /// Called from the recorder loop on every `PtyEvent::Data`.
     pub fn observe(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.changed_since_settle = true;
+        }
         self.buffer.extend_from_slice(data);
         if self.buffer.len() > ROLLING_WINDOW_BYTES {
             let overflow = self.buffer.len() - ROLLING_WINDOW_BYTES;
@@ -382,6 +446,9 @@ impl RecorderQuestionPipe {
     /// The recorder uses this on both debounce and safety-tick paths so a fast
     /// answer cannot tie its question after REST/SSE reorder the event copies.
     pub fn on_settled(&mut self) -> Vec<SessionEvent> {
+        if !self.needs_settle() {
+            return Vec::new();
+        }
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
         self.last_settle_timestamp = now.max(self.last_settle_timestamp.saturating_add(1));
         self.on_settled_at(self.last_settle_timestamp)
@@ -394,6 +461,8 @@ impl RecorderQuestionPipe {
     /// answer — `SessionResumed`). Injection into the PTY happens as a side
     /// effect through the shared writer.
     fn on_settled_at(&mut self, now: u64) -> Vec<SessionEvent> {
+        self.changed_since_settle = false;
+        self.settle_runs += 1;
         match std::mem::replace(&mut self.state, PipeState::Idle) {
             PipeState::Idle => self.settle_idle(now),
             PipeState::Parked { request, .. } => self.settle_parked(request, now),
@@ -910,7 +979,7 @@ impl RecorderQuestionPipe {
             // re-detected as a new question.
             self.buffer.clear();
             self.state = PipeState::Idle;
-            return vec![SessionEvent::session_resumed(deliverer, now)];
+            return answered_question_resume(deliverer, now);
         }
         if Instant::now() >= deadline {
             warn!(
@@ -952,10 +1021,58 @@ impl RecorderQuestionPipe {
     /// Returns `true` when a question was parked and the keystrokes were
     /// injected; `false` when nothing was parked.
     pub fn deliver_answer_as(&mut self, answer: &str, deliverer: SessionDeliverer) -> bool {
-        let state = std::mem::replace(&mut self.state, PipeState::Idle);
-        let PipeState::Parked { recognized, .. } = state else {
-            self.state = state;
+        // A frame that names no request (one from a server that predates the
+        // request binding) answers whatever is parked now.
+        let Some(request) = self.parked_request().map(str::to_owned) else {
             return false;
+        };
+        self.deliver_answer_for(&request, answer, deliverer).is_ok()
+    }
+
+    /// The request id of the question parked now, while it waits for an
+    /// answer. `None` when nothing is parked or an answer is being confirmed.
+    pub fn parked_request(&self) -> Option<&str> {
+        match &self.state {
+            PipeState::Parked { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Deliver `deliverer`'s answer to the question parked under `request`
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held question).
+    ///
+    /// The answer is driven only while `request` is the question parked now.
+    /// An answer for another request, for a question already answered (its
+    /// confirmation pending or done), or with nothing parked is refused as
+    /// [`QuestionAnswerRefusalReason::QuestionNotHeld`] and nothing is typed:
+    /// a late answer never lands on the next question, and a repeated frame is
+    /// never driven twice. An answer the screen cannot take (an option it no
+    /// longer shows, or a PTY that refused the bytes) is refused and the
+    /// question stays parked under the same request, for a retry.
+    pub fn deliver_answer_for(
+        &mut self,
+        request: &str,
+        answer: &str,
+        deliverer: SessionDeliverer,
+    ) -> Result<(), QuestionAnswerRefusal> {
+        if self.parked_request() != Some(request) {
+            return Err(QuestionAnswerRefusal {
+                reason: QuestionAnswerRefusalReason::QuestionNotHeld,
+                message: format!("{request} is not the question waiting for an answer"),
+            });
+        }
+        let state = std::mem::replace(&mut self.state, PipeState::Idle);
+        let PipeState::Parked {
+            request: parked,
+            recognized,
+        } = state
+        else {
+            // `parked_request` matched only the `Parked` state above.
+            self.state = state;
+            return Err(QuestionAnswerRefusal {
+                reason: QuestionAnswerRefusalReason::QuestionNotHeld,
+                message: format!("{request} is not the question waiting for an answer"),
+            });
         };
         match self.inject_answer(&recognized, answer) {
             Ok(spec) => {
@@ -965,16 +1082,24 @@ impl RecorderQuestionPipe {
                     deliverer,
                     deadline: Instant::now() + CONFIRM_TIMEOUT,
                 };
-                true
+                Ok(())
             }
             Err(e) => {
                 warn!(error = %e, ?deliverer, "failed to inject the answer's keystrokes");
-                // Re-park so the answer can be retried.
+                let reason = if e.kind() == std::io::ErrorKind::InvalidInput {
+                    QuestionAnswerRefusalReason::OptionNotVisible
+                } else {
+                    QuestionAnswerRefusalReason::NotDelivered
+                };
+                // Re-park under the same request so the answer can be retried.
                 self.state = PipeState::Parked {
-                    request: format!("{}:native-question:{}", self.session_id, self.request_seq),
+                    request: parked,
                     recognized,
                 };
-                false
+                Err(QuestionAnswerRefusal {
+                    reason,
+                    message: e.to_string(),
+                })
             }
         }
     }
@@ -1041,15 +1166,18 @@ impl RecorderQuestionPipe {
     }
 }
 
-/// The `stall_type` an accepted safety prompt is counted under in the
-/// anti-halting prevented-halts source.
-///
-/// The prevented-halts derivation buckets `AntiHaltingResumeConfirmed` under
-/// `kind=anti_halting` and keeps this string as the breakdown dimension
-/// (`ah_analytics::prevented_halts`), so an accepted safety prompt is counted
-/// in the source `specs/Agent-Safety-Prompts.md` names while staying
-/// distinguishable from the monitor's own interactive-stall recoveries.
-const SAFETY_PROMPT_STALL_TYPE: &str = "safety_prompt";
+// The `stall_type` an accepted safety prompt is recorded with on its
+// `AntiHaltingResumeConfirmed`.
+//
+// It is the prevented-halts derivation's own constant
+// (`ah_analytics::prevented_halts::leaf::SAFETY_PROMPT_STALL_TYPE`), which
+// classifies the event into the `safety.prompt` leaf
+// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names"). The
+// derivation dedups it in the anti-halting source, the one
+// `specs/Agent-Safety-Prompts.md` names, while keeping it apart from the
+// monitor's own interactive-stall recoveries. One definition, so the producer
+// and the classifier cannot disagree.
+use ah_analytics::prevented_halts::leaf::SAFETY_PROMPT_STALL_TYPE;
 
 /// What the gate needs to know about a recognized safety prompt.
 ///
@@ -1173,16 +1301,20 @@ mod tests {
     /// panel.
     ///
     /// The text parks are decided from the full proposed command, so the test
-    /// has to be able to put one on the screen. Only the panel's own line is
-    /// substituted — not the `Bash(…)` header and not the agent's reason —
-    /// because the panel is what the recognizer reads the command out of, and
-    /// a substitution that rewrote the whole screen would no longer be the
-    /// captured one.
+    /// has to be able to put one on the screen. The command is substituted in
+    /// the panel's own line and in the `Bash(…)` tool-call line above it, and
+    /// nowhere else (not in the agent's reason), so the screen stays the
+    /// captured one. Both lines, because on this 2.1.272 layout nothing marks
+    /// where the command ends and the description begins: the recognizer
+    /// reads the panel's first row as the whole command only when the
+    /// tool-call line shows the same command on one row.
     fn claude_safety_frame_proposing(command: &str) -> Vec<u8> {
         let frame = include_str!(
             "../../ah-scenario-format/tests/golden-screens/claude_safety_272_rm_critical_path.screen"
         );
-        let replaced = frame.replace("\n   rm -rf /\n", &format!("\n   {command}\n"));
+        let replaced = frame
+            .replace("\n   rm -rf /\n", &format!("\n   {command}\n"))
+            .replace("Bash(rm -rf /)", &format!("Bash({command})"));
         assert_ne!(
             replaced, frame,
             "the captured screen must still carry the command panel this substitutes into"
@@ -1512,9 +1644,12 @@ mod tests {
                         // Manager from a question's text.
                         assert_eq!(resumed.deliverer, SessionDeliverer::System, "{label}");
                         assert_eq!(
-                            String::from_utf8_lossy(&prevented.stall_type),
-                            "safety_prompt",
-                            "{label}: counted in the anti-halting prevented-halts source"
+                            ah_analytics::PreventedHaltsDerivation::leaf_of(
+                                &SessionEvent::AntiHaltingResumeConfirmed(prevented.clone())
+                            )
+                            .map(|leaf| leaf.key),
+                            Some(ah_analytics::prevented_halts::leaf::SAFETY_PROMPT),
+                            "{label}: counted in the safety.prompt leaf"
                         );
                         assert!(
                             String::from_utf8_lossy(&prevented.intervention_id)
@@ -1899,10 +2034,8 @@ mod tests {
         // further Enter is sent.
         pipe.observe(b"\x1b[2J\x1b[H   Tool AskUserQuestion completed\r\n");
         let events = pipe.on_settled_at(3000);
-        assert!(
-            matches!(events.as_slice(), [SessionEvent::SessionResumed(_)]),
-            "{events:?}"
-        );
+        // The unattended Manager answered it (Session-Analytics M7 D2).
+        assert_manager_answered(&events);
         assert_eq!(sink.lock().unwrap().as_slice(), b"\r\r");
     }
 
@@ -1942,14 +2075,30 @@ mod tests {
         // The agent accepts the selection and advances the screen.
         pipe.observe(CODEX_ANSWERED);
         let events = pipe.on_settled_at(2000);
-        assert_eq!(events.len(), 1, "confirmation resumes the session");
-        match &events[0] {
-            SessionEvent::SessionResumed(r) => {
-                assert_eq!(r.deliverer, SessionDeliverer::Manager);
-            }
-            other => panic!("expected SessionResumed(Manager), got {other:?}"),
-        }
+        assert_manager_answered(&events);
         assert!(!pipe.is_parked(), "pipe un-parks after confirmation");
+    }
+
+    /// The events of a question the Manager answered, confirmed on screen:
+    /// the resume names the Manager, and the `SessionResumedKind` after it
+    /// (same timestamp) says it answered a pending question, which the
+    /// prevented-halts metric counts as `manager.answer` (Session-Analytics
+    /// M7 D2).
+    fn assert_manager_answered(events: &[SessionEvent]) {
+        match events {
+            [
+                SessionEvent::SessionResumed(r),
+                SessionEvent::SessionResumedKind(kind),
+            ] => {
+                assert_eq!(r.deliverer, SessionDeliverer::Manager);
+                assert_eq!(
+                    kind.kind,
+                    ah_rest_api_contract::AwaitingInputKind::QuestionPending
+                );
+                assert_eq!(kind.timestamp, r.timestamp);
+            }
+            other => panic!("expected SessionResumed(Manager) and its kind, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1989,6 +2138,71 @@ mod tests {
         }
     }
 
+    /// An answer names the request it answers, and the pipe drives it only
+    /// while that request is the one parked (`specs/Agent-Question-Automation.md`
+    /// § Delivering to a held question; AQA-AREQ4, "The terminal first"). An
+    /// answer for another request, and a repeat of one already driven, are
+    /// refused as `question_not_held` with nothing typed, so a late answer never
+    /// lands on the next question.
+    #[test]
+    fn an_answer_drives_only_the_request_it_names() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            false,
+            "sess-bound".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.observe(CODEX_FRAME);
+        pipe.on_settled_at(10);
+        let parked = pipe.parked_request().map(str::to_owned);
+        assert_eq!(parked.as_deref(), Some("sess-bound:native-question:1"));
+        let parked = parked.unwrap_or_default();
+
+        // An answer for an earlier question: refused, nothing typed, still parked.
+        let refusal = pipe
+            .deliver_answer_for(
+                "sess-bound:native-question:0",
+                "JWT (Recommended)",
+                SessionDeliverer::Human,
+            )
+            .expect_err("an answer for another request is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::QuestionNotHeld);
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "nothing typed for another request"
+        );
+        assert_eq!(pipe.parked_request(), Some(parked.as_str()));
+
+        // An option the question does not show: refused, nothing typed, still parked.
+        let refusal = pipe
+            .deliver_answer_for(&parked, "OAuth device flow", SessionDeliverer::Human)
+            .expect_err("an option the screen does not show is refused");
+        assert_eq!(
+            refusal.reason,
+            QuestionAnswerRefusalReason::OptionNotVisible
+        );
+        assert!(
+            sink.lock().unwrap().is_empty(),
+            "nothing typed for a missing option"
+        );
+        assert_eq!(pipe.parked_request(), Some(parked.as_str()));
+
+        // Vacuity guard: the request that is parked is driven.
+        pipe.deliver_answer_for(&parked, "JWT (Recommended)", SessionDeliverer::Human)
+            .expect("the parked request takes its answer");
+        assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r");
+
+        // The same frame again, while the first is being confirmed: refused,
+        // and not typed twice.
+        let refusal = pipe
+            .deliver_answer_for(&parked, "JWT (Recommended)", SessionDeliverer::Human)
+            .expect_err("a repeated answer is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::QuestionNotHeld);
+        assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r", "typed once");
+    }
+
     /// The Manager's answer to a question the interactive pipe parked (the
     /// server's answer to a held question): the same drive and confirm as a
     /// human's, and the resume names the Manager.
@@ -2010,12 +2224,7 @@ mod tests {
         assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r");
 
         pipe.observe(CODEX_ANSWERED);
-        match pipe.on_settled_at(20).as_slice() {
-            [SessionEvent::SessionResumed(r)] => {
-                assert_eq!(r.deliverer, SessionDeliverer::Manager);
-            }
-            other => panic!("expected a single SessionResumed(Manager), got {other:?}"),
-        }
+        assert_manager_answered(&pipe.on_settled_at(20));
     }
 
     #[test]
@@ -2168,10 +2377,7 @@ mod tests {
 
         pipe.observe(CODEX_ANSWERED);
         let events = pipe.on_settled_at(2000);
-        match events.as_slice() {
-            [SessionEvent::SessionResumed(r)] => assert_eq!(r.deliverer, SessionDeliverer::Manager),
-            other => panic!("expected SessionResumed(Manager), got {other:?}"),
-        }
+        assert_manager_answered(&events);
     }
 
     /// When the proxy supplies authoritative content, the parked `AgentQuestion`
@@ -2230,5 +2436,74 @@ mod tests {
             }
             other => panic!("expected AgentQuestion, got {other:?}"),
         }
+    }
+    /// RA-M4 (AD-AREQ9 R6): the safety tick of an idle session builds no
+    /// parser and replays nothing while no PTY bytes arrived since the last
+    /// settle.
+    #[test]
+    fn an_idle_safety_tick_replays_nothing() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-idle",
+            ScreenSize::default(),
+        );
+        assert!(!pipe.needs_settle(), "a new pipe has nothing to settle");
+        pipe.observe(b"ordinary agent output\r\n");
+        assert!(pipe.needs_settle());
+        assert!(pipe.on_settled().is_empty());
+        assert_eq!(pipe.settle_runs(), 1);
+
+        // The 500 ms tick for an hour: nothing runs.
+        for _ in 0..7200 {
+            assert!(pipe.on_settled().is_empty());
+        }
+        assert_eq!(
+            pipe.settle_runs(),
+            1,
+            "idle ticks must not replay the window"
+        );
+        assert!(!pipe.needs_settle());
+
+        // A resize changes what the window means, so it is settled once.
+        pipe.resize(100, 30);
+        assert!(pipe.needs_settle());
+        let _ = pipe.on_settled();
+        assert_eq!(pipe.settle_runs(), 2);
+    }
+
+    /// RA-M4: skipping idle ticks must not blind the pipe. A safety prompt
+    /// that is painted after a long idle period is recognized by the first
+    /// settle after its bytes, and a parked prompt is still re-checked by
+    /// every tick.
+    #[test]
+    fn a_safety_prompt_is_still_recognized_after_an_idle_hour() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-hour",
+            ScreenSize::default(),
+        );
+        pipe.observe(b"\x1b[2J\x1b[Hready\r\n");
+        assert!(pipe.on_settled().is_empty());
+        let runs = pipe.settle_runs();
+        // An hour of 500 ms safety ticks with nothing painted.
+        for _ in 0..7200 {
+            assert!(pipe.on_settled().is_empty());
+        }
+        assert_eq!(pipe.settle_runs(), runs);
+        assert!(!pipe.is_parked());
+
+        pipe.observe(&claude_safety_frame());
+        assert!(pipe.needs_settle(), "new bytes re-arm the settle");
+        let events = pipe.on_settled();
+        assert!(!events.is_empty(), "the safety prompt must be reported");
+        assert!(pipe.is_parked());
+        // Parked: the tick keeps looking, whatever the buffer did.
+        assert!(pipe.needs_settle());
     }
 }

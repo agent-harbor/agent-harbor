@@ -4,7 +4,7 @@
 // Per the Logging Guidelines, test code may use print macros for progress.
 #![allow(clippy::disallowed_methods)]
 #![allow(clippy::print_stderr)]
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 //! `ah session run <SESSION_ID> -- <COMMAND>` runs a command in the session's
 //! workspace, with the caller's own rights and not under the agent's sandbox,
@@ -13,6 +13,9 @@
 //! of `milestones/2026-11-17-TUI-Workspace-Tools.milestones.org`). A session
 //! this machine does not run is refused as not supported yet, with a non-zero
 //! exit.
+//!
+//! The local and remote cases run on Linux and macOS. The sandbox case is
+//! Linux only for now; its documentation says why.
 //!
 //! ## What runs
 //!
@@ -26,7 +29,10 @@
 //!
 //! The fixtures live under Cargo's per-target temporary directory, not under
 //! `/tmp`: the agent's sandbox gives the agent a private `/tmp`, so a stand-in
-//! agent placed there could not even be started inside it.
+//! agent placed there could not even be started inside it. On macOS they live
+//! under the system temporary directory instead, which keeps the private
+//! daemon's socket paths within the platform's limit; no macOS case runs its
+//! agent in the sandbox.
 //!
 //! ## The stand-ins (why each is needed)
 //!
@@ -128,6 +134,14 @@ fn e2e_session_run_local_runs_in_the_workspace() {
 /// @tag e2e
 /// @spec specs/CLI/session.md#ah-session-run
 /// @spec specs/TUI-PRD.md#task-window-and-workspace-tools
+///
+/// Linux only for now. On macOS the agent that the sandbox's static posture
+/// starts is not handed its session id (`AH_SESSION_ID` is not set in its
+/// environment), so this fixture cannot find the session it would run the
+/// command in. The sandbox refusal itself does happen there ("Operation not
+/// permitted"). The defect lies outside `ah session run`, and nothing here
+/// works around it: issues/2026-12-07-on-macos-an-agent-launched-in-the-sandbox-is-not-given-its-ah-session-id.org.
+#[cfg(target_os = "linux")]
 #[test]
 fn e2e_session_run_is_not_sandboxed() {
     let fixture = Fixture::new("e2e_session_run_is_not_sandboxed");
@@ -279,10 +293,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        // Not under `/tmp`: see the module documentation.
+        // Not under `/tmp` on Linux: see the module documentation.
         let root = tempfile::Builder::new()
             .prefix("session-run-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .tempdir_in(fixture_root_base())
             .expect("tempdir");
         let repo = root.path().join("repo");
         let ah_home = root.path().join("ah-home");
@@ -320,6 +334,7 @@ impl Fixture {
 
     /// The file whose presence tells the stand-in to attempt a write to the
     /// path it holds and record the outcome in the workspace.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only the Linux sandbox case
     fn set_sandbox_probe(&self, target: &Path) {
         std::fs::write(
             self.agent_dir.join("probe-target"),
@@ -595,6 +610,25 @@ impl RestServer {
         });
         Self { base_url, handle }
     }
+}
+
+/// Where a fixture's temporary root is made: Cargo's per-target temporary
+/// directory, outside the private `/tmp` the Linux sandbox gives its agent
+/// (see the module documentation).
+#[cfg(not(target_os = "macos"))]
+fn fixture_root_base() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+}
+
+/// On macOS, the system temporary directory (the test runner's short
+/// per-run one). The private daemon's control socket lives under the root,
+/// and a Unix-domain socket path is limited to 104 bytes there (`sun_path`,
+/// see unix(4)), which a root under a deep target directory exceeds. No
+/// macOS case runs its agent in the sandbox, so the root need not avoid a
+/// private `/tmp`.
+#[cfg(target_os = "macos")]
+fn fixture_root_base() -> PathBuf {
+    std::env::temp_dir()
 }
 
 fn describe(output: &Output) -> String {

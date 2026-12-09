@@ -15,6 +15,14 @@
 //!   different values of a launch fact) is a `400` naming the session and
 //!   the field, and nothing of the batch is stored.
 //!
+//! The same two routes carry the CLD-M3 launcher's per-account records
+//! (spec § "Records in the registry"): `POST` merges the batch's
+//! `preflights` and `usage` (at most 500 each) by their one merge rule
+//! (`ah_domain_types::cloud_account::merge_account_record`, applied by
+//! `ah_local_db::CloudAccountRecordStore`) in the same all-or-nothing way,
+//! and answers the merged copy of each; `GET` answers them beside the
+//! session records, of the `account` filter's account (or of every account).
+//!
 //! The routes use the server's normal authentication: the tenant middleware
 //! resolves the caller's [`TenantContext`], whose organization scopes every
 //! row. They are mounted on the open server only, like the account
@@ -22,11 +30,12 @@
 //! tenant tables. The hub keeps nothing in memory: every answer is a read of
 //! the rows.
 
+use ah_domain_types::cloud_account::{CLOUD_ACCOUNT_MAX_RECORDS, CloudAccountRecord};
 use ah_domain_types::cloud_session::{
     CLOUD_SESSIONS_MAX_RECORDS, CloudSessionFilter, CloudSessionRecord, CloudSessionsExchange,
     is_session_id,
 };
-use ah_local_db::{CloudSessionStore, TenantContext};
+use ah_local_db::{CloudAccountRecordStore, CloudSessionStore, TenantContext};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -44,6 +53,9 @@ fn answer_of(error: ah_local_db::Error) -> ServerError {
         ah_local_db::Error::CloudSessionInvalid(invalid) => {
             ServerError::BadRequest(invalid.to_string())
         }
+        ah_local_db::Error::CloudAccountInvalid(invalid) => {
+            ServerError::BadRequest(invalid.to_string())
+        }
         other => ServerError::Database(other),
     }
 }
@@ -53,7 +65,7 @@ fn answer_of(error: ah_local_db::Error) -> ServerError {
     path = "/api/v1/cloud-sessions",
     params(ah_domain_types::cloud_session::CloudSessionFilter),
     responses(
-        (status = 200, description = "The registry's records that pass the filters, ordered by session id", body = ah_domain_types::cloud_session::CloudSessionsExchange),
+        (status = 200, description = "The registry's records that pass the filters, ordered by session id, with the preflight records and usage readings of the `account` filter's account (of every account without it)", body = ah_domain_types::cloud_session::CloudSessionsExchange),
         (status = 401, description = "Not authenticated")
     ),
     tag = "cloud-sessions"
@@ -70,7 +82,28 @@ pub async fn list_cloud_sessions(
         .into_iter()
         .map(|stored| stored.record)
         .collect();
-    Ok(Json(CloudSessionsExchange { records }))
+    let accounts = CloudAccountRecordStore::new(state.db.pool())
+        .list(tenant.org_id().as_str(), filter.account.as_deref())
+        .await?;
+    Ok(Json(exchange_of(records, accounts)))
+}
+
+/// An answer of session records and account records.
+fn exchange_of(
+    records: Vec<CloudSessionRecord>,
+    accounts: Vec<CloudAccountRecord>,
+) -> CloudSessionsExchange {
+    let mut exchange = CloudSessionsExchange {
+        records,
+        ..CloudSessionsExchange::default()
+    };
+    for record in accounts {
+        match record {
+            CloudAccountRecord::Preflight(p) => exchange.preflights.push(p),
+            CloudAccountRecord::Usage(u) => exchange.usage.push(u),
+        }
+    }
+    exchange
 }
 
 #[utoipa::path(
@@ -108,8 +141,8 @@ pub async fn get_cloud_session(
     path = "/api/v1/cloud-sessions",
     request_body = ah_domain_types::cloud_session::CloudSessionsExchange,
     responses(
-        (status = 200, description = "The merged record of each posted session, in the order posted", body = ah_domain_types::cloud_session::CloudSessionsExchange),
-        (status = 400, description = "More than 500 records, an invalid record, or two different values of a launch fact; names the session and the field, and nothing is stored"),
+        (status = 200, description = "The merged record of each posted session, preflight record and usage reading, in the order posted", body = ah_domain_types::cloud_session::CloudSessionsExchange),
+        (status = 400, description = "More than 500 records (or preflight records, or usage readings), an invalid record, or two different values of a launch fact; names the session or account and the field, and nothing is stored"),
         (status = 401, description = "Not authenticated")
     ),
     tag = "cloud-sessions"
@@ -126,10 +159,35 @@ pub async fn exchange_cloud_sessions(
             "at most {CLOUD_SESSIONS_MAX_RECORDS} cloud session records per request"
         )));
     }
+    if posted.preflights.len() > CLOUD_ACCOUNT_MAX_RECORDS
+        || posted.usage.len() > CLOUD_ACCOUNT_MAX_RECORDS
+    {
+        return Err(ServerError::BadRequest(format!(
+            "at most {CLOUD_ACCOUNT_MAX_RECORDS} preflight records and {CLOUD_ACCOUNT_MAX_RECORDS} usage readings per request"
+        )));
+    }
+    let accounts: Vec<CloudAccountRecord> = posted
+        .preflights
+        .iter()
+        .cloned()
+        .map(CloudAccountRecord::Preflight)
+        .chain(posted.usage.iter().cloned().map(CloudAccountRecord::Usage))
+        .collect();
+    // Every posted record is validated before anything is written, so an
+    // invalid account record cannot leave the session records merged.
+    for record in &accounts {
+        record
+            .validate()
+            .map_err(|invalid| ServerError::BadRequest(invalid.to_string()))?;
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     let records = CloudSessionStore::new(state.db.pool())
         .exchange(tenant.org_id().as_str(), &posted.records, now_ms)
         .await
         .map_err(answer_of)?;
-    Ok(Json(CloudSessionsExchange { records }))
+    let accounts = CloudAccountRecordStore::new(state.db.pool())
+        .exchange(tenant.org_id().as_str(), &accounts, now_ms)
+        .await
+        .map_err(answer_of)?;
+    Ok(Json(exchange_of(records, accounts)))
 }

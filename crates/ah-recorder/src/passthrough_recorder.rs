@@ -418,6 +418,10 @@ pub struct PassthroughRecorderConfig {
     /// ([`crate::handover`]): the agent's exit is then the hand-over, not the
     /// session's. `None` for a recording nothing replaces.
     pub handover: Option<Arc<crate::handover::HandoverSignal>>,
+    /// The session cgroup's `cgroup.procs` the agent joins before it
+    /// executes ([`PtyRecorderConfig::session_cgroup_join`]). Honoured by the
+    /// Unix PTY backend only.
+    pub session_cgroup_join: Option<PathBuf>,
 }
 
 /// Sendable handle used to stop a running [`PassthroughRecorder`].
@@ -497,6 +501,7 @@ impl Default for PassthroughRecorderConfig {
             telemetry: None,
             input_gate: None,
             handover: None,
+            session_cgroup_join: None,
         }
     }
 }
@@ -2218,6 +2223,7 @@ impl PassthroughRecorder {
             env_remove: config.env_remove.clone(),
             cwd: config.cwd.clone(),
             non_interactive: config.non_interactive,
+            session_cgroup_join: config.session_cgroup_join.clone(),
             ..Default::default()
         };
 

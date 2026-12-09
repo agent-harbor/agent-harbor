@@ -1,0 +1,9 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name = "intent-panel-any"
+version = "0.1.0"
+description = "An Extension whose panel asks the core for a popup, for the M9d end-to-end test"
+
+[[ui_plugins]]
+path = "plugin"

@@ -188,6 +188,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -2382,6 +2383,113 @@ async fn test_a_derived_mockup_names_its_source_capture() -> anyhow::Result<()> 
             .map_err(anyhow::Error::msg)?,
         annotations
     );
+
+    server.stop().await;
+    Ok(())
+}
+
+/// The Draft answer's two read inputs come from their stores
+/// (`specs/Manager-Agent-Invocations.md` § Draft answer): the session's
+/// `ah session status` from its record, and the operator's recent answers to
+/// it from the feedback store. An answer the operator gave over `/respond` is
+/// shown; one the Manager delivered through `deliver_manager_decision`, and a
+/// request still pending, are not.
+#[tokio::test]
+async fn draft_answer_inputs_are_read_from_the_session_and_the_feedback_store() -> anyhow::Result<()>
+{
+    use ah_manager_agent::decision::{
+        ConsentBoundary, DecisionContext, DecisionFramework, DecisionPoint, ManagerSituation,
+        PromptAssembler, ScriptedManagerLlm, read_operator_answers, session_status_of,
+    };
+
+    let mut log = TestLog::new("draft-answer-inputs");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state, _controller) = create_m17_delivery_server(temp.path()).await?;
+    let (task_id, session_id) = create_task_with_session_status(
+        &server,
+        &state,
+        &workspace,
+        "port the cache layer\nthen the CLI",
+        SessionStatus::Running,
+    )
+    .await?;
+    let http = reqwest::Client::new();
+
+    // The operator answers one request over the feedback route.
+    let operator_fr =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &operator_fr,
+        json!({ "response": "staging", "comment": "ship it" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+
+    // The Manager answers another through its own delivery.
+    let manager_fr =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+    let decision_point =
+        DecisionPoint::parked(manager_fr.clone(), "Provide deployment details", vec![]);
+    let framework = DecisionFramework::new(
+        PromptAssembler::new(ah_lib_loader::AhLib::embedded()),
+        ScriptedManagerLlm::new().with(
+            ManagerSituation::AnswerImplementerQuestion,
+            r#"{"action":"answer_blocking_question","answer":"production"}"#,
+        ),
+    );
+    let outcome = framework
+        .decide(
+            &decision_point,
+            &DecisionContext::neutral("/repo/specs"),
+            &ConsentBoundary::permissive(),
+        )
+        .await?;
+    ah_rest_server::session_delivery::deliver_manager_decision(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        state.db.pool().clone(),
+        ah_local_db::TenantContext::default(),
+        &session_id,
+        SessionStatus::Running,
+        &decision_point,
+        &outcome,
+    )
+    .await?;
+    let manager_answer = get_feedback(&http, &server.base_url, &task_id, &manager_fr).await?;
+    assert_eq!(manager_answer["status"], "answered", "{manager_answer}");
+
+    // A third is still pending.
+    create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+
+    let answers = read_operator_answers(
+        &state.db,
+        &ah_local_db::TenantContext::default(),
+        &session_id,
+        5,
+    )
+    .await?;
+    log.record(format!("operator answers={answers:?}"));
+    assert_eq!(answers.len(), 1, "only the operator's answer: {answers:?}");
+    assert_eq!(answers[0].request_id, operator_fr);
+    assert_eq!(answers[0].question, "Provide deployment details");
+    assert_eq!(answers[0].answer, "staging");
+    assert_eq!(answers[0].comment.as_deref(), Some("ship it"));
+    assert!(answers[0].answered_at.is_some());
+
+    let session = state.session_store.get_session(&session_id).await?.expect("session").session;
+    let status_line = session_status_of(&session);
+    log.record(format!("session status={status_line}"));
+    assert!(
+        status_line.starts_with("goal: port the cache layer; state: running"),
+        "{status_line}"
+    );
+    assert!(status_line.contains(&format!("updated: {}", session.updated_at.to_rfc3339())));
 
     server.stop().await;
     Ok(())

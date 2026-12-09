@@ -255,11 +255,7 @@ impl AgentStartArgs {
     /// testing `vm_provisioning`. Kept here so vm_provisioning tests
     /// don't need to drag full CLI-arg fixtures across crate boundaries.
     pub fn default_for_vm_provisioning() -> Self {
-        Self {
-            // M-S4: the posture default is unchanged (`dynamic`); the
-            // safety-prompt gate's sandbox condition is satisfiable only in
-            // the static one, which a launch has to ask for by name.
-            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        let mut args = Self {
             // The recorder exports it; a launch assembled here has none.
             session_state_dir: None,
             agent: AgentSoftware::Claude,
@@ -291,24 +287,26 @@ impl AgentStartArgs {
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,
+            resume_recover_cwd: None,
+            seed_dir: None,
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,
-            sandbox: true,
-            sandbox_type: "vm".to_string(),
+            // The `vm` built-in, resolved below as `run` resolves it.
+            sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs::of_profile("vm"),
+            sandbox_overrides: Default::default(),
+            resolved_sandbox: None,
+            sandbox_settings: Default::default(),
+            sandbox_config: Some(std::sync::Arc::new(Default::default())),
             vm_orchestrator: "tart".to_string(),
             vm_guest_os: "auto".to_string(),
+            aws_doctor: Default::default(),
             vm_name: None,
-            allow_network: None,
-            allow_containers: None,
-            allow_vms: None,
-            allow_kvm: None,
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: false,
             allowed_tools: None,
             read_only_workspace: false,
-            blacklist: Vec::new(),
             mount_ro: Vec::new(),
             model: None,
             codex_model: None,
@@ -319,8 +317,6 @@ impl AgentStartArgs {
             muse_model: None,
             zcode_model: None,
             minimax_code_model: None,
-            mount_rw: vec![],
-            overlay: vec![],
             prompt: None,
             agent_flags: None,
             mcp_config: None,
@@ -334,6 +330,7 @@ impl AgentStartArgs {
             allow_desktop_sharing: false,
             use_desktop_skill: false,
             print_launch_secret_needs: false,
+            show_agent_config: false,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
             role_with_extras: Vec::new(),
@@ -364,7 +361,9 @@ impl AgentStartArgs {
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
             priority: None,
-        }
+        };
+        args.resolve_sandbox(&[]).expect("the built-in vm profile resolves");
+        args
     }
 }
 
@@ -426,6 +425,12 @@ pub struct VmStageConfig<'a> {
     /// before staging (Durable-Execution-State-and-HA §2 I1); the token names
     /// it. The in-process LR2 path keeps no lease.
     pub lease_id: Option<&'a str>,
+    /// The longest deadline the launch's substrate admits, counted from now
+    /// (an AWS instance's `limits.max_deadline`); the token's session
+    /// deadline is clamped to it
+    /// ([`ah_rest_server::handlers::vm_sessions::effective_session_deadline`]).
+    /// `None` is no limit.
+    pub max_instance_deadline: Option<std::time::Duration>,
 }
 
 // ---------------------------------------------------------------------------
@@ -529,13 +534,20 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
         cfg.lease_id.map(str::to_string),
         // The session's hard deadline (Executor-Enrollment §3.1.1, K2, D5):
         // the in-process path has no server configuration to read, so it
-        // takes the default maximum session lifetime.
-        Some(
-            ah_rest_server::handlers::vm_sessions::session_deadline_from(
-                chrono::Utc::now().timestamp(),
-                ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS,
-            ),
-        ),
+        // takes the default maximum session lifetime, clamped to what the
+        // substrate admits (an AWS instance's `limits.max_deadline`), as the
+        // REST launch clamps it.
+        Some({
+            let now = chrono::Utc::now().timestamp();
+            ah_rest_server::handlers::vm_sessions::effective_session_deadline(
+                now,
+                ah_rest_server::handlers::vm_sessions::session_deadline_from(
+                    now,
+                    ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS,
+                ),
+                cfg.max_instance_deadline,
+            )
+        }),
     );
     scope.feature_set_hint = cfg.feature_set_hint.to_vec();
     let minted = cfg
@@ -610,6 +622,21 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
 // run_session_via_enrolled_vm — full LR2 orchestration
 // ---------------------------------------------------------------------------
 
+/// The longest deadline an inline launch on `vm_orchestrator` admits: for
+/// `aws-ec2`, the host's `[cloud.aws.limits] max-deadline` (4 hours by
+/// default), because an AWS instance that mints contract sessions is
+/// terminated by then (AWC-AREQ5 L5); `None` for every other orchestrator.
+/// The inline path does not know yet whether its adapter will mint sessions,
+/// so it clamps the token for every `aws-ec2` launch; on the legacy chain
+/// that only ends the session earlier than its instance would.
+fn inline_max_instance_deadline(vm_orchestrator: &str) -> Option<std::time::Duration> {
+    (vm_orchestrator == "aws-ec2").then(|| {
+        crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()
+            .map(|config| config.limits.max_deadline)
+            .unwrap_or(ah_cloud_vm::aws_tags::DEFAULT_MAX_DEADLINE)
+    })
+}
+
 /// Orchestrate the LR2 mint → render → boot → await-enrollment →
 /// dispatch flow for `cfg.vm_name`.
 ///
@@ -661,6 +688,7 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
         feature_set_hint: &[],
         session_id: cfg.args.session_id.as_deref(),
         lease_id: None,
+        max_instance_deadline: inline_max_instance_deadline(&cfg.vm_orchestrator),
     };
     let outcome = stage_for_vm(&cfg.vm_name, &stage_cfg)
         .with_context(|| format!("stage bootstrap for vm '{}'", cfg.vm_name))?;
@@ -1095,6 +1123,7 @@ mod tests {
             feature_set_hint: &[],
             session_id,
             lease_id,
+            max_instance_deadline: None,
         };
         let outcome = stage_for_vm("k2a-vm", &cfg).expect("stage_for_vm");
         let claims = validate_minted_token(&issuer, &outcome.minted_token).expect("validate");

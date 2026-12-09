@@ -40,14 +40,14 @@ use ah_rest_api_contract::org::{
     BreakerWindowStatus, CircuitBreakerStateNode, CircuitBreakerStatus,
     DepartmentScheduleHeartbeat, EscalationChainProjection, EscalationChainSource, HeartbeatKind,
     HeartbeatLiveStatus, OracleHeartbeatNode, OracleKind, OracleLiveStatus, OrgAutonomyMode,
-    OrgChartLiveSources, OrgPersonNode, OrgRoleNode, RequestCategory, SpendEnvelopeNode,
-    WorkspaceOrgChartResponse,
+    OrgChartLiveSources, OrgPersonNode, OrgRoleNode, RequestCategory, RoleSpendNode,
+    SpendEnvelopeNode, WorkspaceOrgChartResponse,
 };
 use serde_json::Value;
 
 use crate::{
     AutonomyMode, BreakerWindow, CircuitBreakerPolicy, CircuitBreakerState, GRANT_WILDCARD,
-    MonthlyUsd, OrgContext, OrgContextError, Role, SpentSoFar, WindowReading,
+    MonthlyUsd, OrgContext, OrgContextError, Role, SpentSoFar, WindowReading, usd_of_microdollars,
 };
 
 /// The practice that runs the `@coordinator` oracle.
@@ -111,6 +111,19 @@ pub struct TemplateInfo {
     pub roles: Vec<TemplateRoleInfo>,
 }
 
+/// The USD top-ups a `spend.approve` holder approved for the breaker's
+/// windows (`spend_budget_overrides`), which raise its configured ceilings to
+/// the ceilings in force ([`CircuitBreakerPolicy::with_top_ups`],
+/// `specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker"
+/// item 4). Zero when nobody approved one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BreakerTopUps {
+    /// The current daily window's top-ups, USD.
+    pub daily_usd: f64,
+    /// The current monthly window's top-ups, USD.
+    pub monthly_usd: f64,
+}
+
 /// The live state the caller was able to read. Everything is optional: the
 /// default is "nothing consulted", which yields the offline projection.
 #[derive(Debug, Clone, Default)]
@@ -119,6 +132,15 @@ pub struct OrgChartLive {
     pub sources: OrgChartLiveSources,
     /// Cumulative spend, from the spend ledger.
     pub spent: Option<SpentSoFar>,
+    /// The top-ups that raise the breaker's ceilings; applied only with
+    /// [`Self::spent`].
+    pub top_ups: BreakerTopUps,
+    /// Each role's spend in the current calendar month (UTC), integer
+    /// microdollars, by role id: the `role` scope's `monthly` rollup of the
+    /// spend ledger. `None` when the ledger was not read, which leaves every
+    /// `roles[].periodSpend` absent; in a map that was read, a role with no
+    /// entry spent nothing.
+    pub role_spent_microdollars: Option<BTreeMap<String, u64>>,
     /// Live persistent sessions by handle (`@coordinator`).
     pub oracle_sessions: BTreeMap<String, OracleLiveStatus>,
     /// Scheduler state by `schedules.<id>`.
@@ -175,7 +197,35 @@ fn envelope_node(monthly: &MonthlyUsd) -> SpendEnvelopeNode {
     }
 }
 
-fn role_node(role: &Role, ctx: &OrgContext, template: Option<&TemplateInfo>) -> OrgRoleNode {
+/// A role's spend this month against its `[org.spend]` envelope; `None` when
+/// the ledger was not read (absent, never zero-filled).
+fn role_spend(
+    role: &Role,
+    ctx: &OrgContext,
+    spent: Option<&BTreeMap<String, u64>>,
+) -> Option<RoleSpendNode> {
+    let spent_usd = usd_of_microdollars(spent?.get(&role.id).copied().unwrap_or(0));
+    let envelope = ctx.spend.as_ref().and_then(|spend| spend.0.get(&role.id)).and_then(|env| {
+        match env.monthly_usd {
+            MonthlyUsd::Amount(cap) => Some(cap),
+            MonthlyUsd::Unlimited => None,
+        }
+    });
+    // The breaker's window arithmetic, over the envelope as the ceiling.
+    let reading = WindowReading::read(envelope, spent_usd);
+    Some(RoleSpendNode {
+        spent_usd,
+        envelope_used_percent: reading.used_percent,
+        envelope_remaining_percent: reading.used_percent.map(|used| (100.0 - used).max(0.0)),
+    })
+}
+
+fn role_node(
+    role: &Role,
+    ctx: &OrgContext,
+    template: Option<&TemplateInfo>,
+    spent: Option<&BTreeMap<String, u64>>,
+) -> OrgRoleNode {
     let declared = template.and_then(|t| t.roles.iter().find(|r| r.id == role.id));
     let grants_all = role.grants.iter().any(|g| g == GRANT_WILDCARD);
     // `BTreeSet` order is the category vocabulary's declaration order.
@@ -195,6 +245,7 @@ fn role_node(role: &Role, ctx: &OrgContext, template: Option<&TemplateInfo>) -> 
             .as_ref()
             .and_then(|spend| spend.0.get(&role.id))
             .map(|env| envelope_node(&env.monthly_usd)),
+        period_spend: role_spend(role, ctx, spent),
     }
 }
 
@@ -265,8 +316,13 @@ fn window_status(ceiling: Option<f64>, reading: Option<&WindowReading>) -> Break
     }
 }
 
-fn circuit_breaker(ctx: &OrgContext, spent: Option<SpentSoFar>) -> CircuitBreakerStatus {
-    let policy: CircuitBreakerPolicy = ctx.circuit_breaker_policy().cloned().unwrap_or_default();
+fn circuit_breaker(
+    ctx: &OrgContext,
+    spent: Option<SpentSoFar>,
+    top_ups: BreakerTopUps,
+) -> CircuitBreakerStatus {
+    let configured: CircuitBreakerPolicy =
+        ctx.circuit_breaker_policy().cloned().unwrap_or_default();
     let escalation_people = ctx
         .circuit_breaker_escalation_people()
         .into_iter()
@@ -279,12 +335,15 @@ fn circuit_breaker(ctx: &OrgContext, spent: Option<SpentSoFar>) -> CircuitBreake
         monthly,
         tripped_windows: tripped,
         invalid_observation: invalid,
-        min_consensus_vendors: policy.min_consensus_vendors,
-        escalation_target_role: policy.escalation_target_role.clone(),
+        min_consensus_vendors: configured.min_consensus_vendors,
+        escalation_target_role: configured.escalation_target_role.clone(),
         escalation_people,
     };
     match spent {
         Some(spent) => {
+            // The ceilings in force, as the dispatch gate weighs them
+            // (`WorkspaceBreaker::evaluate` in the REST server).
+            let policy = configured.with_top_ups(top_ups.daily_usd, top_ups.monthly_usd);
             let status = policy.evaluate(spent);
             let state = match status.state {
                 CircuitBreakerState::Unlimited => CircuitBreakerStateNode::Unlimited,
@@ -312,6 +371,7 @@ fn circuit_breaker(ctx: &OrgContext, spent: Option<SpentSoFar>) -> CircuitBreake
             // No ledger reading: the ceilings are known, whether one is
             // reached is not. A configured breaker is `unobserved`, never
             // `armed` - a reader must not take "no data" for "safe".
+            let policy = &configured;
             let unlimited =
                 policy.daily_ceiling_usd.is_none() && policy.monthly_ceiling_usd.is_none();
             common(
@@ -511,7 +571,9 @@ pub fn project_org_chart(
     let template_name = workspace_template_name(config).map(str::to_string);
     let template = template.filter(|t| Some(t.name.as_str()) == template_name.as_deref());
 
-    let roles: Vec<OrgRoleNode> = ctx.roles.iter().map(|r| role_node(r, &ctx, template)).collect();
+    let role_spent = live.role_spent_microdollars.as_ref();
+    let roles: Vec<OrgRoleNode> =
+        ctx.roles.iter().map(|r| role_node(r, &ctx, template, role_spent)).collect();
     let people: Vec<OrgPersonNode> = ctx
         .people
         .iter()
@@ -545,7 +607,7 @@ pub fn project_org_chart(
         escalation_chains: escalation_chains(&ctx),
         oracles: oracles(config, question_automation, &heartbeats, live)?,
         heartbeats,
-        circuit_breaker: circuit_breaker(&ctx, live.spent),
+        circuit_breaker: circuit_breaker(&ctx, live.spent, live.top_ups),
         live_sources: live.sources,
     })
 }
@@ -657,6 +719,10 @@ mod tests {
             assert!(chart.oracles.iter().all(|o| o.live.is_none()), "{name}");
             assert_eq!(chart.live_sources, OrgChartLiveSources::default());
             assert!(!chart.circuit_breaker.spent_known, "{name}");
+            assert!(
+                chart.roles.iter().all(|r| r.period_spend.is_none()),
+                "{name}: no per-role spend offline"
+            );
             // The two persistent oracles the practices run are on every chart.
             let names: Vec<&str> = chart.oracles.iter().map(|o| o.name.as_str()).collect();
             assert_eq!(&names[..2], ["@coordinator", "@spec-index"], "{name}");
@@ -829,6 +895,81 @@ mod tests {
             CircuitBreakerStateNode::Unlimited
         );
         assert!(bare.roles.is_empty() && bare.oracles.is_empty() && bare.heartbeats.is_empty());
+    }
+
+    /// The ledger's per-role spend and the breaker's top-ups (Spend
+    /// Circuit-Breakers M8): a role with an envelope reports the share used
+    /// and left, an `unlimited` role its spend only, a role the ledger has no
+    /// row for a real zero; an approved top-up raises the ceiling in force, so
+    /// the spend that tripped the configured ceiling reads armed against it.
+    #[test]
+    fn ledger_role_spend_and_top_ups_are_projected() {
+        let config = full_config("zero-human-company");
+        let template = template_info("zero-human-company");
+        let mut live = OrgChartLive {
+            sources: OrgChartLiveSources {
+                spend_ledger: true,
+                ..Default::default()
+            },
+            spent: Some(SpentSoFar {
+                daily_usd: 120.0,
+                monthly_usd: 625.0,
+            }),
+            role_spent_microdollars: Some(BTreeMap::from([(
+                "autonomous_governor".to_string(),
+                625_000_000,
+            )])),
+            ..Default::default()
+        };
+        let chart = project_org_chart(None, &config, Some(&template), &live).expect("projects");
+        assert_eq!(
+            chart.circuit_breaker.state,
+            CircuitBreakerStateNode::Tripped
+        );
+        let role =
+            |id: &str| chart.roles.iter().find(|r| r.id == id).and_then(|r| r.period_spend.clone());
+        assert_eq!(
+            role("autonomous_governor"),
+            Some(RoleSpendNode {
+                spent_usd: 625.0,
+                envelope_used_percent: Some(25.0),
+                envelope_remaining_percent: Some(75.0),
+            })
+        );
+        assert_eq!(
+            role("human_trustee"),
+            Some(RoleSpendNode {
+                spent_usd: 0.0,
+                envelope_used_percent: None,
+                envelope_remaining_percent: None,
+            }),
+            "read and unspent is a zero; an unlimited envelope has no share"
+        );
+
+        live.top_ups = BreakerTopUps {
+            daily_usd: 30.0,
+            monthly_usd: 0.0,
+        };
+        let raised = project_org_chart(None, &config, Some(&template), &live)
+            .expect("projects")
+            .circuit_breaker;
+        assert_eq!(raised.state, CircuitBreakerStateNode::Armed);
+        assert_eq!(raised.daily.ceiling_usd, Some(130.0));
+        assert_eq!(raised.daily.remaining_usd, Some(10.0));
+        assert_eq!(raised.monthly.ceiling_usd, Some(2500.0));
+
+        // Top-ups without a reading change nothing: the breaker is
+        // unobserved against the configured ceilings.
+        live.spent = None;
+        live.role_spent_microdollars = None;
+        live.sources.spend_ledger = false;
+        let unread = project_org_chart(None, &config, Some(&template), &live).expect("projects");
+        assert_eq!(
+            unread.circuit_breaker.state,
+            CircuitBreakerStateNode::Unobserved
+        );
+        assert_eq!(unread.circuit_breaker.daily.ceiling_usd, Some(100.0));
+        assert!(unread.roles.iter().all(|r| r.period_spend.is_none()));
     }
 
     #[test]

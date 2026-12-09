@@ -247,6 +247,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -300,6 +301,7 @@ async fn seed_session_and_feedback(
     let fstore = FeedbackRequestStore::new(db.pool(), &tenant);
     fstore
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: PARKED_QUESTION.into(),
@@ -406,8 +408,8 @@ async fn spawn_manager_proxy_with_log(
     proxy
 }
 
-/// Count the deduped prevented halts of one kind recorded for `session_id`.
-fn count_prevented_halts(events: &[SessionEvent], session_id: &str, source_kind: &str) -> u64 {
+/// Count the deduped prevented halts in one leaf recorded for `session_id`.
+fn count_prevented_halts(events: &[SessionEvent], session_id: &str, leaf_key: &str) -> u64 {
     use ah_analytics::{
         AnalyticsStore, Metric, MetricProcessor, PreventedHaltsDerivation, Scope, SessionContext,
     };
@@ -419,7 +421,7 @@ fn count_prevented_halts(events: &[SessionEvent], session_id: &str, source_kind:
     store.counter(
         &Scope::Session(session_id.to_string()),
         &Metric::PreventedHalt,
-        &format!("kind={source_kind}"),
+        &ah_analytics::prevented_halts::leaf::counter_bucket(leaf_key),
     )
 }
 
@@ -715,11 +717,11 @@ async fn run_mode_b_for_agent(agent_type: AgentType) -> Result<()> {
             let manager_count = count_prevented_halts(
                 &events,
                 &session_id,
-                ah_analytics::prevented_halts::kind::MANAGER_RESUME,
+                ah_analytics::prevented_halts::leaf::MANAGER_CONTINUE,
             );
             anyhow::ensure!(
                 manager_count == 1,
-                "prevented-halts processor counts exactly one manager_resume, got {manager_count}"
+                "prevented-halts processor counts exactly one manager.continue, got {manager_count}"
             );
 
             Ok::<(), anyhow::Error>(())
@@ -1089,7 +1091,7 @@ async fn run_deadline_evaluation_for_agent(agent_type: AgentType, permitted: boo
                 // nothing is called for `Nothing`.
                 if let DeadlineStep::Deliver(action) = &step {
                     let carried = DecisionOutcome {
-                        consent: ConsentDecision::Act(action.clone()),
+                        consent: ConsentDecision::Act(action.as_ref().clone()),
                         ..outcome.clone()
                     };
                     deliver_manager_decision(

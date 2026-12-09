@@ -7,6 +7,9 @@
 //!
 //! - [`cgroup`]: cgroup v2-based containment with atomic freeze/kill support
 //! - [`pidfd`]: Race-free process signaling via pidfd syscalls (kernel 5.3+)
+//! - [`session`]: the supervised session's containment controller (cgroup v2
+//!   session cgroup, or a process group with pidfd-pinned identities), which
+//!   confirms the exact tree gone before a replacement may start
 //! - [`process_tree`]: Ending the process tree a session leaves behind
 //!   (subreaper adoption, orphan reaping, deferred termination signals,
 //!   `SIGTERM` → `SIGKILL` escalation)
@@ -52,13 +55,22 @@
 //! | cgroup.kill                | 5.14           | Atomic kill (vs. PID enumeration)|
 
 pub mod cgroup;
+pub mod delegation;
 pub mod pidfd;
 pub mod process_tree;
+pub mod session;
 
 // Re-export main types at the linux module level for convenience
 pub use cgroup::{
     AdoptError, AdoptedCgroup, CgroupCapabilities, CgroupContainedProcess, CgroupContainer,
     CgroupContainerConfig, own_cgroup_dir, process_cgroup_dir,
+};
+
+pub use session::{
+    AbsenceProof, RecordedCgroupRemoval, RecordedExecutionReading, RecordedRoot, RootTermination,
+    SessionContainedProcess, SessionContainer, SessionContainmentKind, TreeRoot,
+    read_recorded_execution, read_tree_root, recorded_cgroup_holds_processes,
+    remove_recorded_cgroup_if_empty,
 };
 
 // Re-export pidfd types for convenience

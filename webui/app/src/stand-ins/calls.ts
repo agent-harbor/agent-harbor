@@ -19,6 +19,7 @@ import type {
   RingResponse,
   Surface,
 } from '~/lib/voice/calls/rings';
+import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
 
 /** An urgent call, as the hub lists it. */
 export const STORY_URGENT_RING: Ring = {
@@ -33,6 +34,7 @@ export const STORY_URGENT_RING: Ring = {
   firstQuestion: 'Stop it, or let it run?',
   ringEndsAt: '2026-11-27T12:00:45Z',
   engineReady: true,
+  openingReady: true,
 };
 
 /** A call request, as the hub lists it. */
@@ -46,6 +48,7 @@ export const STORY_CALL_REQUEST_RING: Ring = {
   firstQuestion: 'Retry once more, or hold the branch until the test is fixed?',
   ringEndsAt: '2026-11-27T12:00:50Z',
   engineReady: true,
+  openingReady: false,
 };
 
 export const STORY_SURFACE: Surface = { id: 'story-tab', label: 'Firefox on Linux' };
@@ -116,6 +119,138 @@ export function createStandInCalls(options: StandInCallsOptions = {}): StandInCa
         return { granted: false, reason: answer };
       },
       wait: ms => (options.noticesStay === false ? Promise.resolve() : new Promise(() => void ms)),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// An answered call (lib/voice/calls/call.ts): its event stream, scripted.
+// ---------------------------------------------------------------------------
+
+/** A call in progress, as the hub would replay it on connect: the opening,
+ * one question with the assistant's finding, a read-back and a decision. */
+export const STORY_CALL_EVENTS: CallEvent[] = [
+  { event: 'state', state: 'speaking' },
+  {
+    event: 'transcript',
+    role: 'assistant',
+    turn: 0,
+    text: 'The fes-m13 landing failed twice on the same browser test. Retry once more, or hold the branch?',
+  },
+  { event: 'timing', turn: 0, what: 'first_audio', secs: 0.42, prepared: true },
+  { event: 'state', state: 'listening' },
+  {
+    event: 'transcript',
+    role: 'user',
+    turn: 1,
+    text: 'Which test was it, and did it fail on dev too?',
+  },
+  {
+    event: 'assistant',
+    turn: 1,
+    state: 'asked',
+    question: 'Which test failed on both landings, and does it fail on dev?',
+  },
+  {
+    event: 'transcript',
+    role: 'assistant',
+    turn: 1,
+    text: 'Let me check that while we talk. It was the file-upload test.',
+  },
+  {
+    event: 'assistant',
+    turn: 1,
+    state: 'finding',
+    text: 'upload_dialog.spec.ts timed out on both landings; it passed on dev three times today.',
+    secs: 6.8,
+  },
+  { event: 'timing', turn: 1, what: 'reply', secs: 1.1 },
+  { event: 'readback', turn: 2, text: 'Hold the branch until upload_dialog.spec.ts is fixed.' },
+  {
+    event: 'decision',
+    turn: 2,
+    text: 'Hold the branch until upload_dialog.spec.ts is fixed.',
+    source: 'readback',
+  },
+  { event: 'state', state: 'listening' },
+];
+
+export interface StandInCallOptions {
+  /** The frames the stream replays on connect. Default: STORY_CALL_EVENTS. */
+  events?: CallEvent[];
+  /** Seconds since the answer the clock shows. Default: 247 (4:07). */
+  elapsedSecs?: number;
+  /** Whether a hang-up fails. Default: it succeeds and the stream ends the call. */
+  hangUpFails?: boolean;
+  /** Whether a verdict's answer is refused. Default: the hub keeps it and says so on the stream. */
+  verdictAnswerFails?: boolean;
+}
+
+export interface StandInCall {
+  services: CallServices;
+  /** Sends a frame to the call's subscriber. */
+  emit: (event: CallEvent) => void;
+  /** Advances the clock by `secs` and ticks it. */
+  advance: (secs: number) => void;
+  /** What the stand-in was asked, in order. */
+  log: string[];
+}
+
+/** The answer's time for stand-in calls; the clock starts `elapsedSecs` after it. */
+export const STORY_ANSWERED_AT = Date.UTC(2026, 10, 30, 10, 0, 0);
+
+export function createStandInCall(options: StandInCallOptions = {}): StandInCall {
+  const log: string[] = [];
+  let listener: ((event: CallEvent) => void) | undefined;
+  let now = STORY_ANSWERED_AT + (options.elapsedSecs ?? 247) * 1000;
+  const ticks = new Set<() => void>();
+  // The verdicts the stream has carried, as the hub keeps them.
+  const verdicts = new Map<number | null, CallVerdict>();
+  const emit = (event: CallEvent) => {
+    if (event.event === 'verdict') {
+      const { event: _e, ...verdict } = event;
+      verdicts.set(verdict.n, verdict);
+    }
+    listener?.(event);
+  };
+  return {
+    log,
+    emit,
+    advance(secs) {
+      now += secs * 1000;
+      for (const tick of ticks) tick();
+    },
+    services: {
+      subscribeCall(callId, onEvent) {
+        log.push(`subscribe ${callId}`);
+        listener = onEvent;
+        for (const frame of options.events ?? STORY_CALL_EVENTS) emit(frame);
+        return () => {
+          listener = undefined;
+        };
+      },
+      async hangUp(callId) {
+        log.push(`hangup ${callId}`);
+        if (options.hangUpFails) throw new Error('The hub did not answer.');
+        emit({ event: 'ended', reason: 'user_requested' });
+      },
+      async answerVerdict(callId, n, action, text) {
+        log.push(`verdict ${callId} ${n} ${action}${text === undefined ? '' : ' edited'}`);
+        if (options.verdictAnswerFails) throw new Error('The hub did not answer.');
+        const kept = verdicts.get(n) ?? { n, state: 'to_confirm' };
+        const decided: CallVerdict = {
+          ...kept,
+          state: action === 'confirm' ? 'confirmed' : 'discarded',
+          ...(action === 'confirm' && text !== undefined ? { text } : {}),
+        };
+        emit({ event: 'verdict', ...decided });
+        return decided;
+      },
+      now: () => now,
+      every(_ms, tick) {
+        ticks.add(tick);
+        return () => void ticks.delete(tick);
+      },
     },
   };
 }

@@ -164,12 +164,23 @@ and role".
 - **AUTH-42** Primary "Accept invitation" (busy "Accepting…"); secondary
   links "Sign in to accept" and, when the server asks, "Create an account to
   accept", stacked and centred, 14 px, ≥ 4.5:1.
-- **AUTH-43** Invalid link (no token): an error message saying the link is
-  incomplete and what to do; the Accept button hidden, not merely disabled.
+- **AUTH-43** Invalid link (no token, or a token the server does not know,
+  404, as a mistyped or revoked invitation's is): an error message saying the
+  link is incomplete or no longer valid and to ask the organization admin for a
+  new one; the Accept button hidden, not merely disabled.
 - **AUTH-44** Expired (410): error message with the server's reason ("ask the
   organization admin to send a new one"); no Accept button.
 - **AUTH-45** Success: success message and redirect; if the redirect is
   delayed, a "Go to dashboard" link.
+- **AUTH-46** Signed in as another account: when the signed-in account's
+  email is not the invited email, the card says so and names both
+  ("This invitation is for `alice@example.com`; you are signed in as
+  `bob@example.com`"), and its primary action is "Sign in as
+  `alice@example.com`", which signs out and returns to this invitation with
+  its token. When the server refuses an acceptance because of the account,
+  the card shows this state, not a generic error.
+- **AUTH-47** Already accepted (`status` `accepted`): a message saying the
+  invitation has been used, with a "Sign in" link; no Accept button.
 
 ### 2.6 Email verification (`Pages/Auth/VerifyEmail`)
 
@@ -217,10 +228,15 @@ Spec: [Platform-Commercial → feature slots](../../../platform/specs/Platform-C
 
 `Platform/Auth/LoginPage`, `SignupPage`, `ResetPasswordPage`,
 `VerifyEmailPage`, `InviteAcceptPage` and `Platform/Onboarding/OnboardingWizard`
-live in the platform repository and follow
-[Platform-Design-Brief.md](../Platform-Design-Brief.md). They are captured
-beside the OSS pages so the reviewer can flag divergence, but findings on
-them go to the platform owner.
+are stories in the platform repository and follow
+[Platform-Design-Brief.md](../Platform-Design-Brief.md). They render the OSS
+routes themselves (`routes/auth/*`, `routes/onboarding`: the same
+`AuthFormPageView`, `VerifyEmailPageView`, `InviteAcceptPageView` and
+`OnboardingPageView` as the `Pages/Auth/*` and `Pages/Onboarding` stories,
+with the platform's view models when the submodule is present), so they are
+a second set of stories of the same pages, not a separate implementation;
+the platform owner is to remove them in favour of the `Pages/*` stories
+(2026-11-26 audit). Until then findings on them go to the platform owner.
 
 - **AUTH-70** The hosted login, signup and reset pages match AUTH-1 to AUTH-3
   (WSIGN-AREQ2 says `LoginPage` "can adopt `SignInShell`"); a reviewer notes

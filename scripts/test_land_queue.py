@@ -85,6 +85,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -221,6 +222,14 @@ def holds():
 import os
 with open(CONTROL / "holds.log", "a") as log:
     log.write(f"start {{time.time():.1f}} {{os.environ.get('AH_LANDING_HOLD_INSTANCE', '-')}} {{holds()}}\n")
+# Whether this gate runs inside a RunQuota jobserver (GateLeaseTests), and a
+# gate that ignores SIGTERM (a lint that does not stop when asked).
+if (CONTROL / "ignore-term").exists():
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    (CONTROL / "gate.pid").write_text(str(os.getpid()))
+with open(CONTROL / "jobserver.log", "a") as log:
+    log.write(f"{{time.time():.3f}} {{'fifo' if os.environ.get('RUNQUOTA_JOBSERVER_FIFO') else '-'}}\n")
 delay = CONTROL / "sleep"
 if delay.exists():
     until = time.time() + float(delay.read_text())
@@ -486,8 +495,12 @@ class QueueTests(Harness, unittest.TestCase):
                 f"if os.path.exists({str(self.control / down)!r}): sys.exit({down!r} + ': Permission denied (publickey).')\n"
                 f"open({str(self.control / log)!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))\n"
                 f"stuck = {str(self.control / (log + '-stuck'))!r}\n"
-                "if os.path.exists(stuck) and sys.argv[2] in open(stuck).read().split(): sys.exit("
-                "'fleet-campaign send: the note is still in the composer on ' + sys.argv[2] + "
+                "if os.path.exists(stuck) and sys.argv[2] in open(stuck).read().split():\n"
+                # The note stays in the composer, where the pane shows it.
+                f"    open({str(self.control / 'screen')!r}, 'w').write("
+                "'● Done.\\n' + chr(9472) * 40 + '\\n❯ ' + sys.argv[3] + '\\n' + chr(9472) * 40 + "
+                "'\\n  ⏵⏵ bypass permissions on\\n')\n"
+                "    sys.exit('fleet-campaign send: the note is still in the composer on ' + sys.argv[2] + "
                 "' after Enter, C-m and Enter; not delivered')",
                 "{host}",
                 "{window}",
@@ -497,14 +510,41 @@ class QueueTests(Harness, unittest.TestCase):
         fallback = fleet_send("tmux.jsonl", "tmux-down")
         remote = fleet_send("fleet.jsonl", "fleet-down")
         # fleet-campaign status: recorded, and prints control/screen (the
-        # tail of the session's pane) when it exists.
+        # session's pane) when it exists, as fleet-campaign does: without
+        # blank lines and rules, its last eight lines.
         check = [
             sys.executable,
             "-c",
             "import json, os, sys\n"
             f"open({str(self.control / 'check.jsonl')!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))\n"
             f"p = {str(self.control / 'screen')!r}\n"
-            "print(open(p).read() if os.path.exists(p) else '')",
+            "lines = open(p).read().splitlines() if os.path.exists(p) else []\n"
+            "print(chr(10).join([l for l in lines if l.strip() and not l.startswith(('─', '▔'))][-8:]))",
+            "{host}",
+            "{window}",
+        ]
+        # fleet-campaign send --keys Enter, pressed on a pane whose notice
+        # stayed in its composer: recorded. control/submit-works holds the
+        # number of the press that submits it: that press moves the
+        # composer's text up into the transcript and leaves the composer
+        # empty; control/submit-works-scrolls makes it leave only an empty composer
+        # under a busy turn, the notice scrolled out of the pane's last
+        # lines. Without either the pane never submits.
+        submit = [
+            sys.executable,
+            "-c",
+            "import json, os, sys\n"
+            f"log = {str(self.control / 'submit.jsonl')!r}\n"
+            "presses = len(open(log).read().splitlines()) + 1 if os.path.exists(log) else 1\n"
+            "open(log, 'a').write(json.dumps(sys.argv[1:]) + chr(10))\n"
+            f"works, screen = {str(self.control / 'submit-works')!r}, {str(self.control / 'screen')!r}\n"
+            "if os.path.exists(works) and presses >= int(open(works).read()) and os.path.exists(screen):\n"
+            "    rule = chr(9472) * 40\n"
+            "    text = open(screen).read().replace('❯', '>')\n"
+            "    if os.path.exists(works + '-scrolls'):\n"
+            "        text = '● Bash(cargo test)\\n  ⎿  running 12 tests\\n  test a ... ok\\n'\n"
+            "    open(screen, 'w').write(text + rule + '\\n❯ \\n' + rule + '\\n')\n"
+            "print('sent keys (Enter) to %1')",
             "{host}",
             "{window}",
         ]
@@ -521,6 +561,9 @@ class QueueTests(Harness, unittest.TestCase):
             remote_notify=remote,
             notify_check=check,
             notify_check_delay=0,
+            notify_submit=submit,
+            notify_submit_tries=3,
+            notify_submit_wait=0,
             # Generous: on a host at load ~40 a fake's Python start alone has
             # taken over 10 s, which read as a hub timeout (2026-11-25).
             notify_timeout=30,
@@ -573,6 +616,12 @@ class QueueTests(Harness, unittest.TestCase):
         """The composer checks the queue ran after a delivery through ah: [host, window]."""
 
         path = self.control / "check.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def submit_calls(self) -> list[list[str]]:
+        """The Enters the queue pressed on a pane whose notice stayed in its composer: [host, window]."""
+
+        path = self.control / "submit.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def store_remote(self) -> Path:
@@ -908,6 +957,193 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertTrue(any("still in the composer" in line for line in logged), logged)
         self.assertEqual(self.landed_snapshots(self.base), [sha])
 
+    def test_a_notice_left_in_the_composer_is_submitted_and_counted_delivered(self) -> None:
+        """inference-node@voice-mgr and mobile-pwa@voice-mgr on bare-003 (2026-12-04): fleet-campaign
+        reported the notice stuck, and it sat typed in the composer for hours. The queue presses Enter
+        on that pane and reads it back; once the transcript has the notice, it was delivered."""
+
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        (self.control / "submit-works").write_text("1")
+        sha = self.push(repo, ("one.rs", "x\n"))
+        q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
+        self.assertTrue(q.step())
+        self.assertEqual(self.submit_calls(), [["host-one", "one@mgr"]], "one Enter, on the session's own pane")
+        self.assertEqual(self.check_calls(), [["host-one", "one@mgr"]] * 2, "the pane is read before and after")
+        self.assertEqual([w for _, w, _ in self.fleet_calls()], ["one@mgr"], "the manager is not told")
+        self.assertEqual(self.ah_calls(), [], "nor is the notice sent again")
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 0)
+        self.assertEqual(q.metrics["landing_notify_stuck_submitted_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
+        self.assertEqual(q.metrics["landing_notify_manager_copies_total"], 0)
+        self.assertEqual(len([line for line in logged if "press 1/3" in line]), 1, logged)
+        self.assertTrue(any("submitted after 1 Enter" in line and "transcript shows it" in line for line in logged),
+                        logged)
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_a_stuck_notice_is_pressed_again_until_its_pane_submits_it(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        (self.control / "submit-works").write_text("2")
+        self.push(repo, ("one.rs", "x\n"))
+        q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
+        self.assertTrue(q.step())
+        self.assertEqual(len(self.submit_calls()), 2)
+        self.assertEqual(q.metrics["landing_notify_stuck_submitted_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 0)
+        self.assertEqual([w for _, w, _ in self.fleet_calls()], ["one@mgr"], "the manager is not told")
+        self.assertTrue(any("press 2/3" in line for line in logged), logged)
+        self.assertFalse(any("press 3/3" in line for line in logged), "no press once it left the composer")
+        self.assertTrue(any("submitted after 2 Enter" in line for line in logged), logged)
+
+    def test_a_pane_that_never_submits_ends_stuck_and_its_manager_is_told(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        self.push(repo, ("one.rs", "x\n"))
+        q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
+        self.assertTrue(q.step())
+        self.assertEqual(self.submit_calls(), [["host-one", "one@mgr"]] * 3, "every try, then no more")
+        self.assertEqual(len(self.check_calls()), 4, "the pane is read before each press and after the last")
+        copies = [text for host, window, text in self.fleet_calls() if (host, window) == ("host-boss", "boss")]
+        self.assertEqual(len(copies), 1, self.fleet_calls())
+        self.assertIn("composer", copies[0])
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_stuck_submitted_total"], 0)
+        self.assertEqual(q.metrics["landing_notify_manager_copies_total"], 1)
+        for n in (1, 2, 3):
+            self.assertTrue(any(f"press {n}/3" in line for line in logged), (n, logged))
+        submit_index = max(i for i, line in enumerate(logged) if "still in the composer of host-one" in line
+                           and "after 3 Enter" in line)
+        failure_index = next(i for i, line in enumerate(logged) if line.startswith("could not notify host-one:one@mgr"))
+        self.assertLess(submit_index, failure_index, "the manager copy comes only after the last press")
+
+    def test_a_notice_scrolled_out_of_view_by_its_turn_counts_submitted_and_is_not_pressed_again(self) -> None:
+        """The pane shows only its last lines: a turn the notice started can push it out of them."""
+
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        (self.control / "submit-works").write_text("1")
+        (self.control / "submit-works-scrolls").write_text("")
+        self.push(repo, ("one.rs", "x\n"))
+        q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
+        self.assertTrue(q.step())
+        self.assertEqual(len(self.submit_calls()), 1, "an Enter into the running turn would act on it")
+        self.assertEqual(q.metrics["landing_notify_stuck_submitted_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 0)
+        self.assertEqual([w for _, w, _ in self.fleet_calls()], ["one@mgr"], "the manager is not told")
+        self.assertTrue(any("not in the lines the pane shows" in line for line in logged), logged)
+
+    def test_no_enter_is_pressed_on_a_pane_that_no_longer_holds_the_notice(self) -> None:
+        """A menu or another draft in its place would take the Enter."""
+
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet-down").write_text("")
+        sha = self.push(repo, ("one.rs", "x\n"))
+        rule = "─" * 40
+        (self.control / "screen").write_text(
+            f"● Done.\n{rule}\n❯ landing queue: one @ {sha[:12]} landed on agents in\n{rule}\n")
+        menu = self.control / "menu"
+        menu.write_text("Which one?\n❯ 1. Option A\n  2. Option B\nEnter to select · Esc to cancel\n")
+        # The composer check after ah finds the notice; every later read
+        # finds a menu in its place.
+        check = [
+            sys.executable,
+            "-c",
+            "import os, sys\n"
+            f"n = {str(self.control / 'reads')!r}\n"
+            "count = int(open(n).read()) + 1 if os.path.exists(n) else 1\n"
+            "open(n, 'w').write(str(count))\n"
+            f"print(open({str(self.control / 'screen')!r} if count == 1 else {str(menu)!r}).read())",
+            "{host}",
+            "{window}",
+        ]
+        q = self.make_queue(notify_check=check)
+        self.assertTrue(q.step())
+        self.assertGreaterEqual(int((self.control / "reads").read_text()), 2, "the pane was read again")
+        self.assertEqual(self.submit_calls(), [], "never pressed: the second read found no notice to submit")
+        self.assertEqual(q.metrics["landing_notify_stuck_submitted_total"], 0, "a menu over it is no proof")
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+        self.assertEqual(len(self.sent("host-boss:boss")), 1, "so its manager is told")
+
+    def test_no_enter_is_pressed_on_a_paste_in_the_composer(self) -> None:
+        """Notices are one line: a paste placeholder there is someone else's draft, which Enter would submit."""
+
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test")
+        (self.control / "fleet-down").write_text("")
+        (self.control / "submit-works").write_text("1")
+        self.push(repo, ("one.rs", "x\n"))
+        rule = "─" * 40
+        (self.control / "screen").write_text(f"● Done.\n{rule}\n❯ [Pasted text #1 +12 lines]\n{rule}\n")
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        self.assertEqual(self.submit_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+
+    def test_no_enter_is_pressed_with_zero_tries(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        (self.control / "submit-works").write_text("1")
+        self.push(repo, ("one.rs", "x\n"))
+        q = self.make_queue(notify_submit_tries=0)
+        self.assertTrue(q.step())
+        self.assertEqual(self.submit_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+
+    def test_a_pane_whose_screen_cannot_be_read_is_not_pressed(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        (self.control / "submit-works").write_text("1")
+        self.push(repo, ("one.rs", "x\n"))
+        q = self.make_queue(notify_check=[sys.executable, "-c", "import sys; sys.exit('no such window')",
+                                          "{host}", "{window}"])
+        self.assertTrue(q.step())
+        self.assertEqual(self.submit_calls(), [], "no Enter is pressed blind")
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_manager_copies_total"], 1)
+
+    def test_no_enter_is_pressed_without_a_submit_template(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
+        self.push(repo, ("one.rs", "x\n"))
+        q = self.make_queue(notify_submit=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.submit_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_manager_copies_total"], 1)
+
+    def test_a_notice_the_hub_left_in_the_composer_is_submitted_too(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "fleet-down").write_text("")
+        (self.control / "submit-works").write_text("1")
+        sha = self.push(repo, ("one.rs", "x\n"))
+        landing_line = f"landing queue: one @ {sha[:12]} landed on agents in"
+        rule = "─" * 40
+        (self.control / "screen").write_text(f"● Done.\n{rule}\n❯ {landing_line} 0123456789ab.\n{rule}\n")
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        self.assertEqual(self.submit_calls(), [["host-one", "one@mgr"]])
+        self.assertEqual(q.metrics["landing_notify_stuck_total"], 0)
+        self.assertEqual(q.metrics["landing_notify_stuck_submitted_total"], 1)
+        self.assertEqual(self.sent("host-boss:boss"), [], "the manager is not told")
+
     def test_a_notice_the_hub_typed_and_did_not_submit_is_found_in_the_composer(self) -> None:
         repo = self.session("one", register=False)
         lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
@@ -925,6 +1161,7 @@ class QueueTests(Harness, unittest.TestCase):
         q = self.make_queue()
         self.assertTrue(q.step())
         self.assertEqual(len(self.ah_calls("host-one:one@mgr")), 1)
+        self.assertEqual(len(self.submit_calls()), 3, "Enter is pressed before the manager is told")
         self.assertEqual(q.metrics["landing_notify_stuck_total"], 1)
         [copy] = self.sent("host-boss:boss")
         self.assertIn("composer", copy)
@@ -942,6 +1179,22 @@ class QueueTests(Harness, unittest.TestCase):
         for name, (screen, holds) in cases.items():
             with self.subTest(name):
                 self.assertEqual(lq.composer_holds(screen, sent), holds, screen)
+
+    def test_the_transcript_shows_a_notice_only_above_an_empty_composer(self) -> None:
+        sent = "landing queue: feat @ 0123456789ab landed on agents in 0123456789ab. Its merge: 0123456789ab."
+        rule = "─" * 40
+        cases = {
+            "submitted": (f"> {sent[:50]}\n  {sent[50:]}\n● Merged.\n{rule}\n❯ \n{rule}\n", True),
+            "still in the composer": (f"● Done.\n{rule}\n❯ {sent}\n{rule}\n", False),
+            "in both": (f"> {sent}\n{rule}\n❯ {sent}\n{rule}\n", False),
+            "neither": (f"● Done.\n{rule}\n❯ \n{rule}\n", False),
+            "a turn running, the notice above": (
+                f"❯ {sent}\n· Working… (3s · esc to interrupt)\n{rule}\n❯ \n{rule}\n", True),
+            "nothing": ("", False),
+        }
+        for name, (screen, shown) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(lq.transcript_shows(screen, sent), shown, screen)
 
     def test_a_session_on_the_queue_s_host_is_told_through_its_window_before_its_daemon(self) -> None:
         repo = self.session("local", register=False)
@@ -1022,6 +1275,10 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(configs[0].remote_notify, "off by default: the queue has no SSH key (decision 7)")
         self.assertEqual(configs[1].remote_notify, ["fleet-campaign", "send", "{host}", "{window}", "{message}"])
         self.assertEqual(configs[0].notify_check, ["fleet-campaign", "status", "{host}", "{window}"])
+        self.assertEqual(configs[0].notify_submit,
+                         ["fleet-campaign", "send", "{host}", "{window}", "--keys", "--force", "Enter"])
+        self.assertGreater(configs[0].notify_submit_tries, 1)
+        self.assertGreater(configs[0].notify_submit_wait, 0, "the pane needs a moment to show the submitted note")
         self.assertGreater(configs[0].notify_check_delay, 0, "the hub types asynchronously: look after it has")
 
     def test_a_notice_that_hangs_times_out_and_is_counted(self) -> None:
@@ -1484,15 +1741,17 @@ class QueueTests(Harness, unittest.TestCase):
         """One ``run --once`` round through ``main``, as the unit starts the queue; returns its metrics.
 
         Only the options a test fixture needs are passed (no lease, no lock
-        records, no notices, its own state and metrics paths); the hold is
-        left to the command line's defaults and ``flags``.
+        records, no notices, no RunQuota lease for the gate (it would ask the
+        host's own daemon; GateLeaseTests use a private one), its own state
+        and metrics paths); the hold is left to the command line's defaults
+        and ``flags``.
         """
 
         checkout, store = self.gated_checkout("cli")
         metrics = self.tmp / "cli.prom"
         argv = [
             "run", "--checkout", str(checkout), "--store", str(store), "--once",
-            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "", "--remote-notify", "",
+            "--no-lease", "--no-lock-records", "--no-gate-lease", "--ah", "", "--notify", "", "--remote-notify", "",
             "--state-dir", str(self.tmp / "cli-state"), "--metrics", str(metrics), *flags,
         ]
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1799,6 +2058,99 @@ class QueueTests(Harness, unittest.TestCase):
         q.step()
         self.assertEqual(self.bounce("feat", sha)["reason"], lq.R3)
         self.assertEqual(self.agents(), self.base)
+
+    # -- migration order (issue 2026-11-30, back-dated migration) -----------
+
+    MIGRATIONS = ("db/migrations", "db/migrations/postgres")
+
+    def land_on_agents(self, files: dict[str, str | None], message: str) -> str:
+        """Commits ``files`` straight onto ``agents``, as an earlier landing would have."""
+
+        repo = self.clone(self.origin, f"direct-{len(list(self.tmp.glob('direct-*')))}")
+        self.write_commit(repo, files, message)
+        self.run_git(repo, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/agents")
+        return self.agents()
+
+    @classmethod
+    def migration(cls, version: str, name: str) -> dict[str, str]:
+        """One migration in both directories: up and down, SQLite and postgres."""
+
+        return {f"{d}/{version}_{name}.{kind}.sql": f"-- {name} {kind}\n" for d in cls.MIGRATIONS for kind in ("up", "down")}
+
+    def test_a_migration_dated_before_one_agents_already_has_bounces(self) -> None:
+        # The 2026-11-30 case: the branch wrote its migration on 11-28, when
+        # it was the newest; meanwhile agents landed one dated 11-29.
+        self.land_on_agents(self.migration("20261127000300", "older"), "an older migration")
+        s = self.session("m9g")
+        base = self.land_on_agents(self.migration("20261129000100", "session_responsibilities"), "the 11-29 migration")
+        sha = self.push(s, *self.migration("20261128000300", "task_request_extensions_key").items())
+        q = self.make_queue(migration_dirs=self.MIGRATIONS)
+        q.step()
+        record = self.bounce("m9g", sha)
+        self.assertIsNotNone(record, "a back-dated migration must not land")
+        self.assertEqual(record["reason"], lq.MIGRATION_ORDER)
+        self.assertEqual(self.agents(), base, "nothing landed, and nothing was gated")
+        self.assertIn("20261128000300", record["detail"])
+        self.assertIn("rename the migration to a version after 20261129000100", record["detail"])
+        for d in self.MIGRATIONS:
+            self.assertIn(d, record["detail"], "each directory the version is back-dated in is named")
+        # The owner reads what to do in the one line itself, not only in the file it names.
+        [call] = [c for c in self.fleet_calls() if c[1] == "m9g@mgr"]
+        self.assertIn("rename the migration to a version after 20261129000100", call[2])
+        self.assertNotIn("\n", call[2])
+
+    def test_a_migration_with_the_same_version_as_the_newest_bounces(self) -> None:
+        s = self.session("same")
+        self.land_on_agents(self.migration("20261129000100", "first"), "landed first")
+        sha = self.push(s, *self.migration("20261129000100", "second").items())
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        record = self.bounce("same", sha)
+        self.assertEqual(record["reason"], lq.MIGRATION_ORDER, "not greater is back-dated too")
+        self.assertIn("a version after 20261129000100", record["detail"])
+
+    def test_a_migration_after_the_newest_lands(self) -> None:
+        s = self.session("fwd")
+        self.land_on_agents({**self.migration("20261129000100", "first"), f"{self.MIGRATIONS[0]}/README.md": "notes\n"}, "landed first")
+        sha = self.push(s, *self.migration("20261130000100", "next").items(), (f"{self.MIGRATIONS[0]}/notes.txt", "x\n"))
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        self.assertIsNone(self.bounce("fwd", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_migrations_already_on_agents_and_edited_ones_are_not_new(self) -> None:
+        # A branch that merged agents back carries its migrations, and may
+        # edit one's comments (allowed by Database-Migrations.md rule 1):
+        # neither adds a migration.
+        old = self.migration("20261120000100", "old")
+        self.land_on_agents({**old, **self.migration("20261129000100", "newest")}, "migrations on agents")
+        s = self.session("edit")
+        path = next(iter(old))
+        sha = self.push(s, (path, "-- reworded comment\n"))
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        self.assertIsNone(self.bounce("edit", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_the_first_migration_of_a_directory_lands(self) -> None:
+        sha = self.push(self.session("first"), *self.migration("20260101000100", "genesis").items())
+        self.make_queue(migration_dirs=self.MIGRATIONS).step()
+        self.assertIsNone(self.bounce("first", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_an_instance_without_migration_dirs_does_not_check(self) -> None:
+        s = self.session("other")
+        self.land_on_agents(self.migration("20261129000100", "first"), "landed first")
+        sha = self.push(s, *self.migration("20261128000300", "back").items())
+        self.make_queue().step()  # Config's default: no directories
+        self.assertIsNone(self.bounce("other", sha))
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_only_agent_harbor_checks_its_migration_directories_by_default(self) -> None:
+        self.assertEqual(lq.migration_dirs_for("agent-harbor", None), lq.AGENT_HARBOR_MIGRATION_DIRS)
+        self.assertEqual(lq.AGENT_HARBOR_MIGRATION_DIRS, ("crates/ah-local-db/migrations", "crates/ah-local-db/migrations/postgres"))
+        self.assertEqual(lq.migration_dirs_for("codetracer", None), ())
+        self.assertEqual(lq.migration_dirs_for("codetracer", ["db/m"]), ("db/m",))
+        self.assertEqual(lq.migration_dirs_for("agent-harbor", [""]), (), "--migration-dir '' turns the check off")
+        for d in lq.AGENT_HARBOR_MIGRATION_DIRS:
+            self.assertTrue((ROOT / d).is_dir(), f"{d} is where agent-harbor's migrations are")
 
     def test_an_unpublished_submodule_pin_bounces(self) -> None:
         sub = self.tmp / "sub.git"
@@ -2374,6 +2726,66 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.bounce("slow", sha)["reason"], lq.GATE_TIMEOUT)
         self.assertEqual(self.agents(), self.base)
 
+    def _stop_mid_gate(self, q: lq.Queue) -> threading.Thread:
+        """Stops ``q`` the way systemd stops its unit, once a gate is running.
+
+        KillMode=control-group sends SIGTERM to every process of the unit at
+        once: the gate's hooks and the queue alike. The gate's group gets it
+        here first and the queue a moment later, the order that bounced
+        hub-perf-fanout-h@98f2ff5b2790 as red after an out-of-memory kill
+        stopped the unit (2026-12-06 22:40).
+        """
+
+        def stop() -> None:
+            deadline = time.monotonic() + 60
+            while q.gate_process is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            os.killpg(q.gate_process.pid, signal.SIGTERM)
+            time.sleep(0.2)
+            q.request_stop()
+
+        thread = threading.Thread(target=stop, daemon=True)
+        thread.start()
+        return thread
+
+    @staticmethod
+    def restarted(q: lq.Queue) -> lq.Queue:
+        """The queue systemd starts again: same configuration, state read from disk."""
+
+        fresh = lq.Queue(q.c)
+        fresh.log = q.log
+        return fresh
+
+    def test_a_gate_ended_by_the_queue_s_own_stop_is_not_red(self) -> None:
+        (self.control / "sleep").write_text("5")
+        sha = self.push(self.session("cut"), ("cut.rs", "x\n"))
+        q = self.make_queue()
+        self._stop_mid_gate(q)  # it runs beside the step
+        q.step()
+        self.assertIsNone(self.bounce("cut", sha), "a stop is not the candidate's verdict")
+        self.assertEqual(q.state["timeouts"].get(sha), 1, "it counts as a gate that did not finish")
+        self.assertEqual(self.agents(), self.base)
+        # Vacuity guard: the same gate, not stopped, lands (the sleep alone is no failure).
+        (self.control / "sleep").unlink()
+        again = self.restarted(q)
+        again.step()
+        self.assertIsNone(self.bounce("cut", sha))
+        self.assertNotEqual(self.agents(), self.base, "the restarted queue gated the snapshot again and landed it")
+
+    def test_a_snapshot_whose_gate_two_stops_end_bounces_as_not_finishing(self) -> None:
+        # A gate that fills the unit's memory is killed with the unit on every
+        # restart; Restart=always must not re-gate it forever.
+        (self.control / "sleep").write_text("5")
+        sha = self.push(self.session("cut"), ("cut.rs", "x\n"))
+        q = self.make_queue()
+        for _ in range(2):
+            self._stop_mid_gate(q)
+            q.step()
+            q = self.restarted(q)
+        self.assertEqual(self.bounce("cut", sha)["reason"], lq.GATE_TIMEOUT)
+        self.assertEqual(self.agents(), self.base)
+
     # -- never stuck (§4) -----------------------------------------------------
 
     def test_a_restart_records_a_batch_that_landed_and_abandons_one_that_did_not(self) -> None:
@@ -2530,6 +2942,189 @@ class QueueTests(Harness, unittest.TestCase):
         unrelated.write_text("draft\n", encoding="utf-8")
         self.manager_store.refresh()
         self.assertEqual(unrelated.read_text(encoding="utf-8"), "draft\n")
+
+
+def _runquota_tools() -> tuple[str, str] | None:
+    """The ``runquota`` client and ``runquotad`` daemon on PATH, if both are there."""
+
+    client, daemon = shutil.which("runquota"), shutil.which("runquotad")
+    return (client, daemon) if client and daemon else None
+
+
+@unittest.skipUnless(_runquota_tools(), "needs runquota and runquotad on PATH (the gate's lease is tested against the real ones)")
+class GateLeaseTests(Harness, unittest.TestCase):
+    """The gate's push under a RunQuota lease (§3.3, "The gate's lease").
+
+    Real ``runquota`` and ``runquotad``: a private daemon with a 4 GiB memory
+    budget stands in for the gate host's. It is private (its own socket,
+    ``RUNQUOTA_ENDPOINT_SCOPE=private``) so the test never touches the host's
+    daemon or its budget. The gate itself is QueueTests' recording stand-in,
+    for the reason the module docstring gives; it also records whether it ran
+    inside the bridge's jobserver.
+    """
+
+    setUp = QueueTests.setUp
+    gated_checkout = QueueTests.gated_checkout
+    make_queue = QueueTests.make_queue
+    gate_log = QueueTests.gate_log
+
+    def start_daemon(self, memory_gib: int = 4) -> dict[str, str]:
+        """A private runquotad; the environment that points the queue's push at it."""
+
+        client, daemon = _runquota_tools()
+        # A Unix socket path has a 108-byte limit, so not under self.tmp.
+        rundir = Path(tempfile.mkdtemp(prefix="rqlq-", dir="/tmp"))
+        rundir.chmod(0o700)
+        self.addCleanup(shutil.rmtree, rundir, ignore_errors=True)
+        env = {**os.environ, "RUNQUOTA_SOCKET": str(rundir / "rq.sock"), "RUNQUOTA_ENDPOINT_SCOPE": "private"}
+        proc = subprocess.Popen(
+            [daemon, "--socket", env["RUNQUOTA_SOCKET"], "--cpu-milli", "8000",
+             "--memory-bytes", str(memory_gib * 1024**3), "--estimate-db", str(rundir / "est.db"),
+             "--observation-db", str(rundir / "obs.db"), "--no-write-stats", "--log-file", str(rundir / "d.log")],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=30)))
+        deadline = time.monotonic() + 30
+        while subprocess.run([client, "status"], env=env, capture_output=True).returncode != 0:
+            self.assertIsNone(proc.poll(), f"runquotad exited: {(rundir / 'd.log').read_text() if (rundir / 'd.log').exists() else ''}")
+            self.assertLess(time.monotonic(), deadline, "runquotad did not answer within 30 s")
+            time.sleep(0.2)
+        return env
+
+    def hold_memory(self, env: dict[str, str], gib: int, seconds: float) -> float:
+        """Holds ``gib`` of the budget for ``seconds`` from now; returns when it ends (wall clock)."""
+
+        client, _ = _runquota_tools()
+        started = self.tmp / "holder-started"
+        holder = subprocess.Popen(
+            [client, "acquire", "--cpu", "1000", "--mem", f"{gib}GiB", "--",
+             "sh", "-c", f'touch "$0"; sleep {seconds}', str(started)],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: holder.poll() is None and (holder.kill(), holder.wait()))
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            self.assertIsNone(holder.poll(), "the holder's lease was not granted")
+            self.assertLess(time.monotonic(), deadline, "the holder's lease was not granted within 30 s")
+            time.sleep(0.05)
+        return time.time() + seconds
+
+    def lease(self, memory: str = "2GiB") -> list[str]:
+        client, _ = _runquota_tools()
+        prefix = lq.gate_lease_prefix(client, memory=memory, width="1:2")
+        self.assertIsNotNone(prefix, "the runquota on PATH has no jobserver verb")
+        return prefix
+
+    def jobserver_log(self) -> list[tuple[float, str]]:
+        path = self.control / "jobserver.log"
+        return [(float(t), s) for t, s in (line.split() for line in path.read_text().splitlines())] if path.exists() else []
+
+    def test_a_gate_waits_for_room_and_its_timeout_starts_at_the_grant(self) -> None:
+        env = self.start_daemon(memory_gib=4)
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        # 3 of the 4 GiB are taken for 6 s, so a gate asking for 2 GiB must
+        # wait. Its timeout (3 s) is shorter than the wait: counted from the
+        # launch, the gate would time out before it started.
+        freed = self.hold_memory(env, 3, 6)
+        (self.control / "sleep").write_text("1")
+        q = self.make_queue(gate_lease=self.lease("2GiB"), env=env, gate_timeout=3)
+        held_at: list[float] = []
+        take_hold = q.take_hold
+        q.take_hold = lambda base: (held_at.append(time.time()), take_hold(base))[1]  # a spy: the real hold is taken
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "the batch landed after its gate waited")
+        [(gate_started, inside)] = self.jobserver_log()
+        self.assertEqual(inside, "fifo", "the gate ran inside the bridge's jobserver")
+        self.assertGreaterEqual(gate_started, freed - 0.5, "the gate started only once the memory was free")
+        self.assertGreaterEqual(q.metrics["landing_gate_lease_wait_seconds"], 3)
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 0)
+        holds = (self.control / "holds.log").read_text().splitlines()
+        self.assertTrue(holds[0].split()[3:], "the hold was in place when the gate ran")
+        self.assertEqual(len(held_at), 1)
+        self.assertGreaterEqual(held_at[0], freed - 0.5, "no hold while the gate waited for its lease")
+        self.assertLessEqual(held_at[0], gate_started, "the hold came before the gate's hooks")
+
+    def test_a_gate_whose_bridge_dies_leaves_nothing_running(self) -> None:
+        # The bridge gives the push a process group of its own and ends it
+        # when it exits normally. A bridge killed outright cannot: its push
+        # would go on unleased and unheld, and could land the batch behind
+        # the queue's back. The queue ends that group itself.
+        env = self.start_daemon(memory_gib=4)
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        (self.control / "sleep").write_text("120")
+        (self.control / "ignore-term").write_text("")
+        pid_file = self.control / "gate.pid"
+
+        def kill_the_bridge() -> None:
+            deadline = time.monotonic() + 60
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            pid = int(pid_file.read_text())
+            while pid > 1:  # up from the hook: git, then the bridge
+                pid = int(re.search(r"^PPid:\s+(\d+)", Path(f"/proc/{pid}/status").read_text(), re.M).group(1))
+                if b"jobserver" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                    os.kill(pid, signal.SIGKILL)
+                    return
+
+        killer = threading.Thread(target=kill_the_bridge)
+        killer.start()
+        q = self.make_queue(gate_lease=self.lease("2GiB"), env=env)
+        q.step()
+        killer.join()
+        gate = Path(f"/proc/{int(pid_file.read_text())}/status")
+        self.assertFalse(gate.exists() and "zombie" not in gate.read_text(), "the push's hook survived its bridge")
+        self.assertNotEqual(self.landed_snapshots(self.base), [sha], "nothing landed behind the queue's back")
+
+    def test_a_bridge_failure_of_its_own_is_the_queue_s_error_not_a_red(self) -> None:
+        # The lease is granted, but the bridge cannot make its jobserver's
+        # directory (TMPDIR names none), so it exits 1 without starting the
+        # push, and without the daemon's "no lease" answer.
+        env = {**self.start_daemon(memory_gib=4), "TMPDIR": str(self.tmp / "no-such-dir")}
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease(), env=env)
+        q.step()
+        self.assertEqual(self.agents(), self.base, "nothing lands")
+        self.assertIsNone(self.bounce("feat", sha), "the batch is not blamed")
+        self.assertEqual(self.jobserver_log(), [], "the push never ran, not even unleased")
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 0)
+        self.assertIn("RunQuota bridge failed", q.state["queue_error"]["detail"])
+
+    def test_flags_the_bridge_rejects_fail_at_startup(self) -> None:
+        client, _ = _runquota_tools()
+        with self.assertRaises(lq.LandQueueError):
+            lq.gate_lease_prefix(client, memory="14GB")
+        with self.assertRaises(lq.LandQueueError):
+            lq.gate_lease_prefix(client, width="8:1")
+
+    def test_a_request_the_host_cannot_grant_is_gated_without_a_lease(self) -> None:
+        env = self.start_daemon(memory_gib=4)
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease("6GiB"), env=env)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "a refused lease does not bounce the batch")
+        self.assertIsNone(self.bounce("feat", sha))
+        self.assertEqual(self.jobserver_log()[0][1], "-", "the second run is the push alone")
+        self.assertEqual(q.metrics["landing_gate_lease_refused_total"], 1)
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 1)
+
+    def test_with_no_daemon_the_gate_runs_and_is_counted_unleased(self) -> None:
+        rundir = Path(tempfile.mkdtemp(prefix="rqlq-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, rundir, ignore_errors=True)
+        env = {**os.environ, "RUNQUOTA_SOCKET": str(rundir / "absent.sock"), "RUNQUOTA_ENDPOINT_SCOPE": "private"}
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease(), env=env)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(self.jobserver_log()[0][1], "-")
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 1)
+        self.assertEqual(q.metrics["landing_gate_lease_refused_total"], 0)
+
+    def test_the_probe_refuses_a_runquota_without_the_verb(self) -> None:
+        old = self.tmp / "runquota-old"
+        old.write_text("#!/bin/sh\necho 'usage: runquota COMMAND'\nexit 0\n")
+        old.chmod(0o755)
+        self.assertIsNone(lq.gate_lease_prefix(str(old)))
+        self.assertIsNone(lq.gate_lease_prefix(str(self.tmp / "missing")))
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -2868,10 +3463,17 @@ class UnitFileTests(unittest.TestCase):
             "remote_notify": "",
             "notify_check": "fleet-campaign status {host} {window}",
             "notify_check_delay": 10.0,
+            "notify_submit": "fleet-campaign send {host} {window} --keys --force Enter",
+            "notify_submit_tries": 3,
+            "notify_submit_wait": 5.0,
+            "migration_dir": None,
             "alert_session": None,
             "no_lock_records": False,
             "no_lease": False,
             "no_hold": False,
+            "no_gate_lease": False,
+            "gate_lease_memory": "14GiB",
+            "gate_lease_width": "4:8",
             "app_key": None,
         })
 
@@ -2880,13 +3482,16 @@ class UnitFileTests(unittest.TestCase):
         the service at 11.7 GB: no limit, CARGO_BUILD_JOBS=32. A gate at eight
         jobs then peaked at 12-14 GB, and MemoryHigh=10G throttled it until its
         git calls timed out (memory.pressure full ~88%, 2026-11-27 to -29), so
-        the service has a hard limit only."""
+        the service has a hard limit only. At eight jobs the gate's compiles
+        still starved the host (2026-12-04), and its clippy peaked at 17.7 GB,
+        so a 14 GB limit killed it even at four jobs: four jobs, 20 GB."""
 
         unit = read_unit(self.SERVICE)
         self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), [])
         self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["20G"])
         self.assertEqual(unit_setting(unit, "Service", "MemorySwapMax"), ["0"])
-        self.assertIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
+        self.assertIn("CARGO_BUILD_JOBS=4", unit_setting(unit, "Service", "Environment"))
+        self.assertNotIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
 
     def test_the_template_keeps_land_queue_service_s_service_semantics(self) -> None:
         service, template = read_unit(self.SERVICE), read_unit(self.TEMPLATE)
@@ -3038,6 +3643,17 @@ class RealGateTests(Harness, unittest.TestCase):
         self.assertIn("which passed, with", output)
         self.assertIn("the incoming change touches no lint input -> nothing to lint", output)
 
+
+class CertainlyUndeliveredTest(unittest.TestCase):
+    def test_an_origin_busy_refusal_certainly_delivered_nothing(self) -> None:
+        """G1 f4: the session's machine refused the prompt as busy, so the notice is unreachable, not failed."""
+
+        said = ("Error: the prompt was not sent to session s1: origin busy (the machine running it is "
+                "delivering as many relayed prompts as it takes); retry in 5 s")
+        self.assertTrue(lq._certainly_undelivered(said))
+        self.assertTrue(lq._certainly_undelivered('Error: Too Many Requests: {"code":"origin_busy"} (HTTP 429)'))
+        self.assertFalse(lq._certainly_undelivered(
+            "Error: the prompt was not delivered to session s1: delivery_uncertain; delivery state pending"))
 
 if __name__ == "__main__":
     unittest.main()

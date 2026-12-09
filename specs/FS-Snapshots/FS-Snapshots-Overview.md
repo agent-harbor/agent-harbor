@@ -15,7 +15,10 @@ Adaptations vs the legacy plan:
 - AgentHarborFS provides copy-on-write branches and path-preserving views
   on Linux (FUSE), macOS (FSKit) and Windows (WinFsp). On Linux, ZFS and
   Btrfs are also native CoW providers, and path preservation uses mount
-  namespaces and binds. ZFS on macOS is experimental (§ "Providers by
+  namespaces and binds for all three: an AgentHarborFS branch made through
+  the kernel transport is bound over the source path as a ZFS or Btrfs clone
+  is, so a direct launch's agent and the session's workspace tools see it at
+  the repository's own path. ZFS on macOS is experimental (§ "Providers by
   platform").
 
 ## Abstractions
@@ -117,7 +120,7 @@ Decided by Zahary Karadjov on 2026-11-20.
 | ------------------------------------ | ------------------ | -------------------------------------- | ------------------ |
 | ZFS (through the snapshots daemon)   | supported          | experimental, hidden (explicit opt-in) | not available      |
 | Btrfs (through the snapshots daemon) | supported          | not available                          | not available      |
-| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit; FUSE-T fallback)     | supported (WinFsp) |
+| AgentHarborFS, kernel transport      | supported (FUSE)   | supported (FSKit); FUSE experimental   | supported (WinFsp) |
 | AgentHarborFS, interpose mode        | experimental       | experimental                           | experimental       |
 | Git                                  | supported (no CoW) | supported (no CoW)                     | supported (no CoW) |
 
@@ -128,7 +131,11 @@ covers agent workspaces, starting points, and session subsets
 An experimental cell is never picked by `auto` unless this section says so.
 Interpose is used only when named
 (`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
-when FSKit is unavailable.
+when FSKit is unavailable. On macOS, FUSE (FUSE-T or macFUSE) is an
+experimental transport for differential diagnosis and performance
+comparisons only: it is used only when named
+(`--fs-snapshots agentharborfs-fuse`), it is not part of the product for end
+users, and its test coverage may be more limited (operator, 2026-12-07).
 
 Two execution environments change what `auto` selects. Both were approved by
 Zahary Karadjov on 2026-11-21 (G6 v5, D7″ and D10).
@@ -295,6 +302,31 @@ REST executor tells an agent it launches `--continuous-snapshots off` when it
 names a provider only to prepare an overlay (`--continuous-snapshots on|off`
 is a hidden orchestrator override on `ah agent start`).
 
+The decision is recorded on the session's workspace record as
+`continuousSnapshots` (`on` or `off`;
+[CLI/README.md § Session Workspace Recording](../CLI/README.md#session-workspace-recording)).
+A launcher records its own launch's decision, the one it exports as
+`AH_CONTINUOUS_SNAPSHOTS`, only when the record holds none yet; the REST server
+records it for a session it creates from a request, `on` when the request
+names a provider in `snapshot_provider`, and the agent its executor then
+launches (`--continuous-snapshots off`, which only keeps the agent's own hook
+quiet) does not overwrite it. A record with no `continuousSnapshots` key is
+off.
+
+For the REST server's automatic per-event snapshots, `on` is necessary, not
+sufficient: the server takes them only for a session it created itself from a
+request whose record says `on`. A session whose launch recorded its own
+workspace — a direct launch on ZFS, Btrfs or AgentHarborFS, a `--branch`
+launch, an ACP launch in place or in a clone — takes its continuous snapshots
+through its own hook when it opted in, and the server takes none for it.
+Whether the server created a session is a fact of the session, persisted with
+it; a session persisted without it counts as not created by the server. The
+server never infers the decision from the recorded `snapshotProvider`, which
+names the provider that made the workspace
+(`zfs|btrfs|agentharborfs|git|disable`), so a session whose provider was
+selected only to prepare its workspace (an `auto` that picked one) is not
+snapshotted.
+
 What an opted-out launch does, and does not do:
 
 - It installs **no per-tool-call snapshot hook**. The turn-boundary hooks
@@ -355,8 +387,8 @@ Auto detection evaluates all available providers and picks the highest‑scoring
    enabled.
 2. Btrfs subvolume: cow-overlay through subvolume snapshot + bind. Linux
    only.
-3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit, FUSE-T
-   fallback) and Windows (WinFsp). It scores as preferred when its host can
+3. AgentHarborFS: cow-overlay on Linux (FUSE), macOS (FSKit) and Windows
+   (WinFsp). It scores as preferred when its host can
    be brought up for the path, and below Git otherwise. Interpose mode is
    experimental on all three, and on a host and in a VM guest it is
    considered only when named. In a devcontainer it is the provider of the
@@ -393,9 +425,10 @@ The trait intentionally omits loosely‑typed `opts` maps. Common behavior is ca
 Before launching a local agent session, AH writes session workspace information to the local state DB (see State Persistence):
 
 - Selected `provider` (zfs|btrfs|agentharborfs|git|disable) and `workingCopy` mode
-- `workspace_path` (when applicable)
+- `workspace_path` (when applicable): where the agent's processes run — the source path for a working copy bound over it, with the working copy's own path recorded beside it
+- `continuousSnapshots` (`on|off`), the launch's opt-in decision (§"Continuous snapshots are opt-in")
 - `cleanup_token` (for robust teardown)
-- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory
+- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory; for AgentHarborFS, the branch id and the `transport` the branch was made through
 
 This record is created before the agent process starts and updated as snapshots/branches are created (rows in `fs_snapshots`).
 
@@ -571,6 +604,11 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
     The socket is `root:agent-harbor` mode `0660` in a `root`-owned `0750` directory:
     connecting grants root-level snapshot, clone and mount operations on the daemon's
     allowlisted datasets, so only members of the dedicated `agent-harbor` group may.
+  - Every member may use every allowlisted dataset. Scoping each allowlisted dataset
+    to the users and groups that may use it, identified by the socket's peer
+    credentials, is planned in
+    [Privileged-Daemon.md § Per-principal ZFS dataset scoping](../Sandboxing/Privileged-Daemon.md#per-principal-zfs-dataset-scoping)
+    `[status:approved]`; the group stays the gate for connecting.
   - Deliberately not `/run/agent-harbor`, which the enrollment daemon owns.
 - Daemon socket (user-started daemon): `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
   - Or: `$XDG_RUNTIME_DIR/agentharborfsd/ah-fs-snapshots-daemon`
@@ -581,33 +619,64 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 - FUSE mount: `/run/user/{uid}/agentharborfs`
   - Or: `$XDG_RUNTIME_DIR/agentharborfs`
 
-##### How the daemon resolves the FUSE host binary
+##### How the daemon resolves its helper binaries
 
-The `ah-fs-snapshots-daemon` serves an AgentHarborFS FUSE branch by spawning a
-separate `agentharborfs-fuse-host` process. That helper is **part of the
-installed daemon tooling** and the daemon resolves it **deterministically,
-never through the ambient `PATH`** — a packaged/fleet daemon runs with a
-scrubbed `PATH` (zfs, btrfs, coreutils) that never carries the helper, so a
-bare-name lookup could only ever fail. Resolution order (first existing wins):
+The `ah-fs-snapshots-daemon` serves AgentHarborFS by spawning two separate
+helper processes:
 
-1. `$AGENTHARBORFS_FUSE_HOST_BIN` — an explicit override (set but not naming an
-   executable is an error, not a fall-through).
+| Helper                    | Spawned for                                         | Override variable                     |
+| ------------------------- | --------------------------------------------------- | ------------------------------------- |
+| `agentharborfs-fuse-host` | an `agentharborfs-fuse` mount (Linux)               | `$AGENTHARBORFS_FUSE_HOST_BIN`        |
+| `agentharborfs-daemon`    | an `agentharborfs-interpose` session (Linux, macOS) | `$AGENTHARBORFS_INTERPOSE_DAEMON_BIN` |
+
+Both helpers are **part of the installed daemon tooling**, and the daemon
+resolves each of them the same way: **deterministically, never through the
+ambient `PATH`**. A packaged/fleet daemon runs with a scrubbed `PATH` (zfs,
+btrfs, coreutils) that never carries either helper, so a bare-name lookup could
+only ever fail. Resolution order for a helper named `<helper>` (first existing
+executable wins):
+
+1. The helper's override variable (table above) — an explicit path. Set but not
+   naming an executable file is an error, not a fall-through.
 2. Beside the running daemon — the directory of its own `current_exe()`. On
    Linux `current_exe()` resolves `/proc/self/exe` to the real binary, so this
    is the daemon's build/install directory whether it was reached through a
-   bundle symlink or not. A dev build places `ah-fs-snapshots-daemon` and
-   `agentharborfs-fuse-host` side by side in the same cargo target directory,
-   and **the packaged daemon MUST ship `agentharborfs-fuse-host` in the same
-   directory as `ah-fs-snapshots-daemon`** (the fleet-server / Nix bundle
-   installs it into the daemon derivation's own `bin/`).
-3. A sibling `../libexec/agentharborfs-fuse-host` (and
-   `../libexec/agent-harbor/agentharborfs-fuse-host`) — the documented install
-   layout the activation-store upgrade tests assume.
+   bundle symlink or not. A dev build places `ah-fs-snapshots-daemon` and both
+   helpers side by side in the same cargo target directory.
+3. A sibling `../libexec/<helper>` (and `../libexec/agent-harbor/<helper>`) —
+   the documented install layout the activation-store upgrade tests assume.
+4. When the daemon is itself a cargo test binary (its directory is `deps/`),
+   the profile directory one level up, where cargo drops the stable copy of a
+   sibling binary.
 
-When the helper cannot be resolved for an explicitly requested
-`agentharborfs-fuse` mount, the daemon fails the mount **immediately** with that
-cause, rather than letting the host-restart backoff loop swallow the error until
-the 15 s mount-readiness wait fires with a blind "mount did not become ready".
+**Packaging rule.** The packaged daemon MUST ship every helper it spawns on
+that platform **in the same directory as `ah-fs-snapshots-daemon`**: on Linux
+the Nix derivation installs both `agentharborfs-fuse-host` and
+`agentharborfs-daemon` into the daemon derivation's own `bin/`, so they are
+true siblings in every bundle that carries the daemon (a symlink next to the
+daemon in a bundle is not enough, because `current_exe()` names the real
+binary).
+
+**Fail fast.** The daemon resolves the helper **up front**, when the mount
+request arrives and before it provisions any runtime state. When the helper
+cannot be resolved, the request fails **immediately** with an error naming the
+helper, its override variable and every searched candidate. A spawn that
+still fails because the executable is missing or not executable (`ENOENT`,
+`EACCES`) is equally terminal: the supervisor reports it as the session's
+failure rather than retrying it with backoff. Neither may surface only as the
+blind readiness timeout ("mount did not become ready within 15s", "daemon did
+not become ready within 5s").
+
+**`fusermount3`.** Both helpers make unprivileged FUSE mounts on Linux: the
+FUSE host its main mount, and the interpose daemon its branch view. An
+unprivileged mount goes through the setuid `fusermount3` (or `fusermount`)
+helper, which the FUSE library runs by name from `PATH`; a daemon's unit `PATH`
+may lack it (NixOS keeps the setuid wrapper in `/run/wrappers/bin`). **Every**
+unprivileged FUSE mount a helper makes therefore goes through one shared
+function that, when `PATH` holds no `fusermount3`/`fusermount`, prepends the
+standard locations that do hold one (`/run/wrappers/bin`, `/usr/bin`, `/bin`,
+`/usr/local/bin`). The ambient `PATH` is left untouched when it already finds
+the helper.
 
 **macOS:**
 

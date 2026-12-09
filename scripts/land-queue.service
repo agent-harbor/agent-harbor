@@ -28,16 +28,29 @@ ExecStart=/usr/bin/env direnv exec . python3 scripts/land_queue.py run --checkou
 # The gate host (nixos-ci-bare-004, 32 cores, 31 GB, policy §8). At 32 jobs
 # a gate ran two 4.5 GB clippy-drivers beside cargo, the service reached
 # 11.7 GB with no limit, and the host ran out of memory (2026-11-27 11:44).
-# Eight jobs keep a gate inside the caps below.
-Environment=CARGO_BUILD_JOBS=8
-# The service, gate included, is killed at 20 GB, with no swap, so it cannot
-# take the host's other work down with it. A gate at eight jobs peaks at
-# 12-14 GB. There is deliberately no MemoryHigh: at 10 GB it throttled the
-# gate's reclaim until its git calls timed out (memory.pressure full ~88%,
-# 2026-11-27 to -29), which is slower than a kill and fails the same way.
-# A process the kernel kills at MemoryMax stops the whole unit (systemd's
-# default OOMPolicy=stop), and Restart= brings the queue back, which gates
-# that batch again rather than bouncing it as red.
+# At eight jobs the gate's compiles still starved the host, 31 GB and shared
+# with other lanes, of memory (2026-12-04); four keep more of it free. This
+# bounds a gate that runs without a lease; a leased gate takes its width from
+# the lease below.
+Environment=CARGO_BUILD_JOBS=4
+# Each gate also runs under a RunQuota lease (`runquota jobserver --mem 14GiB
+# --width 4:8`, policy §3.3 "The gate's lease"; --gate-lease-memory and
+# --gate-lease-width change it, --no-gate-lease turns it off). On a loaded
+# host the gate waits for the reservation instead of starting into memory
+# the host does not have. The lease needs the `runquota` group, which a
+# service gets only from a user manager started after the user joined it.
+# Without the group, or without a daemon, the gate runs unleased: the log says
+# so and landing_gate_unleased_total counts it.
+# The limit below stays as the backstop: the service, gate included, is killed
+# at 20 GB, with no swap, so it cannot take the host's other work down with
+# it. The whole-workspace clippy gate peaked at 17.7 GB at eight jobs, and
+# a 14 GB limit killed it even at four (2026-12-04), so the limit stays at
+# 20 GB. There is deliberately no
+# MemoryHigh: at 10 GB it throttled the gate's reclaim until its git calls
+# timed out (memory.pressure full ~88%, 2026-11-27 to -29), which is slower
+# than a kill and fails the same way. A process the kernel kills at MemoryMax
+# stops the whole unit (systemd's default OOMPolicy=stop), and Restart= brings
+# the queue back, which gates that batch again rather than bouncing it as red.
 MemoryMax=20G
 MemorySwapMax=0
 # Bounce and landing notices go to each session by its handle, through the

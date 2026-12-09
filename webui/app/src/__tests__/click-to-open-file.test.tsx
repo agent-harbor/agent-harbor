@@ -20,6 +20,7 @@ import { createSignal, Show } from 'solid-js';
 import { ActivityFeed } from '../components/task-details/ActivityFeed';
 import { OpenedFileReadonly } from '../components/task-details/OpenedFileReadonly';
 import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import { LinkifiedText } from '@agent-harbor/webui-shared/components/task-details/LinkifiedText';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../lib/file-link-opener';
 import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
@@ -287,5 +288,27 @@ describe('M6 WebUI click-to-open-file', () => {
     expect(panel.getAttribute('data-file-path')).toBe('lib/helper.rs');
     const content = await screen.findByTestId('opened-file-readonly-content');
     expect(content.textContent).toContain('pub fn help()');
+  });
+});
+
+describe('LinkifiedText web addresses', () => {
+  it('opens an http(s) address in a new tab without a handle on this page', () => {
+    const text = 'See https://example.com/rfc now';
+    render(() => (
+      <LinkifiedText text={text} urls={[{ start: 4, end: 27, url: 'https://example.com/rfc' }]} />
+    ));
+    const link = screen.getByTestId('activity-url-link') as HTMLAnchorElement;
+    expect(link.textContent).toBe('https://example.com/rfc');
+    expect(link.getAttribute('href')).toBe('https://example.com/rfc');
+    expect(link.target).toBe('_blank');
+    expect(link.rel).toBe('noopener noreferrer');
+    expect(screen.getByTestId('linkified-text').textContent).toBe(text);
+  });
+
+  it('leaves a script address as plain text', () => {
+    const text = 'javascript:alert(1)';
+    render(() => <LinkifiedText text={text} urls={[{ start: 0, end: text.length, url: text }]} />);
+    expect(screen.queryByTestId('activity-url-link')).toBeNull();
+    expect(screen.getByTestId('linkified-text').textContent).toBe(text);
   });
 });

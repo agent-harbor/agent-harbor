@@ -340,6 +340,7 @@ fn write_json_atomically(path: &Path, value: &serde_json::Value) -> std::io::Res
 ///     pending_turn: Some("Continue from here".to_string()),
 ///     extra_args: vec!["--model".to_string(), "claude-sonnet-4-20250514".to_string()],
 ///     env_vars: Vec::new(),
+///     recover_from_cwd: None,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,6 +394,18 @@ pub struct AgentLaunchConfig {
 
     /// Environment variables required for the generated session to be runnable.
     pub env_vars: Vec<(String, String)>,
+
+    /// The working directory of the execution this launch continues, when it
+    /// relaunches a session whose process was lost: the session's own
+    /// workspace. The agent's transcript of that execution, under this
+    /// directory's project key in the agent's home, can hold turns the
+    /// session's recorded history (which the seeded session is written from)
+    /// never received, so the launcher resumes the more complete of the two
+    /// (`ah <agent> --resume-recover-cwd`;
+    /// `ah_agents::resumed_session::recover_lost_claude_session`). `None` for
+    /// a fork of a recorded moment, which continues exactly the history it
+    /// was cut from.
+    pub recover_from_cwd: Option<PathBuf>,
 }
 
 impl AgentLaunchConfig {
@@ -418,6 +431,7 @@ impl AgentLaunchConfig {
             pending_turn: None,
             extra_args: Vec::new(),
             env_vars: Vec::new(),
+            recover_from_cwd: None,
         }
     }
 
@@ -907,6 +921,10 @@ pub fn resolve_fork_account_affinity(
         // SDS7: the parent's data-source governing set travels with its
         // transcript; `parent.permits` above already filtered by it.
         governing_data_sources: parent.governing_data_sources.clone(),
+        // The child inherits the parent's exposure set, not its workspace
+        // facts: its own launch records those (Credentials-Management.md,
+        // "What the record holds, and how it grows").
+        workspace_facts: None,
     };
 
     let provider_of = |account: &ah_credentials::routing::ConfiguredAccount| {

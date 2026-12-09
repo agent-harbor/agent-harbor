@@ -631,7 +631,7 @@ impl NativeSessionWatchPlan {
 
     /// Let a followed file's watcher wait `fallback` for a nudge before it
     /// looks again anyway ([`TAIL_NUDGE_FALLBACK`]). Only tests use it.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     #[must_use]
     pub(crate) fn with_tail_fallback(mut self, fallback: Duration) -> Self {
         self.tail_fallback = fallback;
@@ -951,6 +951,32 @@ fn list_pinned_session(
             ledger = %ledger.path().display(),
             "recorder session watcher: could not list the pinned native session; a later \
              import may upload it a second time"
+        );
+    }
+}
+
+/// Attribute a main session's transcript to this execution in the
+/// execution-transcript record beside the ledger
+/// (`crate::recorded_native_sessions::EXECUTION_LEDGER_FILE_NAME`), forks
+/// included: a relaunch of the session recovers the lost execution's
+/// conversation only from a transcript listed there. A failure is logged,
+/// never fatal: it costs that recovery, never the recording.
+fn attribute_execution_transcript(
+    ledger: Option<&RecordedNativeSessionsLedger>,
+    agent: &AgentType,
+    native_session_id: &str,
+    session_file: &Path,
+) {
+    let Some(ledger) = ledger else {
+        return;
+    };
+    if let Err(error) = ledger.record_execution(agent, native_session_id, session_file) {
+        warn!(
+            ?agent,
+            %error,
+            record = %ledger.execution_path().display(),
+            "recorder session watcher: could not attribute the native session to this \
+             execution; a relaunch after it is lost cannot recover its conversation"
         );
     }
 }
@@ -5051,6 +5077,16 @@ fn native_session_file_declared_metadata(
 /// than sub-second timestamps. Future skew is bounded separately; the
 /// pre-spawn baseline and exclusive workspace lease remain independent required
 /// boundaries.
+///
+/// A Claude Code sub-agent's transcript joins its session by lineage
+/// (`specs/AHR-Event-Fusion.md`, rule 3): its path,
+/// `<session>/subagents/agent-<id>.jsonl`, and its `sessionId` name the
+/// session, which discovery follows only once that session's own transcript
+/// has passed every rule. Neither the workspace it declares nor how long after
+/// the launch it starts bears on that: the agent starts sub-agents for as
+/// long as the session runs, from whichever directory it has moved into. Only
+/// the lower bound stays, so a sub-agent that predates the launch (the history
+/// of a resumed session) is not taken up.
 pub fn native_session_file_matching_metadata(
     path: &Path,
     agent: &AgentType,
@@ -5079,7 +5115,14 @@ pub fn native_session_file_matching_metadata(
         ) else {
             return false;
         };
-        if session_id.trim().is_empty() || !native_session_cwd_matches(declared_cwd, expected_cwd) {
+        // Only Claude Code proves a sub-agent's lineage by its path
+        // (`claude_sidechain_parent_session_id`); another agent's parent is
+        // whatever the file declares, so its files keep every rule.
+        let joins_by_lineage =
+            *agent == AgentType::ClaudeCode && metadata.parent_session_id.is_some();
+        if session_id.trim().is_empty()
+            || (!joins_by_lineage && !native_session_cwd_matches(declared_cwd, expected_cwd))
+        {
             return false;
         }
         if metadata.is_subagent != metadata.parent_session_id.is_some() {
@@ -5098,9 +5141,10 @@ pub fn native_session_file_matching_metadata(
         let lower_bound_matches = session_started_at
             .checked_add(Duration::from_secs(2))
             .is_some_and(|latest_acceptable| latest_acceptable >= launch_started_at);
-        let upper_bound_matches = launch_started_at
-            .checked_add(MAX_FUTURE_CLOCK_SKEW)
-            .is_some_and(|latest_acceptable| session_started_at <= latest_acceptable);
+        let upper_bound_matches = joins_by_lineage
+            || launch_started_at
+                .checked_add(MAX_FUTURE_CLOCK_SKEW)
+                .is_some_and(|latest_acceptable| session_started_at <= latest_acceptable);
         lower_bound_matches && upper_bound_matches
     });
     let matched = matching.next()?;
@@ -6296,6 +6340,12 @@ async fn run_watch_loop(
                 &resumed.path,
             );
         }
+        attribute_execution_transcript(
+            plan.ledger.as_ref(),
+            &agent,
+            &resumed.session_id,
+            &resumed.path,
+        );
         plan.attribution.push(AttributionRecord::new(
             &resumed.session_id,
             &resumed.path,
@@ -6586,6 +6636,12 @@ async fn run_watch_loop(
                                 "recorder session watcher: following the session the launch continues"
                             );
                             list_pinned_session(
+                                plan.ledger.as_ref(),
+                                &agent,
+                                source_proof.session_id(),
+                                &session_file,
+                            );
+                            attribute_execution_transcript(
                                 plan.ledger.as_ref(),
                                 &agent,
                                 source_proof.session_id(),
@@ -6999,6 +7055,14 @@ async fn run_watch_loop(
             // it is left out of the ledger, so `ah session import --upload`
             // still uploads it whole (`specs/Fleet-Session-Archive.md` §3
             // "Exclusions"): a duplicate at worst, never a loss.
+            if source_proof.parent_session_id.is_none() {
+                attribute_execution_transcript(
+                    plan.ledger.as_ref(),
+                    &agent,
+                    &session_id,
+                    &session_file,
+                );
+            }
             if source_proof.forked.is_none() {
                 list_pinned_session(plan.ledger.as_ref(), &agent, &session_id, &session_file);
             } else {
@@ -7225,6 +7289,13 @@ async fn run_watch_loop(
         };
     }
 
+    // A watcher that failed closed no longer follows the agent's main
+    // transcript, whatever it followed before: the recorder's state feed then
+    // stops reporting the task ledger's last counts (Session-Activity-States.md
+    // T0). Its forwarders clear the flag too, for a source they fail closed.
+    if fail_closed.load(Ordering::Relaxed) {
+        plan.main_followed.store(false, Ordering::Relaxed);
+    }
     // However discovery ended, the forwarders look at the flags now.
     attention.raise();
     for forwarder in forwarders {
@@ -7507,7 +7578,10 @@ async fn forward_events(
         // (the recorder's empty): no line read so far reaches the
         // recorder after it marks the ledger's classes known.
         if let Some(followed) = &context.main_followed {
+            // Never once the source failed closed: it is no longer followed,
+            // and the flag is cleared below as forwarding ends.
             if !followed.load(Ordering::Relaxed)
+                && !context.fail_closed.load(Ordering::Relaxed)
                 && watcher.is_caught_up()
                 && rx.is_empty()
                 && tx.capacity() == tx.max_capacity()
@@ -7564,6 +7638,13 @@ async fn forward_events(
             ),
         },
         ForwardEnd::Abandon => {
+            // A source failed closed is no longer followed (T0); one abandoned
+            // because the recorder is gone has no one left to tell.
+            if context.fail_closed.load(Ordering::Relaxed) {
+                if let Some(followed) = &context.main_followed {
+                    followed.store(false, Ordering::Relaxed);
+                }
+            }
             let _ = watcher.stop().await;
         }
     }
@@ -13262,6 +13343,112 @@ mod tests {
         Ok(())
     }
 
+    /// Session-Activity-States.md T0: the plan's
+    /// [`NativeSessionWatchPlan::main_transcript_followed`] is cleared again
+    /// when the watcher fails closed after following the main transcript (here
+    /// a second launch-valid session appears that no registration names), so
+    /// the recorder's state feed stops reporting the ledger's last counts
+    /// (issue 2026-11-11, ledger-sourced sessions report no background work
+    /// their screens show). A watcher stopped at the end of the session keeps
+    /// it set: it drained the transcript.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_main_transcript_is_no_longer_followed_once_the_watcher_fails_closed() -> Result<()>
+    {
+        let log = RecorderIngestTestLog::new("main-transcript-unfollowed-on-fail-closed")?;
+        let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create workspace")?;
+        // One home per case: each plan holds the lease on its home and workspace.
+        let home = |name: &str| -> Result<(PathBuf, Vec<(String, String)>)> {
+            let config = temp.path().join(name);
+            let project = config.join("projects").join(
+                crate::claude_code::session_store::claude_project_slug(&workspace),
+            );
+            std::fs::create_dir_all(&project).context("create Claude project")?;
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 Claude config path")?,
+            )]);
+            Ok((project, watcher_env))
+        };
+        let write = |path: &Path, declared: &str, content: &str| -> Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("open {}", path.display()))?;
+            file.write_all(
+                claude_user_message_with_lineage(&workspace, declared, false, None, content)
+                    .as_bytes(),
+            )
+            .with_context(|| format!("write {}", path.display()))
+        };
+        // Starts the plan's watcher with a reader that receives everything it
+        // forwards, as the recorder does, and returns its follow flag.
+        let start = |plan: NativeSessionWatchPlan,
+                     stop: Arc<AtomicBool>|
+         -> Result<Arc<AtomicBool>> {
+            let followed = plan.main_transcript_followed();
+            let mut receiver = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop)
+                .context("Claude Code has a recorder watcher")?;
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            Ok(followed)
+        };
+        let becomes = |flag: Arc<AtomicBool>, wanted: bool| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while flag.load(Ordering::Relaxed) != wanted {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        let (project, watcher_env) = home("claude-fails-closed")?;
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = start(plan, Arc::clone(&stop))?;
+        let first = "55555555-6666-4777-8888-999999999999";
+        write(&project.join(format!("{first}.jsonl")), first, "FIRST")?;
+        let followed = becomes(Arc::clone(&flag), true).await;
+        let second = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        write(&project.join(format!("{second}.jsonl")), second, "SECOND")?;
+        let unfollowed = becomes(Arc::clone(&flag), false).await;
+        log.append(format!(
+            "failed-closed followed={followed} unfollowed={unfollowed}"
+        ))?;
+        anyhow::ensure!(
+            followed && unfollowed,
+            "a watcher that fails closed no longer follows the main transcript; {}",
+            log.failure_hint()
+        );
+
+        let (project, watcher_env) = home("claude-stopped")?;
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let stop_drained = Arc::new(AtomicBool::new(false));
+        let flag = start(plan, Arc::clone(&stop_drained))?;
+        let only = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+        write(&project.join(format!("{only}.jsonl")), only, "ONLY")?;
+        let followed = becomes(Arc::clone(&flag), true).await;
+        stop_drained.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let still = flag.load(Ordering::Relaxed);
+        log.append(format!("drained followed={followed} still={still}"))?;
+        anyhow::ensure!(
+            followed && still,
+            "a watcher stopped at the session's end keeps the transcript followed; {}",
+            log.failure_hint()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     /// One recording is a tuple's first; a second recording of the same home
     /// and workspace joins it as a companion (Claude Code declares a session
     /// map; rule 3), and another workspace or an isolated home is a tuple of
@@ -16119,6 +16306,251 @@ mod tests {
             );
             log.append("result=ok")?;
             Ok(())
+        }
+
+        /// A fleet session: `claude --resume <id>` recorded while the
+        /// daemon watches for the recording (`specs/AHR-Event-Fusion.md`
+        /// § "Discovery wakeups through the daemon"), its `subagents/`
+        /// directory there from earlier sub-agents. A sub-agent the agent
+        /// starts after the recording has gone idle writes its own
+        /// transcript, and its lines are forwarded with the main
+        /// transcript's (Session-Activity-States.md § Where the state is
+        /// computed: the ledger reads "the main and the sub-agent
+        /// transcripts").
+        ///
+        /// `sub_agent` says how the sub-agent's first line differs from the
+        /// launch's: started `started_after` the launch (a sub-agent of a
+        /// session that has run for hours, past the launch boundary's clock
+        /// skew), in the subdirectory `in_subdir` of the workspace (the agent
+        /// moved into a checkout there before starting it). Neither stops it
+        /// joining its session by lineage. `of_another_session` puts it under
+        /// another session of the same project directory instead, which it
+        /// names: lineage to that session joins nothing of this recording's,
+        /// and it is not forwarded.
+        async fn a_resumed_session_follows_a_late_sub_agent(
+            daemon: bool,
+            sub_agent: LateSubAgent,
+        ) -> Result<()> {
+            const IDLE: Duration = Duration::from_secs(4);
+            let log = RecorderIngestTestLog::new(&format!(
+                "resumed-late-sub-agent-{}{}",
+                if daemon { "daemon" } else { "own-watch" },
+                sub_agent.label()
+            ))?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 2, 2, 2)?;
+            let workspace = base.join("ws");
+            std::fs::create_dir_all(&workspace).context("create the workspace")?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let main = own_file(&config, &workspace, &format!("{session_id}.jsonl"))?;
+            std::fs::write(
+                &main,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "EARLIER"),
+            )
+            .context("write the history before the resume")?;
+            let subagents = main.with_extension("").join("subagents");
+            std::fs::create_dir_all(&subagents).context("create the sub-agent directory")?;
+            std::fs::write(
+                subagents.join("agent-earlier.jsonl"),
+                claude_user_message_with_lineage(
+                    &workspace,
+                    &session_id,
+                    true,
+                    Some("earlier"),
+                    "EARLIER_SIDECHAIN",
+                ),
+            )
+            .context("write an earlier sub-agent")?;
+            let test_daemon = if daemon {
+                Some(TestDaemon::start(&base)?)
+            } else {
+                None
+            };
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 config dir")?,
+            )]);
+            let plan = prepare_recorder_session_watcher_resuming_id(
+                &AgentType::ClaudeCode,
+                &watcher_env,
+                &workspace,
+                &session_id,
+            )?
+            .with_agent_pid(Some(std::process::id()))
+            .with_native_watch_socket(test_daemon.as_ref().map(|d| d.socket.clone()));
+            anyhow::ensure!(plan.resumed.is_some(), "the resumed transcript is taken");
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+                    .context("Claude Code has a recorder watcher")?;
+            first_pass(&stats).await?;
+            append(
+                &main,
+                &claude_user_message_with_lineage(&workspace, &session_id, false, None, "RESUMED"),
+            )?;
+            let resumed = next_message(&mut events, Duration::from_secs(8)).await;
+            tokio::time::sleep(IDLE).await;
+            let daemon_watch = stats.daemon_watch();
+            let sub_cwd = match sub_agent.in_subdir {
+                Some(subdir) => {
+                    let dir = workspace.join(subdir);
+                    std::fs::create_dir_all(&dir).context("create the subdirectory")?;
+                    dir
+                }
+                None => workspace.clone(),
+            };
+            let (sub_dir, sub_session_id) = if sub_agent.of_another_session {
+                let other = uuid::Uuid::new_v4().to_string();
+                let dir = main.with_file_name(&other).join("subagents");
+                std::fs::create_dir_all(&dir).context("create another session's sub-agents")?;
+                (dir, other)
+            } else {
+                (subagents.clone(), session_id.clone())
+            };
+            let mut line: serde_json::Value = serde_json::from_str(
+                claude_user_message_with_lineage(
+                    &sub_cwd,
+                    &sub_session_id,
+                    true,
+                    Some("late"),
+                    "LATE_SIDECHAIN",
+                )
+                .trim_end(),
+            )
+            .context("the fixture line is JSON")?;
+            line["timestamp"] = serde_json::Value::from(
+                (chrono::Utc::now()
+                    + chrono::Duration::from_std(sub_agent.started_after)
+                        .context("a representable offset")?)
+                .to_rfc3339(),
+            );
+            std::fs::write(sub_dir.join("agent-late.jsonl"), format!("{line}\n"))
+                .context("write the late sub-agent")?;
+            let late = next_message(&mut events, Duration::from_secs(8)).await;
+            log.append(format!(
+                "resumed={resumed:?} late={late:?} daemon_watch={daemon_watch} passes={}",
+                stats.passes()
+            ))?;
+            stop.store(true, Ordering::Relaxed);
+            if let Some(test_daemon) = &test_daemon {
+                test_daemon.stop();
+            }
+            anyhow::ensure!(
+                resumed.as_deref() == Some("RESUMED"),
+                "the resumed main transcript was not followed: {resumed:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                daemon_watch == daemon,
+                "the daemon watch is {daemon_watch}, expected {daemon}; {}",
+                log.failure_hint()
+            );
+            if sub_agent.of_another_session {
+                anyhow::ensure!(
+                    late.is_none(),
+                    "another session's sub-agent was forwarded: {late:?}; {}",
+                    log.failure_hint()
+                );
+            } else {
+                anyhow::ensure!(
+                    late.as_deref() == Some("LATE_SIDECHAIN"),
+                    "the late sub-agent's transcript was not forwarded: {late:?}; {}",
+                    log.failure_hint()
+                );
+            }
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// How a late sub-agent's first line differs from the launch's.
+        #[derive(Debug, Clone, Copy, Default)]
+        struct LateSubAgent {
+            started_after: Duration,
+            in_subdir: Option<&'static str>,
+            of_another_session: bool,
+        }
+
+        impl LateSubAgent {
+            fn label(self) -> String {
+                let mut label = String::new();
+                if !self.started_after.is_zero() {
+                    label.push_str(&format!("-after-{}s", self.started_after.as_secs()));
+                }
+                if let Some(subdir) = self.in_subdir {
+                    label.push_str(&format!("-in-{subdir}"));
+                }
+                if self.of_another_session {
+                    label.push_str("-of-another-session");
+                }
+                label
+            }
+        }
+
+        /// Past the launch boundary's accepted clock skew (5 minutes).
+        const HOURS_INTO_THE_SESSION: Duration = Duration::from_secs(3 * 3600);
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_resumed_session_follows_a_late_sub_agent_through_the_daemon() -> Result<()> {
+            a_resumed_session_follows_a_late_sub_agent(true, LateSubAgent::default()).await
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_resumed_session_follows_a_late_sub_agent_with_its_own_watch() -> Result<()> {
+            a_resumed_session_follows_a_late_sub_agent(false, LateSubAgent::default()).await
+        }
+
+        /// d2205974 (issue 2026-12-04, known and empty): a sub-agent started
+        /// three hours into its session, in the launch's workspace.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_resumed_session_follows_a_sub_agent_started_hours_after_its_launch() -> Result<()>
+        {
+            a_resumed_session_follows_a_late_sub_agent(
+                true,
+                LateSubAgent {
+                    started_after: HOURS_INTO_THE_SESSION,
+                    in_subdir: None,
+                    of_another_session: false,
+                },
+            )
+            .await
+        }
+
+        /// 8d896e38 (issue 2026-12-04, known and empty): a sub-agent started
+        /// in a checkout below the launch's workspace, soon after the launch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_resumed_session_follows_a_sub_agent_started_in_a_subdirectory() -> Result<()> {
+            a_resumed_session_follows_a_late_sub_agent(
+                true,
+                LateSubAgent {
+                    started_after: Duration::ZERO,
+                    in_subdir: Some("checkout"),
+                    of_another_session: false,
+                },
+            )
+            .await
+        }
+
+        /// The control: a late sub-agent of another session in the same
+        /// project directory, in a subdirectory, is not this recording's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_resumed_session_does_not_follow_a_late_sub_agent_of_another_session()
+        -> Result<()> {
+            a_resumed_session_follows_a_late_sub_agent(
+                true,
+                LateSubAgent {
+                    started_after: HOURS_INTO_THE_SESSION,
+                    in_subdir: Some("checkout"),
+                    of_another_session: true,
+                },
+            )
+            .await
         }
 
         /// This process's read syscalls (`syscr` in `/proc/self/io`). Each

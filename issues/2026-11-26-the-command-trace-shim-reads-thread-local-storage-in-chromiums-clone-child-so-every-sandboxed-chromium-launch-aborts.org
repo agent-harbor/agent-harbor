@@ -174,3 +174,50 @@
   - metacraft-pm
     =issues/2026-11-26-the-isonim-and-codetracer-projects-include-agent-harbor-without-the-sibling-its-repro-nim-imports-so-no-agent-harbor-push-passes-the-gate.md=:
     why this file was not pushed from the isonim workspace it was found in.
+
+* Update (2026-12-01): Google Chrome 147 on nixos-ci-bare-001, and a test suite that hung because of it
+
+  The same abort, on a second host and a second browser build, with the
+  shim unchanged (=LD_PRELOAD=/nix/store/855k6na6kfa0lcrj95nsb6m13f59xbsy-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
+  agent-harbor-cli 0.6.17). Found while landing isonim-email test fixes
+  (isonim-email =agents= at =2808424= plus two test commits).
+
+  - *Browser.* Google Chrome =147.0.7727.137= from nixpkgs
+    (=/nix/store/dqvrb8ybqygsd0cgk5jchvzq4hvm6szx-google-chrome-147.0.7727.137=),
+    the one isonim-email's hosted-webmail suites drive through Playwright
+    with the sandbox on. Same failure as "Observed":
+    =FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:221] Check failed: . : No such file or directory (2)=.
+  - *Core.* =coredumpctl info 3713546= (2026-12-01 08:30:49 EET, a
+    =--type=zygote= process, =SIGSEGV=). The stack is the one under
+    "Observed", frame for frame:
+    #+begin_example
+    #0  __tls_get_addr (ld-linux-x86-64.so.2 + 0x1a394)
+    #1  __stackable_dispatch__exit (libah_command_trace_shim.so + 0x5d024)
+    #2  _exit (libah_command_trace_shim.so + 0x623ae)
+    #3  n/a (chrome + 0xba1dab2)
+    #4  __clone (libc.so.6 + 0x125404)
+    #+end_example
+    =coredumpctl list --since "2026-12-01 00:00"= on that host shows 315
+    Google Chrome cores (206 =SIGTRAP=, 105 =SIGSEGV=, 4 =SIGABRT=) between
+    07:51 and 08:30 EET, all uid 1004. Only 3713546 was examined.
+  - *The same tests, with and without the shim.* isonim-email's =just
+    test-ts= (588 tests) at =2808424= plus the two test commits. From the
+    recorded agent shell, 13 tests fail: every webmail sign-in and profile
+    case that starts Chrome, with "the browser exited (SIGTRAP) before
+    running a sandboxed renderer" (=webmail_profiles.test.ts=,
+    =webmail_signin_session.test.ts=). Run as a transient
+    =systemd-run --user --wait --pipe= service, which takes the user
+    manager's environment and has no shim, 588 of 588 pass (2026-12-01
+    07:37 to 07:43 UTC). The hosted-webmail suite (33 tests) passes 33 of
+    33 the same way (06:45 to 07:14 UTC). This is the only way out of the
+    shim that worked for a whole suite. It confirms "Effects": no
+    =LD_PRELOAD= scrub inside the session helps.
+  - *A second-order effect: a hang instead of a failure.* When Chrome
+    aborted during a test's set-up, the hosted-webmail test file left the
+    loopback servers it had started listening, and Node's test runner then
+    waited for its one-hour file timeout without reporting. One run was
+    killed after 31 minutes, and another held 120 listening sockets after
+    its last test. isonim-email has fixed its side: the set-up now stops
+    what it started, and a file-level hook fails the file when a server is
+    left running. Other suites that start servers before a sandboxed
+    browser may still hang the same way under the shim rather than fail.

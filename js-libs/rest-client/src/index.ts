@@ -162,6 +162,8 @@ export type {
   SessionPriority,
   OriginFrontEnd,
   InboxItem,
+  InboxManagerDisposition,
+  ManagerDispositionKind,
   InboxItemKind,
   InboxBoostReason,
   InboxResponse,
@@ -176,6 +178,8 @@ export type {
   RecordingFinalizeResponse,
   // Event types
   SessionEvent,
+  SessionPreventedHaltsEvent,
+  SessionPreventedHaltLeafCount,
   StatusEvent,
   LogEvent,
   ProgressEvent,
@@ -211,6 +215,10 @@ export type {
   ResolvePathResponse,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
+  PermissionOptionKind,
+  AgentPromptKind,
+  AgentPromptDanger,
+  AgentPromptAutoAnswer,
   AgentQuestionAnswer,
   OutputMetrics,
   PipelineStage,
@@ -250,6 +258,10 @@ export type {
   SourceCapture,
   DerivedMockup,
   FeedbackOption,
+  FeedbackQuestion,
+  FeedbackQuestionOption,
+  FeedbackRequires,
+  FeedbackAnswersResponse,
   FeedbackRequest,
   FeedbackResponse,
   FeedbackListResponse,
@@ -320,6 +332,7 @@ export type {
   OrgQuestionAutomationMode,
   SpendEnvelopeNode,
   OrgRoleNode,
+  RoleSpendNode,
   OrgPersonNode,
   EscalationChainProjection,
   OracleSessionStatus,
@@ -470,6 +483,7 @@ export type {
   FeedbackDeliveryFeedItem,
   FeedbackDeliveryFeed,
   FeedbackResponseItem,
+  FeedbackReframes,
   ExplorationState,
   ExploredAnswer,
   FeedbackExploration,
@@ -669,6 +683,9 @@ export type {
   AnalyticsCounter,
   AnalyticsSample,
   AnalyticsRollup,
+  PreventedHaltLeafTable,
+  PreventedHaltLeafName,
+  PreventedHaltLeafGroup,
   TokenDirection,
   UserTokenTotal,
   ServedTokenFact,
@@ -910,6 +927,15 @@ export type {
   SessionWatchCardFrame,
   SessionWatchDetailFrame,
   SessionWatchHandlers,
+  // Session lifecycle feed (specs/REST-Service/API.md § Session Lifecycle Feed)
+  SessionLifecycleKind,
+  SessionLifecycleEvent,
+  SessionLifecycleResyncReason,
+  SessionLifecycleResync,
+  SessionLifecycleCaughtUp,
+  SessionLifecycleFailure,
+  SessionLifecycleHandlers,
+  SessionLifecycleSubscription,
   // Context breakdown (specs/REST-Service/API.md § Context Breakdown)
   ContextBreakdown,
   ContextBreakdownWindow,
@@ -1019,6 +1045,11 @@ export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 export { SESSION_PRIORITIES } from './types.js';
 export { LIVE_ISSUE_STATUSES, OUTSTANDING_AREQ_STATUSES } from './types.js';
 export { SESSION_WATCH_SNAPSHOT_EVENT, SESSION_WATCH_CHANGE_EVENT } from './types.js';
+export {
+  SESSION_LIFECYCLE_EVENT,
+  SESSION_LIFECYCLE_RESYNC_EVENT,
+  SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+} from './types.js';
 
 // Self-Hosted-Fleet M14 — launching on a connected server through the daemon
 export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL, sessionOrigin } from './types.js';
@@ -1029,6 +1060,15 @@ export type {
   FleetServersResponse,
   RequiredFeatureRequest,
   SessionOrigin,
+} from './types.js';
+
+// Session search (`GET /api/v1/search/sessions`, FSA5; the HSS4 search box)
+export type {
+  AgentHarborSessionSearchHit,
+  AgentNativeSessionSearchHit,
+  SessionSearchHit,
+  SessionSearchParams,
+  SessionSearchResponse,
 } from './types.js';
 
 // Re-export type guards for session events
@@ -1094,3 +1134,17 @@ export type {
   LlmTrafficUsage,
   TerminalAtMoment,
 } from './llm-traffic.js';
+
+// Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
+export { VOICE_RING_SSE_EVENTS, parseVoiceRingEvent } from './voice-rings.js';
+export type {
+  VoiceRing,
+  VoiceRingEvent,
+  VoiceRingKind,
+  VoiceRingOutcome,
+  VoiceRingRespondResult,
+  VoiceRingResponse,
+  VoiceSurface,
+  VoiceSurfaceCapabilities,
+  VoiceSurfaceDeclaration,
+} from './voice-rings.js';

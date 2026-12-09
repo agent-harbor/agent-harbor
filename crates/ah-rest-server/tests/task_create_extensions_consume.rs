@@ -22,13 +22,19 @@
 //! `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`
 //! and `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`
 //! drive the same seam with a connector Extension (Department SaaS Connectors
-//! operator decisions C, G and B; M7d).
+//! operator decisions C, G and B; M7d), and
+//! `a_read_only_connector_at_task_launch_carries_the_session_and_is_refused_without_one`
+//! with a read-only one (§ "Every connector call has a session").
 //!
-//! The M7f tests (`a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`,
-//! `a_rest_task_without_shield_patterns_is_not_refused_at_launch`,
+//! The M7f tests (`a_rest_task_hands_its_shield_pattern_connector_to_the_launcher`,
+//! `a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them`,
 //! `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`) drive
 //! the production `TaskExecutor`, the server's resolution and the same seam
-//! with connectors that declare `shield_patterns` (operator decision E).
+//! with connectors that declare `shield_patterns` (operator decision E): a
+//! task this server launches itself hands such a connector to its launcher,
+//! which runs its patterns in the session's LLM proxy; a task handed off over
+//! REST is allowed (the receiving server shields it, M7f S2); a task that may
+//! run in a delegated VM, and a role's set, refuse it.
 //!
 //! `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`
 //! drives the server's resolution and the same seam with a credentialed
@@ -38,14 +44,23 @@
 //! and with the built-in `quickbooks-accounting` (the platform's TPWI
 //! § "Department SaaS connector hosts through the out-of-uid broker", rule 9).
 //!
-//! No test double is used: the executor, the session store, the Extension
-//! store, the manifests and the workspace are the production ones over real
-//! directories, and the database is a real in-memory one. One substitution:
-//! `a_rest_task_without_shield_patterns_is_not_refused_at_launch` points
-//! `GATEWAY_EXECUTABLE_ENV` at the test binary, because consumption resolves
-//! the Connector Tool Gateway's `ah` for every connector before reading its
-//! MCP servers and no `ah` binary is built for this crate's tests; the
-//! fixture connectors declare no MCP server, so the path is never executed.
+//! The executor, the session store, the Extension store, the manifests and
+//! the workspace are the production ones over real directories, and the
+//! database is a real in-memory one. Two substitutions, both because no `ah`
+//! binary is built for this crate's tests:
+//!
+//! - `a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them`
+//!   points `GATEWAY_EXECUTABLE_ENV` at the test binary, because consumption
+//!   resolves the Connector Tool Gateway's `ah` for every connector before
+//!   reading its MCP servers; the fixture connectors declare no MCP server, so
+//!   the path is never executed.
+//! - `a_rest_task_hands_its_shield_pattern_connector_to_the_launcher` points
+//!   `AH_BIN` (the production seam naming the `ah` the server spawns) at a
+//!   script that records its arguments and the connectors it was handed, and
+//!   exits. The claim is the server's half: what it hands the launcher. The
+//!   launcher's half (the real `ah claude` on that hand-over, its real
+//!   `llm-api-proxy` and a recording provider receiving tokens only) runs in
+//!   `crates/ah-cli/tests/connector_shield_handed_off_launch.rs`.
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
@@ -499,7 +514,7 @@ async fn a_write_gated_connector_with_a_brokered_credential_is_materialized_at_t
         consumed.session_extras
     );
     assert_eq!(
-        consumed.brokered_connectors,
+        consumed.handed_off_connectors,
         vec![dir.clone()],
         "the credentialed connector is handed to the launcher to broker"
     );
@@ -547,11 +562,125 @@ async fn a_write_gated_connector_with_a_brokered_credential_is_materialized_at_t
     assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
 }
 
+/// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+/// session", item 1, REST path: a read-only connector (no write-gated tool,
+/// no credential) is materialized at task launch with its server behind the
+/// Connector Tool Gateway and the task's session as `--session`, as before;
+/// without a session the same connector is refused, naming it, with nothing
+/// written. Before the fix only a connector with write-gated tools needed a
+/// session. Real manifests on disk, the real consumption seam and an
+/// in-memory database; the gateway's `ah` is the test binary, named in the
+/// wrapped command and never run.
+#[tokio::test]
+async fn a_read_only_connector_at_task_launch_carries_the_session_and_is_refused_without_one() {
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extensions_consume",
+        "a_read_only_connector_at_task_launch_carries_the_session_and_is_refused_without_one",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    log.record(format_args!("fixture: {}", tmp.path().display()));
+    let gateway = std::env::current_exe().expect("the test executable");
+    // SAFETY: set before any other thread reads the environment; nextest runs
+    // each test in its own process.
+    unsafe {
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            &gateway,
+        )
+    };
+    let store_root = tmp.path().join("store");
+    let dir = store_root.join("mercury-brex-treasury");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("extra.toml"),
+        format!(
+            "{}\n[[mcp_servers]]\nname = \"mercury\"\ntype = \"stdio\"\ncommand = \"ah-mcp-connector\"\n\
+             args = [\"mercury-brex\"]\n",
+            ah_extensions::test_support::MERCURY_TREASURY_TOML
+        ),
+    )
+    .unwrap();
+    let db = Database::open_in_memory().await.expect("db");
+    let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
+        store_root.clone(),
+    ]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
+    let agent = AgentSoftware::Claude;
+    let version = agent.extra_translation_capability().verified_version.to_string();
+    let request = ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name("mercury-brex-treasury")],
+        ..ExtensionsRequest::default()
+    };
+
+    let workspace = tmp.path().join("launched");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let consumed = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
+        &db,
+        &ORG_SCOPE,
+        &request,
+        &store,
+        agent,
+        &version,
+        &workspace,
+        &entitlement,
+        None,
+        Some("session-read-only"),
+    )
+    .await
+    .expect("a read-only connector with the task's session launches")
+    .expect("a set was consumed");
+    log.record(format_args!("consumed: {consumed:?}"));
+    let server = consumed
+        .launch_mcp_servers
+        .iter()
+        .find(|server| server.name == "mercury")
+        .expect("the connector's server is in the launch's MCP configuration");
+    let args = server.args.clone().unwrap_or_default();
+    assert_eq!(server.command.as_deref(), Some(gateway.to_str().unwrap()));
+    assert!(
+        args.windows(2).any(|pair| pair == ["--session", "session-read-only"]),
+        "{args:?}"
+    );
+
+    for (label, session) in [("no session", None), ("blank session", Some("  "))] {
+        let workspace = tmp.path().join(label.replace(' ', "-"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let err = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
+            &db,
+            &ORG_SCOPE,
+            &request,
+            &store,
+            agent,
+            &version,
+            &workspace,
+            &entitlement,
+            None,
+            session,
+        )
+        .await
+        .expect_err("a read-only connector without a session is refused");
+        let message = format!("{err:#}");
+        log.record(format_args!("{label}: {message}"));
+        assert!(
+            message.contains("'mercury-brex-treasury'")
+                && message.contains("no Agent Harbor session id"),
+            "{label}: {message}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&workspace).unwrap().count(),
+            0,
+            "{label}: nothing was written"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Department SaaS Connectors M7f (operator decision E): connector
-// `shield_patterns` run only in the session's LLM proxy, and no launch route of
-// the REST server hands them to one, so a task whose connectors declare any is
-// refused. No test double: the executor, the session store, the database, the
+// `shield_patterns` run only in the session's LLM proxy, so a task whose
+// connectors declare any is launched only on a route that hands them to one
+// (S1: this server's launcher; S2: a remote REST hand-off, which delivers the
+// selection) and refused on any other. No test double: the executor, the session store, the database, the
 // Extension store and the manifests are the production ones over real
 // directories and an in-memory database.
 // ---------------------------------------------------------------------------
@@ -659,23 +788,43 @@ fn connector_task_request(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
-/// M7f: a REST task naming a connector that declares `shield_patterns` is
-/// refused by the production executor (`TaskExecutor::start_task`) before
-/// anything is materialized into its workspace, with an error naming the
-/// connector, its patterns and why (the REST launch hands no patterns to the
-/// session's LLM proxy); the session is `failed` and its own event record
-/// carries the refusal.
+/// The stand-in for the `ah` this server spawns (`AH_BIN`): it appends one
+/// JSON line per start to `$LOG` (its arguments and the connectors the server
+/// handed it in `HANDED_OFF_CONNECTORS_ENV`) and exits 0. See the module
+/// header for why the launcher is a stand-in here.
+#[cfg(unix)]
+const STAND_IN_AH: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["M7F_STAND_IN_AH_LOG"], "a") as f:
+    f.write(json.dumps({
+        "argv": sys.argv[1:],
+        "handed_off": os.environ.get("AH_BROKERED_CONNECTOR_EXTENSIONS"),
+    }) + "\n")
+"#;
+
+/// M7f, the REST server's half of a task launch it runs itself: the
+/// production executor (`TaskExecutor::start_task`) no longer refuses a task
+/// naming a connector that declares `shield_patterns`; it materializes the
+/// connector's skill into the workspace and hands the connector's Extension
+/// directory to the launcher it spawns, in `HANDED_OFF_CONNECTORS_ENV`, which
+/// is how the launcher learns the patterns to hand the session's LLM proxy
+/// (`crates/ah-cli/tests/connector_shield_handed_off_launch.rs` runs the real
+/// launcher on that variable). Before S1 the same task was refused before
+/// provisioning and the launcher never started.
+#[cfg(unix)]
 #[tokio::test]
-async fn a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch() {
+async fn a_rest_task_hands_its_shield_pattern_connector_to_the_launcher() {
     use ah_rest_server::executor::TaskExecutor;
     use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
+    use std::os::unix::fs::PermissionsExt as _;
 
     let mut log = failure_log::FailureLog::new(
         "task_create_extensions_consume",
-        "a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch",
+        "a_rest_task_hands_its_shield_pattern_connector_to_the_launcher",
     );
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -686,9 +835,24 @@ async fn a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch() {
         "ledger-a",
         &["iban", "routing_number"],
     );
+    let stand_in = tmp.path().join("ah");
+    std::fs::write(&stand_in, STAND_IN_AH).unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launches = tmp.path().join("launches.jsonl");
     // SAFETY: set before the executor or any other thread reads the
     // environment; nextest runs each test in its own process.
-    unsafe { std::env::set_var("AH_HOME", &home) };
+    unsafe {
+        std::env::set_var("AH_HOME", &home);
+        std::env::set_var("AH_BIN", &stand_in);
+        std::env::set_var("M7F_STAND_IN_AH_LOG", &launches);
+        // The connector declares no MCP server, so the gateway's `ah` is
+        // resolved but never run.
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            &stand_in,
+        );
+        std::env::remove_var(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV);
+    }
 
     let db = Arc::new(Database::open_in_memory().await.expect("database"));
     let sessions = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -702,69 +866,88 @@ async fn a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch() {
 
     let outcome = executor.start_task(&session_id).await;
     log.record(format_args!("start_task -> {outcome:?}"));
-    let error = format!("{:#}", outcome.expect_err("the launch is refused"));
-    for needle in [
-        &format!("refusing to launch session {session_id}") as &str,
-        "connector(s) [\"ledger-a\"] declare shield_patterns [\"iban\", \"routing_number\"]",
-        "which run in the session's LLM proxy",
-        "the task was created through the REST server",
-        "would reach the provider untokenized",
-    ] {
-        assert!(error.contains(needle), "missing {needle:?} in: {error}");
-    }
-    // The refusal is the executor's pre-provisioning check, not the
-    // consumption-time one (which runs after the workspace is provisioned and
-    // wraps its error as "its Extensions could not be resolved or
-    // materialized").
-    assert!(
-        error.contains(&format!(
-            "refusing to launch session {session_id}: refusing to launch: connector(s)"
-        )) && !error.contains("could not be resolved or materialized"),
-        "refused before provisioning, not at consumption: {error}"
-    );
-    assert!(
-        files_containing(&workspace, "marker-ledger-a").is_empty(),
-        "nothing of the connector was materialized into the workspace"
-    );
-
-    let session = sessions
-        .get_session(&session_id)
-        .await
-        .expect("read the session")
-        .expect("the session exists");
-    log.record(format_args!("status: {:?}", session.session.status));
-    assert_eq!(session.session.status.to_string(), "failed");
     let events = sessions.get_session_events(&session_id).await.expect("events");
     log.record(format_args!("events: {events:#?}"));
+    outcome.unwrap_or_else(|error| panic!("the launch is not refused: {error:#}"));
+
+    // The launcher may be started a moment after `start_task` returns.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let recorded = loop {
+        let text = std::fs::read_to_string(&launches).unwrap_or_default();
+        if !text.is_empty() || std::time::Instant::now() > deadline {
+            break text;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    log.record(format_args!("launches: {recorded}"));
+    let first: serde_json::Value = serde_json::from_str(
+        recorded
+            .lines()
+            .next()
+            .unwrap_or_else(|| panic!("the launcher was started: {events:?}")),
+    )
+    .expect("a JSON line");
+    let handed_off = first["handed_off"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the launcher was handed the task's connectors: {first}"));
+    let dirs: Vec<PathBuf> = std::env::split_paths(handed_off).collect();
+    assert_eq!(dirs.len(), 1, "one connector handed over: {dirs:?}");
+    assert_eq!(
+        dirs[0].file_name().and_then(|name| name.to_str()),
+        Some("ledger-a"),
+        "the pattern-declaring connector's directory: {dirs:?}"
+    );
+    let manifest = std::fs::read_to_string(dirs[0].join("extra.toml")).expect("its manifest");
     assert!(
-        events.iter().any(|event| matches!(
+        manifest.contains("shield_patterns = [\"iban\", \"routing_number\"]"),
+        "the launcher reads the patterns from the directory it was handed: {manifest}"
+    );
+    assert!(
+        !files_containing(&workspace, "marker-ledger-a").is_empty(),
+        "the connector's skill was materialized into the workspace"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
             event,
             ah_rest_api_contract::SessionEvent::Error(error)
-                if String::from_utf8_lossy(&error.message).contains("declare shield_patterns")
+                if String::from_utf8_lossy(&error.message).contains("shield_patterns")
         )),
-        "the session's own record carries the refusal: {events:?}"
+        "no shield-pattern refusal in the session's record: {events:?}"
     );
 }
 
-/// M7f, the contrast and the second line of defence: through the server's
-/// real resolution (`refuse_unlaunchable_connector_set`, which the
-/// executor runs before provisioning) and the real consumption seam (which a
-/// relaunch and every role set go through), a connector declaring
-/// `shield_patterns` is refused, as task set and as role set, with nothing
-/// materialized; the same connector without patterns is allowed by both and
-/// materialized.
+/// M7f, through the server's real resolution (`refuse_unlaunchable_connector_set`,
+/// which the executor runs before provisioning) and the real consumption seam
+/// (which a relaunch and every role set go through):
+///
+/// - a task set's pattern-declaring connector is allowed on a launch this
+///   server runs itself, materialized, and handed to the launcher; it is
+///   allowed (its patterns resolved) when the task's image starting point
+///   hands it to a remote REST access point, which delivers the selection to
+///   a server that shields it (S2); it is refused before provisioning when
+///   the image launch may run the session in a cloud VM, whose guest is
+///   delivered no selection yet (S3);
+/// - a role set's pattern-declaring connector is refused by both, with
+///   nothing materialized;
+/// - an unknown pattern name refuses the task set on every route, before
+///   anything is materialized;
+/// - a connector declaring no pattern is allowed everywhere and not handed
+///   over.
 #[tokio::test]
-async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
-    use ah_rest_server::extensions_consume::refuse_unlaunchable_connector_set;
+async fn a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them() {
+    use ah_rest_server::extensions_consume::{
+        ServerLaunchRoute, refuse_unlaunchable_connector_set,
+    };
 
     let mut log = failure_log::FailureLog::new(
         "task_create_extensions_consume",
-        "a_rest_task_without_shield_patterns_is_not_refused_at_launch",
+        "a_rest_task_set_hands_over_shield_pattern_connectors_and_a_role_set_refuses_them",
     );
     let tmp = tempfile::tempdir().unwrap();
     let store_root = tmp.path().join("store");
     install_shield_connector(&store_root, "ledger-a", &["iban"]);
     install_shield_connector(&store_root, "ledger-plain", &[]);
+    install_shield_connector(&store_root, "ledger-bad", &["iban", "customer_email"]);
     // Consumption resolves the Connector Tool Gateway's `ah` for every
     // connector, before it looks at the connector's MCP servers; these declare
     // none, so the executable is never run, and the test binary (which is not
@@ -779,7 +962,6 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
         )
     };
     let db = Database::open_in_memory().await.expect("db");
-    let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
         store_root.clone(),
     ]);
@@ -801,90 +983,176 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
         )]),
         ..ExtensionsRequest::default()
     };
-
-    for (label, request) in [
-        ("task set", task("ledger-a")),
-        ("role set", role("ledger-a")),
-    ] {
-        let err = refuse_unlaunchable_connector_set(
-            &db,
-            &ORG_SCOPE,
-            &request,
-            &with_builtins,
-            &entitlement,
-            ThirdPartyGrantPresence::Absent,
-        )
-        .await
-        .expect_err("a pattern-declaring connector is refused before provisioning");
-        let message = format!("{err:#}");
-        log.record(format_args!("{label}: pre-provisioning refusal: {message}"));
-        assert!(
-            message.contains("[\"ledger-a\"]") && message.contains("[\"iban\"]"),
-            "{label}: {message}"
-        );
-
-        let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
+    let check = |request: ExtensionsRequest, route: ServerLaunchRoute| {
+        let db = &db;
+        let with_builtins = &with_builtins;
+        let entitlement = &entitlement;
+        async move {
+            refuse_unlaunchable_connector_set(
+                db,
+                &ORG_SCOPE,
+                &request,
+                with_builtins,
+                entitlement,
+                ThirdPartyGrantPresence::Absent,
+                route,
+            )
+            .await
+            .map_err(|err| format!("{err:#}"))
+        }
+    };
+    let consume = |request: ExtensionsRequest, label: &str| {
+        let workspace = tmp.path().join(label.replace(' ', "-"));
         std::fs::create_dir_all(&workspace).unwrap();
-        let err = consume_task_extras(
-            &db,
-            &ORG_SCOPE,
-            &request,
-            &installed,
-            agent,
-            &version,
-            &workspace,
-            &entitlement,
-            None,
-        )
+        let db = &db;
+        let with_builtins = &with_builtins;
+        let entitlement = &entitlement;
+        let version = version.clone();
+        async move {
+            let outcome = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
+                db,
+                &ORG_SCOPE,
+                &request,
+                with_builtins,
+                agent,
+                &version,
+                &workspace,
+                entitlement,
+                None,
+                // Every connector needs a session (§ "Every connector call
+                // has a session"); the executor always passes the task's.
+                Some("session-rest-task"),
+            )
+            .await
+            .map_err(|err| format!("{err:#}"));
+            (outcome, workspace)
+        }
+    };
+
+    // The task set: allowed and handed over on a launch this server runs.
+    check(task("ledger-a"), ServerLaunchRoute::ThisServer)
         .await
-        .expect_err("consumption refuses it too");
-        let message = format!("{err:#}");
-        log.record(format_args!("{label}: consumption refusal: {message}"));
-        assert!(
-            message.contains("declare shield_patterns"),
-            "{label}: {message}"
-        );
-        assert!(
-            files_containing(&workspace, "marker-ledger-a").is_empty(),
-            "{label}: nothing was materialized"
-        );
+        .unwrap_or_else(|err| panic!("task set, this server: allowed: {err}"));
+    let (consumed, workspace) = consume(task("ledger-a"), "task set").await;
+    let consumed = consumed
+        .unwrap_or_else(|err| panic!("task set: consumption allows it: {err}"))
+        .expect("something was consumed");
+    log.record(format_args!(
+        "task set: handed off {:?}",
+        consumed.handed_off_connectors
+    ));
+    assert_eq!(
+        consumed.handed_off_connectors,
+        vec![store_root.join("ledger-a")],
+        "the pattern-declaring connector is handed to the launcher"
+    );
+    assert!(
+        !files_containing(&workspace, "marker-ledger-a").is_empty(),
+        "task set: the connector's skill was materialized"
+    );
+    // ... allowed when the task is handed off over REST, which delivers the
+    // selection to a server that shields it (S2; refused before S2) ...
+    check(task("ledger-a"), ServerLaunchRoute::MayHandOffOverRest)
+        .await
+        .unwrap_or_else(|err| panic!("task set, REST hand-off: allowed: {err}"));
+    // ... and refused before provisioning when the task may run in a
+    // delegated VM, which is not delivered the selection.
+    let message = check(task("ledger-a"), ServerLaunchRoute::MayRunInDelegatedVm)
+        .await
+        .expect_err("a hand-off that does not deliver the selection is refused");
+    log.record(format_args!(
+        "task set, may run in a delegated VM: {message}"
+    ));
+    for needle in [
+        "connector(s) [\"ledger-a\"] declare shield_patterns [\"iban\"]",
+        "which run in the session's LLM proxy",
+        "may run the session as a child session in a cloud VM",
+        "would reach the provider untokenized",
+    ] {
+        assert!(message.contains(needle), "missing {needle:?} in: {message}");
     }
 
-    for (label, request) in [
-        ("task set", task("ledger-plain")),
-        ("role set", role("ledger-plain")),
+    // A role set: refused by both, on every route.
+    for route in [
+        ServerLaunchRoute::ThisServer,
+        ServerLaunchRoute::MayHandOffOverRest,
+        ServerLaunchRoute::MayRunInDelegatedVm,
     ] {
-        refuse_unlaunchable_connector_set(
-            &db,
-            &ORG_SCOPE,
-            &request,
-            &with_builtins,
-            &entitlement,
-            ThirdPartyGrantPresence::Absent,
-        )
-        .await
-        .unwrap_or_else(|err| panic!("{label}: a connector without patterns is allowed: {err:#}"));
-        let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
-        std::fs::create_dir_all(&workspace).unwrap();
-        let consumed = consume_task_extras(
-            &db,
-            &ORG_SCOPE,
-            &request,
-            &installed,
-            agent,
-            &version,
-            &workspace,
-            &entitlement,
-            None,
-        )
-        .await
-        .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
-        .expect("something was consumed");
-        log.record(format_args!(
-            "{label}: consumed {:?}, roles {:?}",
-            consumed.session_extras,
-            consumed.roles.keys().collect::<Vec<_>>()
-        ));
+        let message = check(role("ledger-a"), route)
+            .await
+            .expect_err("a role set's pattern-declaring connector is refused");
+        log.record(format_args!("role set, {route:?}: {message}"));
+        assert!(
+            message.contains("[\"ledger-a\"]")
+                && message.contains("[\"iban\"]")
+                && message.contains("in a role's Extension set"),
+            "role set, {route:?}: {message}"
+        );
+    }
+    let (consumed, workspace) = consume(role("ledger-a"), "role set").await;
+    let message = consumed.expect_err("consumption refuses the role set too");
+    log.record(format_args!("role set: consumption refusal: {message}"));
+    assert!(
+        message.contains("declare shield_patterns")
+            && message.contains("in a role's Extension set"),
+        "role set: {message}"
+    );
+    assert!(
+        files_containing(&workspace.join(".ah/roles"), "marker-ledger-a").is_empty(),
+        "role set: nothing was materialized for the role"
+    );
+
+    // An unknown pattern name refuses the task set before anything is written.
+    for route in [
+        ServerLaunchRoute::ThisServer,
+        ServerLaunchRoute::MayHandOffOverRest,
+        ServerLaunchRoute::MayRunInDelegatedVm,
+    ] {
+        let message = check(task("ledger-bad"), route)
+            .await
+            .expect_err("an unknown pattern name is refused");
+        log.record(format_args!("unknown pattern, {route:?}: {message}"));
+        assert!(
+            message.contains("ledger-bad") && message.contains("customer_email"),
+            "unknown pattern, {route:?}: {message}"
+        );
+    }
+    let (consumed, workspace) = consume(task("ledger-bad"), "unknown pattern").await;
+    let message = consumed.expect_err("consumption refuses an unknown pattern name");
+    log.record(format_args!(
+        "unknown pattern: consumption refusal: {message}"
+    ));
+    assert!(
+        message.contains("connector 'ledger-bad' declares shield pattern \"customer_email\""),
+        "{message}"
+    );
+    assert!(
+        files_containing(&workspace, "marker-ledger-bad").is_empty(),
+        "unknown pattern: nothing was materialized"
+    );
+
+    // A connector without patterns: allowed everywhere, not handed over.
+    for (label, request) in [
+        ("plain task set", task("ledger-plain")),
+        ("plain role set", role("ledger-plain")),
+    ] {
+        for route in [
+            ServerLaunchRoute::ThisServer,
+            ServerLaunchRoute::MayHandOffOverRest,
+            ServerLaunchRoute::MayRunInDelegatedVm,
+        ] {
+            check(request.clone(), route)
+                .await
+                .unwrap_or_else(|err| panic!("{label}, {route:?}: allowed: {err}"));
+        }
+        let (consumed, workspace) = consume(request, label).await;
+        let consumed = consumed
+            .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err}"))
+            .expect("something was consumed");
+        assert!(
+            consumed.handed_off_connectors.is_empty(),
+            "{label}: a connector with neither credential nor pattern is not handed over"
+        );
         assert!(
             !files_containing(&workspace, "marker-ledger-plain").is_empty(),
             "{label}: the connector's skill was materialized"
@@ -893,15 +1161,17 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
 }
 
 /// M7f: the pre-provisioning check still refuses a pattern-declaring
-/// connector when another Extension of the set does not load. The
-/// organization enables `ghost`, which is not installed: resolution keeps it
-/// (an unresolvable name is session-affecting) and only loading fails, which
-/// consumption reports on a local launch, but a remote REST or delegated-VM
-/// route never consumes, so the unloadable neighbour must not hide the
-/// connector from the refusal.
+/// connector when another Extension of the set does not load, on a task that
+/// may run in a delegated VM. The organization enables `ghost`, which is not
+/// installed: resolution keeps it (an unresolvable name is session-affecting)
+/// and only loading fails, which consumption reports on a local launch, but a
+/// remote REST or delegated-VM route never consumes, so the unloadable
+/// neighbour must not hide the connector from the refusal.
 #[tokio::test]
 async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
-    use ah_rest_server::extensions_consume::refuse_unlaunchable_connector_set;
+    use ah_rest_server::extensions_consume::{
+        ServerLaunchRoute, refuse_unlaunchable_connector_set,
+    };
 
     let mut log = failure_log::FailureLog::new(
         "task_create_extensions_consume",
@@ -942,6 +1212,7 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
         &with_builtins,
         &entitlement,
         ThirdPartyGrantPresence::Absent,
+        ServerLaunchRoute::MayRunInDelegatedVm,
     )
     .await
     .expect_err("the connector is refused despite its unloadable neighbour");
@@ -1013,13 +1284,17 @@ fn install_connector_with_credential(root: &Path, name: &str, credentials: Conne
             // `forbidden_tools = ["*"]` policy rules out, so the wildcard
             // becomes one named tool. `[connector_policy]` is the manifest's
             // last table, so a key appended before the credential's
-            // array-of-tables lands in it.
+            // array-of-tables lands in it. A tool's segments name a
+            // capability, so they follow the registry's naming rule
+            // (lowercase ASCII letters, digits and '_'), as in
+            // `shield_connector_manifest`.
+            let tool = name.replace('-', "_");
             text = text.replace(
                 "forbidden_tools = [\"*\"]",
-                &format!("forbidden_tools = [\"{name}.accounts.delete\"]"),
+                &format!("forbidden_tools = [\"{tool}.accounts.delete\"]"),
             );
             text.push_str(&format!(
-                "write_gated_tools = [{{ tool = \"{name}.bills.categorize\", capability = \"ledger.categorize\", \
+                "write_gated_tools = [{{ tool = \"{tool}.bills.categorize\", capability = \"ledger.categorize\", \
                  artifact_dir = \"departments/finance/outbox/{name}\" }}]\n\
                  \n[[executor_credentials]]\nname = \"{name}-write-key\"\nservice = \"ledger\"\n\
                  kind = \"api_key\"\ninject_as = {{ env = \"LEDGER_API_KEY\" }}\n"
@@ -1063,7 +1338,6 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
     install_connector_with_credential(&store_root, "ledger-keyed", ConnectorCredentials::Session);
     install_connector_with_credential(&store_root, "ledger-open", ConnectorCredentials::None);
     let db = Database::open_in_memory().await.expect("db");
-    let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
         store_root.clone(),
     ]);
@@ -1097,6 +1371,7 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
             &with_builtins,
             &entitlement,
             ThirdPartyGrantPresence::Present,
+            ah_rest_server::extensions_consume::ServerLaunchRoute::ThisServer,
         )
         .await
         .expect_err("a credentialed connector is refused before provisioning");
@@ -1115,22 +1390,26 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
             &with_builtins,
             &entitlement,
             ThirdPartyGrantPresence::Absent,
+            ah_rest_server::extensions_consume::ServerLaunchRoute::ThisServer,
         )
         .await
         .unwrap_or_else(|err| panic!("{label}: a trusted-local session is allowed: {err:#}"));
 
         let workspace = tmp.path().join(format!("refused-{}", label.replace(' ', "-")));
         std::fs::create_dir_all(&workspace).unwrap();
-        let err = consume_task_extras(
+        let err = ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
             &db,
             &ORG_SCOPE,
             &request,
-            &installed,
+            &with_builtins,
             agent,
             &version,
             &workspace,
             &entitlement,
             None,
+            // Every connector needs a session (§ "Every connector call has a
+            // session"); the executor always passes the task's.
+            Some("session-rest-task"),
         )
         .await
         .expect_err("consumption refuses it too");
@@ -1157,6 +1436,7 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
             &with_builtins,
             &entitlement,
             ThirdPartyGrantPresence::Present,
+            ah_rest_server::extensions_consume::ServerLaunchRoute::ThisServer,
         )
         .await
         .unwrap_or_else(|err| {
@@ -1164,16 +1444,19 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
         });
         let workspace = tmp.path().join(format!("allowed-{}", label.replace(' ', "-")));
         std::fs::create_dir_all(&workspace).unwrap();
-        consume_task_extras(
+        ah_rest_server::extensions_consume::consume_task_extras_with_builtins(
             &db,
             &ORG_SCOPE,
             &request,
-            &installed,
+            &with_builtins,
             agent,
             &version,
             &workspace,
             &entitlement,
             None,
+            // Every connector needs a session (§ "Every connector call has a
+            // session"); the executor always passes the task's.
+            Some("session-rest-task"),
         )
         .await
         .unwrap_or_else(|err| panic!("{label}: consumption allows it: {err:#}"))
@@ -1297,6 +1580,7 @@ async fn a_third_party_task_with_an_executor_only_connector_is_refused_at_launch
             &with_builtins,
             &entitlement,
             ThirdPartyGrantPresence::Present,
+            ah_rest_server::extensions_consume::ServerLaunchRoute::ThisServer,
         )
         .await
         .expect_err("an executor-only connector is refused before provisioning");
@@ -1316,6 +1600,7 @@ async fn a_third_party_task_with_an_executor_only_connector_is_refused_at_launch
             &with_builtins,
             &entitlement,
             ThirdPartyGrantPresence::Absent,
+            ah_rest_server::extensions_consume::ServerLaunchRoute::ThisServer,
         )
         .await
         .unwrap_or_else(|err| panic!("{label}: a trusted-local session is allowed: {err:#}"));
@@ -1345,6 +1630,7 @@ async fn a_third_party_task_with_an_executor_only_connector_is_refused_at_launch
         &with_builtins,
         &entitlement,
         ThirdPartyGrantPresence::Present,
+        ah_rest_server::extensions_consume::ServerLaunchRoute::ThisServer,
     )
     .await
     .expect_err("quickbooks-accounting is refused before provisioning");
@@ -1371,6 +1657,7 @@ async fn a_third_party_task_with_an_executor_only_connector_is_refused_at_launch
             &with_builtins,
             &entitlement,
             ThirdPartyGrantPresence::Present,
+            ah_rest_server::extensions_consume::ServerLaunchRoute::ThisServer,
         )
         .await
         .unwrap_or_else(|err| {

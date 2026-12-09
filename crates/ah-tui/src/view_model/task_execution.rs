@@ -2884,6 +2884,7 @@ mod tests {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
 
         let mut arena =
@@ -3067,6 +3068,7 @@ mod tests {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
         let metadata = TaskMetadataViewModel {
             repository: task.repository.clone(),
@@ -3904,6 +3906,7 @@ mod tests {
             activity: vec![],
             delivery_status: vec![],
             working_dir: None,
+            handle: None,
         };
         let metadata = TaskMetadataViewModel {
             repository: task.repository.clone(),

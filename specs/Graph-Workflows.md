@@ -865,7 +865,13 @@ and every step signed for the run's organization).
   out: a `budget_exhausted` blocker names the unit, nothing more is admitted
   or decided, in-flight work only reports, and the run never converges.
   An unknown test, `until`, item list, carried value, deadline, correlation
-  or input blocks (`condition_unknown`) and never selects the false branch.
+  or input never selects the false branch. While any operand can still
+  change (a deadline or correlation still to arrive, an operation not yet
+  settled), it blocks (`condition_unknown`). When every operand is the run's
+  input or a settled result, it never can, and the run settles `failed` with
+  that `condition_unknown` as its error, keeping its operations' receipts.
+  ☐ Not built: an input-only unknown blocks today
+  ([GW18](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
 - Script stdout is data/log output. Engine directives are interpreted only on
   explicitly trusted router channels, not arbitrary node output or trigger data.
   [status:implemented] for operations: an execution's stdout and stderr are
@@ -883,8 +889,13 @@ asset the definition lists — and `input`); `GET` lists a task's runs,
 `GET /{runId}` reads one with every node instance it materialized (in
 materialization order), `GET /{runId}/wait?timeoutMs=` holds until it
 settles, and `POST /{runId}/cancel` (`If-Match` its ETag) cancels it.
-Starting and cancelling are role-gated to `{manager, supervisor}`; reading is
-open to every session of the task. `GET /sdk` advertises
+`POST /{runId}/budget` (`If-Match` its ETag) raises a frozen run's
+`maxDurationSeconds` or `maxCostTokens`, within every ancestor's budget, and
+the run resumes; a run that is `blocked` is otherwise left by `cancel`
+(☐ not built:
+[GW18](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)).
+Starting, cancelling and raising a budget are role-gated to
+`{manager, supervisor}`; reading is open to every session of the task. `GET /sdk` advertises
 `contracts.workflowRuns` (versions, lifecycle, the built-in gates) and
 `limits.workflowRuns`, `workflowRunInstances` and `workflowRunWaitMs`; both
 SDKs negotiate it (`startWorkflowRun`, `readWorkflowRun`, `listWorkflowRuns`,
@@ -958,9 +969,16 @@ of these:
   than whoever started the work. Within that role it reaches what a node's
   program needs: it reads the task (its record, sessions, graph, loop state,
   budget, operations, events and runs, memory, context files, milestones),
-  creates, cancels, resumes and reconciles operations, delivers wait events,
-  and starts and cancels runs — each of which inherits its path (above) — and
-  it uses the task's data routes as any token of its role does. Nothing
+  creates operations and starts runs, each of which inherits its path
+  (above), and cancels, resumes, reconciles and delivers wait events only to
+  operations and runs within its own lineage (those whose recorded path
+  passes through its operation); acting on another lineage needs a
+  `crossRun` capability the run's definition declares for that target, and
+  every reconcile receipt names the execution and the evidence that
+  resolved it. Any other target answers `403`. It uses the task's data
+  routes as any token of its role does. ☐ Not built: today the token acts
+  task-wide within its role (GW17 in the
+  [milestones](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)). Nothing
   else: spawning or branching a session directly, a session's lifecycle
   (`pause`, `resume`, `stop`, delete) and `submitResult`, `putGraph` and
   `writeLoopState` are refused to it (`403`, in the SDK route allowlist

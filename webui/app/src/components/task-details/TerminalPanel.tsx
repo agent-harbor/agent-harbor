@@ -217,6 +217,13 @@ export interface TerminalPanelProps {
    * this on enables input on the same terminal and socket.
    */
   inputEnabled?: boolean;
+  /**
+   * Whether the terminal takes the focus when it shows (default true). Off for
+   * a terminal shown beside a form that holds the focus (the Manager's, beside
+   * a reframed question, TDP-AREQ26): it takes input once the operator clicks
+   * into it.
+   */
+  autoFocus?: boolean;
   class?: string;
   /** Test seam: build the socket (defaults to a real `WebSocket`). */
   createSocket?: (url: string) => TerminalSocket;
@@ -315,6 +322,26 @@ const STRIP_ICON: Record<keyof typeof STRIP_TONE, JSX.Element> = {
     );
   },
 };
+
+/**
+ * The event a terminal dispatches (bubbling, from its frame) when its leave
+ * key is pressed, so whatever holds it (a question's embedded view, later the
+ * centre column) moves the focus out. xterm.js takes Esc and Tab for the
+ * agent and stops them, so without a key of its own a terminal is left only
+ * with the pointer.
+ */
+export const TERMINAL_LEAVE_EVENT = 'ah-terminal-leave';
+
+/**
+ * The single "leave the terminal" key, read in the capture phase before
+ * xterm.js sees it, like the link-list chord. None is bound yet: ux-home is
+ * proposing Ctrl+] to the operator (2026-12-01), and until a key is approved
+ * a terminal is left with a click outside it. Binding the key is a change
+ * here and nowhere else.
+ */
+export function isTerminalLeaveKey(_event: KeyboardEvent): boolean {
+  return false;
+}
 
 /** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
 export function isLinkListChord(event: KeyboardEvent): boolean {
@@ -627,11 +654,21 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   // Ctrl+Shift+L opens the link list. Taken in the capture phase, before
   // xterm.js's own input element sees the key, so it is never sent to the
   // agent; Ctrl+L alone still is (TLINK-AREQ5).
-  const onLinkListChord = (event: KeyboardEvent) => {
-    if (!isLinkListChord(event)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void openLinkList()?.();
+  //
+  // The terminal frame's own keys are all read here, in one place: the link
+  // list's chord and the leave key (`isTerminalLeaveKey`, none bound yet).
+  const onFrameKey = (event: KeyboardEvent) => {
+    if (isLinkListChord(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      void openLinkList()?.();
+      return;
+    }
+    if (isTerminalLeaveKey(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      frame?.dispatchEvent(new CustomEvent(TERMINAL_LEAVE_EVENT, { bubbles: true }));
+    }
   };
 
   onMount(() => {
@@ -640,8 +677,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
     if (isServer || container === undefined) return;
 
     // Capture phase: the chord is seen before xterm.js's input element.
-    frame?.addEventListener('keydown', onLinkListChord, true);
-    onCleanup(() => frame?.removeEventListener('keydown', onLinkListChord, true));
+    frame?.addEventListener('keydown', onFrameKey, true);
+    onCleanup(() => frame?.removeEventListener('keydown', onFrameKey, true));
 
     const cols = props.initialCols ?? DEFAULT_COLS;
     const rows = props.initialRows ?? DEFAULT_ROWS;
@@ -834,7 +871,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // An interactive terminal is ready to type into as soon as it shows
       // (a hidden one cannot take focus: again at the swap).
       const focusIfInteractive = () => {
-        if (!readOnly() && props.inputEnabled !== false) term.focus?.();
+        if (!readOnly() && props.inputEnabled !== false && props.autoFocus !== false)
+          term.focus?.();
       };
       focusIfInteractive();
       onRevealed = focusIfInteractive;
@@ -966,13 +1004,14 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       // The keyboard list of the links on screen (TLINK-AREQ5).
       focusTerminal = () => term.focus?.();
-      // Shown after being warm: the same terminal starts taking focus.
+      // Shown after being warm: the same terminal starts taking focus, unless
+      // the form beside it holds the focus (`autoFocus` off).
       runWithOwner(owner, () =>
         createEffect(
           on(
             () => props.inputEnabled !== false,
             enabled => {
-              if (enabled && !readOnly()) term.focus?.();
+              if (enabled && !readOnly() && props.autoFocus !== false) term.focus?.();
             },
             { defer: true },
           ),

@@ -1,0 +1,135 @@
+#+TITLE: The Git inspection of a session whose working copy is bound over the source path reads the source checkout, so the agent's work is never recorded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor @ =tui-session-run= (TUI Workspace Tools M2, option A, on top of =d74309aaac=), on nixos-ci-bare-003 with its ZFS test dataset and its AgentHarborFS daemon =agent-harbor-db613607=. Reproduced with a temporary probe in =crates/ah-cli/tests/session_run_snapshot.rs= (not committed).
+  :area: =crates/ah-cli/src/run_sessions.rs= (the launch baseline in =RunSessions= registration, =freeze_git_inspection=); =crates/ah-rest-server/src/session_git.rs= (=record_session=, =finalize_end=); =crates/ah-cli/src/agent/start.rs= (=settle_launch_workspace=, which settles the row before it removes the working copy)
+  :END:
+
+* Observed
+
+  A direct =cow-overlay= launch whose working copy is bound over the source
+  path in the agent's mount namespace (a ZFS clone; on Linux, since TUI
+  Workspace Tools M2 option A, also an AgentHarborFS branch made through the
+  kernel transport) records its workspace as specified: =mountPath= is the
+  source path, =boundClone.clonePath= the clone or branch directory. The
+  session's Git inspection then reads the source checkout, outside the view,
+  and never the working copy the agent changed.
+
+  The probe used the fixture of =session_run_snapshot.rs=. Its stand-in
+  =claude= wrote =agent-only.txt= (untracked) into its working directory, the
+  source path inside the view. While the agent waited, the probe wrote
+  =host-only.txt= into the source checkout on the host, outside the view, then
+  released the agent and let the launch end. For both providers:
+
+  #+begin_example
+  # while the session ran
+  $ ah session files <id>
+  (nothing)
+  # after it ended
+  $ ah session files <id>
+  added	host-only.txt
+  $ ah session diff <id>
+  diff --git a/host-only.txt b/host-only.txt
+  new file mode 100644
+  #+end_example
+
+  =agent-only.txt= is in neither, and =host-only.txt=, which the agent never
+  saw, is reported as the session's change. The same holds for anything the
+  agent commits: the clone or branch has its own copy of the repository, so
+  the source checkout's history does not move either.
+
+* Expected
+
+  - =specs/CLI/session.md= § "ah session files/file/diff": "each session
+    records its working-tree baseline at launch and freezes its endpoint
+    before terminal status publication". § "ah session files": the command
+    "Lists all files that were modified during the agent session". The
+    session's working tree is the one its agent worked in.
+  - =specs/CLI/README.md= § "Session Workspace Recording": =workspace_path=
+    is "where the agent's processes run". For a working copy bound over the
+    source path, the working copy's own path is "recorded beside it as the
+    bound clone". The record therefore names the directory the inspection
+    should read.
+  - =specs/TUI-PRD.md= § "Where the tool runs": a workspace tool runs "In the
+    task's workspace — the session's branch checkout". A recorded diff that
+    shows the source checkout instead disagrees with what the same session's
+    tools show through =ah session run=.
+
+  Which path the inspection reads for a working copy bound over the source
+  path is not specified. Proposed: the working copy the agent worked in, as
+  seen at the source path inside the session's view, so that the recorded
+  changes are the agent's.
+
+* Evidence
+
+  Measured on nixos-ci-bare-003 with a debug =ah 0.6.17-dev= built from the
+  checkout above: two temporary tests appended to
+  =crates/ah-cli/tests/session_run_snapshot.rs= (one with =Provider::Zfs=, one
+  with =Provider::AgentHarborFs=), run with =just test-rust-package-focused
+  ah-cli --no-capture -E 'binary_id(=ah-cli::session_run_snapshot) &
+  test(zz_probe)'=. Each launched the fixture's session, printed the recorded
+  workspace and =ah session files <id>=, wrote =host-only.txt= into
+  =fixture.repo= (the source checkout, outside the view), released the agent,
+  waited for the launch to end, and printed =ah session files= and =ah
+  session diff=. The recorded workspaces were
+  ={"snapshotProvider":"agentharborfs","mountPath":"<repo>","boundClone":{"clonePath":"/run/user/1013/agentharborfs-…/branches/32da86da908ddeca","dataset":""},…}=
+  and ={"snapshotProvider":"zfs","mountPath":"<repo>","boundClone":{"clonePath":"/tmp/ah-zfs-clones/…","dataset":"zfs_root/AH_test_zfs/test_dataset-ah_branch_…"},…}=.
+  The outputs are in Observed. The probe tests were removed afterwards and
+  were not committed.
+
+  Why, read from the code (not measured separately):
+
+  - The launch baseline is captured when the launcher registers the row, on
+    the row's =workspace_path= column, the checkout the launch started from
+    (=record_start_for_launch= / =record_start=). The working copy does not
+    exist yet, so this reads the source checkout. That is the same content the
+    working copy starts from, so the baseline itself is right.
+  - The end is frozen by the process that settles the row
+    (=freeze_git_inspection=, on the same =workspace_path= column). For a bound
+    launch that is the outer launch or its recorder, outside the agent's mount
+    namespace: =settle_launch_workspace= settles the row after the re-run
+    inside the view returns, and only then removes the working copy. Outside
+    the view the source path is the source checkout.
+  - The daemon's =session_git::record_session= reads =workspace.mountPath=,
+    which is the source path for a bound working copy, from outside the view
+    too. Live inspection answers (=ah session files=, =diff= while the session
+    runs) read the same path.
+  - =RunSessions::record_workspace= writes only the row's =runtime_config=
+    =workspace= object. The =workspace_path= column keeps the source checkout
+    in every case.
+
+  Before option A, a direct AgentHarborFS kernel-transport launch recorded the
+  branch directory as =mountPath=, but the launcher still froze the end on the
+  =workspace_path= column, the source checkout. The daemon's end on
+  =mountPath= then differed from the baseline's workspace, which
+  =finalize_end= refuses ("inspection workspace changed"). This was read from
+  the code, not reproduced.
+
+* Suggested direction
+
+  1. Decide in =specs/CLI/session.md= what the inspection of a bound session
+     reads. Either the bound clone's own path (=boundClone.clonePath=), mapped
+     to the baseline's workspace, or the source path read inside the
+     session's path-preserving view (=branch_context::run_in_bound_view=), as
+     =ah session run= does.
+  2. Freeze the end before the launch removes the working copy. The order in
+     =settle_launch_workspace= already does this. Keep it, and pin it with a
+     test.
+  3. Test it end to end in =session_run_snapshot.rs=, for ZFS, Btrfs and
+     AgentHarborFS FUSE. The agent writes a file and makes a commit in its
+     working copy, the test writes a file into the source checkout on the
+     host, and after the session ends =ah session files= lists the agent's
+     file and commit and not the host's file. Prove the test by reverting the
+     fix and seeing it fail.
+
+* Related
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org=, M2 (option A;
+    the ZFS/Btrfs bound-launch entry, which keeps =mountPath= the source path
+    so that readers keep working once the clone is gone)
+  - =issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org=
+    (its suggested direction 5 assumed the inspection read the branch
+    directory)
+  - =issues/2026-11-20-a-rest-server-real-agent-sessions-files-answer-500-once-it-ends-because-nothing-records-its-git-end.org=

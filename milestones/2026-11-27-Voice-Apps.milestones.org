@@ -143,6 +143,8 @@
 
 *** Deliverables
     - [ ] Each gap the P milestones find, drafted old → new and approved before it is applied
+      2026-11-30: § Arbitration, the window opens when the first hit reaches the hub (found by VA-P3); approved by ZK (voice-apps q9), applied in 17be140b29
+    - [X] § The verifier: the few-shot agent alone is the default for a =phrase= trigger, with reasoning off unless the app turns it on; =rules= and =rules-then-agent= stay available, chosen explicitly (found by VA-P2b–P2d: on the fresh set G the agent met every threshold and the rules did not, results/va-p2d-2026-12-02.md); approved 2026-12-03 by ZK (via voice-mgr), applied with the three open verification items in VA-X2 and VA-X3
 
 *** Verification
     - test_name: just lint-specs
@@ -206,20 +208,23 @@
 
 ** VA-P2: Verifier bench (rules, agent, rules-then-agent)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VA-P1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Rules and the verifier prompt for Пансион, drafted from the operator's phrases (D12)
-    - [ ] Accuracy against labels pre-registered in the corpus, with latency p50 and p90 and the cost per verdict, on the P1 transcripts (large-v3 and turbo pinned to =bg=)
+    - [X] Rules and the verifier prompt for Пансион, drafted from the operator's phrases (D12)
+      Question 2 § 3.4's, verbatim, fixed in p2-preregistration.md (thresholds approved 2026-11-30 by ZK, voice-apps q9; reasoning arm chosen by ZK, q10)
+    - [X] Accuracy against labels pre-registered in the corpus, with latency p50 and p90 and the cost per verdict, on the P1 transcripts (large-v3 and turbo pinned to =bg=)
+      2026-11-30 (results/va-p2-2026-11-30.md): the gated cell (rules-then-agent, reasoning off, clean large-v3) is not viable: 30 of 40, 5 of 36 wrong accepts, p90 1.86 s. With reasoning on, accuracy reaches 39 of 40 with 1-3 of 36 wrong, but p90 is 20-27 s. Every wrong accept is a later or asked intention; the guesthouse sense is never accepted. Follow-ups listed there need their own pre-registration.
 
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/check_p2_results.py
       description: Recomputes the confusion matrices and the intervals
-      threshold: to be pre-registered and approved before the run
-      status: pending
+      threshold: approved 2026-11-30 by ZK (voice-apps q9)
+      status: passed
+      note: the bench ran and the scorer recomputes every cell; the gated cell is not viable
 
 ** VA-P3: The trigger pipeline on fixtures
    :PROPERTIES:
@@ -358,10 +363,14 @@
 
 *** Deliverables
     - [ ] Validator, install handler and runtime handler; the voice source adapter; the voice caller adapter for Execution Profiles
+    - [ ] Arbitration of different triggers in one utterance (Voice-Apps.md § Arbitration): one arbitration per VAD segment, candidates verified in onset order, the first that passes starts the only session, the others' excerpts dropped
 
 *** Verification
     - test_name: voice_app_extension_install_and_trigger
       description: Installing the fixture Extension registers its triggers; a fixture utterance starts a session under its narrowed profile; disabling stops acceptance
+      status: pending
+    - test_name: voice_app_one_utterance_two_triggers_starts_one_session
+      description: With the Manager's leader trigger and a fixture app's phrase trigger both registered, a fixture utterance "<leader>, start the <phrase> game" through a real hub starts exactly one session, the Manager's, whose request contains the phrase; the app's excerpt is dropped and no second session starts. Control: the phrase alone starts the app's session
       status: pending
 
 ** VA-I4: [setup]: plan, approval, owned resources, rollback
@@ -520,6 +529,14 @@
     - test_name: va_x2_operator_session
       description: The operator starts each session; the audit rows show each trigger decision; no audio is kept
       status: pending
+    - test_name: va_x2_verifier_own_voice
+      description: The verifier on the operator's own starts and other uses of the trigger word, spoken in the pilot room and transcribed by the deployed STT. Not yet tested; the verifier benches used =say -o= fixtures only
+      threshold: pre-registered and approved before the run
+      status: pending
+    - test_name: va_x2_verifier_tv_heard
+      description: Television or radio speech heard by the endpoint over a stretch of ordinary viewing yields no =real= verdict. Not yet tested
+      threshold: pre-registered and approved before the run
+      status: pending
 
 ** VA-X3: The first session with the child
    :PROPERTIES:
@@ -535,4 +552,8 @@
 *** Verification
     - test_name: va_x3_operator_session
       description: Only after VA-P9 passes and the operator approves this session on a trusted device
+      status: pending
+    - test_name: va_x3_verifier_child_phrasing
+      description: The verifier on the child's own ways of starting the game and of using the trigger word otherwise; recorded only with the operator's explicit consent for that run, kept on his devices. Not yet tested; every bench phrase was an adult's
+      threshold: pre-registered and approved before the run
       status: pending

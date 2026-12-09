@@ -42,6 +42,12 @@ mod status_bar_gutter;
 #[path = "../ah-config-types/src/workspace_tools.rs"]
 mod workspace_tools;
 
+// `[agent-config]` (Shared Agent Configuration, SAC-M1) is included from its
+// one declaration too: the per-layer types the runtime loader validates with.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/agent_config/schema.rs"]
+mod agent_config_schema;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -52,6 +58,12 @@ mod manager;
 #[allow(dead_code)]
 #[path = "../ah-config-types/src/milestones.rs"]
 mod milestones;
+
+// `[fleet-balance]` (Fleet Balance FBAL-M2) is included from its one
+// declaration: the file needs only `std`, `serde`, `serde_json` and `schemars`.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/fleet_balance.rs"]
+mod fleet_balance;
 
 // `[starting-points.<name>]` (Named Starting Points NSP1) is included from its
 // one declaration: the file needs only `std`, `serde` and `schemars`.
@@ -443,8 +455,10 @@ mod schema {
         /// 0 to 4.
         pub gutter: Option<super::status_bar_gutter::StatusBarGutter>,
         /// The widgets the status row shows, in order, in every view: widget
-        /// names in braces separated by spaces; up to two `{spacer}`s split
-        /// it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14).
+        /// names in braces separated by spaces, each optionally with its
+        /// priority after a colon (`{cost:80}`, 0 to 99, a higher priority kept
+        /// longer); up to two `{spacer}`s split it into the left, centre and
+        /// right groups (SVSB-AREQ8, SVSB-AREQ14, SVSB-AREQ15).
         /// Unset: each view's default template.
         pub template: Option<String>,
         /// The native live recorder's template; wins over `template`.
@@ -453,21 +467,7 @@ mod schema {
         pub template_post_record: Option<String>,
         /// The Agent Activity view's template; wins over `template`.
         pub template_activity: Option<String>,
-        /// The order in which widgets give up their space on a narrow row,
-        /// replacing steps 7 to 12 of "When the row is too narrow"; a widget it
-        /// does not list drops before every listed one.
-        pub drop_order: Option<Vec<String>>,
-        /// A shortcut widget's tier, overriding its default (SVSB-AREQ14):
-        /// `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a
-        /// contributed widget given a tier is a shortcut. `drop-order` wins for
-        /// the widgets it lists.
-        pub tiers: Option<std::collections::BTreeMap<String, ShortcutTier>>,
     }
-
-    /// A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to
-    /// 3 (dropped first).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-    pub struct ShortcutTier(#[schemars(range(min = 1, max = 3))] pub u8);
 
     /// `tui.status-bar.cost`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -617,6 +617,9 @@ mod schema {
         pub max_upload_bytes_per_second: Option<u64>,
         /// Run at the idle IO priority and a lowered CPU priority (default true).
         pub low_priority: Option<bool>,
+        /// The longest one session's conversion may take, in seconds
+        /// (default 600; 0 is no limit).
+        pub conversion_time_limit_secs: Option<u64>,
     }
 
     /// Minimal history section for schema generation
@@ -913,6 +916,14 @@ mod schema {
         /// Allow requesting a device or service proxy token from a server whose
         /// URL is plain http:// to a non-loopback host (default false).
         pub allow_plain_http: Option<bool>,
+        /// For a hub `ah server start` runs: commit each usage record the
+        /// remote proxy posts as a database row before answering (default
+        /// false). Taken only from the layers the server's operator controls.
+        pub persist_usage: Option<bool>,
+        /// With persist-usage on, the days a stored usage record is kept after
+        /// it was written (at least 1; default 30).
+        #[schemars(range(min = 1))]
+        pub usage_retention_days: Option<u32>,
         /// Agents (names as --agent takes them) that launch directly with the
         /// device's own login even when remote mode is on (default none).
         pub direct_agents: Option<Vec<String>>,
@@ -1296,6 +1307,9 @@ mod schema {
         pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
+        // Mirrors `SchemaRoot::fleet_balance` (attributes included).
+        #[serde(default, rename = "fleet-balance")]
+        pub fleet_balance: Option<super::fleet_balance::FleetBalanceConfig>,
         pub history: Option<History>,
         pub import: Option<Import>,
         #[serde(rename = "data-sources")]
@@ -1320,6 +1334,10 @@ mod schema {
         #[serde(rename = "vcs-activity-metrics")]
         pub vcs_activity_metrics: Option<VcsActivityMetrics>,
         pub intents: Option<Intents>,
+        // Mirrors `SchemaRoot::agent_config` (attributes included).
+        #[serde(default, rename = "agent-config")]
+        #[schemars(with = "super::agent_config_schema::AgentConfigSection")]
+        pub agent_config: Option<super::agent_config_schema::AgentConfigSection>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
@@ -1393,6 +1411,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/workspace_tools.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/agent_config/schema.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

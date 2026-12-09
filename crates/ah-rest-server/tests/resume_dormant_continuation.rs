@@ -356,6 +356,7 @@ fn task_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -785,6 +786,178 @@ async fn codex_resume_keeps_the_recorded_cli_version() {
         "the queued turn is not a turn of the rollout: {contents}"
     );
     assert_eq!(launch_prompt.as_deref(), Some("please continue the task"));
+    handle.stop().await.expect("stop");
+}
+
+/// A Claude Code session left Dormant mid-turn (its process lost with the
+/// server under it) resumes the conversation it had, not just its first
+/// prompt. Its recorded history holds the prompt as typed user input and the
+/// agent's tool call and result as `ToolUse` / `ToolResult` events naming the
+/// call's id, as the session-file projection records them; the call is
+/// recorded twice (started, then completed), and the agent's message and
+/// thinking are prefixed log lines.
+///
+/// The regenerated transcript the resumed process is launched over carries
+/// the prompt, the tool call under the id the agent gave it with its input,
+/// the result answering that id, and the agent's message without its prefix;
+/// the wake-up is the launch prompt, not a turn of the file. Before the fix
+/// the reconstruction dropped every tool event, so the transcript held the
+/// prompt alone and the resumed agent lost the work of its first launch.
+#[tokio::test]
+async fn claude_resume_carries_the_recorded_tool_turns() {
+    use ah_rest_api_contract::SessionToolStatus;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let root = tmp.path().join("fork");
+    let factory: ProviderFactory =
+        Arc::new(move |_ws: &Path| Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _));
+    // Only the built-in writers: Claude Code is the production `for_forks`
+    // writer, stamped with the version the session recorded.
+    let machine = ProductionResumeMachinery::new(factory, launcher.clone());
+
+    let workspace = tmp.path().join("ws");
+    let metadata = SessionMetadata::new("sess-claude".to_string(), workspace.clone())
+        .with_agent_version("2.1.312");
+    let read_args = serde_json::json!({ "file_path": "/work/a.txt" });
+    let history = vec![
+        SessionEvent::user_input("Read a.txt, then report.".into(), "text", None, None, 1),
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "[session-file:thinking] The file comes first.".into(),
+            None,
+            2,
+        ),
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "[session-file:agent] Reading the file.".into(),
+            None,
+            3,
+        ),
+        SessionEvent::tool_use(
+            "Read".into(),
+            read_args.to_string(),
+            "toolu_0000".into(),
+            SessionToolStatus::Started,
+            4,
+        ),
+        SessionEvent::tool_use(
+            "Read".into(),
+            read_args.to_string(),
+            "toolu_0000".into(),
+            SessionToolStatus::Completed,
+            5,
+        ),
+        SessionEvent::tool_result(
+            "Read".into(),
+            "contents of a.txt".into(),
+            "toolu_0000".into(),
+            SessionToolStatus::Completed,
+            6,
+        ),
+        // A result whose call is not in the history cannot be a turn.
+        SessionEvent::tool_result(
+            "Read".into(),
+            "an orphaned result".into(),
+            "toolu_9999".into(),
+            SessionToolStatus::Completed,
+            7,
+        ),
+    ];
+    let ctx = ResumeContext {
+        session_id: "sess-claude".to_string(),
+        resume_generation: "resume-generation-1".to_string(),
+        agent_type: AgentType::ClaudeCode,
+        // The archive round-trip is covered elsewhere; this test reads the
+        // transcript the forker regenerated.
+        agent_name: None,
+        workspace_path: workspace.clone(),
+        workspace_provider: None,
+        history,
+        observed_timeline: Some(ObservedEventTimeline::new(AgentType::ClaudeCode, metadata)),
+        queued_messages: vec!["Call trace_info again.".to_string()],
+    };
+
+    let workspace_for_assert = workspace;
+    let handle = machine.resume(ctx).await.expect("resume a claude session");
+    let (path, launch_prompt, recover_from) = {
+        let launched = launcher.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1, "exactly one process launched");
+        (
+            launched[0].1.session_file_path.clone().expect("regenerated transcript"),
+            launched[0].1.launch_prompt(),
+            launched[0].1.recover_from_cwd.clone(),
+        )
+    };
+    // The launcher is told where the lost execution ran, so it can resume
+    // that execution's own transcript when the history is behind it.
+    assert_eq!(
+        recover_from.as_deref(),
+        Some(workspace_for_assert.as_path())
+    );
+    let contents = std::fs::read_to_string(&path).expect("read regenerated transcript");
+    let entries: Vec<serde_json::Value> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSONL entry"))
+        .filter(|entry: &serde_json::Value| {
+            matches!(entry["type"].as_str(), Some("user" | "assistant"))
+        })
+        .collect();
+    let blocks = |entry: &serde_json::Value| -> Vec<serde_json::Value> {
+        match &entry["message"]["content"] {
+            serde_json::Value::Array(blocks) => blocks.clone(),
+            serde_json::Value::String(text) => {
+                vec![serde_json::json!({ "type": "text", "text": text })]
+            }
+            other => panic!("unexpected content {other}: {contents}"),
+        }
+    };
+    let turns: Vec<(String, Vec<serde_json::Value>)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["type"].as_str().unwrap_or_default().to_string(),
+                blocks(entry),
+            )
+        })
+        .collect();
+    assert_eq!(turns.len(), 4, "prompt, message, call, result: {contents}");
+
+    assert_eq!(turns[0].0, "user", "{contents}");
+    assert_eq!(
+        turns[0].1[0]["text"], "Read a.txt, then report.",
+        "{contents}"
+    );
+    assert_eq!(turns[1].0, "assistant", "{contents}");
+    assert_eq!(turns[1].1[0]["text"], "Reading the file.", "{contents}");
+    assert_eq!(turns[2].0, "assistant", "{contents}");
+    assert_eq!(turns[2].1.len(), 1, "one call, recorded twice: {contents}");
+    assert_eq!(turns[2].1[0]["type"], "tool_use", "{contents}");
+    assert_eq!(
+        turns[2].1[0]["id"], "toolu_0000",
+        "the agent's own call id: {contents}"
+    );
+    assert_eq!(turns[2].1[0]["name"], "Read", "{contents}");
+    assert_eq!(turns[2].1[0]["input"], read_args, "{contents}");
+    assert_eq!(turns[3].0, "user", "{contents}");
+    assert_eq!(turns[3].1[0]["type"], "tool_result", "{contents}");
+    assert_eq!(turns[3].1[0]["tool_use_id"], "toolu_0000", "{contents}");
+    assert!(
+        contents.contains("contents of a.txt"),
+        "the call's result is in the transcript: {contents}"
+    );
+    for absent in [
+        "an orphaned result",
+        "The file comes first.",
+        "[session-file:",
+        "Call trace_info",
+    ] {
+        assert!(
+            !contents.contains(absent),
+            "{absent:?} is not in the transcript: {contents}"
+        );
+    }
+    assert_eq!(launch_prompt.as_deref(), Some("Call trace_info again."));
     handle.stop().await.expect("stop");
 }
 

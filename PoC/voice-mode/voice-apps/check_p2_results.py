@@ -26,7 +26,7 @@ sys.path.insert(0, str(HERE))
 from check_p1_results import quantiles, wilson  # noqa: E402
 
 THRESHOLDS = {"sensitivity_min": 36 / 40, "false_accepts_iw_max": 2, "agent_latency_p90_max_s": 1.5}
-GATED = ("rules-then-agent", "large-v3", "clean")
+GATED = ("rules-then-agent", "large-v3", "clean", "off")   # reasoning off is gated (ZK, q10)
 
 
 def rate(rows: list[dict], sets: str) -> dict:
@@ -37,8 +37,9 @@ def rate(rows: list[dict], sets: str) -> dict:
 
 def score(rows: list[dict]) -> dict:
     out: dict = {}
-    for key in sorted({(r["mode"], r["source"], r["condition"]) for r in rows}):
-        sel = [r for r in rows if (r["mode"], r["source"], r["condition"]) == key]
+    k = lambda r: (r["mode"], r["source"], r["condition"], r.get("reasoning") or "-")  # noqa: E731
+    for key in sorted({k(r) for r in rows}):
+        sel = [r for r in rows if k(r) == key]
         agent = [r for r in sel if r.get("by") == "agent"]
         lat = [r["latency_s"] for r in agent if r.get("latency_s") is not None]
         tok = [(r.get("prompt_tokens") or 0) + (r.get("completion_tokens") or 0) for r in agent]
@@ -53,7 +54,7 @@ def score(rows: list[dict]) -> dict:
 def verdict(cells: dict) -> dict:
     c = cells.get("/".join(GATED))
     if c is None:
-        return {"judged": False, "why": "no rules-then-agent / large-v3 / clean rows"}
+        return {"judged": False, "why": "no rules-then-agent / large-v3 / clean / reasoning-off rows"}
     checks = {
         "sensitivity": (c["sensitivity_p"]["rate"] or 0) >= THRESHOLDS["sensitivity_min"],
         "false_accepts_iw": c["false_accepts_iw"]["k"] <= THRESHOLDS["false_accepts_iw_max"],

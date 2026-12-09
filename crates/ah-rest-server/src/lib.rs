@@ -18,6 +18,7 @@ pub mod acp_bridge_terminals;
 pub mod active_session;
 pub mod admission;
 pub mod allocator;
+pub mod completion_criteria;
 mod spawn_audit;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
@@ -39,6 +40,7 @@ pub mod binding_ledger;
 pub mod blocking_question_bridge;
 pub mod bootstrap_token;
 pub mod bot_supervisor;
+pub mod boundary_prompts;
 pub mod branch_git;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
@@ -101,6 +103,7 @@ pub mod fleet_balance;
 pub mod fleet_feed;
 pub mod fleet_lifecycle_relay;
 pub mod fleet_upstream;
+pub mod gate_decisions;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
 pub mod github_inbound;
@@ -119,6 +122,7 @@ pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
 pub mod inbox_claims;
+pub mod inbox_cursors;
 pub mod inbox_upkeep;
 pub mod ingest_facts;
 pub mod irc_inbound;
@@ -156,8 +160,10 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+pub mod session_otel;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
+pub(crate) mod unknown_sessions;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
@@ -178,6 +184,7 @@ pub mod plugin_frames;
 pub mod plugin_host_supervisor;
 pub mod plugin_intent_grants;
 pub mod plugin_intents;
+pub mod plugin_repositories;
 pub mod plugin_sessions;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
@@ -188,6 +195,7 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+pub mod recent_recordings;
 /// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
 pub mod reconnect_window;
 pub mod recording_summaries;
@@ -196,6 +204,7 @@ pub mod registry_credentials_provider;
 pub mod report_outcomes;
 pub mod repository_fetcher;
 pub mod request_activity;
+pub(crate) mod responsibility_feed;
 pub mod resume_machinery;
 pub mod review_record;
 pub mod roster;
@@ -214,6 +223,7 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_deletion;
 pub mod session_delivery;
+pub(crate) mod session_event_cache;
 pub mod session_git;
 pub mod session_handles;
 pub mod session_index;
@@ -229,12 +239,14 @@ pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
+pub(crate) mod spend_admission;
 pub(crate) mod spend_dispatch;
 pub mod starting_point_image_launcher;
 pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
+pub mod supervised_launch;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff
 /// orchestration: confirm-after-flush, Dormant transition, target-executor
 /// provisioning via the durable-lease + orchestrator path, source-lease
@@ -246,6 +258,9 @@ pub mod switch_os_materialize;
 /// Session-Leadership-Migration — the deployment-supplied boundaries that make
 /// `switch-os` reachable over REST (see [`handlers::switch_os`]).
 pub mod switch_os_wiring;
+/// Per-task configuration resolution: one resolver of a task's
+/// configuration, shared by the executor and the launcher it starts.
+pub mod task_config;
 /// Task-Orchestration-SDK M16 — the plan as a durable graph the server
 /// schedules, rather than a call stack in a Manager process that a restart
 /// loses.
@@ -284,7 +299,9 @@ pub mod vcs_activity_consumer;
 /// dependencies).
 pub mod vm_session_launcher;
 pub mod voice_engine;
+pub mod voice_notes;
 pub mod voice_rings;
+pub mod voice_surfaces;
 pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;
@@ -305,6 +322,9 @@ pub mod workflow_run;
 /// The Workspace-Template spend circuit breaker measured at dispatch
 /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
 pub(crate) mod workspace_breaker;
+/// The approval of a tripped workspace circuit breaker's window (Spend
+/// Circuit-Breakers M7 part 2).
+pub(crate) mod workspace_breaker_approval;
 /// The escalation page of a tripped workspace circuit breaker (Spend
 /// Circuit-Breakers M7).
 pub mod workspace_breaker_escalation;
@@ -333,4 +353,4 @@ pub use dependencies::{
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
 pub use security_audit::SecurityAuditLogger;
-pub use server::{BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};
+pub use server::{BadgeOrgInclusionsReader, BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};

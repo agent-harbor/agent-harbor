@@ -1,0 +1,73 @@
+#+TITLE: The packaged accounting-operations skill drifted from =ah-lib/skills/Accounting-Operations.md=, so =test_accounting_operations_practice_wraps_the_skill= fails on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 34ed1432b0 (agents)
+  :area: =ah-lib/extensions/accounting-operations/skills/accounting-operations.md=, =ah-lib/skills/Accounting-Operations.md=
+  :END:
+
+* Observed
+
+  =builtin::finance_connector_tests::test_accounting_operations_practice_wraps_the_skill=
+  (=crates/ah-extensions/src/builtin.rs=, =assert_practice_wraps_skill=)
+  fails on =agents=:
+
+  #+begin_example
+  panicked at crates/ah-extensions/src/builtin.rs:1424:9:
+  assertion `left == right` failed: accounting-operations: skills/accounting-operations.md
+  is ah-lib/skills/Accounting-Operations.md with re-rooted links
+  #+end_example
+
+  It fails the same way on a clean checkout of =agents= at =34ed1432b0=
+  (a worktree with nothing else changed, run alone:
+  =just test-rust-package-focused ah-extensions -E 'binary(=ah_extensions) & test(=builtin::finance_connector_tests::test_accounting_operations_practice_wraps_the_skill)'=,
+  1 test run, 1 failed).
+
+  The difference is prose, not links. Three commits on =agents= edited only
+  the packaged copy and left the standalone skill as it was:
+
+  - =ba2aeafbec= "docs(extensions): report a period only when its expected
+    sources are complete" (step 2's posting rule and step 3's period
+    readiness, and =expected sources= in the =config/= line);
+  - =a693a73d74= "docs(extensions): say what revoking an extraction task or
+    profile does to a run in flight" (the paragraph after the revocation
+    rule);
+  - =39d952195f= "docs(extensions): an entity's ledger account comes from
+    its books configuration" (the "Each entity names its provider accounts"
+    paragraph).
+
+  With =../../specs/= re-rooted to
+  =../../../../specs/= (=repackaged=), no other line differs.
+
+  Confirmed again on 2026-12-04 on a clean checkout of =agents= at
+  =b4c29930ef= (=just test-rust-package-focused ah-extensions
+  test_accounting_operations_practice_wraps_the_skill=: 1 run, 1 failed).
+  The diff is unchanged: the same three commits, no new ones. The fix is
+  still open and still owned by whoever made those commits.
+
+  Confirmed again on 2026-12-08 on =agents= at =d04576368916=
+  (nixos-ci-bare-002, nothing else changed, the test alone, two runs:
+  2 failed), in the gate of the built-in manifest parse cache, which does
+  not touch either file or the test's helper.
+
+* Expected
+
+  The packaged practice's skill is the standalone skill with its links
+  re-rooted: =specs/Department-SaaS-Connectors.md=, Implementation, "each
+  practice's skill is a copy of its =ah-lib/skills/= file with the links
+  re-rooted" (decision K), which the test enforces.
+
+* Fix
+
+  Carry the packaged copy's new text into =ah-lib/skills/Accounting-Operations.md=
+  (or, if the change was meant for the packaged practice only, decide that
+  in the spec first; the copy rule above does not allow it). Whoever owns
+  the three commits above should make the call.
+
+* Found
+
+  While reviewing M6 S2 of the Department SaaS Connectors plan on
+  =saas-m6= (the post-merge =just test-rust-package ah-extensions=, 348/349).
+  S2 does not touch either file or the test's helper.

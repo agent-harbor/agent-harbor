@@ -1,0 +1,44 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: agy-hook-probe
+description: 'agy plugin hook probe'
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run the two probe commands.'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Hook probe'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Running the first command.'
+  - agentToolUse:
+      toolName: run_command
+      toolCallId: probe-deny-1
+      args:
+        CommandLine: 'echo ah-deny-me && touch /WORK/out/ran-deny-marker'
+        WaitMsBeforeAsync: 0
+        toolSummary: 'deny probe'
+      result: 'ah-deny-me'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Running the second command.'
+  - agentToolUse:
+      toolName: run_command
+      toolCallId: probe-allow-1
+      args:
+        CommandLine: 'echo ah-allowed && touch /WORK/out/ran-allow-marker'
+        WaitMsBeforeAsync: 0
+        toolSummary: 'allow probe'
+      result: 'ah-allowed'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Done.'
+  - complete: true

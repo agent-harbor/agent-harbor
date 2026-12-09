@@ -5,7 +5,9 @@
 > manager settled the design choices D1 to D4 under [Decisions](#decisions)
 > the same day, under R32; the operator may revisit D4. The requirements were
 > drafted by the implementing agent and carry `[status:proposed]` until a
-> human confirms their wording.
+> human confirms their wording. The operator approved SH-AREQ3, SH-AREQ6 and
+> SH-AREQ8 on 2026-11-30, with the goal that the session names on every Agent
+> Harbor surface match the fleet's tmux window names.
 > Milestones: [`2026-11-06-Session-Handles.milestones.org`](../milestones/2026-11-06-Session-Handles.milestones.org).
 > Related: [CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes),
 > [CLI/session.md § Which description](CLI/session.md#ah-session-new),
@@ -89,7 +91,9 @@ terminal output (TLINK-AREQ1), and a leading `@` is the short spelling. The
 inner `@` keeps the fleet's `<base>@<manager>` window names whole (D3, D4).
 _Observed by:_ `sh_areq2_name_grammar_accepts_and_refuses`.
 
-### SH-AREQ3: An unnamed session is given a memorable name `[status:proposed]`
+### SH-AREQ3: An unnamed session is given a memorable name `[status:approved]`
+
+Approved by the operator, 2026-11-30.
 
 A launch without `--name` is given a name of the form
 `<adjective>-<noun>-<nn>` (for example `brisk-otter-42`), drawn from fixed
@@ -141,7 +145,9 @@ in the same way when they are rebuilt (Persistent-Agents.md).
 _Observed by:_ `sh_areq5_live_duplicate_is_refused`,
 `sh_areq5_handle_moves_to_the_replacement_session`.
 
-### SH-AREQ6: The handle is shown wherever a session is named `[status:proposed]`
+### SH-AREQ6: The handle is shown wherever a session is named `[status:approved]`
+
+Approved by the operator, 2026-11-30.
 
 The following show the handle. Each shows it in full when the viewer can
 see sessions of more than one scope, and in short otherwise:
@@ -195,7 +201,9 @@ _Observed by:_ `sh_areq7_cli_resolves_full_and_short_handles`,
 `sh_areq7_ambiguous_short_handle_lists_candidates`,
 `sh_areq7_rest_routes_accept_a_handle`.
 
-### SH-AREQ8: A session can be renamed `[status:proposed]`
+### SH-AREQ8: A session can be renamed `[status:approved]`
+
+Approved by the operator, 2026-11-30.
 
 `ah session rename <SESSION_ID> <NAME>` and `PATCH /api/v1/sessions/{id}`
 with `name` change a live session's name under the rules of SH-AREQ2 and
@@ -258,7 +266,7 @@ nobody rebinds anything.
 
 _Why:_ the operator, 2026-11-17, on delivering alerts to the home fleet's main
 manager: "The notification system intended for reaching agents in the
-`ah agent monitor` mechanism. It needs to know that a particular session is
+`ah agent notifications` mechanism. It needs to know that a particular session is
 the main manager". A handle is a name the window happens to have. A producer
 that reaches "the main manager" by a hard-coded handle breaks silently when
 the manager moves to another window or host. The binding says which session
@@ -370,6 +378,15 @@ names the handle as the identifier to quote.
   so a launch that writes no row drops it, as it drops `--description`.
   Examples are `--no-record` with no recorder holding a row, and `ah code`
   or `ah acp client` outside a recorder.
+- **Renames across servers.** `ah session rename` renames the session on the
+  server the CLI addresses, normally the daemon of the session's machine. The
+  daemon's registration carries the session's name, and a registration whose
+  name differs from the one the session holds on a server moves the handle
+  there under SH-AREQ8's rules: when no live session of the scope holds the
+  name. Otherwise the server keeps the name it gave, and its answer says so.
+  A superseded session's registration never takes a name back. A session
+  adopts a server's name at most once and never after a rename (SH-AREQ3), so
+  a server that kept its name does not undo the rename on the daemon.
 - **Launches through `--server`.** The CLI refuses `--name` together with
   `--server` until milestone M5 carries the name in the task request,
   instead of dropping the name silently.

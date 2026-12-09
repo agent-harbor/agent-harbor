@@ -34,7 +34,7 @@ _Summary, Goals and Non-Goals: re-scoped to prepared calls, approved 2026-11-21 
   authentication.
 - Voice-controlled IDE operations (voice is for communication, not for controlling the editor).
 
-_Non-Goals 2, 3 and 4 amended for voice apps, approved 2026-11-27 by ZK (voice-apps question 2, D5 and D6; relayed by voice-mgr)._
+_Non-Goals 2, 3 and 4 amended for voice apps, approved 2026-11-27 by ZK (voice-apps question 2, D5 and D6)._
 
 ## Architecture
 
@@ -135,7 +135,7 @@ That a brief written for one situation covers most of that call's questions is s
 measured.
 
 **Which layers run.** The turn end (a VAD stop after `[voice.call] turn_end_silence_ms` of silence, 600 ms by default, with a semantic turn-end model as a
-veto); the speech-to-speech talker; ASR with the brief's identifiers as its prompt, and domain
+veto); the talker (the cascaded talker by default, [Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)); ASR with the brief's identifiers as its prompt, and domain
 correction ([Voice Transcription](Voice-Transcription.md)), whose corrected transcript the thinking
 assistant reads; the thinking assistant; and the conductor. The talker may answer from the brief,
 in about 1-3 s, but must not state anything the brief does not contain: without a brief it
@@ -156,17 +156,27 @@ When the call ends, the thinking assistant writes the call's **verdict**, from t
 knows: the question in plain words; the decision the user reached, in plain words and as the exact
 option of the brief; the reasons the user gave; any conditions and follow-ups, with who acts; what
 is still open; and its confidence that it understood the user (high, medium or low), citing the
-turns that support it. The verdict is kept with the call's record. Writing it is the only thing the
+turns that support it. The verdict is kept with the call's record. The hub keeps every call's record
+(its outcome, duration, decisions, and verdicts with their states) in its own store, so it survives
+a restart; the call history reads it ([WebUI-PRD.md → WCALL-AREQ7](WebUI-PRD.md#incoming-calls)).
+Writing the verdict is the only thing the
 assistant writes for the call, and it never writes into the workspace it reads. The verdict does not
 act on anything. What acts on it depends on how much the user has delegated:
 
 - by default, the user confirms the verdict, and only then does the Manager relay the decision to
-  the conversation or session that raised the call, through its owning manager when there is one;
+  the conversation or session that raised the call, through its owning manager when there is one.
+  A call request or urgent call names that conversation or session as its **origin**; on the
+  user's confirm the hub posts the verdict into the origin conversation as a Manager turn, or hands
+  it to the origin session's owning manager, and closes the call's notification. A call raised with
+  no origin keeps its confirmed verdict in its record only;
 - where the user has delegated the decision (a narrow standing authorization, as in the assistants'
   consent boundaries), the thinking assistant may record the decision as made and the Manager relays
   it. The verdict is then the decision record, and it is audit-logged as any intervention is.
 
-_Approved 2026-11-26 by ZK (call-demo question 5, S5; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (call-demo question 5, S5)._
+
+_The origin of a call request or urgent call, the confirmed verdict posted back there as a Manager
+turn, and the call records kept in the hub's own store: approved 2026-12-05 by ZK (call-surfaces q8)._
 
 _From the voice prototypes' findings (`PoC/voice-mode/README.md`, "Findings (VMP-M11)") and the
 operator's use cases of 2026-11-20; approved 2026-11-21 by ZK._
@@ -196,7 +206,7 @@ own terms (its glossary's terms and its specs' names of components, requirements
 are, and name a requirement or milestone rather than giving its id ([Live Responder Prompt
 Contract](#live-responder-prompt-contract)). _(Approved 2026-11-28 by ZK, call-demo question
 17, B.)_ **In plain words** is optional in the VUC-C1 brief template until a run measures that
-it does not lower the brief-alone coverage. _Approved 2026-11-26 by ZK (call-demo question 5, S1, S2; relayed by voice-mgr)._
+it does not lower the brief-alone coverage. _Approved 2026-11-26 by ZK (call-demo question 5, S1, S2)._
 
 ### Persistent Voice Call Contract
 
@@ -278,12 +288,32 @@ WebSocket per call. It asks the engine to prepare the call with its brief when
 the call starts ringing, relays the call's audio between the surface and the
 engine after the answer, and turns the engine's events into the call's event
 stream ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)).
-The surfaces never reach the engine directly. Converging the engine with
+The choice of talker is the engine's. The engine lists its talkers by id, its
+default first, and prepares a call with the talker its `prepare` names, or else
+its default; it accepts any id it lists. Which talkers it runs, and the models in
+each, are the engine's configuration. Its built-in default is the cascaded
+talker. A speech-to-speech talker is selectable per call for experiments and
+marked experimental (the engine labels it so in its talker list); it is not the
+built-in default
+([Real-Time Manager Call Orchestration](#real-time-manager-call-orchestration)).
+The hub's `prepare` names no talker, so every product call gets the engine's
+default. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
+The surfaces never reach the engine directly. The hub authenticates each
+connection with a bearer token, which the engine checks in constant time; the
+token is a server secret, set only in the environment (`AH_VOICE_ENGINE_TOKEN`,
+from the dev-credentials), never in a configuration file. `AH_VOICE_ENGINE_URL`
+may set `engine_url` the same way. Converging the engine with
 `VoiceCallSession` (the Rust call core) is later work, and does not change the
 hub's routes. _Operator's blessing of 2026-11-27: "My experience with the voice
 calls so far is good enough, so I can officially bless them for inclusion in
 the product"; the engine: approved 2026-11-27 by ZK (call-surfaces
-question 1, D2; relayed by voice-mgr)._
+question 1, D2); its bearer token: approved 2026-11-30 by ZK (call-surfaces q4)._
+
+An engine runs **one call at a time**: it refuses another `prepare` as busy while a call is
+staged, ringing or in progress. This is the engine's limit, not a promise of the product: a
+speech-to-speech talker serves one conversation, and a GPU executor serves one call's models. A
+later engine may lift it. The hub does not yet act on the refusal; the second call's ring stays
+without a ready engine (`engineReady` false). _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 **The prepared opening.** The call's first words are made before it is answered.
 
@@ -305,7 +335,7 @@ question 1, D2; relayed by voice-mgr)._
   `first_audio` on the call's `timing`).
 
 _Requested 2026-11-28 by ZK after window 4b; approved 2026-11-28 by ZK
-(call-demo question 17, A, with call-surfaces' API.md lines as A2; relayed by voice-mgr)._
+(call-demo question 17, A, with call-surfaces' API.md lines as A2)._
 
 The REST server now exposes an HTTP chunk bridge for this contract:
 
@@ -344,7 +374,17 @@ talker, a brain and a conductor, and measured it:
   thinking assistants' findings) and report the text of what it said.
   A talker that reports that text only after it has generated all of its audio cannot have its
   words checked before the user hears them; MiniCPM-o is one (VUC-C9's nudging study). A check
-  before speech needs a text reply passed through TTS. _Approved 2026-11-26 by ZK (S-1, G22; relayed by voice-mgr)._
+  before speech needs a text reply passed through TTS. _Approved 2026-11-26 by ZK (S-1, G22)._
+- The live responder may instead be a **cascaded talker**: a speech-to-text service, a chat model
+  and a text-to-speech service in sequence (for example Whisper → Qwen → Kokoro), behind the same
+  talker interface ([Realtime-Subset Talker Protocol](#realtime-subset-talker-protocol)): the same
+  events, cancel and inserted items. Its text exists before its audio, so its words can be checked
+  before the user hears them; the delegation contract relies on that. The cascaded talker is the
+  engine's built-in **default talker of the product's calls**; a speech-to-speech talker is
+  selectable per call for experiments, marked experimental, and is not the built-in default
+  ([the call engine](#persistent-voice-call-contract)). Which models fill each stage is the
+  engine's configuration. Why: in the operator's calls, the speech-to-speech talker's replies
+  still had noticeable gaps, where the cascade's did not. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -406,6 +446,36 @@ block on deep work
 ([OpenAI Agents SDK voice docs](https://openai.github.io/openai-agents-js/guides/voice-agents/build/),
 [OpenAI Python realtime guide](https://openai.github.io/openai-agents-python/realtime/guide/)).
 
+#### Realtime-Subset Talker Protocol
+
+The call engine drives every talker through one interface: a WebSocket session that speaks a subset
+of the OpenAI Realtime API's events ([OpenAI Realtime API reference](https://platform.openai.com/docs/api-reference/realtime)),
+the **Realtime subset**. A speech-to-speech talker, the cascaded talker and a hosted realtime
+service are interchangeable behind it, so the engine does not change with the talker.
+
+- **Client to talker:** `session.update`; `input_audio_buffer.append`, `input_audio_buffer.commit`
+  and `input_audio_buffer.clear`; `conversation.item.create` (a `user`, `system` or `assistant`
+  message with `input_text`); `conversation.item.truncate`; `response.create`; `response.cancel`.
+- **Talker to client:** `session.created` and `session.updated`; `response.created`;
+  `response.audio.delta` (PCM16); `response.audio_transcript.delta`; `response.done`; `error`.
+
+Every talker meets this contract, and the implementation tests each talker against it:
+
+1. **One event stream per reply:** started (`response.created`), then its audio and transcript
+   deltas, then done (`response.done`).
+2. **Cancel stops audio at once:** after `response.cancel` arrives, the talker sends no further
+   audio of that reply, and the reply ends as cancelled.
+3. **One response at a time:** a `response.create` while a response is running is refused with the
+   error `conversation_already_has_active_response`, and the running response goes on.
+4. **Items inserted mid-call reach the model:** a `system` item inserted during the call (a
+   thinking assistant's finding, a screen update) is part of the conversation the next reply is
+   generated from.
+5. **The first audio delta is not starved:** when a talker trims a reply's leading silence, the
+   reply's first audio delta still carries at least the talker's first-chunk length of sound
+   (`first_chunk_secs`) after the trim, so playback does not stall right after it starts.
+
+_Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
+
 #### Live Responder Prompt Contract
 
 Every live-manager call assembles a special voice-mode prompt. It is distinct
@@ -437,7 +507,7 @@ The prompt must contain:
   host names). It says what each stands for instead, unless the user asks for the identifier
   itself; then it gives it exactly as the brief writes it. The implementation must test, on the
   staged call's fixtures, that the opening and the answers to the brief's questions name no
-  identifier the user did not ask for. _Approved 2026-11-26 by ZK (call-demo question 5, S3 (i); relayed by voice-mgr)._
+  identifier the user did not ask for. _Approved 2026-11-26 by ZK (call-demo question 5, S3 (i))._
 
   **The project's own terms are not identifiers.** The brief writer uses the terms of the project's
   glossary ([Glossary](Glossary.md)) and the names its specs give to components, requirements and
@@ -449,7 +519,7 @@ The prompt must contain:
   that a glossary term the brief uses reaches the talker summary from the writer, and that the live
   responder's prompt does not grow. _Approved 2026-11-28 by ZK (call-demo question 17, B,
   names only, with his refinement: "the brief preparer should be given the instructions regarding the
-  vocabulary use"; relayed by voice-mgr)._
+  vocabulary use")._
 
 - A clarification/fallback contract: only act on clear audio or text; when audio
   is unclear, partial, noisy, silent, or unintelligible, or the request is vague
@@ -478,11 +548,11 @@ The prompt must contain:
   can find it, or a failure), the live responder says so in the same voice, for example "I couldn't
   find that just now; let me come back to it after the call", and the question is recorded as open
   in the call's verdict (How it ends). The implementation must test, on the staged call's fixtures,
-  that a promised check that finds nothing is followed up in speech and listed as open. _Approved 2026-11-26 by ZK (call-demo question 8, A, S3 (ii); relayed by voice-mgr)._
+  that a promised check that finds nothing is followed up in speech and listed as open. _Approved 2026-11-26 by ZK (call-demo question 8, A, S3 (ii))._
 
   When the brief's **Not known** names the question, saying so and handing it on ("That isn't
   known yet; let me check") is the tentative answer. It may add the brief's related Facts, marked
-  as tentative, and states nothing else as settled. _Approved 2026-11-26 by ZK (S-1, G21; relayed by voice-mgr)._
+  as tentative, and states nothing else as settled. _Approved 2026-11-26 by ZK (S-1, G21)._
 
   Either way, the answer follows when the finding arrives. A question the brief did not
   expect is normal, not a failure of the brief. A tentative answer rests only on the
@@ -498,6 +568,10 @@ The prompt must contain:
   - one where the brief gives partial evidence: a tentative answer, then a correction when
     the finding differs;
   - one the brief does not cover: an acknowledgement only, with no stated fact.
+
+  The call engine enforces this delegation contract; it does not rely on the talker following its
+  prompt. Why: in the voice prototypes' studies, no talker prompt, decoding setting or
+  constrained-answer form met the contract reliably, with either kind of talker. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
   The tests check what the responder states, not whether it mentions the brief.
   _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
@@ -540,9 +614,9 @@ The prompt must contain:
   Speech from the user before the first reply has been heard, such as a "hello", does not cut it.
   The user's words are answered after it. The implementation records the time from the answer to
   the first audible sound of the reply, and tests on the staged call's fixtures that the opening
-  names its subject before it asks. _Approved 2026-11-26 by ZK (call-demo question 8, A2, S3 (iii); relayed by voice-mgr)._
+  names its subject before it asks. _Approved 2026-11-26 by ZK (call-demo question 8, A2, S3 (iii))._
 
-_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by ZK. The responder speaking first, and the accepted call request's first reply: approved 2026-11-25 by ZK (relayed by voice-mgr, VUC-D1 G1)._
+_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by ZK. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by ZK. The responder speaking first, and the accepted call request's first reply: approved 2026-11-25 by ZK (VUC-D1 G1)._
 
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify
@@ -584,8 +658,8 @@ assistant or any other agent. A voice app may declare characters
 ([Voice Apps → Characters](Voice-Apps.md#characters)): each talker segment is then tagged with one
 character and spoken in its voice. The characters are voices of that one mind, and none of them
 refers to a thinking assistant or any agent either (approved 2026-11-27 by ZK,
-voice-apps question 2; relayed by voice-mgr). The page may show each request to the assistant and its outcome as it
-happens (asked, then a finding, nothing to add, or a failure, with how long it took). _Approved 2026-11-26 by ZK (call-demo question 5, S4; relayed by voice-mgr)._
+voice-apps question 2). The page may show each request to the assistant and its outcome as it
+happens (asked, then a finding, nothing to add, or a failure, with how long it took). _Approved 2026-11-26 by ZK (call-demo question 5, S4)._
 
 Assistants run as agent sessions that Agent Harbor starts through its ACP
 server, with the same account selection as any other session
@@ -733,7 +807,7 @@ The WebUI must expose:
   ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)).
 
 _The last three items: approved 2026-11-27 by ZK (call-surfaces
-question 1; relayed by voice-mgr)._
+question 1)._
 
 Browser microphone capture must use secure contexts and explicit user
 permission as required by `getUserMedia`
@@ -970,6 +1044,11 @@ timings; the outcome (answered, declined, later, text, or unanswered); the call'
 decisions; and the user's optional **"was this urgent?"** mark (yes or no), asked once after the
 call. The WebUI's call history lists urgent calls apart from call requests, with these fields.
 
+A call keeps the user's audio only while `[voice.collection] enabled` is on, under
+[Voice Transcription → Real-Use Data Collection](Voice-Transcription.md#real-use-data-collection); otherwise its record has
+the transcript, the decisions and the verdict, and no audio. _Approved 2026-11-30 by ZK
+(call-surfaces q4)._
+
 ### Rate limits
 
 - **Per situation:** at most one urgent call per situation, keyed by the notification's
@@ -1007,11 +1086,14 @@ re-briefed before it is discussed.
 snapshot taken for the call, never the live workspace: no write access, no git operation or build,
 and none of the session's processes.
 
-**After the mode ends.** Each item's verdict (How it ends) is kept. Nothing is written to the
-Manager journal and nothing is relayed while the mode is on. After it ends, the user confirms
-the verdicts (all at once or one by one), and only then does the Manager relay each confirmed
-decision to its session through the session's owning manager, as an ordinary answer to its
-question, and journal it.
+**After each item, or after the mode ends.** Each item's verdict (How it ends) is kept and
+reviewed where the user set it (`verdict_review`): after each item, before the next one opens
+(`per_item`), or all together after the mode ends (`at_end`), all at once or one by one. How it
+is reviewed depends on the surface ([The verdict, by surface](#the-verdict-by-surface)). Nothing
+is written to the Manager journal and nothing is relayed while the mode is on, even for a verdict
+confirmed during it. After the mode ends, the Manager relays each confirmed decision to its
+session through the session's owning manager, as an ordinary answer to its question, and
+journals it. A verdict left unconfirmed stays an inbox item, "A verdict to confirm".
 
 **Between items** (the working design): each item gets a fresh live-responder conversation and a
 fresh thinking-assistant session. The new item opens with a short "so far" summary (the items done,
@@ -1029,7 +1111,94 @@ seam (from the last word of one item to the first word of the next) and the user
 **The phone surface:** the first one is the hub's WebUI on the phone, over the hub's HTTPS. No other
 spec covers a phone voice surface yet (an open issue).
 
-_Approved 2026-11-26 by ZK (call-demo question 8, B; relayed by voice-mgr)._
+_Approved 2026-11-26 by ZK (call-demo question 8, B)._
+
+### The verdict, by surface
+
+The surface the call is on decides how a verdict is reviewed, from its declared capabilities
+([Surface capabilities](#surface-capabilities)):
+
+| Surface                                                              | The verdict is                                                                                                                                                                                                                                                            |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No screen (a headset, a voice endpoint, a phone with its screen off) | read back and answered by voice ([Voice-Read-Back.md → What Is Read Back](Voice-Read-Back.md#what-is-read-back))                                                                                                                                                          |
+| A small screen (a phone)                                             | shown as a card; spoken only with `read_back_verdicts = "always"`                                                                                                                                                                                                         |
+| A desktop screen                                                     | the verdict review of [WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)                                                                                                                                        |
+| A large screen, or a companion display                               | shown as a large card ([WebUI-PRD.md → WCALL-AREQ9](WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed)) **and** read back, since the user may be across the room; answered by voice, the remote or the keyboard, whichever comes first |
+
+A verdict confirmed on any surface is confirmed everywhere, and the other surfaces show it as
+done.
+
+A **shared** surface (one that someone other than the user may operate) confirms a verdict only
+as the companion display of a call the user is in: the display acts with the call's authority,
+each confirm is also read back on the call's audio ("Confirmed: …"), and Undo stays for 10 s.
+Outside a call, a shared surface shows verdicts but does not confirm them.
+
+### Moving between items
+
+Who moves from one item to the next is the user's choice (`advance`):
+
+- **`auto`:** after an item's verdict is confirmed, or kept for review with
+  `verdict_review = "at_end"`, Agent Harbor says "Next, item 3 of 5: <title>" and opens it after
+  3 s. "Wait" or "hold on" within those 3 s keeps the current item.
+- **`command`:** the item changes only on the user's command.
+- **`both`:** either; a command never waits for the 3 s.
+
+The commands, in any mode:
+
+| Command | Spoken                                | Remote or keyboard                   |
+| ------- | ------------------------------------- | ------------------------------------ |
+| next    | "next item", "move on", "next"        | the **Next** button; Page Down       |
+| back    | "go back", "previous item"            | the **Back to item** button; Page Up |
+| skip    | "skip", "skip this one"               | the **Skip** button                  |
+| end     | "end", "stop the inbox", "that's all" | the inbox voice mode toggle; Hang up |
+
+- A spoken command counts only when the whole utterance is the command and polite fillers, as
+  OK does ([Voice-Read-Back.md → Answering a Read-Back](Voice-Read-Back.md#answering-a-read-back));
+  "next, but tell Alice first" goes to the conversation.
+- While a verdict read-back is pending, "next" is asked about: "Confirm, change or discard this
+  one first?". "Skip" leaves the item waiting, with no verdict.
+
+### Surface capabilities
+
+Every client that rings, holds or shows a call declares a **surface** when it subscribes to the
+ring stream and in every response it gives
+([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)):
+
+```json
+{
+  "id": "…",
+  "label": "…",
+  "kind": "browser | app | pwa | endpoint",
+  "mic": false,
+  "speaker": true,
+  "screen": "none | small | desktop | large",
+  "inputs": ["dpad", "pointer"],
+  "shared": true
+}
+```
+
+- `inputs` lists any of `keyboard`, `pointer`, `touch`, `dpad` and `voice`.
+- `shared` marks a device that someone other than the user may operate, such as a voice endpoint
+  in a shared room or a TV.
+- The WebUI fills in the surface from the browser: `screen = "small"` below 600 CSS px wide,
+  `"desktop"` otherwise, and `"large"` in large-screen mode; `mic` from whether a microphone can
+  be asked for. The user can name and correct each surface in Settings → Calls.
+- A voice endpoint ([Voice-Apps.md → Voice Endpoints](Voice-Apps.md#voice-endpoints)) declares the same object at
+  pairing. The installed phone app (the PWA) declares `small`, `touch`, `mic` and `speaker`, and
+  reports `screen = "none"` while its page is hidden.
+
+A surface without `mic` cannot carry a call's audio. Answering on it, or turning on the inbox
+voice mode on it, asks which of the user's surfaces with `mic` and `speaker` carries the audio
+("On your phone, or on <another surface's label>?"). That surface rings and answers. The first
+surface then becomes the call's **companion display**: it shows the call and its verdicts, and its
+inputs act on them as the audio surface's would.
+
+The hub keeps each surface's latest declaration, and uses it to choose the verdict flow, to list
+the targets of **Show on…** (WCALL-AREQ9) and to find the surface that carries a companion
+display's audio.
+
+_The three subsections above, the review paragraph of The Inbox Voice Mode and
+`[voice.inbox_mode]`: approved 2026-11-30 by ZK (call-surfaces q4)._
 
 ## Configuration
 
@@ -1056,6 +1225,11 @@ max_per_hour = 2                      # initial value
 max_per_day = 4                       # initial value
 cooldown_after_decline_min = 240      # initial value; Critical overrides
 engine_url = ""                       # the call engine's WebSocket, e.g. "ws://127.0.0.1:8790/engine"; empty: calls cannot be answered here
+
+[voice.inbox_mode]
+advance = "both"                      # "auto" | "command" | "both" (Moving between items)
+verdict_review = "per_item"           # "per_item" | "at_end"
+read_back_verdicts = "by_surface"     # "by_surface" (The verdict, by surface) | "always" | "never" (never: only where there is no screen)
 ```
 
 _The keys from `critical_ring_timeout_s` to `talker_context_tokens`, and a call's turn end as its

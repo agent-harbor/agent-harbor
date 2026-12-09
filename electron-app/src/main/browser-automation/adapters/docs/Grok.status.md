@@ -15,6 +15,36 @@ this design and complete all milestones with their associated automated tests.
 | Authentication | X (Twitter) Account |
 | Guest Access   | Limited             |
 
+## Live UI state (observed 2026-12-02)
+
+Probed with profile `claude-minted` (signed in to grok.com as personal account A) through
+`ah browser run-script`.
+
+| Element            | 2026-12-02 DOM                                                                                                                                             |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Composer           | `div.tiptap.ProseMirror[role=textbox][contenteditable]` labelled **"Message Grok"** (was "Ask Grok anything")                                              |
+| Send               | `button[type=submit][aria-label="Send"]` (was "Submit")                                                                                                    |
+| Transcript         | `[role=log][data-testid="chat-transcript-scroller"]` › rows `[data-plane-row]`                                                                             |
+| User turn          | `[role=article][data-testid="user-message"]`                                                                                                               |
+| Answer             | `[role=article][data-testid="assistant-message"]` › `[data-response-markdown="true"]` (the `.response-content-markdown` class is gone)                     |
+| Models             | `button[aria-label^="Model:"]` ("Model: Auto") › `menuitemcheckbox` Auto · Fast · Expert · Heavy · Build                                                   |
+| DeepSearch / Think | **no toggle** in the composer, the model menu, or the attach menu (`[data-testid="attach-button"]`: Upload a file, Projects, Skills, Add connector, Files) |
+| Private chat       | `button[aria-label="Switch to Private Chat"]`                                                                                                              |
+
+**Why `--instant` timed out.** The reply was never read: the answer body lost its
+`.response-content-markdown` class. **Why `--deep-think` failed.** The composer label
+changed. **Why `--deep-research` failed.** The DeepSearch toggle no longer exists.
+
+**Mapping (2026-12-02).** `instant` → Fast, `think` → Expert, `xthink` → Expert,
+`deep-think` → Heavy (Expert when Heavy is missing or disabled, reported).
+`--deep-research` uses DeepSearch where it still exists and otherwise the Heavy model,
+reported as a `not_offered` notice. `--incognito` does not yet switch Grok to a private
+chat (no URL form; the button above would have to be clicked).
+
+**Live checks (2026-12-02, development build, `ah ask --incognito` from the checkout).**
+`--instant`: "PONG" in 8.6 s (it timed out before the fix). `--deep-think`: "PONG" on the
+Heavy model. Deep research was not run live.
+
 ## Supported Features
 
 | Feature            | Supported | Tier Required | Notes                         |

@@ -1595,7 +1595,7 @@ impl DiscoveryWake {
     }
 
     /// The paths watched now, and how (for tests and logs).
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn watched(&self) -> Vec<(PathBuf, WatchMode)> {
         let mut watched = self
             .watched
@@ -2030,6 +2030,7 @@ mod tests {
     const REPORTED_WITHIN: Duration = Duration::from_secs(4);
 
     /// A root of Claude Code's shape, narrowed to `names`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn narrowed(path: PathBuf, names: &[&str]) -> DiscoveryRoot {
         DiscoveryRoot {
             path,

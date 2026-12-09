@@ -29,9 +29,9 @@
 //!   ([`crate::history::migration::daemon_database_key_loader`], built by the
 //!   factory the program installed with [`install_daemon_database_key_loader`]),
 //!   happens at most once per file per process, and installs the key here.
-//!   A plaintext file is opened without a key and without a load, and only
-//!   the daemon converts a plaintext file (an installed or loaded key never
-//!   converts one).
+//!   A plaintext file is opened without a key and without a load. No open
+//!   converts a plaintext file, the daemon's included (SDS-AREQ14): that is
+//!   the gated step, [`crate::daemon_db_conversion::convert_database`].
 //!
 //! The key never appears in an environment, an argument, a file this module
 //! writes, or a log line.
@@ -55,19 +55,30 @@ pub const TEST_DAEMON_DB_KEYING_ENV: &str = "AH_TEST_DAEMON_DB_KEYING";
 
 /// Whether a release build of this platform keys `daemon.sqlite`
 /// (`specs/Encrypted-Chat-History-Database.md` § "Plan: switching keying on
-/// in release builds", step 6): Linux, since 2026-11-30, after steps 1 to 5
-/// were built and run there. macOS and Windows follow once SDS3's suites pass
-/// on them, each a separate change to this constant.
-pub const RELEASE_BUILD_KEYS_DAEMON_DATABASE: bool = cfg!(target_os = "linux");
+/// in release builds", step 6): Linux, since 2026-11-30; Windows, since
+/// 2026-12-01, after steps 1 to 5 were built and run there (the operator's
+/// decision to switch it on despite the Credential Manager reach gap,
+/// `issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`);
+/// macOS, since 2026-12-06, after SDS3's suites passed there and every macOS
+/// sandbox profile was made to deny the user's Keychains, where the key is
+/// kept (`specs/Sensitive-Data-Sources.md`, SDS-AREQ16).
+pub const RELEASE_BUILD_KEYS_DAEMON_DATABASE: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos"
+));
 
-/// Whether `daemon.sqlite` is keyed: the daemon keys it at start (SDS3 step
-/// 4), and an opener that creates it creates it encrypted ([`key_for_open`]).
+/// Whether a new `daemon.sqlite` is created encrypted: the daemon's start
+/// and an opener that creates the file create it under the daemon key (SDS3
+/// step 4, [`key_for_open`]). It never converts an existing plaintext file
+/// (SDS-AREQ14).
 ///
-/// **On in a release build on Linux** ([`RELEASE_BUILD_KEYS_DAEMON_DATABASE`],
-/// plan step 6), off in a release build elsewhere. It is a code decision,
-/// never a configuration setting, so no configuration scope can reach an
-/// encryption toggle. A debug build ignores the platform and reads only
-/// [`TEST_DAEMON_DB_KEYING_ENV`], so a test switches keying on explicitly
+/// **On in a release build on Linux, Windows and macOS**
+/// ([`RELEASE_BUILD_KEYS_DAEMON_DATABASE`], plan step 6), off in a release
+/// build elsewhere. It is a code decision, never a configuration setting, so
+/// no configuration scope can reach an encryption toggle. A debug build
+/// ignores the platform and reads only [`TEST_DAEMON_DB_KEYING_ENV`], so a
+/// test switches keying on explicitly
 /// (with injected keys) and every other test runs unkeyed, never reaching the
 /// OS keystore.
 pub fn keying_enabled() -> bool {

@@ -381,7 +381,10 @@ fn test_pool_with_only_waiting_work_is_reported() {
     assert_eq!(pool_ids(&snapshot), vec!["any", "gpu.cuda"]);
     let gpu = pool(&snapshot, "gpu.cuda");
     assert_eq!(gpu.waiting_on_operator, waiting(2, 1, 0));
-    assert_eq!((gpu.compute, gpu.inference, gpu.backlog), (0.0, 0.0, 0.0));
+    assert_eq!(
+        (gpu.compute, gpu.inference, gpu.backlog),
+        (0.0, 0.0, Some(0.0))
+    );
     assert_eq!(gpu.state, BalanceState::Balanced);
     assert_eq!(gpu.deficit_sessions, None);
     assert_eq!(snapshot.total.waiting_on_operator, waiting(2, 1, 0));
@@ -466,7 +469,10 @@ fn test_pool_without_executor_deficit_follows_the_general_rule() {
     i.work = vec![work(macos(), 0, 10)];
     let snapshot = model().snapshot(&i, at()).expect("snapshot");
     let mac = pool(&snapshot, "macos-arm64");
-    assert_eq!((mac.compute, mac.inference, mac.backlog), (0.0, 4.0, 10.0));
+    assert_eq!(
+        (mac.compute, mac.inference, mac.backlog),
+        (0.0, 4.0, Some(10.0))
+    );
     assert_eq!(mac.state, BalanceState::Compute);
     assert_eq!(
         mac.deficit_sessions,

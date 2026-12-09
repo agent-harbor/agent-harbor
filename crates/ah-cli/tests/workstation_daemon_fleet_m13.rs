@@ -166,7 +166,14 @@ fn place_session(hub: &Hub, root: &Path, executor_id: &str, log: &mut TestLog) -
     std::fs::create_dir_all(&client_home)?;
     std::fs::create_dir_all(&workspace)?;
     let output = Command::new(ah_bin())
-        .args(["agent", "start", "--agent", AGENT, "--non-interactive"])
+        .args([
+            "agent",
+            "start",
+            "--no-sandbox",
+            "--agent",
+            AGENT,
+            "--non-interactive",
+        ])
         .args(["--prompt", "Self-Hosted-Fleet M13 federation probe"])
         .args(["--output-format", "json", "--executor", executor_id])
         .arg("--cwd")

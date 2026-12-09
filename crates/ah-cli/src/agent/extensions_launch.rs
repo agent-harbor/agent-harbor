@@ -44,7 +44,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use ah_active_proxy::shield::{ShieldPattern, resolve_patterns};
+use ah_active_proxy::shield::ShieldPattern;
 use ah_agents::extensions_translate::{
     self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, MaterializedArtifact, TranslationOutcome,
 };
@@ -619,8 +619,10 @@ pub fn is_credentialed_connector(manifest: &ah_extensions::ExtensionManifest) ->
 /// C (a write-gated connector's credential is refused where it would reach
 /// the sandbox in cleartext, which is everywhere without a broker), decision
 /// G (a connector credential is never materialized in cleartext: without a
-/// broker a credentialed connector does not launch) and decision B (a
-/// write-gated connector needs a session).
+/// broker a credentialed connector does not launch) and decision B as
+/// § "Every connector call has a session" widens it (every connector needs a
+/// session; a launch with none obtains one first,
+/// [`crate::agent::connector_session::connector_launch_session`]).
 ///
 /// `brokered` says whether this launch runs the session's egress broker for
 /// its connectors. The launch calls this before it starts the broker, and
@@ -668,9 +670,9 @@ pub fn refuse_connectors_before_launch(
             );
         }
     }
-    // Operator decision B: a write-gated call is held only for a session the
-    // daemon knows.
-    ah_extensions::gateway_launch::require_session_for_write_gated(manifests(), session_id)?;
+    // Decision B, widened by § "Every connector call has a session": every
+    // connector call belongs to a session.
+    ah_extensions::gateway_launch::require_session_for_connectors(manifests(), session_id)?;
     Ok(())
 }
 
@@ -699,7 +701,9 @@ pub fn give_connector_servers_broker_access(
 }
 
 /// The connectors a REST server's task launch handed to this launch
-/// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]), each loaded
+/// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]: those of the
+/// task's set that declare a credential or a shield pattern,
+/// [`ah_extensions::gateway_launch::is_handed_off_connector`]), each loaded
 /// and validated from its Extension directory. Empty when the variable is
 /// unset; an entry that does not load refuses the launch, since the server
 /// already gave the agent that connector's server.
@@ -734,6 +738,17 @@ pub fn handed_off_connectors() -> Result<Vec<ResolvedExtension>> {
 /// their servers are given the broker's proxy and CA. Refused, before
 /// anything is written, like a launch of this process's own connectors
 /// ([`refuse_connectors_before_launch`]).
+///
+/// Department SaaS Connectors M7f (operator decision E): the handed-over
+/// connectors' `shield_patterns` are resolved here (an unknown name refuses
+/// the launch before anything is written) and added to the patterns this
+/// launch hands the session's LLM proxy ([`add_department_shield_patterns`]),
+/// beside those of its own set. The launch is called with them exported
+/// before its agent command is built, and the wrapper step refuses it on
+/// every route that does not carry them to a shielding proxy (capture off,
+/// the remote LLM proxy's relay, no capture wrapper, a wrapper without them),
+/// so a REST server's task runs its connectors' patterns in its own proxy or
+/// does not run.
 pub fn apply_handed_off_connectors(
     handed: &[ResolvedExtension],
     config: &mut AgentLaunchConfig,
@@ -741,6 +756,7 @@ pub fn apply_handed_off_connectors(
     broker: Option<&ConnectorBrokerAccess>,
 ) -> Result<CredentialInjection> {
     refuse_connectors_before_launch(handed, session_id, broker.is_some())?;
+    add_department_shield_patterns(&connector_shield_patterns(handed)?);
     for item in handed {
         for credential in &item.extra.manifest.credentials {
             if let InjectTarget::Env(env_name) = &credential.inject_as {
@@ -926,21 +942,13 @@ fn materialize_and_apply_for_session(
 /// connector and the pattern (`specs/Outbound-Secret-Shielding.md`
 /// § Department pattern registry). An Extension without a
 /// `[connector_policy]` contributes nothing.
+///
+/// The resolution is the shared one the REST server's task launch also runs
+/// ([`ah_extensions::gateway_launch::connector_shield_patterns`]).
 pub fn connector_shield_patterns(resolved: &[ResolvedExtension]) -> Result<Vec<ShieldPattern>> {
-    let mut names: Vec<&str> = Vec::new();
-    for item in resolved {
-        let Some(policy) = item.extra.manifest.connector_policy.as_ref() else {
-            continue;
-        };
-        resolve_patterns(&policy.shield_patterns).map_err(|unknown| {
-            anyhow!(
-                "refusing to launch: connector '{}' declares {unknown}",
-                item.extra.name()
-            )
-        })?;
-        names.extend(policy.shield_patterns.iter().map(String::as_str));
-    }
-    resolve_patterns(names).map_err(|unknown| anyhow!("refusing to launch: {unknown}"))
+    Ok(ah_extensions::gateway_launch::connector_shield_patterns(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    )?)
 }
 
 /// Whether a launch's LLM traffic passes through the session's shielding
@@ -997,6 +1005,27 @@ pub fn export_department_shield_patterns(patterns: &[ShieldPattern]) {
         let joined: Vec<&str> = patterns.iter().map(|pattern| pattern.name()).collect();
         std::env::set_var(key, joined.join("\u{1f}"));
     }
+}
+
+/// Add `patterns` to those already exported for the launch being prepared
+/// ([`export_department_shield_patterns`]), keeping first-seen order without
+/// duplicates: a launch hands its proxy the union of its own connectors'
+/// patterns and of those a REST server's task launch handed it
+/// ([`apply_handed_off_connectors`]).
+pub fn add_department_shield_patterns(patterns: &[ShieldPattern]) {
+    if patterns.is_empty() {
+        return;
+    }
+    let mut union: Vec<ShieldPattern> = exported_department_shield_patterns()
+        .iter()
+        .filter_map(|name| ShieldPattern::parse(name))
+        .collect();
+    for pattern in patterns {
+        if !union.contains(pattern) {
+            union.push(*pattern);
+        }
+    }
+    export_department_shield_patterns(&union);
 }
 
 /// The department pattern names this process exported for the launch being
@@ -1670,11 +1699,30 @@ fn open_declared_secret(vault: &mut Vault, name: &str, service: Option<&str>) ->
     );
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow!("parsing vault service credential '{service}:{name}': {e}"))?;
+    refuse_non_injectable_kind(&value, &format!("{service}:{name}"))?;
     value
         .get("secret")
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| anyhow!("vault service credential '{service}:{name}' has no 'secret' field"))
+}
+
+/// Refuse to inject a vault service credential whose kind is for the minting
+/// process alone (an `aws-provisioner`: the long-lived AWS key or certificate
+/// key is never handed to a sandbox or a guest, AWC-AREQ2).
+fn refuse_non_injectable_kind(value: &serde_json::Value, what: &str) -> Result<()> {
+    let kind = value
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .and_then(ah_vault::ServiceCredentialKind::parse);
+    if kind.is_some_and(|k| !k.is_injectable()) {
+        bail!(
+            "vault service credential '{what}' is an {} credential: its secret is used only to \
+             mint short-lived sessions and is never injected into a sandbox or guest",
+            kind.map_or("restricted", |k| k.as_str())
+        );
+    }
+    Ok(())
 }
 
 /// Open the single vault service credential whose payload `name` matches, and
@@ -1694,6 +1742,7 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow!("parsing vault service credential '{id}': {e}"))?;
         if value.get("name").and_then(|v| v.as_str()) == Some(name) {
+            refuse_non_injectable_kind(&value, name)?;
             let secret = value.get("secret").and_then(|v| v.as_str()).ok_or_else(|| {
                 anyhow!("vault service credential '{name}' has no 'secret' field")
             })?;
@@ -2132,6 +2181,10 @@ pub struct ExtensionsTeardownGuard {
     /// What else ends with the session: the session's connector egress broker
     /// (M7d), which stops, and removes its CA file, when dropped here.
     held: Vec<Box<dyn Send>>,
+    /// Whether a held resource must be released after the agent exits and
+    /// before this process ends ([`hold_until_agent_exits`](Self::hold_until_agent_exits)),
+    /// so the launch must not `exec` the agent.
+    outlive_agent: bool,
     /// Set once the artifacts have been removed (by an explicit
     /// [`teardown_now`](Self::teardown_now) or a prior [`Drop`]), so teardown
     /// runs at most once.
@@ -2145,6 +2198,7 @@ impl ExtensionsTeardownGuard {
             materializations: vec![(materialized.outcome.clone(), materialized.root.clone())],
             injected_secrets: materialized.injected_secrets.clone(),
             held: Vec::new(),
+            outlive_agent: false,
             torn_down: false,
         }
     }
@@ -2157,6 +2211,7 @@ impl ExtensionsTeardownGuard {
             materializations: Vec::new(),
             injected_secrets,
             held: Vec::new(),
+            outlive_agent: false,
             torn_down: false,
         }
     }
@@ -2170,6 +2225,23 @@ impl ExtensionsTeardownGuard {
     /// the session's connector egress broker (M7d) stops then.
     pub fn hold(&mut self, resource: Box<dyn Send>) {
         self.held.push(resource);
+    }
+
+    /// Hold `resource` until the session ends, like [`hold`](Self::hold), and
+    /// require the launch to outlive its agent so the resource is released
+    /// after the agent exits: a raw `exec` would skip it. The Shared Agent
+    /// Configuration delivery (`crate::agent_config_launch`) needs this, since
+    /// its session directory and workspace files must be removed at teardown
+    /// (`specs/Shared-Agent-Configuration/README.md` § Delivery).
+    pub fn hold_until_agent_exits(&mut self, resource: Box<dyn Send>) {
+        self.held.push(resource);
+        self.outlive_agent = true;
+    }
+
+    /// Whether a held resource requires the launch to outlive its agent
+    /// ([`hold_until_agent_exits`](Self::hold_until_agent_exits)).
+    pub fn must_outlive_agent(&self) -> bool {
+        self.outlive_agent
     }
 
     /// Add a further `(outcome, root)` — a per-role materialization (EX14) — to be
@@ -2580,6 +2652,41 @@ mod tests {
             .filter(|(_, v)| v.starts_with(EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX))
             .count();
         assert_eq!(placeholders, 0);
+    }
+
+    /// An `aws-provisioner` credential is never injected into a sandbox or a
+    /// guest (AWC-AREQ2): both ways of naming a declared credential refuse it,
+    /// and the refusal does not quote the secret. A credential of another kind
+    /// under the same name is still returned by the same readers.
+    #[test]
+    fn an_aws_provisioner_secret_is_refused_by_the_injector_readers() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut vault = Vault::open(temp.path().join("vault"));
+        vault.create("injector-refusal-passphrase").unwrap();
+        let aws = serde_json::to_vec(&serde_json::json!({
+            "name": "prov", "service": "aws", "kind": "aws_provisioner",
+            "secret": "AWS-LONG-LIVED-SECRET-HALF",
+        }))
+        .unwrap();
+        vault.seal_service_credential("prov", "aws", &aws).unwrap();
+        let plain = serde_json::to_vec(&serde_json::json!({
+            "name": "pat", "service": "figma", "kind": "bearer_token", "secret": "FIGMA-TOKEN",
+        }))
+        .unwrap();
+        vault.seal_service_credential("pat", "figma", &plain).unwrap();
+
+        for service in [Some("aws"), None] {
+            let err = open_declared_secret(&mut vault, "prov", service)
+                .expect_err("the provisioner secret must not be injectable");
+            let message = format!("{err:#}");
+            assert!(message.contains("never injected"), "{message}");
+            assert!(!message.contains("AWS-LONG-LIVED-SECRET-HALF"), "{message}");
+        }
+        assert_eq!(
+            open_declared_secret(&mut vault, "pat", Some("figma")).unwrap(),
+            "FIGMA-TOKEN",
+            "negative control: an injectable kind is still returned"
+        );
     }
 
     /// The launch resolver fails closed when the monotonic policy floor withholds
@@ -3205,6 +3312,61 @@ mod tests {
         );
     }
 
+    /// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", item 1: the CLI launch path refuses a read-only connector
+    /// (no write-gated tool, no credential) when the launch has no session id,
+    /// naming it, before anything is translated, written or injected. Before
+    /// the fix only a connector with write-gated tools needed one. Real
+    /// manifest on disk, real resolver and materializer; the injection step is
+    /// the caller's closure, and the claim is that it never runs.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_read_only_connector_without_a_session_is_refused_at_launch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "mercury-brex-treasury",
+            ah_extensions::test_support::MERCURY_TREASURY_TOML,
+        );
+        let per_scope = vec![(Scope::User, v(&["mercury-brex-treasury"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        for session in [None, Some(""), Some("  ")] {
+            let root = temp.path().join(format!("workdir-{}", session.map_or(0, str::len)));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut config = AgentLaunchConfig::new(&root);
+            let injected = std::cell::Cell::new(false);
+            let err = materialize_apply_and_inject_with_options(
+                &resolved,
+                AgentSoftware::CursorCli,
+                "Cursor Agent 2026.04.08-a41fba1",
+                &root,
+                &mut config,
+                &BTreeMap::new(),
+                session,
+                None,
+                |_| {
+                    injected.set(true);
+                    Ok(CredentialInjection::default())
+                },
+            )
+            .expect_err("a read-only connector without a session is refused");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("'mercury-brex-treasury'")
+                    && message.contains("no Agent Harbor session id"),
+                "{session:?}: {message}"
+            );
+            assert!(!injected.get(), "{session:?}: nothing was injected");
+            assert_eq!(
+                std::fs::read_dir(&root).unwrap().count(),
+                0,
+                "{session:?}: nothing was materialized"
+            );
+        }
+    }
+
     /// Operator decision F3 (Department SaaS Connectors M7d): under a
     /// third-party grant (`AH_THIRD_PARTY_GRANT`, the session is
     /// `third_party_no_store`) the CLI launch path refuses a connector that
@@ -3342,16 +3504,19 @@ mod tests {
         // An executor credential requires a write-gated tool, which a
         // `forbidden_tools = ["*"]` policy rules out, so the wildcard becomes
         // one named tool. `[connector_policy]` is the manifest's last table,
-        // so the write-gated rule appended here lands in it.
+        // so the write-gated rule appended here lands in it. A tool's segments
+        // name a capability, so they follow the registry's naming rule
+        // (lowercase ASCII letters, digits and '_'), as in `shielded_connector`;
+        // the connector's own name may carry '-'.
         let executor_only = format!(
-            "{}write_gated_tools = [{{ tool = \"ledger-executor.bills.categorize\", \
+            "{}write_gated_tools = [{{ tool = \"ledger_executor.bills.categorize\", \
              capability = \"ledger.categorize\", \
              artifact_dir = \"departments/finance/outbox/ledger\" }}]\n\
              \n[[executor_credentials]]\nname = \"ledger-write-key\"\nservice = \"ledger\"\n\
              kind = \"api_key\"\ninject_as = {{ env = \"LEDGER_API_KEY\" }}\n",
             shielded_connector("ledger-executor", &[]).replace(
                 "forbidden_tools = [\"*\"]",
-                "forbidden_tools = [\"ledger-executor.accounts.delete\"]"
+                "forbidden_tools = [\"ledger_executor.accounts.delete\"]"
             )
         );
         let resolved = resolve_from_store(temp.path(), &[("ledger-executor", executor_only)]);
@@ -3435,6 +3600,89 @@ mod tests {
         let names: Vec<&str> = manifests.iter().map(|(name, _)| *name).collect();
         let per_scope = vec![(Scope::User, v(&names))];
         resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap()
+    }
+
+    /// Department SaaS Connectors M7f, the REST hand-over: the patterns of the
+    /// connectors a REST server's task launch handed over
+    /// (`HANDED_OFF_CONNECTORS_ENV`) are added to those of the launch's own
+    /// set, deduplicated in first-seen order, and reach the session proxy's
+    /// command line (the real `secret_shielding_launch_args`); a handed-over
+    /// connector naming an unknown pattern refuses the launch and adds no
+    /// pattern. Real manifests
+    /// on disk, the real loader and registry; nothing is a test double.
+    #[test]
+    #[serial_test::serial(env)]
+    fn handed_off_connectors_add_their_shield_patterns_to_the_proxy() {
+        crate::unit_test_log::logged(
+            "handed_off_connectors_add_their_shield_patterns_to_the_proxy",
+            |log| {
+                let _env = crate::test_env::EnvSnapshot::take();
+                std::env::remove_var("AH_SECRET_SHIELD_MODE");
+                std::env::remove_var("AH_THIRD_PARTY_GRANT");
+                let temp = tempfile::TempDir::new().unwrap();
+                // The launch's own set already exported its patterns.
+                export_department_shield_patterns(&[ShieldPattern::Iban]);
+                let resolved = resolve_from_store(
+                    temp.path(),
+                    &[(
+                        "ledger-rest",
+                        shielded_connector("ledger-rest", &["routing_number", "iban"]),
+                    )],
+                );
+                std::env::set_var(
+                    ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV,
+                    std::env::join_paths([&resolved[0].dir]).unwrap(),
+                );
+                let handed = handed_off_connectors().map_err(|e| format!("{e:#}"))?;
+                let home = temp.path().join("home");
+                let mut config = AgentLaunchConfig::new(&home);
+                apply_handed_off_connectors(&handed, &mut config, Some("s"), None)
+                    .map_err(|e| format!("a pattern-only connector needs no broker: {e:#}"))?;
+                let exported = exported_department_shield_patterns();
+                log.line(format!("exported: {exported:?}"));
+                log.ensure(
+                    exported == ["iban", "routing_number"],
+                    "the union of the launch's own and the handed-over patterns",
+                )?;
+                let (args, _secrets_file) = crate::agent_launchers::secret_shielding_launch_args();
+                let carried: Vec<&str> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "--shield-department-pattern")
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                log.line(format!("proxy shielding args: {args:?}"));
+                log.ensure(
+                    carried == ["iban", "routing_number"],
+                    "the session proxy's command line carries each pattern once",
+                )?;
+
+                // An unknown name in a handed-over connector refuses the launch.
+                export_department_shield_patterns(&[]);
+                let unknown = resolve_from_store(
+                    &temp.path().join("unknown"),
+                    &[(
+                        "crm-rest",
+                        shielded_connector("crm-rest", &["iban", "customer_email"]),
+                    )],
+                );
+                let refused = apply_handed_off_connectors(&unknown, &mut config, Some("s"), None)
+                    .err()
+                    .ok_or("an unknown pattern must refuse the hand-over")?;
+                let message = format!("{refused:#}");
+                log.line(format!("refusal: {message}"));
+                log.ensure(
+                    message.contains(
+                        "connector 'crm-rest' declares shield pattern \"customer_email\"",
+                    ),
+                    "the refusal names the connector and the unknown pattern",
+                )?;
+                log.ensure(
+                    exported_department_shield_patterns().is_empty(),
+                    "a refused hand-over adds no pattern",
+                )?;
+                Ok(())
+            },
+        );
     }
 
     /// Department SaaS Connectors M7f (decision E): two connectors whose

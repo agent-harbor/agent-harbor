@@ -148,7 +148,8 @@ fn checks_all_runs_every_registry_entry() {
             "proxy-trust",
             "inbox",
             "automation-host",
-            "snapshot-daemon"
+            "snapshot-daemon",
+            "session-trust"
         ],
         "{report}"
     );

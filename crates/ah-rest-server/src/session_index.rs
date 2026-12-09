@@ -43,7 +43,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_local_db::chat_history::session_index::{
-    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_WRITE_BATCH_ROWS, extract_urls, truncate_for_index,
+    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_MAX_URLS, SESSION_INDEX_WRITE_BATCH_ROWS,
+    extract_urls, truncate_for_index,
 };
 use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
@@ -194,6 +195,9 @@ mod test_hooks {
         pub(super) rebuild_discarded: HashMap<String, usize>,
         /// Per session: the entries created from queued frames.
         pub(super) created_from_frames: HashMap<String, usize>,
+        /// Holds the background open of the store at its start until the
+        /// test adds a permit ([`super::SessionIndexService::hold_background_open`]).
+        pub(super) open_hold: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     }
 }
 
@@ -278,6 +282,29 @@ impl SessionIndexService {
             hooks.snapshot_hold = Some((sender, Arc::clone(&permits)));
         }
         (receiver, permits)
+    }
+
+    /// Hold the background open of the store ([`start_background_open`]) at
+    /// its start, before it opens anything, until a permit of the returned
+    /// semaphore is added: the store stays "opening" meanwhile, as it does
+    /// while the first open after an upgrade migrates a large history
+    /// (`tests/chat_history_import_route.rs`). Set it before the server
+    /// starts, which starts the open.
+    pub fn hold_background_open(&self) -> Arc<tokio::sync::Semaphore> {
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.open_hold = Some(Arc::clone(&permits));
+        }
+        permits
+    }
+
+    async fn hold_before_open(&self) {
+        let hold = self.hooks.lock().ok().and_then(|hooks| hooks.open_hold.clone());
+        if let Some(permits) = hold {
+            if let Ok(permit) = permits.acquire().await {
+                permit.forget();
+            }
+        }
     }
 
     /// How many rebuilds of `session_id` removed the entry they wrote, which a
@@ -487,16 +514,45 @@ impl OpenFailure {
     }
 }
 
-/// Whether the store is not open and a request must not open it itself: it is
-/// being opened right now (the first open after an upgrade, which can include
-/// the SDS3 migration), or its open failed moments ago and is backing off. A
-/// request that opened `history.sqlite` itself in the second case would re-run
-/// a failing multi-hour migration inside the request. Unlike [`index_store`]
-/// this starts nothing and asks nothing of the key store.
-pub(crate) async fn is_opening(state: &AppState) -> bool {
-    (state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst)
-        || recent_open_failure(state).is_some())
-        && opened_store(state).await.is_none()
+/// Why a request must not open the store itself ([`not_open`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotOpen {
+    /// The store is being opened, or its open failed moments ago for a
+    /// reason other than the master key and is backing off: "not ready".
+    Opening,
+    /// The last open failed moments ago because the master key could not be
+    /// loaded (the reason): the history is unavailable, not opening, and
+    /// stays so until the key store answers ([`OPEN_RETRY_AFTER`]).
+    KeyUnavailable(String),
+}
+
+/// Whether the store is not open and a request must not open it itself, and
+/// why: it is being opened right now (the first open after an upgrade, which
+/// can include the SDS3 migration), or its open failed moments ago and is
+/// backing off. A request that opened `history.sqlite` itself in the second
+/// case would re-run a failing multi-hour migration inside the request.
+/// Unlike [`index_store`] this starts nothing and asks nothing of the key
+/// store.
+///
+/// A missing master key is told apart ([`NotOpen::KeyUnavailable`]), so a
+/// caller answers it as the history being unavailable
+/// (`503 history-unavailable`) rather than "still opening"; a failed open
+/// records which it was ([`start_background_open`]).
+pub(crate) async fn not_open(state: &AppState) -> Option<NotOpen> {
+    let opening = state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst);
+    let failure = recent_open_failure(state);
+    if !opening && failure.is_none() {
+        return None;
+    }
+    if opened_store(state).await.is_some() {
+        return None;
+    }
+    match failure {
+        // A retry may be running after a key failure; until it succeeds the
+        // key is still the reason.
+        Some(failure) if failure.unavailable => Some(NotOpen::KeyUnavailable(failure.message)),
+        _ => Some(NotOpen::Opening),
+    }
 }
 
 async fn opened_store(state: &AppState) -> Option<IndexStore> {
@@ -535,6 +591,8 @@ pub fn start_background_open(state: &AppState) {
         // every later caller would be told "not ready" for the life of the
         // process.
         let _opening = OpeningGuard(Arc::clone(&state.session_index));
+        #[cfg(feature = "test-support")]
+        state.session_index.hold_before_open().await;
         let started = Instant::now();
         match open_index_store(&state).await {
             Ok(store) => {
@@ -686,6 +744,18 @@ pub struct IndexedFrame {
 }
 
 /// What a recording says, rendered for the index.
+///
+/// Bounded whatever the recording's length (`specs/Fleet-Session-Archive.md`
+/// §4 "What an entry holds"): it holds at most
+/// [`SESSION_INDEX_MAX_TEXT_BYTES`] of text in the entries before that bound,
+/// at most [`SESSION_INDEX_MAX_URLS`] URLs, and of the events past the text
+/// bound only the newest one's position ([`Self::past_text_bound`]). The
+/// store keeps no more than that of an entry, so nothing it would keep is
+/// lost. It used to keep one empty entry per event past the bound and every
+/// distinct URL: an 11.6 GB recording grew a daemon's rebuild past 5 GB,
+/// which was killed before it wrote the entry, so every later daemon started
+/// the same rebuild again
+/// (`issues/2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org`).
 #[derive(Debug, Default)]
 pub struct IndexAccumulator {
     metadata: SessionIndexMetadata,
@@ -694,6 +764,11 @@ pub struct IndexAccumulator {
     url_set: HashSet<String>,
     text_bytes: usize,
     first_user_message: Option<String>,
+    /// The newest event past the text bound, as an entry without text: the
+    /// store still learns from it how far the recording was indexed (an
+    /// event past the bound counts as indexed but leaves no text), so the
+    /// entry is not taken for one older than its recording.
+    past_text_bound: Option<SessionIndexEntry>,
 }
 
 impl IndexAccumulator {
@@ -712,7 +787,13 @@ impl IndexAccumulator {
             let mut strings = Vec::new();
             collect_strings(raw, &mut strings);
             for text in strings {
+                if self.urls.len() >= SESSION_INDEX_MAX_URLS {
+                    break;
+                }
                 for url in extract_urls(text) {
+                    if self.urls.len() >= SESSION_INDEX_MAX_URLS {
+                        break;
+                    }
                     if self.url_set.insert(url.clone()) {
                         self.urls.push(url);
                     }
@@ -762,12 +843,25 @@ impl IndexAccumulator {
         if text.trim().is_empty() {
             return;
         }
-        // The store bounds the entry; stop holding text it would drop anyway.
-        let text = if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
-            String::new()
-        } else {
-            truncate_for_index(kind, &text)
-        };
+        // The store bounds the entry's text; past the bound an event leaves
+        // only its position, and of those only the newest is held.
+        if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
+            let newer = self
+                .past_text_bound
+                .as_ref()
+                .and_then(|held| held.event_idx)
+                .is_none_or(|held| held <= event_idx);
+            if newer {
+                self.past_text_bound = Some(SessionIndexEntry {
+                    event_idx: Some(event_idx),
+                    kind,
+                    text: String::new(),
+                    created_at,
+                });
+            }
+            return;
+        }
+        let text = truncate_for_index(kind, &text);
         self.text_bytes += text.len();
         self.entries.push(SessionIndexEntry {
             event_idx: Some(event_idx),
@@ -775,6 +869,14 @@ impl IndexAccumulator {
             text,
             created_at,
         });
+    }
+
+    /// The entries, for the store: those within the text bound, then the
+    /// newest event past it (without text) when there is one.
+    fn take_entries(&mut self) -> Vec<SessionIndexEntry> {
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.extend(self.past_text_bound.take());
+        entries
     }
 
     /// Merge what the session row and the import registration state.
@@ -1280,7 +1382,7 @@ async fn write_whole_entry(
         org_id: org_id.to_string(),
         session_id: session_id.to_string(),
         metadata,
-        entries: std::mem::take(&mut acc.entries),
+        entries: acc.take_entries(),
         urls: std::mem::take(&mut acc.urls),
         source_seq,
     };
@@ -1294,7 +1396,6 @@ async fn write_whole_entry(
     debug!(
         session_id,
         turns = prepared.turn_count(),
-        tokens = prepared.token_count(),
         "session index: wrote a whole entry"
     );
     Ok(())
@@ -1471,7 +1572,7 @@ pub async fn index_appended_frames(
         org_id: org_id.to_string(),
         session_id: session_id.to_string(),
         metadata: acc.metadata.clone(),
-        entries: std::mem::take(&mut acc.entries),
+        entries: acc.take_entries(),
         urls: std::mem::take(&mut acc.urls),
         source_seq: i64::try_from(acknowledged_seq).unwrap_or(i64::MAX),
     };
@@ -2206,20 +2307,36 @@ mod tests {
             .expect("mock dependencies")
             .into_state();
         state.chat_history_keys = Arc::new(FixedKey);
-        assert!(!is_opening(&state).await, "nothing is opening yet");
+        assert_eq!(not_open(&state).await, None, "nothing is opening yet");
         *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
             at: Instant::now(),
             unavailable: false,
             message: "disk full".to_string(),
         });
-        assert!(is_opening(&state).await, "a fresh failure closes the gate");
+        assert_eq!(
+            not_open(&state).await,
+            Some(NotOpen::Opening),
+            "a failure other than the key is 'not ready'"
+        );
+        // HSS6: a missing master key closes the gate too, and says so, so a
+        // request answers "history unavailable", not "still opening".
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now(),
+            unavailable: true,
+            message: "no master key".to_string(),
+        });
+        assert_eq!(
+            not_open(&state).await,
+            Some(NotOpen::KeyUnavailable("no master key".to_string()))
+        );
         *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
             at: Instant::now() - OPEN_OTHER_RETRY_AFTER - Duration::from_secs(1),
             unavailable: false,
             message: "disk full".to_string(),
         });
-        assert!(
-            !is_opening(&state).await,
+        assert_eq!(
+            not_open(&state).await,
+            None,
             "an aged failure lets the next open retry"
         );
     }
@@ -2374,6 +2491,63 @@ mod tests {
             "command: gh pr list --state open"
         ));
         assert!(!is_pull_request_creation("Bash", "command: gh pr view 7"));
+    }
+
+    /// A recording far past the entry's text bound keeps the accumulator
+    /// bounded: the entries within the bound, one entry for the newest event
+    /// past it (so the store knows how far the recording was indexed), and
+    /// at most the store's number of URLs, however many events follow. It
+    /// used to hold one entry per event and every distinct URL, which grew a
+    /// daemon past 5 GB on an 11.6 GB recording.
+    #[test]
+    fn a_recording_far_past_the_text_bound_keeps_the_accumulator_bounded() {
+        let native = |idx: u32, message: String| {
+            frame(
+                idx,
+                serde_json::json!({
+                    "type": "log", "level": "debug", "message": message, "timestamp": idx,
+                    "ah_import": {"record": "native", "native_type": "x", "reason": "no_session_event"}
+                }),
+            )
+        };
+        let mut acc = IndexAccumulator::default();
+        // Enough text to pass the bound (each log turn holds up to 2 KiB).
+        let body = "w".repeat(1_500);
+        let filling = u32::try_from(SESSION_INDEX_MAX_TEXT_BYTES / body.len() + 2).unwrap();
+        for idx in 1..=filling {
+            acc.push_frame(&native(idx, body.clone()));
+        }
+        let within_bound = acc.entries.len();
+        assert!(within_bound > 0 && within_bound <= filling as usize);
+        // Then many more events, each naming a URL of its own.
+        let past: u32 = 500_000;
+        for offset in 1..=past {
+            let idx = filling + offset;
+            acc.push_frame(&native(idx, format!("see https://example.test/p/{idx}")));
+        }
+        assert_eq!(
+            acc.entries.len(),
+            within_bound,
+            "no entry is held past the text bound"
+        );
+        assert!(
+            acc.urls.len() <= SESSION_INDEX_MAX_URLS,
+            "{} URLs held",
+            acc.urls.len()
+        );
+        assert!(acc.url_set.len() <= SESSION_INDEX_MAX_URLS);
+        let entries = acc.take_entries();
+        assert_eq!(entries.len(), within_bound + 1);
+        let last = entries.last().expect("the newest event past the bound");
+        assert_eq!(
+            last.event_idx,
+            Some(filling + past),
+            "the newest event's position is kept"
+        );
+        assert!(
+            last.text.is_empty(),
+            "past the bound an event leaves no text"
+        );
     }
 
     #[test]

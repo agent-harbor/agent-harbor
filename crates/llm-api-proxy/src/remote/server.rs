@@ -161,6 +161,7 @@ use super::injection::{
     has_injection_rule,
 };
 use super::observability::{RemoteStatus, StatusSources};
+use super::request_metrics::{Answered, CredentialKind, RequestMetrics, Route};
 use super::server_verifier::CaChangeSink;
 use super::state::{
     CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted, second_ca_state,
@@ -608,6 +609,9 @@ struct Shared {
     /// The unspent-limits-loss counters of the metrics exposition
     /// (`super::loss_metrics`, milestone LSM2).
     loss: super::loss_metrics::LossFeed,
+    /// Every request either listener answers, counted, timed and attributed
+    /// (`super::request_metrics`, OBS-AREQ19).
+    requests: Arc<RequestMetrics>,
 }
 
 /// The device tokens of open connections, by SHA-256, with how many
@@ -907,6 +911,7 @@ impl RemoteProxyServer {
                 ca_change_sink: std::sync::OnceLock::new(),
                 admin: config.admin,
                 loss: super::loss_metrics::LossFeed::default(),
+                requests: Arc::new(RequestMetrics::new()),
             }),
             generated_ca,
             ca_watch_interval: config.ca_watch_interval,
@@ -956,6 +961,9 @@ impl RemoteProxyServer {
         &self,
         source: Arc<dyn ah_credentials::unspent_loss::LimitHistorySource>,
     ) -> bool {
+        // The exported loss counters count the windows that end from now on,
+        // starting at 0 (LOSS-AREQ7): this process starts counting here.
+        self.shared.loss.count_from(chrono::Utc::now().timestamp_millis());
         self.shared.loss.set_history_source(source)
     }
 
@@ -1158,13 +1166,16 @@ async fn handle_connection(
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
     let generation = shared.generation();
-    let mut tls = tokio::time::timeout(
+    let tls = tokio::time::timeout(
         TLS_HANDSHAKE_TIMEOUT,
         generation.listener_acceptor.accept(stream),
     )
     .await
     .map_err(|_| anyhow!("listener TLS handshake timed out"))?
     .context("listener TLS handshake")?;
+    // Each answer's status is read as it is written, for the request
+    // accounting (`super::request_metrics`).
+    let mut tls = Answered::new(tls);
 
     // One request per connection, except that a capture-records read which
     // asks for it is answered keep-alive and the connection then carries the
@@ -1195,8 +1206,22 @@ async fn handle_connection(
                 _ => return Ok(()),
             }
         } else {
+            // A head that cannot be read is still answered (`400`, `408`),
+            // and counted with no route, method or credential.
+            let _unread = read.as_ref().map_or(true, Result::is_err).then(|| {
+                let record = shared.requests.begin("", Route::UNMATCHED, CredentialKind::None);
+                tls.watch(&record);
+                record
+            });
             request_read_step(&mut tls, read).await?
         };
+
+        // In flight from here until this request's answer ends (an open
+        // tunnel or shim link: until it closes), then counted.
+        let route = listener_route(&head.method, &head.target);
+        let credential_kind = CredentialKind::of_request(route, &head.headers);
+        let _request = shared.requests.begin(&head.method, route, credential_kind);
+        tls.watch(&_request);
 
         // The admin surface: decided by the admin authentication alone, never
         // by the device verifier (module documentation, "The admin surface").
@@ -1235,7 +1260,32 @@ async fn handle_connection(
         if shared.admin.headers_carry_admin_token(
             head.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
         ) {
-            tracing::warn!(%peer, "refused an admin token presented to a device endpoint");
+            // Which endpoint and which header, so a local caller holding the
+            // wrong token can be found (it is counted under the same route
+            // and credential kind, with its 4xx).
+            let header = head
+                .headers
+                .iter()
+                .find(|(name, value)| {
+                    shared
+                        .admin
+                        .headers_carry_admin_token(std::iter::once((name.as_str(), value.as_str())))
+                })
+                .map_or("unknown", |(name, _)| {
+                    if name.eq_ignore_ascii_case("proxy-authorization") {
+                        "proxy-authorization"
+                    } else {
+                        "authorization"
+                    }
+                });
+            tracing::warn!(
+                %peer,
+                route,
+                method = super::request_metrics::method_label(&head.method),
+                credential_kind = credential_kind.as_str(),
+                header,
+                "refused an admin token presented to a device endpoint"
+            );
             return respond_admin_refusal(
                 &mut tls,
                 &AdminRefusal::admin_token_on_session_endpoint(),
@@ -1324,6 +1374,56 @@ async fn handle_connection(
     }
 }
 
+/// The route template of a request to the main listener, for the request
+/// accounting (`super::request_metrics`). It mirrors [`handle_connection`]'s
+/// dispatch, in its order, so a request is labelled with the route that
+/// answers it; a target nothing serves is [`Route::UNMATCHED`].
+fn listener_route(method: &str, target: &str) -> &'static str {
+    if let Some(route) = AdminRoute::of_well_known_target(target) {
+        return match route {
+            AdminRoute::Health => Route::HEALTH,
+            AdminRoute::Status => Route::STATUS,
+            AdminRoute::Metrics => Route::METRICS,
+        };
+    }
+    if method.eq_ignore_ascii_case("GET") {
+        if target == WELL_KNOWN_CA_PEM {
+            return Route::CA_PEM;
+        }
+        if target == WELL_KNOWN_CA_JSON {
+            return Route::CA_JSON;
+        }
+    }
+    if target == WELL_KNOWN_CAPTURE_SESSIONS {
+        Route::CAPTURE_SESSIONS
+    } else if capture_requests_route(target).is_some() {
+        Route::CAPTURE_REQUESTS
+    } else if target == super::shim_link::CREDENTIAL_SHIM_PATH {
+        Route::CREDENTIAL_SHIM
+    } else if method.eq_ignore_ascii_case("CONNECT") {
+        Route::CONNECT
+    } else if split_provider_prefix(target).is_some() {
+        Route::BASE_URL
+    } else {
+        Route::UNMATCHED
+    }
+}
+
+/// The route template of a request to the admin socket, in the spelling it
+/// used ([`handle_admin_connection`]).
+fn admin_socket_route(target: &str) -> &'static str {
+    let well_known = target.starts_with("/.well-known/");
+    match (AdminRoute::of_target(target), well_known) {
+        (Some(AdminRoute::Health), true) => Route::HEALTH,
+        (Some(AdminRoute::Status), true) => Route::STATUS,
+        (Some(AdminRoute::Metrics), true) => Route::METRICS,
+        (Some(AdminRoute::Health), false) => Route::SHORT_HEALTH,
+        (Some(AdminRoute::Status), false) => Route::SHORT_STATUS,
+        (Some(AdminRoute::Metrics), false) => Route::SHORT_METRICS,
+        (None, _) => Route::UNMATCHED,
+    }
+}
+
 /// Whether a request asks for its connection to be kept alive: a
 /// `Connection` header naming `keep-alive`
 /// (<https://www.rfc-editor.org/rfc/rfc9112#section-9.3>). HTTP/1.1 keeps a
@@ -1342,11 +1442,24 @@ fn asks_keep_alive(headers: &[(String, String)]) -> bool {
 /// either spelling, `404` for anything else.
 async fn handle_admin_connection(
     shared: Arc<Shared>,
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
 ) -> anyhow::Result<()> {
+    let mut stream = Answered::new(stream);
     let read = tokio::time::timeout(REQUEST_READ_TIMEOUT, read_http11_head(&mut stream)).await;
+    let _unread = read.as_ref().map_or(true, Result::is_err).then(|| {
+        let record = shared.requests.begin("", Route::UNMATCHED, CredentialKind::None);
+        stream.watch(&record);
+        record
+    });
     let head = request_read_step(&mut stream, read).await?;
+    let route = admin_socket_route(&head.target);
+    let _request = shared.requests.begin(
+        &head.method,
+        route,
+        CredentialKind::of_request(route, &head.headers),
+    );
+    stream.watch(&_request);
     let generation = shared.generation();
     match AdminRoute::of_target(&head.target) {
         Some(route) => {
@@ -1411,7 +1524,8 @@ where
     let status = shared.status(generation).await;
     match route {
         AdminRoute::Metrics => {
-            let body = super::observability::render_metrics(&status);
+            let mut body = super::observability::render_metrics(&status);
+            shared.requests.render(&mut body);
             respond(
                 stream,
                 200,

@@ -35,6 +35,8 @@ pub mod event_fusion;
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod filesystem_sandbox;
 pub mod format;
+#[cfg(unix)]
+pub mod gate_link;
 pub mod handover;
 pub mod input_gate;
 pub mod ipc;

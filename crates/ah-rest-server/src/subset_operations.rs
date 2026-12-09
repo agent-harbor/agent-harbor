@@ -86,8 +86,21 @@ impl AhSubsetOperations {
         self
     }
 
+    /// The `ah` command for `args`. `ah` materializes branches and runs a
+    /// session's exec operations, i.e. the repository's own code (its Git
+    /// hooks, the finishing helper), so it inherits none of the server's
+    /// secrets (`server_secrets::scrub_std`, before the caller's own
+    /// settings, which win). Everything else of the server's environment
+    /// passes through: `ah` needs `PATH`, `HOME` and its configuration (the
+    /// `fs-snapshots` key it reads) as any command does, and the names a
+    /// caller sets with [`Self::with_env`] (a snapshots daemon socket, a state
+    /// directory) are applied after the scrub.
     fn command(&self, args: Vec<OsString>) -> Command {
         let mut command = Command::new(&self.ah);
+        // The child runs repository code (Git hooks, the finishing helper):
+        // only the allow-listed environment, then the scrub as before.
+        ah_core::server_secrets::allow_list_std(&mut command);
+        ah_core::server_secrets::scrub_std(&mut command);
         command.args(args);
         for name in &self.env_removed {
             command.env_remove(name);
@@ -400,6 +413,125 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The `ah` a session subset runs inherits none of the server's secrets
+    /// (security, 2026-12-02): it runs the repository's own code. The built
+    /// command removes every listed name, and a real `env` started through it
+    /// sees none of the server's secrets planted in this process (the vault
+    /// passphrase, and the variables that point at the hub's key material),
+    /// while a name the caller sets with `with_env` still reaches it. Revert
+    /// check: without the scrub both fail.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_ah_a_subset_runs_inherits_no_server_secret() {
+        const PLANTED: &[(&str, &str)] = &[
+            ("AH_VAULT_PASSPHRASE", "planted-server-secret-7d41"),
+            ("AH_API_KEY_FILE", "/planted/api-key-7d41"),
+            ("AH_API_KEYS_DIR", "/planted/api-keys-7d41"),
+            ("CREDENTIALS_DIRECTORY", "/planted/credentials-7d41"),
+        ];
+        let previous: Vec<_> = PLANTED
+            .iter()
+            .map(|(name, _)| (*name, ah_proc_contain::server_secrets::var_os(name)))
+            .collect();
+        for (name, value) in PLANTED {
+            // SAFETY: `serial(env)`; restored below.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let ops = AhSubsetOperations::new("env").with_env("AH_SUBSET_EXPLICIT", "kept");
+        let command = ops.command(Vec::new());
+        let scrubbed = ah_core::server_secrets::command_is_scrubbed(&command);
+        let output = ops.command(Vec::new()).reliable_output();
+        for (name, value) in previous {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        assert!(scrubbed, "the built command removes every server secret");
+        let output = output.expect("run env through the subset's command");
+        let environment = String::from_utf8_lossy(&output.stdout);
+        for (name, value) in PLANTED {
+            assert!(
+                !environment.lines().any(|line| line.starts_with(&format!("{name}="))),
+                "the child sees the server's {name}: {environment}"
+            );
+            assert!(
+                !environment.contains(value),
+                "the child sees {name}'s value"
+            );
+        }
+        assert!(
+            environment.lines().any(|line| line == "AH_SUBSET_EXPLICIT=kept"),
+            "the caller's own setting reaches the child: {environment}"
+        );
+    }
+
+    /// The `ah` a subset runs gets only the allow-listed environment
+    /// (`server_secrets::allow_list_std`; the follow-up to the 2026-12-02
+    /// security issue): a real `env` started through the command sees an
+    /// ordinary `AH_*` setting and `PATH`, but not a host variable outside
+    /// the list, nor an `AH_*` name that only looks like a secret's (one no
+    /// list names yet). Revert check: without the allow-list it fails.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_ah_a_subset_runs_gets_only_the_allow_listed_environment() {
+        const PLANTED: &[(&str, &str)] = &[
+            ("AH_FUTURE_SECRET_TOKEN", "planted-future-token-5c2e"),
+            ("AH_SIGNING_PRIVATE_PEM", "planted-private-pem-5c2e"),
+            ("HUB_HOST_ONLY_SETTING", "planted-host-setting-5c2e"),
+            ("AH_SUBSET_PLAIN_SETTING", "plain-5c2e"),
+        ];
+        let previous: Vec<_> = PLANTED
+            .iter()
+            .map(|(name, _)| (*name, ah_proc_contain::server_secrets::var_os(name)))
+            .collect();
+        for (name, value) in PLANTED {
+            // SAFETY: `serial(env)`; restored below.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let output = AhSubsetOperations::new("env")
+            .with_env("AH_SUBSET_EXPLICIT", "kept")
+            .command(Vec::new())
+            .reliable_output();
+        for (name, value) in previous {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        let output = output.expect("run env through the subset's command");
+        let environment = String::from_utf8_lossy(&output.stdout);
+        let has =
+            |name: &str| environment.lines().any(|line| line.starts_with(&format!("{name}=")));
+        for name in [
+            "AH_FUTURE_SECRET_TOKEN",
+            "AH_SIGNING_PRIVATE_PEM",
+            "HUB_HOST_ONLY_SETTING",
+        ] {
+            assert!(
+                !has(name),
+                "the child gets only the allow-listed environment, not {name}: {environment}"
+            );
+        }
+        assert!(has("PATH"), "PATH reaches the child: {environment}");
+        assert!(
+            environment.lines().any(|line| line == "AH_SUBSET_PLAIN_SETTING=plain-5c2e"),
+            "an ordinary AH_* setting reaches the child: {environment}"
+        );
+        assert!(
+            environment.lines().any(|line| line == "AH_SUBSET_EXPLICIT=kept"),
+            "the caller's own setting reaches the child: {environment}"
+        );
     }
 
     #[test]

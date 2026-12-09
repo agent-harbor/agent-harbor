@@ -291,6 +291,7 @@
     - [X] Author =packaging/cloud-launchers/aws/cloudformation.yaml= and =packaging/cloud-launchers/terraform/aws/= provisioning an EC2 instance (IMDSv2 required), retained KMS-encrypted GP3 EBS volume at =/var/lib/ah=, Security Group (TCP 22/80/443, UDP 9443), and first-boot =BootstrapPayload= UserData.
     - [X] Author =packaging/cloud-launchers/terraform/gcp/= (and, first, a Deployment Manager template =gcp/deployment.yaml=, removed 2026-11-23: see M6 Implementation Notes, GCP REPLACEMENT) provisioning a Shielded GCE VM, retained Persistent Disk at =/var/lib/ah=, and VPC firewall rules.
     - [X] Add image-mapping and first-boot UserData validation tests for the AWS and GCP OSS Hub launcher templates.
+    - [ ] Every Terraform module (aws, gcp, azure, oci, hetzner, digitalocean) gives =hub_url= as =https://<public_domain>= when =public_domain= is set and =https://<address>= otherwise, so the URL the GCP walkthrough logs in at is the name the certificate covers ([[file:../packaging/cloud-launchers/terraform/gcp/tutorial.md][tutorial.md]] § 4; [[file:../specs/One-Click-Cloud-Launchers.md][One-Click-Cloud-Launchers.md]] § Mode 1). Today all six give the address.
 
 *** Verification
     - test_name: test_aws_and_gcp_cloud_launcher_templates_validate
@@ -302,6 +303,11 @@
       file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
       description: Every Terraform module's required_providers constraint equals the minimum recorded in PROVIDER_MINIMUMS (the oldest release =tofu validate= accepted it against); lowering a floor, changing it or adding a provider without re-running =validate-offline.sh --minimum-providers= and updating the table fails
       status: passing (2026-11-21). MINIMUM-PROVIDER RUN (=packaging/cloud-launchers/validate-offline.sh --minimum-providers=, OpenTofu 1.11.6, each module copied to a temporary directory, its =>= X= rewritten to =\= X=, =tofu init -backend=false= then =tofu validate=; the repository tree is not touched; the installed version is read back from the lock file): aws: =hashicorp/aws= minimum 5.0 tested as 5.0.0, valid; google: =hashicorp/google= 5.0 tested as 5.0.0, valid; azurerm: 4.0 tested as 4.0.0, valid; oci: 6.0 tested as 6.0.0, valid, and the OCI stack.zip module (as the release script lays it out) at oci 6.0.0, valid; hcloud: 1.62.0 tested as 1.62.0, valid; digitalocean: 2.40 tested as 2.40.0, valid. The default run of the same script validates against the newest releases (aws 6.73.0, google 8.12.0, azurerm 5.14.0, oci 9.14.0, hcloud 1.70.2, digitalocean 2.109.0 on 2026-11-21) and passes. Nothing needed raising, so no template constraint changed. Test-first, as a mutation: with the AWS floor lowered to =>= 4.0= in terraform/aws/versions.tf the test FAILED ("aws: the declared provider constraints differ from the minimums validated with =validate-offline.sh --minimum-providers="); the file was restored byte for byte (same SHA-256 before and after the whole mutation sequence).
+
+    - test_name: test_hub_url_names_the_public_domain_when_set
+      file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+      description: Each module's =hub_url= output expression yields =https://hub.example.com= with =public_domain = "hub.example.com"= and the address without it. Control: the =external_ip= output stays the address in both cases.
+      status: pending
 
 *** Spec Changes
     - spec: specs/One-Click-Cloud-Launchers.md
@@ -635,3 +641,28 @@
     - specs/One-Click-Cloud-Launchers.md
     - crates/ah-cli/src/server/tls_internal.rs
     - crates/ah-cli/src/server/bootstrap_token.rs
+
+** M8: Recovering a hub onto a retained data volume
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4, M5
+   :complexity: small
+   :END:
+
+   Spec: =specs/One-Click-Cloud-Launchers.md= § "Recovering a hub onto a retained data volume". Today every Terraform module creates its own data volume unconditionally (=aws_ebs_volume.data=, =hcloud_volume.data=, =oci_core_volume.data=, =digitalocean_volume.data= and the GCP and Azure equivalents) and no template takes an existing volume, so an operator whose instance and launcher state are gone has no supported way to attach the retained volume to a new hub.
+
+*** Deliverables
+    - [ ] Each Terraform module takes =existing_data_volume_id= (default unset): when set it creates no volume, attaches the named one, and checks its region and zone before creating the instance.
+    - [ ] Each 1-click template (CloudFormation, ARM, OCI stack) takes the equivalent parameter with the same behaviour.
+    - [ ] =docs/guides/self-hosted-cloud-launchers.md= gives, per provider, the recovery procedure: stop or terminate the former instance, detach the volume, launch with the input set; and the =terraform import= route for a user who still has the volume in a state file.
+
+*** Verification
+    - test_name: test_cloud_launcher_existing_data_volume_input
+      file: crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+      description: For each provider module, =terraform plan= with =existing_data_volume_id= set plans no data-volume resource and one attachment of the named id, and without it plans the volume as today; each template exposes the parameter and creates no volume when it is set.
+      status: pending
+    - test_name: retained_volume_recovery_boots_the_same_hub
+      file: crates/ah-cloud-bootstrap/tests/ (QEMU/KVM boot of the packaged image, as M6's REAL IMAGE BOOT)
+      description: A hub claimed on a data volume is powered off; a new instance with a different launcher document attaches the same volume through the new input; the hub comes up with its recorded TLS mode and database, its owner and API keys, and no new bootstrap token; attaching a volume that is still attached to a running instance fails before any instance is created.
+      status: pending
+

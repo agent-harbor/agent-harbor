@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ =1c24d47827= (agents), by reading the code; not reproduced at run time.
   :area: =crates/ah-cli/src/agent/start.rs= (=run_acp_with_socket_forwarding=, the =record_workspace= call), =crates/ah-rest-server/src/auto_snapshot.rs= (=session_snapshot_provider=, =create_snapshot=), =crates/ah-rest-server/src/models.rs= (rehydrating a session's =workspace= from its row)
@@ -93,6 +93,61 @@
      resolves to ZFS, and report its events to a daemon whose cache does not
      hold the session. Then check that no per-event snapshot is taken.
      Prove the test by reverting the fix and seeing it fail.
+
+* Progress (2026-12-02, TUI Workspace Tools M2)
+
+  The first part is fixed in the uncommitted M2 tree and tested. It follows
+  the operator's decisions of 2026-11-30 (relayed by ah-fleet-mgmt), whose
+  spec text is pending the operator's approval (=specs/CLI/README.md=
+  § "Session Workspace Recording", =specs/FS-Snapshots/FS-Snapshots-Overview.md=
+  § "Continuous snapshots are opt-in"). It also follows the manager's reading
+  of those specs on 2026-12-01.
+
+  - *The opt-in is recorded.* The workspace record carries the session's
+    opt-in to continuous snapshots as =continuousSnapshots= (=on|off=). A
+    record without the key is off.
+  - *The REST server snapshots only its own sessions.* Its automatic
+    per-event snapshots run only for a session it created itself from a
+    request (=InternalSession::created_from_request=), and only when that
+    session is recorded =on= (=auto_snapshot::session_snapshot_provider=).
+    The marker is persisted in the session's =runtime_config= under
+    =created_from_request=.
+  - *A launch snapshots itself.* Every launch that records its own workspace
+    takes its continuous snapshots through its own hook, so the server takes
+    none of it. That covers an ACP launch, in place or in a clone, whatever
+    it opted into.
+  - *An ACP launch records its own decision.* The ACP path
+    (=AgentStartArgs::acp_workspace_record=) records the decision it exports
+    as =AH_CONTINUOUS_SNAPSHOTS=. A launch an orchestrator drives
+    (=--continuous-snapshots=) records none, and a launcher writes its
+    decision only where the record has none. So a REST session keeps the
+    server's =on= after its agent records its workspace.
+
+  Tests: all passing on 2026-12-02 on nixos-ci-bare-002 (bare-003 had no
+  free heavy-build slot), in a checkout of the same tree.
+  - =agent::start::tests::an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off=:
+    - the server's own =DatabaseSessionStore::create_session= creates a REST
+      session; it keeps its server snapshots after its agent's ACP record,
+      both in the server that created it and in a restarted one;
+    - a direct ACP launch in place recorded =on= gets none;
+    - a direct =auto= ACP launch records =zfs= and =off= and gets none.
+  - =auto_snapshot::tests::only_a_session_created_from_a_request_takes_automatic_snapshots=
+  - =auto_snapshot::tests::a_session_recorded_off_or_absent_gets_no_per_event_snapshot=:
+    a real Git snapshot is taken only for a server-created session recorded
+    =on=.
+  - =models::tests::a_requested_provider_records_continuous_snapshots_that_survive_a_reload=
+  - =session_run_snapshot.rs= =e2e_an_auto_snapshot_launch_records_continuous_snapshots_off=
+
+  Each test was shown to fail with its fix reverted:
+  - the server ignores who created the session;
+  - the server decides from the provider again;
+  - the marker is not read back;
+  - the key is dropped from the record;
+  - the keep-the-recorded rule is dropped.
+
+  Still open: the second part. For a recorded direct ACP launch of a bound
+  clone, the ACP re-run still overwrites the launcher's record with
+  =mountPath= = the clone path (suggested direction 2). This is not changed.
 
 * Cross-references
   - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=

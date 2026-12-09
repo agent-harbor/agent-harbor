@@ -1,0 +1,53 @@
+#+TITLE: test_ni_m7_1 fails since the in-place reconcile change writes the start as the end of a row that started after it
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-06
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor =sds-blind-drop= merged with =origin/agents= @ =715fb67bf9= and =75e6553602f=, Linux (nixos-ci-bare-002), =just test-rust-package-focused ah-local-db=
+  :area: =crates/ah-local-db/src/models.rs= (=SessionStore::publish_terminal_status_returning=, its test =models::tests::test_ni_m7_1_an_interrupted_publication_keeps_a_stop_in_progress=)
+  :owner: the in-place-reconcile-after-commit change (=db0da89c97a=, landed as =db0da89c97ac=)
+  :severity: low (a unit test fails on every run; the behaviour it hits is the intended guard)
+  :END:
+
+* Observed
+
+  The test fails on every run, alone and in the package run (3 of 3 on
+  2026-12-05):
+
+  #+begin_example
+  assertion `left == right` failed: interrupted over stopping: the end
+    left: Some("2026-12-05T19:31:28.837Z")
+   right: Some("2026-11-12T00:00:00Z")
+  #+end_example
+
+* Expected
+
+  The test passes: a stop in progress interrupted by the publication is
+  =stopped=, with the end it was published with.
+
+* Cause
+
+  =db0da89c97a= ("fix(daemon): reconcile sessions after the in-place commit;
+  spare live ones", 2026-12-05) made the publication write the row's start
+  as its end when the given end precedes the start, so =ended_at <
+  started_at= never reaches the table. The test (written 2026-11-12,
+  =e9b0bc2fad5=) publishes the fixed end =2026-11-12T00:00:00Z= over rows it
+  creates now, which start after that end. The guard rewrites the end to the
+  start, the current time, so the assertion on the end fails. The latest
+  change to =models.rs=, =f2af48ce279= (session-deletions), is unrelated: it
+  records deletions.
+
+* Resolution
+
+  The guard is right and the fixture was wrong. =specs/Auto-Daemonization.md=
+  § Adoption says no end precedes a row's start, "whoever publishes it".
+  Narrowing the guard to the reconciliation's own writes would let any other
+  publisher store an end before the start again.
+
+  The test now starts its rows at =2026-11-11T00:00:00Z=, before the end it
+  publishes (=set_started_at=, as the NI-OD5 test's rows do). It asserts what
+  it was written for: the status a publication leaves and the end it was
+  given. The start-as-end rule has its own test,
+  =models::tests::a_terminal_publication_never_writes_an_end_before_the_start=.

@@ -35,10 +35,15 @@
 //! - **The page** (M7): a window found tripped pages the workspace's
 //!   `spend.approve` escalation chain once per recorded trip
 //!   ([`crate::workspace_breaker_escalation`]).
+//! - **The org chart** (M8): `GET /api/v1/workspaces/{id}/org-chart` draws
+//!   the breaker through the same [`measure`], so reading the chart records
+//!   and pages exactly as a dispatch does, and adds each role's month
+//!   ([`role_month_spend`]).
 //!
 //! Everything fails closed: a workspace that cannot be found, a configuration
 //! that does not resolve and a ledger that cannot be read refuse the dispatch
-//! rather than reading as `unlimited`.
+//! rather than reading as `unlimited`. (The org chart, which admits nothing,
+//! draws such a breaker as unread instead.)
 
 use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
 use ah_local_db::{
@@ -302,7 +307,7 @@ fn window_kind(window: BreakerWindow) -> SpendWindowKind {
 
 /// USD as whole microdollars (a configured ceiling is a whole number of
 /// cents at most, so rounding loses nothing).
-fn microdollars_of(usd: f64) -> u64 {
+pub(crate) fn microdollars_of(usd: f64) -> u64 {
     (usd * 1_000_000.0).round() as u64
 }
 
@@ -320,6 +325,12 @@ pub(crate) struct WorkspaceGovernance {
     /// the organization's `[spend]` policy (the trip escalation's timeout,
     /// `[spend] breaker_escalation_after_secs`, is resolved from it).
     pub(crate) team_id: Option<String>,
+    /// The workspace's organization context when its configuration has an
+    /// `[org]`, `None` for a workspace with none: whose `spend.approve`
+    /// authority an approval of the breaker's window is checked against
+    /// (`crate::workspace_breaker_approval`), the context whose chain a trip
+    /// pages.
+    pub(crate) org: Option<OrgContext>,
 }
 
 /// The workspace's configured breaker policy, applied template and trip
@@ -374,11 +385,13 @@ pub(crate) async fn workspace_policy(
                 "the spend circuit breaker of workspace {uid} is misconfigured: {error}"
             ))
         })?;
+        let has_org = resolved.json.get("org").is_some_and(|org| !org.is_null());
         Ok(WorkspaceGovernance {
             policy: ctx.circuit_breaker_policy().cloned().unwrap_or_default(),
             template: ctx.governance().and_then(|governance| governance.template.clone()),
             escalation: TripEscalation::of(&ctx),
             team_id,
+            org: has_org.then_some(ctx),
         })
     })
     .await
@@ -419,6 +432,39 @@ async fn window_ledger(
     })
 }
 
+/// Each of `role_ids`' committed spend in the calendar month (UTC) of
+/// `now_ms`, microdollars: the `role` scope's `monthly` rollup, read through
+/// the ledger's own [`SpendLedgerStore::rollup`]. A role with no row spent
+/// nothing and is reported as zero, because the ledger was read. What the
+/// Org-Chart projection reports as `roles[].periodSpend`
+/// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker"
+/// item 12).
+pub(crate) async fn role_month_spend(
+    state: &AppState,
+    org_id: &str,
+    role_ids: &[String],
+    now_ms: i64,
+) -> ServerResult<std::collections::BTreeMap<String, u64>> {
+    let ledger = SpendLedgerStore::new(state.db.pool());
+    let mut spent = std::collections::BTreeMap::new();
+    for role in role_ids {
+        let key = SpendRollupKey {
+            scope_kind: SpendScopeKind::Role,
+            scope_id: role.clone(),
+            window_kind: SpendWindowKind::Monthly,
+            window_id: String::new(),
+            window_start_ms: SpendWindowKind::Monthly.window_start_ms(now_ms),
+        };
+        let total = ledger
+            .rollup(org_id, &key)
+            .await
+            .map_err(|error| ServerError::Internal(format!("reading the spend ledger: {error}")))?
+            .map_or(0, |rollup| rollup.spent_microdollars);
+        spent.insert(role.clone(), total);
+    }
+    Ok(spent)
+}
+
 /// [`measure`], built and boxed by this synchronous call, so the measurement's
 /// future lives on the heap rather than on the poll frame of the dispatch that
 /// awaits it (a debug build's dispatch runs close to its 2 MiB thread stack,
@@ -448,6 +494,7 @@ pub(crate) async fn measure(
         template,
         escalation,
         team_id: _,
+        org: _,
     } = workspace_policy(state, org_id, workspace_uid).await?;
     let ledger = SpendLedgerStore::new(state.db.pool());
     let daily = window_ledger(&ledger, org_id, SpendWindowKind::Daily, now_ms).await?;

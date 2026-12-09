@@ -68,7 +68,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "14cc0d6b08f1cfcc514980b428893ac88829cba2696b87d8f762b65c5f088d8f1f6fe98f555f10bf4c76677223c2d6f1";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "b00919ecee4333058274cf1550da72b2b36fdbdb854beebeb2bfa7d8895b8c7ad481770076c09768b2df28efcf130ed5";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.
@@ -577,7 +577,29 @@ fn new_migrations_are_not_back_dated_against_the_agents_history() {
         .map(|(path, _)| path)
         .filter(|path| is_pinned_migration_file(path))
         .collect();
-    let known: BTreeSet<&str> = baseline.iter().copied().collect();
+    // What the reference released is what its tree holds, pinned or not: a
+    // migration that reached `agents` without its manifest line (as
+    // `20261204001000_llm_proxy_usage_records` did, landed before
+    // `20261205000100`) was released in its place in the sequence, and pinning
+    // it afterwards adds no back-dated file.
+    let listed = git(
+        &repository_root,
+        &["ls-tree", "-r", "--name-only", &commit, "--", "crates"],
+    )
+    .expect("run git ls-tree for the baseline's migration files");
+    assert!(
+        listed.status.success(),
+        "git ls-tree {commit}: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let baseline_tree = String::from_utf8(listed.stdout).expect("git ls-tree output is UTF-8");
+    let mut known: BTreeSet<&str> = baseline.iter().copied().collect();
+    known.extend(
+        baseline_tree
+            .lines()
+            .map(str::trim)
+            .filter(|path| is_pinned_migration_file(path)),
+    );
     let added: Vec<&str> = current.iter().copied().filter(|path| !known.contains(path)).collect();
     log.record(format!(
         "{} migration files in the baseline, {} added on top of it: {added:?}",

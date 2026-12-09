@@ -160,6 +160,15 @@ fn test_slow_cleanup() {
 /// does (`ah_local_db::connection::deferred_migrations::enable_test_extra_migration`).
 pub const TEST_EXTRA_MIGRATION_ENV: &str = "AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION";
 
+/// Test hook: the path of a file. While it exists, every database open of
+/// this daemon (any image) holds back the migrations it finds pending, as the
+/// image started as the new build does until its commit; that image's commit
+/// still applies them. A test stands in this way for a previous build that
+/// does not know a newer build's migrations: it creates the file, gives the
+/// database an older schema, and hands the daemon over in place
+/// (`ah_local_db::connection::deferred_migrations::hold_while_file_exists`).
+pub const TEST_HOLD_MIGRATIONS_ENV: &str = "AH_TEST_EXEC_HANDOVER_HOLD_MIGRATIONS";
+
 /// Write a line to standard error, where the service manager keeps the
 /// daemon's output: used where logging does not run (before it is set up, or
 /// in the moments before an exec, whose buffered log lines may be lost).
@@ -2531,7 +2540,9 @@ pub fn hand_over_in_place_with(
                 bail!(
                     "the daemon (pid {daemon_pid}) did not take the in-place hand-over request \
                      within {:?}; a daemon of a build that predates the in-place hand-over \
-                     ignores it. Stop it (`ah server stop`) and rerun the activation",
+                     ignores it. Stop it with its clean stop, `kill -TERM {daemon_pid}` (it \
+                     finishes its shutdown and its sessions' recorders reconnect to the next \
+                     daemon), then rerun the activation",
                     budgets.take
                 );
             }
@@ -3406,6 +3417,47 @@ mod tests {
         assert!(
             adopt_descriptor(a.as_raw_fd()).is_err(),
             "a connected socket"
+        );
+    }
+
+    /// A daemon of a build that predates the in-place hand-over ignores the
+    /// request (`SIGWINCH`'s default disposition), and the coordinator says
+    /// what to do. That must be a command that exists: it named
+    /// `ah server stop`, which no `ah` has (issue
+    /// `2026-12-08-an-activation-names-ah-server-stop-which-does-not-exist`).
+    /// The daemon's own clean stop is `SIGTERM`, by its pid.
+    #[test]
+    fn a_daemon_that_ignores_the_request_is_named_with_a_stop_that_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = pid_file_in(dir.path());
+        // `sleep` ignores SIGWINCH, as a daemon that predates the hand-over does.
+        let mut old = std::process::Command::new("sleep").arg("30").spawn().expect("sleep");
+        let pid = old.id();
+        let target = std::path::Path::new("/bin/sh");
+        let outcome = hand_over_in_place_with(
+            &pid_file,
+            pid,
+            target,
+            &ExecRuntime::default(),
+            InPlaceBudgets {
+                take: Duration::from_millis(300),
+                total: Duration::from_secs(5),
+            },
+        );
+        let _ = old.kill();
+        let _ = old.wait();
+        let error = format!("{:#}", outcome.expect_err("an ignored request fails"));
+        assert!(
+            error.contains("did not take the in-place hand-over request"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("ah server stop"),
+            "the error names a command no `ah` has: {error}"
+        );
+        assert!(
+            error.contains(&format!("kill -TERM {pid}")),
+            "the error names the daemon's clean stop by its pid: {error}"
         );
     }
 }

@@ -2947,6 +2947,7 @@ mod tests {
         // naming it, with nothing translated in between.
         let settings = &manifest.screens[1];
         let request = CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Question,
             question: "Is this the settings screen you want changed?".to_string(),
             options: None,
@@ -2969,6 +2970,7 @@ mod tests {
             timeout: None,
             expires_at: None,
             origin: None,
+            reframes: None,
         };
         request.validate_contract().expect("captures attach without translation");
         let wire = serde_json::to_value(&request).unwrap();

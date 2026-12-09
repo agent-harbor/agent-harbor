@@ -8,8 +8,9 @@
  * spans delivered as `SessionEvent::LinkSpans` (see
  * `specs/Clickable-Identifiers.md`). This module turns an activity event's
  * text plus its activity spans into a list of render segments: plain-text runs
- * interleaved with linked runs, each carrying the resolved target(s). The WebUI
- * renders those segments as links — it never scans the text for paths itself.
+ * interleaved with linked runs, each carrying the resolved target(s), and web
+ * addresses when the caller has them. The WebUI renders those segments as
+ * links — it never scans activity text for paths itself.
  *
  * The wire span shape (from Rust `serde`, snake_case `is_dir` /
  * `modified_in_session` / `anchor_byte`) is normalized here into the camelCase
@@ -67,48 +68,87 @@ export function normalizeLinkSpans(wire: LinkSpanWire[] | undefined | null): Lin
 }
 
 /**
- * One run of an activity text: plain text, or a link with its target(s).
+ * A web address inside a text: its `[start, end)` UTF-16 offsets and the URL
+ * it opens. File links travel as {@link LinkSpan}s; a URL has no workspace
+ * target, so it is a span of its own kind.
+ */
+export interface UrlSpan {
+  /** Inclusive start offset. */
+  start: number;
+  /** Exclusive end offset. */
+  end: number;
+  /** The address to open; only `http:` and `https:` become links. */
+  url: string;
+}
+
+/**
+ * Whether `url` is an address a link may open: an absolute `http:` or `https:`
+ * URL. Anything else (`javascript:`, `data:`, a relative path) stays text, so
+ * a span can never turn into script.
+ */
+export function isWebUrl(url: string): boolean {
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One run of an activity text: plain text, a file link with its target(s), or
+ * a web address.
  *
- * A `span` is present only for linked runs; a linked run always has at least one
- * target (zero-target spans are never emitted, per the resolver contract).
+ * At most one of `span` and `url` is present. A file run always has at least
+ * one target (zero-target spans are never emitted, per the resolver contract).
  */
 export interface LinkSegment {
   /** The substring of the original text this run covers. */
   text: string;
-  /** The link span for a linked run; absent for plain text. */
+  /** The link span for a file run; absent otherwise. */
   span?: LinkSpan;
+  /** The address for a web-address run; absent otherwise. */
+  url?: string;
 }
 
 /**
  * Split an activity event's `text` into render segments using its activity link
- * spans. Only {@link SPAN_ACTIVITY} spans with at least one target and a valid,
- * non-empty `[start, end)` range inside the text become links; everything else
- * renders as plain text. Overlapping spans are resolved left-to-right (the
- * earliest-starting span wins; later overlaps are dropped).
+ * spans and, optionally, its web-address spans. Only {@link SPAN_ACTIVITY} spans
+ * with at least one target, and {@link UrlSpan}s whose address
+ * {@link isWebUrl}, with a valid, non-empty `[start, end)` range inside the
+ * text become links; everything else renders as plain text. Overlapping links
+ * are resolved left-to-right (the earliest-starting link wins; later overlaps
+ * are dropped).
  */
-export function linkifyActivityText(text: string, spans: LinkSpan[]): LinkSegment[] {
-  const links = spans
-    .filter(
-      span =>
-        span.kind === SPAN_ACTIVITY &&
-        span.targets.length > 0 &&
-        span.start >= 0 &&
-        span.end <= text.length &&
-        span.start < span.end,
-    )
-    .slice()
-    .sort((a, b) => a.start - b.start);
+export function linkifyActivityText(
+  text: string,
+  spans: LinkSpan[],
+  urls: readonly UrlSpan[] = [],
+): LinkSegment[] {
+  const inText = (start: number, end: number) => start >= 0 && end <= text.length && start < end;
+  const links: { start: number; end: number; span?: LinkSpan; url?: string }[] = [
+    ...spans
+      .filter(
+        span =>
+          span.kind === SPAN_ACTIVITY && span.targets.length > 0 && inText(span.start, span.end),
+      )
+      .map(span => ({ start: span.start, end: span.end, span })),
+    ...urls
+      .filter(link => isWebUrl(link.url) && inText(link.start, link.end))
+      .map(link => ({ start: link.start, end: link.end, url: link.url })),
+  ].sort((a, b) => a.start - b.start);
 
   const segments: LinkSegment[] = [];
   let cursor = 0;
-  for (const span of links) {
-    // Skip spans that overlap a previously emitted link run.
-    if (span.start < cursor) continue;
-    if (span.start > cursor) {
-      segments.push({ text: text.slice(cursor, span.start) });
+  for (const link of links) {
+    // Skip links that overlap a previously emitted link run.
+    if (link.start < cursor) continue;
+    if (link.start > cursor) {
+      segments.push({ text: text.slice(cursor, link.start) });
     }
-    segments.push({ text: text.slice(span.start, span.end), span });
-    cursor = span.end;
+    const run = text.slice(link.start, link.end);
+    segments.push(link.span ? { text: run, span: link.span } : { text: run, url: link.url! });
+    cursor = link.end;
   }
   if (cursor < text.length) {
     segments.push({ text: text.slice(cursor) });

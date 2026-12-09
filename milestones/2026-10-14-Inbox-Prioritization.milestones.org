@@ -5,7 +5,7 @@
   :next_steps: 2026-11-14 hand-off (inbox5, nixos-ci-bare-003). 2026-11-15 (inbox5): the proxy-fed baseline host's launch path landed: f8de97578b spec (Manager-Agent.md 'the proxy-fed baseline host': start --session-id S, one feed at a time --resume S counted fed only by the proxy's synthesized-turn ledger, fork per event --resume S --fork-session, one directory in_place and one account, a failed start/feed/fork ends the baseline; API.md 'the Manager's baseline conversation'); 1ce00e3c70 code (ah_domain_types::manager_feed_launch, settings.managerFeed {conversation, launch start|resume|fork, stateDir}; validate_manager_feed at task creation: caller manager, Claude, native, not on an executor; executor::manager_feed_cli_args renders it after `--` and refuses it unless the launch contract's caller is manager; the SDK strips it from inherited agents; passthrough --session-id <hyphenated uuid> is the launcher's pinned conversation via claude_own_conversation_id / launch_own_conversation). Revert-checked; adversarial review's blocker (POST /api/v1/sessions and SDK sub-sessions) fixed by the launch-time contract check. Interface with nixos-ci-bare-004:feed-stage agreed through agent-upgrades (~/ah/feed-stage-handoff-interface.md): feed-stage pushes ManagerFeedSpec and a hidden --manager-feed on CommonAgentFlags (the host launches through `ah claude`, not `ah agent start`); then this side renders --manager-feed from managerFeed (role baseline for start/resume, fork for fork; stateDir = state_dir); proposed that the fleet proxy records the baseline account from manager_feed.baseline_conversation instead of continues_native_session for --session-id; asked feed-stage to confirm the ledger record as the fed signal and where <out-dir> resolves. Until then a feed turn is forwarded (nothing sets managerFeed yet). Next: the --manager-feed rendering, then ProxyFedBaselineHost (crates/ah-rest-server, on manager_fresh_spawn) and manager.account. Operator answer on the daemon: seed from 'the workspace's root repository'; asked whether a host-level manager.workspace key names it (several workspaces per machine), no reply yet. Review leftovers: a test of the real argv order through assemble_launch_command; a test that create_task_from_body calls validate_manager_feed; managerFeed on a dormant continuation (ignored, Open); a schedule carrying it is refused at every firing, not at creation. Spawn model per ~/ah/inbox/manager-spawn-decision.md (every event spawns a fresh Manager session seeded from the journal); the evaluation path (SessionSpawnManagerLlm behind ManagerSessionHost) landed 2026-11-13 (merges 2c5192b7c, 61b0914d8; spec link c3f08e041). Landed since on agents: dbbf80dc9 spec, how the journal is read and how a restart folds (replay item by item, fold every delta through the restarting item, keep the oldest entries that fit manager-journal-retain-tokens, none when the newest does not fit, the baseline never moves back; edits before the first entry folded from the start); c61bd3825 crates/ah-manager-agent/src/seed.rs (SeedSource, JournalItem Entry/Delta, JournalWindow, plan_journal, build_seed, render_seed, render_uncommitted, behavior_rank) and seed_source.rs (read_seed_source from git); 43becc5b9 adversarial-review fixes and spec amendments: first-parent history in one git log --diff-merges=first-parent (a merge is one change against its first parent), uncommitted work moved out of the seed into part 7 (SeedSource::uncommitted, render_uncommitted), blobs via cat-file blob and plumbing diffs (no host diff/color/textconv setting reaches the seed), --literal-pathspecs, nothing under the journal dir is a Behavior File, the window estimated over the part's rendered bytes; issue 2026-11-14-the-default-manager-behavior-paths-leave-out-the-autonomy-document recorded; ee02331c6 tests/e2e-tests/acp-client-runs-scenario/tests/manager_seed_prefix.rs (Claude Code fresh-session cell, captured requests: the agent's own prefix equal across spawns, the rendered seed sent byte for byte, each seed extends the last, uncommitted work after the seed until committed, a rolling restart at the planned baseline keeping exactly what the retain budget holds, the index folded) with ForkRun::start_with and tests/scenarios/manager-seed/manager_seed.yaml. Tests: 25 ah-manager-agent seed tests and 2 e2e tests pass; every fix and every e2e check was revert-checked (mutations fail their test). Landed 2026-11-14 after the operator's per-agent decision (FM-AREQ34): cd26f41e2 spec (the mechanism is per agent; the server builds the seed and the event part once per spawn and hands them to the agent's mechanism); 26d847506 crates/ah-manager-agent/src/spawn.rs (ManagerContextSource::spawn -> ManagerSpawn {seed, event_part}; render_event_part = standing state, uncommitted work, event less the role prompt), read_standing_state, manager-journal-retain-tokens (fleet 20000, campaign 15000), SessionSpawnManagerLlm reading the seed per spawn on a blocking thread, the e2e seed test sending the production composition; 39ae1d78b review fixes (JournalWindow::new refuses retain >= window, spec rolling-restart item 2; lossy standing state; git --no-optional-locks; a role-prompt mismatch logged); 46d442859 issue (scheduler hold test flakes under load); 344c6a304 FM-AREQ34 cite; ed3b28fc97 spec + 9cbf783f2f crates/ah-manager-agent/src/mechanism.rs: ManagerAgent rows (Claude Code, claude-code-acp, Codex, agy, goose, opencode, other) declaring mechanisms in order = the 2026-11-14 part 2 table's recommendation, fallback, then a fresh spawn last for everyone (the operator's 'fallback for everyone'; the table itself lists a fresh spawn only for Codex, agy-Gemini, goose, opencode); ManagerMechanisms keyed (agent, mechanism), for_agent = first declared that is built; SessionSpawnManagerLlm::for_agent. 2026-11-15 (operator decisions 2026-11-14 part 3: every mechanism must reach equal caching results, a shortfall is a defect at the proxy or in ah, nixos-ci-bare-001:cache-parity measures it, so no per-agent choice on cost; descriptive names replace letters: fresh spawn, native fork, session-file seeding, agy in-process fork / agy rewind, proxy-fed baseline, prefix normalization): 549ff22379 spec (FM-AREQ34 records both; the declared order is provisional until cache-parity reports; the fresh spawn host; Execution-Profiles caller `manager`); e65a1300cd rename (Mechanism::FreshSpawn, NativeFork, SessionFileSeeding, AgyInProcessFork, AgyRewind, ProxyFedBaseline); then crates/ah-rest-server/src/manager_fresh_spawn.rs: FreshSpawnHost (create_task_from_body in process, caller manager, repo none, the Manager's agent and model, label ah.manager.role=evaluation, a fixed workdir refused inside a git repository; end = cancel_task_in_process with the task read from the database; events/status/subscribe from the session store), install() at server start from ServerConfig.manager_agent + ServerConfig.manager_spawn (ManagerSpawnConfig {seed, workdir}); LaunchCallerKind::Manager with migrations 20261114002000_manager_launch_caller (SQLite rebuild, Postgres CHECK) and the openapi enum; tests e2e_a_fresh_spawn_launches_the_managers_session_as_a_task, a_manager_directory_inside_a_repository_is_refused, an_acp_manager_agent_is_refused, a_restart_ends_the_manager_sessions_the_last_run_left and the repository_containing unit tests, each revert-checked. Next: (1) the daemon wiring is blocked on an operator decision: which workspace the per-user daemon's Manager seeds from (a machine may enroll several); until then ServerConfig.manager_spawn is None in crates/ah-cli/src/daemon/runtime.rs and no Manager runs. The workdir is to sit under the daemon's data directory. An ACP Manager launch is Other(Acp) because manager.agent names no ACP command. (2) built after review (d1dcbed592 spec): the workdir must be absolute and allowed by the execution settings, the repository check runs before creating it, through links, on any .git entry, and again per spawn; install refuses multi-tenant servers and ACP agents and the refusal shows in /manager/status; end retries twice; at start the evaluation sessions a previous run left are ended (listed before this run's Manager is installed). Still owed: end a kept asking session once answered; instruction files (AGENTS.md, CLAUDE.md) in or above the workdir are not checked. (3) a live-agent e2e (Claude Code or agy against the scenario mock) asserting the captured request carries seed+event part. (4) operator decision 2026-11-14: Claude Code's mechanism is the proxy-fed baseline (process-fork variant; d94cc585b6 spec, dbdedc81c4 declares [ProxyFedBaseline, FreshSpawn]); build its host next, on the production feed stage nixos-ci-bare-004:feed-stage is building. The interface proposal sent through agent-upgrades (awaiting feed-stage's answer): the host owns three kinds of Claude Code process on one session S (baseline turn --session-id S with the seed's stable part; one feed turn per journal item --resume S, text as render_seed renders it; one fork per event --resume S --fork-session with the event part), all on one pinned account (a new manager.account setting, to be specified); the proxy recognises feed turns by a per-launch flag (or by X-Claude-Code-Session-Id == S registered by the host, feed-stage to choose) and fails closed, refusing rather than forwarding a flagged request it cannot answer; an entry is fed when its feed process exits 0; cache warming (max_tokens 1) on for Anthropic; a rolling restart starts baseline S2; feed turns carry ah.manager.role=feed and never enter the inbox, forks are evaluation sessions. Measured shape: scripts/measure_manager_fork_live.py proxy-fed path; proxy POC crates/llm-api-proxy/src/manager_feed_poc.rs. Parts independent of the answer: the baseline/feed/fork launches and the feed label. The other agents stay open until cache-parity2 reports. Known red on agents, not ours: issues/2026-11-14-the-spend-warning-session-event-left-the-openapi-golden-and-the-session-event-wire-goldens-red.org (ah-rest-api-contract public_contract_tests, session_event_wire_golden, badge_inventory_test_count). Open from review: rolling-restart item 5 (name where the baseline begins) is unbuilt; the static situation body sits after part 7's changing parts so it is never cached; the fresh spawn option's spec text lists a seed order that contradicts parts 3/4/7 (mgr-fork-poc's section). (FM-AREQ23) are not implemented: every scope gets every entry. (3) stickiness (FM-AREQ27) has no implementation, so no scenario test. (4) the autonomy-document issue needs a spec decision (where the ah-lib fallback sits). For the operator, all ☐ Proposed: the mechanism; the seed order; how the journal is read (first-parent, uncommitted work in part 7); the restart trigger and baseline; the @fleet-manager alias; the Manager Roles holder; the rebased self-answer; when a kept asking session ends; the stickiness entry count; the wake batch delivery; the cache-hit ratio definition; which workspace the per-user daemon's Manager serves. Known gaps: an agent's per-launch repository context is kept out of the e2e test by running it in an empty directory (§ The seed part 1 ☐ Open); a host that rebases its own commits changes its seed from the first rewritten commit (specified as a cache reset); the reader replays the whole history per spawn (one git log plus a cat-file and diff-tree per context change; batch with cat-file --batch if it shows); no negative test that a Manager session's permission gate is skipped; recording-only sessions carry no task labels; the --manager-* flags are not defined; GET /api/v1/manager/status is not in openapi.rs; a full ah-rest-server run on 2026-11-13 had failures outside this work (acp_models, devcontainer_image_task_launch_live, hosted_boot_pg), not checked against agents alone. Process notes: one build at a time (just test-rust-package-focused ah-manager-agent -E 'binary(seed_source) | test(seed::)'; just test-rust-package-focused acp-client-runs-scenario -E 'binary(manager_seed_prefix)'); the commit hook stashes unstaged changes but not untracked files, so move an untracked file that needs an unstaged change aside before committing; cargo fmt rewrites files, restage and commit again; push in a merge-and-retry loop with git submodule update platform after each merge.
   :last_updated: 2026-11-14
   :current_milestone: M6
-  :executive_summary: M0 done: user-set session priority. M1 done: surface catalog and warmth function. M2 done: server-side warmth estimate. M4 done: the ah-inbox selector (boosts, reach margin, explanations without money), GET /api/v1/inbox from a server-side wait fold, SessionCacheExpiring, the inbox.* keys, ah inbox list. M5 done: Prev / Next and the bell's list replace the Input Required Modal; priority and warmth chips, live explanation strip with priority keys on the task page; card chips; "Inbox order" sort. M6 landed except firing: --auto-answer-timing on every surface, the deadline schedule and fire margin, the deadline evaluation that never steers a held question, {{CACHE_DEADLINE}} in the Manager prompt. M7 done: the TUI dashboard renders the server's inbox order with priority and warmth chips and live explanations; ] / [ Next and Prev; 1-4 set priority. M11 done: the daemon merges its fleet's inboxes. M10 done: Instant Next is in place; WebUI-Task-Details-Page M5 and M9 built the warm pages and the client-side swap, fed by the navigator's peekNext/peekPrev (M5); M10 added their test and a reload that keeps the place Prev walks back through. M3 done: Claude Code 2.1.251+ reports its prompt cache through Agent Harbor's status-line command, and that report outranks every other warmth source.
+  :executive_summary: M0 done: user-set session priority. M1 done: surface catalog and warmth function. M2 done: server-side warmth estimate. M4 done: the ah-inbox selector (boosts, reach margin, explanations without money), GET /api/v1/inbox from a server-side wait fold, SessionCacheExpiring, the inbox.* keys, ah inbox list. M5 done: Prev / Next and the bell's list replace the Input Required Modal; priority and warmth chips, live explanation strip with priority keys on the task page; card chips; "Inbox order" sort. M6 landed except firing: --auto-answer-timing on every surface, the deadline schedule and fire margin, the deadline evaluation that never steers a held question, {{CACHE_DEADLINE}} in the Manager prompt. M7 done: the TUI dashboard renders the server's inbox order with priority and warmth chips and live explanations; ] / [ Next and Prev; 1-4 set priority. M11 done: the daemon merges its fleet's inboxes. M10 done: Instant Next is in place; WebUI-Task-Details-Page M5 and M9 built the warm pages and the client-side swap, fed by the navigator's peekNext/peekPrev (M5); M10 added their test and a reload that keeps the place Prev walks back through. M3 done: Claude Code 2.1.251+ reports its prompt cache through Agent Harbor's status-line command, and that report outranks every other warmth source. M16 done: every session keeps a persisted session_wait_state row, updated at ingest; the inbox, the list and the detail copy its projection, so the inbox answers after a restart without replaying history, and a background backfill builds the missing rows.
   :END:
 
 * Introduction
@@ -1476,7 +1476,7 @@
 
 ** M15: The long-lived ACP agent host, in production
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :complexity: high
    :END:
 
@@ -1499,23 +1499,104 @@
     - [x] LongLivedAcpHost (crates/ah-rest-server/src/manager_acp_host.rs): one process, one baseline, one Manager session; feeds, forks, health, retirement waiting for the forks, shutdown; two adversarial reviews' defects fixed.
     - [x] ah agent start --acp-stdio, through ah tui acp-client --stdio-bridge (specs/CLI/server.md, "ACP stdio"); command lines in notes/manager-acp-host-launch.md.
     - [x] A --manager-feed of role host needs --acp-stdio (acp_stdio_launch_check).
-    - [ ] Production ManagerAcpAgent over AcpForkHost for claude-code-acp: session/new and session/fork carry _meta.claudeCode.options.strictMcpConfig; is_alive from the peer's closed output; a turn's updates for the recorder (AcpForkHost::prompt keeps only the text).
-    - [ ] The same for agy: ForkConversation through its language server, then session/load (AcpForkHost has no session/set_model).
+    - [x] Production ManagerAcpAgent over AcpForkHost for claude-code-acp: session/new and session/fork carry _meta.claudeCode.options.strictMcpConfig; is_alive from the peer's closed output; a turn's updates for the recorder (AcpForkHost::prompt keeps only the text). Updates done (2026-12-03): TurnOutcome.updates carries the turn's session updates, late ones included; both agents pass them on, and StoreRecorder records the tool calls and results before the reply (test a_turns_tool_calls_are_recorded).
+    - [x] The same for agy: ForkConversation through its language server, then session/load (AcpForkHost has no session/set_model). Built (2026-12-03): AgyForkAgent (manager_acp_launch.rs) forks through AgyLanguageServer::fork_conversation, opens the fork with session/load, sets the baseline's model with the new AcpForkHost::set_model when agy reports one and the fork is not on it, and deletes a closed fork (DeleteCascadeTrajectory); the agy launch gets --log-file in the host's log directory, where the language server's port is read. Live: e2e_the_managers_agy_agent_forks_prompts_and_deletes (manager_fork.rs, real agy 1.5.5 against the scenario mock: two forks prompted at once, both deleted, a later fork still works). ◐ The set_model step is not exercised live: agy 1.5.5 reports no model on session/new without a signed-in account.
     - [x] Production ManagerAcpAgentStarter: ah agent start --acp-stdio under the Manager session's row (--session-id), on manager.account. Built: AhAgentStartStarter makes the row through ManagerSessionRecorder::open_manager before the launch, and fails it if the launch fails.
     - [x] Production ManagerSessionRecorder over the session store: the fork as a sub-session of the Manager session (register_parent_session), its prompt, turn and end. Built: StoreRecorder (manager_acp_recorder.rs), tested against the real DatabaseSessionStore; the Manager session is labelled feed, so its feed turns are never inbox items.
     - [x] Production HostSessionRegistry: StateDirRegistry (crates/ah-rest-server/src/manager_acp_launch.rs), files in each process's feed state directory through register_host_session.
     - [x] Production FeedLedger: CaptureDirLedger reads the "claude" capture directory; an --agent acp launch writes under "acp". Built: CaptureDirLedger::claude() and ::acp().
-    - [x] Install wiring: manager_fresh_spawn::install takes manager.acp-command (◐ the daemon reads it: layered_manager_acp_command) and installs the host for ClaudeCodeAcp and Agy in the ACP mode. Built: the ACP mode installs LongLivedAcpHost for claude-code-acp (agy is refused until its fork agent is built); a leftover row with no task is ended by marking it cancelled.
-    - [ ] The full-loop e2e in ACP mode: claude-code-acp first, then agy. claude-code-acp done (2026-11-25): an_ended_turn_is_continued_by_the_acp_manager passes, once an ACP launch of Claude Code is captured as Claude is (issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org). agy remains, after its fork path.
-    - [ ] Review findings left open (third review, 2026-11-17): the --acp-stdio bridge has no group_watchdog, so the agent's helpers can leak when the host SIGKILLs the ah group; --sandbox (local) is not refused with --acp-stdio; AcpForkHost applies request_timeout to initialize, so a hung ah agent start blocks a spawn for up to 30 min; the bridge drops --model; per-process feed state directories are never removed; the sudo-broker preamble skip under --acp-stdio has no test.
-    - [ ] Review findings left open (second review of the host, 2026-11-17): a fork that is never ended keeps its retired process alive until shutdown; the ledger check assumes the proxy writes its record before the turn's response ends, and a record not flushed yet reads as unanswered; shutdown queues behind a spawn that holds the baseline's lock, up to several feed limits.
+    - [x] Install wiring: manager_fresh_spawn::install takes manager.acp-command (◐ the daemon reads it: layered_manager_acp_command) and installs the host for ClaudeCodeAcp and Agy in the ACP mode. Built: the ACP mode installs LongLivedAcpHost for claude-code-acp and, since 2026-12-03, for agy (mechanism AgyInProcessFork); a leftover row with no task is ended by marking it cancelled.
+    - [x] The full-loop e2e in ACP mode: claude-code-acp first, then agy. claude-code-acp done (2026-11-25): an_ended_turn_is_continued_by_the_acp_manager passes, once an ACP launch of Claude Code is captured as Claude is (issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org). agy done (2026-12-05): an_ended_turn_is_continued_by_the_agy_manager passes (316 s, agy 1.5.5 via AH_TEST_AGY) with scenarios/manager/manager-full-loop-acp-agy-continue.yaml, which also scripts agy's baseline feeds (real model turns). agy talks to the scenario mock on its Cloud Code routes (--cloud_code_endpoint) with a test OAuth token, so no credential is needed; --gemini_dir points it at the token, because `ah agent start --agent acp` runs agy in the ACP agent's isolated home. Open question, recorded for fm-mgr: where a production agy Manager finds its login (manager.account, or the user's ~/.gemini). The ended-turn cases now send consent: since B34 (FM25 S6) an ended turn needs a manager block naming any category.
+    - [x] Review findings left open (third review, 2026-11-17): the --acp-stdio bridge has no group_watchdog, so the agent's helpers can leak when the host SIGKILLs the ah group (resolved 2026-12-04: the bridge arms a group watchdog for its agent, specs/ACP.md § Adapter Process Lifetime "The ACP stdio bridge", test a_killed_bridge_leaves_no_agent_or_helper_behind); --sandbox (local) is not refused with --acp-stdio (resolved 2026-12-05: the local sandbox keeps the caller's pipes, test agent_start_acp_stdio_keeps_the_callers_stdio_in_the_local_sandbox; it runs the bridge as PID 1 of its PID namespace, where the bridge now starts no group watchdog, which refused that owner and failed every such launch from a clean environment since 3346580134); AcpForkHost applies request_timeout to initialize, so a hung ah agent start blocks a spawn for up to 30 min (resolved 2026-12-03: the host bounds the start by its feed limit, and the starter now fails the Manager row of a start dropped at that limit, test a_start_the_host_gives_up_on_fails_its_row); the bridge drops --model (resolved 2026-12-04: --acp-stdio and acp-client --stdio-bridge refuse --model, since the caller chooses each session's model with session/set_model; tests acp_stdio_is_for_a_local_promptless_acp_launch_only, the_stdio_bridge_refuses_a_model_and_a_prompt); per-process feed state directories are never removed (resolved 2026-12-05: a process's directory is removed once it stops and when its launch fails or is abandoned, and a previous run's at install; tests a_stopped_process_leaves_no_feed_state, the_install_sweep_removes_a_previous_runs_feed_state, a_start_the_host_gives_up_on_fails_its_row); the sudo-broker preamble skip under --acp-stdio has no test (resolved 2026-12-05: apply_broker_preambles, test broker_preambles_lead_the_prompt_but_not_under_acp_stdio, which fails with the skip removed).
+    - [x] Review findings left open (second review of the host, 2026-11-17), resolved 2026-12-05: a fork that is never ended keeps its retired process alive until shutdown (the host now ends a replied fork not ended within the feed limit; test a_fork_its_evaluation_never_ends_is_ended_after_the_feed_limit); the ledger check assumes the proxy writes its record before the turn's response ends, and a record not flushed yet reads as unanswered (verified: the feed stage appends and flushes the record before it answers, mitm.rs; baseline_feed_turns_are_answered now checks the ledger after each answer); shutdown queues behind a spawn that holds the baseline's lock, up to several feed limits (shutdown now cancels a spawn under way; test shutdown_does_not_wait_for_a_spawns_feeds). The two new host tests fail with their fix removed.
 
 *** Verification
-    - crates/ah-rest-server/src/manager_acp_host_tests.rs (the host against doubles); crates/ah-cli/tests/acp_stdio_bridge.rs (the stdio hand-over, captured); ☐ a live e2e: the Manager session and a fork recorded from claude-code-acp through the capture proxy.
+    - test_name: a_retired_process_runs_until_its_last_fork_ends
+      file: crates/ah-rest-server/src/manager_acp_host_tests.rs
+      description: A retired process runs until its last fork ends, and the new process serves the next spawn
+      status: passing
+      vacuity_guard: Asserts the old process is still up while its fork is held, and stopped once the fork ends
+      allowed_mocks: A scripted ACP agent, starter and in-memory recorder stand in for claude-code-acp and the session store: the host logic under test is the scheduling of processes and forks, and a real agent would need a provider
+    - test_name: a_fork_its_evaluation_never_ends_is_ended_after_the_feed_limit
+      file: crates/ah-rest-server/src/manager_acp_host_tests.rs
+      description: A fork its evaluation never ends is ended by the host after the feed limit, so it cannot keep a retired process running
+      status: passing
+      vacuity_guard: Asserts the lost fork still holds its process right after the retiring spawn
+      falsifying_mutation: Removing the post-turn grace end leaves the retired process running: the test fails
+      allowed_mocks: A scripted ACP agent, starter and in-memory recorder stand in for claude-code-acp and the session store: the host logic under test is the scheduling of processes and forks, and a real agent would need a provider
+    - test_name: shutdown_does_not_wait_for_a_spawns_feeds
+      file: crates/ah-rest-server/src/manager_acp_host_tests.rs
+      description: Shutdown cancels a spawn under way instead of waiting for its feeds
+      status: passing
+      vacuity_guard: Waits until the process is started and its feed hangs before shutting down
+      falsifying_mutation: Removing the cancellation makes the shutdown wait for the hanging feed: the test times out
+      allowed_mocks: A scripted ACP agent, starter and in-memory recorder stand in for claude-code-acp and the session store: the host logic under test is the scheduling of processes and forks, and a real agent would need a provider
+    - test_name: a_start_the_host_gives_up_on_fails_its_row
+      file: crates/ah-rest-server/src/manager_acp_launch.rs
+      description: A start the host abandons fails its Manager row and leaves no feed state
+      status: passing
+      vacuity_guard: Asserts the row was opened and the feed state root made before checking they were cleaned up
+      falsifying_mutation: Removing the drop guards leaves the row open and the feed state behind: the test fails
+    - test_name: a_stopped_process_leaves_no_feed_state
+      file: crates/ah-rest-server/src/manager_acp_launch.rs
+      description: A stopped claude-code-acp process leaves no feed state directory
+      status: passing
+      vacuity_guard: Asserts the running process has its directory before stopping it
+      falsifying_mutation: Removing the removal after shutdown leaves the directory: the test fails
+      allowed_mocks: A stand-in ah answering the host's JSON-RPC requests: what is tested is the launch's bookkeeping, and a real agent would need a provider
+    - test_name: agent_start_acp_stdio_hands_the_caller_the_agents_stdio
+      file: crates/ah-cli/tests/acp_stdio_bridge.rs
+      description: ah agent start --acp-stdio, request capture on, hands the caller the agent's stdio
+      status: passing
+      vacuity_guard: Asserts the first line read back is the line written, so nothing else is on the stream
+      allowed_mocks: An echo script stands in for the ACP agent, since a real one needs a provider
+    - test_name: a_killed_bridge_leaves_no_agent_or_helper_behind
+      file: crates/ah-cli/tests/acp_stdio_bridge.rs
+      description: A SIGKILLed bridge leaves no agent or helper behind, through its group watchdog
+      status: passing
+      vacuity_guard: Asserts the agent and its helper run before the kill
+      falsifying_mutation: Not requesting the watchdog leaves no watchdog in the agent's group: the test fails
+      allowed_mocks: A shell script stands in for an agent that ignores the end of its input
+    - test_name: agent_start_acp_stdio_keeps_the_callers_stdio_in_the_local_sandbox
+      file: crates/ah-cli/tests/acp_stdio_bridge.rs
+      description: --acp-stdio in the local sandbox keeps the caller's pipes, with the bridge as the sandbox's PID 1
+      status: passing
+      vacuity_guard: Asserts the agent's parent is PID 1, so the round trip crossed the sandbox
+      allowed_mocks: An echo script stands in for the ACP agent
+    - test_name: acp_stdio_is_for_a_local_promptless_acp_launch_only
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: --acp-stdio is refused with --prompt, --model, another agent, a server or a container
+      status: passing
+      falsifying_mutation: Removing the --model refusal: the test fails
+    - test_name: broker_preambles_lead_the_prompt_but_not_under_acp_stdio
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: The broker preambles lead the prompt, but not under --acp-stdio
+      status: passing
+      falsifying_mutation: Removing the --acp-stdio skip: the test fails
+    - test_name: baseline_feed_turns_are_answered_over_http1
+      file: crates/llm-api-proxy/tests/manager_feed.rs
+      description: Feed turns are answered by the proxy, each recorded in the ledger before its answer arrives
+      status: passing
+      allowed_mocks: A fake upstream stands in for the provider; the assertion is that no feed reaches it
+    - test_name: an_ended_turn_is_continued_by_the_acp_manager
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs
+      description: Full loop on claude-code-acp: the ACP Manager continues a real Claude Code leaf's ended turn
+      status: passing
+      allowed_mocks: The LLM is the scenario mock; no test calls a real provider
+    - test_name: an_ended_turn_is_continued_by_the_agy_manager
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs
+      description: Full loop on agy 1.5.5 (AH_TEST_AGY): the agy Manager feeds, forks through its language server and continues the leaf
+      status: passing
+      allowed_mocks: The LLM is the scenario mock on agy's Cloud Code routes, with a test OAuth token
+    - test_name: e2e_the_managers_agy_agent_forks_prompts_and_deletes
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
+      description: agy forks through ForkConversation, prompts concurrent forks and deletes them
+      status: passing
+      allowed_mocks: The LLM is the scenario mock
 
 ** M16: The persisted session_wait_state
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M4
    :complexity: large
    :END:
@@ -1584,6 +1665,10 @@
       description: An answer delivered through the journal leaves the inbox once the maintainer folds its recording, with the backfill stopped (gap 4).
       status: passing 2026-11-24
       falsifying_mutation: Leaving the delivered session's partial row to the backfill keeps the question an item. (The test failed on 165534f6fa, before the fix.)
+
+*** Implementation Details
+    - Landed on agents in two merges: fdfb77ef93 (2026-11-20, branch tip 8e065af257) carried the four deliverables and the first five tests; 634b5cefbb (2026-11-25, branch tip cd221af6a1) closed the four gaps of the third review (issues/2026-11-20-four-gaps-in-the-persisted-wait-state-reads-found-by-the-third-m16-review.org, resolved) and added the last four tests.
+    - The third review's gaps: the wait's source is kept on the row (wait_source, migration 20261124000200, WAIT_FOLD_VERSION 2), so the list and the detail agree on awaiting_input_source; a delivery record is recognised only by its reserved top-level fields; rows that drifted from a status change outside the store are re-projected in memory for the read and caught up in the background in batches of 256; a delivered answer rebuilds a partial row in the maintainer's transaction instead of waiting for the backfill.
 
 *** Modules to Study & Entry Points
     - crates/ah-rest-server/src/inbox.rs (WaitFold, ranked_inbox), crates/ah-rest-server/src/handlers/sessions.rs (the list and detail projections), crates/ah-rest-server/src/recording_summaries.rs.
@@ -1656,6 +1741,45 @@
     - crates/ah-cli/src/inbox_cmd.rs and crates/ah-cli/src/session_cmd.rs: the inbox CLI and ah session attach.
     - crates/ah-mux/src/lib.rs and crates/ah-mux/src/tmux.rs: pane markers and window focus.
     - crates/ah-tui/src/ui.rs: the session TUI's status line and overlays.
+
+** M18: The long-lived ACP host on the tenant's executor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M15
+   :complexity: high
+   :END:
+
+   Operator decision 2026-11-30 (question Q-952, option (a)): on a hosted or
+   multi-tenant server a tenant's long-lived Manager ACP host is placed like
+   any session of the tenant, on one of its executors, and the server relays
+   its ACP stdio; the host never runs on a multi-tenant server, and this is
+   built now rather than refusing host mode there
+   (specs/Manager-Agent.md § The long-lived ACP agent host, "Where";
+   specs/Hosted-Tenant-Isolation.md § Hosted session placement). Today the
+   host's starter (=AhAgentStartStarter=, =manager_acp_launch.rs=) runs
+   =ah agent start --acp-stdio= as a child of the server in every deployment
+   mode, so a multi-tenant server would run each tenant's unsandboxed Manager
+   agent on itself.
+
+*** Deliverables
+    - [ ] An executor-side long-lived ACP mode: the executor runs
+      =ah agent start --acp-stdio= for a placed Manager host session under
+      its usual per-session isolation, and carries the launch's ACP stdio
+      over its connection to the server as a byte stream of that session.
+    - [ ] A server-side relay: on a multi-tenant server =LongLivedAcpHost=
+      takes its process from a starter that places the host session with
+      the standard placement (pinned to the executor that started its
+      baseline, FM-AREQ51) and speaks ACP over the relayed stream; health,
+      restart, retirement and shutdown work across the relay as they do over
+      a local child (an executor that disconnects ends the process).
+    - [ ] A multi-tenant server never spawns the host locally: the local
+      starter refuses there, and a placement with no executor fails the
+      spawn as any unplaceable session does.
+
+*** Verification
+    - test_name: a_multi_tenant_managers_acp_host_runs_on_the_tenants_executor
+      description: A multi-tenant server with two tenants, each with an enrolled executor; each tenant's first ACP-mode Manager spawn starts its host on that tenant's executor, the server's process table holds no ACP agent, and a fork's reply reaches the Manager through the relay. Control: a single-tenant server starts the host as its own child, as today.
+      status: pending
 
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index

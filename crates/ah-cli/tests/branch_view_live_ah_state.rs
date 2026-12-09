@@ -44,6 +44,9 @@ use anyhow::Context as _;
 mod failure_log;
 use failure_log::FailureLog;
 
+#[path = "common/host_zfs_isolation.rs"]
+mod host_zfs_isolation;
+
 const SUITE: &str = "branch-view-live-ah-state";
 
 /// The Agent Harbor state directories of the default Linux layout, relative to
@@ -77,59 +80,90 @@ struct Layout {
 
 impl Layout {
     fn ah(&self) -> Command {
-        let mut command = Command::new(ah_bin());
-        for variable in [
-            "AH_HOME",
-            "_AH_TEST_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_CACHE_HOME",
-            "AH_CACHE_HOME",
-            "AH_DAEMON_DB_PATH",
-            "AH_DAEMON_PID_FILE",
-            "AH_RECORDINGS_DIR",
-            "AH_DETACHED_RUNS_DIR",
-            "AH_SESSION_ARTIFACTS_DIR",
-            "AH_REMOTE_SERVER",
-            "AH_REST_BASE_URL",
-            "AH_API_BASE_URL",
-            "AH_BRANCH_ID",
-            "AH_BRANCH_PATH",
-            "AH_BRANCH_EXEC_PATH",
-            "AH_BRANCH_EXEC_INODE",
-            "AH_BRANCH_PROVIDER",
-            "AH_BRANCH_TASK_ID",
-            "AH_SNAPSHOT_PROVIDER",
-            "AH_SNAPSHOT_CLEANUP_TOKEN",
-            "IN_AGENT_SHELL",
-            // The release layout, which is the one that failed: no per-worktree
-            // suffix (that one depends on the child's working directory, too).
-            "AH_DEV_MODE",
-        ] {
-            command.env_remove(variable);
+        ah_in_layout(&self.home, self.runtime.path(), &self.socket)
+    }
+}
+
+/// [`Layout::ah`] from the layout's parts, for a caller that must own them
+/// (the branch deleter outlives any borrow of the [`Layout`]).
+fn ah_in_layout(home: &Path, runtime: &Path, socket: &Path) -> Command {
+    let mut command = Command::new(ah_bin());
+    for variable in [
+        "AH_HOME",
+        "_AH_TEST_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "AH_CACHE_HOME",
+        "AH_DAEMON_DB_PATH",
+        "AH_DAEMON_PID_FILE",
+        "AH_RECORDINGS_DIR",
+        "AH_DETACHED_RUNS_DIR",
+        "AH_SESSION_ARTIFACTS_DIR",
+        "AH_REMOTE_SERVER",
+        "AH_REST_BASE_URL",
+        "AH_API_BASE_URL",
+        "AH_BRANCH_ID",
+        "AH_BRANCH_PATH",
+        "AH_BRANCH_EXEC_PATH",
+        "AH_BRANCH_EXEC_INODE",
+        "AH_BRANCH_PROVIDER",
+        "AH_BRANCH_TASK_ID",
+        "AH_SNAPSHOT_PROVIDER",
+        "AH_SNAPSHOT_CLEANUP_TOKEN",
+        "IN_AGENT_SHELL",
+        // The release layout, which is the one that failed: no per-worktree
+        // suffix (that one depends on the child's working directory, too).
+        "AH_DEV_MODE",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+        .env("HOME", home)
+        // Not the developer's runtime directory: no daemon of theirs is
+        // discovered, so nothing here reaches their database.
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket)
+        .current_dir(home);
+    command
+}
+
+/// The branch's teardown: deleted with the same layout it was created with
+/// when the test ends, however it ends. A delete that fails, or a dataset of
+/// the branch's that survives it, fails the test instead of being left on the
+/// shared test dataset, where nothing would ever reclaim it
+/// (issues/2026-12-06-zfs-test-suites-leave-their-branch-clones-and-snapshots-on-the-shared-test-dataset.org).
+///
+/// It must be dropped (or finished) before the [`Layout`] and the home: the
+/// delete reads the branch from the daemon database under the home and finds
+/// its daemon through the layout's runtime directory.
+fn branch_teardown(layout: &Layout, log: &FailureLog) -> host_zfs_isolation::ZfsTestBranches {
+    let teardown = host_zfs_isolation::ZfsTestBranches::capture(
+        "a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy",
+    );
+    teardown.set_hint(format!("see {}", log.path().display()));
+    let (home, runtime, socket) = (
+        layout.home.clone(),
+        layout.runtime.path().to_path_buf(),
+        layout.socket.clone(),
+    );
+    teardown.set_deleter(move |id: &str| {
+        let deleted = ah_in_layout(&home, &runtime, &socket)
+            .args(["branch", "delete", id])
+            .reliable_output()
+            .map_err(|error| format!("cannot run `ah branch delete {id}`: {error}"))?;
+        if deleted.status.success() {
+            return Ok(());
         }
-        command
-            .env("HOME", &self.home)
-            // Not the developer's runtime directory: no daemon of theirs is
-            // discovered, so nothing here reaches their database.
-            .env("XDG_RUNTIME_DIR", self.runtime.path())
-            .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &self.socket)
-            .current_dir(&self.home);
-        command
-    }
-}
-
-/// Deletes the branch (with the same layout) when the test ends.
-struct BranchGuard<'a> {
-    layout: &'a Layout,
-    id: String,
-}
-
-impl Drop for BranchGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.layout.ah().args(["branch", "delete", &self.id]).reliable_output();
-    }
+        Err(format!(
+            "`ah branch delete {id}` failed ({})\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            deleted.status,
+            String::from_utf8_lossy(&deleted.stdout),
+            stderr_of(&deleted)
+        ))
+    });
+    teardown
 }
 
 struct RemoveOnDrop(PathBuf);
@@ -281,6 +315,8 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
         runtime: tempfile::Builder::new().prefix("ah-rt-").tempdir()?,
         socket: daemon_socket(),
     };
+    // After the layout and the home's guard, so it is dropped before them.
+    let teardown = branch_teardown(&layout, &log);
 
     let created = layout
         .ah()
@@ -304,10 +340,8 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
         stderr_of(&created)
     );
     let json: serde_json::Value = serde_json::from_slice(&created.stdout)?;
-    let guard = BranchGuard {
-        layout: &layout,
-        id: json["branch_id"].as_str().context("branch_id")?.to_string(),
-    };
+    let branch_id = json["branch_id"].as_str().context("branch_id")?.to_string();
+    teardown.register_branch(&branch_id);
     let exec_path = PathBuf::from(json["exec_path"].as_str().context("exec_path")?);
     anyhow::ensure!(
         exec_path.starts_with("/tmp/ah-zfs-clones/"),
@@ -360,7 +394,7 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
         .args([
             "claude",
             "--branch",
-            &guard.id,
+            &branch_id,
             "--no-record",
             "--no-sandbox",
         ])
@@ -398,7 +432,7 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
     // 2. `ah branch exec`: the same view, for a plain command.
     let execed = layout
         .ah()
-        .args(["branch", "exec", &guard.id, "--", "sh", "-c"])
+        .args(["branch", "exec", &branch_id, "--", "sh", "-c"])
         .arg(probe_script(&home, &db, "exec-marker"))
         .reliable_output()?;
     log.output("ah branch exec zfs", &execed);
@@ -434,6 +468,6 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
         clone_db.display(),
         identity(&clone_db)
     ));
-    drop(guard);
+    teardown.finish();
     Ok(())
 }

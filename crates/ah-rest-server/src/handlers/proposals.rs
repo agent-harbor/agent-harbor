@@ -753,9 +753,10 @@ fn proposal_error(error: ProposalError) -> ServerError {
     }
 }
 
-/// The capabilities one write-gated call of `rule` with `arguments` may run
-/// under, given the option values the server resolved from scopes the agent
-/// cannot write (`None`: it resolved none).
+/// The top-level capabilities one write-gated call of `rule` with `arguments`
+/// may run under, given the option values the server resolved from scopes the
+/// agent cannot write (`None`: it resolved none). The call itself runs under
+/// each one's tool capability for its tool ([`candidate_tool_capabilities`]).
 ///
 /// - **Trusted options:** the one capability [`select_capability`] selects,
 ///   as decision O specifies ("The server selects").
@@ -792,18 +793,47 @@ fn candidate_capabilities<'r>(
     candidates
 }
 
+/// The capabilities a write-gated call of `rule` of the connector
+/// `extension` is judged under: the tool capability, for the rule's tool, of
+/// each top-level capability [`candidate_capabilities`] gives, in the same
+/// order (`specs/Department-SaaS-Connectors.md` § "Capability sets", "Each
+/// operation's capability": "a write-gated call has the tool capability, for
+/// its tool, of the top-level capability its rule selects"). Its entry is
+/// found from the tool capability through its connector and top-level sets,
+/// so a set's entry, its `exclude` and `admitted`, and the entries of its
+/// members all apply. Each comes with the top-level capability it derives
+/// from.
+fn candidate_tool_capabilities(
+    extension: &str,
+    rule: &ah_extensions::WriteGatedToolRule,
+    arguments: &Value,
+    trusted_options: Option<&std::collections::BTreeMap<String, Value>>,
+) -> Vec<(String, String)> {
+    candidate_capabilities(rule, arguments, trusted_options)
+        .into_iter()
+        .map(|top| {
+            (
+                ah_extensions::capability::operation_capability(extension, top, &rule.tool),
+                top.to_string(),
+            )
+        })
+        .collect()
+}
+
 /// A write-gated call the capability policy denies: the candidate capability
 /// whose effect is `denied` and the entry that made it so
 /// ([`current_denial`]).
 struct Denial {
     /// The tool of the call.
     tool: String,
-    /// The capability denied: the rule's own, or a capability one of its
-    /// `escalate` conditions selects.
+    /// The capability denied: the tool capability, for the call's tool, of
+    /// the rule's own capability or of a capability one of its `escalate`
+    /// conditions selects.
     capability: String,
-    /// Every capability the call was judged under, in order.
+    /// Every capability the call was judged under (tool capabilities), in
+    /// order.
     candidates: Vec<String>,
-    /// Whether `capability` is the rule's own.
+    /// Whether `capability` derives from the rule's own capability.
     own: bool,
     /// The key (or source) that produced `denied`.
     key: String,
@@ -877,8 +907,10 @@ impl Denial {
 ///
 /// The rule is the one in this server's own Extension store, and the
 /// capability is never taken from the request or the proposal record ("The
-/// server selects"). Each candidate capability ([`candidate_capabilities`])
-/// is resolved as the operation `(capability, write_gated)` in the `session`
+/// server selects"). Each candidate capability, the tool capability of the
+/// call's tool under a top-level capability the rule may select
+/// ([`candidate_tool_capabilities`]), is resolved as the operation
+/// `(capability, write_gated)` in the `session`
 /// context by the server's resolution, with its registry, the session's
 /// workspace policy and the caps
 /// ([`crate::handlers::capability_policy::connector_operation_effect`]), and
@@ -895,31 +927,32 @@ async fn current_denial(
     state: &AppState,
     tenant: &TenantContext,
     session_id: Option<&str>,
+    extension: &str,
     rule: &ah_extensions::WriteGatedToolRule,
     arguments: &Value,
 ) -> ServerResult<Option<Denial>> {
     // No option value is resolved from a trusted scope yet (see
     // `candidate_capabilities`), so the call is judged under every candidate.
     let trusted_options = None;
-    let candidates = candidate_capabilities(rule, arguments, trusted_options);
+    let candidates = candidate_tool_capabilities(extension, rule, arguments, trusted_options);
     let mut strictest: Option<(
-        &str,
+        &(String, String),
         crate::handlers::capability_policy::ConnectorOperationEffect,
     )> = None;
-    for capability in candidates.iter().copied() {
+    for candidate in &candidates {
         let decided = crate::handlers::capability_policy::connector_operation_effect(
             state,
             tenant,
             session_id,
-            capability,
+            &candidate.0,
             ah_extensions::connector_capability::ConnectorTier::WriteGated.token(),
         )
         .await?;
         if strictest.as_ref().is_none_or(|(_, held)| decided.effect > held.effect) {
-            strictest = Some((capability, decided));
+            strictest = Some((candidate, decided));
         }
     }
-    let Some((capability, decided)) = strictest else {
+    let Some(((capability, top), decided)) = strictest else {
         return Ok(None);
     };
     if decided.effect != ah_rest_api_contract::Effect::Denied {
@@ -927,9 +960,9 @@ async fn current_denial(
     }
     Ok(Some(Denial {
         tool: rule.tool.clone(),
-        capability: capability.to_string(),
-        candidates: candidates.iter().map(|c| (*c).to_string()).collect(),
-        own: capability == rule.capability,
+        capability: capability.clone(),
+        candidates: candidates.iter().map(|(tool, _)| tool.clone()).collect(),
+        own: *top == rule.capability,
         key: decided.key(),
         revision: decided.revision,
         policy_id: decided.policy_id,
@@ -946,10 +979,12 @@ async fn refuse_a_denied_call(
     state: &AppState,
     tenant: &TenantContext,
     session_id: &str,
+    extension: &str,
     rule: &ah_extensions::WriteGatedToolRule,
     arguments: &Value,
 ) -> ServerResult<()> {
-    let Some(denial) = current_denial(state, tenant, Some(session_id), rule, arguments).await?
+    let Some(denial) =
+        current_denial(state, tenant, Some(session_id), extension, rule, arguments).await?
     else {
         return Ok(());
     };
@@ -1078,7 +1113,7 @@ async fn an_earlier_claim_may_have_sent(store: &ProposalStore, id: &str, claim: 
         (status = 400, description = "No session_id, invalid arguments, a missing or malformed amount, or an unsafe path"),
         (status = 403, description = "The session is unknown to this server or has ended, or the capability policy denies the call (problem type `capability-denied`, naming the capability, the key and the policy revision in `errors`); nothing was held"),
         (status = 404, description = "No such connector, or the server is multi-tenant"),
-        (status = 422, description = "The tool is not a write-gated tool of the connector, the session records no workspace, or its organization configuration does not resolve"),
+        (status = 422, description = "The tool is not a write-gated tool of the connector, the session records no workspace, its organization configuration does not resolve, or its connector changed while the call was judged so that its capability is not yet in the server's registry (retry)"),
         (status = 500, description = "The proposal could not be recorded")
     ),
     tag = "proposals"
@@ -1103,6 +1138,7 @@ pub async fn create_proposal(
             &state,
             &tenant_ctx,
             request.session_id.trim(),
+            &request.extension,
             rule,
             &request.arguments,
         ))
@@ -1748,8 +1784,9 @@ async fn stdio_attempt(record: &ProposalRecord, target: &StdioTarget) -> StdioCa
                 .map(std::process::Stdio::from)
                 .unwrap_or_else(|_| std::process::Stdio::null());
             let (command, descriptor) = connector_call_command(&target.plan, &plan_file, &run_dir)?;
-            let call =
-                approved_call::tool_call_request(&record.id, &record.tool, &record.arguments);
+            // A wrapped upstream server knows only the vendor's own tool names.
+            let tool = target.plan.upstream_tool(&record.tool)?;
+            let call = approved_call::tool_call_request(&record.id, tool, &record.arguments);
             let outcome = operation_effects::call_stdio_connector(
                 command,
                 stderr,
@@ -1931,6 +1968,7 @@ async fn decide(
                 &state,
                 &tenant,
                 known.session_id.as_deref(),
+                &known.extension,
                 rule,
                 &known.arguments,
             ))
@@ -2155,6 +2193,7 @@ async fn decide(
                 &state,
                 &tenant,
                 record.session_id.as_deref(),
+                &record.extension,
                 &rule,
                 &record.arguments,
             ))
@@ -2258,15 +2297,20 @@ async fn decide(
                         perform_stdio(&record, stdio, attempts, may_have_sent).await
                     }
                 },
-                // The policy cannot be read: nothing is sent (fail closed),
-                // and approving again retries once it can be.
+                // The policy cannot be read, or the call's capability is not
+                // in the registry (its connector changed while the call was
+                // judged): nothing is sent (fail closed), and approving again
+                // retries once it can be judged. The note says which.
                 Err(error) => {
-                    let not_run = not_sent(
-                        &record,
-                        format!("not run: the capability policy could not be read: {error}"),
-                        attempts,
-                        may_have_sent,
-                    );
+                    let why = match &error {
+                        ServerError::UnprocessableEntity(message) => {
+                            format!("not run: the call could not be judged: {message}")
+                        }
+                        other => {
+                            format!("not run: the capability policy could not be read: {other}")
+                        }
+                    };
+                    let not_run = not_sent(&record, why, attempts, may_have_sent);
                     refusal = Some(error);
                     not_run
                 }

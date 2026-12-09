@@ -4,6 +4,7 @@ last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
+<!-- cspell:ignore smithay -->
 
 # Fleet Popup
 
@@ -78,6 +79,91 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   bottom taskbar, kept inside the work area of the icon's monitor. Where the
   platform does not report the icon's position (some StatusNotifierItem hosts),
   it opens at the pointer.
+- **Size changes: one edge docked, the other moves** (the operator,
+  2026-11-26: "I've actually imagined how it would work for the tray icon
+  where it will always expand in a single direction (one edge docked to the
+  tray, the other expanding and collapsing)"; logged in
+  [Fleet-Summary.md → Design status](Fleet-Summary.md#design-status-for-implementers)).
+  When the content's height changes while the popup is open (a section
+  appearing or going, a line wrapping differently with new data, the
+  daemon falling asleep or waking), the popup's **docked edge**, the one
+  next to the tray icon, stays where it is and the **opposite edge** moves:
+  - a tray at the **bottom** of the screen (the Windows taskbar, most
+    Linux panels): the bottom edge is fixed and the popup grows upward and
+    shrinks downward;
+  - a **top** menu bar or panel (macOS, GNOME, Hyprland or Sway with waybar
+    at the top): the top edge is fixed and the popup grows downward;
+  - a **side** panel (left or right): the popup opens beside the icon; the
+    edge next to the panel is fixed horizontally (the width never changes),
+    and vertically the edge aligned with the icon stays: the top edge when
+    the icon is in the upper half of the work area (growing downward), the
+    bottom edge when it is in the lower half (growing upward);
+  - opened **at the pointer** (the icon's position unknown): the edge
+    nearest the pointer, by the same upper/lower half rule.
+
+  The docked edge is decided when the popup opens, from the icon's
+  rectangle against its monitor's work area (the side where the work area
+  is cut by the panel), and does not change while it is open.
+  The height animates from the height on screen to the new one over the
+  WebUI's base duration (200 ms) times the account's `ui.motionSpeed`
+  (Slow ×1.5, Normal ×1, Fast ×0.6) at the ease-out curve
+  (`cubic-bezier(0, 0, 0.2, 1)`), the same as the WebUI's fleet dialog
+  ([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details),
+  Size changes; [Design-System.md → Motion](../Design-System/Design-System.md#motion)).
+  A change mid-way starts from the height on screen (no jump back). With
+  `ui.motion` Off, or System while the OS asks for reduced motion (macOS
+  "Reduce motion", Windows "Animation effects" off, GNOME's
+  `enable-animations` false), the size changes at once. The content is laid
+  out at its final size from the first frame; the moving edge reveals or
+  covers it, nothing inside reflows. Growing stops at the 560 px cap or at
+  the work area's far edge, whichever comes first, and the content scrolls
+  past it (the remedies section, as above); the docked edge never leaves the
+  icon to make room.
+
+- **Notes for the implementer (STL-M12 to STL-M14).** Slint does not
+  animate a window's size; drive it from Rust. Two ways, the first where the
+  platform allows it:
+  1. **Reserve, then reveal.** Make the window as tall as it can get (560 px
+     or the work area) once, transparent, and animate the card inside it:
+     the card's docked edge at the window's docked edge, its height a Slint
+     property with `animate height { duration: …; easing: ease-out; }` (the
+     duration computed from the speed, 0 when motion is off). No per-frame
+     window-manager traffic and no tearing; the transparent part must not
+     take clicks: an input region (X11 Shape extension,
+     `wl_surface.set_input_region` on Wayland); on Windows a layered window
+     (`WS_EX_LAYERED` with per-pixel alpha) passes clicks through fully
+     transparent pixels, which a GPU-composited swap chain may not, so
+     verify it with the renderer in use; on macOS click-through of
+     transparent pixels is not dependable for a layer-backed view
+     (`ignoresMouseEvents` is all or nothing), so use way 2 there.
+  2. **Move and resize together, each frame** (a Slint `Timer` at the
+     display's rate, or the animated property's change callback): set the
+     new size and the position that keeps the docked edge in one atomic
+     call where the platform has one, so no frame shows the new size at the
+     old position: macOS `NSWindow setFrame:display:animate:` (with
+     `animate: YES` AppKit animates it natively, and the frame's origin is
+     its bottom-left, so a top-docked popup moves its origin as it grows),
+     Windows `SetWindowPos` (or `DeferWindowPos`) with position and size
+     together, X11 `XMoveResizeWindow` on the override-redirect window.
+     winit's separate `set_outer_position` and `request_inner_size` can show
+     one torn frame; go through the raw window handle for these.
+  - **Wayland**: a client cannot position a toplevel. With the
+    wlr-layer-shell protocol (wlroots compositors such as Hyprland and Sway,
+    KDE Plasma; not GNOME), make the popup a layer surface anchored to the
+    panel's edge (and the icon's side, with margins): the compositor keeps
+    the anchored edge in place, so a new `set_size` committed with the next
+    buffer resizes it from that edge, atomically. winit has no layer-shell
+    support: it needs Slint's platform API over smithay-client-toolkit or an
+    existing layer-shell integration. An `xdg_popup` needs a parent surface
+    of our own, and the tray icon belongs to the panel's process, so it is
+    not an option. Without layer-shell (GNOME), a toplevel stays where the
+    compositor put it and grows from its top-left: there the popup grows
+    downward whatever the panel's side, or opens at its final height and
+    does not animate.
+  - Read `ui.motion` and `ui.motionSpeed` from the account preferences the
+    popup already follows
+    ([Design-System.md → Motion](../Design-System/Design-System.md#motion),
+    Other surfaces), and the OS's reduced-motion setting for `system`.
 - Visual language of the launcher
   ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
   neutral surfaces, one accent, amber for warnings and red for errors, macOS
@@ -193,7 +279,9 @@ its own "Going to waste" line under them, in every state
 - **Perishable surplus.** The largest
   [perishable surplus](Balance-Model.md#perishable-surplus) in amber, with its
   deadline. Quota that resets within 24 hours, and rented executors idle for more
-  than an hour, qualify. _Amended 2026-11-26:_ the line is the first of the
+  than an hour, qualify. _Decided by the operator 2026-11-27:_ "idle for more
+  than an hour" reads the entry's elapsed `idle_hours`, not its
+  `projected_idle_hours`. _Amended 2026-11-26:_ the line is the first of the
   summary's Going to waste list: with no perishable entry, the first entry
   of what the away hours left unused ("Machine capacity unused while you're
   away, about 45 session-hours a night",
@@ -222,7 +310,14 @@ Three rows, each linking to its page:
 - **Accounts.** Accounts in rotation, exhausted ones with their soonest reset,
   and the count needing a login. Links to `agent-harbor://account-limits`.
 - **Work.** Running sessions, ready work, and work waiting on the operator.
-  "On you" links to the inbox.
+  "On you" links to the inbox. _Noted 2026-11-27 (FBAL-M2):_ the two counts
+  can overlap. Nothing yet links a session to the milestone it works on, so
+  a ready milestone that a running session is working on is counted in both
+  ([Balance-Model.md → Backlog supply `B`](Balance-Model.md#backlog-supply-b)).
+  Read running plus ready as an upper bound of the distinct work, not as a
+  sum of separate items. When the server has no source of ready work,
+  `fleet.work.ready` is `null` and the row says ready work is not known, not
+  zero.
 
 ### Remedies
 

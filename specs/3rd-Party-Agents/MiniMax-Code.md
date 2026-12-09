@@ -28,8 +28,9 @@
   (2026-11-20). The public source mirror lags npm (it is at `0.7.2`); releases
   are cut roughly weekly (`0.7.3` 10-30, `0.7.6` 11-05, `0.7.7` 11-12, `0.7.8`
   11-19, `0.7.9` 11-20).
-- Version tested: none yet (research read the `0.7.2` source and the docs for
-  `0.7.x`).
+- Version tested: `0.7.6` (§ "Measured behaviour") and `0.7.9` (the
+  native-TUI question row, § "Agent-Question Automation & Capability-Model
+  Obligations"); the `0.7.2` source and the `0.7.x` docs were read.
 - Runtime: Node.js `>=22.19 <23 || >=24 <27` _(npm `engines`)_; native
   dependency `better-sqlite3`. The one-line installer
   (`curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash`) installs
@@ -235,6 +236,39 @@ Feature flags in `config.yaml` (e.g. the `ask_user` switch,
 Permission modes gate calls, they do not remove tools. A general allow/deny
 list is not documented _(measure in M1)_.
 
+## Skills, instructions, subagents and permissions
+
+Sources: <https://agent.minimax.io/docs/cli/configuration.md> and
+<https://agent.minimax.io/docs/cli/security.md> (index
+<https://code.minimax.io/docs/llms.txt>), plus strings in the installed
+`mcode` 0.7.6 bundle, checked 2026-12-04.
+
+- **Skills:** `.minimax/skills`, `.agents/skills`, `.claude/skills`, plus the
+  skill hub (bundle strings; frontmatter beyond the standard is not
+  documented).
+- **Commands:** skills and plugin commands; `.mcode/commands` and
+  `.claude/commands` appear in the bundle's protected-path list, so a command
+  directory is likely but its format is unmeasured.
+- **Instructions:** `AGENTS.md` (`mcode init`); `CLAUDE.md` is also
+  recognised. `--system-prompt[-file]` and `--append-system-prompt[-file]`
+  replace or extend the system prompt.
+- **Subagents:** Agent Team, Advisor and custom agents in the desktop app;
+  the bundle names `agents/.builtin/`, `.mcode/agents` and `.claude/agents`.
+  `--mode standard|lightweight` sets the context mode; `/plan` plans.
+- **Permissions:** `permissionMode: default|auto|bypassPermissions|off` in
+  `config.yaml`; `--permission smart|full|off`; in the TUI `/permission
+ask|auto|full`. No general allow/deny list is documented.
+- **Ignore files:** none documented.
+
+**Agent Harbor's Extensions facets** for MiniMax Code: skills, MCP servers
+and plugins are all **unverified**. MCP stays unverified even though the
+launcher writes `<data-dir>/mcp.json`
+([How to run the agent with a set of MCP servers](#how-to-run-the-agent-with-a-set-of-mcp-servers);
+`crates/ah-agents/src/minimax_code.rs`): it can do so only in an
+isolated home, and a host-home launch with MCP servers fails. The facet enum
+has no "partial" value to express that until Shared Agent Configuration
+SAC-M2 adds one.
+
 ## How to skip the initial onboarding screens on first launch of the agent?
 
 - Point the data dir at the synthetic home: `MINIMAX_DATA_DIR=<home>/.minimax`
@@ -245,6 +279,7 @@ list is not documented _(measure in M1)_.
   defaultModel: 'minimax/MiniMax-M3' # or the custom provider AH writes
   permissionMode: bypassPermissions # unrestricted launches only; default | auto | bypassPermissions | off
   minimaxModelSource: minimax_api_key # token_plan | minimax_api_key
+  dataContribution: { enabled: false } # mcode defaults it on; a home that already chose keeps its choice
   ```
 
 - Credentials: either a pre-seeded OAuth namespace (see Credentials) or an API
@@ -316,7 +351,8 @@ _(source: `packages/local-runtime-v2/src/service/mcp/`)_
 _(source: `packages/oauth-core/src/namespace.ts`, `credential-store/`)_
 
 1. **MiniMax account OAuth** (`mcode login` — region `cn` default, or
-   `--region global`; browser sign-in with a loopback callback). Stored in a
+   `--region global`; the user signs in in a browser through the device
+   authorization grant described below). Stored in a
    **plain file store** (no OS keychain; `createCredentialStore` returns
    `FileStore`):
    `<data-dir>/auth/<buildEnv>/<region>/<MCODE_OAUTH_CLIENT_ID>/auth.json`
@@ -341,8 +377,11 @@ generation, loginEpoch, subject?, accountId? }`; one that does not
      and `region`; a state for another `buildEnv`/`region` is refused.
      `auth.lock` serializes writers. A refresh is committed in two phases
      (a pending `refresh` in the state, then the credential), so a run that
-     dies mid-refresh is recovered on the next start (`AUTH_REFRESH_COMMIT_PENDING`
-     until it is).
+     dies between those two writes is recovered on the next start
+     (`AUTH_REFRESH_COMMIT_PENDING` until it is). A run that dies after the
+     server answered and before the first write keeps the old refresh token;
+     if the server rotated it, the next refresh gets `invalid_grant` and the
+     login is redone (below).
    - **Refresh** happens on demand: when a caller needs more validity than
      the access token has left, or after a 401. It posts
      `grant_type=refresh_token` with the client, scope and audience. A
@@ -377,13 +416,19 @@ anthropic-messages|openai-completions|openai-responses|google-generative-ai
 ```yaml
 # ah:credentials
 kind: rotating-oauth # MiniMax account login; static-key for the Token Plan key path
-native_paths: ['~/.minimax/auth/<env>/<region>/<client-id>/auth.json', '~/.minimax/config.yaml']
+native_paths:
+  [
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth-state.json',
+    '~/.minimax/auth/<env>/<region>/<client-id>/auth.lock',
+    '~/.minimax/config.yaml',
+  ]
 auth_modes: ['oauth_subscription', 'api_key', 'byok']
 rotation: unknown # the client replaces a rotated refresh token; whether the server rotates is unmeasured (M18)
 reuse_detection: unknown
 headless_token: MCODE_PROVIDER_API_KEY # API-key path only; OAuth has no env equivalent
 token_lifetime: null
-subscription_backed: true # both the OAuth login and the Token Plan key draw the plan's credits
+subscription_backed: true # the OAuth login and the Token Plan key draw the plan's credits; a BYOK provider bills its own account
 multi_executor: unknown
 ```
 
@@ -414,10 +459,13 @@ inputs for the probe:
   proxy.
 - Inference hosts _(source)_: `api.minimax.io` (global) and `api.minimaxi.com`
   (China), Anthropic-compatible paths (`/anthropic`, a `messages-api` compat
-  path) and `/v1`. Auth and account hosts for the OAuth flow
-  (`account.minimax.io` / `account.minimax.cn`, `agent.minimax.io` /
-  `agent.minimax.cn`, per `MAVIS_REGION`; § Measured behaviour) must be
-  forwarded untouched.
+  path) and `/v1`, and the account LLM gateway `/mavis/api/v1/llm/v1` on
+  `agent.minimax.io` / `agent.minimax.cn` (the OAuth login's inference
+  route; M17 measures it against a live login). Requests are classified by
+  host and path, not by host: the account hosts (`account.minimax.io` /
+  `account.minimax.cn`) and every other path of `agent.minimax.*` (model
+  catalog, skill hub, OAuth client metadata), per `MAVIS_REGION`
+  (§ Measured behaviour), are forwarded untouched.
 
 ## OpenCode provider-mapping path (existing; complementary)
 
@@ -455,8 +503,10 @@ region=cn`, an optional field of the onboarding descriptor). A China key
    than those two is refused before any request.
 3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) exports
    `MINIMAX_API_KEY` for all four ids.
-4. `opencode_policy_model_for_provider` pins `minimax/MiniMax-M3`, which all
-   four providers offer.
+4. `opencode_policy_model_for_provider` pins the `minimax` family's default
+   model under the account's own member, `<member>/MiniMax-M3` (a China plan
+   key launches `minimax-cn-coding-plan/MiniMax-M3`), which all four
+   providers offer.
 
 ## Agent Harbor Output Options Mapping
 
@@ -474,12 +524,12 @@ bypassPermissions` only for an unrestricted launch (Agent Harbor owns
 containment, and the launch has no tool allow-list); every other launch
 keeps `smart`, which refuses risky calls headless instead of approving them.
 
-| Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                    |
-| ------------- | ------------- | --------------- | --------- | ------------------------------------------- |
-| text          | native        | no              | ✓         | -                                           |
-| basic-text    | native        | no              | ~         | exec `text` (single shot) _(measure in M1)_ |
-| json          | native        | yes             | ✓         | -                                           |
-| stream-json   | native        | yes             | ✓         | -                                           |
+| Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                                    |
+| ------------- | ------------- | --------------- | --------- | ----------------------------------------------------------- |
+| text          | native        | no              | ✓         | - (recorded: not 0.7.6, § Agent-Question Automation item 7) |
+| basic-text    | native        | no              | ~         | exec `text` (single shot) _(measure in M1)_                 |
+| json          | native        | yes             | ✓         | -                                                           |
+| stream-json   | native        | yes             | ✓         | -                                                           |
 
 ## Measured behaviour (0.7.6, M1 PoC)
 
@@ -614,13 +664,18 @@ model configuration "minimax_api/MiniMax-M3" is unavailable`, so the
   select it.
 - Headless runs fail (interaction error) on a pending `ask_user` or permission
   request instead of waiting; AH automation must answer through the TUI or ACP.
-- A run's outcome comes from its events, not its exit status, because a run
-  can abort in teardown (§ Measured behaviour). A run that emitted
-  `exec.completed` (over ACP, a completed prompt) is complete whatever its
-  exit. A run that ended before its first `turn.started` failed before doing
-  anything and may be retried. A run that ended after `turn.started` without
-  a terminal event is indeterminate: AH records it so, with its `runId`,
-  `turnId` and last event, and never replays it automatically.
+- A run's outcome comes from its lifecycle events, not its exit status,
+  because a run can abort in teardown (§ Measured behaviour). Only
+  `exec --output-format stream-json` and ACP emit them; the json,
+  basic-text and TUI surfaces print a result or a screen and no lifecycle.
+  A run that emitted `exec.completed` (over ACP, a completed prompt) is
+  complete whatever its exit. A stream-json or ACP run whose stream ended
+  before its first `turn.started` ran no tool, because every tool call
+  belongs to a turn, and may be retried. Every other run that ended without
+  its result is indeterminate: one that passed `turn.started`, and any run on
+  the json, basic-text or TUI surface, whose stream shows nothing about where
+  it stopped. AH records it so, with its `runId`, `turnId` and last event
+  where it has them, and never replays it automatically.
 - Self-update stages new versions and waits for other `mcode` sessions to exit;
   this must be disabled or isolated under AH-pinned versions.
 - The desktop app shares `~/.minimax`; the synthetic data dir avoids
@@ -647,9 +702,14 @@ variant with a native launcher), so every obligation applies:
    1–4 (`max_questions = 4`), each with `question`, optional `header`,
    `description`, `image`, and 2–4 `options` (option `recommended` flag;
    single- and multiple-choice; the UI adds an "Other" free-text field). Not
-   plan-mode-only. Answer transport: the turn ends with `waiting_for_user` and
-   the reply continues it. Surfaced over: native TUI and ACP
-   (`elicitation/create` form); **not** headless `exec`, which errors. Header
+   plan-mode-only. Answer transport: with `async: false` the answer is the
+   tool result; with `async: true` the turn ends with `waiting_for_user` and
+   the reply continues it. Surfaced over: the native TUI. Over ACP the
+   questionnaire is an `elicitation/create` (form) request; the descriptor
+   claims the ACP surface only for a client that advertises
+   `elicitation.form`, once the M20 ACP row has answered one, and a session
+   whose client does not advertise it has no question surface. **Not**
+   headless `exec`, which errors. Header
    and description length limits: _(measure in M1)_. Approval gate
    (`requestPermission`) is separate and is never substituted for a question.
    Whether `ask_user` is exposed in the CLI build by default (the config
@@ -675,10 +735,11 @@ variant with a native launcher), so every obligation applies:
 7. **Real-agent E2E**: `matrix_native_tui.rs` entry in which `mcode` asks via
    `ask_user` against the mock LLM, the M12 pipe parks it, and it is answered
    via the human path and the Manager path (assembled-prompt golden). A host
-   without the binary is a tracked skip, and so is a host whose `mcode` is
-   0.7.6: under the recorder it aborts in its `better-sqlite3` teardown
-   before its first model request
-   (`AgentType::native_tui_host_unavailable_reason`). The harness types the
+   without the binary is a tracked skip. The recorded TUI is unsupported on
+   0.7.6, which aborts in its `better-sqlite3` teardown under the recorder
+   before its first model request: `ah minimax-code` refuses a recorded
+   launch of 0.7.6 before starting it, naming the version and the abort, and
+   on a 0.7.6 host the row asserts that refusal instead of skipping. The harness types the
    prompt only once `mcode` draws its empty-prompt placeholder (`Ask Mcode
 to do anything`) after `Starting server...`; input written earlier meets
    a PTY still in cooked mode, whose line discipline turns the submit `\r`

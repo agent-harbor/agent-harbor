@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, watch};
 
 use crate::catalog::{Catalog, ModelEntry};
-use crate::config::{EngineConfig, NodeConfig};
+use crate::config::{EngineConfig, LicenseGateVerdict, NodeConfig};
 use crate::engines::{self, Launch};
 use crate::gpu::{GpuTool, check_engine_gpus};
 use crate::models::{ModelError, ModelLease, ModelManager, ModelState};
@@ -47,6 +47,9 @@ pub enum EngineState {
     Pending,
     /// Waiting for something outside the node: its model, or its GPUs.
     Waiting { reason: String },
+    /// Refused to start under `exposure = "public"` because the model requires
+    /// an active commercial license attestation (IN-AREQ13).
+    LicenseRequired { reason: String },
     /// Started; its health endpoint has not answered yet.
     Starting,
     /// Its health endpoint answers.
@@ -109,6 +112,8 @@ pub fn settings_digest(cfg: &EngineConfig, launch: &Launch) -> String {
 pub enum PrepareError {
     #[error("model {0:?} is not in the catalog")]
     UnknownModel(String),
+    #[error("commercial license required for model {model:?}: {reason}")]
+    LicenseRequired { model: String, reason: String },
     #[error(transparent)]
     Model(#[from] ModelError),
     #[error(transparent)]
@@ -150,6 +155,24 @@ pub async fn prepare(
     let model = catalog
         .get(&cfg.model)
         .ok_or_else(|| PrepareError::UnknownModel(cfg.model.clone()))?;
+    // Fail-closed commercial license gate (IN-AREQ13): refuse to pull or start
+    // any model blocked under the node's exposure posture.
+    let now = chrono::Utc::now();
+    if let LicenseGateVerdict::Blocked { reason } = node.evaluate_license_gate(model, now) {
+        return Err(PrepareError::LicenseRequired {
+            model: model.id.clone(),
+            reason,
+        });
+    }
+    for id in &cfg.extra_models {
+        let extra = catalog.get(id).ok_or_else(|| PrepareError::UnknownModel(id.clone()))?;
+        if let LicenseGateVerdict::Blocked { reason } = node.evaluate_license_gate(extra, now) {
+            return Err(PrepareError::LicenseRequired {
+                model: extra.id.clone(),
+                reason,
+            });
+        }
+    }
     if node.pull_on_start && matches!(manager.state(model)?, ModelState::Absent) {
         manager.pull(model, &|_, _| {}).await?;
     }
@@ -171,8 +194,9 @@ pub async fn prepare(
         check_engine_gpus(&cfg.gpus, budget, &gpus, &processes, own_pids)?;
     }
     let program = node.programs.get(&cfg.engine).map(PathBuf::as_path);
-    // A fronted engine (one with no key support of its own) binds to
-    // loopback on its internal port; the node's front owns its public port.
+    // On a node reachable from the network every engine is fronted: it binds
+    // to loopback on its internal port, and the node's front owns its public
+    // port (IN-AREQ9).
     let (effective, listen) = crate::front::effective(node, cfg);
     let extras: Vec<(&crate::catalog::ModelEntry, &std::path::Path)> =
         extra_entries.iter().zip(&extra_leases).map(|(m, l)| (*m, l.dir())).collect();
@@ -184,14 +208,6 @@ pub async fn prepare(
         engines::apply_key(&mut launch, &cfg.engine, key_file, key.trim());
         if launch.key_enforced {
             engine_key = Some(key.trim().to_string());
-        }
-        if !launch.key_enforced && !node.is_loopback_only() && !crate::front::needs_front(node, cfg)
-        {
-            tracing::warn!(
-                engine = %cfg.engine,
-                port = cfg.port,
-                "this engine's port is not authenticated (IN-AREQ9)"
-            );
         }
     }
     engines::apply_plan(&launch)?;
@@ -211,10 +227,18 @@ pub type Statuses = Arc<RwLock<BTreeMap<String, EngineStatus>>>;
 
 /// Builds the initial status table from the configuration.
 pub fn initial_statuses(node: &NodeConfig, catalog: &Catalog) -> BTreeMap<String, EngineStatus> {
+    let now = chrono::Utc::now();
     node.engines
         .iter()
         .map(|cfg| {
-            let model_digest = catalog.get(&cfg.model).map(model_digest).unwrap_or_default();
+            let model = catalog.get(&cfg.model);
+            let model_digest = model.map(model_digest).unwrap_or_default();
+            let initial_state = match model.map(|m| node.evaluate_license_gate(m, now)) {
+                Some(LicenseGateVerdict::Blocked { reason }) => {
+                    EngineState::LicenseRequired { reason }
+                }
+                _ => EngineState::Pending,
+            };
             let program = node
                 .programs
                 .get(&cfg.engine)
@@ -229,7 +253,7 @@ pub fn initial_statuses(node: &NodeConfig, catalog: &Catalog) -> BTreeMap<String
                     engine: cfg.engine.clone(),
                     model: cfg.model.clone(),
                     port: cfg.port,
-                    state: EngineState::Pending,
+                    state: initial_state,
                     model_digest,
                     settings_digest: String::new(),
                     program,
@@ -346,6 +370,18 @@ impl Supervisor {
             .await
             {
                 Ok(p) => p,
+                Err(PrepareError::LicenseRequired { reason, .. }) => {
+                    tracing::warn!(
+                        engine = %name,
+                        %reason,
+                        "engine blocked by commercial license gate (IN-AREQ13)"
+                    );
+                    self.set(&name, |s| s.state = EngineState::LicenseRequired { reason }).await;
+                    if wait_or_shutdown(&mut shutdown, Duration::from_secs(30)).await {
+                        break;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     let reason = e.to_string();
                     tracing::warn!(engine = %name, %reason, "engine cannot start yet");
@@ -560,6 +596,7 @@ async fn stop(child: &mut tokio::process::Child) {
 /// `shutdown` turns true. Every engine's health path is `/health`.
 pub async fn watch_external(
     node: Arc<NodeConfig>,
+    catalog: Arc<Catalog>,
     statuses: Statuses,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -568,11 +605,23 @@ pub async fn watch_external(
         .build()
         .expect("a plain HTTP client builds");
     loop {
+        let now = chrono::Utc::now();
         for cfg in &node.engines {
+            let name = engine_name(cfg);
+            if let Some(model) = catalog.get(&cfg.model) {
+                if let LicenseGateVerdict::Blocked { reason } =
+                    node.evaluate_license_gate(model, now)
+                {
+                    if let Some(s) = statuses.write().await.get_mut(&name) {
+                        s.state = EngineState::LicenseRequired { reason };
+                        s.ready_since = None;
+                    }
+                    continue;
+                }
+            }
             let (effective, _) = crate::front::effective(&node, cfg);
             let url = format!("http://127.0.0.1:{}/health", effective.port);
             let ok = http.get(&url).send().await.is_ok_and(|r| r.status().is_success());
-            let name = engine_name(cfg);
             if let Some(s) = statuses.write().await.get_mut(&name) {
                 if ok && s.state != EngineState::Ready {
                     s.state = EngineState::Ready;

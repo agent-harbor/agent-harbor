@@ -427,51 +427,16 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   **Emergency Recovery Key**. Passkey-PRF is a fast per-device unlock, never a
   cross-device recovery path.
 
-  > [!IMPORTANT]
-  > **Implementation status: M5 _as shipped_ did not satisfy this rule.**
-  >
-  > [M5 "Unlock Backends"](../milestones/Platform-Login-and-Credential-Sync.milestones.org)
-  > was marked `completed` while `crates/ah-vault/src/unlock.rs` derived the root
-  > unlock key as `HKDF(PRF_output, "AH/vault/passkey-prf/v1")` — **one factor**,
-  > under **no declared RP ID**, with **no** `authenticatorData` parsing anywhere
-  > in the crate. All three of the requirements above were absent, not merely
-  > weakened: there was no `local_device_secret`, the string
-  > `vault.agent-harbor.com` did not appear in the crate, and nothing read a
-  > signed extension output.
-  >
-  > That is a broken invariant rather than a missing hardening step. With a
-  > single factor, a PRF output harvested by AH-served JavaScript **is** the root
-  > unlock key, which is precisely what the paragraph above says must never be
-  > true. The spec was right; the code did not implement it; and the milestone
-  > ledger said it did.
-  >
-  > **Fixed by [TPWI M9](../platform/specs/Third-Party-Web-Integration.part1-M0-M10.milestones.org)**
-  > (`crates/ah-vault/src/unlock/{rp_id,client_root,device_secret,prf,operator_private}.rs`
-  > and `platform/…/third_party/transport_b/prf_extension.rs`). The
-  > `local_device_secret` half of the combiner is _provided by_ **TPWI M23**
-  > (`local_native_operator_private`); M9 defines the seam
-  > (`LocalDeviceSecretSource` + `ClientRoot`) and refuses every replaceable
-  > root, and M23 makes the root's claim about itself true by external
-  > measurement.
-  >
-  > **If you enrolled a passkey before this fix**, your vault is still
-  > unlockable and is reported as **not operator-private** by
-  > `ah credentials unlock-method show`, which prints
-  > `Operator-private: NO` followed by one line per defect (and, with `--json`,
-  > the `operator_private` / `operator_privacy_defects` members).
-  >
-  > Repairing it means re-enrolling the passkey path from a non-replaceable
-  > client root. **There is no CLI command for that yet**:
-  > `ah credentials unlock-method rotate passkey` currently refuses with
-  > _"rotate is only wired for os-keychain in this CLI build"_, because a
-  > passkey re-enrollment needs both an interactive WebAuthn driver and a real
-  > `local_device_secret`, and the only thing a flow without the latter could
-  > enroll is the single-factor path this fix exists to remove. Both arrive with
-  > **TPWI M23**; until then the repair is the library API
-  > (`Vault::migrate_passkey_to_two_factor`), which is complete and tested.
-  >
-  > Until the vault is repaired, the `local_native_operator_private` / "AH
-  > cannot exfiltrate" consent copy **must not** be shown for it.
+  A passkey entry whose root unlock key is the PRF output alone
+  (`PrfDerivation::SingleFactorV1`) does not meet this rule. Such a vault still
+  unlocks, and `ah credentials unlock-method show` reports it **not
+  operator-private**: `Operator-private: NO` followed by one line per defect
+  (with `--json`, the `operator_private` and `operator_privacy_defects`
+  members). The `local_native_operator_private` / "AH cannot exfiltrate"
+  consent copy is never shown for it. `ah credentials unlock-method rotate
+passkey` repairs it from a non-replaceable client root: it enrolls the
+  two-factor wrap (`Vault::migrate_passkey_to_two_factor`), unlocks with it, and
+  only then removes the single-factor wrap.
 
 ### Device Enrollment and Trust
 
@@ -482,12 +447,15 @@ the UMK wrapped to its public key:
   wraps the UMK under the chosen unlock path(s), uploads only ciphertext + public
   keys.
 - **Additional device**: generates its keypair, uploads its public key, and
-  requests enrollment. An **already-trusted device** (or the user
-  re-authenticating with passphrase/passkey) wraps the UMK to the new device's
-  public key. To defend against a malicious server substituting a public key, the
-  approving device displays a **fingerprint / verification phrase** for
-  out-of-band comparison, and the inviter **signs** the new device key with their
-  Ed25519 key.
+  requests enrollment. An **already-trusted device** wraps the UMK to the new
+  device's public key, or the user bootstraps the new device from vault
+  recovery material: the 2SKD passphrase and Secret Key, or the recovery key
+  ([Recovery](#recovery)). A platform sign-in or a passkey is never such a path
+  ([Unlock Paths](#unlock-paths)). To defend against a malicious server
+  substituting a public key, the approving device displays a **fingerprint /
+  verification phrase** for out-of-band comparison, and the inviter **signs**
+  the new device key with their Ed25519 key. The ceremony is
+  [Self-Hosted-Fleet.md §3.6.1](Self-Hosted-Fleet.md#361-enrolling-a-device-into-an-existing-vault-g2).
 - **Device revocation** (`ah credentials device revoke` or `ah logout
 --forget-device`): the platform drops that device's wrapped UMK and public
   keys, and the revoking device rotates the vault so that the revoked device,
@@ -555,7 +523,10 @@ than RSA).
 - **Remove member.** The hard case. Stopping future wraps is trivial, but the
   removed member already saw any plaintext they had access to and may have cached
   ciphertext + their key. Removal therefore **rotates the Team Key** and re-wraps
-  affected DEKs under the new Team Key:
+  affected DEKs under the new Team Key. Re-wrapping does not take back a
+  version the ex-member could already open with the old Team Key; it is
+  **re-encryption** under a fresh DEK, and upstream rotation, that leave them
+  nothing:
   - _Lazy re-encryption (default):_ mark affected secrets "must rotate"; rotate on
     next access/write, prioritizing high-value secrets.
   - _Eager / "panic" re-encryption:_ an admin action that rotates everything
@@ -567,7 +538,11 @@ than RSA).
 - **Versioning / epochs.** Every secret and every Team Key carries an epoch
   counter; ciphertext is tagged with its key version (à la Vault Transit's
   `vault:v1:` prefix) and a `min_decryption_version` lets retired versions be
-  archived. A client that cannot read a secret can still _rewrap_ it to a new key
+  archived. Every new version of a shared secret is sealed under a fresh DEK
+  wrapped to the team's current Team Key, and the sync server refuses a write
+  of a team object tagged with an older Team Key epoch, as it refuses a write
+  under an older `umk_epoch`, so nothing written after a removal is readable
+  with the retired key. A client that cannot read a secret can still _rewrap_ it to a new key
   version without seeing plaintext, which is what enables unprivileged
   removal-rekeys.
 
@@ -596,6 +571,15 @@ timestamp)` with their Ed25519 key** and re-wrap the new DEK to the Team Key.
   credential-provenance signature. Admin-role changes are themselves signed links in the
   chain (with epoch + revocation), so the server can order and store the chain but never
   mint or alter membership/roles.
+- **No rollback.** Each link of the chain binds the previous link's hash, its
+  sequence number and the Team Key epoch. Every client persists, per team, the
+  head of the chain it has verified, and refuses a chain that does not extend
+  that head and a shared version wrapped under a Team Key epoch older than the
+  highest it has accepted. A client's first head for a team is the link that
+  admitted its user; a newly enrolled device takes its user's heads from the
+  approving device's signed enrollment grant, never from the server. A server
+  can withhold links, which delays a change until a client sees them, but
+  cannot move a client back to an earlier membership or Team Key.
 - **Server enforcement is advisory** (defense in depth + audit): the platform may
   reject writes from non-authorized identities, but the authoritative guarantees are the
   refresher signature and the admin-signed membership chain, neither of which it can
@@ -642,22 +626,20 @@ membership/device metadata layer.
   that signed chain, never from a server assertion — so a compromised server cannot
   inject an attacker key/role. The server stores the chain blindly and enforces only
   optimistic-concurrency ordering.
-- **Ordering & conflict resolution.** Each object has a monotonically increasing
-  version; the server orders writes and rejects stale-version writes
-  (optimistic concurrency). Credentials are last-writer-wins keyed on the
-  [AH-Managed Agent Homes freshness rules](Credentials-Management.md#ah-managed-agent-homes-and-subscription-token-refresh)
-  (`expiresAt` / `last_refresh`), so a token refreshed on one executor propagates
-  as the authoritative copy. **The freshness fields live inside the encrypted
-  payload the blind server cannot read, so LWW is NOT resolved from HTTP `mtime`
-  or any server clock** (clock skew between executors could let an older token
-  overwrite a newer one). Instead every write carries a small **plaintext,
-  authenticated freshness envelope** — `{object_id, expiresAt, last_refresh,
-writer_version}` — that the `authorized_refresher` **Ed25519-signs** alongside
-  the ciphertext. The server resolves the last-writer-wins comparison **blindly
-  from the signed envelope** (rejecting a write whose `last_refresh` is older than
-  the stored one), and clients re-verify the signature against the
-  admin-signed membership chain before accepting the winner. The envelope reveals
-  only expiry/refresh timestamps, never credential contents.
+- **Ordering & conflict resolution.** Each object has a monotonically
+  increasing version, and the server orders writes by nothing else: a write is
+  a compare-and-set on the version it read, and a stale-version write is refused
+  with `409` ([Hosted vault storage](#hosted-vault-storage)). The server never
+  compares freshness, which lives inside the encrypted payload it cannot read,
+  and never uses `mtime` or its own clock. The client whose write was refused
+  fetches the stored copy, decrypts both, and decides which one wins by the
+  freshness and deletion-tombstone rules of
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md#registry--vault-bridge-and-cross-executor-sync)
+  (`ah_vault_sync_client::resolve`): it installs the stored copy, or writes its
+  own at the next version. A new version of a shared credential carries the
+  authorized refresher's signature
+  ([Authorized refresher, shared use](#authorized-refresher-shared-use)), which every member verifies against
+  the admin-signed membership chain before accepting it.
 - **Transport.** `ah-rest-client` with `AuthMethod::Bearer`; sync runs on `ah
 login`, on demand via `ah credentials sync`, and on a background interval in the
   daemon. SSE pushes invalidations so executors pick up refreshed tokens promptly.
@@ -668,16 +650,17 @@ login`, on demand via `ah credentials sync`, and on a background interval in the
 
 ### Hosted vault storage
 
-The vault-sync server stores three kinds of records: devices (per-device
-wrapped UMKs and public keys), objects (versioned ciphertext) and team
-directory entries (the members and refresher of a sharing team). Each record
+The vault-sync server stores four kinds of records: devices (per-device
+wrapped UMKs and public keys), objects (versioned ciphertext), team
+directory entries (the members and refresher of a sharing team) and team
+objects (the versioned ciphertext shared with a team). Each record
 has exactly one of the two owner kinds this spec defines: **a user** (the
 personal vault) or **an organization** (a vault inside an org, whose team
 directory belongs to a team in that org). The bearer token selects the vault:
 a token with no organization claim reaches the caller's personal vault, a
 token scoped to an organization reaches that organization's vault.
 
-**Storage (implemented, Hosted-Tenant-Isolation Batch 9).** Each kind of
+**Storage.** Each kind of
 record is stored in **two relation families**, split by owner kind, and no row
 has a NULL owner:
 
@@ -686,6 +669,7 @@ has a NULL owner:
 | devices           | `user_vault_devices`, unique `(user_id, device_id)`               | `vault_devices`, unique `(org_id, user_id, device_id)`               |
 | objects           | `user_vault_objects`, unique `(user_id, object_id)`               | `vault_objects`, unique `(org_id, user_id, object_id)`               |
 | directory entries | `user_vault_team_members`, unique `(user_id, team_id, member_id)` | `vault_team_members`, unique `(org_id, user_id, team_id, member_id)` |
+| team objects      | none: a team belongs to an organization                           | `vault_team_objects`, unique `(org_id, team_id, object_id)`          |
 
 - **Personal relations** carry no organization column. In hosted mode they
   are under forced row-level security with the platform's user scope (the
@@ -701,10 +685,18 @@ has a NULL owner:
   a RESTRICTIVE policy on the request role requires the signed user to own
   every device and object row a request reads or writes, and every directory
   entry it writes. The team directory itself is readable by the whole
-  organization, as the membership chain requires; `team_id` is a column of the
-  directory only (a shared object's team travels in its client-side envelope
-  and in the PUT's advisory `team` field, which the server never stores).
-- The request role holds SELECT and INSERT on all six relations, plus UPDATE
+  organization, as the membership chain requires.
+- **Team objects** hold the credentials shared with a team, whose DEKs are
+  wrapped to the Team Key ([Team Sharing Model](#team-sharing-model)). They
+  belong to the team, not to the user who wrote them: a RESTRICTIVE policy lets
+  a request read or write a team object only while the signed user is an active
+  member of its team in `team_members`
+  ([Membership and rotation](#membership-and-rotation)), so every current member
+  pulls the shared ciphertext and a removed member pulls nothing. Which member
+  may write a new version is the authorized refresher's signature, checked by
+  every member's client; the server's refresher check on a write is advisory
+  ([Authorized refresher, shared use](#authorized-refresher-shared-use)).
+- The request role holds SELECT and INSERT on all seven relations, plus UPDATE
   of the columns a write rewrites (an object's `version`, `ciphertext` and
   `updated_at`; a directory entry's two keys, `is_refresher` and
   `updated_at`). No principal holds DELETE or TRUNCATE, and no worker holds
@@ -722,12 +714,15 @@ refuses to start when it drifts.
 signed for its scope (`begin_vault_tx`). For an organization token the
 membership guard runs first, inside that transaction: the caller needs an
 **active** membership in an **active** organization, so a removed member's
-unexpired token is refused (`403`). Each audit row is written after the
-request's transaction commits, in a transaction of its own signed for the
-row's organization (the platform's system tenant for a personal-vault event,
-an enforcement gap recorded in
-[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#enforcement-gaps)),
-so a failed audit write is logged without losing the committed vault write. A
+unexpired token is refused (`403`). Each audit row commits with the request's
+transaction
+([Audit in the request transaction](Hosted-Tenant-Isolation.md#audit-in-the-request-transaction)):
+an organization-vault event's `audit_events` row is inserted inside it, and a
+personal-vault event, whose row belongs to the platform's system tenant (an
+enforcement gap recorded in
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#enforcement-gaps)), is
+inserted there as an audit intent and delivered after the commit. A vault
+write whose audit row or intent cannot be inserted rolls back. A
 replacement of an object is a compare-and-set on the version the request read,
 so a concurrent writer is a `409`, never a silent overwrite. The crate cannot
 depend on `ah-platform-api`, which mounts its router, so it receives the
@@ -904,7 +899,7 @@ kept and synced like a credential:
   personal object: it is never wrapped to a Team Key or shared with a team.
 - **Synced to the user's devices.** Sync carries it to every device of the
   user's vault, so a profile enrolled on one computer verifies the user on the
-  others. Its freshness envelope's `last_refresh` is the enrollment time, so a
+  others. Its `last_refresh` is the enrollment time, so a
   re-enrollment on any device replaces the older profile.
 - **Deletion.** Deleting the profile (from the onboarding step or Settings →
   Voice) replaces the object with a deletion tombstone, as deleting an account

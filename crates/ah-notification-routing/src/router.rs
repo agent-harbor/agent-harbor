@@ -28,8 +28,8 @@
 //!     TTL reaper cancels the await when the row expires.
 
 use crate::model::{
-    Delivery, DeliveryState, FanoutMode, NewNotification, Notification, NotificationRoute,
-    NotificationState, ResponsePayload, SinkKind,
+    Delivery, DeliveryState, FanoutMode, NewNotification, Notification, NotificationRecipient,
+    NotificationRoute, NotificationState, ResponsePayload, SinkKind,
 };
 use crate::publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
 use crate::resolver::{ResolverError, RouteResolver};
@@ -421,6 +421,25 @@ impl BasicNotificationRouter {
         // 1. Persist the notification in Pending state.
         let mut notif = self.store.create_notification(&self.org_id, &body).await?;
 
+        // A session recipient (published from outside the substrate with a
+        // source token) gets no delivery from the router's sinks: it stays
+        // `Pending`, stored in the inbox tables, until it is acknowledged or
+        // expires. It must never fall through to the operator's channels
+        // (`specs/Notification-Routing.md` § Publish from outside the
+        // substrate, "When nobody reads it"), which the route resolution
+        // below would do for a recipient no agent sink takes.
+        // Its holder is reached outside the router: the hub sends the holder's
+        // daemon the responsibility's standing entry, which that daemon
+        // writes into the session's queue (Agent-Notification-Channel.md
+        // ANC-AREQ3, `crate::agent_session_duties`).
+        if matches!(notif.recipient, NotificationRecipient::Session { .. }) {
+            tracing::debug!(
+                notification_id = %notif.id,
+                "a session recipient is stored without router deliveries",
+            );
+            return Ok(notif);
+        }
+
         // 2. Move to Routing while we pick sinks.
         self.store
             .update_notification_state(&self.org_id, notif.id, NotificationState::Routing)
@@ -704,6 +723,10 @@ impl BasicNotificationRouter {
     /// the parent to Delivering (and onward to AwaitingResponse /
     /// Completed / Failed) per the standard publish state machine.
     pub async fn reassign_deliveries(&self, notif: &Notification) -> Result<(), RouterError> {
+        // A session recipient has no router deliveries (see `publish_inner`).
+        if matches!(notif.recipient, NotificationRecipient::Session { .. }) {
+            return Ok(());
+        }
         // Move the parent to Routing (already-AwaitingResponse rows
         // bypass this guard via the handler's terminal-state check, so
         // we know we can transition).

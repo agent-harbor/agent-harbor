@@ -43,8 +43,9 @@ APPROVED_MARK = "**The thresholds below were approved"
 LLM_URL = os.environ.get("VA_P2_LLM_URL", "http://gpu-server-001.home.arpa:8080")
 LLM_MODEL = os.environ.get("VA_P2_LLM_MODEL", "local-default")
 TURBO = "deepdml/faster-whisper-large-v3-turbo-ct2"
-TIMEOUT_S = 10
+TIMEOUT_S = {"off": 10, "on": 30}    # p2-preregistration.md § The agent's reasoning (ZK, q10)
 CONDITIONS = ("clean", "snr10", "snr5")
+MAX_ERROR_STREAK = 3
 
 REJECT = re.compile(r"пансион(а|ът)? (в|на) [а-я]")
 ACCEPT = re.compile(r"(започваме|почваме|хайде да играем|да играем) .{0,20}(играта на )?пансион")
@@ -78,15 +79,19 @@ def parse_agent_reply(content: str) -> str:
     return "real" if d.get("verdict") == "real" else "not"
 
 
-def agent_verdict(text: str) -> dict:
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "messages": [
+def agent_verdict(text: str, reasoning: str) -> dict:
+    req_body = {"model": LLM_MODEL, "temperature": 0, "messages": [
         {"role": "system", "content": PROMPT},
-        {"role": "user", "content": f"Transcript: {text}\nTime: 18:00\nRoom: office"}]}).encode()
+        {"role": "user", "content": f"Transcript: {text}\nTime: 18:00\nRoom: office"}]}
+    if reasoning == "off":
+        # llama-server passes these to the chat template; Qwen's template then skips its reasoning.
+        req_body["chat_template_kwargs"] = {"enable_thinking": False}
+    body = json.dumps(req_body).encode()
     t0 = time.perf_counter()
     try:
         req = urllib.request.Request(LLM_URL + "/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S[reasoning]) as r:
             d = json.loads(r.read().decode())
         usage = d.get("usage") or {}
         return {"verdict": parse_agent_reply(d["choices"][0]["message"]["content"]),
@@ -95,17 +100,43 @@ def agent_verdict(text: str) -> dict:
                 "model": d.get("model")}
     except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as e:
         return {"verdict": "not", "latency_s": round(time.perf_counter() - t0, 3),
-                "error": f"{type(e).__name__}: {str(e)[:200]}"}
+                "error": f"{type(e).__name__}: {str(e)[:200]}", "outage": is_outage(e)}
 
 
-def verdict(mode: str, text: str) -> dict:
+def is_outage(e: BaseException) -> bool:
+    """True when the server isn't there to judge: refused or reset, or a 5xx while it restarts.
+
+    A timeout is not an outage: the model was answering, too slowly, and that is a `not`
+    verdict (Voice-Apps.md § The verifier)."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    reason = getattr(e, "reason", e)
+    return isinstance(reason, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError,
+                               BrokenPipeError)) or "Connection refused" in str(reason)
+
+
+def wait_for_server(poll_s: int = 60) -> float:
+    """Block until the model server lists its models again; return the seconds waited."""
+    t0 = time.time()
+    while True:
+        try:
+            with urllib.request.urlopen(LLM_URL + "/v1/models", timeout=10) as r:
+                if r.status == 200:
+                    return time.time() - t0
+        except (urllib.error.URLError, OSError):
+            pass
+        print(f"PAUSED: {LLM_URL} is not answering; checking again in {poll_s} s", flush=True)
+        time.sleep(poll_s)
+
+
+def verdict(mode: str, text: str, reasoning: str = "off") -> dict:
     if mode in ("rules", "rules-then-agent"):
         v = rules_verdict(text)
         if v is not None:
             return {"verdict": v, "by": "rules"}
         if mode == "rules":
             return {"verdict": "not", "by": "rules"}
-    return {**agent_verdict(text), "by": "agent"}
+    return {**agent_verdict(text, reasoning), "by": "agent"}
 
 
 def transcripts_from_c4(run: dict) -> list[dict]:
@@ -141,7 +172,7 @@ def cmd_transcripts(a) -> int:
 def cmd_turbo(a) -> int:
     import p1_hub as hub
     manifest = b.cm.load_manifest(b.MANIFEST)
-    problems = hub.lock_problems() + b.cm.wav_problems(manifest, a.wav_dir) + b.prereg_problems(a.prereg_commit)
+    problems = hub.lock_problems("va-p2") + b.cm.wav_problems(manifest, a.wav_dir) + b.prereg_problems(a.prereg_commit)
     if problems:
         print("\n".join(problems))
         return 1
@@ -164,10 +195,33 @@ def cmd_verify(a) -> int:
         print("\n".join(problems))
         return 1
     t = json.loads(a.transcripts.read_text())
-    rows = [{**r, "source": t["source"], "mode": a.mode, **verdict(a.mode, r["text"])} for r in t["rows"]]
-    out = b.RESULTS / f"va-p2-{time.strftime('%Y-%m-%d')}-{t['source']}-{a.mode}.json"
+    rows, streak = [], 0
+    pauses = []
+    for r in t["rows"]:
+        row = {**r, "source": t["source"], "mode": a.mode,
+               "reasoning": None if a.mode == "rules" else a.reasoning, **verdict(a.mode, r["text"], a.reasoning)}
+        # The reasoning-on arm outlasts inference-node's maintenance windows (voice-mgr,
+        # 2026-11-30): on an outage it waits for the server and asks the same item again, so a
+        # window is never scored. The gated arm stops instead (below).
+        while a.reasoning == "on" and row.get("outage"):
+            waited = wait_for_server()
+            pauses.append({"id": r["id"], "condition": r["condition"], "waited_s": round(waited)})
+            print(f"RESUMED after {waited:.0f} s at {r['id']} {r['condition']}", flush=True)
+            row = {**r, "source": t["source"], "mode": a.mode, "reasoning": a.reasoning,
+                   **verdict(a.mode, r["text"], a.reasoning)}
+        row.pop("outage", None)
+        # A failed call is a `not` verdict (Voice-Apps.md § The verifier), but a run of them means the
+        # model server is down, not that it judged: stop without writing, so no outage is scored.
+        streak = streak + 1 if row.get("error") else 0
+        if streak >= MAX_ERROR_STREAK:
+            print(f"STOPPED: {streak} agent calls in a row failed ({row['error']}); the server at {LLM_URL} "
+                  f"looks down. Nothing was written.")
+            return 2
+        rows.append(row)
+    arm = "" if a.mode == "rules" else f"-reasoning-{a.reasoning}"
+    out = b.RESULTS / f"va-p2-{time.strftime('%Y-%m-%d')}-{t['source']}-{a.mode}{arm}.json"
     out.write_text(json.dumps({"schema": "voice-apps.va-p2.verdicts.v1", "p2_commit": a.p2_commit,
-                               "llm_url": LLM_URL, "llm_model": LLM_MODEL, "rows": rows},
+                               "llm_url": LLM_URL, "llm_model": LLM_MODEL, "pauses": pauses, "rows": rows},
                               ensure_ascii=False, indent=0))
     print(f"wrote {out} ({len(rows)} rows)")
     return 0
@@ -187,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--transcripts", type=Path, required=True)
     v.add_argument("--mode", choices=["rules", "agent", "rules-then-agent"], required=True)
     v.add_argument("--p2-commit", required=True)
+    v.add_argument("--reasoning", choices=["off", "on"], default="off")
     a = ap.parse_args(argv)
     return {"transcripts": cmd_transcripts, "turbo": cmd_turbo, "verify": cmd_verify}[a.cmd](a)
 

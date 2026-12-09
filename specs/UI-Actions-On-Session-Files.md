@@ -195,7 +195,7 @@ index as it was; the action stands, and the response says the index is stale
 
 The holder publishes one `operator.edited` event to the session's
 notification queue ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)),
-the queue `ah agent monitor` and the hook and proxy deliveries read. It is a
+the queue `ah agent notifications` and the hook and proxy deliveries read. It is a
 class 3 kind (a message addressed to this agent: the operator acted on a file
 the agent owns, and an agent that does not know acts on a stale model of it).
 Like every class 3 event it carries a pointer, and its summary is composed by
@@ -481,10 +481,22 @@ What the holder runs for one action, in order:
 4. Read the file; compute its version; parse it by the action's format.
 5. Decide by UIA-AREQ3; on a refusal, record it and answer.
 6. Produce the edit; verify that only the target's lines differ; write
-   atomically; for a catalog, rebuild the index (UIA-AREQ6).
+   atomically; for a catalog, rebuild the index (UIA-AREQ6). A `noop`
+   on a feature file (step 5: the file already holds the value, as after a
+   retry of an action whose holder stopped between its write and its
+   rebuild) rebuilds the index too when the index is older than the
+   feature file.
 7. Record the outcome under the key; start the lost-update watch.
 8. Release the lock; answer.
 9. Debounce, then publish `operator.edited` (UIA-AREQ7).
+
+**The lost-update watch** (UIA-AREQ5) does not trust change notifications
+alone. Besides re-parsing the target on each notified change, it re-parses
+every watched target every 10 s, so a file system whose notifications can be
+lost (a network or FUSE mount, a container bind mount) still records an
+`overwritten` within the window. The watch is kept with the action's record:
+a holder that restarts resumes the watch of every action applied less than
+10 minutes earlier and re-parses its target at once.
 
 ## WebUI
 
@@ -521,10 +533,13 @@ TargetMissing }`), and the "only the target's lines changed" check.
    map keyed by (canonical root, path); the `.ah/locks/<sha256>.lock` advisory
    `flock`; the quiet period; atomic write (temp, `fsync`, rename, directory
    `fsync`, mode kept, cap-std confinement, no links); the index rebuild
-   through the `ah feature-catalog rebuild-index` code; idempotency records
+   through the `ah feature-catalog rebuild-index` code, after an edit and
+   after a `noop` that finds the index older than the feature file;
+   idempotency records
    (24 h, keyed by session, principal and key; the body's hash for
-   `idempotency_key_reused`); the lost-update watch (10 min, notify-based,
-   re-parse on change, record `overwritten`).
+   `idempotency_key_reused`); the lost-update watch (10 min, notify-based
+   with a 10 s re-parse of each watched target, resumed from the action
+   records after a restart, record `overwritten`; § The holder).
 3. **Notification:** register `operator.edited` in the agent channel's class
    3 allowlist (`ah-notification-routing`, the sink's admitted kinds); the
    per-file (per-catalog-directory) 2 s debounce and the burst record;
@@ -556,4 +571,4 @@ propose|withdraw` take the `.ah/locks` advisory lock while writing.
    the reverse stream) with a concurrent writer (base mismatch, rebase,
    `file_busy`, an overwrite caught by the watch), an unreachable holder
    (`503`, nothing written anywhere), a `504` then a replay with the same key,
-   and the `operator.edited` event read back through `ah agent monitor`.
+   and the `operator.edited` event read back through `ah agent notifications`.
