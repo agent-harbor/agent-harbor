@@ -203,6 +203,223 @@ pub(crate) fn count_history_load_events(events: usize) {
         .add(u64::try_from(events).unwrap_or(u64::MAX));
 }
 
+/// One event a reduced history keeps ([`load_session_history_reduced`]):
+/// what the merge needs of it and the caller's value.
+struct Reduced<T> {
+    /// Its time order key ([`chronological_keys`]): its own timestamp, since
+    /// a reduction keeps none of the events keyed by their neighbours.
+    key: u64,
+    /// A 64-bit hash of the whole event ([`history_replay_key`]): the
+    /// merge's duplicate check.
+    hash: u64,
+    /// Its status, for a status event (the merge's status check).
+    status: Option<SessionStatus>,
+    value: T,
+}
+
+/// Whether `event` takes its time order key from the event after it in its
+/// store ([`chronological_keys`]): a reduction must not keep one.
+fn keyed_by_neighbour(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::BudgetCircuitBreakerTripped(_)
+            | SessionEvent::BudgetOverrideApproved(_)
+            | SessionEvent::SpendWarning(_)
+    )
+}
+
+fn reduced<T>(event: &SessionEvent, reduce: fn(&SessionEvent) -> Option<T>) -> Option<Reduced<T>> {
+    let value = reduce(event)?;
+    debug_assert!(
+        !keyed_by_neighbour(event),
+        "a reduction kept an event keyed by its neighbour"
+    );
+    use std::hash::Hasher as _;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(&history_replay_key(event));
+    Some(Reduced {
+        key: event.timestamp(),
+        hash: hasher.finish(),
+        status: match event {
+            SessionEvent::Status(status) => Some(status.status.clone()),
+            _ => None,
+        },
+        value,
+    })
+}
+
+/// A session's history reduced by `reduce` as it is read (HF-warmth-stream):
+/// the values of the events `reduce` keeps, in the order
+/// [`load_session_events_from`] merges the whole history, and how many
+/// events were read. The recording is read a block at a time and the
+/// store's events one at a time, and only the kept events' values are held:
+/// memory grows with what `reduce` keeps, not with the history. The merge is
+/// the whole history's ([`merge_session_event_sources`]) on the kept events:
+/// its duplicate check compares whole events (by a 64-bit hash of each), and
+/// the order is by each event's own time, as long as `reduce` keeps none of
+/// the events ordered by their neighbours ([`keyed_by_neighbour`]). Counted
+/// as one history load of `caller`.
+pub(crate) async fn load_session_history_reduced<T: Send + 'static>(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+    caller: &'static str,
+    reduce: fn(&SessionEvent) -> Option<T>,
+) -> (Vec<T>, usize) {
+    count_history_load("session_events", caller, session_id);
+    let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
+    let events_path = select_ahr_events_path(
+        recorder_processes().await.out_file(session_id),
+        recordings_dir,
+        session_id,
+    );
+    let owned_session_id = session_id.to_string();
+    // The recording is decoded on the blocking pool, never on an async
+    // worker (agent-harbor#667).
+    let (values, read) = match tokio::task::spawn_blocking(move || {
+        merge_reduced_sources_of(
+            sql_events,
+            events_path.as_deref(),
+            &owned_session_id,
+            reduce,
+        )
+    })
+    .await
+    {
+        Ok(merged) => merged,
+        Err(error) => {
+            warn!(
+                session_id = %session_id,
+                error = %error,
+                "decoding the AHR session events did not finish"
+            );
+            (Vec::new(), 0)
+        }
+    };
+    count_history_load_events(read);
+    (values, read)
+}
+
+/// [`load_session_history_reduced`] once the store's events are read: they
+/// are reduced and dropped, the recording at `events_path` is read reduced,
+/// and the two merge (blocking).
+pub(crate) fn merge_reduced_sources_of<T>(
+    sql_events: Vec<SessionEvent>,
+    events_path: Option<&FsPath>,
+    session_id: &str,
+    reduce: fn(&SessionEvent) -> Option<T>,
+) -> (Vec<T>, usize) {
+    let sql_read = sql_events.len();
+    let sql_kept: Vec<Reduced<T>> =
+        sql_events.iter().filter_map(|event| reduced(event, reduce)).collect();
+    drop(sql_events);
+    let (ahr_kept, ahr_read) = match events_path {
+        Some(path) => read_ahr_events_reduced(path, session_id, reduce),
+        None => (Vec::new(), 0),
+    };
+    let values =
+        merge_reduced_session_event_sources(sql_kept, sql_read > 0, ahr_kept, ahr_read > 0);
+    (values, sql_read + ahr_read)
+}
+
+/// Read `events_path` a block at a time, keeping what `reduce` keeps of each
+/// event (blocking; HF-warmth-stream).
+fn read_ahr_events_reduced<T>(
+    events_path: &FsPath,
+    session_id: &str,
+    reduce: fn(&SessionEvent) -> Option<T>,
+) -> (Vec<Reduced<T>>, usize) {
+    let mut kept = Vec::new();
+    let mut read = 0_usize;
+    match ahr_events::visit_session_events(events_path, |event| {
+        read += 1;
+        #[cfg(test)]
+        note_reduced_read_held(1);
+        if let Some(value) = reduced(&event, reduce) {
+            kept.push(value);
+        }
+    }) {
+        Ok(_) => (kept, read),
+        Err(err) => {
+            tracing::debug!(
+                session_id = %session_id,
+                path = %events_path.display(),
+                error = %err,
+                "failed to reconstruct AHR session events"
+            );
+            (Vec::new(), 0)
+        }
+    }
+}
+
+/// The most events of a recording one reduced read held at once (tests;
+/// HF-warmth-stream): one, as the read decodes and passes each event on.
+#[cfg(test)]
+static REDUCED_READ_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn note_reduced_read_held(events: usize) {
+    REDUCED_READ_HELD.fetch_max(events, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The most events a reduced read held at once since the last reset (tests).
+#[cfg(test)]
+pub(crate) fn reduced_read_held(reset: bool) -> usize {
+    if reset {
+        return REDUCED_READ_HELD.swap(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    REDUCED_READ_HELD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// [`merge_session_event_sources`] on reduced events: the same shortcuts
+/// (one source with no events at all is the other's history as it is), the
+/// same status check, the same duplicate check (by whole event) and the
+/// same stable time order.
+fn merge_reduced_session_event_sources<T>(
+    sql: Vec<Reduced<T>>,
+    sql_any: bool,
+    ahr: Vec<Reduced<T>>,
+    ahr_any: bool,
+) -> Vec<T> {
+    if !sql_any {
+        return ahr.into_iter().map(|kept| kept.value).collect();
+    }
+    if !ahr_any {
+        return sql.into_iter().map(|kept| kept.value).collect();
+    }
+    let mut sql_status_counts: Vec<(SessionStatus, usize)> = Vec::new();
+    let mut sql_event_counts: HashMap<u64, usize> = HashMap::new();
+    for kept in &sql {
+        if let Some(status) = &kept.status {
+            if let Some((_, count)) =
+                sql_status_counts.iter_mut().find(|(candidate, _)| candidate == status)
+            {
+                *count += 1;
+            } else {
+                sql_status_counts.push((status.clone(), 1));
+            }
+        }
+        *sql_event_counts.entry(kept.hash).or_insert(0) += 1;
+    }
+    let mut keyed: Vec<(u64, T)> = sql.into_iter().map(|kept| (kept.key, kept.value)).collect();
+    for kept in ahr {
+        if let Some(status) = &kept.status {
+            if consume_status_count(&mut sql_status_counts, status) {
+                continue;
+            }
+        }
+        if let Some(count) = sql_event_counts.get_mut(&kept.hash) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        keyed.push((kept.key, kept.value));
+    }
+    keyed.sort_by_key(|(key, _)| *key);
+    keyed.into_iter().map(|(_, value)| value).collect()
+}
+
 /// [`load_session_events_from`]'s events alone, for the cache-warmth
 /// tracker ([`crate::cache_warmth`]), which hydrates a session from them.
 pub(crate) async fn load_session_history(
