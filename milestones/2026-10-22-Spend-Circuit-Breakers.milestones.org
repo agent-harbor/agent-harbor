@@ -1031,7 +1031,7 @@
       commits: e102f418df4
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
-      sections: § "Release when no cap blocks" ("A session that one of its caps still blocks stays paused on that cap"; open question, no text changed)
+      sections: § "Release when no cap blocks" ("A session that one of its caps still blocks stays paused on that cap"; open question: the only text added is the sentence marking it pending)
       summary: (Round M) When the cap a session was paused on no longer blocks it but another of its caps does (its day rolled over, its week is spent), the session stays paused, and a refused resume or message names the cap that blocks now. Its pause is left as it was: its Smart Inbox item, its page and the ceiling an approval of it raises are still the first cap's (an approval of that pause raises a window that no longer blocks, and the 409 then names the other cap). The text can be read as "the pause moves to that cap". The operator decides between (a) leaving the pause as it is (built); (b) moving it: =BudgetConstraintExpired= for the first cap and a new =BudgetCircuitBreakerTripped= for the blocking one, written by the server, which gives the session a new item, page and approval target; (c) another rule.
       commits: e102f418df4
       approval: pending
