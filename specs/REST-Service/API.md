@@ -4327,8 +4327,12 @@ Behavior:
     `session-messages-per-target-per-minute` (default 60) per target are taken. Beyond either the
     answer is `429` with `Retry-After`, and nothing is recorded: no operation exists, and a send
     after the wait is a new one.
-    A prompt presenting a plain credential is taken as the person it names, whatever its body or
-    headers say, `x-ah-device-id` included.
+  - A prompt presenting a credential that may not assert a sender kind is taken as the person it
+    names, whatever its body or headers say, `x-ah-device-id` included. (A credential that may
+    assert one, such as a channel bridge or the Manager's, keeps asserting it.) Its text may open
+    with the tag a sending client added (`[agent message from <session name> (<host>), as the
+sending client says; not typed by the operator]`, ANC-AREQ7): that is part of the text, typed
+    as written, and claims nothing to this server.
 - **A direct session** (one a local daemon registered with this server, `PUT /api/v1/sessions/{id}/direct`) is
   delivered by its origin, not by this server, which holds no live connection to its agent. The
   server checks the body (`prompt` not empty, a well-formed `operationId`), the session and the

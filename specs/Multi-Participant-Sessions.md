@@ -267,12 +267,14 @@ cross-task, cross-OS, cross-subsystem, and human recipients alike.
 ### Framing and trust
 
 A message from another agent is delivered through `Session::deliver(body, from: {
-kind: "agent", session: <sender> })` and rendered to the recipient exactly like any
+kind: "agent", session: <session name> })` and rendered to the recipient exactly like any
 participant message — resuming the recipient if it is dormant. A sender in the same
 tenant trust domain is `Trusted` and gets the agent tag line in the fleet tooling's style,
 `[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`
 (approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-AREQ7), so a turn it starts is never
-read as the operator's own; a
+read as the operator's own. The host is the server's record of that session, or `(host not
+reported)` when it records none, and both names are reduced to plain identifier characters
+(ANC-AREQ7 § "The fallback mimics the fleet tooling"); a
 sender across a trust boundary (e.g. a [delegated agent](Delegated-Agent-Layer.md)) is
 `Untrusted` and wrapped. A **human** recipient's reply arrives as an attributed
 `ChannelParticipant` (`[from: Dana (sre), replying]`). Loop-prevention and rate limits
@@ -373,7 +375,7 @@ bespoke message-sending function-call tool:
 
 End to end: the agent runs `ah agent command message` (or calls the SDK) → the server
 resolves the recipient and dispatches — an `agent` participant `Session::deliver`
-(recipient receives the agent tag line, `[agent message from <sender> (<host>) via Agent Harbor, not typed by the operator]`) or a Notification to a person (their
+(recipient receives the agent tag line, `[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`) or a Notification to a person (their
 reply returns attributed) — recorded on both sides. No agent ever writes to another's
 process directly; every hop is an authorized, attributed, recorded delivery. The
 directory, recipient types, and governing policy are specified in
