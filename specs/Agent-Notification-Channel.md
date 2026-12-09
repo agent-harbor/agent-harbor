@@ -207,8 +207,8 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   `proxy-inject` (§ "Tiers"). TUI injection (`inject-next-turn`) is not an
   active channel: it is the fallback below. One function answers this
   question for every caller.
-- **A channel that cannot wake the agent has a backstop** (proposed
-  amendment, 2026-12-08, for the operator's review). `native-hook` delivers at
+- **A channel that cannot wake the agent has a backstop** (amendment
+  approved 2026-12-09 by ZK, relayed by agent-upgrades). `native-hook` delivers at
   the agent's next tool call or model step, and `proxy-inject` at its next
   request, so neither reaches an agent idle at its prompt. Only the session's
   own `ah agent notifications` and TUI injection start a turn by themselves.
@@ -218,7 +218,7 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   cursors (`agent_session_reader_cursors`), as the proxy note and the monitor
   do, so the agent receives it once.
 - **The channel is the primary route for messages between agents**
-  (amended 2026-12-08, for the operator's review, after the operator's words
+  (amendment approved 2026-12-09 by ZK, relayed by agent-upgrades, after the operator's words
   "the primary inter-agent delivery mechanism"). A message addressed to a
   session that has an active channel is delivered on that channel when its
   sender is an agent or the substrate: another agent or session, a Manager
