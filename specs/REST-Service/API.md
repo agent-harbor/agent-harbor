@@ -4309,6 +4309,30 @@ Behavior:
   is not running is resumed and then consumes the queued message. The caller does not need to
   know which launcher started the session.
 - A paused session is therefore **resumed**, not rejected.
+- **A session as the sender** (approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-AREQ7,
+  [Agent-Notification-Channel.md](../Agent-Notification-Channel.md)). On a single-user server,
+  this route and `POST /api/v1/sessions/{id}/messages` accept
+  `Authorization: AhSessionToken <token>`: the capability token of a session this server
+  launched (`AH_SESSION_TOKEN`). The server records the token's session as the sender
+  (`fromSession`); the request cannot name it. That message is from another session, authenticated:
+  - with an active notification channel at the recipient, it is delivered as a `session.messaged`
+    element that carries its text inline, framed with the sender session's id, name and host from
+    this server's record (ANC-AREQ7); without one, it is typed as a turn whose first line is
+    `[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`;
+  - a request with both the token and a body `from` is `400` (the token alone names the sender);
+    so is one whose target is the sender itself. A token whose session has ended is `401`;
+  - the target is any session of the same owner on this server: what the session's user could
+    already reach. A multi-tenant server refuses the token on these routes (`401`), as before;
+  - at most `session-messages-per-minute` (default 30) such messages per sender session and
+    `session-messages-per-target-per-minute` (default 60) per target are taken. Beyond either the
+    answer is `429` with `Retry-After`, and nothing is recorded: no operation exists, and a send
+    after the wait is a new one.
+  - A prompt presenting a credential that may not assert a sender kind is taken as the person it
+    names, whatever its body or headers say, `x-ah-device-id` included. (A credential that may
+    assert one, such as a channel bridge or the Manager's, keeps asserting it.) Its text may open
+    with the tag a sending client added (`[agent message from <session name> (<host>), as the
+sending client says; not typed by the operator]`, ANC-AREQ7): that is part of the text, typed
+    as written, and claims nothing to this server.
 - **A direct session** (one a local daemon registered with this server, `PUT /api/v1/sessions/{id}/direct`) is
   delivered by its origin, not by this server, which holds no live connection to its agent. The
   server checks the body (`prompt` not empty, a well-formed `operationId`), the session and the

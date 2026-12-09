@@ -192,6 +192,16 @@ On how a message from another session is delivered:
 
 _Approved 2026-12-08 by ZK (notif-routing q15)._
 
+On how it is delivered, with a channel and without one:
+
+> "The default delivery method should be a line produced by the ah agent
+> monitor mechanism (which I recently requested to be renamed to ah agent
+> notifications). When this is not possible, messages should be delivered in
+> a way similar to how our [...] fleet tooling delivers them (appearing from
+> me, but explicitly tagged as an agent message from another session)."
+
+_Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
+
 - **The command is `ah agent notifications`.** `ah agent monitor` stays as an
   alias with the same behaviour. Everything that names the command to an agent
   names `ah agent notifications`: the system prompt's notification section
@@ -238,27 +248,73 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   session has an active channel.
 - **A message from another session carries its text inline.** This is a
   narrow exception to the class's rule that a sender's words never ride the
-  channel, and it covers only a message whose sender the hub authenticated as
-  a session. The event's frame names that sending session by its id, its name
-  and its host, as the hub authenticated them, and says that the text below is
-  that session's words, not Agent Harbor's. The text is quoted as data: every
-  line prefixed, every control character other than a newline or a tab
-  replaced, bounded to 4000 characters, and the event is `trust: external`,
-  so the frame cannot be forged from inside the text (§ "Hook-mediated delivery",
+  channel, and it covers only a message whose sender the server authenticated
+  as a session. A server authenticates a sending session by the session's own
+  capability token (`AH_SESSION_TOKEN`, scheme `AhSessionToken`), presented on
+  the session prompt route or the messages route of the daemon that launched
+  it (REST-Service/API.md § Send Prompt to Existing Session, "A session as the
+  sender"). `ah session prompt` and `ah agent command message` present it
+  when they run inside a session and send to that daemon. The sender is the
+  token's session, recorded by the server. A sender on another machine is not
+  authenticated as a session: nothing yet binds a device's identity to a
+  credential the hub checks, so such a message stays a turn or a pointer.
+  With an active channel the message arrives as one event (one line of the
+  recipient's `ah agent notifications` stream) that carries the framed text
+  itself, not only a pointer to fetch. The event's frame names the sending
+  session by its id, its name and its host, from the server's record of that
+  session (never the request's), and says that the text below is that
+  session's words, not Agent Harbor's. The text is quoted as data: every line
+  prefixed, every control character other than a newline or a tab replaced,
+  bounded to 4000 characters, and the event is `trust: external`, so the
+  frame cannot be forged from inside the text (§ "Hook-mediated delivery",
   "The trust label is framed explicitly"). A longer text is cut at the bound
   and ends with a note naming the `follow_up` command. A message from anyone
-  else on the channel (a webhook, an automation or a sender the hub could not
-  authenticate as a session) is a pointer as before: the summary names the
-  sender as an authenticated identity, or as the role the asserting
-  credential vouched for, and the text is read with `ah session delivery`. Every message, inline or not,
-  stays readable through `ah session delivery`, which is its history.
+  else on the channel (a webhook, an automation or a sender the server could
+  not authenticate as a session) is a pointer as before: the summary names
+  the sender as an authenticated identity, or as the role the asserting
+  credential vouched for, and the text is read with `ah session delivery`.
+  Every message, inline or not, stays readable through
+  `ah session delivery`, which is its history.
 - **The fallback mimics the fleet tooling.** A session with no active channel
   receives the message as a prompt, typed at its next turn boundary into an
   empty composer as one bracketed paste, with the submit verified (§ "TUI
-  injection", "Delivered prompts share the gate").
+  injection", "Delivered prompts share the gate"). A message from an agent
+  typed this way opens with one tag line in the fleet tooling's style, so the
+  turn is never mistaken for the operator's own. A human's prompt carries no
+  tag.
+  - From a session the server authenticated:
+    `[agent message from <session name> (<host>) via Agent Harbor, not typed
+by the operator]`, `<session name>` and `<host>` being the server's
+    record of that session; a session with no recorded host is
+    `(host not reported)`.
+  - From a peer agent a privileged credential asserted
+    ([Multi-Participant-Sessions.md](Multi-Participant-Sessions.md),
+    `from: {kind: "agent", session: <session name>}`): the same tag, naming
+    the asserted name and, unless the server records that session, `(host
+not reported)`. It replaces the participant header such a sender got
+    (`[from: <session name> (agent)]`, § Trust and Framing Summary there).
+  - From an agent the server cannot authenticate as a session (one sending
+    through a hub from another machine): the client tags it.
+    `ah session prompt` and `ah agent command message`, run inside a session
+    (`AH_SESSION_ID` set) and sending to a server other than the daemon that
+    launched it (where the session's token means nothing), open the message
+    with `[agent message from <session name> (<host>), as the sending client
+says; not typed by the operator]`. Nothing checks it; it is worded as
+    the client's claim.
+  - In every tag, the session name and host are plain identifiers: any
+    character other than a letter, a digit, `.`, `_`, `-` or a space is
+    replaced with `_`, so a name can neither close the tag nor start a line.
+  - Only the first line is the tag. The text typed after it is not framed:
+    an agent's text can hold a line that looks like another tag. The typed
+    fallback, like the fleet tooling, guarantees who the first line names,
+    not the text; the forged-marker guarantee above belongs to the channel's
+    framed event.
+  - The backstop's typing of a channel event on an idle `native-hook` or
+    `proxy-inject` session is not this fallback: it types the event in the
+    channel's own frame, with no tag.
 - **The sender sees whether the message arrived.** `accepted` when Agent
   Harbor has recorded the message. `delivered` when the session's reader has
-  written the pointer into the agent, or the fallback's submit was verified.
+  written the event into the agent, or the fallback's submit was verified.
   `processed` when the agent has retrieved the message, or, after the
   fallback, has started the turn that the prompt began.
 - **Later, once delivery is proven reliable** (not part of this
@@ -285,6 +341,14 @@ Observed when it holds:
 - A message from another session arrives with its text inline, inside a
   frame that names the sending session's id, name and host. A text that
   contains a forged header or end marker stays inside the frame, prefixed.
+- That message, sent by `ah session prompt` inside the sending session on the
+  same daemon, is one line of the recipient's `ah agent notifications`
+  output. Without a channel it is typed as a turn whose first line is
+  `[agent message from <session name> (<host>) via Agent Harbor, not typed by
+the operator]`.
+- A request presenting another session's identity in its body, or a device
+  id with a plain credential, is not a session sender: it stays a turn or a
+  pointer.
 - A message from outside the substrate arrives as a pointer, with no word of
   its text in the event.
 - The same prompt to a session without a channel is typed and submitted
@@ -1128,7 +1192,8 @@ words to reach the agent, and the report is what the agent must act on; it is
 marked untrusted because a validator commonly quotes the workspace.
 
 `session.messaged` (2026-12-08) is the second exception, and as narrow. A
-message whose sender the hub authenticated as a session carries its text
+message whose sender the server authenticated as a session (the daemon that
+launched the sender, by its session token) carries its text
 inline, quoted as data inside a frame that names the sending session by id,
 name and host, and the event is `trust: external` (ANC-AREQ7). The sender is
 established by Agent Harbor, not claimed by the text, and the frame tells the
