@@ -212,6 +212,8 @@ members = [
   # cache directives, prefix fingerprints, cache-hit classification and the
   # versioned price table. Leaf library shared by the proxy, recorder and server.
   "crates/ah-llm-cost",
+  # One-shot LLM calls through the user's own agent CLI (specs/One-Shot-LLM-Calls.md).
+  "crates/ah-llm-oneshot",
   "crates/ah-llm-traffic",
   "crates/ah-llm-usage",
   "crates/ah-local-db",
@@ -674,6 +676,7 @@ ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-link-surface = { path = "./crates/ah-link-surface" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
+ah-llm-oneshot = { path = "./crates/ah-llm-oneshot" }
 ah-llm-traffic = { path = "./crates/ah-llm-traffic" }
 ah-llm-usage = { path = "./crates/ah-llm-usage" }
 ah-local-db = { path = "./crates/ah-local-db" }
