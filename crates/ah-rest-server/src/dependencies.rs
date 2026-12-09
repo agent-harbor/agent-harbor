@@ -439,6 +439,11 @@ async fn open_notification_routing_store(
     hub_database_url: &str,
 ) -> Result<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>
 {
+    // Its pools' page-cache readings, as the hub's own pools'
+    // (`ah_local_db::db_status`); installed once, before its pools open.
+    ah_notification_routing::store::install_sqlite_pool_observer(
+        ah_local_db::db_status::observe_named_sqlite_pool,
+    );
     let opened = ah_notification_routing::NotificationStore::open_at_url(url).await;
     if !single_owner_postgres {
         return Ok(opened);
@@ -5491,7 +5496,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -6411,6 +6420,17 @@ impl DefaultServerDependencies {
                 )
             });
         }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
+            });
+        }
         // The facts the credential status reads (operator decision R): the
         // same vault, read through a cache, unless the configuration names a
         // reader.
@@ -7263,15 +7283,20 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    })
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

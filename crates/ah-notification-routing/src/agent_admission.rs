@@ -356,6 +356,11 @@ mod tests {
                     "notification.responded".to_string(),
                     AdmissionClass::MessagesAddressedToThisAgent
                 ),
+                // ANC-AREQ7, 2026-12-08.
+                (
+                    "session.messaged".to_string(),
+                    AdmissionClass::MessagesAddressedToThisAgent
+                ),
                 // Class 4 — duties assigned to a responsibility (proposed,
                 // ANC-AREQ3).
                 (
@@ -366,7 +371,7 @@ mod tests {
             "the registered set changed: update the spec's enumerated kinds and this \
              assertion together, deliberately",
         );
-        assert_eq!(allowlist.len(), 13);
+        assert_eq!(allowlist.len(), 14);
 
         // Everything the spec explicitly refuses stays refused — `register`
         // admits a kind, never a neighbourhood of it.

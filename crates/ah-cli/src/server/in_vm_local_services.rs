@@ -4908,6 +4908,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SpendWarning(_)
         | RestSessionEvent::BudgetCircuitBreakerTripped(_)
         | RestSessionEvent::BudgetOverrideApproved(_)
+        | RestSessionEvent::BudgetConstraintExpired(_)
         | RestSessionEvent::DispatcherRestarted(_)
         | RestSessionEvent::AntiHaltingResumeConfirmed(_)
         | RestSessionEvent::SessionLeadershipMigrated(_)

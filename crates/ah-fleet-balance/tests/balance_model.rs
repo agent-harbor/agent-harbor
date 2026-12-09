@@ -825,6 +825,83 @@ fn test_unknown_by_executors_accounts_and_operator_at_the_limit() {
     assert_eq!(snapshot.total.unknown.operator, Some(1));
 }
 
+/// `sample_interval_seconds` is the configured interval in whole seconds,
+/// rounded up and at least 1 (verifier finding F4, 2026-12-09): the schema's
+/// minimum is 1 (`specs/Schemas/fleet-balance-snapshot.v1.schema.json`), and
+/// a served 0 would turn the event throttle off. Sub-second intervals are
+/// what the server's tests configure.
+#[test]
+fn test_sample_interval_seconds_is_rounded_up_to_at_least_one() {
+    for (interval, seconds) in [
+        (Duration::milliseconds(1), 1),
+        (Duration::milliseconds(300), 1),
+        (Duration::seconds(1), 1),
+        (Duration::milliseconds(1500), 2),
+        (Duration::minutes(5), 300),
+    ] {
+        let config = BalanceConfig {
+            sample_interval: interval,
+            ..BalanceConfig::default()
+        };
+        let mut model = BalanceModel::new(config).expect("a valid config");
+        let snapshot = model.snapshot(&inputs(operator(1.0, 30.0)), at()).expect("snapshot");
+        assert_eq!(snapshot.sample_interval_seconds, seconds, "{interval}");
+    }
+}
+
+/// FBAL-M3 (Balance-Model.md, Binding resource and state, design choice of
+/// agent-upgrades 2026-12-07): with no source of the operator signals, an
+/// `unknown` verdict is counted under `unknown.operator` and leaves the
+/// state to the other three supplies; `O` is still absent, not 0, and
+/// takes no part in the state. Another reason for `unknown` still holds.
+#[test]
+fn test_unknown_operator_without_a_source_is_counted_but_leaves_the_state() {
+    let base = || {
+        let mut i = inputs(operator(1.0, 30.0));
+        i.executors = executors(10, 0);
+        i.accounts = (0..10).map(|k| capped_account(&format!("a{k}"), 2, at())).collect();
+        i.work = vec![work(any(), 0, 5)];
+        i.operator.source_present = false;
+        i.operator.verdict = OperatorVerdict::Unknown;
+        i
+    };
+    let snapshot = model().snapshot(&base(), at()).expect("snapshot");
+    let p = pool(&snapshot, "any");
+    assert_ne!(p.state, BalanceState::Unknown, "{p:?}");
+    let supplies = Supplies {
+        compute: p.compute,
+        inference: p.inference,
+        backlog: p.backlog,
+        operator: None,
+    };
+    assert_eq!(
+        p.state,
+        classify(&supplies, BalanceConfig::default().tolerance),
+        "the state of C, I and B alone: {p:?}"
+    );
+    assert!(p.deficit_sessions.is_some() || p.state == BalanceState::Balanced);
+    assert_eq!(p.operator, None, "O is absent, not 0");
+    assert_eq!(p.unknown.operator, Some(1));
+    assert_eq!(snapshot.total.operator, None);
+    assert_eq!(snapshot.total.unknown.operator, Some(1));
+    assert_eq!(
+        snapshot.operator.as_ref().map(|o| o.verdict),
+        Some(OperatorVerdict::Unknown)
+    );
+
+    // The other reasons are untouched: too many unknown executors.
+    let mut i = base();
+    i.executors = executors(10, 4);
+    let snapshot = model().snapshot(&i, at()).expect("snapshot");
+    assert_eq!(pool(&snapshot, "any").state, BalanceState::Unknown);
+
+    // With a source, the same verdict makes the state unknown again.
+    let mut i = base();
+    i.operator.source_present = true;
+    let snapshot = model().snapshot(&i, at()).expect("snapshot");
+    assert_eq!(pool(&snapshot, "any").state, BalanceState::Unknown);
+}
+
 /// The `window` hysteresis under a test clock: a new state is reported only
 /// after it has held for the window, and until then the previous state
 /// stands, with `deficit_sessions` computed for it from the current supplies.

@@ -64,6 +64,9 @@ mod macos {
         allow_file_map_executable_all: bool,
         allow_file_map_executable_subpaths: Vec<String>,
         allow_unix_sockets: Vec<String>,
+        /// MACSB-AREQ5: exact device paths of the workload's own terminal, on
+        /// which `ioctl(2)` is allowed. See [`SbplBuilder::allow_terminal_ioctl`].
+        allow_terminal_ioctls: Vec<String>,
         /// Loopback TCP ports denied even when the network is allowed (SDS5:
         /// the daemon's main REST port). See [`super::loopback_port_deny_rules`].
         deny_loopback_tcp_ports: Vec<u16>,
@@ -111,6 +114,7 @@ mod macos {
                 deny_network: true,
                 deny_process_info_global: false,
                 allow_signal_same_group: false,
+                allow_terminal_ioctls: Vec::new(),
                 deny_apple_events: false,
                 deny_mach_lookup: false,
                 allow_mach_lookup_names: Vec::new(),
@@ -189,6 +193,28 @@ mod macos {
         /// Executable mappings (PROT_EXEC) require `allow_file_map_executable()`.
         pub fn allow_file_map(self) -> Self {
             // No-op: data mmap is covered by file-read* in SBPL
+            self
+        }
+
+        /// MACSB-AREQ5: allow the terminal ioctls in
+        /// [`super::TERMINAL_IOCTL_COMMANDS`] on the terminal device at exactly
+        /// `path` (a `literal` filter, never a `subpath`), and no other ioctl.
+        ///
+        /// `(deny default)` covers Seatbelt's `file-ioctl` operation, and
+        /// every terminal mode change is an ioctl (`tcsetattr(3)` is
+        /// `TIOCSETA`; `tcgetattr(3)` is `TIOCGETA`). Without this rule a
+        /// workload cannot leave canonical mode, so a full-screen agent's
+        /// terminal keeps the line discipline's echo and line editing, and
+        /// what is typed reaches the agent only after Enter, echoed. The
+        /// commands are listed rather than all allowed: `TIOCSTI` would let
+        /// the workload type into the terminal, which an unsandboxed shell
+        /// reads once the workload exits when the terminal is the user's own.
+        /// Seatbelt checks an ioctl against the path the descriptor was
+        /// opened by: a terminal inherited as `/dev/ttys005` matches that
+        /// name, and one opened as `/dev/tty` matches `/dev/tty`, so a caller
+        /// names both (measured on macOS 26).
+        pub fn allow_terminal_ioctl(mut self, path: impl Into<String>) -> Self {
+            self.allow_terminal_ioctls.push(path.into());
             self
         }
 
@@ -413,6 +439,11 @@ mod macos {
             // win under the last-rule reading.
             lines.extend(hidden_sockets);
 
+            // MACSB-AREQ5: the workload's own terminal, by exact path.
+            for p in self.allow_terminal_ioctls {
+                lines.push(super::terminal_ioctl_rule(&p));
+            }
+
             // Process info and signals
             if self.deny_process_info_global {
                 lines.push("(deny process-info*)".to_string());
@@ -517,6 +548,9 @@ mod macos {
         pub fn allow_signal_same_group(self) -> Self {
             self
         }
+        pub fn allow_terminal_ioctl(self, _path: impl Into<String>) -> Self {
+            self
+        }
         pub fn deny_apple_events(self) -> Self {
             self
         }
@@ -594,6 +628,48 @@ pub fn rename_pins_for_hidden_subpaths(hidden: &[String]) -> Vec<String> {
     }
     pins.sort_by_key(|pin| pin.components().count());
     pins.into_iter().map(|pin| pin.to_string_lossy().into_owned()).collect()
+}
+
+/// MACSB-AREQ5: the terminal ioctls a workload may issue on its own
+/// terminal: reading and setting its modes (`tcgetattr(3)`, `tcsetattr(3)` with
+/// each of `TCSANOW`, `TCSADRAIN` and `TCSAFLUSH`, `tcdrain(3)`), reading the
+/// window size, the line discipline and how much input is waiting, and reading
+/// and setting the foreground process group (`tcsetpgrp(3)`, which an
+/// interactive shell needs for job control; the kernel accepts it only on the
+/// caller's controlling terminal, for a group of the caller's own session).
+/// Names, not numbers: Seatbelt's compiler resolves them, as Apple's own
+/// profiles in `/System/Library/Sandbox/Profiles` do.
+///
+/// Left out on purpose, so `(deny default)` keeps refusing them: `TIOCSTI`
+/// (pushing input into the terminal, which an unsandboxed reader such as the
+/// user's shell then reads), `TIOCEXCL` (locking others out of it),
+/// `TIOCSWINSZ`, `TIOCSCTTY` and every other. `TIOCFLUSH` is refused too,
+/// though `TIOCSETAF` (`tcsetattr` with `TCSAFLUSH`, which raw-mode programs
+/// use) also discards pending input: that much is accepted.
+pub const TERMINAL_IOCTL_COMMANDS: [&str; 10] = [
+    "TIOCGETA",
+    "TIOCSETA",
+    "TIOCSETAW",
+    "TIOCSETAF",
+    "TIOCDRAIN",
+    "TIOCGWINSZ",
+    "TIOCGETD",
+    "TIOCGPGRP",
+    "TIOCSPGRP",
+    "FIONREAD",
+];
+
+/// MACSB-AREQ5: the SBPL rule that allows [`TERMINAL_IOCTL_COMMANDS`], and no
+/// other ioctl, on the terminal device at exactly `path`.
+pub fn terminal_ioctl_rule(path: &str) -> String {
+    let commands: Vec<String> = TERMINAL_IOCTL_COMMANDS
+        .iter()
+        .map(|command| format!("(ioctl-command {command})"))
+        .collect();
+    format!(
+        "(allow file-ioctl (require-all (literal \"{path}\") (require-any {})))",
+        commands.join(" ")
+    )
 }
 
 /// The SBPL rules that deny outbound TCP to `ports` on the loopback interface,
@@ -675,6 +751,45 @@ pub fn hidden_unix_socket_deny_rules(hidden: &[String]) -> Vec<String> {
         }
     }
     rules
+}
+
+#[cfg(test)]
+mod terminal_ioctl_tests {
+    use super::{TERMINAL_IOCTL_COMMANDS, terminal_ioctl_rule};
+
+    /// MACSB-AREQ5: one rule, scoped to the exact device path and to the
+    /// listed commands; the commands that would let the workload act on a
+    /// terminal an unsandboxed process reads are not among them.
+    #[test]
+    fn the_rule_names_the_exact_terminal_and_only_the_listed_commands() {
+        let rule = terminal_ioctl_rule("/dev/ttys005");
+        assert!(
+            rule.starts_with(
+                "(allow file-ioctl (require-all (literal \"/dev/ttys005\") (require-any "
+            ),
+            "{rule}"
+        );
+        assert!(!rule.contains("subpath"), "{rule}");
+        for command in TERMINAL_IOCTL_COMMANDS {
+            assert!(
+                rule.contains(&format!("(ioctl-command {command})")),
+                "{command}: {rule}"
+            );
+        }
+        for refused in [
+            "TIOCSTI",
+            "TIOCEXCL",
+            "TIOCFLUSH",
+            "TIOCSCTTY",
+            "TIOCSWINSZ",
+        ] {
+            assert!(
+                !TERMINAL_IOCTL_COMMANDS.contains(&refused),
+                "{refused} must stay refused"
+            );
+            assert!(!rule.contains(refused), "{refused}: {rule}");
+        }
+    }
 }
 
 #[cfg(test)]

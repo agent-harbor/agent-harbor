@@ -137,17 +137,52 @@ impl VaultSessionCredentials {
     }
 
     fn unlocked(&self) -> Result<ah_vault::Vault, String> {
-        let mut vault = ah_vault::Vault::open(&self.credentials_dir);
-        if !vault.is_initialized() {
-            return Err("there is no vault on this device (`ah credentials init`)".to_string());
-        }
-        match &self.passphrase {
-            Some(passphrase) => vault.unlock(passphrase),
-            None => vault.unlock_with_method(ah_vault::UnlockMethod::OsKeychain, None),
-        }
-        .map_err(|error| format!("the vault could not be unlocked: {error}"))?;
-        Ok(vault)
+        unlock_vault(
+            &self.credentials_dir,
+            self.passphrase.as_ref().map(|passphrase| passphrase.as_str()),
+        )
+        .map_err(|failure| match failure {
+            VaultUnlockFailure::NoVault(reason) | VaultUnlockFailure::Locked(reason) => reason,
+        })
     }
+}
+
+/// Why the vault of a credentials directory could not be unlocked
+/// ([`unlock_vault`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultUnlockFailure {
+    /// There is no vault in the directory.
+    NoVault(String),
+    /// The vault exists and did not unlock.
+    Locked(String),
+}
+
+/// Open the vault in `credentials_dir` and unlock it, as the server's
+/// vault-backed stores do for each operation: with `passphrase` when the
+/// server was given one, else with the OS keystore. The caller locks it again
+/// when its operation ends (`ah_vault::Vault::lock`).
+///
+/// # Errors
+///
+/// [`VaultUnlockFailure`], with a message free of any secret.
+pub fn unlock_vault(
+    credentials_dir: &std::path::Path,
+    passphrase: Option<&str>,
+) -> Result<ah_vault::Vault, VaultUnlockFailure> {
+    let mut vault = ah_vault::Vault::open(credentials_dir);
+    if !vault.is_initialized() {
+        return Err(VaultUnlockFailure::NoVault(
+            "there is no vault on this device (`ah credentials init`)".to_string(),
+        ));
+    }
+    match passphrase {
+        Some(passphrase) => vault.unlock(passphrase),
+        None => vault.unlock_with_method(ah_vault::UnlockMethod::OsKeychain, None),
+    }
+    .map_err(|error| {
+        VaultUnlockFailure::Locked(format!("the vault could not be unlocked: {error}"))
+    })?;
+    Ok(vault)
 }
 
 impl SessionCredentials for VaultSessionCredentials {

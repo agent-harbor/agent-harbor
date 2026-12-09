@@ -1,0 +1,70 @@
+#+TITLE: A level-triggered notification that expects no response is recreated on every pass
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor @ 6c6e372462 (fbal-feed, FBAL-M3 in progress)
+  :area: crates/ah-notification-routing/src/router.rs
+  :owner: notification routing (notif-routing, voice-mgr's lane); blocks =balance:deficit= (FBAL-M11)
+  :END:
+
+* Observed
+
+  =BasicNotificationRouter::publish_level_triggered= (=router.rs=) updates a
+  notification in place only while one with the same =correlation_id= is
+  *live*: =NotificationStore::find_live_by_correlation= skips every terminal
+  state (=Completed=, =Failed=, =Expired=, =Retracted=,
+  =NotificationState::is_terminal=). Otherwise it publishes a new one.
+
+  =publish_inner= moves a delivered notification to =AwaitingResponse= when
+  =expect_response= is true and to =Completed= when it is false, and to
+  =Failed= when no sink delivers it. So a level-triggered notification that
+  expects no response is terminal right after its first delivery. The next
+  evaluation pass finds no live item, publishes a second notification and
+  alerts again; every pass does the same while the condition holds.
+  =retract_by_correlation= then finds no live item either, so the cleared
+  condition is never retracted from the recipient.
+
+  The one level-triggered source today, the cleanup reaper
+  (=ah-fs-snapshots/src/cleanup.rs=, =ResourceCleanupSuggested=), avoids this
+  only because it is actionable: it publishes with =expect_response: true=
+  and a response schema, and responses go through
+  =record_level_triggered_response=, which keeps the item live. A
+  non-actionable condition such as =balance:deficit:<pool>:<resource>=
+  (=specs/Fleet-Balance/Balance-Model.md= § Deficits, a planning signal with
+  no action of its own until the remedies of FBAL-M4) has no such response.
+  A source whose sinks all fail is recreated on every pass the same way,
+  actionable or not.
+
+* Expected
+
+  =specs/Notification-Routing.md= § Level-triggered (condition-mirrored)
+  notifications: the item "must mirror the current condition, appear while it
+  holds, update as it changes, and disappear when it clears — never
+  accumulate one stale item per evaluation pass". Being actionable is
+  optional there ("A level-triggered notification MAY be actionable").
+
+* Options (not decided)
+
+  1. A level-triggered notification stays non-terminal after delivery
+     whatever =expect_response= says (for example it stays =Delivering=, or
+     a new non-terminal =Open= state), until it is retracted or expires.
+     This changes the router, and the state the WebUI inbox shows for it.
+  2. Every level-triggered source publishes with =expect_response: true=
+     and an acknowledge-only response schema, as the cleanup reaper does.
+     The inbox then shows a planning signal as awaiting an answer.
+  3. The source finds its item by correlation id in any state but
+     =Retracted= and updates it in place. This needs a store query the
+     router does not have, and a retraction of a =Completed= item.
+
+  A =Failed= first delivery needs an answer under each option.
+
+* Decision
+
+  agent-upgrades, 2026-12-09: fix the router (option 1). A level-triggered
+  kind stays live after delivery until it is retracted or expires, whether or
+  not it expects a response (Notification-Routing.md: a level-triggered item
+  "MAY be actionable"). Publishing with =expect_response: true= as a
+  workaround was rejected: it would show a planning signal as awaiting an
+  answer. FBAL-M11 of the Fleet Balance plan depends on this fix.

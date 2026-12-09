@@ -2421,14 +2421,27 @@ impl<R: Read> Read for CountingReader<R> {
 /// an `error` event does ([`is_error_event_payload`]), and no other one is.
 pub fn visit_session_info_events(
     events_ahr_path: &Path,
-    mut visit: impl FnMut(SessionEvent),
+    visit: impl FnMut(SessionEvent),
 ) -> Result<usize> {
+    visit_session_info_events_and_latest_record(events_ahr_path, visit).map(|(count, _)| count)
+}
+
+/// [`visit_session_info_events`], also returning the newest agent-event record
+/// time (its header's `ts_ns`, nanoseconds since the epoch; `None` without an
+/// agent event or with only zero times): when the recording last grew, read
+/// from the record headers the visit reads anyway, no payload decoded for it.
+/// The whole-recording summary takes it as the recording summary's fold does
+/// (`crate::recording_summaries::newest_agent_record_at`), so the two agree.
+pub fn visit_session_info_events_and_latest_record(
+    events_ahr_path: &Path,
+    mut visit: impl FnMut(SessionEvent),
+) -> Result<(usize, Option<u64>)> {
     if !events_ahr_path.exists() {
         debug!(
             path = %events_ahr_path.display(),
             "Events AHR file does not exist, returning empty session-info event list"
         );
-        return Ok(0);
+        return Ok((0, None));
     }
     #[cfg(test)]
     session_info_decodes::observe(events_ahr_path);
@@ -2441,8 +2454,12 @@ pub fn visit_session_info_events(
     })?;
 
     let mut session_info_count = 0;
+    let mut latest_record_ns: Option<u64> = None;
     let agent_event_count = reader
-        .visit_agent_event_records(|_ts_ns, _event_idx, event_kind_tag, payload| {
+        .visit_agent_event_records(|ts_ns, _event_idx, event_kind_tag, payload| {
+            if ts_ns > 0 {
+                latest_record_ns = Some(latest_record_ns.map_or(ts_ns, |known| known.max(ts_ns)));
+            }
             if !is_session_info_record(event_kind_tag, payload) {
                 return Ok(());
             }
@@ -2475,7 +2492,7 @@ pub fn visit_session_info_events(
         "Visited session-info events from AHR"
     );
 
-    Ok(agent_event_count)
+    Ok((agent_event_count, latest_record_ns))
 }
 
 /// [`visit_session_info_events`] over the records of one block, as

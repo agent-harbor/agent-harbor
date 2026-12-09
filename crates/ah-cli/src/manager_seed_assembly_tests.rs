@@ -294,3 +294,40 @@ fn the_journal_window_states_its_cut() {
         "{tiny}"
     );
 }
+
+/// A dense file near the Read cap is split by a conservative estimate: no
+/// range may exceed 20,000 tokens counted as bytes / 2 plus one per line (the
+/// line-number prefix). Claude Code counted 27,461 tokens for the 59,952
+/// bytes in 574 lines of a fleet document (2.18 bytes a token; step-0 smoke
+/// 7, 2026-12-08), which a bytes / 4 estimate read as 15,000 and asked for in
+/// one Read, past the 25,000-token cap.
+#[test]
+fn a_dense_file_near_the_read_cap_is_split_conservatively() {
+    let text: String = (0..574)
+        .map(|i| {
+            format!(
+                "| `host-{i:03}` | 10.0.{}.{} | ok | {} |\n",
+                i / 256,
+                i % 256,
+                "ab cd ".repeat(14)
+            )
+        })
+        .collect();
+    assert!(text.len() > 55_000 && text.len() < 70_000, "{}", text.len());
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let calls = read_calls(Path::new("/dense.md"), &text);
+    assert!(calls.len() >= 2, "one Read for {} bytes", text.len());
+    let mut next = 1;
+    for call in &calls {
+        let offset = call.input["offset"].as_u64().unwrap() as usize;
+        let limit = call.input["limit"].as_u64().unwrap() as usize;
+        assert_eq!(offset, next);
+        let bytes: usize = lines[offset - 1..offset - 1 + limit].iter().map(|l| l.len()).sum();
+        assert!(
+            bytes.div_ceil(2) + limit <= 20_000,
+            "range {offset}+{limit}: {bytes} bytes"
+        );
+        next += limit;
+    }
+    assert_eq!(next, lines.len() + 1);
+}

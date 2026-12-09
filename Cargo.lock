@@ -1315,6 +1315,7 @@ dependencies = [
  "ah-proc-inspect",
  "ah-process-output",
  "ah-test-process-tree",
+ "base64 0.22.1",
  "ci-skip-tracker",
  "libc",
  "nix 0.30.1",
@@ -3167,12 +3168,18 @@ name = "ah-key-custody"
 version = "0.6.19"
 dependencies = [
  "ah-process-output",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "getrandom 0.3.4",
  "hex",
  "hmac",
  "libc",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
  "p256",
  "secret-service",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
@@ -3218,6 +3225,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-llm-oneshot"
+version = "0.6.19"
+dependencies = [
+ "ah-agents",
+ "ah-domain-types",
+ "ah-lib-loader",
+ "ah-test-paths",
+ "jsonschema 0.29.1",
+ "launcher-commands-e2e",
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
+ "which 7.0.3",
+]
+
+[[package]]
 name = "ah-llm-traffic"
 version = "0.6.19"
 dependencies = [
@@ -3252,7 +3281,10 @@ dependencies = [
  "ah-db-migrations",
  "ah-domain-types",
  "ah-foreign-sqlite",
+ "ah-hub-metrics",
  "ah-llm-cost",
+ "ah-logging",
+ "ah-notification-routing",
  "ah-proc-contain",
  "ah-process-output",
  "ah-recorder",
@@ -4429,6 +4461,7 @@ dependencies = [
  "ah-areq-ledger",
  "ah-auth",
  "ah-authenticator",
+ "ah-background-proc",
  "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
@@ -4748,6 +4781,7 @@ version = "0.6.19"
 dependencies = [
  "ah-domain-types",
  "pretty_assertions",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5778,6 +5812,16 @@ dependencies = [
  "tempfile",
  "toml 0.8.2",
  "toml_edit 0.20.2",
+]
+
+[[package]]
+name = "ah-world-data"
+version = "0.6.19"
+dependencies = [
+ "ah-lib-loader",
+ "serde",
+ "tempfile",
+ "toml 0.8.2",
 ]
 
 [[package]]

@@ -515,6 +515,16 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.approved_by)
                 );
             }
+            SessionEvent::BudgetConstraintExpired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] BUDGET_CONSTRAINT_EXPIRED ({} {} {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    String::from_utf8_lossy(&e.unit)
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

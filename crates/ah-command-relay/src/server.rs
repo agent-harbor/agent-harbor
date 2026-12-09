@@ -151,6 +151,19 @@ struct Shared {
     /// Every open connection (for shutdown).
     links: Mutex<Vec<Arc<Link>>>,
     readers: Mutex<Vec<JoinHandle<()>>>,
+    /// The exits of taken-over commands their keepers reported, oldest
+    /// first, until the owner takes them ([`TakeoverServer::take_exits`]).
+    exits: Mutex<std::collections::VecDeque<TakenOverExit>>,
+}
+
+/// How a taken-over command ended, as its keeper (its parent, which reaps
+/// it) reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakenOverExit {
+    /// The command's pid (the root of the tree the recorder took over).
+    pub command_pid: u32,
+    /// Its raw `waitpid` status.
+    pub wait_status: i32,
 }
 
 /// The takeover socket of a recorded session.
@@ -184,6 +197,7 @@ impl TakeoverServer {
             commands: Mutex::new(HashMap::new()),
             links: Mutex::new(Vec::new()),
             readers: Mutex::new(Vec::new()),
+            exits: Mutex::new(std::collections::VecDeque::new()),
         });
         let accept = {
             let shared = Arc::clone(&shared);
@@ -216,6 +230,16 @@ impl TakeoverServer {
         let mut pids: Vec<u32> = lock(&self.shared.commands).keys().copied().collect();
         pids.sort_unstable();
         pids
+    }
+
+    /// The exits of taken-over commands reported since the last call, oldest
+    /// first: each command's keeper reaps it and sends its wait status, which
+    /// nobody else has (the recorder's background manager does not reap the
+    /// tree it owns). At most [`MAX_LINKS`] are kept between calls; the
+    /// oldest go first.
+    #[must_use]
+    pub fn take_exits(&self) -> Vec<TakenOverExit> {
+        lock(&self.shared.exits).drain(..).collect()
     }
 
     /// Take the command `command_pid` over.
@@ -593,6 +617,20 @@ fn handle(
                 wait_status,
                 "a taken-over command exited"
             );
+            // Only a command the session owns: the keeper reports an exit
+            // to the recorder only after a takeover was committed.
+            if let (true, Some(command_pid)) =
+                (link.committed.load(Ordering::SeqCst), link.command_pid())
+            {
+                let mut exits = lock(&shared.exits);
+                if exits.len() >= MAX_LINKS {
+                    exits.pop_front();
+                }
+                exits.push_back(TakenOverExit {
+                    command_pid,
+                    wait_status,
+                });
+            }
             true
         }
         KeeperMessage::Goodbye => {

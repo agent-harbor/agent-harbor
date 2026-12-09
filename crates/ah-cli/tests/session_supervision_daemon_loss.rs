@@ -73,8 +73,8 @@ use std::time::Duration;
 use ah_process_output::ReliableOutput as _;
 use failure_log::FailureLog;
 use supervised_daemon_world::{
-    PATIENCE, World, cgroup_of, cmdline_of, require_user_manager, start_ticks, systemctl,
-    unit_active, unit_main_pid, unit_property,
+    PATIENCE, World, cgroup_of, cmdline_of, require_user_manager, start_ticks, unit_active,
+    unit_main_pid, unit_property,
 };
 
 const SUITE: &str = "session-supervision-daemon-loss";
@@ -86,14 +86,7 @@ const ADOPTION_PATIENCE: Duration = Duration::from_secs(90);
 
 /// The obligation's `latest_heartbeat_at`, `NULL` when none is stored.
 fn latest_heartbeat_at(world: &World, session: &str) -> String {
-    world
-        .ledger_texts(
-            "SELECT latest_heartbeat_at FROM session_obligations WHERE session_id = ?",
-            session,
-        )
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "NULL".into())
+    world.obligation_column("latest_heartbeat_at", session)
 }
 
 /// What the runner and the daemon's namespace hold, for a failed
@@ -264,34 +257,7 @@ fn test_session_supervision_daemon_loss_runner_reconnects() {
     ));
 
     // 2. SIGKILL the daemon: its unit's main process.
-    let daemon_pid = unit_main_pid(&world.daemon_unit).expect("the daemon's pid");
-    log.note(&format!("SIGKILL to the daemon {daemon_pid}"));
-    // SAFETY: `kill(2)` with a PID and a signal number has no memory
-    // preconditions; the PID is this test's daemon, read from its unit.
-    let killed = unsafe {
-        libc::kill(
-            libc::pid_t::try_from(daemon_pid).expect("pid"),
-            libc::SIGKILL,
-        )
-    };
-    assert_eq!(
-        killed,
-        0,
-        "SIGKILL the daemon: {}",
-        std::io::Error::last_os_error()
-    );
-    world.wait("the daemon's unit to go", PATIENCE, &mut log, || {
-        !unit_active(&world.daemon_unit)
-            && matches!(
-                unit_property(&world.daemon_unit, "ActiveState").as_str(),
-                "inactive" | "failed" | ""
-            )
-    });
-    if unit_property(&world.daemon_unit, "LoadState") != "not-found" {
-        // A failed transient unit not yet collected keeps its name.
-        let reset = systemctl(&["reset-failed"], &world.daemon_unit);
-        log.output("systemctl reset-failed (daemon)", &reset);
-    }
+    world.kill_daemon(&mut log);
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(
         start_ticks(runner_pid),
@@ -421,14 +387,7 @@ fn test_session_supervision_daemon_loss_runner_reconnects() {
 
 /// The first column `column` of the session's obligation, as text.
 fn column(world: &World, column: &str, session: &str) -> String {
-    world
-        .ledger_texts(
-            &format!("SELECT {column} FROM session_obligations WHERE session_id = ?"),
-            session,
-        )
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "NULL".into())
+    world.obligation_column(column, session)
 }
 
 /// The PID of the world's daemon now, or 0.
@@ -628,32 +587,7 @@ fn adopt_after_daemon_loss(world: &mut World, log: &mut FailureLog) -> Adopted {
     ));
 
     // SIGKILL the daemon: its unit's main process, as above.
-    let daemon_pid = unit_main_pid(&world.daemon_unit).expect("the daemon's pid");
-    // SAFETY: `kill(2)` with a PID and a signal number has no memory
-    // preconditions; the PID is this test's daemon, read from its unit.
-    let killed = unsafe {
-        libc::kill(
-            libc::pid_t::try_from(daemon_pid).expect("pid"),
-            libc::SIGKILL,
-        )
-    };
-    assert_eq!(
-        killed,
-        0,
-        "SIGKILL the daemon: {}",
-        std::io::Error::last_os_error()
-    );
-    world.wait("the daemon's unit to go", PATIENCE, log, || {
-        !unit_active(&world.daemon_unit)
-            && matches!(
-                unit_property(&world.daemon_unit, "ActiveState").as_str(),
-                "inactive" | "failed" | ""
-            )
-    });
-    if unit_property(&world.daemon_unit, "LoadState") != "not-found" {
-        let reset = systemctl(&["reset-failed"], &world.daemon_unit);
-        log.output("systemctl reset-failed (daemon)", &reset);
-    }
+    world.kill_daemon(log);
     let beat_at_loss = latest_heartbeat_at(world, &session);
     world.start_daemon(log);
     let deadline = std::time::Instant::now() + ADOPTION_PATIENCE;

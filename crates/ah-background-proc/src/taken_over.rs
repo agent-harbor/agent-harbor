@@ -41,6 +41,12 @@ pub(crate) struct TakenOver {
     /// Since when a secret prompt has been on the screen, as the watchdog
     /// first saw it.
     pub(crate) secret_prompt_since: Option<std::time::Instant>,
+    /// How the tree's root ended, as the owner reported it
+    /// ([`crate::BackgroundProcessManager::record_exit`]).
+    pub(crate) exit: Option<crate::handover::CommandExit>,
+    /// When the watchdog first found the tree gone while it was with a person
+    /// and no exit was recorded: the start of [`crate::EXIT_REPORT_GRACE`].
+    pub(crate) gone_since: Option<std::time::Instant>,
 }
 
 impl TakenOver {
@@ -53,6 +59,8 @@ impl TakenOver {
             bytes_at_hand_back: None,
             screen_checked_at: None,
             secret_prompt_since: None,
+            exit: None,
+            gone_since: None,
         }
     }
 
