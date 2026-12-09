@@ -441,11 +441,12 @@ const HOST_HOME: &[&str] = &["--home-isolation", "host"];
 /// `keys:ah-leader`'s default, as a tmux key name: `C-^` sends 0x1E
 /// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
 const LEADER: &str = "C-^";
-/// The live recorder's leader caption, `<leader> then key` (LRK-AREQ5;
-/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14, shown in both views of
-/// the live recorder). tmux sets `TERM_PROGRAM` to `tmux`, so the caption
-/// names the plain form (LRK-AREQ2).
-const LEADER_CAPTION: &str = "Ctrl+6 then key";
+/// The live recorder's leader caption, the `{leader}` widget and the default
+/// template's text `then` (LRK-AREQ5; `specs/Session-Viewer-Status-Bar.md`
+/// SVSB-AREQ14 and SVSB-AREQ20, shown in both views of the live recorder).
+/// tmux sets `TERM_PROGRAM` to `tmux`, so the caption names the plain form
+/// (LRK-AREQ2).
+const LEADER_CAPTION: &str = "Ctrl+6 then";
 
 /// A stand-in agent: enables bracketed paste, puts its terminal in raw mode
 /// and appends every byte it reads, as two hex digits, to `$UXFIX_BYTES`.
