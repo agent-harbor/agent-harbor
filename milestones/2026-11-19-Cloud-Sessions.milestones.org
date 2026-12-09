@@ -431,12 +431,13 @@
    :complexity: large
    :END:
 
-   Serves CLD-AREQ18 and CLD-AREQ19. Executor: unassigned until CLD-M6 and CLD-M10/M11 land; until then the live onboarding drains a hand-made task list.
+   Serves CLD-AREQ18, CLD-AREQ19 and CLD-AREQ21. Executor: unassigned until CLD-M6 and CLD-M10/M11 land; until then the live onboarding drains a hand-made task list, and cloud-mgr runs a level-triggered check of its own (m1-mini =~/ah/cloud-ops/scripts/attention.sh=).
 
 *** Deliverables
     - [ ] =ah cloud queue add|list|remove= over one durable queue; tasks launched at most once unless re-queued.
     - [ ] =ah cloud run=: the supervisor (a LaunchAgent in the GUI session of the host that holds the profiles) refreshing logins, renewing preflights, launching from the queue, watching every account, following up limits, claiming under CLD-AREQ17 and landing per repository.
     - [ ] Each account's cloud environment carries the settings the fleet's repositories need, including the one that keeps attribution trailers out of commits.
+    - [ ] =ah cloud attention= (and =--json=): every unresolved item (sessions waiting or failed or silent, unlanded branches, unlaunched queued tasks with headroom, accounts not ready, resets near expiry) with its age and awaited action, repeated at every run until resolved (CLD-AREQ21).
 
 *** Verification
     - test_name: queued_task_launches_once
@@ -447,6 +448,9 @@
       status: pending
     - test_name: watch_all_accounts_rematerializes_each_pass
       description: one watch over every account survives token expiry by re-materializing each pass
+      status: pending
+    - test_name: attention_repeats_unresolved_items_until_resolved
+      description: an item stays in the attention list at every run until its condition clears, and a dropped notification does not hide it from the next run
       status: pending
     - test_name: live_soak_72h
       description: on m1-mini, 72 hours of launches across five-hour resets with at least one re-login and one claim and no silent stall (live)
