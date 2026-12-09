@@ -1031,6 +1031,20 @@ pub fn agent_message_tag(session_name: &str, host: Option<&str>) -> String {
     )
 }
 
+/// The tag opening an agent's message where no Agent Harbor server
+/// authenticated the sender: the sending client's claim, worded as one
+/// (ANC-AREQ7, option (ii)). `host` is `None` or blank when not reported.
+pub fn agent_message_claim_tag(session: &str, host: Option<&str>) -> String {
+    let host = host
+        .filter(|host| !host.trim().is_empty())
+        .map_or_else(|| "host not reported".to_string(), tag_identifier);
+    format!(
+        "[{AGENT_MESSAGE_TAG_OPENING} {} ({host}), as the sending client says; not typed by \
+         the operator]",
+        tag_identifier(session)
+    )
+}
+
 /// The words every agent message tag opens with, after its `[`.
 pub const AGENT_MESSAGE_TAG_OPENING: &str = "agent message from";
 

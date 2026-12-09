@@ -353,6 +353,7 @@ async fn test_cross_agent_message_delivers_to_task_peer() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("cross-agent deliver to peer");
@@ -413,6 +414,7 @@ async fn test_cross_agent_capability_resolves_executor() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("cross-agent capability resolve");
@@ -446,6 +448,7 @@ async fn test_cross_agent_capability_resolves_executor() {
         &requester,
         &display_headers("Implementation Agent"),
         miss,
+        None,
     )
     .await
     .expect("capability miss");
@@ -483,6 +486,7 @@ async fn test_capability_without_running_session_is_not_misdelivered() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("capability with no session");
@@ -560,6 +564,7 @@ async fn test_cross_agent_message_to_human_parks_and_resumes() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("cross-agent human await");
@@ -612,6 +617,7 @@ async fn test_cross_agent_under_granted_category_is_held() {
         &requester,
         &display_headers("Mallory"),
         request,
+        None,
     )
     .await
     .expect("under-granted send is held, not rejected");
@@ -647,6 +653,7 @@ async fn test_post_session_message_branches_on_shape() {
     let resp = post_session_message(
         Extension(TenantContext::default()),
         Extension(RequestPrincipal(None)),
+        None,
         State(state.clone()),
         Path(session_id.clone()),
         HeaderMap::new(),
@@ -672,6 +679,7 @@ async fn test_post_session_message_branches_on_shape() {
     let resp = post_session_message(
         Extension(TenantContext::default()),
         Extension(RequestPrincipal(None)),
+        None,
         State(state.clone()),
         Path(session_id.clone()),
         HeaderMap::new(),
@@ -734,6 +742,7 @@ ah_user_ids = ["acct-dana"]
         &requester,
         &forged_headers,
         req_a,
+        None,
     )
     .await
     .expect("forged header does not escalate");
@@ -766,6 +775,7 @@ ah_user_ids = ["acct-dana"]
         &requester,
         &HeaderMap::new(),
         req_b,
+        None,
     )
     .await
     .expect("resolver-granted send delivers");
@@ -803,6 +813,7 @@ async fn test_peer_agent_await_is_explicit_not_silently_dropped() {
         &requester,
         &display_headers("Implementation Agent"),
         request,
+        None,
     )
     .await
     .expect("peer await");

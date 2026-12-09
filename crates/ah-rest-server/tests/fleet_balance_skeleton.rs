@@ -454,12 +454,33 @@ async fn events_without_a_source_are_not_implemented() {
     assert_problem(&response, StatusCode::NOT_IMPLEMENTED, "not-computed");
 }
 
+/// The sample interval of [`events_send_state_changes_at_once_and_the_rest_once_per_interval`].
+/// Four seconds: long enough that a state change answered within half of it
+/// cannot be the throttle's trailing edge even on a loaded host (an event on
+/// loopback takes milliseconds), short enough to keep the test brief.
+const EVENT_INTERVAL: Duration = Duration::from_secs(4);
+
+/// `fixture`, declaring [`EVENT_INTERVAL`] and computed `seconds` after the
+/// fixture's own `at` (so a republished snapshot differs), with its JSON.
+fn fixture_at(name: &str, seconds: i64) -> (FleetBalanceSnapshot, Value) {
+    let (mut snapshot, _) = fixture(name);
+    snapshot.sample_interval_seconds =
+        u32::try_from(EVENT_INTERVAL.as_secs()).expect("the interval fits");
+    snapshot.at += chrono::Duration::seconds(seconds);
+    let value = serde_json::to_value(&snapshot).expect("serialize the fixture");
+    (snapshot, value)
+}
+
+/// The rate of `balance` events (Balance-Model.md, Interfaces): the current
+/// snapshot on connect; a state change at once, though the last event was
+/// just sent; an unchanged state republished within the interval not at
+/// once, but its newest snapshot when the interval ends.
 #[tokio::test]
-async fn events_send_the_current_snapshot_then_each_published_one() {
+async fn events_send_state_changes_at_once_and_the_rest_once_per_interval() {
     let mut log = TestLog::new("events");
     let (server, publisher) = TestServer::with_source().await;
     // The first carries both arrays: the balance event never does.
-    let (first, first_json) = fixture("backlog-binding.json");
+    let (first, first_json) = fixture_at("backlog-binding.json", 0);
     publisher.publish(ORG, with_breakdown(first));
 
     let mut stream = server.subscribe(&server.url(FLEET_EVENTS_PATH)).await;
@@ -470,11 +491,46 @@ async fn events_send_the_current_snapshot_then_each_published_one() {
         "the current snapshot, without the detail arrays"
     );
 
-    let (second, second_json) = fixture("compute-binding.json");
+    // A state change, right after the first event.
+    let (second, second_json) = fixture_at("compute-binding.json", 1);
+    let published = tokio::time::Instant::now();
     publisher.publish(ORG, second);
     let frame = next_frame(&mut stream, &mut log).await;
+    let sent = tokio::time::Instant::now();
     assert_eq!(frame.event, BALANCE_EVENT);
     assert_eq!(frame.data, second_json);
+    assert!(
+        sent - published < EVENT_INTERVAL / 2,
+        "a state change is sent at once, not held for the interval: {:?}",
+        sent - published
+    );
+
+    // The same state republished: held back, and only the newest is sent.
+    // The republishes are sampled within the interval by their own `at` too
+    // (at most 3 s after the last event's, of a 4 s interval): a snapshot
+    // sampled a whole interval later is the next periodic sample, which the
+    // stream sends at once (`handlers::fleet_balance::is_next_sample`).
+    let mut newest = Value::Null;
+    for n in 2..=4 {
+        let (again, again_json) = fixture_at("compute-binding.json", n);
+        publisher.publish(ORG, again);
+        newest = again_json;
+    }
+    let quiet = tokio::time::timeout_at(sent + EVENT_INTERVAL / 2, stream.recv()).await;
+    assert!(
+        quiet.is_err(),
+        "an unchanged state was sent within the interval: {quiet:?}"
+    );
+    let frame = next_frame(&mut stream, &mut log).await;
+    assert_eq!(frame.event, BALANCE_EVENT);
+    assert_eq!(
+        frame.data, newest,
+        "the trailing event carries the newest snapshot"
+    );
+    assert!(
+        tokio::time::timeout(EVENT_INTERVAL * 2, stream.recv()).await.is_err(),
+        "the republished snapshots are sent once, not once each"
+    );
 }
 
 #[tokio::test]

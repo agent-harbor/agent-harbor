@@ -2589,6 +2589,50 @@ pub async fn deliver_to_session_as(
     .map(|(outcome, _newly_finalized)| outcome)
 }
 
+/// [`deliver_to_session_as`] for a message whose sender the server
+/// authenticated as a session by its own capability token (ANC-AREQ7): it is
+/// attributed to that session, and the operation's identity records the
+/// sender (`fromSession`), which the channel route reads to carry the words
+/// inline (`crate::inbound_messages::channel_sender`).
+pub async fn deliver_to_session_from_session(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    session_id: &str,
+    liveness_status: SessionStatus,
+    message: &str,
+    sender: &crate::session_sender::SenderIdentity,
+) -> ServerResult<SessionDeliveryOutcome> {
+    let from = sender.participant();
+    let deliverer = SessionDeliverer::System;
+    let completion = SessionDeliveryCompletion::Direct;
+    let key =
+        session_delivery_idempotency_key(message, deliverer, Some(&from), &completion, "user")?;
+    let mut identity: serde_json::Value = serde_json::from_str(&key)
+        .map_err(|error| ServerError::Internal(format!("read delivery identity: {error}")))?;
+    identity["fromSession"] = sender.recorded();
+    let key = serde_json::to_string(&identity)
+        .map_err(|error| ServerError::Internal(format!("serialize delivery identity: {error}")))?;
+    deliver_to_session_as_inner(
+        session_store,
+        controller,
+        DurableDeliveryRequest {
+            lifecycle: None,
+            session_id,
+            liveness_status,
+            message,
+            deliverer,
+            from: Some(from),
+            context_events: Vec::new(),
+            completion,
+            operation_id_override: None,
+            idempotency_key_override: Some(key),
+            history_actor: "user",
+        },
+    )
+    .await
+    .map(|(outcome, _newly_finalized)| outcome)
+}
+
 /// REST prompt variant with a caller-visible idempotency key. The key is
 /// reserved before transport and lets the HTTP surface report the exact
 /// durable state, including an ambiguous outcome that requires reconciliation.

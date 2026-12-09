@@ -2922,17 +2922,34 @@ fn legacy_internal_session_from_events_with_workspace(
 }
 
 fn reconcile_internal_session_with_events(
-    mut internal: InternalSession,
+    internal: InternalSession,
     events: Vec<SessionEvent>,
     agent_config_authority: AgentConfigAuthority,
 ) -> InternalSession {
     if events.is_empty() {
+        return reconcile_internal_session_with_summary(internal, None, agent_config_authority);
+    }
+    let summary = legacy_session_summary_from_events(&events);
+    let mut internal =
+        reconcile_internal_session_with_summary(internal, Some(&summary), agent_config_authority);
+    internal.events = events;
+    internal
+}
+
+/// Reconcile a stored session with what its history says, given as the
+/// history's summary: from its events ([`reconcile_internal_session_with_events`])
+/// or from its recording's folded summary
+/// ([`require_tenant_session_without_history`]); `None` when it has none.
+fn reconcile_internal_session_with_summary(
+    mut internal: InternalSession,
+    summary: Option<&LegacySessionEventSummary>,
+    agent_config_authority: AgentConfigAuthority,
+) -> InternalSession {
+    let Some(summary) = summary else {
         reconcile_session_with_live_recorder_process(&mut internal.session, false);
         return internal;
-    }
-
-    let summary = legacy_session_summary_from_events(&events);
-    reconcile_session_with_event_summary(&mut internal.session, &summary, agent_config_authority);
+    };
+    reconcile_session_with_event_summary(&mut internal.session, summary, agent_config_authority);
     reconcile_session_with_live_recorder_process(
         &mut internal.session,
         summary.recorder_ended_its_execution(),
@@ -2943,8 +2960,48 @@ fn reconcile_internal_session_with_events(
     if let Some(at) = summary.latest_activity_at() {
         internal.touch_at_least(at);
     }
-    internal.events = events;
     internal
+}
+
+/// [`require_tenant_session`] for a view that shows the session but not its
+/// history ([`SessionDetail::Registration`]): the stored session reconciled
+/// with its recording's folded summary (`recording_summaries`), as the
+/// session list reconciles its rows, never with its decoded history.
+///
+/// A registration view is what a daemon sends a server for every session it
+/// owes it, on every upload pass and after every reconnect. Reading the
+/// whole history there decoded a 6 GB recording into memory on each
+/// reconnect, until the memory guard stopped the daemon (gpu-server-002 and
+/// arch, 2026-12-09; `specs/Auto-Daemonization.md` § AHR streaming upstream).
+/// A session whose recording has no summary yet is shown as stored. A session
+/// with no stored row (a recording-only or legacy session) is looked up as
+/// [`require_tenant_session`] does.
+async fn require_tenant_session_without_history(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<InternalSession> {
+    let Some(session) = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+    else {
+        return require_tenant_session(state, tenant_ctx, session_id).await;
+    };
+    let summary = crate::recording_summaries::listed_summaries(state, &[session_id.to_string()])
+        .await
+        .remove(session_id);
+    let agent_config_authority =
+        persisted_agent_config_authority(state, tenant_ctx, session_id).await?;
+    Ok(reconcile_internal_session_with_summary(
+        session,
+        summary.as_ref(),
+        agent_config_authority,
+    ))
 }
 
 /// Whether `prompt` is a placeholder rather than the task's words: empty, the
@@ -6526,8 +6583,13 @@ pub async fn session_view(
     let state = state.clone();
     let tenant_ctx = tenant_ctx.clone();
     let session_id = session_id.to_string();
-    let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
-    {
+    let found = match detail {
+        SessionDetail::Registration => {
+            require_tenant_session_without_history(&state, &tenant_ctx, &session_id).await
+        }
+        _ => require_tenant_session(&state, &tenant_ctx, &session_id).await,
+    };
+    let mut internal_session = match found {
         Ok(session) => session,
         // Self-Hosted-Fleet M15: a session of one of the daemon's connected
         // servers, as that server reports it, with its origin.
@@ -12060,6 +12122,11 @@ pub async fn prompt_session(
                 let Some((upstream, entry)) = fleet_session_of(&state, &session_id) else {
                     return Err(ServerError::SessionNotFound(missing));
                 };
+                let payload =
+                    match relayed_from_session(&state, sender.as_ref(), &session_id, payload) {
+                        Ok(payload) => payload,
+                        Err(refused) => return Ok(*refused),
+                    };
                 let answer =
                     upstream.prompt_session(&entry.server, &entry.session_id, &payload).await?;
                 return Ok(Json(answer).into_response());
@@ -12069,6 +12136,10 @@ pub async fn prompt_session(
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
+        let payload = match relayed_from_session(&state, sender.as_ref(), &session_id, payload) {
+            Ok(payload) => payload,
+            Err(refused) => return Ok(*refused),
+        };
         return Ok(relay_direct_session_prompt(
             &state,
             &tenant_ctx,
@@ -12079,14 +12150,8 @@ pub async fn prompt_session(
         .await);
     }
     if let Some(sender) = &sender {
-        if let Err(wait) = crate::session_sender::admit(
-            &sender.session_id,
-            &session_id,
-            state.config.rate_limit.session_messages_per_minute,
-            state.config.rate_limit.session_messages_per_target_per_minute,
-            std::time::Instant::now(),
-        ) {
-            return Ok(session_message_bound_reached(wait));
+        if let Err(refused) = admit_session_message(&state, sender, &session_id) {
+            return Ok(*refused);
         }
     }
     let participant = sender.as_ref().map(|sender| sender.participant()).or(participant);
@@ -12136,6 +12201,48 @@ async fn session_sender_of(
             )
         })?;
     Ok(crate::session_sender::SenderIdentity::of(&sender.session))
+}
+
+/// Take a message from `sender` to `target` within both bounds, or the `429`
+/// that refuses it. A taken message counts whether or not its delivery then
+/// succeeds, and a retry counts again (`specs/REST-Service/API.md`).
+fn admit_session_message(
+    state: &AppState,
+    sender: &crate::session_sender::SenderIdentity,
+    target: &str,
+) -> Result<(), Box<Response>> {
+    crate::session_sender::admit(
+        &sender.session_id,
+        target,
+        state.config.rate_limit.session_messages_per_minute,
+        state.config.rate_limit.session_messages_per_target_per_minute,
+        std::time::Instant::now(),
+    )
+    .map_err(|wait| Box::new(session_message_bound_reached(wait)))
+}
+
+/// `payload` as relayed to the server that holds `target` (a fleet session
+/// or a direct session's origin device). That server cannot authenticate
+/// `sender`, whose token is this daemon's, so a session's message is bounded
+/// here and opens with the client claim tag naming it from this daemon's
+/// record (ANC-AREQ7): otherwise it would arrive as an untagged operator
+/// turn. A person's prompt passes unchanged.
+fn relayed_from_session(
+    state: &AppState,
+    sender: Option<&crate::session_sender::SenderIdentity>,
+    target: &str,
+    mut payload: SessionPromptRequest,
+) -> Result<SessionPromptRequest, Box<Response>> {
+    let Some(sender) = sender else {
+        return Ok(payload);
+    };
+    admit_session_message(state, sender, target)?;
+    payload.prompt = format!(
+        "{}\n{}",
+        ah_rest_api_contract::agent_message_claim_tag(&sender.name, sender.host.as_deref()),
+        payload.prompt
+    );
+    Ok(payload)
 }
 
 /// `429` for a session message past its sender's or its target's bound, with
