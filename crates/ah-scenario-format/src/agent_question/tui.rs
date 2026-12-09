@@ -86,6 +86,30 @@ pub struct PromptContext {
     /// Which question of a questionnaire asked one at a time this is, as the
     /// agent shows it (`step`).
     pub step: Option<PromptStep>,
+    /// What the prompt is (`promptKind`), when the screen says more than
+    /// `gate` does: a plan approval, a sign-in, another dialog. `None` leaves
+    /// it to `gate`: a permission when set, else a question.
+    pub prompt_kind: Option<PromptKind>,
+}
+
+/// What a prompt is, as `specs/REST-Service/API.md` § "The held prompt"
+/// names it (`promptKind`). A question or a permission dialog needs no kind of
+/// its own: [`RecognizedQuestion::gate`] tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    /// A question the agent chose to ask (`question`).
+    Question,
+    /// A tool-approval dialog (`permission`).
+    Permission,
+    /// A safety prompt (`safety`).
+    Safety,
+    /// The agent asks to have its plan approved before it acts on it
+    /// (`plan_approval`).
+    PlanApproval,
+    /// The agent asks how to sign in (`login`).
+    Login,
+    /// Any other dialog (`dialog`), such as a folder-trust check.
+    Dialog,
 }
 
 /// A question's place in a questionnaire the agent asks one question at a
@@ -853,6 +877,7 @@ fn codex_approval_context(
         detail: (!paragraphs.is_empty()).then(|| paragraphs.join("\n")),
         command: None,
         step: None,
+        prompt_kind: None,
     }
 }
 
@@ -2322,6 +2347,7 @@ fn amp_context(rows: &[&str]) -> PromptContext {
         command,
         detail: joined_rows(body[end..].iter().copied()),
         step: None,
+        prompt_kind: None,
     }
 }
 
@@ -2426,6 +2452,7 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
         ),
         command: None,
         step: None,
+        prompt_kind: None,
     };
 
     Some(RecognizedQuestion {
@@ -2989,6 +3016,7 @@ fn claude_permission_context(logical: &[(usize, String)], question_index: usize)
         detail,
         command,
         step: None,
+        prompt_kind: None,
     }
 }
 
