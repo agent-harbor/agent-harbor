@@ -18,6 +18,7 @@ pub mod breakage_reports;
 pub mod capabilities;
 pub mod changes;
 pub mod chat_history;
+pub mod chat_history_import;
 mod chat_install_access;
 pub mod chat_install_placement;
 pub mod chat_onboarding;

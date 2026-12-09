@@ -497,6 +497,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         // handler.
         return Some(&[]);
     }
+    // The chat-history ingestion route (HSS6) writes the owner's history and
+    // serves no source: it is not a data endpoint, and its own credential
+    // rule ([`authorize_chat_history_import`]) admits no session token.
+    if is_chat_history_import_route(path) {
+        return None;
+    }
     let read = matches!(*method, Method::GET | Method::HEAD);
     if read && is_session_search_route(path) {
         return Some(SESSION_HISTORY_SOURCES);
@@ -1502,6 +1508,9 @@ pub async fn data_endpoint_auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    if is_chat_history_import_route(&path) {
+        return authorize_chat_history_import(&state, req, next).await;
+    }
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
     }
@@ -1639,6 +1648,92 @@ pub async fn data_endpoint_auth_middleware(
             response
         }
     }
+}
+
+/// Whether `path` is the hub's chat-history ingestion route
+/// (`/api/v1/chat-history/import`, HSS6), whatever the method: every method
+/// of it goes through [`authorize_chat_history_import`].
+pub fn is_chat_history_import_route(path: &str) -> bool {
+    path == crate::handlers::chat_history_import::CHAT_HISTORY_IMPORT_PATH
+}
+
+/// The deployment and credential checks of the chat-history ingestion route,
+/// in the spec's order (`specs/Hub-Synced-Session-Search.md` § "The
+/// ingestion route", "The credential", "Order of checks" steps 1 and 2):
+///
+/// 1. a multi-tenant server answers `501 not-served` before it reads the
+///    body or the credential;
+/// 2. the route admits the credential `ah session import --upload`
+///    presents: the owner's REST credential (`ApiKey` or `Bearer`), which the
+///    tenant middleware then validates, only when REST authentication is
+///    configured (otherwise it would prove nothing, as on the data
+///    endpoints); or an enrollment token (`AhRecordingToken`), which the
+///    tenant middleware admits here only with the `chat_history_import`
+///    scope. A session capability token is refused `403`, whatever it may
+///    read: an agent session must not write into the owner's chat history.
+///    A UI credential and an SDK token are refused `403` too: the route
+///    admits no other credential. No credential, or a scheme the server does
+///    not know, is `401`.
+///
+/// The request limit (step 2's other half) is the route's own layer, and the
+/// size and the bundle (step 3) are the handler's
+/// (`crate::handlers::chat_history_import`).
+async fn authorize_chat_history_import(state: &AppState, mut req: Request, next: Next) -> Response {
+    use crate::handlers::chat_history_import::ImportRefusal;
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return ImportRefusal::not_served().into_response();
+    }
+    let refusal = match presented_credential(req.headers()) {
+        Presented::RestCredential => {
+            if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth() {
+                req.extensions_mut().insert(DataPrincipal::RestCredential);
+                return next.run(req).await;
+            }
+            ServerError::DataAuthRequired(
+                "this hub has no REST authentication configured, so an ApiKey or Bearer \
+                 credential cannot be verified; use the enrollment's token"
+                    .to_string(),
+            )
+        }
+        Presented::UnknownScheme
+            if req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("AhRecordingToken ")) =>
+        {
+            // The tenant middleware validates the token and its scope.
+            return next.run(req).await;
+        }
+        Presented::SessionToken(_) => ServerError::Forbidden(
+            "a session capability token cannot write the owner's chat history; the hub's \
+             chat-history import admits the owner's credential or an enrollment token with \
+             the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::UiToken(_) | Presented::SdkToken(_) => ServerError::Forbidden(
+            "the hub's chat-history import admits the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::None if ui_session_cookie(req.headers()).is_some() => ServerError::Forbidden(
+            "the hub's chat-history import admits the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::None | Presented::UnknownScheme => ServerError::DataAuthRequired(
+            "the hub's chat-history import needs the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "chat_history_import_auth_failure",
+        reason = %refusal,
+        "refused a chat-history import request"
+    );
+    refusal.into_response()
 }
 
 /// Admit a request to the account limits ingest route
