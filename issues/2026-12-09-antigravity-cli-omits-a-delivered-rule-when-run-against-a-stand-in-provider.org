@@ -1,0 +1,57 @@
+#+TITLE: Antigravity CLI omits a delivered rule when run against a stand-in provider
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: arch (x86-64 Linux), agent-harbor =agents= at =b7d1acbfa4d2= plus the SAC-M8 stand-in matrix changes, Antigravity CLI 1.5.18 and 1.5.5
+  :area: =crates/ah-agents= (Antigravity rule delivery, the launch report's =agent-config.rules.*= line); =crates/ah-cli/tests/agent_config_sac_m8.rs= (the Antigravity row)
+  :END:
+
+* Observed
+
+  The SAC-M8 matrix launches each agent through =ah <agent>= under
+  transparent request capture, routed to the =llm-api-proxy test-server=
+  stand-in with dummy credentials (operator decision of 2026-12-09). Antigravity
+  CLI 1.5.18 starts there on a synthetic Google sign-in: the stand-in answers
+  its token, user-info, =loadCodeAssist=, =fetchAvailableModels= and
+  =listExperiments= calls, and the agent sends model requests. The launch
+  report lists =agent-config.rules.house-style= delivered (written to
+  =~/.gemini/config/rules/house-style.md= in the session's home, with
+  =trigger: always_on=), but none of the captured model requests carries the
+  rule's marker =SACM8RULE4K=. Antigravity CLI 1.5.5 against the stand-in
+  leaves it out the same way (=.result/sac-m8-standin/agy-1.5.5-probe.log=).
+  On 2026-12-08, 1.5.5 under a Google sign-in to Google's own servers sent
+  the same rule to the model.
+
+  The command, subagent, hook and deny lines are reported unsupported and
+  are absent, as reported.
+
+* Expected
+
+  =specs/Shared-Agent-Configuration/README.md= SAC-AREQ3: a value the launch
+  report lists as delivered is in effect in the agent. A rule reported
+  delivered to Antigravity CLI
+  (=specs/Shared-Agent-Configuration/Instructions-and-Rules.md=, the
+  Antigravity row: =config/rules/<name>.md= in the session's =~/.gemini/=,
+  with =trigger:=) reaches the model. Where it cannot, the report must say
+  so (=unsupported= or =partial= with the reason), per
+  =specs/Shared-Agent-Configuration/README.md= § "Capability facets and the
+  launch report".
+
+* Notes
+
+  - The cause is not established. The difference between the passing run of
+    2026-12-08 and these runs is the provider (Google's servers versus the
+    stand-in) and, for 1.5.18, the version. Something one of the stand-in's
+    answers lacks (an experiment flag, a server-side setting the sign-in
+    carries) may decide whether the CLI loads its rules; that is a guess,
+    not a measurement.
+  - Until this is resolved the SAC-M8 matrix reports the Antigravity row as
+    BLOCKED with this observation (=AGY_BLOCKED= in
+    =crates/ah-cli/tests/agent_config_sac_m8.rs=) and does not run it, so
+    the row's rule check is neither passed nor hidden.
+  - Resolving it means either making the stand-in answer what Antigravity
+    CLI needs to load rules (and then running the row), or, if the CLI loads
+    rules only on a condition Agent Harbor cannot control, reporting the
+    rule accordingly.

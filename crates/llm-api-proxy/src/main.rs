@@ -1574,6 +1574,13 @@ enum Commands {
         #[arg(long = "scenario-vars", value_name = "FILE")]
         scenario_vars: Option<PathBuf>,
 
+        /// A model id the server's model catalog (`GET /models`) lists after
+        /// its default model, so a client that only runs a model its
+        /// catalog offers can be given that model (Scenario-Format.md
+        /// "Model catalog"). Repeatable.
+        #[arg(long = "catalog-model", value_name = "ID", action = clap::ArgAction::Append)]
+        catalog_models: Vec<String>,
+
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
         /// and broadcasts them to connected clients (e.g., the recorder).
@@ -1991,6 +1998,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             minimize_logs,
             scenario_defines,
             scenario_vars,
+            catalog_models,
             notification_socket,
         } => {
             run_test_server(
@@ -2008,6 +2016,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 minimize_logs,
                 scenario_defines,
                 scenario_vars,
+                catalog_models,
                 notification_socket,
             )
             .await?;
@@ -6232,6 +6241,7 @@ async fn run_test_server(
     minimize_logs: bool,
     scenario_defines: Vec<String>,
     scenario_vars: Option<PathBuf>,
+    catalog_models: Vec<String>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6278,6 +6288,7 @@ async fn run_test_server(
     config.scenario.strict_tools_validation = strict_tools_validation;
     config.scenario.minimize_logs = minimize_logs;
     config.scenario.backend_style = backend_style;
+    config.scenario.catalog_models = catalog_models;
     if !scenario_defines.is_empty() {
         config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
@@ -6331,6 +6342,7 @@ async fn run_test_server(
     let proxy_for_chat_compat = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_minimax_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let proxy_for_models_root = proxy.clone();
@@ -6341,6 +6353,7 @@ async fn run_test_server(
     let event_tx_chat_compat = notification_event_tx.clone();
     let event_tx_chat_root = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
+    let event_tx_minimax_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
     let app = add_cursor_routes(
@@ -6413,6 +6426,25 @@ async fn run_test_server(
                         headers,
                         body,
                         event_tx_messages.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            // MiniMax's Anthropic-compatible API mounts the Messages route
+            // under `/anthropic` (base URL `https://api.minimax.io/anthropic`),
+            // so MiniMax Code on a Token Plan key, connect-redirected to this
+            // server, posts `/anthropic/v1/messages`; the capture classifies
+            // that path as inference on the MiniMax hosts
+            // (`mitm::is_known_llm_inference_endpoint`).
+            .route(
+                "/anthropic/v1/messages",
+                post(move |headers: HeaderMap, body| {
+                    handle_anthropic_messages(
+                        proxy_for_minimax_messages.clone(),
+                        headers,
+                        body,
+                        event_tx_minimax_messages.clone(),
                         false,
                         None,
                     )
