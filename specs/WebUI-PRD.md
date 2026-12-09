@@ -3686,13 +3686,18 @@ rings that are still ringing, and never shows a ring that has ended.
 Within one browser, the tabs agree over a `BroadcastChannel`
 ([MDN](https://developer.mozilla.org/docs/Web/API/Broadcast_Channel_API)) that
 exactly one of them, the one focused last, plays the ring tone and shows the
-system notification (WCALL-AREQ3). The product never shows how many tabs are
+system notification (WCALL-AREQ3). ✓ When that tab closes or stops answering
+the others, another takes over within 15 seconds. The product never shows how many tabs are
 open: the labs page's "open in N tabs" notice is not carried over.
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4)._
 
 ### WCALL-AREQ3: The microphone is asked on Answer; notifications from the settings `[status:proposed]`
 
 - **The microphone** is asked for (`getUserMedia`) on the first Answer or
   Accept, from that click or key, and never when a page loads.
+  ✓ It is asked for as the call uses it (with echo cancellation), and the call
+  captures from that same microphone, so the browser opens it once per call.
+  _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4)._
   - If it is refused or there is none, the call is not answered. The toast
     reads "The microphone is blocked", keeps **Later** and **Text me
     instead**, and links to how to allow it in this browser.
@@ -3880,7 +3885,10 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
     sends the call to the one chosen.
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7).
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ☐ The hub tells it
+    on the ring stream, which each page subscribes to as its surface; a page that is not
+    open on that surface then misses it, and **Show on…** can be chosen again.
+    _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
   browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
   browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and
