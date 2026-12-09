@@ -2994,7 +2994,7 @@ impl CollectionCapturePlan {
     }
 }
 
-/// Add the session's first-response `ah agent monitor` bootstrap (Agent
+/// Add the session's first-response `ah agent notifications` bootstrap (Agent
 /// Notification Channel M9) to a transparent-capture wrapper command line
 /// built by [`wrap_command_with_transparent_request_capture_backend`]: the
 /// spec as `--monitor-bootstrap <json>`, and the session it names as

@@ -373,8 +373,8 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Workspace Index**
 
-- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent monitor` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
-- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent monitor`.
+- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent notifications` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
+- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent notifications`.
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
 
 **Manager Journal**

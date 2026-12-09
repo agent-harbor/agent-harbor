@@ -1,7 +1,7 @@
 ---
 title: Federated Session Search and Native Session Ingestion
 status: Draft
-last_updated: 2026-10-27
+last_updated: 2026-12-08
 ---
 
 # Federated Session Search and Native Session Ingestion
@@ -387,6 +387,9 @@ pub enum SessionSearchHit {
         /// The pull requests the session is linked to.
         #[serde(default)]
         pull_requests: Vec<String>,
+        /// `native` or `imported`, from the entry's `coding_source`
+        /// (a hub's hits; absent from a hit that no hub served).
+        source: Option<HitSource>,
     },
     /// Discovered 3rd-party agent session running outside Agent Harbor
     AgentNative {
@@ -408,7 +411,33 @@ pub enum SessionSearchHit {
         has_filesystem_snapshots: bool, // false
         resumable: bool,               // the agent resumes in place (§7.1); false for a read-only source
         forkable: bool,                // true: a fork converts the session (§7.2)
+        source: Option<HitSource>,     // `imported` when a hub serves it; absent otherwise
     },
+    /// A chat of the caller's chat history, served by a hub
+    /// (Hub-Synced-Session-Search.md, "The `source:` key on the hub")
+    Chat {
+        session_id: String,           // `<provider>:<account_key>:<id>`
+        provider: String,             // "chatgpt", "claude", "gemini", "grok"
+        account: Option<String>,      // the account's label (its email), if any
+        title: String,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+        matched_snippet: String,
+        score: f32,                   // orders hits of this source only
+        tier: MatchTier,              // always `authored`: a chat's text is all authored
+        phrase: bool,
+        source: HitSource,            // `chat` (origin `human`) or `browser` (origin `agent_ask`)
+    },
+}
+
+/// Where a hit's item comes from: the values of the `source:` key.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitSource {
+    Native,   // a coding session recorded by Agent Harbor
+    Imported, // a coding session converted from a native store, or found in place
+    Chat,     // a human chat: backfilled, imported or synced
+    Browser,  // a chat Agent Harbor's browser automation created
 }
 ```
 
@@ -420,7 +449,9 @@ An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) i
 - A live session the server ran itself has `origin_node: "local"`. `task_id` is `null` in the server's hits (FSA5). The server leaves `origin_server` `null`; the client that queried it names it.
 - Absent optional fields keep the type compatible with hits produced before import existed. A hit has no `imported` flag since FSA10; a hit of an earlier server carries `imported`, which a client ignores. A client tells a hit with provenance by its `native_session_id`.
 
-**Ordering across sources.** Hits come from rankers that do not share a scale: the server's index (Fleet-Session-Archive.md §4, "Ranking"), the local history index and each native scanner. A hit's `score` therefore orders hits of the source that produced it and is never compared with another source's. Every source classifies its best match into the tiers of Fleet-Session-Archive.md §4 (`created`, `authored`, `observed`, `scattered`) and says whether the whole query matched as a phrase; a native scanner classifies by the record it matched in, as that section does for turns. A merged list, in the client or a server that merges, orders by tier, then a phrase before words, then the most recently updated session, so the order does not depend on which sources answered first or how each scales its score.
+A **chat** hit (`session_kind: "chat"`) is served by a hub that searches the caller's chats beside its session index ([Hub-Synced-Session-Search.md → "The `source:` key on the hub"](Hub-Synced-Session-Search.md#the-source-key-on-the-hub)). It is one of the caller's own chats, read through the chat-session store; `account` is the account's label, never its key. A hub sets `source` on every hit it serves, of every kind, and a `source:` filter selects among them; a hit that no hub served (a local scanner's) has none.
+
+**Ordering across sources.** Hits come from rankers that do not share a scale: the server's index (Fleet-Session-Archive.md §4, "Ranking"), the server's chat-session store, the local history index and each native scanner. A hit's `score` therefore orders hits of the source that produced it and is never compared with another source's. Every source classifies its best match into the tiers of Fleet-Session-Archive.md §4 (`created`, `authored`, `observed`, `scattered`) and says whether the whole query matched as a phrase; a native scanner classifies by the record it matched in, as that section does for turns. A merged list, in the client or a server that merges, orders by tier, then a phrase before words, then the most recently updated session, so the order does not depend on which sources answered first or how each scales its score. Chat hits follow the same rule among coding-session hits: a hub merges the two by tier, then phrase, then recency, and a chat hit's tier is `authored`.
 
 An `agent_native` hit and an imported `agent_harbor` hit for the same session, that is the same `origin_node`, agent and native session id (the `agent_native` hit's `session_id`), are one result. The merged result is the imported hit, which the server can show and resume even when the origin machine is offline.
 
@@ -470,7 +501,27 @@ An imported session, served from the server's index:
   "native_session_id": "5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f",
   "native_file_path": "/home/dev/.claude/projects/-home-dev-work-infra/5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f.jsonl",
   "node_hostname": "build-03",
-  "working_directory": "/home/dev/work/infra"
+  "working_directory": "/home/dev/work/infra",
+  "source": "imported"
+}
+```
+
+A chat, served by a hub:
+
+```json
+{
+  "session_kind": "chat",
+  "session_id": "chatgpt:id:user-0123456789abcdefABCDEF01:6751c2e0-8f3a-800c-9e21-4b7d0c2a1f55",
+  "provider": "chatgpt",
+  "account": "developer@example.org",
+  "title": "Retry policy for flaky migrations",
+  "created_at": "2026-12-01T10:02:11Z",
+  "updated_at": "2026-12-01T10:20:45Z",
+  "matched_snippet": "...back off exponentially and cap the database migration retry at...",
+  "score": 7.4,
+  "tier": "authored",
+  "phrase": true,
+  "source": "browser"
 }
 ```
 

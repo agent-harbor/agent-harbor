@@ -995,8 +995,10 @@ mod tests {
             Ok(SessionPromptResponse {
                 session_id: session_id.to_string(),
                 accepted: true,
+                relayed: false,
                 operation_id: request.operation_id.clone(),
                 delivery_state: Some("delivered".to_string()),
+                prompt_status: None,
                 stop_reason: None,
                 stop_detail: None,
                 limit_chars: None,

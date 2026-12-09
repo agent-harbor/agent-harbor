@@ -485,6 +485,7 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         // Recorded once, from the first registration (FES-AREQ10): the
         // re-registrations `update_registered` applies never write it.
         origin_front_end: registration.origin_front_end.clone().unwrap_or_default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -675,6 +676,12 @@ pub async fn register_direct_session(
         Some(update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?)
     };
     publish_lifecycle(&state, &tenant_ctx, &session_id, previous).await;
+    // The first registration claims the session's handle, which may take a
+    // bound one over (`--replace`): each responsibility's standing digest
+    // entry follows its holder (Agent-Notification-Channel.md ANC-AREQ3).
+    if created && registration.name.is_some() {
+        crate::responsibility_feed::restate_every_bound(&state, &org_id);
+    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -825,6 +832,26 @@ async fn update_registered(
         .update_runtime_config(session_id, &runtime_config(registration))
         .await
         .map_err(internal)?;
+    // The start is the first registration's, never rewritten, except an
+    // epoch start, which is none: a daemon registered it when an event
+    // without a time of its own read as 1970-01-01. The first registration
+    // that knows the start replaces it.
+    if let Some(started_at) = registration
+        .started_at
+        .filter(|at| *at != chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+    {
+        let replaced = store
+            .replace_epoch_started_at(session_id, &started_at.to_rfc3339())
+            .await
+            .map_err(internal)?;
+        // Outside the journal, as the row write is: the roster's copy is
+        // told here, or the active list keeps the epoch.
+        if replaced {
+            if let Some(topics) = state.session_store.active_sessions() {
+                crate::roster::started_at_changed(&topics, session_id, started_at);
+            }
+        }
+    }
     store
         .update_status(session_id, &status, ended_at.as_deref())
         .await
@@ -996,6 +1023,10 @@ pub async fn daemon_channel_stream(
     // made meanwhile is sent at least once.
     crate::session_deletion::tell_the_origin_what_it_missed(&state, &org_id, &origin, generation)
         .await;
+    // And the standing entry of every responsibility whose holder it
+    // registered here: a digest published or acknowledged while it was away
+    // (Agent-Notification-Channel.md ANC-AREQ3).
+    crate::responsibility_feed::tell_the_holders_on(&state, &org_id, &origin);
     info!(
         component = "daemon-channel",
         event = "daemon_channel_opened",
@@ -1080,6 +1111,54 @@ pub async fn daemon_channel_answer(
         return Err(StatusCode::NOT_FOUND.into_response());
     }
     Ok(StatusCode::OK.into_response())
+}
+
+/// `POST /api/v1/daemon-channel/prompt-status`: a session's origin reports
+/// that a prompt this server relayed to it got further into the agent since
+/// it answered (`specs/REST-Service/API.md` § Send Prompt to Existing
+/// Session, "A direct session"). Accepted only from the machine that
+/// registered the session, for a direct session; republished on the
+/// session's event stream as a `prompt_delivery`.
+pub async fn daemon_channel_prompt_status(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(push): Json<ah_rest_api_contract::PromptStatusPush>,
+) -> Result<Response, Response> {
+    single_user_only(&state)?;
+    origin_header(&headers)?;
+    if !matches!(push.prompt_status.as_str(), "delivered" | "processed") {
+        return Err(ServerError::BadRequest(format!(
+            "promptStatus must be delivered or processed, not {:?}",
+            push.prompt_status
+        ))
+        .into_response());
+    }
+    if push.operation_id.is_empty()
+        || push.operation_id.len() > 256
+        || push.operation_id.chars().any(char::is_control)
+    {
+        return Err(ServerError::BadRequest("malformed operationId".to_string()).into_response());
+    }
+    let row = direct_session(&state, &tenant_ctx, &push.session_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let Some(row) = row else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    require_named_origin(
+        Some(row.origin_device_id.as_str()),
+        &push.session_id,
+        &headers,
+    )
+    .map_err(|refusal| *refusal)?;
+    state.daemon_channels.publish_prompt_status(
+        tenant_ctx.org_id().as_str(),
+        &push.session_id,
+        &push.operation_id,
+        &push.prompt_status,
+    );
+    Ok(Json(json!({})).into_response())
 }
 
 /// The `503 origin_unreachable` (or no-answer) refusal of a request for a

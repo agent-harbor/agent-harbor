@@ -77,14 +77,50 @@ enum Control {
 
 /// A verdict's review state (API.md, `GET /voice/calls/{callId}/verdicts`;
 /// `specs/WebUI-PRD.md` WCALL-AREQ5). `failed` is a verdict the engine could
-/// not write: there is nothing to confirm.
+/// not write: there is nothing to confirm. `delegated` is a decision the user
+/// delegated, recorded as made: nothing to confirm either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictState {
     ToConfirm,
     Confirmed,
     Discarded,
+    Delegated,
     Failed,
+}
+
+/// The assistant's confidence that it understood the user, from the
+/// verdict's own Confidence section: its level and the turns it cites
+/// (`specs/Voice-Channel.md` § The Prepared Call, "How it ends").
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerdictConfidence {
+    /// `high`, `medium` or `low`.
+    pub level: String,
+    /// The turns it cites, ascending, each once.
+    pub turns: Vec<u64>,
+}
+
+impl VerdictConfidence {
+    /// The engine's `confidence` (`{level, turns}`), or `None` when it names
+    /// no level the spec knows.
+    fn from_frame(value: Option<&Value>) -> Option<Self> {
+        let value = value?;
+        let level = value.get("level").and_then(Value::as_str)?;
+        if !matches!(level, "high" | "medium" | "low") {
+            return None;
+        }
+        let mut turns: Vec<u64> = value
+            .get("turns")
+            .and_then(Value::as_array)
+            .map(|turns| turns.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        turns.sort_unstable();
+        turns.dedup();
+        Some(Self {
+            level: level.to_string(),
+            turns,
+        })
+    }
 }
 
 /// One of a call's verdicts, as the hub keeps it: one for a call, one per
@@ -98,10 +134,17 @@ pub struct CallVerdict {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The assistant's confidence, when the verdict names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<VerdictConfidence>,
     /// The engine's own number for it (`null` for a call's one verdict), which
     /// its `verdict_answer` must carry.
     #[serde(skip)]
     engine_n: Value,
+    /// When the engine wrote it: when its inbox item entered
+    /// (`call_verdict`, `crate::inbox`).
+    #[serde(skip)]
+    pub written_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// What the user does with a verdict.
@@ -135,6 +178,10 @@ pub struct EngineCall {
     log: Mutex<Vec<CallFrame>>,
     events: broadcast::Sender<CallFrame>,
     verdicts: Mutex<Vec<CallVerdict>>,
+    /// The inbox's change signal, once a reader of the inbox stream attached
+    /// it ([`VoiceEngine::attach_change_signal`]): a verdict kept or answered
+    /// changes the caller's `call_verdict` items.
+    changed: Arc<OnceLock<Arc<tokio::sync::Notify>>>,
     control: Option<mpsc::Sender<Control>>,
     to_surface: Mutex<Option<mpsc::Sender<ToSurface>>>,
     media_attached: AtomicBool,
@@ -146,6 +193,7 @@ impl EngineCall {
     fn new(
         answered: crate::voice_rings::AnsweredCall,
         control: Option<mpsc::Sender<Control>>,
+        changed: Arc<OnceLock<Arc<tokio::sync::Notify>>>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(QUEUE);
         Arc::new(Self {
@@ -158,6 +206,7 @@ impl EngineCall {
             log: Mutex::new(Vec::new()),
             events,
             verdicts: Mutex::new(Vec::new()),
+            changed,
             control,
             to_surface: Mutex::new(None),
             media_attached: AtomicBool::new(false),
@@ -260,13 +309,22 @@ impl EngineCall {
         }
     }
 
+    /// Wakes the inbox's readers: the caller's `call_verdict` items changed.
+    fn inbox_changed(&self) {
+        if let Some(signal) = self.changed.get() {
+            signal.notify_waiters();
+        }
+    }
+
     /// The call's verdicts so far, in the order the engine wrote them.
     pub fn verdicts(&self) -> Vec<CallVerdict> {
         self.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Keeps an engine `verdict` frame (`{n, state: written|failed, text?,
-    /// error?}`; older scripts said `status`) as the call's verdict to review,
+    /// error?, confidence?, delegated?}`; older scripts said `status`) as the
+    /// call's verdict to review: `to_confirm`, or `delegated` when the engine
+    /// says the user delegated the decision it records,
     /// replacing an earlier one with the same number, and returns the stream
     /// frame that carries it.
     fn keep_verdict(&self, value: &Value) -> CallFrame {
@@ -275,15 +333,24 @@ impl EngineCall {
         let written = value.get("state").or_else(|| value.get("status")).and_then(Value::as_str)
             == Some("written");
         let text = value.get("text").and_then(Value::as_str).map(str::to_owned);
+        let written = written && text.is_some();
+        let delegated = value.get("delegated").and_then(Value::as_bool) == Some(true);
         let verdict = CallVerdict {
             n,
-            state: if written && text.is_some() {
-                VerdictState::ToConfirm
-            } else {
-                VerdictState::Failed
+            state: match (written, delegated) {
+                (true, true) => VerdictState::Delegated,
+                (true, false) => VerdictState::ToConfirm,
+                (false, _) => VerdictState::Failed,
             },
             text,
             error: value.get("error").and_then(Value::as_str).map(str::to_owned),
+            written_at: chrono::Utc::now(),
+            // A verdict the engine could not write has no confidence.
+            confidence: if written {
+                VerdictConfidence::from_frame(value.get("confidence"))
+            } else {
+                None
+            },
             engine_n,
         };
         let mut verdicts = self.verdicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -291,6 +358,8 @@ impl EngineCall {
             Some(kept) => *kept = verdict.clone(),
             None => verdicts.push(verdict.clone()),
         }
+        drop(verdicts);
+        self.inbox_changed();
         verdict_frame(&verdict)
     }
 
@@ -333,6 +402,7 @@ impl EngineCall {
             (kept.clone(), changed)
         };
         if changed {
+            self.inbox_changed();
             self.push(verdict_frame(&verdict));
             let mut answer = json!({
                 "type": "verdict_answer",
@@ -412,6 +482,9 @@ pub struct VoiceEngine {
     calls: Mutex<HashMap<String, Arc<EngineCall>>>,
     ended_calls: Mutex<VecDeque<String>>,
     watching: OnceLock<()>,
+    /// The inbox's change signal, shared with every call
+    /// ([`Self::attach_change_signal`]).
+    changed: Arc<OnceLock<Arc<tokio::sync::Notify>>>,
 }
 
 impl VoiceEngine {
@@ -424,11 +497,44 @@ impl VoiceEngine {
             calls: Mutex::new(HashMap::new()),
             ended_calls: Mutex::new(VecDeque::new()),
             watching: OnceLock::new(),
+            changed: Arc::new(OnceLock::new()),
         })
     }
 
     pub fn configured(&self) -> bool {
         self.url.is_some()
+    }
+
+    /// Hands the engine the inbox's change signal, once: a verdict kept or
+    /// answered then wakes the inbox's readers. Later calls are no-ops.
+    pub fn attach_change_signal(&self, signal: Arc<tokio::sync::Notify>) {
+        let _ = self.changed.set(signal);
+    }
+
+    /// The tenant's verdicts that wait to be confirmed, each with its call's
+    /// id and title, the oldest first: the `call_verdict` inbox items
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items). The hub keeps them
+    /// with its answered calls, in memory.
+    pub fn verdicts_to_confirm(&self, tenant: &str) -> Vec<(String, String, CallVerdict)> {
+        let calls: Vec<Arc<EngineCall>> = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|call| call.tenant == tenant)
+            .cloned()
+            .collect();
+        let mut waiting: Vec<(String, String, CallVerdict)> = calls
+            .iter()
+            .flat_map(|call| {
+                call.verdicts()
+                    .into_iter()
+                    .filter(|verdict| verdict.state == VerdictState::ToConfirm)
+                    .map(|verdict| (call.call_id.clone(), call.title.clone(), verdict))
+            })
+            .collect();
+        waiting.sort_by(|a, b| a.2.written_at.cmp(&b.2.written_at).then(a.0.cmp(&b.0)));
+        waiting
     }
 
     /// The answered call `call_id` of `tenant`.
@@ -542,7 +648,7 @@ impl VoiceEngine {
             let _ = control.send(Control::Hangup("declined")).await;
             return;
         };
-        let call = EngineCall::new(answered, Some(control.clone()));
+        let call = EngineCall::new(answered, Some(control.clone()), Arc::clone(&self.changed));
         self.calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

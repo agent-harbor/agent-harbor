@@ -63,6 +63,7 @@
 //! credential: errors are rendered without URLs or headers, and reported URLs
 //! drop any userinfo.
 
+use crate::open_streams::{OpenStreams, UpstreamStreamKind};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -477,6 +478,12 @@ pub struct ServerConnectionStatus {
     /// A description of the last failure. Never contains a credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// The long-lived streams this daemon holds open on the server's
+    /// connection, by kind ([`crate::open_streams::UpstreamStreamKind`]);
+    /// kinds with none open are left out. A server bounds a connection's
+    /// concurrent streams, so these show what occupies that budget.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub open_streams: BTreeMap<String, u64>,
 }
 
 impl ServerConnectionStatus {
@@ -496,6 +503,7 @@ impl ServerConnectionStatus {
             connects: 0,
             last_failure: None,
             last_error: None,
+            open_streams: BTreeMap::new(),
         }
     }
 }
@@ -539,6 +547,8 @@ struct PoolInner {
     events: broadcast::Sender<PoolEvent>,
     next_generation: AtomicU64,
     background: Mutex<Vec<JoinHandle<()>>>,
+    /// The long-lived streams open on each server's connection.
+    open_streams: OpenStreams,
 }
 
 struct Slot {
@@ -581,6 +591,7 @@ impl ServerConnectionPool {
                 events,
                 next_generation: AtomicU64::new(1),
                 background: Mutex::new(Vec::new()),
+                open_streams: OpenStreams::default(),
             }),
         }
     }
@@ -716,13 +727,27 @@ impl ServerConnectionPool {
     /// Every server's connection status, by name.
     pub fn status(&self) -> Vec<ServerConnectionStatus> {
         let servers = self.inner.servers.lock().expect("server pool lock");
-        servers.values().map(|slot| slot.status.clone()).collect()
+        servers.iter().map(|(name, slot)| self.row(name, slot)).collect()
     }
 
     /// One server's connection status.
     pub fn status_of(&self, name: &str) -> Option<ServerConnectionStatus> {
         let servers = self.inner.servers.lock().expect("server pool lock");
-        servers.get(name).map(|slot| slot.status.clone())
+        servers.get(name).map(|slot| self.row(name, slot))
+    }
+
+    /// A slot's status row, with the streams open on its connection now.
+    fn row(&self, name: &str, slot: &Slot) -> ServerConnectionStatus {
+        let mut row = slot.status.clone();
+        row.open_streams = self.inner.open_streams.of(name);
+        row
+    }
+
+    /// The counts of the long-lived streams open on this pool's connections.
+    /// Whatever opens one on a server's connection counts it here for as long
+    /// as it is open ([`OpenStreams::open`]).
+    pub fn open_streams(&self) -> OpenStreams {
+        self.inner.open_streams.clone()
     }
 
     /// A handle that does not keep the pool alive: the background work layered
@@ -885,6 +910,10 @@ struct ClientCache {
     /// One client per address index and transport version. Every one shares
     /// the first client's renewal hook (see [`Self::client`]).
     clients: Vec<(usize, HttpVersionPreference, RestClient)>,
+    /// After [`Self::redial`], the client the next ones are derived from, so
+    /// they keep its renewal hook and renewed credential though none of its
+    /// connections is reused.
+    credential_source: Option<RestClient>,
 }
 
 impl ClientCache {
@@ -892,6 +921,23 @@ impl ClientCache {
     /// resolve), so the next attempt resolves it again.
     fn reset(&mut self) {
         self.target = None;
+        self.clients.clear();
+        self.credential_source = None;
+    }
+
+    /// Forget every pooled connection but keep the target and the credential,
+    /// so the next attempt dials a fresh connection.
+    ///
+    /// A connection can stay alive and answer nothing: the server keeps
+    /// answering its HTTP/2 PINGs, so no keep-alive closes it, and every
+    /// request multiplexed onto it waits. Reusing it kept gpu-server-002's
+    /// daemon offline for 40 minutes on 2026-12-09, until the hub closed it
+    /// (issue
+    /// `2026-12-09-the-pool-keeps-reusing-a-connection-that-answers-nothing-so-the-server-stays-offline`).
+    fn redial(&mut self) {
+        if let Some((_, _, client)) = self.clients.first() {
+            self.credential_source = Some(client.clone());
+        }
         self.clients.clear();
     }
 
@@ -939,8 +985,13 @@ impl ClientCache {
         // its renewal hook and renewed credential, and only its address changes.
         let unresolved =
             |err: RestClientError| Ending::new(FailureKind::Unresolved, describe_error(&err));
-        let base = match self.clients.first() {
-            Some((_, _, client)) => client.with_base_url(address).map_err(unresolved)?,
+        let source = self
+            .clients
+            .first()
+            .map(|(_, _, client)| client)
+            .or(self.credential_source.as_ref());
+        let base = match source {
+            Some(client) => client.with_base_url(address).map_err(unresolved)?,
             None => {
                 let client =
                     RestClient::from_url(address, target.auth.clone()).map_err(unresolved)?;
@@ -1069,6 +1120,14 @@ async fn run_connection(
         }
         if ending.kind == FailureKind::Rejected || ending.kind == FailureKind::Unresolved {
             state.clients.reset();
+        } else if matches!(
+            ending.kind,
+            FailureKind::ProbeFailed | FailureKind::Unreachable
+        ) {
+            // A probe that got no answer in time, or a request that could not
+            // reach the server: the connection may be alive and answering
+            // nothing, so the next attempt does not reuse it.
+            state.clients.redial();
         }
         if ending.kind.ends_the_connection() {
             // The address that was serving failed: the next connect tries `url` first.
@@ -1268,10 +1327,14 @@ async fn open_address(
         match answer {
             Ok(stream) => {
                 run.answered(index, std::time::Instant::now());
+                // Counted on the server's connection while it is open.
+                let open = weak
+                    .upgrade()
+                    .map(|inner| inner.open_streams.open(name, UpstreamStreamKind::Pool));
                 return Ok(Some(Opened {
                     index,
                     client,
-                    stream: Some(stream),
+                    stream: Some(stream.holding(open)),
                     version,
                 }));
             }

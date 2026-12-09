@@ -9987,6 +9987,62 @@ fn an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run() 
 /// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
 /// wrapper's connect was refused with `EPERM`.
 ///
+/// SDS7 (operator ruling 2026-12-07): a sandboxed host-home launch withholds
+/// the projection root from the agent. The rule was dropped once without a
+/// test noticing (7915bc0590 discarded `deny_read`'s result; fixed in
+/// 744f6f313a, issue
+/// `2026-12-08-the-macos-launch-drops-the-projection-roots-deny-rule-and-agents-does-not-compile-for-darwin`),
+/// so the generated Seatbelt profile itself is checked: it denies reading and
+/// writing the root by every form Seatbelt matches it by, the path it is
+/// reached through and its resolved form. The root is reached through a
+/// symbolic link, as `/var/folders/…` reaches `/private/var/folders/…`.
+///
+/// @tag sandbox
+/// @spec specs/Sensitive-Data-Sources.md
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_profile_denies_the_host_home_projection_root() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let real = scratch.path().join("real");
+    std::fs::create_dir_all(real.join("projections")).expect("real projection root");
+    let linked = scratch.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let root = linked.join("projections");
+    let home = root.join("codex-1234");
+    std::fs::create_dir_all(&home).expect("a projection home");
+    let exposure = host_home_projection::SandboxProjectionExposure {
+        hidden_root: root.clone(),
+        writable_homes: vec![home],
+    };
+
+    let config = exposure.deny_hidden_root(ah_macos_launcher::LauncherConfig::new(vec![
+        "/usr/bin/true".to_string(),
+    ]));
+    let profile = ah_macos_launcher::seatbelt_profile_text(&config);
+
+    let resolved = root.canonicalize().expect("canonical projection root");
+    assert_ne!(resolved, root, "precondition: the root resolves elsewhere");
+    for form in [&root, &resolved] {
+        for rule in ["file-read*", "file-write*"] {
+            let deny = format!("(deny {rule} (subpath \"{}\"))", form.display());
+            assert!(
+                profile.contains(&deny),
+                "the profile lacks `{deny}`:\n{profile}"
+            );
+        }
+    }
+    // Negative control: a profile built without the exposure denies neither.
+    let bare =
+        ah_macos_launcher::seatbelt_profile_text(&ah_macos_launcher::LauncherConfig::new(vec![
+            "/usr/bin/true".to_string(),
+        ]));
+    assert!(
+        !bare.contains(&resolved.display().to_string()),
+        "anti-vacuity: the bare profile names the root:\n{bare}"
+    );
+}
+
 /// Real directories and socket paths, no mocks: the helper's only input from
 /// the world is how each path resolves.
 ///
@@ -14602,7 +14658,7 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
     );
 }
 
-/// Agent notification channel M9: the first-response `ah agent monitor`
+/// Agent notification channel M9: the first-response `ah agent notifications`
 /// bootstrap is resolved only for a session whose traffic passes an LLM API
 /// proxy and whose agent's background stream-watching tool the capability
 /// record verifies for the version it reports. Nothing else is probed: an
@@ -14681,7 +14737,9 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert!(
         spec.command.contains("--session=ses_m9")
             && spec.command.contains(&format!("--database={}", binding.database().display()))
-            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+            && spec
+                .command
+                .starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent notifications"),
         "{}",
         spec.command
     );
@@ -19874,4 +19932,269 @@ async fn the_seeded_launch_chooses_one_account_it_can_carry() {
             SeededLaunchAccount::NoStoredAccount
         );
     }
+}
+
+/// Every agent gets a managed home of its own: no two agents share
+/// `$AH_HOME/agents/<name>`, and none lands in a catch-all directory. Amp and
+/// Qwen Code once shared `agents/unknown`, so one agent's delivered
+/// configuration and login landed in the other's home
+/// (`issues/2026-12-08-amp-and-qwen-share-the-managed-home-agents-unknown.org`;
+/// `specs/Shared-Agent-Configuration/README.md` § "Delivery", rule 2).
+#[test]
+fn every_agent_has_a_distinct_managed_home() {
+    let root = std::path::Path::new("/ah-home");
+    let mut seen = std::collections::HashMap::new();
+    for agent in AgentSoftware::all() {
+        let home = AgentStartArgs::managed_agent_home_path(root, *agent);
+        assert_eq!(
+            home.parent(),
+            Some(root.join("agents").as_path()),
+            "{agent:?}: {home:?}"
+        );
+        assert_ne!(
+            home.file_name().and_then(|name| name.to_str()),
+            Some("unknown"),
+            "{agent:?} has no home of its own"
+        );
+        if let Some(other) = seen.insert(home.clone(), *agent) {
+            panic!(
+                "{agent:?} and {other:?} share the managed home {}",
+                home.display()
+            );
+        }
+    }
+    // The homes already on disk keep their names.
+    for (agent, name) in [
+        (AgentSoftware::Claude, "claude"),
+        (AgentSoftware::CursorCli, "cursor-cli"),
+        (AgentSoftware::AntiGravity, "agy"),
+        (AgentSoftware::MinimaxCode, "minimax-code"),
+        (AgentSoftware::Amp, "amp"),
+        (AgentSoftware::Qwen, "qwen"),
+    ] {
+        assert_eq!(AgentStartArgs::managed_agent_home_name(agent), name);
+    }
+    assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
+}
+
+/// The seeded Manager launch's up-front choice skips an account the operator
+/// disabled (`ah credentials disable`, MAS-AREQ8), whichever of two Claude
+/// accounts it is; with only a disabled account it pins none (step-0 smoke
+/// 7, 2026-12-08: the launch chose a disabled account twice).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_seeded_launch_never_chooses_a_disabled_account() {
+    use crate::agent::launch_credentials::{SeededLaunchAccount, choose_seeded_launch_account};
+    use ah_credentials::standing::{StandingChange, StandingSource, StandingState, set_standing};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("seeded-launch-disabled-account");
+    let claude: Vec<_> = hl5_accounts()
+        .into_iter()
+        .filter(|(_, agent, _)| *agent == AgentSoftware::Claude)
+        .collect();
+    let disable = |name: &'static str| async move {
+        set_standing(
+            &ah_credentials::CredentialsConfig::default(),
+            name,
+            AgentSoftware::Claude,
+            StandingChange {
+                state: StandingState::Disabled,
+                detail: "organization refuses subscription access".into(),
+                source: StandingSource::Operator,
+                actor: "test/operator".into(),
+            },
+            1_765_152_000_000,
+        )
+        .await
+        .expect("disable the account");
+    };
+    for (disabled, other) in [
+        ("hl5-claude-setup", "hl5-claude-oauth"),
+        ("hl5-claude-oauth", "hl5-claude-setup"),
+    ] {
+        let fixture = Hl5Fixture::with_accounts(claude.clone(), &[]).await;
+        disable(disabled).await;
+        assert_eq!(
+            choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+            SeededLaunchAccount::Chosen(other.into()),
+            "with {disabled} disabled"
+        );
+    }
+    let only: Vec<_> =
+        claude.iter().filter(|(n, _, _)| *n == "hl5-claude-setup").cloned().collect();
+    let fixture = Hl5Fixture::with_accounts(only, &[]).await;
+    disable("hl5-claude-setup").await;
+    assert_eq!(
+        choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+        SeededLaunchAccount::NoStoredAccount
+    );
+}
+
+/// SAC-M8 (`specs/Configuration.md` § "The launch prompt of an `assembly`
+/// launch"): which launches have their prompt typed as a user message of its
+/// own after the session preamble's turn.
+///
+/// The first turn without the prompt is offered only for an interactive
+/// launch with a prompt, of an agent with no system-prompt channel: it is
+/// the composed turn with the prompt taken off its end. A headless launch, an
+/// empty start (whose preamble rides its first follow-up, delivered once) and
+/// Claude Code (a channel) are offered none. The recorder can type it only
+/// where the agent's TUI contract is verified for the version it reports, and
+/// hooks it needs installed only in a managed home; and a turn that does not
+/// end with the prompt on a line of its own is never split.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_end() {
+    use ah_agents::notification_capability::{TuiTurnSignal, TurnHookFormat};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["cmd"];
+        argv.extend_from_slice(extra);
+        Wrapper::parse_from(argv).args
+    };
+    const TYPED: &str = "/review src/lib.rs";
+    const HEADING: &str = "# Agent Harbor Environment System Instructions";
+
+    // An interactive launch with a prompt: the composed turn without it.
+    let typed = parse(&["--agent", "codex", "--prompt", TYPED]);
+    let config = typed
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    let composed = config.prompt.clone().expect("the composed first turn");
+    let first_turn = typed
+        .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, false)
+        .unwrap()
+        .expect("an interactive launch with a prompt types it");
+    assert!(first_turn.starts_with(HEADING), "{first_turn}");
+    assert!(!first_turn.contains(TYPED), "{first_turn}");
+    assert_eq!(composed, format!("{first_turn}\n\n{TYPED}"));
+    // Headless: nothing to type into.
+    assert_eq!(
+        typed
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, true)
+            .unwrap(),
+        None,
+        "a headless launch keeps its prompt in its one turn"
+    );
+
+    // An empty start: no first turn, and its first follow-up carries the
+    // preamble.
+    let empty = parse(&["--agent", "codex"]);
+    let config = empty
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, false)
+            .unwrap(),
+        None
+    );
+    assert!(
+        empty
+            .role_preamble_for_first_follow_up()
+            .unwrap()
+            .is_some_and(|preamble| preamble.starts_with(HEADING)),
+        "the first follow-up carries the preamble"
+    );
+
+    // Claude Code has a system-prompt channel: its first turn is the prompt.
+    let claude = parse(&["--agent", "claude", "--prompt", TYPED]);
+    let config = claude
+        .build_agent_config(
+            AgentSoftware::Claude,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some(TYPED));
+    assert_eq!(
+        claude
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Claude, &config, false)
+            .unwrap(),
+        None
+    );
+
+    // The recorder sees the first turn end only under a verified contract.
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot))
+    );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.105"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot)),
+        "the highest verified version (measured in SAC-M8 against the stand-in)"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.106"), true).is_err(),
+        "a version outside the verified range"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, None, true).is_err(),
+        "an unknown version"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), false).is_err(),
+        "installed hooks need a managed home"
+    );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Codex, Some("0.162.1"), false),
+        Ok(TuiTurnSignal::NotNeeded),
+        "Codex's boundary needs no installed hook"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Amp, Some("0.0.1794369644"), true).is_err(),
+        "no contract for Amp"
+    );
+    // Grok Build's turn signal is its installed hooks, verified up to 1.0.52.
+    // The installed 1.0.77, whose first turn end the recorder did not see
+    // when measured in SAC-M8, must keep the prompt behind the preamble: a
+    // prompt handed to a recorder that never sees the turn end is not typed.
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.52"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Grok))
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.77"), true).is_err(),
+        "Grok Build 1.0.77 is outside its verified range"
+    );
+
+    // Only a turn that ends with the prompt, on a line of its own, behind
+    // something, is split; the broker's preambles join with one newline.
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("BASE\n\nTASK\n\n{TYPED}"), TYPED).as_deref(),
+        Some("BASE\n\nTASK")
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("SUDO\n{TYPED}"), TYPED).as_deref(),
+        Some("SUDO")
+    );
+    assert_eq!(first_turn_without_launch_prompt(TYPED, TYPED), None);
+    assert_eq!(
+        first_turn_without_launch_prompt("BASE\n\nsomething else", TYPED),
+        None
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("BASE{TYPED}"), TYPED),
+        None
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("\n\n{TYPED}"), TYPED),
+        None
+    );
+    assert_eq!(first_turn_without_launch_prompt("BASE\n\n", ""), None);
 }

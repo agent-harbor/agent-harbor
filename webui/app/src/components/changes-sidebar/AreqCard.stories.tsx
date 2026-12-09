@@ -31,7 +31,7 @@ const byKey = (key: string): Areq => {
   return found;
 };
 
-const PROPOSED = 'proposal:operator-notified-on-stuck-plans';
+const PROPOSED = 'agent-harbor:FM-AREQ901@areq/add-fm-areq901';
 
 function card(areq: Areq, extra: Partial<AreqCardProps> = {}): JSX.Element {
   const api = createMockChangesApi();

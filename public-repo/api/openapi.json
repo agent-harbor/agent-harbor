@@ -25167,7 +25167,7 @@
         "properties": {
           "handoff": {
             "type": "object",
-            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`). Stored as JSON bytes so the SSZ union stays\na flat list; the JSON surface renders the object."
+            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`, `workspace_facts`). Stored as JSON bytes so\nthe SSZ union stays a flat list; the JSON surface renders the object."
           },
           "timestamp": {
             "type": "integer",
@@ -26207,6 +26207,51 @@
           }
         }
       },
+      "SessionBudgetConstraintExpiredEvent": {
+        "type": "object",
+        "description": "Spend circuit-breaker: no cap blocks a session paused by budget any more,\nso its budget hold is cleared without an approval\n(`specs/Spend-Circuit-Breakers.md` § \"Release when no cap blocks\"). The\nwindow it was paused by rolled over, or the policy no longer caps that\nwindow in the tripped unit. It names the ceiling that tripped; no\n`spend_budget_overrides` row stands behind it. It releases the session's\nbudget pause as [`SessionBudgetOverrideApprovedEvent`] does, and the\nsession's `SessionResumed` (deliverer `system`) follows it.",
+        "required": [
+          "scope",
+          "window",
+          "unit",
+          "timestamp"
+        ],
+        "properties": {
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The scope of the ceiling that tripped, spelled as in\n[`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the hold was cleared: Unix timestamp in milliseconds, like the\nother session-lifecycle events.",
+            "minimum": 0
+          },
+          "unit": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The unit that tripped. UTF-8."
+          },
+          "window": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The window of the ceiling that tripped. UTF-8."
+          }
+        }
+      },
       "SessionBudgetOverrideApprovedEvent": {
         "type": "object",
         "description": "Spend circuit-breaker: a person with `spend.approve` authority raised the\ntripped ceiling, and the session is resumed\n(`specs/Spend-Circuit-Breakers.md` § \"Authority Check and Audit Trail\").\nThe audit row is the `spend_budget_overrides` row named by\n`override_id`.",
@@ -26733,6 +26778,13 @@
           "operationId": {
             "type": "string",
             "description": "The stable operation id."
+          },
+          "promptStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed`, as on the prompt response (`specs/REST-Service/API.md`,\n`promptStatus`). For a message delivered on the session's notification\nchannel (ANC-AREQ7), `delivered` means the agent's reader wrote the\npointer into it and `processed` that the session read the text here.\nAbsent from servers that predate it."
           },
           "sender": {
             "type": "string",
@@ -28700,6 +28752,29 @@
               }
             ],
             "description": "A durable supervision record: an observed interruption or a\nreconciliation transition of the session's execution, committed by\nthe session store before it is published. Appended last so every\nearlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionBudgetConstraintExpiredEvent",
+                "description": "Spend circuit-breaker: no cap blocks the budget-paused session any\nmore, and its hold is cleared without an approval\n(`specs/Spend-Circuit-Breakers.md` § \"Release when no cap blocks\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "budget_constraint_expired"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Spend circuit-breaker: no cap blocks the budget-paused session any\nmore, and its hold is cleared without an approval\n(`specs/Spend-Circuit-Breakers.md` § \"Release when no cap blocks\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
           }
         ]
       },
@@ -31112,12 +31187,12 @@
         "type": "object",
         "description": "Response payload for session prompt injection.",
         "required": [
-          "sessionId",
-          "accepted"
+          "sessionId"
         ],
         "properties": {
           "accepted": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Absent from a `202` relayed answer (`relayed`), which commits nothing:\nit reads as `false`, and `relayed` says why."
           },
           "currentChars": {
             "type": [
@@ -31157,6 +31232,17 @@
               "null"
             ],
             "minimum": 0
+          },
+          "promptStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed` (`specs/REST-Service/API.md` § Send Prompt to Existing\nSession, `promptStatus`, a proposed amendment of 2026-12-08). Absent\nwhen the prompt was not accepted, and from servers that predate it."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "`true` on a direct session's `202` answer: the hub handed the prompt\nto the session's machine, which has not answered yet. Neither a\ncommit nor a refusal; the machine's answer arrives on the session's\nevent stream as a [`PromptDeliveryEvent`] and answers a retry with\nthe same `operationId` (`specs/REST-Service/API.md` § Send Prompt to\nExisting Session, \"A direct session\"). Absent otherwise."
           },
           "remainingChars": {
             "type": [
@@ -34942,6 +35028,13 @@
               "type": "string"
             },
             "description": "$\\text{GovernedRepos}(S)$: the repositories whose code is in the\nsession's transcript, which the target continues to be governed by."
+          },
+          "workspace_facts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The workspace facts of the session's launch, recorded beside the\nexposure set (`repositories`, the repositories the workspace includes;\n`view_is_subset`, whether the session's view is a subset of it). They\ndo not decide which accounts may take the session over, and a fork or\nseed does not inherit them: its own launch records its facts. Absent\nfrom a handoff written before they were recorded."
           }
         }
       },
@@ -35265,6 +35358,13 @@
             "type": "string",
             "description": "Session ID."
           },
+          "pauseMechanism": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mechanism that paused a supervised session the daemon launched or\nadopted, one of the containment controller's mechanism names:\n`cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its\nprocess tree was stopped with signals) or `job-suspend` (every\nprocess of its Job Object was suspended). Present only in the answer\nof a pause of such a session."
+          },
           "status": {
             "$ref": "#/components/schemas/SessionStatus",
             "description": "Session status after the operation."
@@ -35320,7 +35420,7 @@
             "items": {
               "$ref": "#/components/schemas/TaskControlFailedSession"
             },
-            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502."
+            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502, or HTTP 409 when no session was\naffected and every failure is a refusal that changed nothing (a pause\nor resume of a daemon-launched session that no mechanism can pause or\nresume)."
           },
           "id": {
             "type": "string",

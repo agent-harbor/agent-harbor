@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration — Session Settings
 status: proposed
-last_updated: 2026-12-06
+last_updated: 2026-12-08
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -36,7 +36,7 @@ is delivered.
 | `agent-config.effort`                         | `low` \| `medium` \| `high` \| `xhigh` \| `max` | Reasoning effort for every agent that has a setting for it.                                                                             |
 | `agent-config.agents.<agent>.model`           | string                                          | Default model for that agent when the launch names none (a `default-agents` entry's `model` or `--model` wins).                         |
 | `agent-config.agents.<agent>.effort`          | effort level                                    | Overrides `agent-config.effort` for that agent.                                                                                         |
-| `agent-config.model-tiers.<tier>.<agent>`     | string                                          | What the tiers `fast`, `balanced`, `strongest` (used by commands and subagents) mean for each agent. Defaults ship in `ah-lib` (below). |
+| `agent-config.model-tiers.<tier>.<agent>`     | string                                          | What the tiers `fast`, `balanced`, `strongest` (used by commands and subagents) mean for each agent, overriding the world data (below). |
 | `agent-config.agents.<agent>.fallback-models` | array of up to 3 model names                    | Tried in order when the model is overloaded. Model names are the agent's, so this key has only the per-agent form.                      |
 | `agent-config.agents.<agent>.secondary-model` | string                                          | The smaller model the agent uses for side tasks (titles, summaries, subagents). Per-agent form only.                                    |
 
@@ -45,21 +45,37 @@ is delivered.
 no shared form, because their values are model names of one agent.
 
 **Model tiers.** A command's or a subagent's `model` that names a tier
-resolves through `agent-config.model-tiers.<tier>.<agent>` (any `--agent`
-spelling of the agent), with one resolver for both; a tier with no model for
-the agent is a `partial` loss and the item runs on the session's model. The
-defaults ship in `ah-lib://agent-config/model-tiers.toml`, which may set
-`agent-config.model-tiers` and nothing else, merged as the built-in defaults
-layer ([Configuration.md](../Configuration.md#configuration-layers-and-precedence),
-layer 14), so every configured value overrides them. They name only models
-grounded in the agent's documentation or installed source, each cited in the
-file: Claude Code `haiku`, `sonnet`, `opus` and Gemini CLI
-`gemini-3.1-flash-lite`, `gemini-3.5-flash`, `gemini-2.5-pro` (0.68.0's
-flash-lite, flash and default models). Codex (no published tier order of its
-model presets), OpenCode (a model names a provider, which is the user's
-choice) and the agents whose subagent `model` is not measured have none. The
-launch report lists every configured `model-tiers` value, and a shipped one
-only when an item of the launch used it.
+(`fast`, `balanced`, `strongest`) resolves through one resolver for both:
+
+1. `agent-config.model-tiers.<tier>.<agent>` (the agent's
+   [configuration name](Agent-Specific.md#agent-names) or an alias of it), when a configured layer sets it. It overrides the world data, and
+   the launch report says so.
+2. Otherwise the tier's models in the provider model catalog of ah-lib's
+   world data
+   ([ah-lib-overview.md § 5](../ah-lib/ah-lib-overview.md#5-world-data-world-data))
+   for the agent's provider, limited to the models that agent version can
+   select: the first, in the catalog's order of preference, that the version's
+   built-in model catalog offers. That catalog is a static fact of the agent's
+   [configuration facet](../Agent-Capability-Model.md#configuration-facet)
+   record, read from the harness's own catalog where it ships one (Codex
+   `models.json`, Antigravity CLI's catalog). The agent's provider is the one
+   its record names; OpenCode's is the provider of its configured model
+   (`<provider>/<model>`).
+3. Otherwise the tier is a `partial` loss with the reason (an unknown
+   provider, no catalog for it, a catalog refused for its schema version, or
+   no tier model the agent version offers), and the item runs on the
+   session's model.
+
+Which model fills each tier, and the providers' current models and prices, are
+world data
+([AHLIB-AREQ1](../ah-lib/ah-lib-overview.md#ahlib-areq1)),
+updated without an Agent Harbor release; what an agent version can select
+stems from its code and stays in the Agent Capability Model. For example, the
+world data as of 2026-12-08 resolves Codex's tiers to `gpt-6-luna`,
+`gpt-6.1-sol` and `gpt-6-astra`, and Antigravity CLI's `fast` to `hydrogen`.
+The launch report lists every configured `model-tiers` value, and a
+world-data tier model only when an item of the launch used it, with the
+catalog's `as-of` date.
 
 Fallback models (measured 2026-12-07; SAC-M11, approval: pending): Claude
 Code `fallbackModel` (an array, in order), Qwen `modelFallbacks`
@@ -74,7 +90,7 @@ Qwen `fastModel` (documentation); `partial` Grok `[models] session_summary`
 Crush's `models.small` have no launcher. A per-agent value for another agent
 is `ignored` ("for <agent> only").
 
-`<agent>` is an `--agent` spelling. Native forms, measured 2026-12-04
+`<agent>` is a [configuration name](Agent-Specific.md#agent-names). Native forms, measured 2026-12-04
 ([Session-Settings-Measurements.md](../../docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md#reasoning-effort));
 each level maps to the same name unless noted:
 

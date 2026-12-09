@@ -907,7 +907,7 @@ fn task_status_is_terminal(status: &str) -> bool {
 /// Reads the COLUMN rather than a projection of it, which is deliberate: the
 /// task status this derives must not depend on a parse that could default. It
 /// delegates to the notification channel's classifier, which is the same
-/// vocabulary `ah agent monitor` exits on, so a session that is terminal for a
+/// vocabulary `ah agent notifications` exits on, so a session that is terminal for a
 /// reader is terminal for the task that owns it. A status this binary has
 /// never heard of is NOT terminal, and a task over it stays open.
 fn session_record_status_is_terminal(status: &str) -> bool {
@@ -1144,6 +1144,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
         SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
+        SessionEvent::BudgetConstraintExpired(_) => "budget_constraint_expired",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -2681,6 +2682,9 @@ pub struct TaskExecutor {
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// The recorders that type delivered prompts at the agent's boundary, and
+    /// the prompts sent to them (`crate::boundary_prompts`).
+    boundary_prompts: crate::boundary_prompts::BoundaryPrompts,
     /// Launcher side-connections that consume `SendPrompt` as structured ACP
     /// turns. Kept separate from recorders, which only consume PTY controls.
     prompt_subscribers: PromptSubscriberRegistry,
@@ -2816,7 +2820,7 @@ pub struct TaskExecutor {
     /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
     /// organization as `AH_TENANT_ID`: the recorder runs the session's live
     /// Anti-Halting Monitor and publishes its conclusions to the session's
-    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// queue, resolving it exactly as `ah agent notifications` does — so the two
     /// have to name this file, not whatever the recorder's environment would
     /// otherwise default to.
     session_database_path: Option<PathBuf>,
@@ -2824,7 +2828,7 @@ pub struct TaskExecutor {
     /// campaign this executor runs is emitted through
     /// ([`Self::emit_campaign_span_if_root`]).
     campaign_telemetry: Arc<crate::campaign_telemetry::CampaignTelemetry>,
-    /// The notification store whose queues the sessions' `ah agent monitor`
+    /// The notification store whose queues the sessions' `ah agent notifications`
     /// reads, for `completion.unmet` (`specs/Task-Completion-Criteria.md`
     /// TCC-AREQ7; [`Self::with_notification_store`]).
     notification_store: Option<ah_notification_routing::NotificationStore>,
@@ -3286,6 +3290,7 @@ impl TaskExecutor {
         enable_filtered_snapshot_policy: bool,
         expected_events_socket_path: Option<PathBuf>,
     ) -> Self {
+        let boundary_prompts = boundary_prompts_recording_to(Arc::clone(&session_store));
         // Create default starting point provider using a stub filesystem snapshot backend.
         // Production deployments will supply a real provider via a future
         // `with_starting_point_provider()` builder method.
@@ -3340,6 +3345,7 @@ impl TaskExecutor {
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
             recorder_senders: Arc::new(Mutex::new(HashMap::new())),
+            boundary_prompts,
             prompt_subscribers: PromptSubscriberRegistry::new(),
             turn_controls: TurnControls::default(),
             accept_loop_running: Arc::new(Mutex::new(false)),
@@ -3810,6 +3816,7 @@ impl TaskExecutor {
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
             recorder_senders: Arc::clone(&self.recorder_senders),
+            boundary_prompts: self.boundary_prompts.clone(),
             prompt_subscribers: self.prompt_subscribers.clone(),
             turn_controls: self.turn_controls.clone(),
             accept_loop_running: Arc::clone(&self.accept_loop_running),
@@ -4067,6 +4074,7 @@ impl TaskExecutor {
         // it. Counters are surfaced for metrics. A per-connection gate is built
         // inside `handle_recorder_connection`.
         let pause_hook: Arc<dyn RecorderPauseHook> = Arc::new(ExecutorPauseHook {
+            db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             recorder_senders: Arc::clone(&self.recorder_senders),
             running_tasks: Arc::clone(&self.running_tasks),
@@ -4899,6 +4907,7 @@ impl TaskExecutor {
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -4920,6 +4929,24 @@ impl TaskExecutor {
         if session.session.status.is_terminal()
             || matches!(session.session.status, SessionStatus::Running)
         {
+            return Ok(());
+        }
+
+        // A supervised session this daemon launched or adopted resumes by
+        // undoing the mechanism its pause used (thawing its session cgroup,
+        // or `SIGCONT` to its process tree), and is `running` only once the
+        // controller observed the tree running again (`session_freeze`). The
+        // check comes first so a refusal leaves the session's state as it
+        // was.
+        if session_freeze::control_session_tree(
+            &self.db,
+            &session.session,
+            session_freeze::SessionTreeControl::Resume,
+        )
+        .await?
+        .is_some()
+        {
+            self.transition_session_status(session_id, SessionStatus::Running, None).await?;
             return Ok(());
         }
 
@@ -5541,6 +5568,7 @@ impl TaskExecutor {
     fn recorder_routes(&self) -> RecorderRoutes {
         RecorderRoutes {
             senders: Arc::clone(&self.recorder_senders),
+            boundary_prompts: self.boundary_prompts.clone(),
             attachments: Arc::clone(&self.recorder_control_attachments),
             session_socket_paths: Arc::clone(&self.session_socket_paths),
             hub: Arc::clone(&self.task_socket_hub),
@@ -5572,6 +5600,51 @@ impl TaskExecutor {
         #[cfg(unix)]
         self.deliver_undelivered_stop(claim.session_id(), &stop_route).await;
         Ok(())
+    }
+
+    /// `session_id`'s recorder, adopted through the daemon's aggregator and
+    /// writing to it on `sender`, offered to type delivered prompts at the
+    /// agent's boundary (`crate::boundary_prompts`).
+    pub fn recorder_offers_boundary_prompts(
+        &self,
+        session_id: &str,
+        sender: &mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        self.boundary_prompts.offered(session_id, &sender.downgrade());
+    }
+
+    /// `session_id`'s recorder answered for a prompt it was handed.
+    pub fn recorder_prompt_answer(
+        &self,
+        session_id: &str,
+        ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+        self.boundary_prompts.answered(session_id, ack);
+    }
+
+    /// Hand `message` (operation `operation_id` of `org_id`) to the session's
+    /// recorder to type at the agent's prompt boundary, and wait for its
+    /// answer (`specs/Session-Lifecycle.md` § Unified Delivery).
+    pub async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        self.boundary_prompts
+            .deliver(
+                session_id,
+                org_id,
+                operation_id,
+                message,
+                crate::boundary_prompts::RECORDER_PROMPT_HOLD
+                    + crate::boundary_prompts::ANSWER_SLACK,
+            )
+            .await
     }
 
     /// Undo [`Self::attach_recorder_control`]; see [`RecorderRoutes::detach`].
@@ -7560,7 +7633,7 @@ impl TaskExecutor {
         // Monitor (on the bridge the shim in the agent's commands reports to;
         // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
         // concluded stall to this session's notification queue. It resolves
-        // that queue the way `ah agent monitor` does — the daemon database
+        // that queue the way `ah agent notifications` does — the daemon database
         // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
         // names — so it is told this server's database and the session's
         // organization. The evidence directory follows `--repo` (the
@@ -11346,11 +11419,15 @@ fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<Strin
 }
 
 /// Pause a session through the runtime controller boundary — the shared core of
-/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. Transitions the
-/// session to Pausing, SIGSTOPs the runtime (when connected), then marks it
+/// [`TaskExecutor::pause_task`] and the M8c recorder pause hook. A supervised
+/// session this daemon launched or adopted is paused by its containment
+/// controller (its session cgroup frozen, or its process tree stopped with
+/// signals), or refused ([`session_freeze`]); any other session is transitioned
+/// to Pausing, its runtime SIGSTOPped (when connected), and then marked
 /// Paused. Factored out so both the REST `/pause` path and the spool-pressure
 /// pause use the exact same mechanism (DRY).
 async fn pause_session_core(
+    db: Arc<Database>,
     session_store: Arc<dyn SessionStore>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -11374,6 +11451,24 @@ async fn pause_session_core(
     if session.session.status.is_terminal()
         || matches!(session.session.status, SessionStatus::Paused)
     {
+        return Ok(());
+    }
+
+    // A supervised session this daemon launched or adopted is paused by its
+    // containment controller, and is `paused` only once the controller
+    // observed its whole tree stopped and the mechanism is recorded; one no
+    // mechanism can pause is refused with its state unchanged (Agent Session
+    // Supervision §4, "Pausing and resuming a daemon-launched session";
+    // `session_freeze`).
+    if session_freeze::control_session_tree(
+        &db,
+        &session.session,
+        session_freeze::SessionTreeControl::Pause,
+    )
+    .await?
+    .is_some()
+    {
+        transition(SessionStatus::Paused).await?;
         return Ok(());
     }
 
@@ -11433,6 +11528,7 @@ pub trait RecorderPauseHook: Send + Sync {
 /// runtime-controller boundary as the REST `/pause` path, reusing
 /// [`pause_session_core`].
 pub struct ExecutorPauseHook {
+    pub db: Arc<Database>,
     pub session_store: Arc<dyn SessionStore>,
     pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
     pub running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
@@ -11442,6 +11538,7 @@ pub struct ExecutorPauseHook {
 impl RecorderPauseHook for ExecutorPauseHook {
     async fn pause_for_spool_pressure(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
+            Arc::clone(&self.db),
             Arc::clone(&self.session_store),
             Arc::clone(&self.recorder_senders),
             Arc::clone(&self.running_tasks),
@@ -11596,6 +11693,72 @@ impl TurnControls {
     }
 }
 
+/// How many times, and how far apart, a processed prompt's mark is retried
+/// while its delivery's evidence is not recorded yet (about 5 s in all).
+const PROCESSED_MARK_RETRIES: usize = 25;
+const PROCESSED_MARK_RETRY_PAUSE: Duration = Duration::from_millis(200);
+
+/// Boundary-prompt routes that record a processed prompt on its durable
+/// delivery row, through `session_store`'s tenant-scoped journal
+/// (`SessionDeliveryStore::mark_processed`).
+fn boundary_prompts_recording_to(
+    session_store: Arc<DatabaseSessionStore>,
+) -> crate::boundary_prompts::BoundaryPrompts {
+    crate::boundary_prompts::BoundaryPrompts::with_processed_sink(Arc::new(move |processed| {
+        let session_store = Arc::clone(&session_store);
+        // The answer arrives on a recorder connection's reader; the write
+        // must not hold it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            use crate::models::SessionStore as _;
+            let Some(store) = session_store.session_delivery_store(&processed.org_id) else {
+                return;
+            };
+            // The recorder sends "processed" right behind "delivered", often
+            // before the delivering request has recorded the boundary as the
+            // operation's evidence, which the mark requires: look again for a
+            // few seconds before giving up.
+            let mut marked =
+                store.mark_processed(&processed.session_id, &processed.operation_id).await;
+            for _ in 0..PROCESSED_MARK_RETRIES {
+                if !matches!(marked, Ok(false)) {
+                    break;
+                }
+                tokio::time::sleep(PROCESSED_MARK_RETRY_PAUSE).await;
+                marked = store.mark_processed(&processed.session_id, &processed.operation_id).await;
+            }
+            match marked {
+                Ok(true) => {
+                    info!(
+                        session_id = %processed.session_id,
+                        operation_id = %processed.operation_id,
+                        "the agent started the turn a delivered prompt submitted"
+                    );
+                    session_store.notify_prompt_status(crate::models::PromptStatusChange {
+                        org_id: processed.org_id.clone(),
+                        session_id: processed.session_id.clone(),
+                        operation_id: processed.operation_id.clone(),
+                        prompt_status: ah_local_db::PromptStatus::Processed,
+                    });
+                }
+                Ok(false) => debug!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    "a processed answer matched no boundary delivery to record"
+                ),
+                Err(error) => warn!(
+                    session_id = %processed.session_id,
+                    operation_id = %processed.operation_id,
+                    %error,
+                    "could not record that a delivered prompt was processed"
+                ),
+            }
+        });
+    }))
+}
+
 /// The recorder routes of one executor, and the only code that registers a
 /// recorder in them: this executor's own task-manager socket
 /// ([`handle_recorder_connection`]) and the daemon's aggregator
@@ -11604,6 +11767,8 @@ impl TurnControls {
 struct RecorderRoutes {
     /// The route `inject_*` and runtime signals use, per session.
     senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// The recorders that offered to type delivered prompts at the boundary.
+    boundary_prompts: crate::boundary_prompts::BoundaryPrompts,
     /// Who registered each sender, and what it added.
     attachments: Arc<Mutex<HashMap<String, RecorderControlAttachment>>>,
     session_socket_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
@@ -11845,6 +12010,7 @@ impl RecorderRoutes {
     ) -> Self {
         Self {
             senders,
+            boundary_prompts: crate::boundary_prompts::BoundaryPrompts::default(),
             attachments: Arc::new(Mutex::new(HashMap::new())),
             session_socket_paths: Arc::new(Mutex::new(HashMap::new())),
             hub,
@@ -12600,6 +12766,19 @@ async fn handle_recorder_connection(
                 // recorder hub, so ignore it for the same reason as the
                 // legacy RegisterSession frame.
                 debug!(session = %session_id, "Received unexpected RegisterRunner on REST executor socket; ignoring");
+            }
+            // The recorder types delivered prompts at the agent's boundary
+            // (`crate::boundary_prompts`); only the attested recorder's own
+            // control connection can say so.
+            Ok(TaskManagerMessage::SessionEventSeq(payload))
+                if payload.is_boundary_prompts_offer() =>
+            {
+                if let Some(sender) = recorder_sender_identity.as_ref() {
+                    routes.boundary_prompts.offered(&session_id, sender);
+                }
+            }
+            Ok(TaskManagerMessage::PromptDeliveryAck(ack)) if accepts_recorder_control => {
+                routes.boundary_prompts.answered(&session_id, &ack);
             }
             Ok(TaskManagerMessage::SessionEventSeq(payload))
                 if payload.is_usage_timing_carrier() =>
@@ -14379,6 +14558,8 @@ fn starting_point_filesystem_snapshot_reference(
 mod adopted_runner;
 mod completion_gate;
 mod managed_launch;
+mod session_freeze;
+pub use session_freeze::SessionControlRefused;
 
 #[cfg(test)]
 mod tests;

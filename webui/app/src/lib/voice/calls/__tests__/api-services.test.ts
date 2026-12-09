@@ -106,6 +106,88 @@ describe('the production calls services', () => {
     expect(seen).toHaveLength(2);
   });
 
+  const desktop = {
+    width: 1440,
+    secureContext: true,
+    hasGetUserMedia: true,
+    maxTouchPoints: 0,
+    finePointer: true,
+    standalone: false,
+    largeScreen: false,
+    hidden: false,
+  };
+
+  function declaringApi(refuse = false) {
+    const declared: [string, unknown][] = [];
+    const api = {
+      ...fakeApi(),
+      voiceRingEventsUrl: (surface?: string) =>
+        `/api/v1/voice/rings/events${surface ? `?surface=${surface}` : ''}`,
+      declareVoiceSurface: vi.fn(async (id: string, body: unknown) => {
+        declared.push([id, body]);
+        if (refuse) throw new Error('refused');
+        return undefined;
+      }),
+    };
+    return { api, declared };
+  }
+
+  it("vcp_m1i_declares_this_tab's_surface_then_follows_the_ring_stream_naming_it", async () => {
+    const { api, declared } = declaringApi();
+    const services = createApiCallsServices(api, {
+      EventSource: FakeEventSource as unknown as typeof EventSource,
+      storage: storage(),
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
+      deviceName: 'Kitchen laptop',
+      environment: desktop,
+    });
+    expect(services.surface.label).toBe('Kitchen laptop');
+    const unsubscribe = services.subscribeRings(() => {});
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    expect(declared).toEqual([
+      [
+        services.surface.id,
+        {
+          label: 'Kitchen laptop',
+          kind: 'browser',
+          mic: true,
+          speaker: true,
+          screen: 'desktop',
+          inputs: ['keyboard', 'pointer'],
+        },
+      ],
+    ]);
+    expect(FakeEventSource.instances[0]?.url).toBe(
+      `/api/v1/voice/rings/events?surface=${services.surface.id}`,
+    );
+    unsubscribe();
+  });
+
+  it('a refused declaration still follows the ring stream', async () => {
+    const { api } = declaringApi(true);
+    const services = createApiCallsServices(api, {
+      EventSource: FakeEventSource as unknown as typeof EventSource,
+      storage: storage(),
+      userAgent: '',
+      environment: desktop,
+    });
+    services.subscribeRings(() => {});
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  });
+
+  it('unsubscribing before the declaration is answered opens no stream', async () => {
+    const { api } = declaringApi();
+    const services = createApiCallsServices(api, {
+      EventSource: FakeEventSource as unknown as typeof EventSource,
+      storage: storage(),
+      userAgent: '',
+      environment: desktop,
+    });
+    services.subscribeRings(() => {})();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
   it('follows nothing where there is no EventSource (server rendering)', () => {
     const services = createApiCallsServices(fakeApi(), { storage: storage(), userAgent: '' });
     expect(() => services.subscribeRings(() => undefined)()).not.toThrow();

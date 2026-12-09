@@ -1380,6 +1380,13 @@ pub struct AhrReadCoverage {
     /// Native records `ah session import` carried raw (no conversation
     /// content of their own; they are not written to the target).
     pub raw_native_records: usize,
+    /// The session's account handoffs (`SessionAccountHandoff`): its exposure
+    /// record, which travels with the session to a session row (a seed's, a
+    /// migrated session's) and is no part of the history a model receives,
+    /// so it is not a loss (`specs/Persistent-Agents.md` § Seeding a
+    /// session). An imported session's recording carries one, frame 2
+    /// (`specs/Fleet-Session-Archive.md` §3).
+    pub account_handoffs: usize,
     /// Agent events that map to no timeline event, by `SessionEvent` type
     /// (lifecycle, status, LLM-request and the other non-conversation kinds).
     pub not_imported: BTreeMap<String, usize>,
@@ -1507,6 +1514,10 @@ pub(crate) fn ahr_events_to_timeline_with_coverage(
             }
             DecodedAhrPayload::NotImported(event_type) => {
                 *coverage.not_imported.entry(event_type).or_default() += 1;
+                continue;
+            }
+            DecodedAhrPayload::AccountHandoff => {
+                coverage.account_handoffs += 1;
                 continue;
             }
         };
@@ -1643,7 +1654,9 @@ pub(crate) fn latest_completed_turn_cut(events: &[AhrEvent]) -> Result<Option<(u
                 }
                 continue;
             }
-            DecodedAhrPayload::RawNativeRecord | DecodedAhrPayload::NotImported(_) => continue,
+            DecodedAhrPayload::RawNativeRecord
+            | DecodedAhrPayload::NotImported(_)
+            | DecodedAhrPayload::AccountHandoff => continue,
         };
         if let Some(call) = decoded.tool_result_call_id() {
             open_calls.remove(call);
@@ -1689,6 +1702,10 @@ enum DecodedAhrPayload {
     RawNativeRecord,
     /// A `SessionEvent` of this type, which maps to no timeline event.
     NotImported(String),
+    /// The session's account handoff (`SessionEvent::SessionAccountHandoff`):
+    /// its exposure record, which goes to a session row (a seed's, a
+    /// migrated session's), never into the history a model receives.
+    AccountHandoff,
 }
 
 fn ahr_agent_event_payload_to_observed_kind(
@@ -1706,6 +1723,9 @@ fn ahr_agent_event_payload_to_observed_kind(
             SessionEvent::ToolUse(tool) => Some(bytes_to_string(tool.tool_execution_id.clone())),
             _ => None,
         };
+        if matches!(event, SessionEvent::SessionAccountHandoff(_)) {
+            return Ok(DecodedAhrPayload::AccountHandoff);
+        }
         let event_type = session_event_type_name(&event);
         return Ok(
             match (rest_session_event_to_observed_kind(event), execution_id) {
@@ -1873,6 +1893,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SpendWarning(_)
         | SessionEvent::BudgetCircuitBreakerTripped(_)
         | SessionEvent::BudgetOverrideApproved(_)
+        | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
@@ -6767,7 +6788,8 @@ mod tests {
         )
         .await
         .expect("export imported AHR");
-        // Every frame but the native records carried raw is a timeline event,
+        // Every frame but the native records carried raw and the account
+        // handoff (frame 2, FM2 Spec Changes record 24) is a timeline event,
         // except a tool result, which completes its call's event (FSA7).
         let (_, _, coverage) =
             ahr_events_to_timeline_with_coverage(&output, AgentType::Codex, &events)
@@ -6776,10 +6798,16 @@ mod tests {
             coverage.paired_tool_results > 0,
             "the fixture's result pairs"
         );
+        assert_eq!(result.stats.account_handoff_records, 1, "frame 2");
+        assert_eq!(
+            coverage.account_handoffs, 1,
+            "read as the handoff, not a loss"
+        );
         assert_eq!(
             roundtrip.input_events as u64,
             result.output_events as u64
                 - result.stats.raw_records
+                - result.stats.account_handoff_records
                 - coverage.paired_tool_results as u64
         );
         let roundtrip_text = std::fs::read_to_string(roundtrip_native).expect("read roundtrip");

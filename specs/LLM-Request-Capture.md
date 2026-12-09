@@ -206,7 +206,29 @@ The production-grade path is transparent capture:
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
-   classifies each request.
+   classifies each request. A redirected connection is routed by its TLS SNI,
+   not by the address it was made to: several host names can share one
+   provider address (Copilot CLI's `api.githubcopilot.com` and
+   `api.individual.githubcopilot.com`), so a connection redirected for one
+   routed host's address may name another host. One whose SNI names a routed
+   host is intercepted under a certificate for that name; one whose SNI names
+   a host with no route is relayed unopened to that host's port 443, as a
+   `CONNECT` to an unrouted host is tunnelled, so the client completes TLS
+   with the host's own certificate. Collection mode refuses it instead. The
+   SNI is read without consuming the ClientHello, and a connection that has
+   not sent its whole ClientHello record within 10 seconds is closed, neither
+   intercepted nor relayed. The same bound covers the connection's first
+   bytes, read to tell a `CONNECT` request from a redirected TLS connection:
+   the 10 seconds run from accepting the connection, so one that sends
+   nothing, or stops inside its first bytes, is closed when they pass.
+   A WebSocket upgrade is relayed as an upgrade (☐ pending approval, SAC-M8,
+   2026-12-09): the MITM opens the upstream socket first, and its own
+   `101 Switching Protocols` to the agent carries the `Sec-WebSocket-Protocol`
+   the upstream selected when it is one the agent offered, because a client
+   that offered subprotocols fails the handshake when the answer names none
+   ([RFC 6455 § 4.1](https://www.rfc-editor.org/rfc/rfc6455#section-4.1)). A
+   subprotocol the agent did not offer is not passed on
+   ([§ 4.2.2](https://www.rfc-editor.org/rfc/rfc6455#section-4.2.2)).
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream
@@ -217,7 +239,7 @@ The production-grade path is transparent capture:
    the launcher passes `--monitor-bootstrap <spec>` (and `--ah-session-id`
    explicitly), and the MITM answers the session's first main-loop Anthropic
    Messages request — of the agent's own top-level conversation, when it
-   qualifies — with the Agent Harbor-synthesized `ah agent monitor` launch turn
+   qualifies — with the Agent Harbor-synthesized `ah agent notifications` launch turn
    instead of forwarding it. The turn is recorded in
    `<out-dir>/synthesized-turns.jsonl`, is not emitted as an LLM API call, and
    is folded out of every later request before it is forwarded

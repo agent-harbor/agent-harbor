@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- fix approved by the operator 2026-12-08 (PMB-AREQ6); not implemented yet
   :recorded: 2026-12-04
   :observed_in: agent-harbor 0.6.17 and 0.6.20 (nix profile, =ah claude= wrappers on nixos-ci-bare-003)
   :area: crates/ah-memory-guard, crates/ah-tui/src/record.rs (the recorder's =SIGTERM= path), the command-trace ingest
@@ -120,12 +120,16 @@
 
 * Proposed fix: the recorder's memory guard never ends the agent's session
 
-  Status: proposed (agent-upgrades, 2026-12-05). Not implemented until the
-  formal pin's field data shows recorder stops remain. Its three open
-  questions are with the operator. Amends =specs/Process-Memory-Bounds.md=
-  (PMB-AREQ2, PMB-AREQ3 and § Escalation) for =agent-recorder= only.
+  Status: approved by the operator on 2026-12-08 (relayed by
+  agent-upgrades), as recommended; see § Operator decisions below. Proposed
+  by agent-upgrades on 2026-12-05. Amends =specs/Process-Memory-Bounds.md=
+  (PMB-AREQ2, PMB-AREQ3, the new PMB-AREQ6 and § Escalation of the
+  recorder) for =agent-recorder= only, and
+  =specs/Agent-Notification-Channel.md= § Delivery policy (class 1:
+  =session.memory_pressure=). Not implemented yet: it follows the 0.6.24
+  rollout and 0.6.25 (pin13, test first).
 
-** Proposed PMB-AREQ6: the recorder's own memory never ends its agent
+** PMB-AREQ6 (approved 2026-12-08): the recorder's own memory never ends its agent
 
    When the recorder's guard acts on the recorder's own footprint, it never
    signals the recorded agent or anything the agent started. It sheds its
@@ -194,6 +198,32 @@
       kind? agent-upgrades recommends yes.
    3. The same rule for the daemon's guard? agent-upgrades recommends no, for
       now.
+
+** Operator decisions (2026-12-08, relayed by agent-upgrades)
+
+   All three as recommended:
+
+   1. Q1: the last resort is *detach*. The agent runs on unrecorded; the
+      recorder never stops it.
+   2. Q2: *yes*, =session.memory_pressure= is registered as a class-1 agent
+      notification kind.
+   3. Q3: *not now* for the daemon's guard; it keeps its own escalation.
+
+   The operator also asked whether the cap is reasonable. It stays at the
+   smaller of 25 % of available memory and 8 GiB: the growth was the
+   unbounded command-trace queue, bounded in =2e8567ec45= (0.6.22 on), not
+   a cap too low for a recorder's normal work.
+
+   Recorded in the specs: =specs/Process-Memory-Bounds.md= PMB-AREQ6
+   (approved), PMB-AREQ2 and PMB-AREQ3 amended for the recorder, and
+   § Escalation of the recorder (PMB-AREQ6);
+   =specs/Agent-Notification-Channel.md= § Delivery policy, class 1:
+   =session.memory_pressure=.
+
+* Further occurrence, 2026-12-08: voice-mgr's notification-routing session
+
+  Reported by agent-upgrades: the recorder's memory guard ended voice-mgr's
+  notif-routing session again on 2026-12-08.
 
 * Further occurrence, 2026-12-07 (probable; the confirming log line had rotated away)
 

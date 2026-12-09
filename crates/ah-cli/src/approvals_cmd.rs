@@ -70,6 +70,18 @@ pub struct DecisionProof {
     pub signature: String,
 }
 
+/// What the person is shown of a request before they confirm a decision:
+/// what it does, its category and its session (Note 1219).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestView {
+    /// The step, in one line.
+    pub step: String,
+    /// Its category.
+    pub category: String,
+    /// The session that asked, when there is one.
+    pub session_id: Option<String>,
+}
+
 /// The server's approval front-end routes. Its futures are not `Send`: the
 /// daemon's person credential lives only while its control-socket stream,
 /// which is not `Sync`, stays open.
@@ -82,7 +94,7 @@ pub trait FrontEndApi {
     /// `DELETE /api/v1/approval-front-ends/{name}`.
     async fn revoke(&self, name: &str) -> Result<()>;
     /// What request `request_id` asks for, in one line, to show the person.
-    async fn request_summary(&self, request_id: &str) -> Result<String>;
+    async fn request_summary(&self, request_id: &str) -> Result<RequestView>;
     /// `POST /api/v1/approval-requests/{id}/decision-challenge`.
     async fn challenge(
         &self,
@@ -98,25 +110,106 @@ pub trait FrontEndApi {
     ) -> Result<serde_json::Value>;
 }
 
-/// This platform's decision key store. None is available in this build yet:
-/// the refusal names what is missing (APR-AREQ12).
+/// This platform's decision key store. On Linux it is the key-custody
+/// broker's (APR-AREQ14), refused with a reason when the broker is not
+/// running; elsewhere none is available in this build yet, and the refusal
+/// names what is missing (APR-AREQ12).
 pub fn platform_decision_keys() -> Result<Box<dyn DecisionKeys>> {
-    let missing = if cfg!(target_os = "macos") {
-        "this build cannot hold a decision key yet: its Secure Enclave key store is not \
-         implemented (APR-AREQ12)"
-    } else if cfg!(windows) {
-        "this build cannot hold a decision key yet: its Windows Hello key store is not \
-         implemented (APR-AREQ12)"
-    } else if cfg!(target_os = "linux") {
-        "this build cannot hold a decision key yet: the Linux decision helper (a TPM key used \
-         after polkit confirms you) is not implemented (APR-AREQ12)"
-    } else {
-        "this platform has no decision key store (APR-AREQ12): no Secure Enclave, Windows \
-         Hello or Linux decision helper"
-    };
-    Err(anyhow!(
-        "{missing}; decide approval requests in Agent Harbor's own app or WebUI"
-    ))
+    #[cfg(target_os = "linux")]
+    {
+        platform_decision_keys_at(std::path::Path::new(
+            ah_key_custody::linux::decision_client::DEFAULT_SOCKET,
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = ah_key_custody::macos::decision::MacDecisionKeys::default_dir()
+            .context("HOME is not set, so there is no place for the decision keys")?;
+        let keys = ah_key_custody::macos::decision::MacDecisionKeys::new(&dir)
+            .with_context(|| format!("the decision key directory {}", dir.display()))?;
+        Ok(Box::new(SecureEnclaveDecisionKeys(keys)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let missing = if cfg!(windows) {
+            "this build cannot hold a decision key yet: its Windows Hello key store is not \
+             implemented (APR-AREQ12)"
+        } else {
+            "this platform has no decision key store (APR-AREQ12): no Secure Enclave, Windows \
+             Hello or Linux decision helper"
+        };
+        Err(anyhow!(
+            "{missing}; decide approval requests in Agent Harbor's own app or WebUI"
+        ))
+    }
+}
+
+/// The Secure Enclave keys of this user as [`DecisionKeys`] (macOS, APR-AREQ12
+/// piece 2): the public half base64url, the signature DER base64url (the
+/// server takes DER).
+#[cfg(target_os = "macos")]
+struct SecureEnclaveDecisionKeys(ah_key_custody::macos::decision::MacDecisionKeys);
+
+#[cfg(target_os = "macos")]
+impl DecisionKeys for SecureEnclaveDecisionKeys {
+    fn create(&self, name: &str) -> Result<String> {
+        Ok(URL_SAFE_NO_PAD.encode(self.0.create(name)?))
+    }
+
+    fn sign(&self, name: &str, message: &[u8], prompt: &str) -> Result<String> {
+        Ok(URL_SAFE_NO_PAD.encode(self.0.sign(name, message, prompt)?))
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        Ok(self.0.delete(name)?)
+    }
+}
+
+/// The key-custody broker on `socket` as the decision key store (Linux,
+/// APR-AREQ14).
+#[cfg(target_os = "linux")]
+pub fn broker_decision_keys(socket: &std::path::Path) -> Box<dyn DecisionKeys> {
+    Box::new(BrokerDecisionKeys {
+        client: ah_key_custody::linux::decision_client::DecisionClient::new(socket),
+    })
+}
+
+/// [`platform_decision_keys`] with the broker's socket at `socket` (Linux).
+#[cfg(target_os = "linux")]
+pub fn platform_decision_keys_at(socket: &std::path::Path) -> Result<Box<dyn DecisionKeys>> {
+    if !socket.exists() {
+        bail!(
+            "this host holds no decision keys: the Linux decision helper (the key-custody \
+             broker at {}) is not running; a host whose NixOS configuration enables \
+             services.agent-harbor.key-custody.approvalDecisions runs it (APR-AREQ15). Decide \
+             approval requests in Agent Harbor's own app or WebUI",
+            socket.display()
+        );
+    }
+    Ok(broker_decision_keys(socket))
+}
+
+/// The broker's decision keys, as [`DecisionKeys`].
+#[cfg(target_os = "linux")]
+struct BrokerDecisionKeys {
+    client: ah_key_custody::linux::decision_client::DecisionClient,
+}
+
+#[cfg(target_os = "linux")]
+impl DecisionKeys for BrokerDecisionKeys {
+    fn create(&self, name: &str) -> Result<String> {
+        let public_key = self.client.create(name)?;
+        Ok(URL_SAFE_NO_PAD.encode(public_key))
+    }
+
+    fn sign(&self, name: &str, message: &[u8], prompt: &str) -> Result<String> {
+        let signature = self.client.sign(name, message, prompt)?;
+        Ok(URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        Ok(self.client.delete(name)?)
+    }
 }
 
 /// Enrol front-end `name`: create its decision key, then send the key's
@@ -167,7 +260,7 @@ pub async fn decide(
     request_id: &str,
     decision: &ApprovalDecisionRequest,
 ) -> Result<serde_json::Value> {
-    let summary = api.request_summary(request_id).await?;
+    let view = api.request_summary(request_id).await?;
     let challenge = api
         .challenge(request_id, decision)
         .await
@@ -187,7 +280,19 @@ pub async fn decide(
         ApprovalVerdict::Approve => "Approve",
         ApprovalVerdict::Reject => "Reject",
     };
-    let prompt = format!("{verdict} approval request {request_id}: {summary}");
+    // The prompt names what is decided, for which session, and as which
+    // front-end: on a platform where another process of the person could ask
+    // for a signature with its own wording (macOS, Note 1219), a spoof at
+    // least reads differently from the real thing.
+    let session = view
+        .session_id
+        .as_deref()
+        .map(|session| format!(", session {session}"))
+        .unwrap_or_default();
+    let prompt = format!(
+        "{verdict} approval request {request_id} for front-end {front_end}: {} ({}{session})",
+        view.step, view.category
+    );
     let signature = keys
         .sign(front_end, &message, &prompt)
         .with_context(|| format!("signing the decision as front-end {front_end}"))?;
@@ -379,14 +484,18 @@ impl FrontEndApi for ServerApi {
         Ok(())
     }
 
-    async fn request_summary(&self, request_id: &str) -> Result<String> {
+    async fn request_summary(&self, request_id: &str) -> Result<RequestView> {
         let path = format!("/api/v1/approval-requests/{}", segment(request_id));
         let request: ApprovalRequest = self
             .rest()?
             .get_json(&path)
             .await
             .with_context(|| format!("reading approval request {request_id}"))?;
-        Ok(format!("{} ({})", request.step.summary, request.category))
+        Ok(RequestView {
+            step: request.step.summary,
+            category: request.category,
+            session_id: request.session_id,
+        })
     }
 
     async fn challenge(

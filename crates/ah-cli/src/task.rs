@@ -2252,6 +2252,7 @@ impl TaskCreateArgs {
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             };
 

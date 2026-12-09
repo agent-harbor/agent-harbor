@@ -1,0 +1,40 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-llm-oneshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "One-shot LLM calls: one short question to the user's own agent CLI, launched non-interactively through `ah` (specs/One-Shot-LLM-Calls.md)"
+
+[dependencies]
+# `installed_version`: the binary an `ah` launch of the agent runs, and its
+# version, which picks the per-agent table row.
+ah-agents = { workspace = true }
+ah-domain-types = { workspace = true }
+# The per-agent table ships in ah-lib (`agent-config/one-shot.toml`).
+ah-lib-loader = { workspace = true }
+# The answer is validated against the caller's schema, as the REST server
+# validates a declared output shape (crates/ah-rest-server/src/output_schema.rs).
+jsonschema = "0.29"
+# The deadline kills the launch's whole process group.
+nix = { workspace = true, features = ["signal"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The `ah` and `llm-api-proxy` this workspace built (nextest setup scripts).
+ah-test-paths = { workspace = true }
+# The tests launch the real installed harness through the real `ah` against
+# the LLM API proxy's scenario mock, with the launcher e2e suite's helpers.
+launcher-commands-e2e = { path = "../../tests/e2e-tests/launcher-commands" }
+serial_test = { workspace = true }
+which = { workspace = true }

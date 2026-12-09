@@ -706,13 +706,27 @@ so its adapter gives a non-interactive launch a closed stdin. On a direct
 launch the agent's stdin is the recorder's pseudo-terminal, or with
 `--no-record` the caller's own stdin.
 
+A recorded launch whose own stdin is not a terminal gives that stdin to the
+agent itself, and still records the session. This serves a caller
+that feeds the agent a stream of questions, such as a warm one-shot session
+([One-Shot-LLM-Calls.md](../One-Shot-LLM-Calls.md), Warm sessions). The
+operator, 2026-12-09 (relayed by voice-mgr): "warm must be recorded". The
+agent's stdin is then the caller's pipe, not the pseudo-terminal: a
+pseudo-terminal would echo the input into the recording, apply line editing,
+and turn the caller's end-of-file into a control character. The agent's output
+still goes through the pseudo-terminal, so the recording, the viewer and the
+output watch are as on any launch. A launch with `--non-interactive` keeps its
+closed stdin
+([the issue](../../issues/2026-12-09-a-recorded-launch-gives-the-agent-no-input-from-a-pipe.org)).
+_Approved 2026-12-09 by ZK (recorder: the agent gets the pipe itself, output through the PTY)._
+
 ### One-shot launches end after the answer
 
 A one-shot launch takes exactly the turn its prompt starts. Nothing Agent
 Harbor adds may start another turn or add text to the answer, which is the
 caller's result:
 
-- No `ah agent monitor` bootstrap
+- No `ah agent notifications` bootstrap
   ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)): the
   monitor runs under Claude Code's `Monitor` tool, and `claude -p` waits for
   that background watch and answers its expiry and its events with new
