@@ -269,7 +269,10 @@ cross-task, cross-OS, cross-subsystem, and human recipients alike.
 A message from another agent is delivered through `Session::deliver(body, from: {
 kind: "agent", session: <sender> })` and rendered to the recipient exactly like any
 participant message — resuming the recipient if it is dormant. A sender in the same
-tenant trust domain is `Trusted` and gets a `[from: <sender> (agent)]` header; a
+tenant trust domain is `Trusted` and gets the agent tag line in the fleet tooling's style,
+`[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`
+(approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-AREQ7), so a turn it starts is never
+read as the operator's own; a
 sender across a trust boundary (e.g. a [delegated agent](Delegated-Agent-Layer.md)) is
 `Untrusted` and wrapped. A **human** recipient's reply arrives as an attributed
 `ChannelParticipant` (`[from: Dana (sre), replying]`). Loop-prevention and rate limits
@@ -370,7 +373,7 @@ bespoke message-sending function-call tool:
 
 End to end: the agent runs `ah agent command message` (or calls the SDK) → the server
 resolves the recipient and dispatches — an `agent` participant `Session::deliver`
-(recipient receives `[from: <sender> (agent)]`) or a Notification to a person (their
+(recipient receives the agent tag line, `[agent message from <sender> (<host>) via Agent Harbor, not typed by the operator]`) or a Notification to a person (their
 reply returns attributed) — recorded on both sides. No agent ever writes to another's
 process directly; every hop is an authorized, attributed, recorded delivery. The
 directory, recipient types, and governing policy are specified in
@@ -378,17 +381,17 @@ directory, recipient types, and governing policy are specified in
 
 ## Trust and Framing Summary
 
-| Source                                            | `ParticipantKind`    | Default trust                                   | Delivered as                              |
-| ------------------------------------------------- | -------------------- | ----------------------------------------------- | ----------------------------------------- |
-| Session launcher                                  | `Owner`              | Trusted                                         | `[from: Alice (owner)]`                   |
-| Invited human (drive)                             | `Collaborator`       | Trusted (authenticated)                         | `[from: Bob (guest)]`                     |
-| Public/anonymous co-driver                        | `Collaborator`       | Untrusted unless elevated                       | `<participant_message trust="untrusted">` |
-| Manager                                           | `Manager`            | Trusted                                         | `[from: Manager]`                         |
-| Bound channel user                                | `ChannelParticipant` | Per RBAC (bound → trusted; unbound → untrusted) | header or wrapped                         |
-| Another agent (peer / resource / subsystem owner) | `PeerAgent`          | Trusted (same trust domain)                     | `[from: windows-builder (agent)]`         |
-| Cross-boundary agent                              | `PeerAgent`          | Untrusted                                       | `<participant_message trust="untrusted">` |
-| Human replying to an agent's message              | `ChannelParticipant` | Per org role                                    | `[from: Dana (sre), replying]`            |
-| Host lifecycle/tool                               | `System`             | Trusted                                         | system note (no `from:` header)           |
+| Source                                            | `ParticipantKind`    | Default trust                                   | Delivered as                                                                                |
+| ------------------------------------------------- | -------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Session launcher                                  | `Owner`              | Trusted                                         | `[from: Alice (owner)]`                                                                     |
+| Invited human (drive)                             | `Collaborator`       | Trusted (authenticated)                         | `[from: Bob (guest)]`                                                                       |
+| Public/anonymous co-driver                        | `Collaborator`       | Untrusted unless elevated                       | `<participant_message trust="untrusted">`                                                   |
+| Manager                                           | `Manager`            | Trusted                                         | `[from: Manager]`                                                                           |
+| Bound channel user                                | `ChannelParticipant` | Per RBAC (bound → trusted; unbound → untrusted) | header or wrapped                                                                           |
+| Another agent (peer / resource / subsystem owner) | `PeerAgent`          | Trusted (same trust domain)                     | `[agent message from windows-builder (lab-01) via Agent Harbor, not typed by the operator]` |
+| Cross-boundary agent                              | `PeerAgent`          | Untrusted                                       | `<participant_message trust="untrusted">`                                                   |
+| Human replying to an agent's message              | `ChannelParticipant` | Per org role                                    | `[from: Dana (sre), replying]`                                                              |
+| Host lifecycle/tool                               | `System`             | Trusted                                         | system note (no `from:` header)                                                             |
 
 The trust column is policy, not hardcoded: a tenant can require that even invited
 collaborators are framed untrusted (maximally cautious), and channel RBAC

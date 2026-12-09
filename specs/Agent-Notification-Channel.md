@@ -239,7 +239,25 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
 - **A message from another session carries its text inline.** This is a
   narrow exception to the class's rule that a sender's words never ride the
   channel, and it covers only a message whose sender the hub authenticated as
-  a session. The event's frame names that sending session by its id, its name
+  a session. _Approved 2026-12-09 by ZK (relayed by agent-upgrades), in his
+  words: "The default delivery method should be a line produced by the ah
+  agent monitor mechanism (which I recently requested to be renamed to ah
+  agent notifications). When this is not possible, messages should be
+  delivered in a way similar to how our ~/dotfiles fleet tooling delivers
+  them (appearing from me, but explicitly tagged as an agent message from
+  another session)."_ A server authenticates a sending session by the
+  session's own capability token (`AH_SESSION_TOKEN`, scheme
+  `AhSessionToken`), presented on the session prompt route or the messages
+  route of the daemon that launched it (REST-Service/API.md § Send Prompt to
+  Existing Session, "A session as the sender"). `ah session prompt` and
+  `ah agent command message` present it when they run inside a session. The
+  sender is the token's session, recorded by the server; the frame's name and
+  host are the server's record of that session, never the request's. A
+  sender on another machine is not authenticated as a session: nothing yet
+  binds a device's identity to a credential the hub checks, so such a message
+  stays a turn or a pointer. With an active channel the message arrives as
+  **one line** of the recipient's `ah agent notifications` output that
+  carries the framed text itself, not only a pointer to fetch. The event's frame names that sending session by its id, its name
   and its host, as the hub authenticated them, and says that the text below is
   that session's words, not Agent Harbor's. The text is quoted as data: every
   line prefixed, every control character other than a newline or a tab
@@ -255,7 +273,17 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
 - **The fallback mimics the fleet tooling.** A session with no active channel
   receives the message as a prompt, typed at its next turn boundary into an
   empty composer as one bracketed paste, with the submit verified (§ "TUI
-  injection", "Delivered prompts share the gate").
+  injection", "Delivered prompts share the gate"). A message from an agent
+  typed this way, whether from a session the server authenticated or a peer
+  agent a privileged credential asserted, opens with one tag line in the
+  fleet tooling's style (approved 2026-12-09 by ZK, relayed by agent-upgrades):
+  `[agent message from <session name> (<host>) via Agent Harbor, not typed by
+the operator]`, followed by the text. It replaces the participant header
+  such a sender got (`[from: <sender> (agent)]`,
+  [Multi-Participant-Sessions.md § Trust and Framing Summary](Multi-Participant-Sessions.md#trust-and-framing-summary)),
+  so the turn is never mistaken for the operator's own. The name and host are
+  the server's record of the sending session; a sender with no recorded host
+  is tagged `(host not reported)`. A human's prompt carries no tag.
 - **The sender sees whether the message arrived.** `accepted` when Agent
   Harbor has recorded the message. `delivered` when the session's reader has
   written the pointer into the agent, or the fallback's submit was verified.
@@ -285,6 +313,14 @@ Observed when it holds:
 - A message from another session arrives with its text inline, inside a
   frame that names the sending session's id, name and host. A text that
   contains a forged header or end marker stays inside the frame, prefixed.
+- That message, sent by `ah session prompt` inside the sending session on the
+  same daemon, is one line of the recipient's `ah agent notifications`
+  output. Without a channel it is typed as a turn whose first line is
+  `[agent message from <session name> (<host>) via Agent Harbor, not typed by
+the operator]`.
+- A request presenting another session's identity in its body, or a device
+  id with a plain credential, is not a session sender: it stays a turn or a
+  pointer.
 - A message from outside the substrate arrives as a pointer, with no word of
   its text in the event.
 - The same prompt to a session without a channel is typed and submitted
