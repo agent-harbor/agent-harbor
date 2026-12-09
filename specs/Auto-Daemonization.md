@@ -3334,6 +3334,17 @@ under load. The tables read as follows:
     because the daemon does not answer or refuses, counts the starting point
     as in use, so the collector deletes nothing. Its claims stay in the file:
     the starting points are this host's own.
+    - On a SQLite host the claim is a single statement, as before: it claims
+      the starting point only if no session uses it.
+    - On such a hub that cannot hold, because the claim is in the file and the
+      sessions are in the hub's database. So the collector checks with the
+      hub, claims locally, and checks again before deleting. Any doubt (in
+      use, no answer, a refusal) gives the claim back and deletes nothing.
+    - One window remains: a launch that looked the starting point up before
+      the claim, and registers its session after the second check. It is the
+      same race a single host has today between a launch's lookup and its
+      registration (amended 2026-12-09, hub-ha's ruling, which the operator
+      agreed).
   - These operations give a caller nothing it could not already read or
     write. They are served on the same-user control socket, behind the
     session-write request's own gate, and a lookup by session id or by a list
