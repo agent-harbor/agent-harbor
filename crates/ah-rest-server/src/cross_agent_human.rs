@@ -170,7 +170,7 @@ pub fn human_reply_participant(recipient: &ResolvedRecipient, reply_body: &str) 
 // `claims.sub`.
 
 /// Optional display name the outbound peer message is attributed *as*
-/// (`[from: <display> (agent)]`). This is **cosmetic** attribution only — it
+/// (the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`)). This is **cosmetic** attribution only — it
 /// carries no authority. Falls back to the principal's `sub`, then the session
 /// id.
 const HDR_FROM_DISPLAY: &str = "x-ah-from-display";
@@ -487,7 +487,7 @@ pub async fn handle_cross_agent_request(
 }
 
 /// Deliver a resolved cross-agent message into a peer agent session via the
-/// attributed-delivery seam, framed `[from: <sender> (agent)]`.
+/// attributed-delivery seam, framed the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`).
 ///
 /// **`--await` for peer agents is explicit:** awaiting a peer agent's reply
 /// inline would need a park/resume registry keyed on the correlation id for agent

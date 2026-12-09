@@ -279,6 +279,10 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     KeyScopeEntry::host("daemon"),
     KeyScopeEntry::host("daemon.idle-timeout-secs")
         .admitting("`ah server start --idle-timeout` flag"),
+    // The daemon's fleet balance model (Fleet-Balance/Balance-Model.md): one
+    // balance per organization over every repository on the host, read from
+    // the host layers including the daemon's environment.
+    KeyScopeEntry::host("fleet-balance").admitting("AH_FLEET_BALANCE_* environment"),
     // Fleet enrollment declarations (Self-Hosted-Fleet.md §3.2.1, §3.2.2):
     // they name a key file and a server to send the key to.
     KeyScopeEntry::host("servers.*.enroll"),

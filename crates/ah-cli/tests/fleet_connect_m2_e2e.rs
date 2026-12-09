@@ -673,3 +673,202 @@ async fn e2e_logout_removes_enrollment_and_wipes_identity() -> Result<()> {
     proxy.stop();
     Ok(())
 }
+
+// =============================================================================
+// e2e_a_hand_over_keeps_the_executor_on_the_server
+// =============================================================================
+
+/// Auto-Daemonization § Automatic fleet enrollment, step 4 (amended
+/// 2026-12-08, operator): a daemon drained for a hand-over says nothing to
+/// its servers. It sends no `Goodbye`, and it does not close its enrollment
+/// connection, so the server never releases the executor because of the
+/// hand-over; the successor's enrollment takes the executor over. A
+/// successful hand-over therefore never drops the executor, or the sessions
+/// the server holds for it, from the server
+/// (`issues/2026-12-08-a-hand-over-drain-announces-goodbye-so-the-hub-drops-the-executor-even-when-a-successor-takes-over.org`).
+///
+/// The hand-over is a real `ah server activate-installed-version` of the
+/// same build (an external-immutable package root whose `bin/ah` is the
+/// binary under test), from the logged-in daemon to its successor. The
+/// server's database is polled throughout: the executor's gateway row must
+/// never be released (`owner_node` NULL). The server's own log must hold no
+/// decoded `Goodbye` for the executor, and afterwards the successor serves
+/// and owns the same executor id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_a_hand_over_keeps_the_executor_on_the_server() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "e2e_a_hand_over_keeps_the_executor_on_the_server")?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let mut platform = start_platform(&root, &mut log).await?;
+    let proxy = start_auth_proxy(&platform.rest_base).await?;
+    let user = UserHost::new(&root)?;
+
+    let login = user.run_ah(
+        &["login", "--server", &proxy.base, "--device-code", "--json"],
+        &mut log,
+    )?;
+    assert!(
+        login.status.success(),
+        "ah login must succeed; {}",
+        log.context()
+    );
+    wait_for_pid_file(&user.pid_file, READY_TIMEOUT, false)
+        .await
+        .with_context(|| format!("the daemon must come up; {}", log.context()))?;
+    let predecessor = user
+        .daemon_pid()
+        .with_context(|| format!("the daemon's PID file names no pid; {}", log.context()))?;
+
+    let pool = server_db(&platform.db_path).await?;
+    let gateway = wait_for_claimed_gateway(&pool, ENROLL_TIMEOUT, &log).await?;
+    let executor_id = gateway.executor_id.clone();
+    log.record(format!(
+        "enrolled executor_id={executor_id}, predecessor pid {predecessor}"
+    ));
+
+    // Watch the gateway row from now until the successor owns it: any poll
+    // that finds it released is a drop the hand-over caused.
+    let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = {
+        let pool = pool.clone();
+        let executor_id = executor_id.clone();
+        let watching = watching.clone();
+        tokio::spawn(async move {
+            let mut released_polls = 0usize;
+            let mut polls = 0usize;
+            while watching.load(std::sync::atomic::Ordering::SeqCst) {
+                let owner: Option<Option<String>> = sqlx::query_scalar(
+                    "SELECT owner_node FROM executor_gateways WHERE executor_id = ?",
+                )
+                .bind(&executor_id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap_or(None);
+                polls += 1;
+                if !matches!(owner, Some(Some(_))) {
+                    released_polls += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (polls, released_polls)
+        })
+    };
+
+    // The package root the activation hands over to: this build, as an
+    // immutable root (the shape a Nix store path has).
+    let version_dir = root.join("installed/agent-harbor-handover");
+    std::fs::create_dir_all(version_dir.join("bin"))?;
+    std::os::unix::fs::symlink(ah_bin(), version_dir.join("bin/ah"))?;
+    let activation_store = root.join("activation-store");
+    let mut activate = user.command();
+    activate
+        .args([
+            "server",
+            "activate-installed-version",
+            "--installed-version-dir",
+        ])
+        .arg(&version_dir)
+        .args(["--storage-mode", "external-immutable", "--activation-store"])
+        .arg(&activation_store)
+        .args(["--runtime-channel", "nix", "--pid-file"])
+        .arg(&user.pid_file)
+        .arg("--control-sock")
+        .arg(&user.control_sock)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let activated = tokio::task::spawn_blocking(move || activate.output())
+        .await
+        .context("join the activation")?
+        .context("run ah server activate-installed-version")?;
+    log.record(format!(
+        "activation: {:?}\nstdout: {}\nstderr: {}",
+        activated.status,
+        String::from_utf8_lossy(&activated.stdout),
+        String::from_utf8_lossy(&activated.stderr)
+    ));
+    assert!(
+        activated.status.success(),
+        "the hand-over must succeed; {}",
+        log.context()
+    );
+    let successor = user
+        .daemon_pid()
+        .with_context(|| format!("no daemon serves after the hand-over; {}", log.context()))?;
+    assert_ne!(
+        successor,
+        predecessor,
+        "a successor must serve after the hand-over; {}",
+        log.context()
+    );
+
+    // The successor's enrollment owns the executor again.
+    let reclaim_deadline = Instant::now() + ENROLL_TIMEOUT;
+    let mut reclaimed = false;
+    while Instant::now() < reclaim_deadline {
+        let owner: Option<Option<String>> =
+            sqlx::query_scalar("SELECT owner_node FROM executor_gateways WHERE executor_id = ?")
+                .bind(&executor_id)
+                .fetch_optional(&pool)
+                .await
+                .context("poll gateway ownership after the hand-over")?;
+        if matches!(owner, Some(Some(_))) {
+            reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Keep watching until the predecessor is gone: its exit is when a closed
+    // connection would release the row.
+    let _ = wait_until(Duration::from_secs(60), || {
+        !ah_cli::daemon::is_pid_alive(predecessor)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    watching.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (polls, released_polls) = watcher.await.context("join the gateway watcher")?;
+    log.record(format!(
+        "gateway polls {polls}, released in {released_polls}"
+    ));
+
+    let goodbye = platform
+        .server_log()
+        .lines()
+        .any(|line| line.contains("Executor sent Goodbye") && line.contains(&executor_id));
+    assert!(
+        !goodbye,
+        "a daemon drained for a hand-over must send no Goodbye for {executor_id}; {}",
+        log.context()
+    );
+    assert_eq!(
+        released_polls,
+        0,
+        "the server released executor {executor_id}'s gateway during the hand-over \
+         ({released_polls} of {polls} polls): the hand-over dropped the executor; {}",
+        log.context()
+    );
+    assert!(
+        reclaimed,
+        "the successor must own executor {executor_id}; {}",
+        log.context()
+    );
+    let rows: Vec<GatewayRow> =
+        sqlx::query_as("SELECT executor_id, owner_node, svid_serial FROM executor_gateways")
+            .fetch_all(&pool)
+            .await
+            .context("list gateways after the hand-over")?;
+    assert_eq!(
+        rows.len(),
+        1,
+        "the machine must stay one fleet entry across the hand-over; rows={rows:?}; {}",
+        log.context()
+    );
+
+    let _ = signal_daemon_stop(&user);
+    if let Some(mut child) = platform.server.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    proxy.stop();
+    Ok(())
+}

@@ -2632,6 +2632,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::BudgetOverrideApproved(_) => {
                             "BudgetOverrideApproved".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::BudgetConstraintExpired(_) => {
+                            "BudgetConstraintExpired".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::DispatcherRestarted(_) => {
                             "DispatcherRestarted".to_string()
                         }
@@ -2745,6 +2748,9 @@ impl GenericLocalTaskManager {
                         }
                         ah_rest_api_contract::types::SessionEvent::CommandReturned(_) => {
                             "CommandReturned".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionSupervision(_) => {
+                            "SessionSupervision".to_string()
                         }
                     };
                     tracing::trace!(
@@ -4033,6 +4039,21 @@ pub(crate) fn budget_approved_message(
     )
 }
 
+/// The log line of a [`BudgetConstraintExpired`] event, shared by the local
+/// and REST task managers.
+///
+/// [`BudgetConstraintExpired`]: ah_rest_api_contract::SessionEvent::BudgetConstraintExpired
+pub(crate) fn budget_constraint_expired_message(
+    event: &ah_rest_api_contract::SessionBudgetConstraintExpiredEvent,
+) -> String {
+    format!(
+        "budget hold cleared: the {} {} {} ceiling no longer blocks the session",
+        String::from_utf8_lossy(&event.scope),
+        String::from_utf8_lossy(&event.window),
+        String::from_utf8_lossy(&event.unit),
+    )
+}
+
 /// Convert a SessionEvent from the REST API contract to a core SessionEvent
 fn convert_api_session_event(
     api_event: ah_rest_api_contract::types::SessionEvent,
@@ -4088,6 +4109,12 @@ fn convert_api_session_event(
         ApiSessionEvent::BudgetOverrideApproved(event) => Some(SessionEvent::Log {
             level: LogLevel::Info,
             message: budget_approved_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
+        ApiSessionEvent::BudgetConstraintExpired(event) => Some(SessionEvent::Log {
+            level: LogLevel::Info,
+            message: budget_constraint_expired_message(&event),
             tool_execution_id: None,
             ts: datetime_ts,
         }),
@@ -4436,6 +4463,9 @@ fn convert_api_session_event(
         // from the session's events; the in-process task model has no view
         // of them yet, so they are not bridged.
         ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => None,
+        // A supervision record (Agent Session Supervision §10.1); the
+        // in-process task model has no view of it.
+        ApiSessionEvent::SessionSupervision(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

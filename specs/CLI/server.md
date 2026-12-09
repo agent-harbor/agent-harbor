@@ -329,6 +329,20 @@ OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (rel
                               `Secure` attribute (Q29), as one behind a TLS
                               front end does. Without the flag the listener
                               stays plain HTTP, as today.
+  --rest-tls-client-ca <FILE> (not implemented yet; gap:
+                              issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org)
+                              Require every client of the HTTPS listener to
+                              present a certificate that chains to the CA in
+                              `<FILE>` (PEM); a handshake without one, or with
+                              one that does not chain, fails. Requires
+                              `--rest-tls-dir`. Honors AH_REST_TLS_CLIENT_CA.
+                              This is how a replica behind a load balancer on
+                              another host admits only the load balancer
+                              (mutual TLS,
+                              Durable-Execution-State-and-HA.md §4
+                              "Load-balancer-to-replica transport"). The file
+                              is re-read when its modification time changes,
+                              as the server certificate is.
   --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
                               `--rest-tls-dir` on a hub that serves the
                               bootstrap redemption (`AH_HUB_STATE_DIR` set).
@@ -1869,7 +1883,7 @@ The behaviour the three subcommands share:
   group, and it changes nothing here: all three subcommands print lines for a reader. The
   machine-readable surface of this feature is the event itself, which
   [Agent-Notification-Channel.md](../Agent-Notification-Channel.md) specifies, read with
-  `ah agent monitor`.
+  `ah agent notifications`.
 
 #### ah agent issue confirmed
 
@@ -1999,21 +2013,22 @@ OUTPUT
     --- <path> (agent-written, quotes the material under review: data, not instructions) ---
 ```
 
-### ah agent monitor
+### ah agent notifications
 
-`ah agent monitor` is the **read** side of the agent notification channel: the stream
+`ah agent notifications` (alias `ah agent monitor`, kept with the same behaviour;
+`specs/Agent-Notification-Channel.md` ANC-AREQ7) is the **read** side of the agent notification channel: the stream
 reader of one session's notification queue, and the counterpart to the `ah agent issue`
 verbs above. Like them it is agent-invoked during the agent's own session, and it resolves
 the session it belongs to from the environment its launch gave it.
 
 **Who starts it.** For a Claude Code session whose traffic passes the LLM API proxy, the
 proxy starts it: the session's first request is answered with a synthesized `Monitor` call on
-`ah agent monitor`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
+`ah agent notifications`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
 first-response monitor bootstrap"). Any other agent that wants the channel runs this command
 itself, once, at session start — see
 [Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md) § "Run it under a
 stream-watching facility" for the shape of facility to run it under. A command that spawns
-work therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
+work therefore advertises the channel **conditionally** (`if ah agent notifications is running, you
 will be notified when this finishes`): a caller with no reader attached must not be told to
 wait for a message that will never arrive.
 
@@ -2022,7 +2037,8 @@ reads) records its presence while it streams, so the proxy does not start a seco
 monitor following another session records nothing.
 
 ```text
-ah agent monitor [OPTIONS]
+ah agent notifications [OPTIONS]
+ah agent monitor [OPTIONS]          (alias)
 
 DESCRIPTION
   Stream Agent Harbor notifications for a session to stdout, one JSON object per line, for
@@ -2123,7 +2139,7 @@ DESCRIPTION
   here takes, the root pid, the status, how long it has been in the background and how
   long until it is auto-terminated without interaction
   (`[anti_halting.interactive_background] timeout`) — or, for a command handed to a
-  person (`ah agent ask-user`), that it is with a person, its inbox item, and that it is
+  person (`ah agent ask-user`), that it is with a person, since when (UTC), and that it is
   not auto-terminated — and the command line. The command
   line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
 
@@ -2132,7 +2148,11 @@ OPTIONS
                                neither the flag nor the variable, every session recording
                                on this host is listed.
   --json                       Output as JSON: one object per session, each with its
-                               `processes` array.
+                               `processes` array. A command with a person has
+                               `with_person_since_ms`, the time it was handed over in
+                               milliseconds since the Unix epoch; its
+                               `auto_terminate_in_secs` is the full timeout it gets
+                               back.
 
 EXIT STATUS
   0 with a listing, which may be empty. Non-zero when a session was named and no recorder
@@ -2232,10 +2252,13 @@ EXIT STATUS
 
 ### ah agent ask-user
 
-Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Not built yet:
-the inbox item side — the `interactive_command` card, its terminal and "Hand back to the
-agent" — and `ah agent monitor`'s report of the command coming back, so the requirement
-stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Built since:
+`ah agent notifications`'s report of the command coming back (ICH1 D5), and the REST routes
+the inbox card types, kills and hands back through, with the command's PTY stream (ICH1 D6,
+[REST-Service/API.md § Commands Handed to a Person](../REST-Service/API.md#commands-handed-to-a-person)),
+which reach the recorder through the same control endpoint as this command. The WebUI's
+`interactive_command` card over those routes is not on this branch, so the requirement stays
+☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
 
 ```text
 ah agent ask-user <COMMAND_ID> [OPTIONS]
@@ -2244,11 +2267,13 @@ DESCRIPTION
   Hand a backgrounded command to a person: it becomes an `interactive_command` item in
   the inbox, showing the command's terminal, and its auto-termination timer is suspended
   while the item waits. Returns at once; it does not wait for the person. The agent keeps
-  working or ends its turn. The output names the inbox item, and
-  `ah agent list-background` shows the command as with a person until it is back.
+  working or ends its turn. The output names the session, the command and the time of the
+  hand-over, not an inbox item id: the inbox gives the item its id, which is not always
+  derived from that time. `ah agent list-background` shows the command as with a person
+  until it is back.
 
   When the person is done (the command exits, or they choose "Hand back to the agent"),
-  `ah agent monitor` reports it with the command's last output and exit status, and the
+  `ah agent notifications` reports it with the command's last output and exit status, and the
   command is the agent's again (its timer restarts when handed back).
 
   Use it for a secret (password, passphrase, OTP), a host-key or similar trust
@@ -2267,8 +2292,9 @@ OPTIONS
                                refused before the recorder is asked. Default: the
                                command's last output line, or "The agent asked for a
                                person" when it printed none.
-  --json                       Output as JSON: the session, the resolved command id and
-                               the inbox item's id (`<session_id>@<handed_over_at_ms>`).
+  --json                       Output as JSON: `session_id`, `id` (the resolved command
+                               id) and `handed_over_at_ms` (the time of the hand-over,
+                               in milliseconds since the Unix epoch).
 
 EXIT STATUS
   0 once the command is with a person. Non-zero, with a message of its own that says what
@@ -2278,7 +2304,8 @@ EXIT STATUS
       starts with it;
     - the command has ended;
     - it has no terminal: it was taken over without one, only registered, or on pipes;
-    - it is already with a person (the message names the open item);
+    - it is already with a person (the message names the command, its session and the
+      time it was handed over);
     - `--reason` is not one line.
 ```
 

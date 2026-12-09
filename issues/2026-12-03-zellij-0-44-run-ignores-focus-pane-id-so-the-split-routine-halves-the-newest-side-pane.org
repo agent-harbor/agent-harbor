@@ -1,0 +1,97 @@
+#+TITLE: zellij 0.44.1's `zellij run` ignores `focus-pane-id`, so from the fourth view on the split routine halves the newest side pane
+
+* Issue
+  :PROPERTIES:
+  :status: open (known limit accepted by the operator, 2026-12-03)
+  :recorded: 2026-12-03
+  :observed_in: agent-harbor @ 0aaae65891 with the =m3-open-tools= working tree (M3 of =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org=), zellij 0.44.1, nixos-ci-bare-002, 2026-12-02 and 2026-12-03
+  :area: =crates/ah-tui-multiplexer/src/view_placement.rs= (=split_beside_viewer=, the zellij applier), =crates/ah-mux/src/zellij.rs= (=split_pane=, =focus_pane=), =crates/ah-cli/tests/split_routine_zellij.rs=
+  :severity: low (the session's pane is still split only once; later views are smaller than the planner intends)
+  :END:
+
+* Observed
+
+  =specs/Clickable-Identifiers.md= § Split routine, "zellij": the zellij
+  backend's =split_pane= ignores the target, so the applier focuses the
+  planned pane before splitting it. On zellij 0.44.1 that focus does not
+  steer the split:
+
+  - a pane that =zellij run= opened from the CLI keeps a focus of its own
+    (=zellij action list-panes --json= then shows two panes with
+    =is_focused: true=);
+  - =zellij action focus-pane-id <pane>= moves the user's client focus,
+    not that one, so the next =zellij run= splits the newest pane;
+  - a 3 s pause after the focus, =zellij action new-pane= instead of
+    =run=, and =run= without =--session= change nothing;
+  - =zellij run --near-current-pane= with =ZELLIJ_PANE_ID= set prints a
+    new pane id that never appears in =list-panes=.
+
+  The same happens with the split routine itself, run from a viewer
+  process inside a zellij pane as in production
+  (=split_routine_zellij=, 2026-12-02; columns per pane after each tool,
+  anchor =terminal_1=): terminal =0:100 1:50 2:50=; editor
+  =0:100 1:50 2:25 3:25=; changes =0:99 1:50 2:25 3:13 4:13=; another
+  terminal =0:100 1:50 2:25 3:13 4:6 5:6=. The planner chose =terminal_2=
+  (25 columns, the largest side pane) for the fourth; zellij split
+  =terminal_4=, the newest. The first three views coincide with the newest
+  pane, so they land where planned, and the anchor is split once.
+
+  The operator decided on 2026-12-03 to keep real zellij panes and accept
+  this as a known limit; the routine keeps focusing first, which is right
+  for a zellij that honours it.
+
+* Expected
+
+  =specs/Clickable-Identifiers.md= § Split routine, "Layout": each view
+  after the first halves the largest of the routine's side panes (the most
+  recently opened among equals); "zellij": the applier focuses that planned
+  pane before =split_pane=, so zellij splits it. The fourth view should
+  therefore halve =terminal_2=. Since specs commit 379f5cb1ee the same
+  section records zellij 0.44.1's behaviour as a known limit from the
+  fourth view on (operator, 2026-12-03).
+
+* Evidence
+
+  The column listings under Observed are from =split_routine_zellij=
+  (=crates/ah-cli/tests/split_routine_zellij.rs=) on zellij 0.44.1; the
+  minimal reproduction below shows the same without Agent Harbor.
+
+* Suggested direction
+
+  1. Report it upstream (zellij-org/zellij): with a client attached,
+     =zellij action focus-pane-id= does not move the focus =zellij run= /
+     =zellij action new-pane= split beside, after a pane was opened with
+     =zellij run= from the CLI; and =run --near-current-pane= with
+     =ZELLIJ_PANE_ID= creates a pane =list-panes= never shows. Minimal
+     reproduction (zellij 0.44.1, tmux and jq on =PATH=):
+
+     #+begin_src sh
+     D=$(mktemp -d /tmp/zr-XXXX); export ZELLIJ_SOCKET_DIR=$D
+     printf 'show_startup_tips false\nshow_release_notes false\n' > $D/c.kdl
+     export ZELLIJ_CONFIG_FILE=$D/c.kdl
+     zellij attach --create-background zr
+     tmux -L zr-$$ -f /dev/null new-session -d -x 200 -y 50 \
+       "env ZELLIJ_SOCKET_DIR=$D ZELLIJ_CONFIG_FILE=$D/c.kdl zellij attach zr"
+     sleep 3
+     p() { zellij --session zr action list-panes --json |
+           jq -c '[.[] | select(.is_plugin|not) | [.id,.is_focused,.pane_columns]]'; }
+     zellij --session zr run --direction right -- sleep 900   # terminal_1
+     zellij --session zr run --direction right -- sleep 900   # terminal_2
+     p   # two panes report is_focused
+     zellij --session zr action focus-pane-id terminal_0
+     zellij --session zr run --direction down -- sleep 900
+     p   # expected: terminal_0 split; observed: terminal_2 (the newest) split
+     zellij kill-session zr; zellij delete-session --force zr
+     tmux -L zr-$$ kill-server
+     #+end_src
+
+  2. When a zellij release fixes it, restore the fourth view's assertion
+     in =crates/ah-cli/tests/split_routine_zellij.rs= (the fourth tool
+     halves the first tool's pane, the planner's largest), and verify the
+     falsifying mutation "no focus before the split" fails it.
+
+* Related
+
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M3
+    (Deviations, Follow-up Tasks)
+  - =specs/Clickable-Identifiers.md= § Split routine

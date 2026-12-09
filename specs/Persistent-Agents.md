@@ -43,7 +43,7 @@ Index (`workspace-index-path`, default `.ah/workspace-index.md`), Manager Behavi
 (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and timestamped Org-mode Manager
 Journal files under the configurable `manager-journal-dir` (default `.ah/manager-journal`
 at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
-`<manager-journal-dir>/standing-state.org`). While running, `ah agent monitor`
+`<manager-journal-dir>/standing-state.org`). While running, `ah agent notifications`
 delivers delta updates for all three file groups in-context; when `context-token-budget` is
 reached, the server never runs lossy LLM `/compact` — it simply starts a fresh session loaded
 with the latest Workspace Index, Manager Behavior Files, and the trimmed tail of the Manager
@@ -299,6 +299,14 @@ migration of its session are refused, with an error that says the recording carr
 no account handoff, and the exposure is not derived from anything else (the
 parent's row in a daemon database, the account a server's session view names).
 _Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
+
+A recording that `ah session import` converts from an agent's native session file
+carries an account handoff, so a seed from an imported session proceeds like any
+other. The handoff is that of a session with no account: no associated account, no
+allow-list, and an empty exposure set, with the import's workspace facts
+([Fleet Session Archive](Fleet-Session-Archive.md) § 3, "The frames of an imported
+session"). The refusal above applies to every other recording that carries none.
+_Approved 2026-12-07 by ZK (record 24: an imported session's recording carries an account handoff)._
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the

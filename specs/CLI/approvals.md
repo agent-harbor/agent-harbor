@@ -5,9 +5,12 @@
 ---
 
 > **Status:** proposed 2026-12-06 by the FES-M2 driver (Note 1044), awaiting
-> the operator's approval. The commands are implemented; no platform key store
-> is yet, so on every platform enrolling and deciding are refused with the
-> reason below. Behaviour is specified in
+> the operator's approval. The commands are implemented. On Linux the key store
+> is the key-custody broker (APR-AREQ14, 2026-12-08). On macOS it is a Secure
+> Enclave key kept as the enclave's wrapped blob (2026-12-08; provisional, with
+> its limits, in APR-AREQ12). On Windows there is none yet, so enrolling and
+> deciding there are refused with the reason below.
+> Behaviour is specified in
 > [Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ12.
 
 A front-end the operator trusts can decide approval requests itself, without
@@ -21,8 +24,14 @@ half, under the front-end's name.
 The command never holds a decision key in software. On a platform whose key
 store this build cannot use yet, `enrol`, `revoke` and `decide` are refused
 with a reason that names what is missing (`its Secure Enclave key store is not
-implemented`, `the Linux decision helper … is not implemented`), and point to
-Agent Harbor's own app or WebUI.
+implemented`), and point to Agent Harbor's own app or WebUI.
+
+On Linux the command asks the key-custody broker
+(`/run/ah-key-custody/custody.sock`) to create, use and delete the key. A host
+whose broker is not running refuses with a reason that names the decision
+helper and the NixOS option that runs it
+(`services.agent-harbor.key-custody.approvalDecisions`). The broker's own
+refusals name what is missing: `no TPM`, `no polkit agent`, `not confirmed`.
 
 ## ah approvals front-ends enrol
 
@@ -92,9 +101,12 @@ DESCRIPTION
      the challenge and the SHA-256 of the decision. Other bytes are refused
      and nothing is signed, so a server cannot have the person sign another
      request's decision.
-  3. Have the platform sign them. It shows its own confirmation, naming the
-     verdict and the request ("Approve approval request ID: …"), and signs
-     nothing without it.
+  3. Have the platform sign them. It shows its own confirmation and signs
+     nothing without it. The confirmation names the verdict, the request,
+     the front-end, the step, its category and its session ("Approve approval
+     request ID for front-end NAME: STEP (CATEGORY, session SESSION)"), so
+     that a prompt another process raised with its own wording reads
+     differently.
   4. Send the decision (POST /api/v1/approval-requests/{id}/decision) with the
      `Ah-Front-End`, `Ah-Decision-Challenge` and `Ah-Decision-Signature`
      headers.

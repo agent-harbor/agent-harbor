@@ -31,7 +31,7 @@ fn seed(watches: bool) -> SeedAssembly {
         watches: if watches {
             vec![ManagerSeedWatch {
                 name: "fleet-events".into(),
-                command: "ah agent monitor".into(),
+                command: "ah agent notifications".into(),
                 description: None,
             }]
         } else {
@@ -40,6 +40,7 @@ fn seed(watches: bool) -> SeedAssembly {
         env: BTreeMap::from([("PATH".into(), "/tools/bin".into())]),
         operator_env: BTreeMap::from([("TMUX".into(), "/tmp/tmux-1/default,1,0".into())]),
         sandbox: ManagerSandbox::LocalWithNetwork,
+        account: None,
     }
 }
 
@@ -139,7 +140,7 @@ fn watches_are_armed_through_the_forks_first_message() {
     )
     .unwrap();
     let message = watches_message(&seed(true)).unwrap();
-    assert!(message.contains("`ah agent monitor`") && message.contains("re-arm"));
+    assert!(message.contains("`ah agent notifications`") && message.contains("re-arm"));
     assert!(with.fork.args.contains(&message));
     let without = plan(
         &seed(false),
@@ -229,6 +230,52 @@ fn every_process_states_the_sandbox() {
     );
 }
 
+/// S and the operator's fork run on the launch's one account (`--account`,
+/// before the agent's own arguments), and the registration pins the event
+/// forks to it: Claude Code's native fork works only on one account
+/// (Manager-Agent.md). Without one, no process names an account.
+#[test]
+fn every_process_runs_on_the_launchs_one_account() {
+    let launcher_part = |args: &[String]| -> Vec<String> {
+        args.iter().take_while(|a| *a != "--").cloned().collect()
+    };
+    let with = |account: Option<&str>| {
+        let mut seed = seed(false);
+        seed.account = account.map(String::from);
+        plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap()
+    };
+    let pinned = with(Some("work_a"));
+    for args in [&pinned.baseline.args, &pinned.fork.args] {
+        let ours = launcher_part(args);
+        assert!(
+            ours.windows(2).any(|w| w == ["--account", "work_a"]),
+            "{ours:?}"
+        );
+    }
+    assert_eq!(pinned.launch_config.account.as_deref(), Some("work_a"));
+    assert_eq!(
+        registration(&pinned, Path::new("/home/op/m/manager"))["launchConfig"]["account"],
+        "work_a"
+    );
+    let unpinned = with(None);
+    for args in [&unpinned.baseline.args, &unpinned.fork.args] {
+        assert!(!launcher_part(args).contains(&"--account".to_string()));
+    }
+    assert!(
+        registration(&unpinned, Path::new("/home/op/m/manager"))["launchConfig"]
+            .get("account")
+            .is_none()
+    );
+}
+
 /// The ledger decides: a hand-off for S, a failure with its reason, or
 /// neither; records of other conversations are ignored.
 #[test]
@@ -294,4 +341,39 @@ fn this_build_ah_is_the_package_wrapper_when_there_is_one() {
     let wrapper = dir.path().join(if cfg!(windows) { "ah.exe" } else { "ah" });
     std::fs::write(&wrapper, b"").unwrap();
     assert_eq!(this_build_ah(&wrapped), wrapper);
+}
+
+/// `ah manager tui` takes the Manager's one account, or the strategy that
+/// chooses it, but not both.
+#[test]
+fn the_tui_takes_an_account_or_a_strategy() {
+    use clap::Parser as _;
+    #[derive(clap::Parser)]
+    struct Tui {
+        #[command(flatten)]
+        args: crate::manager::ManagerTuiArgs,
+    }
+    let tui = Tui::try_parse_from(["tui", "--workspace", "/w", "--account", "work_a"]).unwrap();
+    assert_eq!(tui.args.account.as_deref(), Some("work_a"));
+    let tui = Tui::try_parse_from([
+        "tui",
+        "--workspace",
+        "/w",
+        "--accounts-strategy",
+        "balanced",
+    ])
+    .unwrap();
+    assert!(tui.args.accounts_strategy.is_some());
+    assert!(
+        Tui::try_parse_from([
+            "tui",
+            "--workspace",
+            "/w",
+            "--account",
+            "a",
+            "--accounts-strategy",
+            "balanced",
+        ])
+        .is_err()
+    );
 }

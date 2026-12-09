@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The **recorder control endpoint**: how `ah agent pty-snapshot|send-keys|
-//! kill|list-background|ask-user` (and the REST service's hand-back), running in an `ah` process of their own, reach the
+//! kill|list-background|ask-user` (and the REST service's actions on a
+//! command with a person: its keys, kill, hand-back and PTY stream), running
+//! in a process of their own, reach the
 //! [`BackgroundProcessManager`](crate::BackgroundProcessManager) that owns a
 //! session's taken-over commands.
 //!
@@ -64,6 +66,14 @@
 //! at once. A peer that connects and says nothing therefore costs one thread
 //! for one deadline, and no peer can make the recorder hold descriptors
 //! without bound.
+//!
+//! Every request is answered with one line and the connection closes, except
+//! a terminal watch ([`ControlOp::WatchTerminal`]): after its first line, the
+//! connection carries the command's output ([`WatchFrame`]) until the
+//! command's terminal closes or the watcher goes away, holding one of the
+//! [`MAX_CONNECTIONS`] while it lasts. It writes a keep-alive line after
+//! [`WATCH_KEEP_ALIVE`] without output, so a watcher that left is noticed by
+//! the failed write and its connection let go.
 
 #![cfg(unix)]
 
@@ -78,7 +88,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::handover::{HandoverItem, HandoverRefusal};
-use crate::keys::KeySequence;
+use crate::keys::{KeySequence, PersonKeys};
 
 /// The wire version. A client and a recorder of different versions refuse
 /// each other rather than guessing.
@@ -96,6 +106,21 @@ pub const CLIENT_DEADLINE: Duration = Duration::from_secs(20);
 
 /// The most connections the endpoint holds at once.
 pub const MAX_CONNECTIONS: usize = 16;
+
+/// How long a terminal watch goes without output before it writes a
+/// keep-alive line ([`WatchFrame::KeepAlive`]).
+pub const WATCH_KEEP_ALIVE: Duration = Duration::from_secs(5);
+
+/// How long a watch's write may block on a watcher that does not read
+/// before the watch is let go.
+const WATCH_WRITE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a watching client waits for its next line: well past the
+/// keep-alive, so a silent recorder is noticed and a quiet command is not.
+const WATCH_READ_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The longest line of a watch: its first line carries the whole screen.
+const MAX_WATCH_LINE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The accept loop's `poll` timeout: none. It sleeps until a client connects
 /// or the endpoint is dropped, which closes the wake descriptor it also
@@ -156,6 +181,29 @@ pub enum ControlOp {
         /// The command id, or a unique prefix of it.
         id: String,
     },
+    /// Type a person's keys into one of them that is **with a person** (the
+    /// inbox card's terminal): refused for a command that is the agent's.
+    /// The keys are not an agent action and appear nowhere but in the
+    /// command's terminal ([`PersonKeys`]).
+    PersonKeys {
+        /// The command id, or a unique prefix of it.
+        id: String,
+        /// What the person typed.
+        keys: PersonKeys,
+    },
+    /// Terminate one of them that is **with a person** (the inbox card's
+    /// kill): refused for a command that is the agent's.
+    PersonKill {
+        /// The command id, or a unique prefix of it.
+        id: String,
+    },
+    /// Follow one of them's terminal (the inbox card's PTY stream): answered
+    /// [`ControlAnswer::Watching`], then a stream of [`WatchFrame`] lines on
+    /// the same connection.
+    WatchTerminal {
+        /// The command id, or a unique prefix of it.
+        id: String,
+    },
 }
 
 /// A request: the version and one operation, and nothing else.
@@ -202,8 +250,13 @@ impl ControlOp {
             ControlOp::SendKeys { .. }
             | ControlOp::Kill { .. }
             | ControlOp::AskUser { .. }
-            | ControlOp::HandBack { .. } => true,
-            ControlOp::ListBackground {} | ControlOp::PtySnapshot { .. } => false,
+            | ControlOp::HandBack { .. }
+            | ControlOp::PersonKeys { .. }
+            | ControlOp::PersonKill { .. } => true,
+            // Following a terminal reads it, as a snapshot does.
+            ControlOp::ListBackground {}
+            | ControlOp::PtySnapshot { .. }
+            | ControlOp::WatchTerminal { .. } => false,
         }
     }
 
@@ -217,6 +270,9 @@ impl ControlOp {
             ControlOp::Kill { .. } => "kill",
             ControlOp::AskUser { .. } => "ask-user",
             ControlOp::HandBack { .. } => "hand-back",
+            ControlOp::PersonKeys { .. } => "type into",
+            ControlOp::PersonKill { .. } => "kill",
+            ControlOp::WatchTerminal { .. } => "watch",
         }
     }
 }
@@ -242,11 +298,13 @@ pub struct BackgroundEntry {
     pub auto_terminate_in_secs: u64,
     /// Its status, as the manager tracks it.
     pub status: String,
-    /// The open inbox item's id while it is with a person (`ask-user`); its
-    /// deadline is then suspended and `auto_terminate_in_secs` is the full
-    /// timeout it gets back when handed back. Absent while it is the agent's.
+    /// When it was handed to a person (`ask-user`), in milliseconds since the
+    /// Unix epoch ([`HandoverItem::handed_over_at_ms`]), while it is with
+    /// them; its deadline is then suspended and `auto_terminate_in_secs` is
+    /// the full timeout it gets back when handed back. Absent while it is the
+    /// agent's. No inbox item id: the inbox assigns that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub with_person: Option<String>,
+    pub with_person_since_ms: Option<u64>,
 }
 
 /// What an operation produced.
@@ -288,15 +346,19 @@ pub enum ControlAnswer {
     HandedToPerson {
         /// The id resolved from the request's.
         id: String,
-        /// The inbox item: its id and everything it shows.
+        /// The hand-over (session, command and millisecond) and everything
+        /// the inbox item shows.
         item: HandoverItem,
     },
     /// A process was handed back to the agent (`hand-back`).
     HandedBack {
         /// The id resolved from the request's.
         id: String,
-        /// The item that closed.
-        item_id: String,
+        /// The session the command belongs to.
+        session_id: String,
+        /// When the hand-over that ended was made
+        /// ([`HandoverItem::handed_over_at_ms`]).
+        handed_over_at_ms: u64,
         /// The restarted deadline: seconds until it is auto-terminated
         /// without interaction.
         auto_terminate_in_secs: u64,
@@ -315,6 +377,44 @@ pub enum ControlAnswer {
         /// Why.
         message: String,
     },
+    /// A terminal watch began ([`ControlOp::WatchTerminal`]); its output
+    /// follows on the connection as [`WatchFrame`] lines.
+    Watching {
+        /// The id resolved from the request's.
+        id: String,
+        /// The terminal's width.
+        cols: u16,
+        /// The terminal's height.
+        rows: u16,
+        /// The escape sequences that repaint its screen as the watch began,
+        /// base64.
+        screen: String,
+    },
+}
+
+/// One line of a terminal watch after its [`ControlAnswer::Watching`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WatchFrame {
+    /// A chunk the command wrote, base64.
+    Output {
+        /// The bytes, base64.
+        data: String,
+    },
+    /// Nothing was written for [`WATCH_KEEP_ALIVE`].
+    KeepAlive {},
+    /// The command's terminal closed (it exited, was terminated, or was
+    /// removed); nothing follows.
+    Ended {},
+}
+
+/// A terminal watch the handler opened ([`BackgroundControl::watch`]).
+#[derive(Debug)]
+pub struct TerminalWatch {
+    /// The command id resolved from the request's.
+    pub id: String,
+    /// The screen and the output that follows it.
+    pub screen: crate::pty_screen::ScreenWatch,
 }
 
 /// A response: the version and one answer.
@@ -352,6 +452,20 @@ pub trait BackgroundControl: Send + Sync + 'static {
     /// Answer one operation. Infallible by design: a refusal is an answer,
     /// because the caller has to learn why it was not served.
     fn answer(&self, op: ControlOp) -> ControlAnswer;
+
+    /// Open a watch of the terminal of command `id`
+    /// ([`ControlOp::WatchTerminal`]), or say why not.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, as an answer, as [`Self::answer`] gives one (boxed: an
+    /// answer is large beside the watch).
+    fn watch(&self, id: String) -> Result<TerminalWatch, Box<ControlAnswer>> {
+        let _ = id;
+        Err(Box::new(ControlAnswer::Refused {
+            message: "this recorder does not stream a command's terminal".to_string(),
+        }))
+    }
 }
 
 /// The longest socket path a Unix `bind`/`connect` accepts, terminating NUL
@@ -762,7 +876,7 @@ fn require_unsandboxed_peer(stream: &UnixStream, op: &ControlOp) -> Result<(), S
     }
 }
 
-/// Read one request, answer it, close.
+/// Read one request, answer it, close (a terminal watch: stream it first).
 fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
     let response = match read_request(&stream) {
         Ok(request) if request.version != PROTOCOL_VERSION => ControlResponse::refused(format!(
@@ -770,6 +884,13 @@ fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
              is version {}",
             request.version
         )),
+        Ok(ControlRequest {
+            op: ControlOp::WatchTerminal { id },
+            ..
+        }) => {
+            serve_watch(stream, handler, id);
+            return;
+        }
         Ok(request) => match request.op.steers() {
             true => match require_unsandboxed_peer(&stream, &request.op) {
                 Ok(()) => ControlResponse::new(handler.answer(request.op)),
@@ -791,6 +912,61 @@ fn answer_connection(stream: UnixStream, handler: &Arc<dyn BackgroundControl>) {
         line.push(b'\n');
         let _ = stream.write_all(&line);
         let _ = stream.flush();
+    }
+}
+
+/// Write `value` as one JSON line.
+fn write_line(stream: &mut UnixStream, value: &impl Serialize) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    stream.flush()
+}
+
+/// Serve a terminal watch on `stream`: [`ControlAnswer::Watching`] with the
+/// screen, then each chunk of output as [`WatchFrame::Output`], a
+/// [`WatchFrame::KeepAlive`] after [`WATCH_KEEP_ALIVE`] without one, and
+/// [`WatchFrame::Ended`] when the terminal closes. A watcher dropped for
+/// falling behind gets no `ended`: its connection just closes, and it
+/// watches again for a fresh screen. A write that fails (the watcher left)
+/// or blocks past [`WATCH_WRITE_DEADLINE`] ends the watch.
+fn serve_watch(mut stream: UnixStream, handler: &Arc<dyn BackgroundControl>, id: String) {
+    use base64::Engine as _;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let watch = match handler.watch(id) {
+        Ok(watch) => watch,
+        Err(answer) => {
+            let _ = write_line(&mut stream, &ControlResponse::new(*answer));
+            return;
+        }
+    };
+    let TerminalWatch { id, screen: watch } = watch;
+    let _ = stream.set_write_timeout(Some(WATCH_WRITE_DEADLINE));
+    let first = ControlResponse::new(ControlAnswer::Watching {
+        id,
+        cols: watch.cols,
+        rows: watch.rows,
+        screen: base64.encode(&watch.screen),
+    });
+    if write_line(&mut stream, &first).is_err() {
+        return;
+    }
+    loop {
+        let frame = match watch.output.recv_timeout(WATCH_KEEP_ALIVE) {
+            Ok(chunk) => WatchFrame::Output {
+                data: base64.encode(chunk),
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => WatchFrame::KeepAlive {},
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if !watch.lagged() {
+                    let _ = write_line(&mut stream, &WatchFrame::Ended {});
+                }
+                return;
+            }
+        };
+        if write_line(&mut stream, &frame).is_err() {
+            return;
+        }
     }
 }
 
@@ -875,6 +1051,111 @@ pub enum ControlClientError {
 ///
 /// [`ControlClientError`]: nothing was done.
 pub fn request(socket: &Path, op: ControlOp) -> Result<ControlAnswer, ControlClientError> {
+    let stream = send_request(socket, op)?;
+    let mut answer = String::new();
+    BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut answer)?;
+    parse_response(&answer)
+}
+
+/// The first line of a terminal watch, and the rest of it.
+#[derive(Debug)]
+pub enum WatchOutcome {
+    /// The watch began.
+    Watching {
+        /// The command id the recorder resolved.
+        id: String,
+        /// The terminal's width.
+        cols: u16,
+        /// The terminal's height.
+        rows: u16,
+        /// The escape sequences that repaint its screen.
+        screen: Vec<u8>,
+        /// The output that follows.
+        frames: WatchFrames,
+    },
+    /// The recorder answered something else: why it did not watch.
+    Refused(ControlAnswer),
+}
+
+/// The lines of a terminal watch after its first, as a client reads them.
+#[derive(Debug)]
+pub struct WatchFrames {
+    reader: BufReader<UnixStream>,
+}
+
+impl WatchFrames {
+    /// The next frame; `None` once the recorder closed the connection.
+    ///
+    /// # Errors
+    ///
+    /// The read failed or timed out (nothing, not even a keep-alive, for
+    /// well past [`WATCH_KEEP_ALIVE`]), or the line is not a frame.
+    pub fn next_frame(&mut self) -> Option<Result<WatchFrame, ControlClientError>> {
+        let mut line = String::new();
+        match (&mut self.reader).take(MAX_WATCH_LINE_BYTES).read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(
+                serde_json::from_str(line.trim_end())
+                    .map_err(|error| ControlClientError::Malformed(error.to_string())),
+            ),
+            Err(error) => Some(Err(ControlClientError::Io(error))),
+        }
+    }
+}
+
+/// Ask the recorder at `socket` to follow the terminal of command `id`
+/// ([`ControlOp::WatchTerminal`]).
+///
+/// # Errors
+///
+/// [`ControlClientError`]: no watch began, and the recorder said nothing
+/// about why.
+pub fn watch(socket: &Path, id: &str) -> Result<WatchOutcome, ControlClientError> {
+    use base64::Engine as _;
+    let stream = send_request(socket, ControlOp::WatchTerminal { id: id.to_string() })?;
+    stream.set_read_timeout(Some(WATCH_READ_DEADLINE))?;
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    (&mut reader).take(MAX_WATCH_LINE_BYTES).read_line(&mut first)?;
+    match parse_response(&first)? {
+        ControlAnswer::Watching {
+            id,
+            cols,
+            rows,
+            screen,
+        } => {
+            let screen = base64::engine::general_purpose::STANDARD
+                .decode(screen.as_bytes())
+                .map_err(|error| ControlClientError::Malformed(error.to_string()))?;
+            Ok(WatchOutcome::Watching {
+                id,
+                cols,
+                rows,
+                screen,
+                frames: WatchFrames { reader },
+            })
+        }
+        other => Ok(WatchOutcome::Refused(other)),
+    }
+}
+
+/// Parse one response line, checking its version.
+fn parse_response(line: &str) -> Result<ControlAnswer, ControlClientError> {
+    let response: ControlResponse = serde_json::from_str(line.trim_end())
+        .map_err(|error| ControlClientError::Malformed(error.to_string()))?;
+    if response.version != PROTOCOL_VERSION {
+        return Err(ControlClientError::Malformed(format!(
+            "the recorder speaks background-control protocol {}, this build speaks \
+             {PROTOCOL_VERSION}",
+            response.version
+        )));
+    }
+    Ok(response.answer)
+}
+
+/// Connect to the recorder at `socket` and send it `op`; the answer is to be
+/// read from the returned stream.
+fn send_request(socket: &Path, op: ControlOp) -> Result<UnixStream, ControlClientError> {
     let dir = socket.parent().unwrap_or(Path::new("/"));
     if !is_private_directory(dir) {
         return Err(ControlClientError::Untrusted(dir.to_path_buf()));
@@ -901,18 +1182,7 @@ pub fn request(socket: &Path, op: ControlOp) -> Result<ControlAnswer, ControlCli
         writer.write_all(&line)?;
         writer.flush()?;
     }
-    let mut answer = String::new();
-    BufReader::new((&stream).take(MAX_REQUEST_BYTES)).read_line(&mut answer)?;
-    let response: ControlResponse = serde_json::from_str(answer.trim_end())
-        .map_err(|error| ControlClientError::Malformed(error.to_string()))?;
-    if response.version != PROTOCOL_VERSION {
-        return Err(ControlClientError::Malformed(format!(
-            "the recorder speaks background-control protocol {}, this build speaks \
-             {PROTOCOL_VERSION}",
-            response.version
-        )));
-    }
-    Ok(response.answer)
+    Ok(stream)
 }
 
 /// Whether `dir` is a directory this user owns and nobody else may write to.
@@ -971,8 +1241,20 @@ mod tests {
                 },
                 ControlOp::HandBack { id } => ControlAnswer::HandedBack {
                     id,
-                    item_id: "ses@cmd@1".to_string(),
+                    session_id: "ses".to_string(),
+                    handed_over_at_ms: 1,
                     auto_terminate_in_secs: 300,
+                },
+                ControlOp::PersonKeys { id, keys } => ControlAnswer::KeysSent {
+                    id,
+                    bytes: keys.len(),
+                },
+                ControlOp::PersonKill { id } => ControlAnswer::Killed {
+                    id,
+                    survivors: Vec::new(),
+                },
+                ControlOp::WatchTerminal { id } => ControlAnswer::Refused {
+                    message: format!("{id} is watched on a connection of its own"),
                 },
             }
         }

@@ -104,6 +104,15 @@ const LIVE_DELIVERY_CLAIM_TTL_SECS: i64 = 30;
 const LIVE_DELIVERY_ORDER_TIMEOUT: Duration = Duration::from_secs(35);
 const LIVE_DELIVERY_ORDER_POLL: Duration = Duration::from_millis(10);
 
+/// Record what confirmed a delivery on its durable row. Best effort: the
+/// evidence only refines the reported prompt status, so a failure to record it
+/// is logged and never fails the delivery.
+async fn record_evidence(store: &SessionDeliveryStore<'_>, operation_id: &str, evidence: &str) {
+    if let Err(error) = store.record_delivery_evidence(operation_id, evidence).await {
+        tracing::warn!(%operation_id, evidence, %error, "could not record what confirmed a delivery");
+    }
+}
+
 /// Shared REST/ACP admission accounting. Initial task input and legacy history
 /// retain their original accounting; typed follow-ups are identified by their
 /// delivered host journal operation, never by matching message text. This avoids
@@ -633,6 +642,130 @@ impl RestSessionInbox {
         }
     }
 
+    /// The terminal route through the session's recorder
+    /// (`crate::boundary_prompts`): `None` when the session has no recorder
+    /// that types at the boundary, so the caller writes the terminal as
+    /// before; otherwise the recorder's answer, recorded on the operation.
+    ///
+    /// The recorder may hold the message for the boundary for minutes, so the
+    /// operation's in-flight lease is renewed while it is waited for.
+    async fn deliver_at_boundary(
+        &self,
+        controller: &dyn TaskController,
+        store: &SessionDeliveryStore<'_>,
+        operation: &SessionDeliveryOperation,
+        owner: &str,
+        message: &str,
+    ) -> Option<RunningAgentResult<()>> {
+        use crate::boundary_prompts::BoundaryOutcome;
+        let delivery = controller.deliver_prompt_at_boundary(
+            &operation.session_id,
+            &operation.org_id,
+            &operation.operation_id,
+            message,
+        );
+        tokio::pin!(delivery);
+        let mut renew = tokio::time::interval(Duration::from_secs(
+            u64::try_from(LIVE_DELIVERY_CLAIM_TTL_SECS / 3).unwrap_or(10).max(1),
+        ));
+        renew.tick().await;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut delivery => break outcome,
+                _ = renew.tick() => {
+                    if let Err(error) = store
+                        .renew_in_flight(&operation.operation_id, owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
+                        .await
+                    {
+                        tracing::warn!(
+                            operation_id = %operation.operation_id,
+                            session_id = %operation.session_id,
+                            %error,
+                            "could not extend the lease of a prompt the recorder holds for the boundary"
+                        );
+                    }
+                }
+            }
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(unavailable) => {
+                tracing::debug!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    %unavailable,
+                    "no recorder types prompts at the boundary for this session"
+                );
+                return None;
+            }
+        };
+        Some(match outcome {
+            BoundaryOutcome::Delivered => {
+                tracing::info!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    "the session's recorder submitted the message at the agent's prompt boundary"
+                );
+                record_evidence(
+                    store,
+                    &operation.operation_id,
+                    ah_local_db::DELIVERY_EVIDENCE_BOUNDARY,
+                )
+                .await;
+                store.mark_acknowledged(&operation.operation_id, owner).await.map_err(|error| {
+                    RunningAgentError::Transport(format!(
+                        "the recorder submitted operation {}, but recording it failed: {error}",
+                        operation.operation_id
+                    ))
+                })
+            }
+            BoundaryOutcome::NotDelivered(why) => {
+                let detail = format!("not delivered at the agent's prompt boundary: {why}");
+                match store.mark_rejected(&operation.operation_id, owner, &detail).await {
+                    // An explicit refusal, like a structured consumer's.
+                    Ok(()) => Err(RunningAgentError::SendFailed(detail)),
+                    Err(db_error) => Err(RunningAgentError::Transport(format!(
+                        "{detail}; failed to record the rejection: {db_error}"
+                    ))),
+                }
+            }
+            BoundaryOutcome::Unconfirmed => {
+                // Typed and submitted as far as the recorder can tell, with
+                // nothing confirming it: accepted, never delivered, and not
+                // quarantined, so the session's later messages still go.
+                tracing::info!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    "the session's recorder submitted the message at the agent's prompt boundary \
+                     and could not read the composer to confirm it"
+                );
+                record_evidence(
+                    store,
+                    &operation.operation_id,
+                    ah_local_db::DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED,
+                )
+                .await;
+                store.mark_acknowledged(&operation.operation_id, owner).await.map_err(|error| {
+                    RunningAgentError::Transport(format!(
+                        "the recorder submitted operation {}, but recording it failed: {error}",
+                        operation.operation_id
+                    ))
+                })
+            }
+            BoundaryOutcome::Ambiguous(why) => {
+                let detail = format!(
+                    "the recorder may have typed the message at the agent's prompt boundary: {why}"
+                );
+                match store.mark_uncertain(&operation.operation_id, owner, &detail).await {
+                    Ok(()) => Err(RunningAgentError::Transport(detail)),
+                    Err(db_error) => Err(RunningAgentError::Transport(format!(
+                        "{detail}; failed to quarantine the ambiguous delivery: {db_error}"
+                    ))),
+                }
+            }
+        })
+    }
+
     async fn send_via(
         &self,
         controller: &dyn TaskController,
@@ -754,7 +887,7 @@ impl RestSessionInbox {
         // only the ordered head may cross the transport boundary. Renew while
         // waiting so registration recovery cannot mistake a live request for
         // a dead one and deliver it behind this caller's back.
-        let order_deadline = tokio::time::Instant::now() + LIVE_DELIVERY_ORDER_TIMEOUT;
+        let mut order_deadline = tokio::time::Instant::now() + LIVE_DELIVERY_ORDER_TIMEOUT;
         loop {
             if let Err(error) = store
                 .renew_claim(&operation.operation_id, owner, LIVE_DELIVERY_CLAIM_TTL_SECS)
@@ -835,6 +968,15 @@ impl RestSessionInbox {
                     }
                     continue;
                 }
+                // An earlier operation in transport is being delivered: a
+                // recorder holds it for the agent's prompt boundary for up to
+                // `RECORDER_PROMPT_HOLD`, renewing its lease. Wait for it as
+                // long as it is in flight; the timeout counts only the time
+                // the queue is not moving. A head whose owner died loses its
+                // lease and is recovered by `next_unresolved_for_session`.
+                if head.state == SessionDeliveryState::InFlight {
+                    order_deadline = tokio::time::Instant::now() + LIVE_DELIVERY_ORDER_TIMEOUT;
+                }
                 if head.state == SessionDeliveryState::Uncertain {
                     let error = RunningAgentError::not_running(format!(
                         "delivery operation {} is blocked by uncertain earlier operation {}",
@@ -858,20 +1000,90 @@ impl RestSessionInbox {
             tokio::time::sleep(LIVE_DELIVERY_ORDER_POLL).await;
         }
 
+        // ANC-AREQ7: another agent's or Agent Harbor's message to a session
+        // with an active notification channel travels on that channel. The
+        // operation is acknowledged with no keystrokes; its finalization
+        // publishes the `session.messaged` pointer
+        // (`crate::inbound_messages`), and the agent reads the text with
+        // `ah session delivery`. A human's prompt stays a turn.
+        if let Some(session_store) = session_store {
+            if crate::inbound_messages::channel_sender(&operation).is_some()
+                && session_store
+                    .session_has_active_channel(&operation.org_id, &operation.session_id)
+                    .await
+            {
+                tracing::info!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    "the session's notification channel is attached; the message goes on it, \
+                     not into the terminal"
+                );
+                // The evidence is the route: the pointer is published only
+                // for a row that says `channel`, so the two are written
+                // together. Nothing has reached the agent yet, so a write
+                // that fails falls through to typing the message, unless
+                // this request no longer owns the operation.
+                match store
+                    .mark_acknowledged_with_evidence(
+                        &operation.operation_id,
+                        owner,
+                        ah_local_db::DELIVERY_EVIDENCE_CHANNEL,
+                    )
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error @ SessionDeliveryStoreError::ClaimLost { .. }) => {
+                        return Err(RunningAgentError::Transport(format!(
+                            "operation {} was routed to the session's notification channel, \
+                             but this request no longer owns it: {error}",
+                            operation.operation_id
+                        )));
+                    }
+                    Err(error) => tracing::warn!(
+                        operation_id = %operation.operation_id,
+                        session_id = %operation.session_id,
+                        %error,
+                        "could not record the channel route; typing the message instead"
+                    ),
+                }
+            }
+        }
+
         match controller
             .send_prompt_operation(&operation.session_id, &operation.operation_id, message)
             .await
         {
-            Ok(()) => store
-                .mark_acknowledged(&operation.operation_id, owner)
-                .await
-                .map_err(|error| {
-                    RunningAgentError::Transport(format!(
-                        "consumer acknowledged operation {}, but recording the acknowledgement failed: {error}",
-                        operation.operation_id
-                    ))
-                }),
-            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable { .. }) => {
+            Ok(()) => {
+                record_evidence(
+                    &store,
+                    &operation.operation_id,
+                    ah_local_db::DELIVERY_EVIDENCE_STRUCTURED,
+                )
+                .await;
+                store
+                    .mark_acknowledged(&operation.operation_id, owner)
+                    .await
+                    .map_err(|error| {
+                        RunningAgentError::Transport(format!(
+                            "consumer acknowledged operation {}, but recording the acknowledgement failed: {error}",
+                            operation.operation_id
+                        ))
+                    })
+            }
+            Err(
+                error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable {
+                    ..
+                },
+            ) => {
+                // The session's recorder types the message at the agent's
+                // prompt boundary, through the notification channel's gate,
+                // and confirms the submit (`specs/Session-Lifecycle.md`
+                // § Unified Delivery). Its answer decides the operation.
+                if let Some(result) =
+                    self.deliver_at_boundary(controller, &store, &operation, owner, message).await
+                {
+                    return result;
+                }
                 // Delivery is liveness-agnostic: a `Live` session with no
                 // registered structured-prompt consumer is still reachable
                 // through the PTY that wraps its TUI, so the input goes there
@@ -888,8 +1100,15 @@ impl RestSessionInbox {
                             operation_id = %operation.operation_id,
                             session_id = %operation.session_id,
                             transport_error = %error,
-                            "no structured prompt consumer; delivered through the session terminal"
+                            "no structured prompt consumer and no recorder that types at the \
+                             boundary; written to the session terminal, unconfirmed"
                         );
+                        record_evidence(
+                            &store,
+                            &operation.operation_id,
+                            ah_local_db::DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED,
+                        )
+                        .await;
                         store.mark_acknowledged(&operation.operation_id, owner).await.map_err(
                             |db_error| {
                                 RunningAgentError::Transport(format!(
@@ -917,7 +1136,11 @@ impl RestSessionInbox {
                     }
                 }
             }
-            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. }) => {
+            Err(
+                error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected {
+                    ..
+                },
+            ) => {
                 // A registered consumer that explicitly refuses the frame is a
                 // real refusal, not an absent transport, so it is not retried
                 // through the terminal.
@@ -1087,6 +1310,16 @@ async fn project_finalized_operation_locked(
     session_store
         .clear_persisted_delivery_publications(&operation.operation_id)
         .await;
+    // The message reached its agent: a session's origin tells the hub that
+    // relayed it (`direct_upstream`), once, after the checkpoint.
+    if operation.prompt_status() != ah_local_db::PromptStatus::Accepted {
+        session_store.notify_prompt_status(crate::models::PromptStatusChange {
+            org_id: operation.org_id.clone(),
+            session_id: operation.session_id.clone(),
+            operation_id: operation.operation_id.clone(),
+            prompt_status: operation.prompt_status(),
+        });
+    }
     Ok(())
 }
 
@@ -1336,6 +1569,24 @@ impl RestSessionResumer {
         self
     }
 
+    /// Record `workspace` as the session's workspace (its mount path), when
+    /// it is not already.
+    async fn record_resumed_workspace(
+        &self,
+        session_id: &str,
+        workspace: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let mount = workspace.to_string_lossy().into_owned();
+        let Some(mut session) = self.session_store.get_session(session_id).await? else {
+            anyhow::bail!("session {session_id} disappeared while it was resumed");
+        };
+        if session.session.workspace.mount_path != mount {
+            session.session.workspace.mount_path = mount;
+            self.session_store.update_session(session_id, &session).await?;
+        }
+        Ok(())
+    }
+
     /// Materialize the resumed handle: the production continuation recipe when a
     /// machinery is attached (M2), otherwise the M1 minimal live bridge.
     async fn materialize_handle(
@@ -1440,7 +1691,26 @@ impl RestSessionResumer {
             Ok(ResumeOutcome {
                 handle,
                 restore_events,
+                workspace_path,
             }) => {
+                // The resumed process runs in the workspace the resume
+                // branched: it becomes the session's, so the next resume
+                // continues from it rather than from the one before, and the
+                // session's completion criteria judge what the resumed turn
+                // wrote (Task-Completion-Criteria.md TCC-AREQ3).
+                if let Some(workspace_path) = workspace_path {
+                    if let Err(error) =
+                        self.record_resumed_workspace(session_id, &workspace_path).await
+                    {
+                        let stop_error = handle.stop().await.err();
+                        return Err(RunningAgentError::Transport(format!(
+                            "failed to record the resumed session's workspace: {error}{}",
+                            stop_error
+                                .map(|stop| format!("; runtime stop failed: {stop}"))
+                                .unwrap_or_else(|| "; runtime stopped".to_string())
+                        )));
+                    }
+                }
                 // A restore by prompt replay is recorded on the session
                 // (`contextReconstruction: "replay"` and its warning), with
                 // the launched marker, before the resumed handle is adopted.
@@ -2488,10 +2758,16 @@ async fn deliver_to_session_as_inner(
         })?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
-    // A budget pause is released by an approval alone: a message would
-    // resume the session into a turn its spend gate refuses again.
+    // While a cap blocks it, a budget pause is released by an approval
+    // alone: a message would resume the session into a turn its spend gate
+    // refuses again. (The prompt route releases a pause no cap blocks before
+    // it delivers: `crate::budget_release::admit_continuation`.)
     if current_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if current_status != liveness_status {
         tracing::debug!(
@@ -2640,10 +2916,15 @@ pub async fn resume_session_continuation(
     session_id: &str,
     liveness_status: SessionStatus,
 ) -> ServerResult<bool> {
-    // A budget pause is resumed by an approval, which raises the ceiling
-    // first; a plain resume would start a turn the spend gate refuses.
+    // While a cap blocks it, a budget pause is resumed by an approval, which
+    // raises the ceiling first; a plain resume would start a turn the spend
+    // gate refuses.
     if liveness_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if matches!(
         liveness_status.liveness(),
@@ -2659,8 +2940,16 @@ pub async fn resume_session_continuation(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    // While a cap blocks it, a budget pause is resumed by an approval, which
+    // raises the ceiling first; a plain resume would start a turn the spend
+    // gate refuses. (The resume route releases a pause no cap blocks first:
+    // `crate::budget_release::admit_continuation`.)
     if current.session.status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     let org_id = current
         .session
@@ -2868,10 +3157,14 @@ pub async fn deliver_manager_decision(
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
-    // As for any delivery: only a budget approval resumes a budget pause,
-    // and the Manager never decides one.
+    // As for any delivery: while a cap blocks it, only a budget approval
+    // resumes a budget pause, and the Manager never decides one.
     if current_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if current_status != liveness_status {
         tracing::debug!(
@@ -3103,6 +3396,10 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
         // Not deliverable to this wait: the session is held on its question
         // and the decision does not answer it. The caller leaves the question
         // open, as for a deferred decision.
+        // A reframe or a pass-on is recorded on the item, never delivered.
+        DeliveryError::NothingToDeliver { kind } => ServerError::BadRequest(format!(
+            "manager decision {kind} sends nothing into the session"
+        )),
         DeliveryError::HeldOnQuestion { kind } => ServerError::BadRequest(format!(
             "manager decision {kind} was not delivered: the session is held on its question"
         )),
@@ -3186,6 +3483,12 @@ mod tests {
         /// transport at all can reach it.
         terminal_unavailable: bool,
         readiness_checks_remaining: std::sync::atomic::AtomicUsize,
+        /// The session's recorder types prompts at the boundary and answers
+        /// this; `None` models a recorder that predates it.
+        boundary: Option<crate::boundary_prompts::BoundaryOutcome>,
+        /// Prompts handed to the recorder at the boundary:
+        /// (session, org, operation, message).
+        boundary_calls: Mutex<Vec<(String, String, String, String)>>,
     }
 
     impl DeliveryRecordingController {
@@ -3224,6 +3527,20 @@ mod tests {
 
         fn terminal(&self) -> Vec<(String, String)> {
             self.terminal.lock().expect("terminal records").clone()
+        }
+
+        /// No structured consumer; the session's recorder types prompts at
+        /// the boundary and answers `outcome`.
+        fn boundary_recorder(outcome: crate::boundary_prompts::BoundaryOutcome) -> Self {
+            Self {
+                prompt_unavailable: true,
+                boundary: Some(outcome),
+                ..Self::default()
+            }
+        }
+
+        fn boundary_calls(&self) -> Vec<(String, String, String, String)> {
+            self.boundary_calls.lock().expect("boundary records").clone()
         }
 
         fn delayed_prompt_registration(checks: usize) -> Self {
@@ -3355,6 +3672,30 @@ mod tests {
             Ok(())
         }
 
+        async fn deliver_prompt_at_boundary(
+            &self,
+            session_id: &str,
+            org_id: &str,
+            operation_id: &str,
+            message: &str,
+        ) -> Result<
+            crate::boundary_prompts::BoundaryOutcome,
+            crate::boundary_prompts::BoundaryUnavailable,
+        > {
+            let Some(outcome) = self.boundary.clone() else {
+                return Err(crate::boundary_prompts::BoundaryUnavailable::NoRecorder(
+                    session_id.to_string(),
+                ));
+            };
+            self.boundary_calls.lock().expect("boundary records").push((
+                session_id.to_string(),
+                org_id.to_string(),
+                operation_id.to_string(),
+                message.to_string(),
+            ));
+            Ok(outcome)
+        }
+
         async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
             if self.prompt_unavailable {
                 return false;
@@ -3418,6 +3759,494 @@ mod tests {
             .await
             .expect("set delivery test status");
         (store, session_id)
+    }
+
+    /// The one operation a delivery to `session_id` made.
+    async fn only_operation(
+        store: &Arc<dyn SessionStore>,
+        session_id: &str,
+    ) -> ah_local_db::SessionDeliveryOperation {
+        let pool = store.session_delivery_pool().expect("durable test pool");
+        let mut operations = SessionDeliveryStore::new(&pool)
+            .list_for_session(session_id)
+            .await
+            .expect("read the operation");
+        assert_eq!(operations.len(), 1, "{operations:?}");
+        operations.pop().expect("one operation")
+    }
+
+    /// The defect agent-upgrades found (2026-12-08): with no structured
+    /// consumer, a live session's message was written to the terminal raw
+    /// (text and a carriage return in one write), appended to an unsent draft
+    /// and never submitted, while the delivery said it had been delivered.
+    /// Now the session's recorder types it at the agent's prompt boundary:
+    /// the raw terminal write is not used, and the operation is delivered,
+    /// with the boundary as its evidence, only because the recorder said so
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_live_session_without_a_consumer_is_delivered_by_its_recorder_at_the_boundary() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let mut changes = store
+            .subscribe_prompt_status_changes()
+            .expect("the database store announces prompt status changes");
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::Delivered,
+        ));
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            controller.terminal().is_empty(),
+            "never the raw terminal write"
+        );
+        let calls = controller.boundary_calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, session_id);
+        assert_eq!(calls[0].3, "HUB-PROMPT");
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(calls[0].2, operation.operation_id);
+        assert_eq!(operation.state, SessionDeliveryState::Delivered);
+        assert_eq!(
+            operation.delivery_evidence.as_deref(),
+            Some(ah_local_db::DELIVERY_EVIDENCE_BOUNDARY)
+        );
+        assert_eq!(
+            operation.prompt_status(),
+            ah_local_db::PromptStatus::Delivered
+        );
+        // Announced once its finalization is checkpointed, for an origin to
+        // tell the hub that relayed it (part 2 of the async prompt route).
+        assert_eq!(
+            changes.try_recv().expect("the delivery is announced"),
+            crate::models::PromptStatusChange {
+                org_id: operation.org_id.clone(),
+                session_id: session_id.clone(),
+                operation_id: operation.operation_id.clone(),
+                prompt_status: ah_local_db::PromptStatus::Delivered,
+            }
+        );
+
+        // The recorder then saw the turn start: processed, once.
+        let journal = store.session_delivery_store(&operation.org_id).expect("journal");
+        assert!(
+            journal
+                .mark_processed(&session_id, &operation.operation_id)
+                .await
+                .expect("mark")
+        );
+        assert!(
+            !journal
+                .mark_processed(&session_id, &operation.operation_id)
+                .await
+                .expect("again")
+        );
+        assert!(
+            !journal
+                .mark_processed("another-session", &operation.operation_id)
+                .await
+                .expect("other"),
+            "another session's recorder cannot mark it"
+        );
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(
+            operation.prompt_status(),
+            ah_local_db::PromptStatus::Processed
+        );
+    }
+
+    /// A message the recorder could not type at the boundary (the composer
+    /// kept a draft for the whole hold) is rejected with the recorder's reason
+    /// and may be sent again; it is never written to the terminal instead.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_message_the_recorder_could_not_type_is_rejected_with_its_reason() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::NotDelivered(
+                "not delivered within 120s: the agent's composer kept text nobody submitted"
+                    .to_string(),
+            ),
+        ));
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(
+            controller.terminal().is_empty(),
+            "never the raw terminal write"
+        );
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(operation.state, SessionDeliveryState::Rejected);
+        assert!(
+            operation.last_error.as_deref().is_some_and(|error| error.contains("composer")),
+            "{operation:?}"
+        );
+        assert_eq!(operation.processed_at, None);
+    }
+
+    /// A message the recorder may have typed is uncertain, never retried.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_message_the_recorder_may_have_typed_is_uncertain() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::Ambiguous(
+                "pasted, and its submit key could not be written".to_string(),
+            ),
+        ));
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(controller.terminal().is_empty());
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(operation.state, SessionDeliveryState::Uncertain);
+    }
+
+    /// The server's real half of boundary delivery
+    /// ([`crate::boundary_prompts::BoundaryPrompts`], as the executor uses
+    /// it), with only the recorder's end of the control connection scripted
+    /// by the test. The recorder is a separate process the server talks to
+    /// over a socket, so scripting its frames is the boundary; everything on
+    /// the server's side of it is real.
+    struct BoundaryRoutesController {
+        routes: crate::boundary_prompts::BoundaryPrompts,
+        terminal: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl TaskController for BoundaryRoutesController {
+        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+            self.terminal
+                .lock()
+                .expect("terminal records")
+                .push((session_id.to_string(), message.to_string()));
+            Ok(())
+        }
+
+        async fn deliver_prompt_at_boundary(
+            &self,
+            session_id: &str,
+            org_id: &str,
+            operation_id: &str,
+            message: &str,
+        ) -> Result<
+            crate::boundary_prompts::BoundaryOutcome,
+            crate::boundary_prompts::BoundaryUnavailable,
+        > {
+            self.routes
+                .deliver(
+                    session_id,
+                    org_id,
+                    operation_id,
+                    message,
+                    crate::boundary_prompts::RECORDER_PROMPT_HOLD
+                        + crate::boundary_prompts::ANSWER_SLACK,
+                )
+                .await
+        }
+    }
+
+    /// notif-routing's review of step A (2026-12-08, defect 1): the recorder
+    /// holds a prompt for the agent's boundary for up to two minutes, and the
+    /// operation stays in flight meanwhile. A second prompt to the same
+    /// session waited for it only 35 s and was then refused, so a busy
+    /// session could never be sent two prompts. The second now waits as long
+    /// as the first is held, and both reach the recorder, in order.
+    ///
+    /// Real time: a paused clock would also run out the database pool's
+    /// acquire timeout while SQLite works on its own thread.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_second_prompt_waits_while_the_first_is_held_for_the_boundary() {
+        use ah_core::task_manager_wire::{
+            PROMPT_ACK_DELIVERED, PromptDeliveryAckPayload, TaskManagerMessage,
+        };
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(BoundaryRoutesController {
+            routes: crate::boundary_prompts::BoundaryPrompts::default(),
+            terminal: Mutex::new(Vec::new()),
+        });
+        let (link, mut recorder_rx) = tokio::sync::mpsc::unbounded_channel();
+        controller.routes.offered(&session_id, &link.downgrade());
+
+        // The recorder holds the first prompt past the time a later prompt
+        // used to wait (the agent's turn is still running), then submits it;
+        // the second goes in at once.
+        let answering = controller.routes.clone();
+        let recorder_session = session_id.clone();
+        let (first_held_tx, first_held) = tokio::sync::oneshot::channel();
+        let mut first_held_tx = Some(first_held_tx);
+        let recorder = tokio::spawn(async move {
+            let mut typed = Vec::new();
+            for hold in [
+                LIVE_DELIVERY_ORDER_TIMEOUT + Duration::from_secs(2),
+                Duration::ZERO,
+            ] {
+                let Some(TaskManagerMessage::SendPromptOperation(payload)) =
+                    recorder_rx.recv().await
+                else {
+                    panic!("the recorder got no prompt");
+                };
+                if let Some(held) = first_held_tx.take() {
+                    let _ = held.send(());
+                }
+                tokio::time::sleep(hold).await;
+                typed.push(String::from_utf8(payload.prompt).expect("utf-8"));
+                answering.answered(
+                    &recorder_session,
+                    &PromptDeliveryAckPayload {
+                        operation_id: payload.operation_id,
+                        accepted: PROMPT_ACK_DELIVERED,
+                        detail: Vec::new(),
+                    },
+                );
+            }
+            typed
+        });
+
+        let first = {
+            let (store, controller, session_id) =
+                (store.clone(), controller.clone(), session_id.clone());
+            tokio::spawn(async move {
+                deliver_to_session(
+                    store,
+                    Some(controller),
+                    None,
+                    &session_id,
+                    SessionStatus::Running,
+                    "FIRST-PROMPT",
+                    SessionDeliverer::Human,
+                )
+                .await
+            })
+        };
+        // The second is accepted only once the recorder holds the first.
+        first_held.await.expect("the first prompt reached the recorder");
+        let second = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "SECOND-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        let first = first.await.expect("first delivery task");
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(
+            recorder.await.expect("recorder"),
+            vec!["FIRST-PROMPT".to_string(), "SECOND-PROMPT".to_string()]
+        );
+        assert!(controller.terminal.lock().expect("terminal").is_empty());
+    }
+
+    /// notif-routing's review of step A (2026-12-08, item 5): the recorder
+    /// typed the message and could not read the agent's composer to confirm
+    /// the submit. That is not delivered (`specs/REST-Service/API.md`:
+    /// delivered means received as a turn of its own), and it is not
+    /// ambiguous either: nothing shows the text stayed, and quarantining it
+    /// would hold every later message to an agent whose composer the
+    /// recorder can never read. It is accepted, with its own evidence, and
+    /// the next message goes through.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_submit_the_recorder_could_not_confirm_is_accepted_and_blocks_nothing() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::Unconfirmed,
+        ));
+        for message in ["FIRST-PROMPT", "SECOND-PROMPT"] {
+            let outcome = deliver_to_session(
+                store.clone(),
+                Some(controller.clone()),
+                None,
+                &session_id,
+                SessionStatus::Running,
+                message,
+                SessionDeliverer::Human,
+            )
+            .await;
+            assert!(outcome.is_ok(), "{message}: {outcome:?}");
+        }
+        assert_eq!(controller.boundary_calls().len(), 2);
+        let pool = store.session_delivery_pool().expect("durable test pool");
+        let operations = SessionDeliveryStore::new(&pool)
+            .list_for_session(&session_id)
+            .await
+            .expect("read the operations");
+        assert_eq!(operations.len(), 2, "{operations:?}");
+        for operation in &operations {
+            assert_eq!(
+                operation.delivery_evidence.as_deref(),
+                Some(ah_local_db::DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED)
+            );
+            assert_eq!(
+                operation.prompt_status(),
+                ah_local_db::PromptStatus::Accepted,
+                "{operation:?}"
+            );
+            let journal = store.session_delivery_store(&operation.org_id).expect("journal");
+            assert!(
+                !journal
+                    .mark_processed(&session_id, &operation.operation_id)
+                    .await
+                    .expect("mark"),
+                "an unconfirmed submit is never processed"
+            );
+        }
+    }
+
+    /// The wait for an earlier message in flight still ends (notif-routing,
+    /// 2026-12-08): it lasts only while that operation's owner renews its
+    /// lease. An owner that died mid-hold stops renewing; its lease expires,
+    /// the operation is recovered as uncertain, and the later message is
+    /// refused as blocked by it rather than waiting forever.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_later_prompt_behind_an_abandoned_in_flight_one_is_refused_once_its_lease_expires() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = store.session_delivery_pool().expect("real SQLite pool");
+        let journal = SessionDeliveryStore::new(&pool);
+        let org_id = TenantContext::default().org_id().as_str().to_string();
+        let head_id = format!("abandoned-head-{}", uuid::Uuid::new_v4());
+        journal
+            .enqueue_claimed(
+                &NewSessionDelivery {
+                    operation_id: head_id.clone(),
+                    session_id: session_id.clone(),
+                    org_id: org_id.clone(),
+                    message: "HELD-PROMPT".into(),
+                    idempotency_key: "abandoned head".into(),
+                    events: vec![],
+                    completion: SessionDeliveryCompletion::Direct,
+                },
+                "a-server-that-died",
+                LIVE_DELIVERY_CLAIM_TTL_SECS,
+            )
+            .await
+            .expect("enqueue the head");
+        assert!(
+            journal
+                .mark_in_flight_if_ordered(
+                    &head_id,
+                    "a-server-that-died",
+                    LIVE_DELIVERY_CLAIM_TTL_SECS
+                )
+                .await
+                .expect("in flight")
+        );
+
+        let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
+            crate::boundary_prompts::BoundaryOutcome::Delivered,
+        ));
+        let later = {
+            let (store, controller, session_id) =
+                (store.clone(), controller.clone(), session_id.clone());
+            tokio::spawn(async move {
+                deliver_to_session(
+                    store,
+                    Some(controller),
+                    None,
+                    &session_id,
+                    SessionStatus::Running,
+                    "LATER-PROMPT",
+                    SessionDeliverer::Human,
+                )
+                .await
+            })
+        };
+        // While the head's lease is live, the later message waits.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!later.is_finished(), "the later message waits for the head");
+        // The owner is gone: nothing renews the lease, and it runs out.
+        sqlx::query(
+            "UPDATE session_delivery_operations SET claim_deadline = '1970-01-01 00:00:00' \
+             WHERE operation_id = ?",
+        )
+        .bind(&head_id)
+        .execute(&pool)
+        .await
+        .expect("expire the head's lease");
+        let outcome = tokio::time::timeout(Duration::from_secs(10), later)
+            .await
+            .expect("the later message's wait ends")
+            .expect("delivery task");
+        let error = outcome.expect_err("refused behind the uncertain head");
+        assert!(error.to_string().contains("uncertain"), "{error}");
+        assert!(controller.boundary_calls().is_empty(), "never typed");
+        assert_eq!(
+            journal.get(&head_id).await.expect("read").expect("head").state,
+            SessionDeliveryState::Uncertain
+        );
+    }
+
+    /// A recorder that predates boundary delivery still gets the terminal
+    /// write, and nothing confirms it: the prompt stays accepted, never
+    /// reported delivered.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_raw_terminal_write_is_accepted_and_never_reported_delivered() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let controller = Arc::new(DeliveryRecordingController::unavailable_prompt_consumer());
+        let outcome = deliver_to_session(
+            store.clone(),
+            Some(controller.clone()),
+            None,
+            &session_id,
+            SessionStatus::Running,
+            "HUB-PROMPT",
+            SessionDeliverer::Human,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(controller.terminal().len(), 1);
+        let operation = only_operation(&store, &session_id).await;
+        assert_eq!(
+            operation.delivery_evidence.as_deref(),
+            Some(ah_local_db::DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED)
+        );
+        assert_eq!(
+            operation.prompt_status(),
+            ah_local_db::PromptStatus::Accepted
+        );
+        let journal = store.session_delivery_store(&operation.org_id).expect("journal");
+        assert!(
+            !journal
+                .mark_processed(&session_id, &operation.operation_id)
+                .await
+                .expect("mark"),
+            "only a boundary delivery is processed by its recorder"
+        );
     }
 
     #[tokio::test]
@@ -5643,6 +6472,7 @@ mod tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 

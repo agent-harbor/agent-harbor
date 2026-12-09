@@ -1199,7 +1199,7 @@ through a different `MessageHandler`. It needs:
   (`conversation-stickiness-secs`) and the workspace's canonical Manager session has
   not rolled over, follow-up turns stay sticky to the conversation's Manager fork.
   When a user resumes a conversation thread that has been idle beyond the stickiness
-  window (or after the canonical Manager has received `ah agent monitor` updates or
+  window (or after the canonical Manager has received `ah agent notifications` updates or
   performed a zero-compaction rolling restart), continuing inside the old fork would
   miss recent fleet/spec state and hit an expired prompt cache. Instead, the router
   **forks the latest state of the canonical Manager session** (`FM-AREQ25`) and injects
@@ -1559,22 +1559,38 @@ not where. This section owns the router; the WebUI and TUI input boxes that use 
 are [WebUI-PRD.md → WHOME-AREQ5](WebUI-PRD.md#whome-areq5-messages-go-through-the-router-unless-a-mode-is-forced)
 and [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversation-layout).
 
-### CKR-AREQ1: A cheap model sends a new conversation to the Manager or to web chat
+### CKR-AREQ1: One routing call sends a new conversation to the Manager or to web chat
 
-A message sent from a new-conversation input with **Send to: Auto** is
-classified by one call to a cheap model (`[router] model`, default the cheapest
-model of the user's default agent's provider, e.g. a Haiku- or Flash-class
-model): **Manager conversation** (anything about the workspace, its repositories,
-sessions, plans or the fleet, or that asks for work to be done) or **web chat**
-(a self-contained question for a web chat service, run as `ah ask` /
-[`ah chat`](CLI/chat.md#ah-chat) runs it). The call sees the message and a
-fixed list of the workspace's repository and active branch names, nothing else. It
-returns its choice within `[router] timeout` (2 seconds) or the message goes to
-the Manager. When the model is unsure, or the call fails, the message goes to a
-**Manager conversation**: the Manager can hand a pure question to web chat,
-while the reverse loses the workspace's context. The timeout, its value, this
-Manager fallback and the `[router]` keys are decided (operator, 2026-11-19). The choice and its reason are
-recorded on the new conversation and shown with it.
+_Approved 2026-12-08 by ZK (CKR-AREQ1 one-shot router v2)._
+
+A message sent from a new-conversation input with **Send to: Auto** is classified by one routing
+call: **Manager conversation** (anything about the workspace, its repositories, sessions, plans or
+the fleet, or that asks for work to be done) or **web chat** (a self-contained question for a web
+chat service, run as `ah ask` / [`ah chat`](CLI/chat.md#ah-chat) runs it). The call sees the
+message and a fixed list of the workspace's repository and active branch names, nothing else, and
+answers `{destination: manager | web_chat, reason}` within `[router] timeout` (2 seconds). The
+destination and its reason are recorded on the new conversation and shown with it.
+
+**How the call is made.** The routing call is always a one-shot launch of the user's agent
+harness (`[router] agent`, default the user's default agent) on the routing model
+(`[router] model`, default that agent's `fast` tier), as [One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)
+describes (operator, 2026-12-08). When `[router] llm-provider` names an `[[llm-provider]]` entry
+(its URL, its type, `openai` or `anthropic`, as `api-style`, and its key reference), that entry is
+passed to the LLM API proxy as the launch's upstream, and the agent is told to use the proxy, which
+reaches the provider. Agent Harbor never calls the endpoint itself (operator, 2026-12-09). The
+launch runs on the client that sends the message or its local daemon; the server that holds the
+conversation makes no call and records the destination only.
+
+**When the call fails.** A timeout, an answer that does not match the schema, or any failure of
+the call leaves the message as a **draft conversation**: nothing is sent to the Manager or to web
+chat. The user gets an error notification
+([Notification-Routing.md](Notification-Routing.md#notification-data-model), `expect_response`,
+a `Selection`) naming the failure, with the choices **Send to Manager**, **Send to web chat** and
+**Troubleshoot with Agent**. The first two send the draft there. **Troubleshoot with Agent**
+creates a task ([REST-Service/API.md → Create Task / Session](REST-Service/API.md#create-task--session))
+whose prompt holds the failure, the `[router]` configuration with its secrets redacted, and links
+to this section and Configuration.md § `[router]`; the draft stays until the user sends or
+discards it (operator, 2026-12-08).
 
 ### CKR-AREQ2: Trigger words force a mode
 

@@ -1469,7 +1469,11 @@ export type InboxItemKind =
   // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
   | 'security_approval'
   | 'areq_approval'
-  | 'interactive_command';
+  | 'interactive_command'
+  // A call's verdict to confirm (Inbox-Prioritization.md; not listed by the server yet).
+  | 'call_verdict'
+  // A rough note the user has not reviewed (Inbox-Prioritization.md § Inbox Items).
+  | 'unreviewed_note';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1479,7 +1483,13 @@ export interface InboxItem {
   /** Stable while the item waits. */
   id: string;
   kind: InboxItemKind;
-  session: {
+  /**
+   * The session the item belongs to. Absent on an item no session raised: an
+   * `unreviewed_note`, and a `call_verdict` of a call no session started; its
+   * `explanation` names it then (API.md § Inbox). `inboxSessionLabel` and
+   * `inboxItemTitle` name every item.
+   */
+  session?: {
     id: string;
     title?: string;
     host?: string;
@@ -1546,6 +1556,32 @@ export interface InboxItem {
   areq?: InboxAreqApproval;
   /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
   command?: InboxInteractiveCommand;
+  /** The call of a `call_verdict` item (not listed by the server yet). */
+  call?: InboxCallVerdict;
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub. */
+  note?: InboxNote;
+}
+
+/** The rough note an `unreviewed_note` item stands for (API.md § Inbox). */
+export interface InboxNote {
+  /** The note's id (the capturing client's UUID); the item's id is `note:<id>`. */
+  id: string;
+  /** When the note was captured (ISO 8601). */
+  capturedAt: string;
+  /** Where it was captured (`phone-app`, `webui`, …). */
+  surface: string;
+  /** The start of its redacted transcript, at most 120 characters; null when transcription failed. */
+  excerpt: string | null;
+}
+
+/** The call a `call_verdict` item's verdict is of; answered through
+ * `POST /api/v1/voice/calls/{callId}/verdicts/{n}`. */
+export interface InboxCallVerdict {
+  callId: string;
+  /** The verdict's number: 1 for a call's one verdict. */
+  n: number;
+  /** The call's title. */
+  title: string;
 }
 
 /** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */
@@ -10683,6 +10719,21 @@ export interface OrgRoleNode {
   /** The role grants every category (`"*"`) */
   grantsAll: boolean;
   spendEnvelope?: SpendEnvelopeNode;
+  /** The role's spend this month; absent when the spend ledger was not read */
+  periodSpend?: RoleSpendNode;
+}
+
+/**
+ * A role's accumulated spend in the current calendar month (UTC), from the
+ * spend ledger's `role` scope (`RoleSpendNode`). API-equivalent USD.
+ */
+export interface RoleSpendNode {
+  /** `0` when the ledger was read and the role spent nothing */
+  spentUsd: number;
+  /** `spent / envelope * 100`; absent without a finite envelope */
+  envelopeUsedPercent?: number;
+  /** `100 - envelopeUsedPercent`, floored at zero; absent with it */
+  envelopeRemainingPercent?: number;
 }
 
 /** One person of the topology (`OrgPersonNode`). */

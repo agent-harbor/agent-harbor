@@ -32,11 +32,12 @@ import {
   type CallActivation,
   type CallActivationMode,
 } from '../../lib/voice/calls/activation';
+import { isBackKey, moveFocusByArrow } from '~/lib/voice/calls/keys';
 
 /** The microphone as the call panel shows it: always visible (WCALL-AREQ4). */
 export type CallMicrophoneState = 'live' | 'muted' | 'unavailable';
 
-const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
+export const MICROPHONE_LABEL: Record<CallMicrophoneState, string> = {
   live: 'Microphone on',
   muted: 'Microphone muted',
   unavailable: 'No microphone',
@@ -225,6 +226,9 @@ function VerdictCard(props: { vm: CallVM; verdict: CallVerdict; many: boolean })
               data-testid="call-verdict-confidence"
             >
               {confidence().charAt(0).toUpperCase() + confidence().slice(1)} confidence
+              {props.verdict.confidenceTurns?.length
+                ? ` · turns ${props.verdict.confidenceTurns.join(', ')}`
+                : ''}
             </span>
           )}
         </Show>
@@ -257,6 +261,13 @@ function VerdictCard(props: { vm: CallVM; verdict: CallVerdict; many: boolean })
             aria-label="The verdict's text"
             value={draft()}
             onInput={event => setDraft(event.currentTarget.value)}
+            // Back closes the editor, one level, before the panel (WCALL-AREQ10).
+            onKeyDown={event => {
+              if (!isBackKey(event)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setEditing(false);
+            }}
             data-testid="call-verdict-editor"
           />
         </Show>
@@ -308,6 +319,15 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto bg-surface-page p-3"
       aria-label={`Call: ${props.vm.title}`}
       data-testid="call-panel"
+      // Back collapses the panel into the call bar; it never hangs up and
+      // never confirms (WCALL-AREQ10).
+      onKeyDown={event => {
+        // The arrows move the focus between the panel's controls.
+        if (moveFocusByArrow(event, event.currentTarget)) return;
+        if (event.defaultPrevented || !isBackKey(event) || !props.onCollapse) return;
+        event.preventDefault();
+        props.onCollapse();
+      }}
     >
       <header class="flex flex-wrap items-center gap-2">
         <div class="min-w-0 flex-1">
@@ -500,6 +520,8 @@ export function CallBar(props: CallBarProps): JSX.Element {
       class="flex h-9 items-center gap-3 border-t border-default bg-surface-popup px-3 text-[13px]"
       role="region"
       aria-label={`Call: ${props.vm.title}`}
+      // The arrows move the focus between the bar's controls (WCALL-AREQ10).
+      onKeyDown={event => void moveFocusByArrow(event, event.currentTarget)}
       data-testid="call-bar"
       data-call-live={props.vm.endedReason() === undefined ? '' : undefined}
     >

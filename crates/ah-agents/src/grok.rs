@@ -33,7 +33,6 @@ use tracing::{debug, info};
 
 #[cfg(test)]
 const DEFAULT_GROK_MODEL_ID: &str = ah_domain_types::model_defaults::XAI;
-const DEFAULT_NONINTERACTIVE_MAX_TURNS: u32 = 2;
 const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
 const PRODUCTION_CLI_CHAT_PROXY_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 
@@ -615,10 +614,18 @@ impl GrokAgent {
         }
     }
 
-    fn noninteractive_max_turns(config: &AgentLaunchConfig) -> u32 {
+    /// The session's explicit turn limit (`AH_GROK_MAX_TURNS`, a REST
+    /// session's `max_turns` setting), when it sets one and
+    /// `agent-config.max-turns` does not (that one arrives as `--max-turns`
+    /// among the agent-config arguments). Unset, no limit is passed and Grok
+    /// keeps its own default: the launch mode never sets a value of its own
+    /// (Session-Settings.md § Delivery of session settings).
+    fn explicit_max_turns(config: &AgentLaunchConfig) -> Option<u32> {
+        if config.agent_config_args.iter().any(|arg| arg == "--max-turns") {
+            return None;
+        }
         Self::config_or_process_env(config, GROK_MAX_TURNS_ENV)
             .and_then(|value| value.parse::<u32>().ok().filter(|turns| *turns > 0))
-            .unwrap_or(DEFAULT_NONINTERACTIVE_MAX_TURNS)
     }
 
     fn apply_acp_proxy_flags(cmd: &mut Command, config: &AgentLaunchConfig) {
@@ -754,8 +761,12 @@ impl AgentExecutor for GrokAgent {
             // `agent-config.auto-memory` alone (delivered as `GROK_MEMORY`)
             // and subagents follow `subagent-delegation` alone, so a headless
             // launch passes neither `--no-memory` nor `--no-subagents` of its
-            // own; unset, Grok keeps its default.
-            cmd.arg("--max-turns").arg(Self::noninteractive_max_turns(&config).to_string());
+            // own; unset, Grok keeps its default. The turn limit follows
+            // `agent-config.max-turns` (or a session's explicit limit) the
+            // same way: none is passed unless one is set.
+            if let Some(turns) = Self::explicit_max_turns(&config) {
+                cmd.arg("--max-turns").arg(turns.to_string());
+            }
             cmd.arg("--output-format")
                 .arg(Self::output_format_arg(config.output_config.output_format));
             Self::apply_automation_flags(&mut cmd, &config);
@@ -1060,6 +1071,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -1377,7 +1390,8 @@ exit 0
         assert!(!args.contains(&"--no-memory".to_string()), "{args:?}");
         assert!(!args.contains(&"--no-subagents".to_string()), "{args:?}");
         assert!(!envs.contains_key("GROK_MEMORY"), "{envs:?}");
-        assert!(args.windows(2).any(|w| w == ["--max-turns", "2"]));
+        // Nor a turn limit: unset, Grok keeps its own default.
+        assert!(!args.contains(&"--max-turns".to_string()), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["--output-format", "plain"]));
         assert!(args.windows(2).any(|w| w == ["--cwd", work.path().to_str().unwrap()]));
         assert_eq!(
@@ -1418,6 +1432,41 @@ exit 0
         let effort = args.iter().position(|arg| arg == "--reasoning-effort").expect("passed");
         assert_eq!(args[effort + 1], "high");
         assert_eq!(args.last().map(String::as_str), Some("stdio"));
+    }
+
+    /// SAC-M11's launch-mode rule: `agent-config.max-turns` and
+    /// `subagent-delegation = false` reach a headless launch as their native
+    /// flags exactly once, and the launcher adds no turn limit of its own
+    /// beside the configured one (unset is
+    /// `test_grok_prepare_launch_headless`).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_grok_headless_turn_limit_and_subagents_follow_agent_config() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GrokAgent::new();
+        let mut config = test_config(home.path(), work.path()).env(GROK_MAX_TURNS_ENV, "12");
+        config.agent_config_args = vec![
+            "--max-turns".to_string(),
+            "5".to_string(),
+            "--no-subagents".to_string(),
+        ];
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "--max-turns").count(),
+            1,
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--max-turns", "5"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "--no-subagents").count(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -203,6 +203,13 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub supervised: bool,
 
+    /// The session's completion criteria (`specs/Task-Completion-Criteria.md`):
+    /// a JSON file, or TOML when it ends in `.toml`, holding the REST
+    /// `completionCriteria` object. Only a supervised launch carries it (the
+    /// daemon evaluates it); an unsupervised launch refuses it.
+    #[arg(long = "completion-criteria", value_name = "FILE")]
+    pub completion_criteria: Option<std::path::PathBuf>,
+
     /// Model to use specifically for Grok agent (overrides --model)
     #[arg(long = "grok-model")]
     pub grok_model: Option<String>,
@@ -2829,6 +2836,7 @@ mod tests {
             read_only_workspace: false,
             mount_ro: Vec::new(),
             data_sources: Vec::new(),
+            completion_criteria: None,
         }
     }
 

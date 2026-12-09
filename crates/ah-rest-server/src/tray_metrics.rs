@@ -533,6 +533,7 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SpendWarning(_)
         | SessionEvent::BudgetCircuitBreakerTripped(_)
         | SessionEvent::BudgetOverrideApproved(_)
+        | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
@@ -579,7 +580,9 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // A command handed to a person, and its return, is a wait on a person,
         // not activity of the agent's (ICH1 D0).
         | SessionEvent::CommandHandedToPerson(_)
-        | SessionEvent::CommandReturned(_) => 0,
+        | SessionEvent::CommandReturned(_)
+        // A supervision record (§10.1) is the supervisor's, not activity.
+        | SessionEvent::SessionSupervision(_) => 0,
     }
 }
 

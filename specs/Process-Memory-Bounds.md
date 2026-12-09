@@ -3,7 +3,10 @@
 > **Status:** areqs PMB-AREQ1..3 stated by the operator on 2026-11-23
 > (relayed from the operator-side managers with the AH-MEM-CAP brief);
 > PMB-AREQ4 relayed on 2026-11-25 with the placement brief; PMB-AREQ5
-> relayed on 2026-12-03 with the AH-WRAPPER-ARENAS brief.
+> relayed on 2026-12-03 with the AH-WRAPPER-ARENAS brief. PMB-AREQ6
+> approved by the operator on 2026-12-08 (relayed by agent-upgrades), with
+> § [Escalation of the recorder](#escalation-of-the-recorder-pmb-areq6) ☐
+> not implemented yet.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
 > limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
 > implemented for the agent wrappers, `ah agent record` and the daemon;
@@ -56,7 +59,9 @@ stops it before the host runs out of memory or thrashes swap. Each process
 watches its own memory against a cap that is configurable and has a sane
 default relative to the host's memory. On a breach it first sheds what it can
 free, logs loudly, and as a last resort exits cleanly so the supervisor or
-relaunch path can start it again.
+relaunch path can start it again. The recorder (`ah agent record` and the
+recording wrapper) is the exception PMB-AREQ6 states: its last resort is to
+restart in place, then to detach, and it never ends its agent.
 _Why:_ the operator's requirement: an unbounded structure nobody has found
 yet must cost one process, never the host. _Observed by:_ the memory guard's
 tests (§ [Key Integration Tests](#key-integration-tests)): a process held
@@ -64,9 +69,11 @@ above its cap sheds, then exits cleanly within its grace period.
 
 ### PMB-AREQ3: A capped exit keeps the session's transcript `[status:implemented]`
 
-When the guard ends a wrapper, the agent's own conversation transcript and
-the AH recording stay complete up to the exit, so the session can be resumed
-(`--resume`) and replayed.
+When the guard ends a wrapper, or restarts or detaches a recorder
+(PMB-AREQ6), the agent's own conversation transcript and the AH recording stay
+complete up to the exit, the restart (the next generation continues the
+recording) or the detach marker, so the session can be resumed (`--resume`)
+and replayed.
 _Why:_ the operator's requirement: recovering a session must not cost its
 history. _Observed by:_ the wrapper exit test: the recorder's own guard stops
 it through its `SIGTERM` path, the stand-in agent is asked to stop (it
@@ -112,6 +119,30 @@ separate program with its own allocator needs, so the wrapper's limit is not
 the agent's.
 _Observed by:_ `crates/ah-cli/tests/wrapper_malloc_arenas.rs`
 (§ [Key Integration Tests](#key-integration-tests)).
+
+### PMB-AREQ6: The recorder's own memory never ends its agent `[status:approved]`
+
+When the recorder's memory guard acts on the recorder's own footprint, it
+never signals the recorded agent or anything the agent started. It sheds its
+own recording work, then restarts itself in place, and as a last resort
+detaches: it finishes the recording with a `recorder_detached` marker and
+leaves the agent running, unrecorded. The agent's process tree, its terminal
+and its builds keep running. The cap stays as it is (the smaller of 25 % of
+available memory and 8 GiB). The daemon's guard keeps its own escalation
+(§ [Escalation](#escalation)).
+_Why:_ the operator's decisions of 2026-12-08 on issue
+`2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds`
+(relayed by agent-upgrades): the recorder's guard stopped whole agent
+sessions while their agents built (on nixos-ci-bare-003 and elsewhere,
+voice-mgr's notification-routing session again on 2026-12-08), though the
+recorder's growth was its own. Q1: the last resort is detach, never stop.
+Q2: the agent is told through the class-1 kind `session.memory_pressure`
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § Delivery
+policy). Q3: not for the daemon's guard, for now. The cap is unchanged
+because the growth was the unbounded command-trace queue, bounded in
+`2e8567ec45` (0.6.22 on).
+_Observed by:_ the recorder tests of
+§ [Key Integration Tests](#key-integration-tests) (planned).
 
 ## Bounded structures
 
@@ -390,6 +421,44 @@ transcript, which grows for as long as the session does.
    as the session runs, so it holds everything before that), and a viewer's
    terminal is not restored. The agent's conversation transcript is the
    agent's own file, written as it goes, so it is not affected.
+
+### Escalation of the recorder (PMB-AREQ6)
+
+Serves: PMB-AREQ6. ☐ Not implemented yet; until it is, the recorder follows
+§ [Escalation](#escalation). For the recorder the steps above become:
+
+1. _Soft limit (80 %): warn._ The guard trims at every check above it, and
+   the crossing is a warning log event in the session (implemented). The
+   agent is also told, once per crossing, through the class-1 kind
+   `session.memory_pressure`: its recorder is near its cap, so it should
+   avoid printing very large outputs to the terminal.
+2. _Cap: shed recording work._ The recorder drops the live viewer's
+   scrollback beyond the screen, the terminal model's scrollback (the
+   recording on disk holds it), queued shim snapshot requests and the
+   command-trace consumers' per-command state (snapshots of the commands in
+   flight are skipped and logged). It trims and measures again; back under
+   the cap, it continues fully and logs what it shed.
+3. _Still over the cap: restart in place._ The recorder `execve`s the same
+   `ah` (same pid) as a runner that adopts the live session, through the
+   hand-off of [Live-Upgrades.md](Live-Upgrades.md) § Stop and resume
+   (`ah agent record --adopt`), except that the agent is not quit or retired
+   and there is no resume command. The terminal's master descriptors, the
+   session socket and the supervisor's pidfd cross the `execve` (they are not
+   `O_CLOEXEC`) and the hand-off file names them. The new image appends to
+   the recording as its next generation and continues the event numbering
+   from the final manifest's `last_emitted_frame_seq`. The pid, the
+   controlling terminal and the children are unchanged, so a terminal
+   multiplexer sees nothing and the agent sees a short pause in its output.
+4. _Last resort: detach, never stop._ If the restarted recorder reaches the
+   cap again within its growth window, or the restart fails, the recorder
+   finishes the recording with a `recorder_detached` marker, hands the
+   terminal's master to the supervisor (`__ah-supervise-command-tree`, the
+   agent's subreaper, which outlives it) over `SCM_RIGHTS`, and exits with
+   status 75 (`EX_TEMPFAIL`). The supervisor relays the terminal, or holds it
+   for `ah session attach`, and the agent runs on unrecorded. The forced exit
+   (step 3 of § [Escalation](#escalation)) remains only for a recorder that
+   cannot detach within the grace period, and it still never signals the
+   agent's process tree.
 
 **Transcript.** The agent's conversation transcript is the agent's own file,
 written as it goes, so stopping the agent with `SIGTERM` leaves it complete;

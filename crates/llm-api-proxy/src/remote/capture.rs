@@ -1222,6 +1222,38 @@ impl CaptureSessions {
         bindings
     }
 
+    /// The open bound sessions at `now` per session agent and bound account,
+    /// counted in each cumulative idle bucket they are in
+    /// ([`super::selection::IdleBucket`], EWS14 D4): the split of
+    /// [`Self::live_bindings`] by the time since the last answered inference.
+    /// A session live only by the grace (no inference yet) is in no bucket; a
+    /// pair with no session in any bucket is absent.
+    pub fn live_idle_bindings(
+        &self,
+        now: DateTime<Utc>,
+    ) -> HashMap<(AgentSoftware, String), super::selection::IdleCounts> {
+        use super::selection::IdleBucket;
+        let mut split: HashMap<(AgentSoftware, String), super::selection::IdleCounts> =
+            HashMap::new();
+        for session in self.lock().values().filter(|session| !session.is_closed()) {
+            let Some(account) = session.binding().account else {
+                continue;
+            };
+            let last_inference_at = session.last_inference_at();
+            let mut counts = [0; 3];
+            for (count, bucket) in counts.iter_mut().zip(IdleBucket::ALL) {
+                *count = u32::from(bucket.contains(last_inference_at, now));
+            }
+            if counts.iter().any(|count| *count > 0) {
+                let entry = split.entry((session.agent, account)).or_default();
+                for (total, count) in entry.iter_mut().zip(counts) {
+                    *total += count;
+                }
+            }
+        }
+        split
+    }
+
     /// Every live session at `now` as ((its agent, its bound account), the
     /// reason it was bound for): what the limit-event cause reads at the
     /// instant an account enters a limit (OBS-AREQ17). `None` for a session
@@ -3398,6 +3430,174 @@ mod tests {
         // live_reasons, read by the limit-event cause, counts by the same rule.
         assert!(sessions.live_reasons(minutes(10 + 181)).is_empty());
         assert_eq!(sessions.live_reasons(minutes(31)).len(), 1);
+    }
+
+    /// EWS14 D4 `test_live_sessions_by_idle_buckets_are_cumulative` (fake
+    /// clock): a session 4 minutes, 29 minutes and 2 h 59 min after its last
+    /// inference is in the cumulative buckets that hold that age, in none at
+    /// 3 hours; each bound is exclusive; sessions of several ages add up
+    /// cumulatively; a session live only by the grace is in no bucket.
+    #[test]
+    fn test_live_sessions_by_idle_buckets_are_cumulative() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(
+            state.path(),
+            CaptureSessionLimits {
+                idle_ttl: std::time::Duration::from_secs(24 * 3600),
+                ..CaptureSessionLimits::default()
+            },
+        )
+        .expect("open");
+        let t0 = Utc::now();
+        let minutes = |n| t0 + chrono::Duration::minutes(n);
+        let seconds = |n| t0 + chrono::Duration::seconds(n);
+        let issue = |device_id: &str, token: &str, at| {
+            sessions
+                .issue_at(
+                    &device(device_id, token),
+                    &request(None),
+                    "a-1",
+                    SelectionReason::Policy,
+                    at,
+                )
+                .expect("issue")
+        };
+        let idle_on = |at| {
+            sessions
+                .live_idle_bindings(at)
+                .get(&(AgentSoftware::Claude, "a-1".to_string()))
+                .copied()
+        };
+        let session = issue("device-1", "11", t0);
+        session.note_inference_at(t0);
+        // Vacuity guard: the session is live load at each instant asserted
+        // below until 3 hours, so an empty split is a wrong answer.
+        assert_eq!(
+            sessions.live_counts(AgentSoftware::Claude, minutes(179)).get("a-1"),
+            Some(&1)
+        );
+        for (at, expected, why) in [
+            (minutes(4), [1, 1, 1], "4 minutes: every bucket"),
+            (
+                seconds(5 * 60 - 1),
+                [1, 1, 1],
+                "one second before 5 minutes",
+            ),
+            (minutes(5), [0, 1, 1], "at 5 minutes: out of lt_5m"),
+            (minutes(29), [0, 1, 1], "29 minutes: lt_30m and lt_3h"),
+            (
+                seconds(30 * 60 - 1),
+                [0, 1, 1],
+                "one second before 30 minutes",
+            ),
+            (minutes(30), [0, 0, 1], "at 30 minutes: out of lt_30m"),
+            (minutes(179), [0, 0, 1], "2 h 59 min: lt_3h only"),
+            (
+                seconds(3 * 3600 - 1),
+                [0, 0, 1],
+                "one second before 3 hours",
+            ),
+        ] {
+            assert_eq!(idle_on(at), Some(expected), "{why}");
+        }
+        assert_eq!(idle_on(minutes(180)), None, "at 3 hours: in no bucket");
+        assert_eq!(
+            sessions.live_counts(AgentSoftware::Claude, minutes(180)).get("a-1"),
+            None
+        );
+
+        // Three sessions at once, 4 min, 29 min and 2 h 59 min after their
+        // inference: the buckets are cumulative, not disjoint.
+        let now = minutes(600);
+        for (n, age) in [(2, 4), (3, 29), (4, 179)] {
+            let session = issue(
+                &format!("device-{n}"),
+                &format!("{n}{n}"),
+                minutes(590 - age),
+            );
+            session.note_inference_at(now - chrono::Duration::minutes(age));
+        }
+        // And one live only by the grace: live load, in no bucket.
+        issue("device-5", "55", minutes(599));
+        assert_eq!(
+            sessions.live_counts(AgentSoftware::Claude, now).get("a-1"),
+            Some(&4)
+        );
+        assert_eq!(idle_on(now), Some([1, 2, 3]));
+        assert_eq!(
+            sessions.live_idle_bindings(now).len(),
+            1,
+            "only the pair with sessions"
+        );
+    }
+
+    /// EWS14 D4: whatever a session's inference age (in the future after a
+    /// clock step, at a bound, long past, none), the split names only the
+    /// three closed buckets, each a subset of the next, and never counts more
+    /// sessions than the live load.
+    #[test]
+    fn the_idle_split_names_only_the_closed_buckets() {
+        use super::super::selection::IdleBucket;
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(
+            state.path(),
+            CaptureSessionLimits {
+                idle_ttl: std::time::Duration::from_secs(48 * 3600),
+                ..CaptureSessionLimits::default()
+            },
+        )
+        .expect("open");
+        let now = Utc::now();
+        let ages_secs: [Option<i64>; 12] = [
+            Some(-3600),
+            Some(-1),
+            Some(0),
+            Some(299),
+            Some(300),
+            Some(1799),
+            Some(1800),
+            Some(10_799),
+            Some(10_800),
+            Some(86_400),
+            None,
+            Some(i64::from(i32::MAX)),
+        ];
+        for (n, age) in ages_secs.iter().enumerate() {
+            let session = sessions
+                .issue_at(
+                    &device(&format!("device-{n}"), &format!("{n:02}")),
+                    &request(None),
+                    &format!("a-{n}"),
+                    SelectionReason::Policy,
+                    now - chrono::Duration::minutes(1),
+                )
+                .expect("issue");
+            if let Some(age) = age {
+                session.note_inference_at(now - chrono::Duration::seconds(*age));
+            }
+        }
+        let live = sessions.live_counts(AgentSoftware::Claude, now);
+        let split = sessions.live_idle_bindings(now);
+        assert!(!split.is_empty(), "vacuity: some session is in a bucket");
+        for ((agent, account), counts) in &split {
+            assert_eq!(*agent, AgentSoftware::Claude);
+            assert!(
+                counts[0] <= counts[1] && counts[1] <= counts[2],
+                "{account}: {counts:?}"
+            );
+            assert!(
+                counts[2] <= live.get(account).copied().unwrap_or(0),
+                "{account}"
+            );
+        }
+        // The in-bucket sessions: future, 0, 299 s in all three; 300 s and
+        // 1799 s in two; 1800 s and 10799 s in lt_3h only.
+        let total = split.values().fold([0; 3], |sum, counts| {
+            [sum[0] + counts[0], sum[1] + counts[1], sum[2] + counts[2]]
+        });
+        assert_eq!(total, [4, 6, 8]);
+        let labels: Vec<&str> = IdleBucket::ALL.iter().map(|bucket| bucket.label()).collect();
+        assert_eq!(labels, ["lt_5m", "lt_30m", "lt_3h"]);
     }
 
     /// EWS14 `test_the_continuing_affinity_rule_is_unchanged`: a reopening

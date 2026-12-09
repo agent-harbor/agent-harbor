@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod error;
+pub mod nested;
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -122,6 +123,9 @@ pub struct CgroupManager {
     session_id: String,
     cgroup_path: Option<PathBuf>,
     attached_processes: HashMap<u32, AttachedProcess>,
+    /// Delegate `sbx-<uuid>/job/` to the workload for nested sandboxes
+    /// ([`Self::with_nested_delegation`]).
+    nested_delegation: bool,
 }
 
 struct AttachedProcess {
@@ -144,7 +148,39 @@ impl CgroupManager {
             session_id,
             cgroup_path: None,
             attached_processes: HashMap::new(),
+            nested_delegation: false,
         }
+    }
+
+    /// Delegate a subtree below this sandbox's limits to its workload, so a
+    /// sandbox can run inside it (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`
+    /// §31.2). [`Self::setup_limits`] then also creates `sbx-<uuid>/job/`
+    /// (marked delegated, capped in descendants and depth) and
+    /// `sbx-<uuid>/job/workload/`, and passes the nestable controllers down.
+    /// `sbx-<uuid>/` then distributes controllers and so can hold no
+    /// process: [`Self::add_process`] is refused, and the caller places its
+    /// workload with [`Self::nested_placement`] instead.
+    pub fn with_nested_delegation(mut self) -> Self {
+        self.nested_delegation = true;
+        self
+    }
+
+    /// Whether this manager delegates a nested subtree.
+    pub fn delegates_nested_subtree(&self) -> bool {
+        self.nested_delegation
+    }
+
+    /// Where the workload goes when this manager delegates a nested subtree,
+    /// once [`Self::setup_limits`] succeeded; `None` otherwise.
+    pub fn nested_placement(&self) -> Option<nested::NestedPlacement> {
+        if !self.nested_delegation {
+            return None;
+        }
+        let job = self.cgroup_path.as_ref()?.join(nested::JOB_CGROUP);
+        Some(nested::NestedPlacement {
+            workload: job.join(nested::WORKLOAD_CGROUP),
+            job,
+        })
     }
 
     /// Get the cgroup path for this session
@@ -168,6 +204,17 @@ impl CgroupManager {
             ))
         })?;
         self.verify_cgroup_v2_mount(&cgroup_root)?;
+        if self.nested_delegation && !nested::host_cgroup2_has_nsdelegate() {
+            // Without nsdelegate a cgroup namespace root is no delegation
+            // boundary: the workload could write job/'s own files and move
+            // processes across it (§31.6). Refuse rather than delegate.
+            return Err(error::Error::Setup(
+                "nested sandboxes need the cgroup v2 hierarchy mounted with nsdelegate, \
+                 and this host's is not (see /proc/self/mountinfo); without it the \
+                 delegated subtree would not be a boundary"
+                    .to_string(),
+            ));
+        }
         self.enable_required_controllers(&cgroup_root)?;
         self.config.cgroup_root = cgroup_root.clone();
 
@@ -186,10 +233,17 @@ impl CgroupManager {
             self.set_pid_limits(&cgroup_path)?;
             self.set_memory_limits(&cgroup_path)?;
             self.set_cpu_limits(&cgroup_path)?;
-            self.verify_configured_limits(&cgroup_path)
+            self.verify_configured_limits(&cgroup_path)?;
+            if self.nested_delegation {
+                self.delegate_nested_subtree(&cgroup_root, &cgroup_path)?;
+            }
+            Ok(())
         })();
         if let Err(setup_error) = setup_result {
-            return match fs::remove_dir(&cgroup_path) {
+            // The partial tree holds no process yet: remove it bottom-up.
+            let removed = remove_descendant_cgroups(&cgroup_path)
+                .and_then(|()| fs::remove_dir(&cgroup_path).map_err(error::Error::Io));
+            return match removed {
                 Ok(()) => Err(setup_error),
                 Err(cleanup_error) => Err(error::Error::Setup(format!(
                     "{setup_error}; failed to remove partial AH cgroup {}: {cleanup_error}",
@@ -209,6 +263,15 @@ impl CgroupManager {
 
     /// Add a process to the cgroup
     pub fn add_process(&mut self, pid: u32) -> Result<()> {
+        if self.nested_delegation {
+            return Err(error::Error::Setup(format!(
+                "cannot attach PID {pid} to an AH cgroup that delegates a nested subtree: it \
+                 distributes controllers and must hold no process; the workload is placed in \
+                 {}/{} by the sandbox setup",
+                nested::JOB_CGROUP,
+                nested::WORKLOAD_CGROUP
+            )));
+        }
         let cgroup_path = self.cgroup_path.as_ref().ok_or_else(|| {
             error::Error::Setup("cannot attach a process before cgroup setup succeeds".to_string())
         })?;
@@ -426,6 +489,57 @@ impl CgroupManager {
         Ok(())
     }
 
+    /// Build `job/` and `job/workload/` below the AH child `cgroup_path` and
+    /// hand the nestable controllers down to `job/` (§31.2). `cgroup_root`'s
+    /// children only see the controllers it distributes, so the nestable ones
+    /// it offers are enabled there too.
+    fn delegate_nested_subtree(&self, cgroup_root: &Path, cgroup_path: &Path) -> Result<()> {
+        let offered = read_word_list(&cgroup_root.join("cgroup.controllers"))?;
+        let nestable: Vec<&'static str> = nested::NESTABLE_CONTROLLERS
+            .iter()
+            .copied()
+            .filter(|controller| offered.iter().any(|item| item == controller))
+            .collect();
+        enable_controllers(cgroup_root, &nestable)?;
+        enable_controllers(cgroup_path, &nestable)?;
+
+        let job = cgroup_path.join(nested::JOB_CGROUP);
+        fs::create_dir(&job).map_err(|error| {
+            error::Error::Setup(format!(
+                "failed to create the delegated cgroup {}: {error}",
+                job.display()
+            ))
+        })?;
+        write_control_exact(
+            &job.join("cgroup.max.descendants"),
+            &nested::JOB_MAX_DESCENDANTS.to_string(),
+        )?;
+        write_control_exact(
+            &job.join("cgroup.max.depth"),
+            &nested::JOB_MAX_DEPTH.to_string(),
+        )?;
+        nested::mark_delegated(&job).map_err(|error| {
+            error::Error::Setup(format!(
+                "failed to mark {} delegated ({}): {error}; the kernel must support user \
+                 extended attributes on cgroupfs (Linux 5.7 or later)",
+                job.display(),
+                nested::DELEGATE_XATTR
+            ))
+        })?;
+        let workload = job.join(nested::WORKLOAD_CGROUP);
+        fs::create_dir(&workload).map_err(|error| {
+            error::Error::Setup(format!(
+                "failed to create the workload cgroup {}: {error}",
+                workload.display()
+            ))
+        })?;
+        info!(
+            "Delegated nested cgroup subtree {:?} (controllers {:?})",
+            job, nestable
+        );
+        Ok(())
+    }
+
     fn enable_required_controllers(&self, cgroup_root: &Path) -> Result<()> {
         let required = self.required_controllers();
         if required.is_empty() {
@@ -611,6 +725,37 @@ fn canonical_cpu_max(raw: &str) -> Result<String> {
         ));
     }
     Ok(format!("{quota} {period}"))
+}
+
+/// Enable `controllers` in `path`'s `cgroup.subtree_control` and verify
+/// they are on. Each must be offered in `path`'s `cgroup.controllers`.
+fn enable_controllers(path: &Path, controllers: &[&str]) -> Result<()> {
+    if controllers.is_empty() {
+        return Ok(());
+    }
+    let request = controllers
+        .iter()
+        .map(|controller| format!("+{controller}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(path.join("cgroup.subtree_control"), &request).map_err(|error| {
+        error::Error::Setup(format!(
+            "failed to enable controllers {controllers:?} below {}: {error}; it must be \
+             writable and contain no processes",
+            path.display()
+        ))
+    })?;
+    let enabled = read_word_list(&path.join("cgroup.subtree_control"))?;
+    if let Some(missing) = controllers
+        .iter()
+        .find(|controller| !enabled.iter().any(|item| item == *controller))
+    {
+        return Err(error::Error::Setup(format!(
+            "controller {missing} is not enabled below {} after enabling it; enabled={enabled:?}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn write_control_exact(path: &Path, expected: &str) -> Result<()> {

@@ -2161,6 +2161,57 @@ pub fn is_live_load(
     }
 }
 
+/// A bucket of the `account_live_sessions_by_idle` gauge (EWS14 D4): the
+/// time since a live session's last answered inference. The buckets are
+/// cumulative (a session 4 minutes after its inference is in all three) and
+/// the set is closed: these three are the only `idle` label values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdleBucket {
+    /// Less than 5 minutes.
+    Lt5m,
+    /// Less than 30 minutes.
+    Lt30m,
+    /// Less than [`LIVE_INFERENCE_WINDOW`] (3 hours).
+    Lt3h,
+}
+
+/// Sessions per idle bucket, in the order of [`IdleBucket::ALL`].
+pub type IdleCounts = [u32; 3];
+
+impl IdleBucket {
+    /// Every bucket, narrowest first.
+    pub const ALL: [IdleBucket; 3] = [IdleBucket::Lt5m, IdleBucket::Lt30m, IdleBucket::Lt3h];
+
+    /// The `idle` label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            IdleBucket::Lt5m => "lt_5m",
+            IdleBucket::Lt30m => "lt_30m",
+            IdleBucket::Lt3h => "lt_3h",
+        }
+    }
+
+    /// The bucket's exclusive upper bound on the time since the inference.
+    pub fn bound(self) -> Duration {
+        match self {
+            IdleBucket::Lt5m => Duration::from_secs(5 * 60),
+            IdleBucket::Lt30m => Duration::from_secs(30 * 60),
+            IdleBucket::Lt3h => LIVE_INFERENCE_WINDOW,
+        }
+    }
+
+    /// Whether a session whose last answered inference was at
+    /// `last_inference_at` is in this bucket at `now`. A session with no
+    /// inference yet (live only by [`LIVE_GRACE_WITHOUT_INFERENCE`]) is in
+    /// none.
+    pub fn contains(self, last_inference_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        last_inference_at.is_some_and(|at| {
+            now.signed_duration_since(at)
+                < chrono::Duration::from_std(self.bound()).unwrap_or(chrono::Duration::MAX)
+        })
+    }
+}
+
 /// The live load of a capture session table: how many sessions bound to
 /// each account are live load at `now` ([`is_live_load`]), from each bound
 /// session's (account, last inference, issue time).

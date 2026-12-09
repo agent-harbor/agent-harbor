@@ -1,0 +1,23 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+--
+-- What the Manager did with a waiting item (specs/Manager-Agent.md § A
+-- sub-agent's question, FM-AREQ55, "The audit"; specs/REST-Service/API.md
+-- § Inbox, `managerDisposition`).
+--
+-- `manager_item_evaluations.disposition` is the JSON
+-- `InboxManagerDisposition` the evaluation scheduler writes when an
+-- evaluation answers, reframes or passes on the item: its `kind`, `at`,
+-- `forkSessionId`, `reason`, `specRefs`, `sources` and, for `reframed`,
+-- `reframedRequestId`. The inbox serves it on the item as
+-- `managerDisposition`. The row, and the disposition with it, goes when the
+-- item leaves the inbox; a session's next wait is another item, with no
+-- disposition.
+-- NULL until the Manager acts on the item, and on every row written before
+-- this migration.
+--
+-- Backward compatible within the lineage (docs/Database-Migrations.md
+-- rule 8): a nullable column. An older build neither reads nor writes it; its
+-- upsert of a row leaves the column as it was.
+
+ALTER TABLE manager_item_evaluations ADD COLUMN disposition TEXT;

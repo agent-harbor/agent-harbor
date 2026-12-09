@@ -154,6 +154,40 @@ enum Script {
     /// gets `ended` and the written verdict (`state`, the engine's own field),
     /// and the socket stays open for the hub's `verdict_answer`.
     KeepsOpenAfterVerdict,
+    /// As `KeepsOpenAfterVerdict`, the verdict carrying the assistant's
+    /// confidence and the turns it cites (`call_server.py`'s verdict frame).
+    ConfidentVerdict,
+    /// As `ConfidentVerdict`, for a call prepared as delegated whose verdict
+    /// records a decision (`delegated: true`).
+    DelegatedVerdict,
+}
+
+impl Script {
+    /// Whether the engine keeps the socket open after the verdict, for the
+    /// hub's `verdict_answer`.
+    fn keeps_open(self) -> bool {
+        matches!(
+            self,
+            Script::KeepsOpenAfterVerdict | Script::ConfidentVerdict | Script::DelegatedVerdict
+        )
+    }
+
+    /// The written verdict the engine sends after a hang-up.
+    fn verdict(self) -> Value {
+        let mut verdict = json!({ "type": "verdict", "n": null, "state": "written", "text": "# Verdict\n\nHold the branch.\n" });
+        match self {
+            Script::ConfidentVerdict => {
+                verdict["confidence"] = json!({ "level": "low", "turns": [2, 4] });
+                verdict["delegated"] = json!(false);
+            }
+            Script::DelegatedVerdict => {
+                verdict["confidence"] = json!({ "level": "high", "turns": [3] });
+                verdict["delegated"] = json!(true);
+            }
+            _ => {}
+        }
+        verdict
+    }
 }
 
 /// The scripted engine (module docs): per connection, `warming` preparing
@@ -226,9 +260,9 @@ async fn scripted_engine_with(script: Script) -> (SocketAddr, EngineLog) {
                                     ]
                                 }
                                 Some("ping") => vec![Message::Text(json!({ "type": "pong", "id": value["id"], "t": value["t"] }).to_string())],
-                                Some("hangup") if answered && script == Script::KeepsOpenAfterVerdict => vec![
+                                Some("hangup") if answered && script.keeps_open() => vec![
                                     Message::Text(json!({ "type": "ended", "reason": value["reason"] }).to_string()),
-                                    Message::Text(json!({ "type": "verdict", "n": null, "state": "written", "text": "# Verdict\n\nHold the branch.\n" }).to_string()),
+                                    Message::Text(script.verdict().to_string()),
                                 ],
                                 Some("hangup") if answered => vec![
                                     Message::Text(json!({ "type": "ended", "reason": value["reason"] }).to_string()),
@@ -248,8 +282,7 @@ async fn scripted_engine_with(script: Script) -> (SocketAddr, EngineLog) {
                                 log.push(Received::Closed);
                                 return;
                             }
-                            if value["type"] == "hangup" && script != Script::KeepsOpenAfterVerdict
-                            {
+                            if value["type"] == "hangup" && !script.keeps_open() {
                                 let _ = socket.close(None).await;
                             }
                         }
@@ -1152,4 +1185,120 @@ async fn vcp_1e_a_call_names_one_origin_that_exists() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// The verdict an engine of `script` writes for a hung-up urgent call, as the
+/// call's stream gives it, with the call's id.
+async fn the_written_verdict(script: Script) -> (Hub, EngineLog, String, Frame, impl Sized) {
+    let (engine_addr, engine) = scripted_engine_with(script).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let ring = hub.urgent_call().await;
+    let (call, media) = hub.answered_ring(&engine, "phone", &ring).await;
+    let mut events =
+        Frames::open(&hub.client, hub.url(&format!("/voice/calls/{call}/events"))).await;
+    let (status, body) = hub.post(&format!("/voice/calls/{call}/hangup"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let verdict = events.until("verdict").await;
+    (hub, engine, call, verdict, media)
+}
+
+#[tokio::test]
+async fn vcp_1e_a_verdict_carries_the_assistants_confidence_and_its_turns() {
+    let (hub, _engine, call, verdict, _media) = the_written_verdict(Script::ConfidentVerdict).await;
+    let expected = json!({
+        "n": 1,
+        "state": "to_confirm",
+        "text": "# Verdict\n\nHold the branch.\n",
+        "confidence": { "level": "low", "turns": [2, 4] },
+    });
+    assert_eq!(
+        verdict.data, expected,
+        "the stream's verdict carries the confidence and its turns"
+    );
+    let (status, body) = hub.get(&format!("/voice/calls/{call}/verdicts")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["verdicts"][0], expected,
+        "and so does the verdicts route"
+    );
+}
+
+#[tokio::test]
+async fn vcp_1e_a_delegated_decision_is_recorded_as_decided() {
+    let (hub, engine, call, verdict, _media) = the_written_verdict(Script::DelegatedVerdict).await;
+    assert_eq!(verdict.data["state"], "delegated", "{}", verdict.data);
+    assert_eq!(
+        verdict.data["confidence"],
+        json!({ "level": "high", "turns": [3] })
+    );
+    for action in ["confirm", "discard"] {
+        let (status, body) = hub
+            .post(
+                &format!("/voice/calls/{call}/verdicts/1"),
+                json!({ "action": action }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a decision recorded as made is not {action}ed: {body}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        verdict_answers(&engine).is_empty(),
+        "the engine is told nothing"
+    );
+}
+
+/// A call's verdict that waits to be confirmed is an inbox item
+/// (`specs/Inbox-Prioritization.md` § Inbox Items, `call_verdict`;
+/// `specs/REST-Service/API.md` § Inbox): `verdict:<callId>`, no session (no
+/// session raised the call), with its `call` block, "Call verdict · <title>",
+/// and it leaves the inbox once the verdict is confirmed.
+#[tokio::test]
+async fn vcp_1e_a_verdict_to_confirm_is_an_inbox_item() {
+    let (engine_addr, engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let (call, _events, _media) = a_hung_up_call_with_its_verdict(&hub, &engine).await;
+
+    let (status, inbox) = hub.get("/inbox").await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    let items = inbox["items"].as_array().expect("items");
+    let item = items
+        .iter()
+        .find(|item| item["kind"] == "call_verdict")
+        .unwrap_or_else(|| panic!("the verdict is listed: {inbox}"));
+    assert_eq!(item["id"], format!("verdict:{call}"));
+    assert_eq!(
+        item["call"],
+        json!({ "callId": call, "n": 1, "title": "A force-push to dev" })
+    );
+    assert!(
+        item.get("session").is_none(),
+        "no session raised the call: {item}"
+    );
+    assert!(
+        item["explanation"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Call verdict · A force-push to dev")),
+        "{item}"
+    );
+
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/verdicts/1"),
+            json!({ "action": "confirm" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, inbox) = hub.get("/inbox").await;
+    assert!(
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|item| item["kind"] != "call_verdict"),
+        "a confirmed verdict leaves the inbox: {inbox}"
+    );
 }

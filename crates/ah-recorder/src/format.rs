@@ -94,6 +94,7 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::SpendWarning(_)
         | SessionEvent::BudgetCircuitBreakerTripped(_)
         | SessionEvent::BudgetOverrideApproved(_)
+        | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
@@ -144,6 +145,9 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => {
             EVENT_TAG_SESSION_INFO
         }
+        // A supervision record (Agent Session Supervision §10.1): a session
+        // lifecycle fact.
+        SessionEvent::SessionSupervision(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

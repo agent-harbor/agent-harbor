@@ -223,9 +223,14 @@ pub struct Server {
 /// ```
 pub struct BoundServer {
     listener: TcpListener,
-    /// SDS5: the token-only session listener, when the embedding daemon
-    /// attached one ([`BoundServer::with_session_listener`]).
+    /// SDS5: the token-only session listener: the server's own, bound with
+    /// its dependencies ([`crate::data_auth::SessionListenerSlot`]), or the
+    /// one the embedding daemon attached
+    /// ([`BoundServer::with_session_listener`]).
     session_listener: Option<TcpListener>,
+    /// The address the executor tells launched sessions; an attached
+    /// listener replaces it.
+    session_listener_slot: crate::data_auth::SessionListenerSlot,
     /// HTTPS for the main listener (`--rest-tls-dir`); `None` serves plain HTTP.
     tls: Option<std::sync::Arc<crate::tls_serve::TlsDirSource>>,
     /// The deployment's token issuer, with which the session listener's gate
@@ -380,6 +385,12 @@ impl Server {
         // history into `history.sqlite` (SDS3), in the background and once:
         // no request waits for it, and none has to start it.
         crate::session_index::start_background_open(&state);
+        // The session view's table of running recorders reads the recorders
+        // the daemon attested for this server's recordings
+        // (`handlers::recorder_liveness`).
+        if let Some(recordings_dir) = state.config.recordings_dir.as_deref() {
+            crate::handlers::recorder_liveness::watch_recordings(recordings_dir);
+        }
         // A sudo or egress gate a person must decide is an inbox item: its
         // park and its decision wake the inbox's readers.
         state.sudo_approvals.wake_on_change(state.inbox.change_signal());
@@ -1555,6 +1566,12 @@ impl Server {
             .route(
                 "/voice/rings/events",
                 get(handlers::voice_rings::stream_ring_events),
+            )
+            // The user's surfaces and their capabilities (VCP-M1i).
+            .route("/voice/surfaces", get(handlers::voice_rings::list_surfaces))
+            .route(
+                "/voice/surfaces/:surface_id",
+                put(handlers::voice_rings::declare_surface),
             )
             // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
             .route(
@@ -2841,6 +2858,25 @@ impl Server {
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
             )
+            // ICH1 D6: an `interactive_command` inbox item's actions on the
+            // command it names, and its PTY stream (specs/REST-Service/API.md
+            // § Commands Handed to a Person).
+            .route(
+                "/sessions/:id/commands/:command_id/keys",
+                post(handlers::session_commands::post_keys),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/kill",
+                post(handlers::session_commands::post_kill),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/hand-back",
+                post(handlers::session_commands::post_hand_back),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/pty",
+                get(handlers::session_commands::stream_pty),
+            )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
             .route(
@@ -2953,6 +2989,10 @@ impl Server {
             .route(
                 "/daemon-channel/:request_id",
                 post(handlers::direct_sessions::daemon_channel_answer),
+            )
+            .route(
+                "/daemon-channel/prompt-status",
+                post(handlers::direct_sessions::daemon_channel_prompt_status),
             )
             // M10 — AHR upstream streaming
             // The default 2 MiB body limit would refuse a single large frame
@@ -3484,6 +3524,24 @@ impl Server {
             .route(
                 "/chat-history/facets",
                 get(handlers::chat_history::get_facets),
+            )
+            // HSS6: the hub's chat-history ingestion route. Its deployment
+            // and credential checks are `data_auth`'s; it is limited per
+            // credential like the session-import routes, in buckets of its
+            // own; the handler reads the body itself, up to its own 80 MiB
+            // limit (`handlers::chat_history_import`).
+            .route(
+                "/chat-history/import",
+                post(handlers::chat_history_import::import_chat_history)
+                    .layer(DefaultBodyLimit::disable())
+                    .layer(axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::ChatImport,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    )),
             )
             // SDS8: the history conversation model, per source
             // (`ah history`, `ah mcp history`).
@@ -4410,6 +4468,11 @@ impl Server {
     /// starts accepting connections. This is particularly useful when binding to
     /// port 0 for dynamic port allocation.
     ///
+    /// SDS5: a server whose executor launches sessions also serves its
+    /// token-only session listener ([`crate::data_auth::SessionListenerSlot`]),
+    /// the loopback port it bound with its dependencies and told those
+    /// sessions.
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -4521,6 +4584,30 @@ impl Server {
     }
 
     async fn finish_bind(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
+        // SDS5: the session listener the server bound with its dependencies,
+        // whose address its executor already tells the sessions it launches,
+        // is served from here on with the main listener. An embedder that
+        // serves its own (`ah daemon`) named it in the configuration, so the
+        // server bound none and there is nothing to take.
+        let session_listener_slot = self.pending_state.session_listener.clone();
+        let session_listener = match session_listener_slot.take_own() {
+            Some(own) => match TcpListener::from_std(own) {
+                Ok(own) => Some(own),
+                Err(error) => {
+                    let hosted_cell = self.hosted_cell.take();
+                    let product_pools = self.stop_product_tasks_and_pools();
+                    return Err(shutdown_hosted_cell_after_failure(
+                        hosted_cell,
+                        Some(product_pools),
+                        "session listener registration",
+                        error.into(),
+                    )
+                    .await);
+                }
+            },
+            None => None,
+        };
+
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
@@ -4594,7 +4681,8 @@ impl Server {
         );
         Ok(BoundServer {
             listener,
-            session_listener: None,
+            session_listener,
+            session_listener_slot,
             tls: None,
             session_tokens: std::sync::Arc::clone(&self.pending_state.sdk_tokens),
             app: self.app,
@@ -5853,7 +5941,24 @@ impl BoundServer {
     /// daemon port a sandbox is allowed to reach (the Linux per-port exception,
     /// the macOS Seatbelt carve-out), because the main port's other routes
     /// take the unauthenticated tenant-zero path.
+    ///
+    /// `ah daemon` attaches the listener it bound before the server was built
+    /// (it keeps that port across an in-place exec) and names it in
+    /// [`crate::config::ServerConfig::session_listener_addr`], so the server
+    /// bound none of its own. A listener attached to a server that did bind
+    /// its own replaces it: sessions launched from now on are told the
+    /// attached one, never two listeners.
     pub fn with_session_listener(mut self, listener: TcpListener) -> Self {
+        // An address that cannot be read leaves later sessions told none, so
+        // their launches fail closed rather than wait on an unserved port
+        // (`SessionListenerSlot::serve_attached`).
+        if let Err(error) = self.session_listener_slot.serve_attached(listener.local_addr()) {
+            tracing::error!(
+                %error,
+                "cannot read the attached session listener's address; sessions launched \
+                 from now on are told no session listener and refuse to start"
+            );
+        }
         self.session_listener = Some(listener);
         self
     }
@@ -5971,6 +6076,7 @@ impl BoundServer {
         let BoundServer {
             listener,
             session_listener,
+            session_listener_slot: _,
             tls,
             session_tokens,
             app,

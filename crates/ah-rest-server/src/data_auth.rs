@@ -31,7 +31,9 @@
 //! The daemon also serves the application on a second, **token-only** loopback
 //! port, the *session listener* ([`session_listener_gate`]). It is the only
 //! daemon port a sandbox can reach: the main port's other routes are
-//! unauthenticated, so exposing it would expose them all.
+//! unauthenticated, so exposing it would expose them all. Every server that
+//! launches sessions serves one and tells each session it launches its
+//! address ([`SessionListenerSlot`]).
 //!
 //! The design and its rationale are in `specs/Sensitive-Data-Sources.md`,
 //! § "Daemon authentication as implemented (SDS5)".
@@ -494,6 +496,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         // authorized per account by `authorize_observations_ingest` and the
         // handler.
         return Some(&[]);
+    }
+    // The chat-history ingestion route (HSS6) writes the owner's history and
+    // serves no source: it is not a data endpoint, and its own credential
+    // rule ([`authorize_chat_history_import`]) admits no session token.
+    if is_chat_history_import_route(path) {
+        return None;
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
     if read && is_session_search_route(path) {
@@ -1500,6 +1508,9 @@ pub async fn data_endpoint_auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    if is_chat_history_import_route(&path) {
+        return authorize_chat_history_import(&state, req, next).await;
+    }
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
     }
@@ -1521,6 +1532,9 @@ pub async fn data_endpoint_auth_middleware(
             }
             if is_session_manager_route(req.method(), &path) {
                 return authorize_session_manager_route(&state, req, next, &path).await;
+            }
+            if is_session_sender_route(req.method(), &path) {
+                return authorize_session_sender(&state, req, next).await;
             }
             return ServerError::Forbidden(
                 "a session capability token is accepted only on data endpoints".to_string(),
@@ -1637,6 +1651,92 @@ pub async fn data_endpoint_auth_middleware(
             response
         }
     }
+}
+
+/// Whether `path` is the hub's chat-history ingestion route
+/// (`/api/v1/chat-history/import`, HSS6), whatever the method: every method
+/// of it goes through [`authorize_chat_history_import`].
+pub fn is_chat_history_import_route(path: &str) -> bool {
+    path == crate::handlers::chat_history_import::CHAT_HISTORY_IMPORT_PATH
+}
+
+/// The deployment and credential checks of the chat-history ingestion route,
+/// in the spec's order (`specs/Hub-Synced-Session-Search.md` § "The
+/// ingestion route", "The credential", "Order of checks" steps 1 and 2):
+///
+/// 1. a multi-tenant server answers `501 not-served` before it reads the
+///    body or the credential;
+/// 2. the route admits the credential `ah session import --upload`
+///    presents: the owner's REST credential (`ApiKey` or `Bearer`), which the
+///    tenant middleware then validates, only when REST authentication is
+///    configured (otherwise it would prove nothing, as on the data
+///    endpoints); or an enrollment token (`AhRecordingToken`), which the
+///    tenant middleware admits here only with the `chat_history_import`
+///    scope. A session capability token is refused `403`, whatever it may
+///    read: an agent session must not write into the owner's chat history.
+///    A UI credential and an SDK token are refused `403` too: the route
+///    admits no other credential. No credential, or a scheme the server does
+///    not know, is `401`.
+///
+/// The request limit (step 2's other half) is the route's own layer, and the
+/// size and the bundle (step 3) are the handler's
+/// (`crate::handlers::chat_history_import`).
+async fn authorize_chat_history_import(state: &AppState, mut req: Request, next: Next) -> Response {
+    use crate::handlers::chat_history_import::ImportRefusal;
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return ImportRefusal::not_served().into_response();
+    }
+    let refusal = match presented_credential(req.headers()) {
+        Presented::RestCredential => {
+            if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth() {
+                req.extensions_mut().insert(DataPrincipal::RestCredential);
+                return next.run(req).await;
+            }
+            ServerError::DataAuthRequired(
+                "this hub has no REST authentication configured, so an ApiKey or Bearer \
+                 credential cannot be verified; use the enrollment's token"
+                    .to_string(),
+            )
+        }
+        Presented::UnknownScheme
+            if req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("AhRecordingToken ")) =>
+        {
+            // The tenant middleware validates the token and its scope.
+            return next.run(req).await;
+        }
+        Presented::SessionToken(_) => ServerError::Forbidden(
+            "a session capability token cannot write the owner's chat history; the hub's \
+             chat-history import admits the owner's credential or an enrollment token with \
+             the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::UiToken(_) | Presented::SdkToken(_) => ServerError::Forbidden(
+            "the hub's chat-history import admits the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::None if ui_session_cookie(req.headers()).is_some() => ServerError::Forbidden(
+            "the hub's chat-history import admits the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::None | Presented::UnknownScheme => ServerError::DataAuthRequired(
+            "the hub's chat-history import needs the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "chat_history_import_auth_failure",
+        reason = %refusal,
+        "refused a chat-history import request"
+    );
+    refusal.into_response()
 }
 
 /// Admit a request to the account limits ingest route
@@ -2351,6 +2451,65 @@ fn principal_session(principal: &DataPrincipal) -> &str {
     }
 }
 
+/// Whether `method` `path` is a route a session sends a message on as itself
+/// (ANC-AREQ7, `specs/REST-Service/API.md` § Send Prompt to Existing Session,
+/// "A session as the sender"): `POST /api/v1/sessions/{id}/prompt` and
+/// `POST /api/v1/sessions/{id}/messages`, for one non-empty `{id}`.
+pub fn is_session_sender_route(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let (Some(id), Some(last), None) = (segments.next(), segments.next(), segments.next()) else {
+        return false;
+    };
+    !id.is_empty() && matches!(last, "prompt" | "messages")
+}
+
+/// Admit a session capability token on a [`is_session_sender_route`]: on a
+/// single-user server, as the token's session, live; a multi-tenant server
+/// refuses it (`401`), as no session of a hub's tenants holds a token it
+/// minted. The handler records the token's session as the sender.
+async fn authorize_session_sender(state: &AppState, mut req: Request, next: Next) -> Response {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return ServerError::DataAuthRequired(
+            "a session capability token sends messages only on the daemon that launched the \
+             session"
+                .to_string(),
+        )
+        .into_response();
+    }
+    let Presented::SessionToken(token) = presented_credential(req.headers()) else {
+        return ServerError::DataAuthRequired("no session capability token".to_string())
+            .into_response();
+    };
+    let principal = match authorize_session_token(state, token, &[], true).await {
+        Ok(principal) => principal,
+        Err(error) => return error.into_response(),
+    };
+    insert_single_user_context(&mut req, &principal);
+    req.extensions_mut().insert(principal);
+    next.run(req).await
+}
+
+/// Whether a session capability token is admitted on `method` `path` at the
+/// session listener at all: a data endpoint, or one of the session's tool,
+/// browser, ledger, telemetry or Manager routes. Task and session creation
+/// are not among them, so nothing inside a sandbox can create a task with a
+/// session token (Task-Completion-Criteria.md TCC-AREQ9).
+pub fn session_token_route(method: &Method, path: &str) -> bool {
+    data_endpoint_sources(method, path).is_some()
+        || is_session_sender_route(method, path)
+        || is_session_tool_route(method, path)
+        || is_session_browser_route(path)
+        || is_session_ledger_route(path)
+        || is_session_telemetry_route(path)
+        || is_session_manager_route(method, path)
+}
+
 /// The outermost layer of the session listener: only a session capability
 /// token (on a data endpoint) or an SDK token gets through. Everything else,
 /// including requests with no credential, a malformed one, a REST credential
@@ -2368,13 +2527,7 @@ pub async fn session_listener_gate(
 ) -> Response {
     let refusal = match presented_credential(req.headers()) {
         Presented::SessionToken(token) => {
-            if data_endpoint_sources(req.method(), req.uri().path()).is_none()
-                && !is_session_tool_route(req.method(), req.uri().path())
-                && !is_session_browser_route(req.uri().path())
-                && !is_session_ledger_route(req.uri().path())
-                && !is_session_telemetry_route(req.uri().path())
-                && !is_session_manager_route(req.method(), req.uri().path())
-            {
+            if !session_token_route(req.method(), req.uri().path()) {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
                 )
@@ -2495,13 +2648,133 @@ pub fn session_listener_root(base: &str) -> Result<String, url::ParseError> {
     Ok(url.to_string())
 }
 
+/// SDS5: the session listener whose address the sessions a server launches
+/// are told ([`SESSION_URL_ENV`]), shared by the executor that tells them
+/// ([`SessionCapabilities`]) and the server that serves it
+/// ([`crate::server::Server::bind`]), so the address a session is told is
+/// always the listener that is served.
+///
+/// Every server that launches sessions serves one, because a sandboxed
+/// session reaches the daemon through it alone, and a sandboxed launch that
+/// cannot report its narrowed browser network there does not start its agent
+/// (`specs/Browser-Automation/Browser-Command.md`). Where it comes from:
+///
+/// - an embedder that binds the listener itself names its address in
+///   [`crate::config::ServerConfig::session_listener_addr`] and serves it
+///   ([`Self::named`]): `ah daemon`, which must keep the same port across an
+///   in-place exec, through `BoundServer::with_session_listener`, and `ah acp`,
+///   which serves no REST port, through `Server::spawn_session_listener`;
+/// - otherwise a server whose executor launches sessions binds its own
+///   ([`Self::bind_own`]) when its dependencies are built, before the
+///   executor starts (it may relaunch persisted sessions at once), and
+///   `Server::bind` serves it. Connections a session makes before then wait
+///   in the listener's backlog.
+///
+/// A server that launches no session (a read-only replay server, the mock
+/// dependencies) has none and tells nobody one.
+#[derive(Clone, Default)]
+pub struct SessionListenerSlot(std::sync::Arc<Mutex<SessionListenerSlotInner>>);
+
+#[derive(Default)]
+struct SessionListenerSlotInner {
+    /// The address launched sessions are told.
+    addr: Option<std::net::SocketAddr>,
+    /// The listener the server bound itself, until `Server::bind` takes it.
+    own: Option<std::net::TcpListener>,
+}
+
+impl std::fmt::Debug for SessionListenerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionListenerSlot")
+            .field("addr", &self.addr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionListenerSlot {
+    /// The listener at `addr`, which the embedder binds and serves itself;
+    /// `None` names none.
+    pub fn named(addr: Option<std::net::SocketAddr>) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(SessionListenerSlotInner {
+            addr,
+            own: None,
+        })))
+    }
+
+    /// Bind the server's own session listener: always loopback, on an
+    /// OS-assigned port, as `ah daemon` binds its own. It is bound now, not
+    /// when it is served, so its address is final before any session is told
+    /// it (no port can be taken in between). A failure is the server's: it
+    /// cannot launch the sessions it runs.
+    pub fn bind_own() -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Tokio serves it (`tokio::net::TcpListener::from_std`).
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        Ok(Self(std::sync::Arc::new(Mutex::new(
+            SessionListenerSlotInner {
+                addr: Some(addr),
+                own: Some(listener),
+            },
+        ))))
+    }
+
+    /// The address launched sessions are told, if any.
+    pub fn addr(&self) -> Option<std::net::SocketAddr> {
+        self.lock().addr
+    }
+
+    /// The listener the server bound itself, for `Server::bind` to serve;
+    /// `None` when the embedder serves the listener, or it was taken already.
+    pub(crate) fn take_own(&self) -> Option<std::net::TcpListener> {
+        self.lock().own.take()
+    }
+
+    /// The embedder serves the listener whose address is `addr` instead
+    /// (`BoundServer::with_session_listener`): sessions launched from now on
+    /// are told it, and a listener of the server's own not yet served is
+    /// closed.
+    ///
+    /// When the attached listener's address cannot be read, no address is
+    /// told any more: the one held before may name a listener that is no
+    /// longer served (the server's own, which the attached one replaces), and
+    /// a session told an unserved address would wait on it. A session
+    /// launched without one fails closed instead: its launcher refuses a
+    /// session token without a listener (`ah agent start`). Returns the
+    /// error so the embedder can report it.
+    pub(crate) fn serve_attached(
+        &self,
+        addr: std::io::Result<std::net::SocketAddr>,
+    ) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        inner.own = None;
+        match addr {
+            Ok(addr) => {
+                inner.addr = Some(addr);
+                Ok(())
+            }
+            Err(error) => {
+                inner.addr = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionListenerSlotInner> {
+        // The guarded state is two plain fields, each written whole.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Mints the session capability environment of a session the executor
-/// launches: [`SESSION_TOKEN_ENV`] and, when the daemon runs a session
-/// listener, [`SESSION_URL_ENV`].
+/// launches: [`SESSION_TOKEN_ENV`] and, when the server serves a session
+/// listener ([`SessionListenerSlot`]), [`SESSION_URL_ENV`].
 #[derive(Clone)]
 pub struct SessionCapabilities {
     issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
-    session_url: Option<String>,
+    /// Read at each launch: the listener's address may be named after the
+    /// executor is built (`BoundServer::with_session_listener`).
+    session_listener: SessionListenerSlot,
     /// SDS7: which sources the configuration offers to agent sessions
     /// (`agent-access = "granted"`). A grant naming any other source is
     /// dropped from the token.
@@ -2516,21 +2789,31 @@ pub struct SessionCapabilities {
 impl std::fmt::Debug for SessionCapabilities {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionCapabilities")
-            .field("session_url", &self.session_url)
+            .field("session_listener", &self.session_listener)
             .finish_non_exhaustive()
     }
 }
 
 impl SessionCapabilities {
     /// Capabilities with the default data-source policy, which offers no
-    /// source to agents; see [`Self::with_data_access_policy`].
+    /// source to agents; see [`Self::with_data_access_policy`]. Sessions are
+    /// told the session listener at `session_listener`, if any.
     pub fn new(
         issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
         session_listener: Option<std::net::SocketAddr>,
     ) -> Self {
+        Self::for_listener(issuer, SessionListenerSlot::named(session_listener))
+    }
+
+    /// [`Self::new`], telling sessions the listener `session_listener` holds
+    /// when each is launched (the server's, [`crate::state::AppState::session_listener`]).
+    pub fn for_listener(
+        issuer: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
+        session_listener: SessionListenerSlot,
+    ) -> Self {
         Self {
             issuer,
-            session_url: session_listener.map(session_listener_url),
+            session_listener,
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
             manager_credentials: None,
@@ -2614,8 +2897,8 @@ impl SessionCapabilities {
                 ServerError::Internal(format!("encode the data-source grant: {error}"))
             })?,
         ));
-        if let Some(url) = &self.session_url {
-            env.push((SESSION_URL_ENV.to_string(), url.clone()));
+        if let Some(addr) = self.session_listener.addr() {
+            env.push((SESSION_URL_ENV.to_string(), session_listener_url(addr)));
         }
         // SDS10: every granted endpoint gets its broker and its secret-free
         // URL. A launch whose endpoint cannot be brokered fails, rather than
@@ -3303,6 +3586,48 @@ mod tests {
         let without_listener = SessionCapabilities::new(issuer.clone(), None);
         let env = without_listener.environment("ses-7", &[]).expect("env");
         assert!(env.iter().all(|(key, _)| key != SESSION_URL_ENV));
+    }
+
+    /// SDS5: a listener attached in place of the server's own is the one
+    /// sessions are told from then on; one whose address cannot be read
+    /// leaves sessions told none (they fail closed), never the replaced
+    /// listener's address, which is no longer served.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_attached_session_listener_replaces_the_servers_own_or_none_is_told() {
+        let issuer = std::sync::Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral());
+        let url_of = |capabilities: &SessionCapabilities| {
+            capabilities
+                .environment("ses-7", &[])
+                .expect("env")
+                .into_iter()
+                .find(|(key, _)| key == SESSION_URL_ENV)
+                .map(|(_, value)| value)
+        };
+
+        let slot = SessionListenerSlot::bind_own().expect("bind the server's own listener");
+        let own = slot.addr().expect("the server's own listener has an address");
+        assert!(
+            own.ip().is_loopback(),
+            "the server's own listener is loopback: {own}"
+        );
+        assert_ne!(own.port(), 0, "the OS assigned the port");
+        let capabilities = SessionCapabilities::for_listener(issuer, slot.clone());
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(own)));
+
+        let attached: std::net::SocketAddr = "127.0.0.1:4243".parse().expect("addr");
+        slot.serve_attached(Ok(attached)).expect("an attached address");
+        assert_eq!(url_of(&capabilities), Some(session_listener_url(attached)));
+        assert!(slot.take_own().is_none(), "the replaced listener is closed");
+
+        let unreadable = std::io::Error::other("no address");
+        assert!(slot.serve_attached(Err(unreadable)).is_err());
+        assert_eq!(slot.addr(), None);
+        assert_eq!(
+            url_of(&capabilities),
+            None,
+            "an unreadable attached listener leaves sessions told no address"
+        );
     }
 
     fn origin_headers(pairs: &[(&'static str, &str)]) -> HeaderMap {

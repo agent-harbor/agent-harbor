@@ -186,6 +186,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let config = UnifiedServerConfig {
         pid_file_path,
+        startup_service: false,
         control_sock_path,
         acp_sock_path,
         task_manager_sock_path,
@@ -684,6 +685,45 @@ pub(super) async fn bind_rest_listener(
     }))
 }
 
+/// Bind a hand-over successor's REST listener on its predecessor's `port`.
+///
+/// The predecessor releases its PID file and instance lock at the end of its
+/// shutdown phases, but its REST listener stays bound until its runtime
+/// teardown ends (a graceful server keeps the listener while long-lived
+/// streams finish), up to its shutdown deadline. A successor that binds at
+/// once gets `EADDRINUSE` and exits after commit: every hand-over of the
+/// 0.6.24 and 0.6.25 rollouts failed that way (issue
+/// `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`).
+/// So while the port is in use and `predecessor_pid` still runs, the bind is
+/// retried, for at most `wait`. A port in use with no live predecessor is
+/// someone else's, and fails at once.
+pub(super) async fn bind_successor_rest_listener(
+    host: IpAddr,
+    port: u16,
+    predecessor_pid: u32,
+    wait: std::time::Duration,
+) -> std::io::Result<TcpListener> {
+    let started = std::time::Instant::now();
+    loop {
+        match TcpListener::bind((host, port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && started.elapsed() < wait
+                    && ah_server::pidfile::is_pid_alive(predecessor_pid)
+                    && !ah_server::pidfile::is_zombie(predecessor_pid) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// How long a hand-over successor waits for its predecessor's REST port: the
+/// predecessor's shutdown deadline (15 s) and a margin.
+pub(super) const SUCCESSOR_REST_PORT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(super) fn resolve_webui_shim_path(override_path: Option<&Path>) -> PathBuf {
     if let Some(p) = override_path {
         return p.to_path_buf();
@@ -874,6 +914,75 @@ mod manager_config_tests {
         assert_eq!(
             claims.lifetime(),
             ah_rest_server::inbox_claims::DEFAULT_CLAIM_LIFETIME
+        );
+    }
+}
+
+#[cfg(test)]
+mod successor_rest_port_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::{Duration, Instant};
+
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    /// The predecessor's port, held for `hold` and then released, as a
+    /// draining predecessor's REST listener stays bound until its runtime
+    /// teardown ends, after it released its PID file and instance lock.
+    fn predecessor_holding_its_port(hold: Duration) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind((LOOPBACK, 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            drop(listener);
+        });
+        (port, holder)
+    }
+
+    /// Issue `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`,
+    /// root cause (strace -f, 0.6.25 rollout): the successor bound its
+    /// predecessor's REST port about 3 s after commit, while the draining
+    /// predecessor still held it, and exited 1 with "binding REST listener
+    /// for daemon-hosted server: Address already in use". The successor
+    /// waits for the port while its predecessor lives.
+    #[tokio::test]
+    async fn a_successor_binds_the_port_its_draining_predecessor_releases() {
+        let mut predecessor = std::process::Command::new("sleep").arg("30").spawn().expect("sleep");
+        let (port, holder) = predecessor_holding_its_port(Duration::from_millis(1500));
+        let started = Instant::now();
+        let bound =
+            bind_successor_rest_listener(LOOPBACK, port, predecessor.id(), Duration::from_secs(20))
+                .await;
+        let _ = predecessor.kill();
+        let _ = predecessor.wait();
+        holder.join().expect("holder");
+        let listener = bound.expect("the successor binds once the predecessor releases the port");
+        assert_eq!(listener.local_addr().expect("addr").port(), port);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Negative control: a port held by something that is not a live
+    /// predecessor is not waited for; the bind fails at once, as before.
+    #[tokio::test]
+    async fn a_port_held_without_a_live_predecessor_fails_at_once() {
+        let mut gone = std::process::Command::new("true").spawn().expect("true");
+        let gone_pid = gone.id();
+        gone.wait().expect("wait");
+        let (port, holder) = predecessor_holding_its_port(Duration::from_secs(3));
+        let started = Instant::now();
+        let bound =
+            bind_successor_rest_listener(LOOPBACK, port, gone_pid, Duration::from_secs(20)).await;
+        let took = started.elapsed();
+        holder.join().expect("holder");
+        let error = bound.expect_err("the port is taken");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            took < Duration::from_secs(1),
+            "no wait without a live predecessor: {took:?}"
         );
     }
 }

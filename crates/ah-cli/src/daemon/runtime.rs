@@ -77,6 +77,13 @@ use super::{
 pub struct UnifiedServerConfig {
     /// Where to publish the PID file. Already absolutized.
     pub pid_file_path: PathBuf,
+    /// This start is the per-user startup service (`ah server start
+    /// --at-startup`). It never waits on the instance lock: a daemon that
+    /// holds it, serving, starting or draining for a hand-over, makes the
+    /// service exit at once, and a hand-over that began meanwhile makes it
+    /// let go of a lock it just took (Auto-Daemonization.md § Toggling
+    /// afterwards, "A hand-over in progress").
+    pub startup_service: bool,
     /// Control socket path. Already absolutized.
     pub control_sock_path: PathBuf,
     /// ACP IPC path. `None` disables the ACP listener.
@@ -1540,6 +1547,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
     let UnifiedServerConfig {
         pid_file_path,
+        startup_service,
         control_sock_path,
         acp_sock_path,
         task_manager_sock_path,
@@ -1699,12 +1707,31 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // could not see the first daemon's pid removed its PID file. A hot-upgrade
     // successor takes the lock after its predecessor drains (below).
     let is_upgrade_successor = upgrade_from.as_deref() == Some(pid_file_path.as_path());
+    // The predecessor a committed hand-over drains: its REST port is bound
+    // until it exits, so the REST bind below waits for it
+    // (`serve::bind_successor_rest_listener`).
+    let mut drained_predecessor: Option<u32> = None;
     // Names every step between here and the PID file in the log and, for a
     // committed hot-upgrade successor, in the hand-over record.
     let mut startup = StartupProgress::new();
     startup.step("taking the daemon instance lock");
     let mut instance_lock = if is_upgrade_successor {
         None
+    } else if startup_service {
+        // The startup service takes the lock only if it is free now, and
+        // keeps it only if no hand-over began meanwhile: waiting would let it
+        // take the lock from a predecessor draining for a hand-over, ahead of
+        // the successor, or from a successor that failed.
+        let lock = acquire_daemon_instance_lock(&pid_file_path, Duration::ZERO).await?;
+        if let Some(successor) = super::handover::handover_in_progress(&pid_file_path) {
+            drop(lock);
+            return Err(DaemonAlreadyRunning {
+                pid_file: pid_file_path.clone(),
+                holder: Some(successor),
+            }
+            .into());
+        }
+        Some(lock)
     } else {
         Some(acquire_daemon_instance_lock(&pid_file_path, DAEMON_INSTANCE_LOCK_WAIT).await?)
     };
@@ -1776,6 +1803,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // launchd-started successor of DMI-AREQ1 D6 hands over through
                 // the same steps (`upgrade::commit_and_drain`).
                 commit_and_drain(&handover, existing.pid, &pid_file_path).await?;
+                drained_predecessor = Some(existing.pid);
                 handover_failure_guard = Some(scopeguard::guard(
                     handover.clone(),
                     mark_handover_failed_after_commit as fn(SuccessorHandover),
@@ -1799,6 +1827,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     "publishing the salvage-window extension (opens and migrates the daemon database)",
                 );
                 startup.report_into(handover.clone());
+                super::upgrade::exit_after_commit_if_asked().await?;
 
                 // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
                 // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
@@ -2164,9 +2193,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             rest_port_pref,
         ) {
             Some(listener) => listener,
-            None => bind_rest_listener(rest_host, rest_port_pref)
-                .await
-                .context("binding REST listener for daemon-hosted server")?,
+            None => match (drained_predecessor, rest_port_pref) {
+                (Some(predecessor), Some(port)) => {
+                    super::serve::bind_successor_rest_listener(
+                        rest_host,
+                        port,
+                        predecessor,
+                        super::serve::SUCCESSOR_REST_PORT_WAIT,
+                    )
+                    .await
+                }
+                _ => bind_rest_listener(rest_host, rest_port_pref).await,
+            }
+            .context("binding REST listener for daemon-hosted server")?,
         };
         super::exec_in_place::register_listener(ListenerRole::Rest, &rest_listener);
         let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
@@ -2538,11 +2577,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Agent Session Supervision §3.3: the `[supervision]` keys of the
         // runners this daemon starts, from the host's own layers, once.
         let runner_supervision = crate::daemon::supervision_settings::runner_supervision_settings();
+        // The address a supervised runner reconnects to (Agent Session
+        // Supervision §4, operator decision 2026-12-06, requirement 2): the
+        // task-manager socket this daemon serves at a path that does not
+        // depend on its process, `run/` where it is served, else the one
+        // socket it binds.
+        let daemon_task_manager_socket =
+            task_manager_socks.run().or_else(|| task_manager_socks.advertised()).cloned();
         let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
             server_config.clone(),
             cloud_vm_image_backend.clone(),
             per_host_database_path,
             runner_supervision,
+            daemon_task_manager_socket,
         )
         .await
         .context("constructing REST server dependencies")?;
@@ -4564,6 +4611,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if let Some(handle) = &account_limits_handle {
         account_limits_manual_refresh.install(std::sync::Arc::clone(handle.scheduler()));
     }
+    // Hub Hot-Path Performance A1: the built-in manifest reads, every
+    // ten minutes while they change.
+    crate::daemon::manifest_reads_log::start();
     // Account limits (AL16): the server synchronization worker, in a device
     // daemon only, like the scheduler. It does nothing but publish `local`
     // until the user configuration names a `sync-server`, which it re-reads
@@ -4849,7 +4899,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // runtime's bounded shutdown covers it.
     #[cfg(unix)]
     lease_sweeper.abort();
-    {
+    //
+    // A daemon drained for a hand-over says nothing (step 4, amended
+    // 2026-12-08): no `Goodbye`, and its enrollment connections are not
+    // closed either, because a server releases the executor on any closed
+    // connection, `Goodbye` or not. They stay open until this process exits;
+    // the successor's enrollment claims the executor meanwhile, and the
+    // server times the old connection out, as it would a crash's. A
+    // successful hand-over thus never drops the executor, or its sessions,
+    // from the server.
+    if super::handover::drained_for_handover(&pid_file_path, std::process::id()) {
+        info!(
+            "drained for a hand-over: no Goodbye, and the fleet enrollment connections stay open for the successor to take over"
+        );
+        // Never dropped: dropping the pool's live connections would close
+        // them.
+        std::mem::forget(fleet_pool);
+    } else {
         let announced = crate::server::enrollment_pool::broadcast_goodbye(
             fleet_pool.handles(),
             "daemon shutting down",
@@ -4920,6 +4986,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if !rest_join_completed {
         rest_handle.abort();
         let _ = rest_handle.await;
+    }
+    // Unless this daemon execs in place, its sockets stop listening now, with
+    // their servers: the duplicates kept for an exec would hold them until the
+    // process exits, after the PID file and the instance lock are released,
+    // and a hand-over's successor binding the REST port then fails.
+    if exec_plan.is_none() {
+        super::exec_in_place::release_listeners();
     }
 
     watchdog.test_stall_if_requested(StallPoint::BeforePidRelease);
@@ -5934,6 +6007,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let config = UnifiedServerConfig {
             pid_file_path: dir.path().join("server.pid"),
+            startup_service: false,
             control_sock_path: dir.path().join("daemon.sock"),
             acp_sock_path: None,
             task_manager_sock_path: None,

@@ -319,6 +319,7 @@ impl RestHarness {
             direct_sessions: Default::default(),
             handoff_hosts: Default::default(),
             sdk_tokens: Arc::clone(&sdk_tokens),
+            session_listener: Default::default(),
             session_exporters: Arc::default(),
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),
@@ -332,7 +333,9 @@ impl RestHarness {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks: Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+                config.context_poller_fresh,
+            )),
             account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
@@ -610,6 +613,7 @@ impl RestHarness {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 

@@ -713,6 +713,7 @@ async fn create_task(replica: &Replica, workspace: &Path) -> anyhow::Result<Stri
         )),
         sub_session_launch: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
     let client = RestClient::from_url(&replica.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

@@ -203,6 +203,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -954,6 +955,7 @@ fn corp_row_handoff() -> ah_rest_api_contract::SwitchOsAccountHandoff {
             "corp-account-b".to_string(),
         ]),
         history_exposed_repositories: vec!["repo-company-a".to_string()],
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }

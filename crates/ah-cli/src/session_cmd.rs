@@ -616,6 +616,28 @@ pub struct SessionDeliveryArgs {
 /// correction's text, so the correction reaches the agent only when it chose
 /// to read it — and attributed, which is what this rendering is for.
 #[must_use]
+/// The read-back path of `ah session delivery <session> <operation>`. Run
+/// inside the session the message was addressed to (`ambient_session` is its
+/// `AH_SESSION_ID`), the read is that session's retrieval of the message,
+/// which the server records (`retrievedBy`) so the sender sees it processed
+/// (ANC-AREQ7). Read from anywhere else, it is just a read.
+pub fn session_delivery_path(
+    session_id: &str,
+    operation_id: &str,
+    ambient_session: Option<&str>,
+) -> String {
+    let mut path = format!(
+        "/api/v1/sessions/{}/delivery-operations/{}",
+        crate::rest_cli::encode_path_segment_path(session_id),
+        crate::rest_cli::encode_path_segment_path(operation_id)
+    );
+    if ambient_session.map(str::trim) == Some(session_id) {
+        path.push_str("?retrievedBy=");
+        path.push_str(&crate::rest_cli::encode_path_segment_path(session_id));
+    }
+    path
+}
+
 pub fn render_session_delivery(
     delivery: &ah_rest_api_contract::SessionDeliveryOperationResponse,
 ) -> String {
@@ -1039,6 +1061,14 @@ pub struct SessionPromptArgs {
     /// caller's own identity or a capability grant the caller holds.
     #[arg(long = "on-behalf-of")]
     pub on_behalf_of: Option<String>,
+    /// When the server answers `relayed` (a direct session whose machine has
+    /// not answered yet), wait for the machine's answer on the session's
+    /// event stream and report it, as if it had come at once.
+    #[arg(long = "wait")]
+    pub wait: bool,
+    /// How long `--wait` waits for the machine's answer, in seconds.
+    #[arg(long = "wait-timeout", default_value_t = 300, requires = "wait")]
+    pub wait_timeout: u64,
 }
 
 impl SessionPromptArgs {
@@ -1477,11 +1507,40 @@ pub async fn handle_session_command(
         SessionCommands::Prompt(args) => {
             let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
+            // ANC-AREQ7: inside a session, the session sends as itself to its
+            // own daemon, and a message to another server is tagged as the
+            // client's claim.
+            let sender = prompt_sender_from(
+                std::env::var("AH_SESSION_ID").ok().filter(|id| !id.trim().is_empty()),
+                &crate::rest_cli::resolve_target_endpoint(&args.rest, config),
+                crate::history_cmd::client::session_credentials_from_env()?,
+                &ah_domain_types::session_handle::this_host_qualifier(),
+            );
+            let prompt = match &sender {
+                PromptSender::Claim { tag } => format!("{tag}\n{prompt}"),
+                _ => prompt,
+            };
             let request = SessionPromptRequest {
                 prompt,
                 from,
-                operation_id: args.operation_id,
+                operation_id: args.operation_id.clone(),
             };
+            if let PromptSender::OwnSession { base, token } = &sender {
+                let client = ah_rest_client::RestClient::from_url(
+                    base,
+                    ah_rest_client::AuthConfig {
+                        method: ah_rest_client::AuthMethod::SessionToken(token.to_string()),
+                        ..ah_rest_client::AuthConfig::default()
+                    },
+                )?;
+                let response = client.prompt_session(&args.session_id, &request).await?;
+                if json {
+                    print_json(&response)?;
+                } else if response.accepted {
+                    write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
+                }
+                return prompt_outcome(&args.session_id, &response);
+            }
             // Federated-Remote-Daemon M3: a session on a connected server is
             // prompted through the local daemon's pooled connection.
             let brokered = Box::pin(crate::session_broker::broker_session_operation(
@@ -1515,10 +1574,47 @@ pub async fn handle_session_command(
                     crate::session_broker::with_unknown_note(result, unknown)?
                 }
             };
+            // A direct session's machine that has not answered yet: the prompt
+            // was handed over, nothing more is known (API.md § Send Prompt,
+            // "A direct session"). `--wait` follows the session for its answer.
+            let response = if response.relayed && args.wait {
+                let operation_id = response.operation_id.clone().unwrap_or_default();
+                if !json {
+                    crate::rest_cli::write_stderr_line(format!(
+                        "relayed (operation {operation_id}); waiting for the answer of the \
+                         machine running session {}",
+                        args.session_id
+                    ))?;
+                }
+                let target = args.rest.client_or_observe_local_daemon(config).await?;
+                let mut request = request;
+                request.operation_id = Some(operation_id.clone());
+                wait_for_relayed_prompt(
+                    target.rest_client(),
+                    &args.session_id,
+                    &request,
+                    std::time::Duration::from_secs(args.wait_timeout),
+                )
+                .await?
+            } else {
+                response
+            };
             if json {
                 print_json(&response)?;
+            } else if response.relayed {
+                write_stdout_line(format!(
+                    "relayed (operation {})",
+                    response.operation_id.as_deref().unwrap_or("not named")
+                ))?;
+                return Ok(());
             } else if response.accepted {
-                write_stdout_line("accepted")?;
+                // How far it got into the agent (`promptStatus`): `accepted`,
+                // `delivered` or `processed`; a server that predates the field
+                // says only that it accepted it.
+                write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
+            }
+            if response.relayed {
+                return Ok(());
             }
             prompt_outcome(&args.session_id, &response)
         }
@@ -1844,10 +1940,10 @@ pub async fn handle_session_command(
         SessionCommands::Delivery(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response: ah_rest_api_contract::SessionDeliveryOperationResponse = target
-                .get_json(&format!(
-                    "/api/v1/sessions/{}/delivery-operations/{}",
-                    crate::rest_cli::encode_path_segment_path(&args.session_id),
-                    crate::rest_cli::encode_path_segment_path(&args.operation_id)
+                .get_json(&session_delivery_path(
+                    &args.session_id,
+                    &args.operation_id,
+                    std::env::var("AH_SESSION_ID").ok().as_deref(),
                 ))
                 .await?;
             if json {
@@ -6209,6 +6305,157 @@ fn origin_busy_message(session_id: &str, retry_after: u64) -> String {
     )
 }
 
+/// How `ah session prompt` sends (ANC-AREQ7, "The fallback mimics the fleet
+/// tooling").
+#[derive(Debug, PartialEq, Eq)]
+enum PromptSender {
+    /// Inside a session, to the daemon that launched it: as the session
+    /// itself, with its capability token, through its session listener
+    /// (`base`). The server records the sender and tags the message.
+    OwnSession {
+        base: String,
+        token: zeroize::Zeroizing<String>,
+    },
+    /// Inside a session, to another server, where its token means nothing:
+    /// the text opens with `tag`, worded as the client's claim.
+    Claim { tag: String },
+    /// Not inside a session: a person's prompt, untagged.
+    Person,
+}
+
+/// [`PromptSender`] for a process whose session is `session_id` (its
+/// `AH_SESSION_ID`), sending to `target`, holding the session's listener and
+/// token (`credentials`) on host `host`.
+fn prompt_sender_from(
+    session_id: Option<String>,
+    target: &crate::rest_cli::TargetEndpoint,
+    credentials: Option<(String, zeroize::Zeroizing<String>)>,
+    host: &str,
+) -> PromptSender {
+    let Some(session_id) = session_id else {
+        return PromptSender::Person;
+    };
+    if matches!(target, crate::rest_cli::TargetEndpoint::LocalDaemon) {
+        if let Some((base, token)) = credentials {
+            return PromptSender::OwnSession { base, token };
+        }
+    }
+    let host = (!host.trim().is_empty()).then_some(host);
+    PromptSender::Claim {
+        tag: format!(
+            "[{} {} ({}), as the sending client says; not typed by the operator]",
+            ah_rest_api_contract::AGENT_MESSAGE_TAG_OPENING,
+            ah_rest_api_contract::tag_identifier(&session_id),
+            host.map_or_else(
+                || "host not reported".to_string(),
+                ah_rest_api_contract::tag_identifier
+            )
+        ),
+    }
+}
+
+/// Wait for the answer of the machine running a direct session to a prompt the
+/// server answered `relayed` for: follow the session's event stream for the
+/// `prompt_delivery` of `request.operation_id`. Once following, the prompt is
+/// sent again under the same operation id, so an answer that came before the
+/// stream was open is not missed: the server answers that retry with the
+/// answer it kept, and the machine's journal makes a resend deliver nothing
+/// twice.
+async fn wait_for_relayed_prompt(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+    request: &SessionPromptRequest,
+    timeout: std::time::Duration,
+) -> Result<SessionPromptResponse> {
+    use futures_util::StreamExt as _;
+    let operation_id = request.operation_id.clone().unwrap_or_default();
+    let mut events = client
+        .open_event_stream(&format!(
+            "/api/v1/sessions/{}/events",
+            crate::rest_cli::encode_path_segment_path(session_id)
+        ))
+        .await?;
+    let retried = client.prompt_session(session_id, request).await?;
+    if !retried.relayed {
+        return Ok(retried);
+    }
+    let waited = tokio::time::timeout(timeout, async {
+        while let Some(item) = events.next().await {
+            let ah_rest_client::event_stream::SseItem::Event(event) = item? else {
+                continue;
+            };
+            if event.event.as_deref() != Some(ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT) {
+                continue;
+            }
+            let Ok(delivery) =
+                serde_json::from_str::<ah_rest_api_contract::PromptDeliveryEvent>(&event.data)
+            else {
+                continue;
+            };
+            // A later status change of the prompt is not its answer.
+            if delivery.operation_id == operation_id
+                && (delivery.answer.is_some() || delivery.code.is_some())
+            {
+                return anyhow::Ok(Some(delivery));
+            }
+        }
+        anyhow::Ok(None)
+    })
+    .await;
+    let delivery = match waited {
+        Ok(delivery) => delivery?,
+        Err(_) => anyhow::bail!(
+            "the machine running session {session_id} did not answer prompt {operation_id} \
+             within {}s; it may still deliver it. Retry with --operation-id {operation_id} \
+             to learn its answer",
+            timeout.as_secs()
+        ),
+    };
+    let Some(delivery) = delivery else {
+        anyhow::bail!(
+            "the session's event stream ended before the machine running session {session_id} \
+             answered prompt {operation_id}. Retry with --operation-id {operation_id}"
+        );
+    };
+    relayed_prompt_answer(session_id, &delivery)
+}
+
+/// The prompt response a relayed prompt's `prompt_delivery` carries.
+fn relayed_prompt_answer(
+    session_id: &str,
+    delivery: &ah_rest_api_contract::PromptDeliveryEvent,
+) -> Result<SessionPromptResponse> {
+    if let Some(code) = delivery.code.as_deref() {
+        anyhow::bail!(
+            "the machine running session {session_id} stopped answering before it answered \
+             prompt {} ({code}): it may or may not have been delivered. Retry with \
+             --operation-id {}",
+            delivery.operation_id,
+            delivery.operation_id
+        );
+    }
+    let answer = delivery.answer.clone().unwrap_or(serde_json::Value::Null);
+    if !(200..300).contains(&delivery.status) {
+        let reason = answer
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| answer.get("code").and_then(serde_json::Value::as_str))
+            .unwrap_or("refused");
+        anyhow::bail!(
+            "the machine running session {session_id} refused prompt {} ({}): {reason}",
+            delivery.operation_id,
+            delivery.status
+        );
+    }
+    serde_json::from_value(answer).map_err(|error| {
+        anyhow::anyhow!(
+            "the machine running session {session_id} answered prompt {} with something that is \
+             not a prompt response: {error}",
+            delivery.operation_id
+        )
+    })
+}
+
 fn prompt_outcome(session_id: &str, response: &SessionPromptResponse) -> Result<()> {
     if response.accepted {
         return Ok(());
@@ -6710,6 +6957,54 @@ fn format_session_workspace(session: &Session) -> String {
     }
 }
 
+/// What `ah session show` prints after `Isolated:` (`specs/CLI/session.md`):
+/// the working copy the session's agent was isolated in, or `None` when it
+/// records none.
+///
+/// - An AgentHarborFS session (provider `agentharborfs`) has no dataset, so,
+///   bound over the workspace path or not, it names its branch and the
+///   transport the branch was made through instead, and nothing more:
+///   `agentharborfs branch <id> (<transport>)` (operator, 2026-12-04). Both
+///   are the provider metadata the launch recorded
+///   (`WorkspaceInfo::branch_id`, `WorkspaceInfo::transport`); a row that
+///   predates them falls back to the session's `agentharborfsBranchId`, and
+///   what is still missing reads `unrecorded`, never an empty field. It
+///   never takes the clone form below.
+/// - Any other provider with a bound clone (ZFS, Btrfs) names the clone's
+///   dataset and path: `<provider> clone <dataset> at <path>, bound over the
+///   workspace path`.
+fn format_session_isolation(session: &Session) -> Option<String> {
+    /// The provider an AgentHarborFS workspace records; the transport is
+    /// separate metadata (`agentharborfs-<transport>` is only an
+    /// `--fs-snapshots` selector).
+    const AGENTHARBORFS_PROVIDER: &str = "agentharborfs";
+    const UNRECORDED: &str = "unrecorded";
+    let workspace = &session.workspace;
+    if workspace.snapshot_provider.trim() == AGENTHARBORFS_PROVIDER {
+        fn recorded(value: Option<&String>) -> Option<&str> {
+            value.map(|value| value.trim()).filter(|value| !value.is_empty())
+        }
+        let branch = recorded(workspace.branch_id.as_ref())
+            .or_else(|| recorded(session.agentharborfs_branch_id.as_ref()))
+            .unwrap_or(UNRECORDED);
+        let transport = recorded(workspace.transport.as_ref())
+            .map_or_else(|| format!("transport {UNRECORDED}"), str::to_string);
+        // Both values come from the session's record, which a remote host
+        // may have written: render them inert, as the `Host:` line does.
+        return Some(format!(
+            "{AGENTHARBORFS_PROVIDER} branch {} ({})",
+            crate::session_report::inert_text(branch),
+            crate::session_report::inert_text(&transport)
+        ));
+    }
+    workspace.bound_clone.as_ref().map(|clone| {
+        format!(
+            "{} clone {} at {}, bound over the workspace path",
+            workspace.snapshot_provider, clone.dataset, clone.clone_path,
+        )
+    })
+}
+
 /// The id `ah session list` prints for `id` when the listing holds `listed`:
 /// the shortest head of a UUID-shaped id, at least as long as the eight
 /// characters the WebUI shows (`specs/CLI/session.md` § "Session id
@@ -6941,11 +7236,8 @@ fn format_session_detail_with(
         "Workspace: {}\n",
         format_session_workspace(session)
     ));
-    if let Some(clone) = &session.workspace.bound_clone {
-        out.push_str(&format!(
-            "Isolated:  {} clone {} at {}, bound over the workspace path\n",
-            session.workspace.snapshot_provider, clone.dataset, clone.clone_path,
-        ));
+    if let Some(isolated) = format_session_isolation(session) {
+        out.push_str(&format!("Isolated:  {isolated}\n"));
     }
     if let Some(host) = &session.workspace.host {
         out.push_str(&format!(
@@ -7164,6 +7456,163 @@ mod local_session_socket_dir_tests {
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
 /// resolved on the server `ah session watch --server` names, the one its
 /// panes will follow them on.
+#[cfg(test)]
+mod prompt_sender_tests {
+    use super::*;
+    use crate::rest_cli::TargetEndpoint;
+
+    fn credentials() -> Option<(String, zeroize::Zeroizing<String>)> {
+        Some((
+            "http://127.0.0.1:7/".to_string(),
+            zeroize::Zeroizing::new("tok".to_string()),
+        ))
+    }
+
+    /// ANC-AREQ7: inside a session, a prompt to its own daemon is sent as
+    /// the session; one to another server is tagged as the client's claim;
+    /// outside a session it is a person's, untagged.
+    #[test]
+    fn a_session_sends_as_itself_at_home_and_as_a_claim_elsewhere() {
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::OwnSession {
+                base: "http://127.0.0.1:7/".to_string(),
+                token: zeroize::Zeroizing::new("tok".to_string()),
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::Configured("https://hub".to_string()),
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses_a (lab-01), as the sending client says; not typed \
+                      by the operator]"
+                    .to_string()
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses]\n[a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                None,
+                ""
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses___a (host not reported), as the sending client \
+                      says; not typed by the operator]"
+                    .to_string()
+            },
+            "no token: a claim, its names reduced"
+        );
+        assert_eq!(
+            prompt_sender_from(None, &TargetEndpoint::LocalDaemon, credentials(), "lab-01"),
+            PromptSender::Person
+        );
+    }
+}
+
+#[cfg(test)]
+mod relayed_prompt_tests {
+    use super::*;
+    use ah_rest_api_contract::PromptDeliveryEvent;
+
+    fn delivery(
+        status: u16,
+        answer: Option<serde_json::Value>,
+        code: Option<&str>,
+    ) -> PromptDeliveryEvent {
+        PromptDeliveryEvent {
+            session_id: "ses_a".to_string(),
+            operation_id: "op-1".to_string(),
+            status,
+            answer,
+            code: code.map(str::to_string),
+            prompt_status: None,
+        }
+    }
+
+    /// `ah session prompt --wait`: the machine's answer, when it comes, is
+    /// read as its prompt response; a refusal and a stream that dropped
+    /// before an answer are errors naming the operation to retry.
+    #[test]
+    fn a_relayed_prompts_delivery_is_read_as_the_machines_answer() {
+        let answered = relayed_prompt_answer(
+            "ses_a",
+            &delivery(
+                200,
+                Some(serde_json::json!({
+                    "sessionId": "ses_a", "accepted": true, "operationId": "op-1",
+                    "promptStatus": "delivered"
+                })),
+                None,
+            ),
+        )
+        .expect("an answer");
+        assert!(answered.accepted && !answered.relayed);
+        assert_eq!(answered.prompt_status.as_deref(), Some("delivered"));
+
+        let refused = relayed_prompt_answer(
+            "ses_a",
+            &delivery(409, Some(serde_json::json!({"code": "conflict"})), None),
+        )
+        .expect_err("a refusal");
+        assert!(
+            refused.to_string().contains("refused prompt op-1"),
+            "{refused}"
+        );
+
+        let unanswered =
+            relayed_prompt_answer("ses_a", &delivery(503, None, Some("origin_no_answer")))
+                .expect_err("no answer");
+        assert!(
+            unanswered.to_string().contains("--operation-id op-1"),
+            "{unanswered}"
+        );
+    }
+
+    /// A `202 relayed` answer reads, without `accepted`, as a response that
+    /// is relayed and not accepted.
+    #[test]
+    fn a_relayed_answer_reads_without_accepted() {
+        let response: SessionPromptResponse = serde_json::from_value(serde_json::json!({
+            "sessionId": "ses_a", "operationId": "op-1", "relayed": true, "deliveryState": "relayed"
+        }))
+        .expect("the 202 body reads");
+        assert!(response.relayed && !response.accepted);
+    }
+}
+
+#[cfg(test)]
+mod session_delivery_read_tests {
+    use super::*;
+
+    /// ANC-AREQ7: `ah session delivery` run inside the addressed session
+    /// records its retrieval (`retrievedBy`); run anywhere else it only reads.
+    #[test]
+    fn only_the_addressed_session_sends_its_read_receipt() {
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", Some("ses_a")),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1?retrievedBy=ses_a"
+        );
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", Some("ses_b")),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1"
+        );
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", None),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1"
+        );
+    }
+}
+
 #[cfg(test)]
 mod watch_server_slot_tests {
     use super::*;
@@ -7755,6 +8204,12 @@ pub(crate) mod tests {
                 resources: None,
             },
             workspace: WorkspaceInfo {
+                // The AgentHarborFS provider metadata, so the REST-leaf
+                // parity test below sees `branchId` and `transport` surface
+                // on the `Isolated:` line.
+                branch_id: Some("branch-42".to_string()),
+                continuous_snapshots: None,
+                transport: Some("fuse".to_string()),
                 snapshot_provider: "agentharborfs".to_string(),
                 snapshot_preference: Vec::new(),
                 mount_path: "/var/ah/workspaces/demo".to_string(),
@@ -8704,6 +9159,123 @@ pub(crate) mod tests {
             !rendered.contains("(provider: in_place)"),
             "an unrecorded provider must not be shown as confirmed in-place: {rendered}"
         );
+    }
+
+    /// The `Isolated:` line `format_session_detail` renders, if any.
+    fn isolated_line(session: &Session) -> Option<String> {
+        format_session_detail(session)
+            .lines()
+            .find(|line| line.starts_with("Isolated:"))
+            .map(str::to_string)
+    }
+
+    /// An AgentHarborFS session names its branch and transport on its
+    /// `Isolated:` line, and nothing more, bound over the workspace path or
+    /// not (`specs/CLI/session.md`, operator 2026-12-04); a bound one never
+    /// reads as a clone with an empty dataset.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_names_the_agentharborfs_branch_and_transport() {
+        // A Linux kernel-transport (FUSE) branch bound over the source path:
+        // the bound clone records the branch directory and no dataset.
+        let branch_dir = "/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8";
+        let mut bound = sample_session();
+        bound.workspace.snapshot_provider = "agentharborfs".to_string();
+        bound.workspace.mount_path = "/home/op/repo".to_string();
+        bound.workspace.branch_id = Some("br-fuse-1".to_string());
+        bound.workspace.transport = Some("fuse".to_string());
+        bound.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: branch_dir.to_string(),
+            dataset: String::new(),
+        });
+        assert_eq!(
+            isolated_line(&bound).as_deref(),
+            Some("Isolated:  agentharborfs branch br-fuse-1 (fuse)"),
+        );
+        assert!(
+            !format_session_detail(&bound).contains(" clone "),
+            "an AgentHarborFS branch is not rendered as a clone"
+        );
+
+        // An interpose branch the agent runs in where it is: no bound clone,
+        // and the line still names the branch and transport.
+        let mut interpose = sample_session();
+        interpose.workspace.snapshot_provider = "agentharborfs".to_string();
+        interpose.workspace.mount_path = branch_dir.to_string();
+        interpose.workspace.branch_id = Some("br-ip-2".to_string());
+        interpose.workspace.transport = Some("interpose".to_string());
+        interpose.workspace.bound_clone = None;
+        assert_eq!(
+            isolated_line(&interpose).as_deref(),
+            Some("Isolated:  agentharborfs branch br-ip-2 (interpose)"),
+        );
+    }
+
+    /// A row that predates the branch id or transport renders each as
+    /// `unrecorded`, never an empty field and never the clone form; a
+    /// missing workspace branch id falls back to the session's
+    /// `agentharborfsBranchId`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_marks_an_unrecorded_agentharborfs_branch_or_transport() {
+        let mut old = sample_session();
+        old.workspace.snapshot_provider = "agentharborfs".to_string();
+        old.workspace.branch_id = None;
+        old.workspace.transport = None;
+        old.agentharborfs_branch_id = None;
+        old.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: "/run/user/1000/agentharborfs-x/branches/b".to_string(),
+            dataset: String::new(),
+        });
+        assert_eq!(
+            isolated_line(&old).as_deref(),
+            Some("Isolated:  agentharborfs branch unrecorded (transport unrecorded)"),
+        );
+
+        // Blank values are unrecorded too.
+        old.workspace.branch_id = Some("  ".to_string());
+        old.workspace.transport = Some(String::new());
+        old.workspace.bound_clone = None;
+        assert_eq!(
+            isolated_line(&old).as_deref(),
+            Some("Isolated:  agentharborfs branch unrecorded (transport unrecorded)"),
+        );
+
+        // The session's own branch id stands in for a workspace record
+        // without one; the recorded transport still shows.
+        old.agentharborfs_branch_id = Some("branch-42".to_string());
+        old.workspace.transport = Some("fskit".to_string());
+        assert_eq!(
+            isolated_line(&old).as_deref(),
+            Some("Isolated:  agentharborfs branch branch-42 (fskit)"),
+        );
+    }
+
+    /// ZFS and Btrfs keep the clone form of the `Isolated:` line exactly.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn format_session_detail_keeps_the_zfs_and_btrfs_clone_line() {
+        for (provider, dataset) in [
+            ("zfs", "zfs_root/root/home-ah_branch_branch-2055a31f"),
+            ("btrfs", "/home/.ah-snapshots/branch-7"),
+        ] {
+            let mut session = sample_session();
+            session.workspace.snapshot_provider = provider.to_string();
+            session.workspace.mount_path = "/home/op/agent-harbor".to_string();
+            session.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+                clone_path: "/home/op/agent-harbor".to_string(),
+                dataset: dataset.to_string(),
+            });
+            assert_eq!(
+                isolated_line(&session),
+                Some(format!(
+                    "Isolated:  {provider} clone {dataset} at /home/op/agent-harbor, bound over \
+                     the workspace path"
+                )),
+            );
+            session.workspace.bound_clone = None;
+            assert_eq!(isolated_line(&session), None, "{provider} without a clone");
+        }
     }
 
     #[test]
@@ -9783,6 +10355,7 @@ mod approve_budget_tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -9910,7 +10483,15 @@ mod approve_budget_tests {
                     scope: ah_local_db::FragmentScope::Org,
                     scope_key: String::new(),
                     fragment_name: "m5b-org".to_string(),
-                    document: org(),
+                    // The campaign's $10.00 cap is the server's policy too:
+                    // a pause no current cap blocks is released, not refused
+                    // (`specs/Spend-Circuit-Breakers.md` § "Release when no
+                    // cap blocks").
+                    document: {
+                        let mut document = org();
+                        document["spend"] = serde_json::json!({ "per_campaign_usd": 10 });
+                        document
+                    },
                     enforced: Vec::new(),
                     updated_by: None,
                 },
@@ -10405,6 +10986,7 @@ mod attach_version_sources_tests {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 

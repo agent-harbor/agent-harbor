@@ -17,7 +17,6 @@ import type {
   ApprovalRequest,
   DomainApproval,
   FeedbackResponseItem,
-  InboxItem,
   LoginRequest,
   ResolveDomainApprovalRequest,
   ResolveSudoApprovalRequest,
@@ -27,6 +26,7 @@ import type {
   SudoApproval,
 } from '@agent-harbor/rest-client';
 import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-manager';
+import type { SessionInboxItem } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import type { ApprovalDecider } from '@agent-harbor/webui-shared/viewmodel/approval-request-vm';
 import type { TerminalSocket } from '../../components/task-details/TerminalPanel';
 import type { Areq } from '../../components/changes-sidebar/changes-api';
@@ -48,53 +48,66 @@ export interface InboxCommandTerminal {
   createSocket?: (url: string) => TerminalSocket;
 }
 
+/**
+ * The per-kind reads and calls of a card. Each takes a session's item
+ * ({@link SessionInboxItem}): an item no session raised has no form here (a
+ * note is reviewed on the Notes page).
+ */
 export interface InboxCardServices {
   /** The blocked question or permission gate of `item`, with its options. */
-  questionFor?: (item: InboxItem) => Promise<InboxAgentQuestion | undefined>;
+  questionFor?: (item: SessionInboxItem) => Promise<InboxAgentQuestion | undefined>;
   /** Answers it (`POST /sessions/{id}/feedback/{request}/respond`). */
-  answerQuestion?: (item: InboxItem, request: string, answer: AgentQuestionAnswer) => Promise<void>;
+  answerQuestion?: (
+    item: SessionInboxItem,
+    request: string,
+    answer: AgentQuestionAnswer,
+  ) => Promise<void>;
   /**
    * The feedback request of an async feedback item, or the Manager's reframed
    * question of an item it reframed (TDP-AREQ26).
    */
-  feedbackFor?: (item: InboxItem) => Promise<FeedbackResponseItem | undefined>;
+  feedbackFor?: (item: SessionInboxItem) => Promise<FeedbackResponseItem | undefined>;
   /** Answers it (`POST /tasks/{id}/feedback/{feedbackId}/respond`). */
-  respondToFeedback?: (item: InboxItem, feedbackId: string, response: unknown) => Promise<void>;
+  respondToFeedback?: (
+    item: SessionInboxItem,
+    feedbackId: string,
+    response: unknown,
+  ) => Promise<void>;
   /** Withdraws an answer the agent has not read yet; absent: no Undo. */
-  withdrawAnswer?: (item: InboxItem) => Promise<void>;
+  withdrawAnswer?: (item: SessionInboxItem) => Promise<void>;
   /** The agent's last message of an ended turn. */
-  lastMessage?: (item: InboxItem) => Promise<string | undefined>;
+  lastMessage?: (item: SessionInboxItem) => Promise<string | undefined>;
   /** Sends the session's next turn (`POST /sessions/{id}/prompt`). */
-  reply?: (item: InboxItem, text: string) => Promise<void>;
+  reply?: (item: SessionInboxItem, text: string) => Promise<void>;
   /** The pending approval request of an `approval_request` item. */
-  approvalRequestsFor?: (item: InboxItem) => Promise<ApprovalRequest[]>;
+  approvalRequestsFor?: (item: SessionInboxItem) => Promise<ApprovalRequest[]>;
   /** Decides it (`POST /approval-requests/{id}/decision`). */
   decideApprovalRequest?: ApprovalDecider;
   /** The pending login request of a `login_request` item. */
-  loginRequestsFor?: (item: InboxItem) => Promise<LoginRequest[]>;
+  loginRequestsFor?: (item: SessionInboxItem) => Promise<LoginRequest[]>;
   /** The sudo gate of a `security_approval` item. */
-  sudoApprovalsFor?: (item: InboxItem) => Promise<SudoApproval[]>;
+  sudoApprovalsFor?: (item: SessionInboxItem) => Promise<SudoApproval[]>;
   resolveSudoApproval?: (
     sessionId: string,
     requestId: number,
     request: ResolveSudoApprovalRequest,
   ) => Promise<boolean>;
   /** The egress gate of a `security_approval` item. */
-  domainApprovalsFor?: (item: InboxItem) => Promise<DomainApproval[]>;
+  domainApprovalsFor?: (item: SessionInboxItem) => Promise<DomainApproval[]>;
   resolveDomainApproval?: (
     sessionId: string,
     requestId: number,
     request: ResolveDomainApprovalRequest,
   ) => Promise<boolean>;
   /** The AREQ of an `areq_approval` item. */
-  areqFor?: (item: InboxItem) => Promise<Areq | undefined>;
+  areqFor?: (item: SessionInboxItem) => Promise<Areq | undefined>;
   /** The terminal of an `interactive_command` item (AAH-AREQ5). */
-  commandTerminal?: (item: InboxItem) => InboxCommandTerminal | undefined;
+  commandTerminal?: (item: SessionInboxItem) => InboxCommandTerminal | undefined;
   /** Ctrl+C to the command. */
-  interruptCommand?: (item: InboxItem) => Promise<void>;
-  killCommand?: (item: InboxItem) => Promise<void>;
+  interruptCommand?: (item: SessionInboxItem) => Promise<void>;
+  killCommand?: (item: SessionInboxItem) => Promise<void>;
   /** Gives the command back to the agent (its monitor is told). */
-  handBackCommand?: (item: InboxItem) => Promise<void>;
+  handBackCommand?: (item: SessionInboxItem) => Promise<void>;
   /** The session's latest activity, for a card's peek (WINBOX-AREQ3). */
   sessionEvents?: (sessionId: string) => Promise<SessionEvent[]>;
   /** The peek's live events; absent: the app's session stream (a story passes its stand-in). */

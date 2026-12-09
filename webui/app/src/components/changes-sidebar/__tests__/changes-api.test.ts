@@ -45,3 +45,20 @@ describe('sendToManager', () => {
     expect(result).toEqual({ conversationId: 'conv_new' });
   });
 });
+
+describe('AREQ writes key cards as <repo>:<ID>[@branch]', () => {
+  it('URL-encodes the branch form for approve, reject and reword', async () => {
+    const key = 'agent-harbor:FM-AREQ50@areq/approve-fm-areq50';
+    const enc = 'agent-harbor%3AFM-AREQ50%40areq%2Fapprove-fm-areq50';
+    const { calls, fetchImpl } = recorder({ key });
+    const api = createHttpChangesApi({ fetchImpl });
+    await api.approveAreq(key);
+    await api.rejectAreq(key, 'no');
+    await api.rewordAreq(key, { text: 'x' });
+    expect(calls.map(c => [c.method, c.url])).toEqual([
+      ['POST', `/api/v1/areqs/${enc}/approve`],
+      ['POST', `/api/v1/areqs/${enc}/reject`],
+      ['PATCH', `/api/v1/areqs/${enc}`],
+    ]);
+  });
+});

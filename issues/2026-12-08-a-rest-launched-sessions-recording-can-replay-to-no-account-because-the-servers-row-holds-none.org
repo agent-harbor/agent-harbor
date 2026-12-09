@@ -1,0 +1,56 @@
+#+TITLE: A REST-launched session's recording can replay to no account, because the server's row holds none and replay takes the account from the last handoff
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor @ 74a36da6c1
+  :area: crates/ah-rest-api-contract/src/types.rs (replay_account_handoff), crates/ah-rest-server (DatabaseSessionStore::record_account_handoff), specs/Session-Leadership-Migration.md, specs/Persistent-Agents.md
+  :kind: gap
+  :severity: medium
+  :source: independent review of FM2 slice R23b, 2026-12-08
+  :END:
+
+* Observed
+
+  Found by reading the code during review; not reproduced by a test.
+
+  A session launched through the REST server has two writers of its account
+  handoff: the recording producer of its launch on the executor
+  (=crates/ah-server/src/producer_account_handoff.rs=), which reads the
+  executor's session row, and the REST server's session store
+  (=DatabaseSessionStore::record_account_handoff=), which reads the server's
+  own row. The launch records its binding and repository policy on the
+  executor's row; the server's row for that session holds no account. So the
+  server writes a handoff with no associated account into the same recording.
+
+  =replay_account_handoff= folds every handoff's exposure with
+  =keep_exposure_of= (since 74a36da6c1, so the exposure set and the narrowed
+  allow-lists survive), but takes the account and provider from the last
+  handoff. When the server's handoff is the last one, the replayed handoff
+  names no account. This was already so under the earlier last-wins replay.
+
+* Expected
+
+  =specs/Session-Leadership-Migration.md= § Migration Flow, step 6: the
+  target's continuation binds the handoff that the flushed recording carries.
+  =specs/Persistent-Agents.md= § Seeding a session: the seeded row inherits
+  the handoff's account and exposure. Both read the session's binding from
+  the recording, so the recording should carry the binding the session has,
+  whichever writer wrote last.
+
+* Impact
+
+  Which accounts may take the session over is still right (the exposure set
+  and allow-lists are kept). The continuation of a migration, and a seeded
+  row, may start with no bound account and choose one within the allow-lists
+  instead of keeping the parent's.
+
+* Options
+
+  - Replay keeps the earlier account when a later handoff names none, as the
+    session row does for a write that carries none. A session that is
+    account-less throughout is unaffected. Needs a decision: it treats "no
+    account" in a handoff as "unknown" rather than "unbound".
+  - The executor reports the binding to the server's row, so the server's
+    handoff carries it.

@@ -18,6 +18,7 @@ pub mod budget_approval;
 pub mod capability_policy;
 pub mod channels;
 pub mod client_attention;
+pub mod completion_criteria;
 pub mod composer_autocomplete;
 pub mod compute_orders;
 pub mod connector_catalog;
@@ -89,6 +90,10 @@ pub use budget_approval::{
 };
 pub use capability_policy::*;
 pub use channels::*;
+pub use completion_criteria::{
+    CompletionCriteria, CompletionCriteriaError, CompletionLimits, CompletionValidator,
+    ExhaustedOutcome, is_absolute_path,
+};
 pub use compute_orders::*;
 pub use connector_catalog::*;
 pub use context_breakdown::*;
@@ -199,6 +204,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ListContextFilesResponse,
             AppendContextFileRequest,
             CreateTaskRequest,
+            CompletionCriteria,
+            CompletionLimits,
+            CompletionValidator,
+            ExhaustedOutcome,
             WebhookConfig,
             SessionPromptRequest,
             SessionPromptResponse,
@@ -305,6 +314,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionCommandHandedToPersonEvent,
             CommandReturnOutcome,
             SessionCommandReturnedEvent,
+            SessionSupervisionEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
@@ -326,6 +336,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSecurityGate,
             InboxSecurityApproval,
             InboxAreqApproval,
+            InboxCallVerdict,
+            InboxNote,
             InboxInteractiveCommand,
             ManagerDispositionKind,
             InboxManagerDisposition,
@@ -607,6 +619,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::CircuitBreakerStatus,
             org::CircuitBreakerStateNode,
             org::BreakerWindowStatus,
+            org::RoleSpendNode,
             org::OrgChartLiveSources,
             org::OrgAutonomyMode,
             suggestions::BatchFailure,

@@ -58,6 +58,14 @@ describe('planSearch: what the box sends', () => {
     expect(planSearch('foo:bar').query).toBe('');
     expect(planSearch('').query).toBe('');
   });
+
+  // Today's hub reads q as plain words: `-draft` sent there would search for
+  // `draft`, the opposite of the exclusion, so the box never sends it.
+  it('never sends an exclusion to the hub as a word', () => {
+    expect(planSearch('flaky -draft').query).toBe('flaky');
+    expect(planSearch('@codex -"wip commit" retry -migrat*').query).toBe('agent:codex retry');
+    expect(planSearch('-draft').query).toBe('');
+  });
 });
 
 describe('sourcesForQuery: which kinds a query reaches', () => {

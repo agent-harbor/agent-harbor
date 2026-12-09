@@ -330,6 +330,7 @@ export type {
   OrgQuestionAutomationMode,
   SpendEnvelopeNode,
   OrgRoleNode,
+  RoleSpendNode,
   OrgPersonNode,
   EscalationChainProjection,
   OracleSessionStatus,
@@ -1141,4 +1142,6 @@ export type {
   VoiceRingRespondResult,
   VoiceRingResponse,
   VoiceSurface,
+  VoiceSurfaceCapabilities,
+  VoiceSurfaceDeclaration,
 } from './voice-rings.js';

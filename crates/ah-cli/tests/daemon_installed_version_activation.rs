@@ -1892,6 +1892,9 @@ let
       activationStore = "/home/test/.local/state/agent-harbor/activation-store";
       gcRootsDir = "/home/test/.local/state/agent-harbor/nix-gcroots";
       nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
+      # The module function is called directly, without the option system,
+      # so every option the module reads is given here.
+      recoveryTimeoutSecs = 180;
     };
   };
   result = module { inherit config lib pkgs; };
@@ -2018,6 +2021,72 @@ in
   tmpfiles = config.systemd.tmpfiles.rules;
 }
 "#;
+
+/// A daemon that holds the instance lock but has not published its PID file
+/// yet (still starting, or started on demand by a client of an older build)
+/// is a running daemon. An activation that finds no PID file must not take
+/// it for "no daemon": it published the pointer and returned 0 with nothing
+/// printed, while that daemon kept running its own build (high-mem and arch,
+/// 2026-12-08; issue
+/// `2026-12-08-an-activation-that-hands-nothing-over-returns-0-while-a-daemon-without-a-pid-file-runs`).
+/// It waits a bounded time for the PID file and then fails, naming why.
+#[cfg(unix)]
+#[test]
+fn an_activation_beside_a_daemon_without_a_pid_file_does_not_report_success() {
+    use fs2::FileExt as _;
+    let mut log =
+        TestLog::new("an_activation_beside_a_daemon_without_a_pid_file_does_not_report_success");
+    let temp = TempDir::new().expect("tempdir");
+    let version_dir = temp.path().join("nix/store/hash-agent-harbor-0.2.0");
+    let activation_store = temp.path().join("state/agent-harbor/activation-store");
+    let pid_file = temp.path().join("run/daemon.pid");
+    fs::create_dir_all(version_dir.join("bin")).expect("create fake version dir");
+    create_executable_file(&version_dir.join("bin/ah")).expect("create fake ah binary");
+    fs::create_dir_all(pid_file.parent().unwrap()).expect("create run dir");
+    // The starting daemon: its instance lock is held, its PID file absent.
+    let lock = File::create(pid_file.with_extension("pid.instance-lock")).expect("lock file");
+    lock.lock_exclusive().expect("hold the instance lock");
+
+    let ah = assert_cmd::cargo::cargo_bin!("ah");
+    let started = std::time::Instant::now();
+    let output = Command::new(ah)
+        .env("AH_DAEMON_ACTIVATION_START_WAIT_SECS", "1")
+        .args([
+            "server",
+            "activate-installed-version",
+            "--installed-version-dir",
+            version_dir.to_str().expect("version dir utf8"),
+            "--storage-mode",
+            "external-immutable",
+            "--activation-store",
+            activation_store.to_str().expect("activation store utf8"),
+            "--runtime-channel",
+            "nix",
+            "--pid-file",
+            pid_file.to_str().expect("pid file utf8"),
+        ])
+        .reliable_output()
+        .expect("run ah server activate-installed-version");
+    write_output(&mut log, "daemon-without-pid-file", &output);
+    let waited = started.elapsed();
+    drop(lock);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an activation that handed nothing over to the running daemon returned success; {}",
+        log.failure_hint()
+    );
+    assert!(
+        stderr.contains("instance lock") && stderr.contains("PID file"),
+        "the error says a daemon holds the instance lock without a PID file: {stderr}; {}",
+        log.failure_hint()
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(30),
+        "the wait is bounded (took {waited:?}); {}",
+        log.failure_hint()
+    );
+}
 
 fn run_external_immutable_activation(
     ah: &Path,

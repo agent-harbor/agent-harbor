@@ -27,16 +27,19 @@
 //! started anywhere applies each task's own values. [`KEY_SCOPE`] states it
 //! for the scope table CKS-M1 introduces.
 
+pub mod agents;
 pub mod defaults;
 pub mod launcher_env;
+pub mod launcher_owned;
 pub mod resolve;
 pub mod schema;
 pub mod validate;
 
 pub use resolve::{
-    AgentConfigFault, AgentConfigResolution, ConsentLookup, ConsentQuery, IgnoredValue, LayerRef,
-    NoConsent, RemovedItem, ResolvedItem, SecurityCriticalValue, SecurityState, Sourced,
-    resolve_agent_config,
+    AgentConfigFault, AgentConfigResolution, ConsentLookup, ConsentQuery, DeprecatedUse, FormNote,
+    IgnoredValue, LayerRef, NativeLeaf, NoConsent, RemovedItem, ResolvedAgentSandbox,
+    ResolvedAgentSettings, ResolvedItem, ResolvedLsp, ResolvedToolEnvironment,
+    SecurityCriticalValue, SecurityState, Sourced, resolve_agent_config,
 };
 pub use schema::*;
 
@@ -101,7 +104,9 @@ named_entry!(
     RuleEntry,
     SkillEntry,
     McpServerEntry,
-    SubagentEntry
+    SubagentEntry,
+    OutputStyleEntry,
+    LspServerEntry
 );
 
 impl NamedEntry for HookEntry {

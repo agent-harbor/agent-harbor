@@ -1,6 +1,6 @@
 # Agent Harbor Electron
 
-<!-- cspell:words AHE ah-node SecCodeCopySelf SecCodeCheckValidity SecCodeCopySigningInformation kSecCodeInfoIdentifier kSecCodeInfoTeamIdentifier electronDist -->
+<!-- cspell:words AHE ah-node SecCodeCopySelf SecCodeCheckValidity SecCodeCopySigningInformation kSecCodeInfoIdentifier kSecCodeInfoTeamIdentifier electronDist libelectron AgentHarborNodeMain SetDefaultDllDirectories QueryFullProcessImageNameW WinVerifyTrust WINTRUST OriginalFilename dladdr RUNPATH asInvoker uiAccess dumpbin readelf NoNewPrivs getAppMetrics dyn KiB wmain -->
 
 ## Overview
 
@@ -9,12 +9,14 @@ plus a small patch set. Every package that ships the Electron app (the macOS DMG
 fleet bundle, the Linux packages and AppImage, the Windows MSI) uses that build instead
 of upstream's prebuilt archive. The build serves three goals:
 
-1. **A gated Node.js entry point** (macOS). Only one separately signed executable,
-   `ah-node`, can start the framework's own Node.js. The app's `RunAsNode` fuse stays
+1. **A gated Node.js entry point** (every platform). Only one separate executable,
+   `ah-node`, can start the framework's own Node.js. It is a small executable that
+   links the app's one Electron runtime, so Node.js ships once. The app's `RunAsNode` fuse stays
    off, as [Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)
    requires, so the app and its helpers still never run as a general interpreter.
-   `ah-node` is the macOS app's only Node.js runtime. There is no interim
-   separate runtime: macOS releases wait for AHE-M3 (operator, 2026-12-06).
+   `ah-node` is the app's only Node.js runtime: on macOS from AHE-M3, on Linux and
+   Windows from AHE-M4. There is no interim separate runtime: macOS releases wait for
+   AHE-M3 (operator, 2026-12-06). Linux and Windows use `node` on `PATH` until AHE-M4.
 2. **Looking like a normal browser** to sites that detect automation, where the cause
    is in the Electron or Chromium binaries rather than in application code.
 3. **Real browser chrome** (address bar, back, forward, reload, the page's origin) in
@@ -47,24 +49,49 @@ _Observed by:_ the packaged framework's version string and its
 `AgentHarborElectronBuild` marker (the patch set's hash, written by the build), read by
 the release checks; the release job failing when the dist it is given lacks the marker.
 
-### AHE-AREQ2: Only `ah-node` can start the framework's Node.js on macOS `[status:approved]`
+### AHE-AREQ2: Only `ah-node` can start the framework's Node.js `[status:approved]`
 
-_Approved 2026-12-06 by ZK (BPP AHE)._ The gate's design awaits the
-Sensitive-Data-Sources owner's review (AHE-S1). ☐ Not implemented (AHE-M3).
+_Approved 2026-12-06 by ZK (BPP AHE)_ for macOS. The gate's design was reviewed by the
+Sensitive-Data-Sources owner (subs-mgr, 2026-12-06: agreed, with the custody-refusal
+test and the `NODE_OPTIONS` fuse folded in). Amended to cover Linux and Windows too
+(operator, relayed by voice-mgr, 2026-12-07): _Approved 2026-12-07 by ZK (BPP AHE)._
+Amended again the same day: on every platform `ah-node` is a small executable, under
+100 KiB, that links the one shared Electron runtime, never a second copy of Node.js, so
+on Linux and Windows the build is split into a shared library (operator's requirement,
+relayed by voice-mgr, 2026-12-07), with `ah-node` specified for every platform in
+[The ah-node gate](#the-ah-node-gate): _Approved 2026-12-07 by ZK (BPP ah-node shared
+runtime)._ ☐ Not implemented
+(AHE-M3 for macOS, AHE-M4 for Linux and Windows).
 
-See [The ah-node gate](#the-ah-node-gate). The `RunAsNode` fuse stays off in the
-shipped app on every platform. On macOS the framework starts Node.js only for a
-process whose own valid code signature has the identifier
-`com.agentharbor.AgentHarbor.ah-node` and Agent Harbor's team identifier. `ah-node`
-carries only V8's entitlements, no `keychain-access-groups` and no
-`application-groups`, and the key-custody service does not accept it.
+The `RunAsNode` and `EnableNodeOptionsEnvironmentVariable` fuses stay off in the shipped
+app on every platform, so neither `ELECTRON_RUN_AS_NODE` nor `NODE_OPTIONS` reaches the
+app or its Helpers. On every platform:
+
+1. The framework's Node.js runs only in `ah-node`, and only after the shared runtime's
+   entry point has checked that its process's own executable is `ah-node`
+   ([How the gate checks the caller](#how-the-gate-checks-the-caller)).
+2. `ah-node` is a small executable that links the one Electron runtime the app ships
+   (the macOS framework, `libelectron.so` on Linux, `electron.dll` on Windows) and
+   contains no Node.js or V8 of its own ([What ah-node is](#what-ah-node-is),
+   [The shared-library split](#the-shared-library-split-linux-and-windows)).
+3. `ah-node` carries no permission the key-custody service or the platform's secret
+   store trusts, and the service refuses it as a peer
+   ([Entitlements and permissions](#entitlements-and-permissions),
+   [Key custody refuses ah-node](#key-custody-refuses-ah-node)).
+
+Until AHE-M4 ships `ah-node` on Linux and Windows, Node.js programs there run on `node`
+on `PATH`.
+
 _Why:_ Sensitive-Store-Key-Custody.md's Client hardening, and the Sensitive-Data-Sources
 owner's conditions of 2026-11-25: the code that runs arbitrary JavaScript must not be a
-binary the service trusts. Only Agent Harbor's Developer ID can produce a signature that
-passes the gate.
-_Observed by:_ the gate's tests ([Testing](#testing)); `ELECTRON_RUN_AS_NODE=1` with the
-app's executable or any Helper starting the GUI, not Node.js; `codesign -d
---entitlements :-` on `ah-node`.
+binary the service trusts. One shared runtime keeps Node.js and V8 in the package once
+(operator, 2026-12-07).
+_Observed by:_ the tests in [Testing](#testing): `ah-node` runs JavaScript; a copy with
+another identity is refused with exit status 125; the app's executable and each Helper
+never evaluate a script under `ELECTRON_RUN_AS_NODE` or `NODE_OPTIONS`; the fuse wire
+read from the packaged runtime; `ah-node`'s permissions; the key-custody service
+refusing a connection from `ah-node`; and `ah-node` defining no V8 or Node.js code of
+its own and staying under 100 KiB.
 
 ### AHE-AREQ3: Browsing changes are measured against a stock Chrome control `[status:approved]`
 
@@ -147,38 +174,212 @@ and which test covers it.
 
 ## The ah-node gate
 
-_Reviewed by the Sensitive-Data-Sources owner (subs-mgr) before it ships (AHE-S1)._
+_Reviewed by the Sensitive-Data-Sources owner (subs-mgr): the macOS gate on 2026-12-06,
+and the Linux and Windows identity checks and the key-custody refusal on 2026-12-07
+(agreed, with the Linux deployment condition below)._
 
-- **The patch.** The framework gains one exported entry point that starts Node.js the
-  way `ElectronInitializeICUandStartNode` does, without its `RunAsNode` fuse check, after
-  checking the calling process:
-  1. `SecCodeCopySelf` and `SecCodeCheckValidity` with default flags: the process's
-     own code signature is valid;
+This section specifies `ah-node` on every platform. The milestones cite it; they do not
+add to it.
+
+### What ah-node is
+
+`ah-node` (`ah-node.exe` on Windows) is the app's only Node.js runtime. It is a small
+executable that links the one Electron runtime the app ships, and never a second copy
+of Node.js (operator, 2026-12-07):
+
+- **Its own code is a launcher.** It contains no Node.js and no V8. It loads the shared
+  Electron runtime and calls the runtime's exported entry point
+  `AgentHarborNodeMain(argc, argv)`, passing its own command line unchanged, and exits
+  with the status the entry point returns.
+- **It stays under 100 KiB** (102,400 bytes) as shipped, on every platform:
+  - macOS: each architecture slice of the Mach-O, with its code signature (Developer
+    ID, hardened runtime, entitlements);
+  - Windows: the whole file, with its version resource, its manifest and its
+    Authenticode signature with the timestamp;
+  - Linux: the file as packaged.
+
+  Measured on 2026-12-07, a minimal launcher of this kind is 14,440 bytes on Linux x64
+  (stripped, linking only the runtime library and libc) and 51,888 bytes on macOS
+  arm64 (signed ad hoc with the hardened runtime, the two entitlements and its
+  identifier; a Developer ID signature adds about 9 KB, as Electron's Helpers show).
+  Two choices keep it there:
+  - it is a minimal build target of its own, not Chromium's `executable` template:
+    Electron's Helper executables come from that template and are 121,888 bytes on
+    macOS arm64;
+  - on Windows it links no C runtime of its own. Chromium links the C runtime
+    statically, and that alone would exceed the bound. So `ah-node.exe`'s own entry
+    point (no `main`, no CRT start-up) calls `AgentHarborNodeMain(0, NULL)`, and on
+    Windows the runtime then reads the process's command line itself
+    (`GetCommandLineW`), as Node.js's own `wmain` does. Its expected size is about 20 KB: a few
+    KB of code, imports and resources, and 10 to 14 KB of Authenticode signature
+    with the certificate chain and the RFC 3161 timestamp.
+
+- **The shared runtime** holds Electron's, Chromium's, V8's and Node.js's code, once:
+  - macOS: `Electron Framework.framework`, upstream's own layout;
+  - Linux: `libelectron.so`, and Windows: `electron.dll`, from the shared-library split
+    below.
+- **The entry point** checks the calling process ([How the gate checks the
+  caller](#how-the-gate-checks-the-caller)), then starts Node.js the way
+  `ElectronInitializeICUandStartNode` does, without its `RunAsNode` fuse check. Any
+  failed check writes `ah-node: refused: <check>: <detail>` to standard error and
+  returns exit status 125 before Node.js starts.
+- **Unchanged:** `ElectronInitializeICUandStartNode`, the app's executable and the
+  Helpers. With the `RunAsNode` fuse off they never enter Node mode.
+
+| Platform | `ah-node`                                                                                                                                              | Shared runtime                                     | How `ah-node` finds the runtime                                                                                                                                                                                             |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS    | a Mach-O executable in the app bundle, where the framework resolves the app's bundle as it does for Electron's own Helper apps (AHE-M3 fixes the path) | `Contents/Frameworks/Electron Framework.framework` | linked against the framework by `@rpath`, as the Helpers are                                                                                                                                                                |
+| Linux    | `ah-node` beside the app's executable, in the same directory as `libelectron.so`                                                                       | `libelectron.so`                                   | `DT_NEEDED` on `libelectron.so` with `DT_RUNPATH` `$ORIGIN` only                                                                                                                                                            |
+| Windows  | `ah-node.exe` beside the app's executable, in the same directory as `electron.dll`                                                                     | `electron.dll`                                     | imports `electron.dll`, loaded from the application directory; the process calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR \| LOAD_LIBRARY_SEARCH_SYSTEM32)` first, so no other directory can plant one |
+
+### The shared-library split (Linux and Windows)
+
+Upstream builds Electron for Linux and Windows as one executable (`electron`,
+`electron.exe`). There is no library a second executable could link, so the build splits
+it, as macOS already is and as Chrome is on Windows (`chrome.exe` loading `chrome.dll`):
+
+- The patch set turns the executable's code into a shared library target
+  (`libelectron.so`, `electron.dll`) that exports `ElectronMain` and
+  `AgentHarborNodeMain`. The app's executable becomes a stub that calls `ElectronMain`.
+  The stub keeps the app's name, icon, version resource and manifest; electron-builder
+  renames it as it renames upstream's executable.
+- Every process role keeps running through the stub: the browser process, and the
+  renderer, GPU, utility and zygote processes that Electron starts by re-executing its
+  own executable with `--type=`. The sandbox therefore starts as before; AHE-M4's tests
+  check that it does.
+- `ah-node` is the second executable that links the library.
+- The dist archive carries the library beside the executable, so electron-builder,
+  which copies the whole `electronDist` directory, ships it without a change.
+- Its cost is measured in AHE-M4 and recorded in the plan: the patch's size, the time
+  to rebase it onto a new Electron release, the build time, and the bytes shipped
+  against upstream's single executable.
+
+### How the gate checks the caller
+
+On every platform the entry point checks the identity of its own process's main
+executable, so that only `ah-node` can start Node.js. Each identity is fixed when the
+runtime is built, and none comes from the environment or the command line.
+
+- **macOS (code signature).**
+  1. `SecCodeCopySelf` and `SecCodeCheckValidity` with default flags: the process's own
+     code signature is valid.
   2. `SecCodeCopySigningInformation`: `kSecCodeInfoIdentifier` is
      `com.agentharbor.AgentHarbor.ah-node` and `kSecCodeInfoTeamIdentifier` is Agent
-     Harbor's team, both fixed at build time.
+     Harbor's team.
 
-  Any failure prints which check failed and exits non-zero, before Node.js starts.
-  `ElectronInitializeICUandStartNode`, the app's executable and the Helpers are
-  unchanged, so with the fuse off they still never enter Node mode.
+  It checks itself, not another process by its PID, so it cannot be fooled by PID reuse
+  or a spoofed audit token.
 
-- **`ah-node`.** A small executable that calls that entry point. It sits in the app
-  bundle where the framework resolves the app's bundle as it does for Electron's own
-  Helper apps (AHE-M3 fixes the exact path). It is signed with the team's Developer ID,
-  the hardened runtime and only `com.apple.security.cs.allow-jit` and
-  `com.apple.security.cs.allow-unsigned-executable-memory`. Library validation stays on,
-  so it loads only the team-signed framework.
-- **Who uses it.** Every Node.js program the macOS app runs
-  ([Packaging.md § macOS App Bundle Structure](Packaging.md#macos-app-bundle-structure)): the bundled
-  `claude-code-acp`, the ah-lib workflows that the automatic Node.js choice runs, and
-  Appium ([Computer-Use.md § Electron Node.js Runtime](Computer-Use/Computer-Use.md#electron-nodejs-runtime)).
-  Until it ships (AHE-M3), the macOS app has no Node.js runtime of its own, and
-  macOS releases wait for it.
-- **What the gate does not stop.** Any process can still run its own Node.js; the gate
-  only ensures that the app's signed identities, which the key-custody service and the
-  Keychain trust, never run JavaScript they did not ship.
-- **Other platforms.** The gate is macOS only. Linux and Windows run Node.js programs on
-  `node` on `PATH` and keep the fuse off.
+- **Windows (Authenticode).** There is no Developer ID; the identity is the
+  Authenticode signature Agent Harbor's Windows binaries already carry
+  ([Packaging.md § Code Signing](Packaging.md#code-signing)).
+  1. The process's image path (`QueryFullProcessImageNameW` on its own process).
+  2. `WinVerifyTrust` with `WINTRUST_ACTION_GENERIC_VERIFY_V2` on that file: the
+     signature is valid, chains to a trusted root, and carries a timestamp.
+  3. The signer certificate's subject `O=` is Agent Harbor's publisher, `Schelling
+Point Labs Inc`, and its enhanced key usages include the durable identity EKU of
+     Agent Harbor's Azure Artifact Signing account. These are the same two constants the
+     Windows install script pins ([Packaging.md § Windows Install
+     Script](Packaging.md#windows-install-script)). The thumbprint is not pinned,
+     because Artifact Signing certificates last a few days.
+  4. The image's version resource names `OriginalFilename` `ah-node.exe`. The
+     Authenticode hash covers the version resource, so a signed app executable
+     cannot be renamed into `ah-node`.
+
+  Windows refuses writes to an executable image while a process runs it, so the file
+  checked is the image that runs. `ah-node` ships on Windows only in signed releases:
+  until Agent Harbor's signing certificate exists and its identity EKU is recorded,
+  every check fails and no Windows release carries `ah-node`.
+
+- **Linux (installed path and ownership).** Linux has no code signatures, so the gate
+  checks where the executable is and who can change it:
+  1. `readlink("/proc/self/exe")`: the process's executable is a file named `ah-node`.
+  2. `dladdr` on the entry point gives the library's path. The executable is in the
+     same directory as the loaded `libelectron.so`.
+  3. If the library is owned by root (a package installation), `ah-node` and its
+     directory are owned by root too and are not writable by group or others. In an
+     AppImage the directory is the image's read-only mount, and only checks 1 and 2
+     apply.
+
+  On Linux the gate keeps the app's executable from ever becoming an interpreter. It is
+  not what makes custody safe: a user who can change the library can remove the gate.
+  The key-custody service's own peer check (below), which trusts only root-owned,
+  immutable executables that it names, is what does.
+
+  **Custody-bearing Linux deployments are the root-owned package form only.** A Linux
+  installation whose app is a key-custody client is the root-owned package that the
+  service's peer check trusts. An AppImage, which runs from a mount of a file the user
+  owns and gets only checks 1 and 2, is outside the custody trust boundary by
+  construction: the service never accepts an executable from one. A packaging change
+  must not put a custody client in a user-writable layout (Sensitive-Data-Sources
+  owner, 2026-12-07).
+
+### Entitlements and permissions
+
+- **macOS.** Signed with the team's Developer ID and the hardened runtime, with only
+  `com.apple.security.cs.allow-jit` and
+  `com.apple.security.cs.allow-unsigned-executable-memory`: no `keychain-access-groups`
+  and no `application-groups`. Library validation stays on, so it loads only the
+  team-signed framework.
+- **Windows.** Signed like every Windows binary, inside electron-builder before it is
+  packed ([Packaging.md § Code Signing](Packaging.md#code-signing)). Its manifest
+  requests `asInvoker`, never elevation, with `uiAccess` false. It runs under the
+  app's process mitigation policy, which loads only Microsoft-signed or same-signer
+  DLLs (`ProcessSignaturePolicy`), so it loads only the signed `electron.dll`.
+- **Linux.** In the packages, `ah-node` is mode 0755 and owned by root. It has no file
+  capabilities, and no setuid or setgid bit.
+- **Every platform.** The fuses live in the shared runtime, so they apply to `ah-node`
+  too: `NODE_OPTIONS` is ignored (`EnableNodeOptionsEnvironmentVariable` off), and the
+  inspector options (`--inspect` and its variants) are refused (the Node inspector fuse
+  off). The programs that run on `ah-node` must not rely on either.
+
+### Key custody refuses ah-node
+
+`ah-node` runs arbitrary JavaScript, so the key-custody service never accepts it as a
+peer ([Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)):
+
+- **macOS.** `ah-node` shares the app's team but not its designated requirement, which
+  pins the identifier, so peer verification refuses it, and it carries no Keychain
+  access group. This holds only while peer verification stays keyed on the designated
+  requirement, not on the team alone (Sensitive-Data-Sources owner, 2026-12-06).
+- **Windows and Linux.** `ah-node` is signed by the same publisher and ships in the
+  same build as the app, so a valid signature or build membership alone would accept
+  it. The service therefore accepts only the custody-client executables it names
+  ([Sensitive-Store-Key-Custody.md § Tier 1](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code),
+  peer verification by signed binary): on Windows by the `OriginalFilename` in the
+  signed version resource, never `ah-node.exe`; on Linux by the executable's name
+  within the known build, never `ah-node`. Its owner made that change, approved by the
+  operator on 2026-12-07 (agents `5033771d3a`). On Linux it applies to the root-owned
+  package form only. An AppImage is outside the trust boundary (above).
+- **Every platform.** A test connects to the service from `ah-node` and expects the
+  refusal ([Testing](#testing)).
+
+### Command line
+
+`ah-node` takes exactly Node.js's command line
+([Node.js CLI](https://nodejs.org/api/cli.html)), because the entry point passes it on
+unchanged:
+
+```
+ah-node [node-options] [script.js | -e <code> | -p <code> | -] [arguments]
+```
+
+- `ah-node --version` prints the Node.js version of the pinned Electron release, as
+  `node --version` does. `process.versions.electron` names the Electron version.
+- Exit status: the program's own, as with `node`. 125 means the gate refused, before any
+  JavaScript ran. Node.js itself does not use 125
+  ([Node.js exit codes](https://nodejs.org/api/process.html#exit-codes)).
+- The two options the fuses remove (`NODE_OPTIONS` and the inspector) behave as
+  [Entitlements and permissions](#entitlements-and-permissions) says.
+- Users do not call `ah-node` directly. The app's launchers name it: `claude-code-acp`'s
+  launcher, the automatic Node.js choice and Appium
+  ([Packaging.md PKG-AREQ11](Packaging.md#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
+
+### What the gate does not stop
+
+Any process can still run its own Node.js. The gate only ensures that the app's
+identities, which the key-custody service and the Keychain trust, never run JavaScript
+they did not ship.
 
 ## Browsing
 
@@ -218,16 +419,41 @@ Harbor's own Electron:
 
 - **Build reproducibility (AHE-M1).** Two builds of the same `build.toml` produce archives
   whose framework binaries match, apart from documented nondeterminism.
-- **Gate tests (AHE-M3), on macOS, against the signed app:**
-  - `ah-node -e 'process.version'` prints the framework's Node.js version;
-  - a copy of `ah-node` re-signed ad hoc, or with another identifier under the team, or
-    with another team's certificate, exits non-zero naming the failed check, and runs
-    no JavaScript;
-  - `ELECTRON_RUN_AS_NODE=1` with the app's executable and with each Helper opens the
-    GUI or exits, and never evaluates a script;
-  - `codesign -d --entitlements :-` on `ah-node` lists exactly the two V8 entitlements;
-  - claude-code-acp, an ah-lib workflow and Appium run on `ah-node` on a Mac with no
-    other Node.js.
+- **ah-node tests, on every platform, against the packaged app** (macOS in AHE-M3,
+  Linux and Windows in AHE-M4; `tests/ah_node_test.py`):
+  - `ah-node -e 'process.version'` prints the pinned release's Node.js version, and
+    `ah-node --version` prints the same.
+  - A copy with another identity exits with status 125, names the failed check, and
+    runs no JavaScript:
+    - macOS: re-signed ad hoc, with another identifier under the team, and with another
+      team's certificate;
+    - Windows: unsigned, signed by another publisher, and the signed app executable
+      copied under the name `ah-node.exe` (its `OriginalFilename` differs);
+    - Linux: renamed, moved to another directory, and in a package installation a copy
+      the user owns.
+  - `ELECTRON_RUN_AS_NODE=1`, and `NODE_OPTIONS=--require=<script>`, with the app's
+    executable and with each Helper open the GUI or exit, and never evaluate the script.
+    The packaged runtime's fuse wire has `RunAsNode`,
+    `EnableNodeOptionsEnvironmentVariable` and the Node inspector off.
+  - `ah-node` ignores `NODE_OPTIONS` and refuses `--inspect`.
+  - `ah-node`'s permissions are exactly those of [Entitlements and
+    permissions](#entitlements-and-permissions): `codesign -d --entitlements :-` on
+    macOS; the signature, the manifest's `asInvoker` and `OriginalFilename` on Windows;
+    the mode, the owner and no file capabilities on Linux.
+  - `ah-node` defines no V8 or Node.js symbols of its own and resolves them from the
+    shared runtime (`nm`/`otool -L` on macOS, `readelf --dyn-syms` and `DT_NEEDED` on
+    Linux, `dumpbin /imports` on Windows), and it stays under 100 KiB as [What ah-node
+    is](#what-ah-node-is) measures it (each macOS architecture slice with its
+    signature, the Windows file with its version resource and signature).
+  - The key-custody service refuses a connection from `ah-node` and accepts the app.
+  - `claude-code-acp`, an ah-lib workflow and Appium run on `ah-node` on a machine with
+    no other Node.js.
+- **The shared-library split (AHE-M4), on Linux and Windows:** the app starts and its
+  Electron smoke tests pass as on upstream's build. The renderer, GPU and utility
+  processes run through the stub with the sandbox on: `app.getAppMetrics()` reports
+  them `sandboxed` on Windows, and on Linux each renderer runs in its own PID namespace
+  with `NoNewPrivs` set (`/proc/<pid>/status`). The dist archive holds the library
+  beside the executable.
 - **Browsing (AHE-M5, AHE-M6).** The measurement report, and for each fix a test that
   shows the measured difference gone, run against our build and the stock Chrome
   control.

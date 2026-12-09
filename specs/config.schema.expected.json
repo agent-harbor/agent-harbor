@@ -1,5 +1,899 @@
 {
   "$schema": "https://json-schema.org/draft/2019-09/schema",
+  "definitions": {
+    "AgentForms": {
+      "description": "The keys every `agent-config.agents.<agent>` table has: the per-agent-only keys, the per-agent form of each shared key, and `native`.",
+      "properties": {
+        "additional-directories": {
+          "description": "The per-agent form of `agent-config.additional-directories`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "agent-sandbox": {
+          "additionalProperties": false,
+          "description": "The per-agent form of `agent-config.agent-sandbox`.",
+          "properties": {
+            "allowed-domains": {
+              "description": "Host globs reachable with `network = \"allow-list\"`.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "auto-allow-shell": {
+              "description": "While sandboxed, shell commands run without the agent asking.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "denied-domains": {
+              "description": "Host globs never reachable.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "denied-paths": {
+              "description": "Globs neither readable nor writable.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "enabled": {
+              "description": "The agent confines its shell tool.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "filesystem": {
+              "anyOf": [
+                {
+                  "description": "Where the agent's sandboxed commands may write.",
+                  "oneOf": [
+                    {
+                      "description": "Nowhere.",
+                      "enum": [
+                        "read-only"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The workspace (and `writable-paths`).",
+                      "enum": [
+                        "workspace-write"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Anywhere.",
+                      "enum": [
+                        "full-access"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where sandboxed commands may write. Default `workspace-write`."
+            },
+            "network": {
+              "anyOf": [
+                {
+                  "description": "The egress of the agent's sandboxed commands.",
+                  "oneOf": [
+                    {
+                      "description": "None.",
+                      "enum": [
+                        "off"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Only `allowed-domains`.",
+                      "enum": [
+                        "allow-list"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Any host.",
+                      "enum": [
+                        "on"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Egress of sandboxed commands. Default `off`."
+            },
+            "strict": {
+              "description": "Fail the launch when a narrowing field cannot be expressed in the launched agent. Default `false`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "writable-paths": {
+              "description": "Writable beyond the workspace (absolute or `~/` paths).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "ask-user": {
+          "description": "The per-agent form of `agent-config.ask-user`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "auto-memory": {
+          "description": "The per-agent form of `agent-config.auto-memory`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "checkpointing": {
+          "description": "The per-agent form of `agent-config.checkpointing`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "commit-attribution": {
+          "anyOf": [
+            {
+              "description": "`agent-config.commit-attribution`.",
+              "oneOf": [
+                {
+                  "description": "Whatever the agent does by default.",
+                  "enum": [
+                    "agent-default"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "No co-author trailers or \"Generated with\" lines.",
+                  "enum": [
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The per-agent form of `agent-config.commit-attribution`."
+        },
+        "compaction": {
+          "additionalProperties": false,
+          "description": "The per-agent form of `agent-config.compaction`.",
+          "properties": {
+            "auto": {
+              "description": "Automatic compaction on or off.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "threshold": {
+              "description": "The share of the context window (above 0, at most 1) at which the agent compacts.",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "context": {
+          "additionalProperties": false,
+          "description": "The per-agent form of `agent-config.context`.",
+          "properties": {
+            "ignore": {
+              "description": "Gitignore-syntax patterns the agent must not read or index. A union over every layer.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "read-other-agents": {
+              "description": "Whether the agent reads other agents' instruction, rule and skill files (`.claude/`, `~/.codex/`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "respect-gitignore": {
+              "description": "Whether the agent skips git-ignored files when searching.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "context-window": {
+          "description": "The per-agent form of `agent-config.context-window`.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dangerous-command-guard": {
+          "description": "The per-agent form of `agent-config.dangerous-command-guard`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "disabled-tools": {
+          "description": "The per-agent form of `agent-config.disabled-tools`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "description": "A reasoning effort level.",
+              "oneOf": [
+                {
+                  "description": "Low.",
+                  "enum": [
+                    "low"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Medium.",
+                  "enum": [
+                    "medium"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "High.",
+                  "enum": [
+                    "high"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Extra high.",
+                  "enum": [
+                    "xhigh"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The most the agent offers.",
+                  "enum": [
+                    "max"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Overrides `agent-config.effort` for the agent."
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The per-agent form of `agent-config.env`.",
+          "type": "object"
+        },
+        "fallback-models": {
+          "description": "Up to three of the agent's model names, tried in order when the model is overloaded. Per-agent form only: model names are one agent's.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "headless-timeout": {
+          "description": "The per-agent form of `agent-config.headless-timeout`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "keymap": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "description": "One key or chord.",
+                "type": "string"
+              },
+              {
+                "description": "Several keys or chords for one action.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "additionalProperties": {
+                  "$ref": "#/definitions/KeymapValue"
+                },
+                "description": "A group of bindings.",
+                "type": "object"
+              }
+            ],
+            "description": "One value of an agent's key bindings: a key, a list of keys, or a table of further bindings (Codex's `tui.keymap` groups its actions in tables)."
+          },
+          "description": "Key bindings in the agent's own action names. Per-agent form only. Read from the user's own layers only.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "lsp": {
+          "additionalProperties": false,
+          "description": "The per-agent form of `agent-config.lsp.enabled`.",
+          "properties": {
+            "enabled": {
+              "description": "Language-server support on or off for this agent.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "max-turns": {
+          "description": "The per-agent form of `agent-config.max-turns`.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "Default model for the agent when the launch names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "description": "A boolean.",
+                "type": "boolean"
+              },
+              {
+                "description": "An integer.",
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "description": "A float.",
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "description": "A string.",
+                "type": "string"
+              },
+              {
+                "description": "An array, a leaf replaced whole across layers.",
+                "items": {
+                  "$ref": "#/definitions/NativeValue"
+                },
+                "type": "array"
+              },
+              {
+                "additionalProperties": {
+                  "$ref": "#/definitions/NativeValue"
+                },
+                "description": "A table: one more level of the native path.",
+                "type": "object"
+              }
+            ],
+            "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+          },
+          "description": "The native pass-through: settings in the agent's own key names, delivered into its session-private settings document. Every leaf is security-critical.",
+          "type": "object"
+        },
+        "output-style": {
+          "description": "The per-agent form of `agent-config.output-style`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "additionalProperties": false,
+          "description": "The per-agent form of `agent-config.permissions`.",
+          "properties": {
+            "allow": {
+              "description": "Rules for calls that run without asking (`<tool>(<pattern>)` or a bare neutral tool name). From a repository or workspace layer, each needs consent.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "approval-mode": {
+              "anyOf": [
+                {
+                  "description": "The approval mode for calls no rule matches.",
+                  "oneOf": [
+                    {
+                      "description": "Ask for every call no rule allows.",
+                      "enum": [
+                        "ask"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Edit files without asking; ask for the rest.",
+                      "enum": [
+                        "accept-edits"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Plan only; change nothing.",
+                      "enum": [
+                        "plan"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The agent's automatic review decides.",
+                      "enum": [
+                        "auto"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Never ask.",
+                      "enum": [
+                        "never-ask"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The mode for calls no rule matches. Absent: the launcher's choice."
+            },
+            "ask": {
+              "description": "Rules for calls that always ask. A union over every layer.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "deny": {
+              "description": "Rules for calls that are refused. A union over every layer.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "strict": {
+              "description": "Fail the launch when a `deny` or `ask` rule cannot be expressed in the launched agent. Default `false`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "prompt-history": {
+          "description": "The per-agent form of `agent-config.prompt-history`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "secondary-model": {
+          "description": "The smaller model the agent uses for side tasks (titles, summaries). Per-agent form only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session-retention-days": {
+          "description": "The per-agent form of `agent-config.session-retention-days`.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session-titles": {
+          "description": "The per-agent form of `agent-config.session-titles`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shell": {
+          "description": "The per-agent form of `agent-config.shell`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shell-timeout-secs": {
+          "description": "The per-agent form of `agent-config.shell-timeout-secs`.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "subagent-delegation": {
+          "description": "The per-agent form of `agent-config.subagent-delegation`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "telemetry": {
+          "description": "The per-agent form of `agent-config.telemetry`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tool-environment": {
+          "additionalProperties": false,
+          "description": "The per-agent form of `agent-config.tool-environment`.",
+          "properties": {
+            "exclude": {
+              "description": "Variable-name globs removed from what they inherit.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "inherit": {
+              "anyOf": [
+                {
+                  "description": "What the agent's tool subprocesses inherit of its environment.",
+                  "oneOf": [
+                    {
+                      "description": "Every variable.",
+                      "enum": [
+                        "all"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "A core set (`HOME`, `PATH`, `USER`, …).",
+                      "enum": [
+                        "core"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Nothing.",
+                      "enum": [
+                        "none"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the tool subprocesses inherit."
+            }
+          },
+          "type": "object"
+        },
+        "ui": {
+          "additionalProperties": false,
+          "description": "The per-agent form of `agent-config.ui` (user layers only).",
+          "properties": {
+            "editor": {
+              "description": "The external editor (argv) the agent opens for a long prompt or a diff.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "notifications": {
+              "description": "Whether the agent rings the terminal or posts desktop notifications.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "screen": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.screen`.",
+                  "oneOf": [
+                    {
+                      "description": "In the terminal's scrollback.",
+                      "enum": [
+                        "inline"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "On the alternate screen.",
+                      "enum": [
+                        "fullscreen"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether the agent draws on the alternate screen."
+            },
+            "show-costs": {
+              "description": "Show the session's cost.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "show-thinking": {
+              "description": "Show the model's reasoning or its summaries in the transcript.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "status-line": {
+              "description": "A command (argv) whose output the agent shows as its status line.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "theme": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.theme`.",
+                  "oneOf": [
+                    {
+                      "description": "Follow the terminal.",
+                      "enum": [
+                        "auto"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Dark.",
+                      "enum": [
+                        "dark"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Light.",
+                      "enum": [
+                        "light"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The colour theme, mapped to the agent's nearest theme."
+            },
+            "tips": {
+              "description": "Tips and hints while the agent works.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "transcript-detail": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.transcript-detail`.",
+                  "oneOf": [
+                    {
+                      "description": "The least.",
+                      "enum": [
+                        "low"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The agent's middle level.",
+                      "enum": [
+                        "medium"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Everything.",
+                      "enum": [
+                        "high"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How much of each tool call the transcript shows."
+            },
+            "vim-mode": {
+              "description": "Vim editing in the agent's prompt.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "web-fetch": {
+          "description": "The per-agent form of `agent-config.web-fetch`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "web-search": {
+          "description": "The per-agent form of `agent-config.web-search`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "KeymapValue": {
+      "anyOf": [
+        {
+          "description": "One key or chord.",
+          "type": "string"
+        },
+        {
+          "description": "Several keys or chords for one action.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "additionalProperties": {
+            "$ref": "#/definitions/KeymapValue"
+          },
+          "description": "A group of bindings.",
+          "type": "object"
+        }
+      ],
+      "description": "One value of an agent's key bindings: a key, a list of keys, or a table of further bindings (Codex's `tui.keymap` groups its actions in tables)."
+    },
+    "NativeValue": {
+      "anyOf": [
+        {
+          "description": "A boolean.",
+          "type": "boolean"
+        },
+        {
+          "description": "An integer.",
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "description": "A float.",
+          "format": "double",
+          "type": "number"
+        },
+        {
+          "description": "A string.",
+          "type": "string"
+        },
+        {
+          "description": "An array, a leaf replaced whole across layers.",
+          "items": {
+            "$ref": "#/definitions/NativeValue"
+          },
+          "type": "array"
+        },
+        {
+          "additionalProperties": {
+            "$ref": "#/definitions/NativeValue"
+          },
+          "description": "A table: one more level of the native path.",
+          "type": "object"
+        }
+      ],
+      "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+    }
+  },
   "description": "The root configuration schema",
   "properties": {
     "agent-config": {
@@ -7,74 +901,2345 @@
       "default": null,
       "description": "`[agent-config]`: configuration that every third-party agent Agent Harbor launches shares, declared once and translated into each agent's native form at launch. See `specs/Shared-Agent-Configuration/README.md`. Every key is task-scoped.",
       "properties": {
-        "agents": {
-          "additionalProperties": {
-            "additionalProperties": false,
-            "description": "`agent-config.agents.<agent>`: settings for one agent.",
-            "properties": {
-              "effort": {
-                "anyOf": [
-                  {
-                    "description": "A reasoning effort level.",
-                    "oneOf": [
-                      {
-                        "description": "Low.",
-                        "enum": [
-                          "low"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "description": "Medium.",
-                        "enum": [
-                          "medium"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "description": "High.",
-                        "enum": [
-                          "high"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "description": "Extra high.",
-                        "enum": [
-                          "xhigh"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "description": "The most the agent offers.",
-                        "enum": [
-                          "max"
-                        ],
-                        "type": "string"
-                      }
-                    ]
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Overrides `agent-config.effort` for the agent."
-              },
-              "model": {
-                "description": "Default model for the agent when the launch names none.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "type": "object"
+        "additional-directories": {
+          "description": "Directories outside the workspace the agent may read and edit. Security-critical.",
+          "items": {
+            "type": "string"
           },
-          "description": "Per-agent session settings, keyed by the `--agent` spelling.",
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "agent-sandbox": {
+          "additionalProperties": false,
+          "description": "The agent's own sandbox for its shell tool (`specs/Shared-Agent-Configuration/Agent-Sandbox.md`). Security-critical and monotonic.",
+          "properties": {
+            "allowed-domains": {
+              "description": "Host globs reachable with `network = \"allow-list\"`.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "auto-allow-shell": {
+              "description": "While sandboxed, shell commands run without the agent asking.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "denied-domains": {
+              "description": "Host globs never reachable.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "denied-paths": {
+              "description": "Globs neither readable nor writable.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "enabled": {
+              "description": "The agent confines its shell tool.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "filesystem": {
+              "anyOf": [
+                {
+                  "description": "Where the agent's sandboxed commands may write.",
+                  "oneOf": [
+                    {
+                      "description": "Nowhere.",
+                      "enum": [
+                        "read-only"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The workspace (and `writable-paths`).",
+                      "enum": [
+                        "workspace-write"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Anywhere.",
+                      "enum": [
+                        "full-access"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Where sandboxed commands may write. Default `workspace-write`."
+            },
+            "network": {
+              "anyOf": [
+                {
+                  "description": "The egress of the agent's sandboxed commands.",
+                  "oneOf": [
+                    {
+                      "description": "None.",
+                      "enum": [
+                        "off"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Only `allowed-domains`.",
+                      "enum": [
+                        "allow-list"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Any host.",
+                      "enum": [
+                        "on"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Egress of sandboxed commands. Default `off`."
+            },
+            "strict": {
+              "description": "Fail the launch when a narrowing field cannot be expressed in the launched agent. Default `false`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "writable-paths": {
+              "description": "Writable beyond the workspace (absolute or `~/` paths).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
           "type": "object"
+        },
+        "agents": {
+          "additionalProperties": false,
+          "description": "Per-agent settings, keyed by the agent's configuration name (`specs/Shared-Agent-Configuration/Agent-Specific.md` § Agent names): the per-agent forms of the shared keys, the per-agent-only keys, the agent's own keys, and the native pass-through.",
+          "properties": {
+            "agy": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Antigravity CLI, spelled with its binary's name (alias of `antigravity-cli`).",
+              "properties": {
+                "approval-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.antigravity-cli.approval-mode`: Antigravity's own modes.",
+                      "oneOf": [
+                        {
+                          "description": "Proceed while sandboxed.",
+                          "enum": [
+                            "proceed-in-sandbox"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Ask for everything.",
+                          "enum": [
+                            "strict"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Antigravity's own approval modes (`toolPermission`); a neutral mode is `permissions.approval-mode`. Security-critical."
+                },
+                "artifact-review": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.antigravity-cli.artifact-review`.",
+                      "oneOf": [
+                        {
+                          "description": "Wait for review.",
+                          "enum": [
+                            "asks-for-review"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The agent decides.",
+                          "enum": [
+                            "agent-decides"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Never wait.",
+                          "enum": [
+                            "always-proceed"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Whether plans and artifacts wait for review (`artifactReviewPolicy`). Security-critical."
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "keybindings": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "`keybindings.json`.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "non-workspace-access": {
+                  "description": "Tools may touch any path outside the workspace (`allowNonWorkspaceAccess`). Security-critical.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "amp": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Amp.",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "antigravity": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Antigravity GUI application.",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "antigravity-app": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Antigravity GUI application (alias of `antigravity`).",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "antigravity-cli": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Antigravity CLI.",
+              "properties": {
+                "approval-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.antigravity-cli.approval-mode`: Antigravity's own modes.",
+                      "oneOf": [
+                        {
+                          "description": "Proceed while sandboxed.",
+                          "enum": [
+                            "proceed-in-sandbox"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Ask for everything.",
+                          "enum": [
+                            "strict"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Antigravity's own approval modes (`toolPermission`); a neutral mode is `permissions.approval-mode`. Security-critical."
+                },
+                "artifact-review": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.antigravity-cli.artifact-review`.",
+                      "oneOf": [
+                        {
+                          "description": "Wait for review.",
+                          "enum": [
+                            "asks-for-review"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The agent decides.",
+                          "enum": [
+                            "agent-decides"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Never wait.",
+                          "enum": [
+                            "always-proceed"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Whether plans and artifacts wait for review (`artifactReviewPolicy`). Security-critical."
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "keybindings": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "`keybindings.json`.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "non-workspace-access": {
+                  "description": "Tools may touch any path outside the workspace (`allowNonWorkspaceAccess`). Security-critical.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "antigravity-gui": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Antigravity GUI application (alias of `antigravity`).",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "claude": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Claude Code.",
+              "properties": {
+                "git-instructions": {
+                  "description": "Keep the built-in commit and pull-request guidance (`includeGitInstructions`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "language": {
+                  "description": "The language Claude answers in (`language`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "plans-directory": {
+                  "description": "Where plan mode writes plans (`plansDirectory`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "spinner-tips-override": {
+                  "additionalProperties": false,
+                  "description": "Own tips under the spinner (`spinnerTipsOverride`). User layers only.",
+                  "properties": {
+                    "exclude-default": {
+                      "description": "Leave Claude Code's own tips out.",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "label": {
+                      "description": "The label shown before a tip.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tips": {
+                      "description": "The tips.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "spinner-verbs": {
+                  "additionalProperties": false,
+                  "description": "Own spinner verbs (`spinnerVerbs`). User layers only.",
+                  "properties": {
+                    "mode": {
+                      "anyOf": [
+                        {
+                          "description": "`agents.claude.spinner-verbs.mode`.",
+                          "oneOf": [
+                            {
+                              "description": "Add to Claude Code's verbs.",
+                              "enum": [
+                                "append"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "Use only these.",
+                              "enum": [
+                                "replace"
+                              ],
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Added to Claude Code's verbs or replacing them."
+                    },
+                    "verbs": {
+                      "description": "The verbs.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "thinking": {
+                  "description": "Extended thinking on or off (`alwaysThinkingEnabled`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "worktree": {
+                  "additionalProperties": false,
+                  "description": "How `--worktree` and background sessions make worktrees (`worktree.*`).",
+                  "properties": {
+                    "base-ref": {
+                      "anyOf": [
+                        {
+                          "description": "`agents.claude.worktree.base-ref`.",
+                          "oneOf": [
+                            {
+                              "description": "A fresh branch from the default branch.",
+                              "enum": [
+                                "fresh"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "The current `HEAD`.",
+                              "enum": [
+                                "head"
+                              ],
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "What a new worktree starts from."
+                    },
+                    "sparse-paths": {
+                      "description": "Paths of a sparse checkout.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "symlink-directories": {
+                      "description": "Directories symlinked into a new worktree.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "claude-code": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Claude Code, spelled with its alias.",
+              "properties": {
+                "git-instructions": {
+                  "description": "Keep the built-in commit and pull-request guidance (`includeGitInstructions`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "language": {
+                  "description": "The language Claude answers in (`language`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "plans-directory": {
+                  "description": "Where plan mode writes plans (`plansDirectory`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "spinner-tips-override": {
+                  "additionalProperties": false,
+                  "description": "Own tips under the spinner (`spinnerTipsOverride`). User layers only.",
+                  "properties": {
+                    "exclude-default": {
+                      "description": "Leave Claude Code's own tips out.",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "label": {
+                      "description": "The label shown before a tip.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "tips": {
+                      "description": "The tips.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "spinner-verbs": {
+                  "additionalProperties": false,
+                  "description": "Own spinner verbs (`spinnerVerbs`). User layers only.",
+                  "properties": {
+                    "mode": {
+                      "anyOf": [
+                        {
+                          "description": "`agents.claude.spinner-verbs.mode`.",
+                          "oneOf": [
+                            {
+                              "description": "Add to Claude Code's verbs.",
+                              "enum": [
+                                "append"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "Use only these.",
+                              "enum": [
+                                "replace"
+                              ],
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Added to Claude Code's verbs or replacing them."
+                    },
+                    "verbs": {
+                      "description": "The verbs.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "thinking": {
+                  "description": "Extended thinking on or off (`alwaysThinkingEnabled`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "worktree": {
+                  "additionalProperties": false,
+                  "description": "How `--worktree` and background sessions make worktrees (`worktree.*`).",
+                  "properties": {
+                    "base-ref": {
+                      "anyOf": [
+                        {
+                          "description": "`agents.claude.worktree.base-ref`.",
+                          "oneOf": [
+                            {
+                              "description": "A fresh branch from the default branch.",
+                              "enum": [
+                                "fresh"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "The current `HEAD`.",
+                              "enum": [
+                                "head"
+                              ],
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "What a new worktree starts from."
+                    },
+                    "sparse-paths": {
+                      "description": "Paths of a sparse checkout.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "symlink-directories": {
+                      "description": "Directories symlinked into a new worktree.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "codex": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Codex CLI.",
+              "properties": {
+                "file-opener": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.codex.file-opener`.",
+                      "oneOf": [
+                        {
+                          "description": "`vscode://`.",
+                          "enum": [
+                            "vscode"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "`vscode-insiders://`.",
+                          "enum": [
+                            "vscode-insiders"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "`windsurf://`.",
+                          "enum": [
+                            "windsurf"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "`cursor://`.",
+                          "enum": [
+                            "cursor"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Plain paths.",
+                          "enum": [
+                            "none"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Scheme of clickable citations (`file_opener`). User layers only."
+                },
+                "model-reasoning-summary": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.codex.model-reasoning-summary`.",
+                      "oneOf": [
+                        {
+                          "description": "The model's choice.",
+                          "enum": [
+                            "auto"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Short.",
+                          "enum": [
+                            "concise"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Long.",
+                          "enum": [
+                            "detailed"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "None.",
+                          "enum": [
+                            "none"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Reasoning summary detail (`model_reasoning_summary`)."
+                },
+                "model-verbosity": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.codex.model-verbosity`.",
+                      "oneOf": [
+                        {
+                          "description": "Short answers.",
+                          "enum": [
+                            "low"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The default.",
+                          "enum": [
+                            "medium"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Long answers.",
+                          "enum": [
+                            "high"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Output length (`model_verbosity`)."
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "copilot": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "GitHub Copilot CLI.",
+              "properties": {
+                "auto-tier": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.copilot.auto-tier`.",
+                      "oneOf": [
+                        {
+                          "description": "The cheapest.",
+                          "enum": [
+                            "efficiency"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The middle.",
+                          "enum": [
+                            "balance"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The strongest.",
+                          "enum": [
+                            "intelligence"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Routing tier for `model = \"auto\"` (`autoTier`)."
+                },
+                "max-autopilot-continues": {
+                  "description": "Autonomous continuations (`--max-autopilot-continues`).",
+                  "format": "uint32",
+                  "minimum": 0.0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "secret-env-vars": {
+                  "description": "Variable names redacted from shell and MCP environments (`--secret-env-vars`).",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "start-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.copilot.start-mode`.",
+                      "oneOf": [
+                        {
+                          "description": "Interactive.",
+                          "enum": [
+                            "interactive"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Autopilot.",
+                          "enum": [
+                            "autopilot"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Start mode (`defaultMode`); `plan` is `permissions.approval-mode = \"plan\"`."
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "cursor": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Cursor GUI application.",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "cursor-agent": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Cursor CLI, spelled with its binary's name (alias of `cursor-cli`).",
+              "properties": {
+                "http1": {
+                  "description": "HTTP/1.1 for the agent stream (`network.useHttp1ForAgent`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "sandbox": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "The agent's sandbox settings file.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "worktree-setup": {
+                  "additionalProperties": false,
+                  "description": "Commands run when Cursor makes a worktree (`.cursor/worktrees.json`). Security-critical.",
+                  "properties": {
+                    "all": {
+                      "description": "On every platform.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "unix": {
+                      "description": "On Unix.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "windows": {
+                      "description": "On Windows.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "cursor-app": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Cursor GUI application (alias of `cursor`).",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "cursor-cli": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Cursor CLI.",
+              "properties": {
+                "http1": {
+                  "description": "HTTP/1.1 for the agent stream (`network.useHttp1ForAgent`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "sandbox": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "The agent's sandbox settings file.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "worktree-setup": {
+                  "additionalProperties": false,
+                  "description": "Commands run when Cursor makes a worktree (`.cursor/worktrees.json`). Security-critical.",
+                  "properties": {
+                    "all": {
+                      "description": "On every platform.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "unix": {
+                      "description": "On Unix.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "windows": {
+                      "description": "On Windows.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "cursor-gui": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Cursor GUI application (alias of `cursor`).",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "gemini": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Gemini CLI.",
+              "properties": {
+                "model-aliases": {
+                  "additionalProperties": {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "description": "A boolean.",
+                          "type": "boolean"
+                        },
+                        {
+                          "description": "An integer.",
+                          "format": "int64",
+                          "type": "integer"
+                        },
+                        {
+                          "description": "A float.",
+                          "format": "double",
+                          "type": "number"
+                        },
+                        {
+                          "description": "A string.",
+                          "type": "string"
+                        },
+                        {
+                          "description": "An array, a leaf replaced whole across layers.",
+                          "items": {
+                            "$ref": "#/definitions/NativeValue"
+                          },
+                          "type": "array"
+                        },
+                        {
+                          "additionalProperties": {
+                            "$ref": "#/definitions/NativeValue"
+                          },
+                          "description": "A table: one more level of the native path.",
+                          "type": "object"
+                        }
+                      ],
+                      "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                    },
+                    "type": "object"
+                  },
+                  "description": "Named model configurations (`modelConfigs.customAliases.<name>`), each in Gemini's alias shape; a named-item table.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "goose": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Goose.",
+              "properties": {
+                "builtin-extensions": {
+                  "description": "Built-in extensions beyond `developer` (`--with-builtin`). Security-critical.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "recipe-paths": {
+                  "description": "Where recipes are found (`GOOSE_RECIPE_PATH`). Security-critical.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "recipe-repo": {
+                  "description": "Recipes from a GitHub repository, `owner/repo` (`GOOSE_RECIPE_GITHUB_REPO`). Security-critical.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "search-paths": {
+                  "description": "Extra `PATH` directories for extensions (`GOOSE_SEARCH_PATHS`). Security-critical.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "grok": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Grok Build.",
+              "properties": {
+                "goal": {
+                  "description": "`/goal` mode (`[goal] enabled`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "load-envrc": {
+                  "description": "Inject `.envrc` variables into bash (`[session] load_envrc`). Security-critical.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "sandbox": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "The agent's sandbox settings file.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "worktree-mode": {
+                  "additionalProperties": false,
+                  "description": "Worktrees for new and forked sessions (`[hints] new_session_worktree_mode`, `fork_worktree_mode`).",
+                  "properties": {
+                    "fork": {
+                      "anyOf": [
+                        {
+                          "description": "`agents.grok.worktree-mode.*`.",
+                          "oneOf": [
+                            {
+                              "description": "Ask each time.",
+                              "enum": [
+                                "ask"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "Always a worktree.",
+                              "enum": [
+                                "always"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "Never.",
+                              "enum": [
+                                "never"
+                              ],
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "For a forked session."
+                    },
+                    "new-session": {
+                      "anyOf": [
+                        {
+                          "description": "`agents.grok.worktree-mode.*`.",
+                          "oneOf": [
+                            {
+                              "description": "Ask each time.",
+                              "enum": [
+                                "ask"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "Always a worktree.",
+                              "enum": [
+                                "always"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "description": "Never.",
+                              "enum": [
+                                "never"
+                              ],
+                              "type": "string"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "For a new session."
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "mcode": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "MiniMax Code, spelled with its binary's name (alias of `minimax-code`).",
+              "properties": {
+                "approval-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.minimax-code.approval-mode`: MiniMax Code's own mode.",
+                      "oneOf": [
+                        {
+                          "description": "Risk-classifying approvals.",
+                          "enum": [
+                            "smart"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "MiniMax Code's own approval mode `smart` (`permissionMode: auto`; `--permission smart`); a neutral mode is `permissions.approval-mode`. Security-critical."
+                },
+                "data-contribution": {
+                  "description": "Share session data with the vendor (`dataContribution.enabled`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "model-source": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.minimax-code.model-source`.",
+                      "oneOf": [
+                        {
+                          "description": "The token plan.",
+                          "enum": [
+                            "token_plan"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "A MiniMax API key.",
+                          "enum": [
+                            "minimax_api_key"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Which MiniMax credential pays (`minimaxModelSource`)."
+                },
+                "model-variant": {
+                  "description": "Model variant (`defaultModelVariant`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "tui": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "The agent's TUI settings file.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "prompt-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.minimax-code.prompt-mode`.",
+                      "oneOf": [
+                        {
+                          "description": "The interactive set.",
+                          "enum": [
+                            "tui"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The coding set.",
+                          "enum": [
+                            "coding"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The work set.",
+                          "enum": [
+                            "work"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "System-instruction set (`--prompt-mode`, `exec` only)."
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "minimax-code": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "MiniMax Code.",
+              "properties": {
+                "approval-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.minimax-code.approval-mode`: MiniMax Code's own mode.",
+                      "oneOf": [
+                        {
+                          "description": "Risk-classifying approvals.",
+                          "enum": [
+                            "smart"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "MiniMax Code's own approval mode `smart` (`permissionMode: auto`; `--permission smart`); a neutral mode is `permissions.approval-mode`. Security-critical."
+                },
+                "data-contribution": {
+                  "description": "Share session data with the vendor (`dataContribution.enabled`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "model-source": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.minimax-code.model-source`.",
+                      "oneOf": [
+                        {
+                          "description": "The token plan.",
+                          "enum": [
+                            "token_plan"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "A MiniMax API key.",
+                          "enum": [
+                            "minimax_api_key"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Which MiniMax credential pays (`minimaxModelSource`)."
+                },
+                "model-variant": {
+                  "description": "Model variant (`defaultModelVariant`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "tui": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "The agent's TUI settings file.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "prompt-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.minimax-code.prompt-mode`.",
+                      "oneOf": [
+                        {
+                          "description": "The interactive set.",
+                          "enum": [
+                            "tui"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The coding set.",
+                          "enum": [
+                            "coding"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The work set.",
+                          "enum": [
+                            "work"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "System-instruction set (`--prompt-mode`, `exec` only)."
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "muse": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Muse.",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "opencode": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "OpenCode.",
+              "properties": {
+                "formatters": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "description": "`agents.opencode.formatters.<name>`.",
+                    "properties": {
+                      "command": {
+                        "description": "The command (argv; `$FILE` is the edited file).",
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      },
+                      "enabled": {
+                        "description": "`false` turns the formatter off.",
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      },
+                      "environment": {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "description": "Its environment.",
+                        "type": [
+                          "object",
+                          "null"
+                        ]
+                      },
+                      "extensions": {
+                        "description": "The file extensions it formats (`.rs`).",
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": [
+                          "array",
+                          "null"
+                        ]
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "description": "Formatters run after an edit, by name (`formatter.<name>`); a named-item table. Security-critical.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "formatters-enabled": {
+                  "description": "`false` turns every formatter off (`formatter: false`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "tui": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "The agent's TUI settings file.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "share": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.opencode.share`, loosest last.",
+                      "oneOf": [
+                        {
+                          "description": "No sharing.",
+                          "enum": [
+                            "disabled"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Shared on request.",
+                          "enum": [
+                            "manual"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Every session shared.",
+                          "enum": [
+                            "auto"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Session sharing as public links (`share`). Security-critical and monotonic: `disabled` < `manual` < `auto`."
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "qwen": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Qwen Code.",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "side-models": {
+                  "additionalProperties": false,
+                  "description": "Models for side tasks (`visionModel`, `compactionModel`, `imageModel`, `voiceModel`).",
+                  "properties": {
+                    "compaction": {
+                      "description": "`compactionModel`.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "fast": {
+                      "description": "Deprecated: the agent-specific spelling of `fastModel`, promoted to `agents.qwen.secondary-model`; accepted as its alias for one release (`README.md` § Shared first).",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "image": {
+                      "description": "`imageModel`.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "vision": {
+                      "description": "`visionModel`.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "voice": {
+                      "description": "`voiceModel`.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "zcode": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "ZCode.",
+              "properties": {
+                "approval-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.zcode.approval-mode`: ZCode's own mode.",
+                      "oneOf": [
+                        {
+                          "description": "Dangerous commands need per-call approval.",
+                          "enum": [
+                            "guarded"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "ZCode's own approval mode `guarded` (`--mode`); a neutral mode is `permissions.approval-mode`. Security-critical."
+                },
+                "features": {
+                  "additionalProperties": false,
+                  "description": "Turns the skill and plugin subsystems on or off.",
+                  "properties": {
+                    "plugins": {
+                      "description": "`plugins.enabled`.",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "skill": {
+                      "description": "`features.skill`.",
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "locale": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.zcode.locale`.",
+                      "oneOf": [
+                        {
+                          "description": "Follow the system.",
+                          "enum": [
+                            "auto"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "English.",
+                          "enum": [
+                            "en-US"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Chinese.",
+                          "enum": [
+                            "zh-CN"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Interface language (`ui.locale`). User layers only."
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            }
+          },
+          "type": "object"
+        },
+        "ask-user": {
+          "description": "Whether the agent may stop to ask the user a question.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "auto-memory": {
           "description": "Whether the agent keeps its own memory between sessions.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "checkpointing": {
+          "description": "The agent's own file checkpoints behind its undo or rewind command (`specs/Shared-Agent-Configuration/Session-Settings.md` § Session behaviour).",
           "type": [
             "boolean",
             "null"
@@ -86,7 +3251,7 @@
             "description": "`agent-config.commands.<name>`: a user-defined slash command.\n\nA table that sets only `enabled` toggles the definition a lower layer made; any other table is a complete definition that replaces a lower layer's.",
             "properties": {
               "agents": {
-                "description": "Deliver only to these agents (`--agent` spellings). Absent: every agent.",
+                "description": "Deliver only to these agents (configuration names: `cursor` is the Cursor GUI, `cursor-cli` the CLI). Absent: every agent.",
                 "items": {
                   "type": "string"
                 },
@@ -194,6 +3359,28 @@
           ],
           "description": "Whether the agent adds itself to the commits it makes."
         },
+        "compaction": {
+          "additionalProperties": false,
+          "description": "Automatic compaction of the conversation.",
+          "properties": {
+            "auto": {
+              "description": "Automatic compaction on or off.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "threshold": {
+              "description": "The share of the context window (above 0, at most 1) at which the agent compacts.",
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "context": {
           "additionalProperties": false,
           "description": "Files the agent must not read or index, and whether it honours `.gitignore`.",
@@ -208,6 +3395,13 @@
                 "null"
               ]
             },
+            "read-other-agents": {
+              "description": "Whether the agent reads other agents' instruction, rule and skill files (`.claude/`, `~/.codex/`).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "respect-gitignore": {
               "description": "Whether the agent skips git-ignored files when searching.",
               "type": [
@@ -217,6 +3411,32 @@
             }
           },
           "type": "object"
+        },
+        "context-window": {
+          "description": "The context size (tokens) the agent assumes for a model it does not know.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dangerous-command-guard": {
+          "description": "Extra confirmation before destructive shell commands. Security-critical and monotonic: `false` from a repository or workspace layer needs consent.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "disabled-tools": {
+          "description": "Neutral tool names removed from the agent: never offered to the model.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "effort": {
           "anyOf": [
@@ -272,6 +3492,13 @@
           },
           "description": "Variables set in the agent process's environment. Security-critical.",
           "type": "object"
+        },
+        "headless-timeout": {
+          "description": "Wall-clock limit of a non-interactive run: a whole number followed by `s`, `m` or `h` (`\"30m\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "hooks": {
           "description": "Lifecycle hooks (`specs/Shared-Agent-Configuration/Hooks.md`), concatenated across layers. Security-critical.",
@@ -510,6 +3737,94 @@
           },
           "type": "object"
         },
+        "lsp": {
+          "additionalProperties": false,
+          "description": "Language servers (`specs/Shared-Agent-Configuration/LSP.md`).",
+          "properties": {
+            "enabled": {
+              "description": "Language-server support on or off (`false` turns off the agent's own built-in servers too).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "servers": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "description": "`agent-config.lsp.servers.<name>`: a language server.",
+                "properties": {
+                  "agents": {
+                    "description": "Deliver only to these agents. Absent: every agent.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "command": {
+                    "description": "The command (argv). Required in a definition.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "`false` removes a server a lower layer declared. Default `true`.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "env": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Its environment.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "languages": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "The files it serves: file extension (`.rs`) to language id (`rust`). Required in a definition.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "required": {
+                    "description": "Fail the launch when the server cannot be delivered. Default `false`.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "description": "Language servers, by name. A server is a command the agent runs, so a definition from a repository or workspace layer needs consent.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "max-turns": {
+          "description": "Model steps the agent takes for one user message before it stops.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "mcp-servers": {
           "additionalProperties": {
             "additionalProperties": false,
@@ -657,6 +3972,69 @@
           },
           "type": "object"
         },
+        "output-style": {
+          "description": "The agent's response style by name: `default`, `explanatory`, `learning`, or one of `output-styles`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output-styles": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.output-styles.<name>`: a custom output style.",
+            "properties": {
+              "agents": {
+                "description": "Deliver only to these agents. Absent: every agent.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "description": {
+                "description": "One line naming the style. Required in a definition.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "description": "`false` removes a style a lower layer declared. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "keep-coding-instructions": {
+                "description": "Whether the agent keeps its coding instructions under the style.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "description": "The style's instructions. Exactly one of `prompt` and `prompt-file`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt-file": {
+                "description": "The style's instructions, from a file reference.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "Custom output styles, by name.",
+          "type": "object"
+        },
         "permissions": {
           "additionalProperties": false,
           "description": "Permission rules and approval mode (`specs/Shared-Agent-Configuration/Permissions.md`). Security-critical and monotonic.",
@@ -748,6 +4126,13 @@
             }
           },
           "type": "object"
+        },
+        "prompt-history": {
+          "description": "Whether the agent keeps the user's prompt history between sessions.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "rules": {
           "additionalProperties": {
@@ -856,6 +4241,38 @@
           "description": "Scoped instruction rules, by name.",
           "type": "object"
         },
+        "session-retention-days": {
+          "description": "Days the agent keeps its own saved sessions (at least 1).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session-titles": {
+          "description": "Whether the agent titles sessions with a model call.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "shell": {
+          "description": "The shell the agent's shell tool runs. Security-critical.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shell-timeout-secs": {
+          "description": "Default timeout of one shell tool call, in seconds.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "skills": {
           "additionalProperties": {
             "additionalProperties": false,
@@ -887,6 +4304,13 @@
           },
           "description": "Skills, by name (a directory holding `SKILL.md`).",
           "type": "object"
+        },
+        "subagent-delegation": {
+          "description": "Whether the agent may spawn subagents.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "subagents": {
           "additionalProperties": {
@@ -1062,12 +4486,114 @@
             "null"
           ]
         },
+        "tool-environment": {
+          "additionalProperties": false,
+          "description": "The environment of the agent's tool subprocesses. Security-critical.",
+          "properties": {
+            "exclude": {
+              "description": "Variable-name globs removed from what they inherit.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "inherit": {
+              "anyOf": [
+                {
+                  "description": "What the agent's tool subprocesses inherit of its environment.",
+                  "oneOf": [
+                    {
+                      "description": "Every variable.",
+                      "enum": [
+                        "all"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "A core set (`HOME`, `PATH`, `USER`, …).",
+                      "enum": [
+                        "core"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Nothing.",
+                      "enum": [
+                        "none"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the tool subprocesses inherit."
+            }
+          },
+          "type": "object"
+        },
         "ui": {
           "additionalProperties": false,
           "description": "The agent's terminal presentation. Read from the user's own layers only.",
           "properties": {
+            "editor": {
+              "description": "The external editor (argv) the agent opens for a long prompt or a diff.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "notifications": {
               "description": "Whether the agent rings the terminal or posts desktop notifications.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "screen": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.screen`.",
+                  "oneOf": [
+                    {
+                      "description": "In the terminal's scrollback.",
+                      "enum": [
+                        "inline"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "On the alternate screen.",
+                      "enum": [
+                        "fullscreen"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether the agent draws on the alternate screen."
+            },
+            "show-costs": {
+              "description": "Show the session's cost.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "show-thinking": {
+              "description": "Show the model's reasoning or its summaries in the transcript.",
               "type": [
                 "boolean",
                 "null"
@@ -1116,9 +4642,71 @@
                 }
               ],
               "description": "The colour theme, mapped to the agent's nearest theme."
+            },
+            "tips": {
+              "description": "Tips and hints while the agent works.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "transcript-detail": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.transcript-detail`.",
+                  "oneOf": [
+                    {
+                      "description": "The least.",
+                      "enum": [
+                        "low"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The agent's middle level.",
+                      "enum": [
+                        "medium"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Everything.",
+                      "enum": [
+                        "high"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How much of each tool call the transcript shows."
+            },
+            "vim-mode": {
+              "description": "Vim editing in the agent's prompt.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "type": "object"
+        },
+        "web-fetch": {
+          "description": "The agent's web fetch tool.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "web-search": {
+          "description": "The agent's web search tool.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -2794,7 +6382,7 @@
               "description": "The Manager's watches, armed in the operator's conversation fork.",
               "items": {
                 "additionalProperties": false,
-                "description": "One watch: a command the operator's fork runs under its stream-watching tool (`ah agent monitor …`, or any command that prints one event a line).",
+                "description": "One watch: a command the operator's fork runs under its stream-watching tool (`ah agent notifications …`, or any command that prints one event a line).",
                 "properties": {
                   "command": {
                     "default": "",

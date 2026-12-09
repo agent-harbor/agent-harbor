@@ -515,6 +515,16 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.approved_by)
                 );
             }
+            SessionEvent::BudgetConstraintExpired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] BUDGET_CONSTRAINT_EXPIRED ({} {} {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    String::from_utf8_lossy(&e.unit)
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -780,6 +790,16 @@ impl AgentStatusArgs {
                     format_timestamp(e.ts),
                     String::from_utf8_lossy(&e.command.id),
                     String::from_utf8_lossy(&e.command.reason)
+                );
+            }
+            // A supervision record (Agent Session Supervision §10.1); its
+            // timestamp is in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::SessionSupervision(e) => {
+                println!(
+                    "[{}] SUPERVISION {} {}",
+                    format_timestamp(e.timestamp),
+                    String::from_utf8_lossy(&e.phase),
+                    String::from_utf8_lossy(&e.subject)
                 );
             }
             SessionEvent::CommandReturned(e) => {

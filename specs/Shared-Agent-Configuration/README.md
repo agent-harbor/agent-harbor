@@ -215,6 +215,26 @@ the agent's own vocabulary through the [native pass-through](Agent-Specific.md#t
 Named items (`commands.<name>`, …) are restricted to agents by their `agents`
 field instead.
 
+**Agent names.** `<agent>` here, in `model-tiers.<tier>.<agent>` and in every
+`agents` list is the agent's configuration name, which follows the `-cli`
+rule of [Agent-Specific.md § Agent names](Agent-Specific.md#agent-names): the
+bare product name is the GUI application, `<name>-cli` the command-line
+agent, `<name>-gui` and `<name>-app` alias the GUI, and the vendor's binary
+name aliases the agent it launches. The names are `claude` (alias
+`claude-code`), `codex`, `gemini`, `qwen`, `copilot`, `cursor-cli` (alias
+`cursor-agent`), `opencode`, `amp`, `goose`, `grok`, `antigravity-cli` (alias
+`agy`), `muse`, `zcode`, `minimax-code` (alias `mcode`), and the GUI
+applications `cursor` (aliases `cursor-gui`, `cursor-app`) and `antigravity`
+(aliases `antigravity-gui`, `antigravity-app`). They differ from the
+launcher's on purpose: `ah <agent>` keeps the vendor binary's name, so
+`ah cursor` runs the Cursor CLI and `ah agy` the Antigravity CLI, while in
+configuration `cursor` is the Cursor GUI and `antigravity` the Antigravity
+GUI; the Cursor CLI is `cursor-cli` or `cursor-agent`, the Antigravity CLI
+`antigravity-cli` or `agy`. A name is matched exactly; an alias is read as
+its agent's name, which the schema, the launch report and `--explain` show;
+two spellings of one agent in one layer fail the layer. (SAC-M12, approval:
+pending.)
+
 For each agent and concept, the delivered value is chosen in two steps:
 
 1. **Layers per key.** Each of the shared key, the per-agent key and the
@@ -225,12 +245,33 @@ For each agent and concept, the delivered value is chosen in two steps:
    `agents.codex.web-search = false` beats a repository's `web-search = true`
    for Codex, and the repository value still reaches every other agent.
 
-The launch report names the form that supplied each delivered value, and
-`ah config <key> --explain` lists a shadowed shared value as shadowed for that
-agent. Security-critical keys keep their own rules in each form: a monotonic
-key is monotonic within each form, and the more specific form's value still
-needs consent when a repository or workspace layer sets it. This precedence is
-the manager's default, which the operator may revisit.
+The keys with a per-agent form are the section's keys that resolve per key:
+`permissions`, `effort`, `env`, `context`, the behaviour switches, `ui`, and
+the keys SAC-M11 promoted (`lsp` with `enabled` only). The named items
+(`commands`, `rules`, `skills`, `mcp-servers`, `subagents`, `output-styles`,
+`lsp.servers`), `hooks` and `instructions` are restricted to agents by their
+`agents` field (a rule with `apply = "always"` is per-agent instructions),
+and `model-tiers` is keyed by agent already.
+
+Specificity replaces a key that resolves to one value. A list the layers
+merge as a union (`permissions.allow`, `.ask`, `.deny`, `context.ignore`,
+`additional-directories` and the four `agent-sandbox` lists) gains the
+per-agent entries for that agent instead, so a narrowing set for every agent
+(a `deny` rule, a denied path) cannot be lifted for one agent by a more
+specific form; `env` is specific per variable. `permissions.strict` and
+`agent-sandbox.strict` turned off by a repository or workspace layer's
+per-agent form stay on when the shared form has them on, as within one form.
+
+The launch report names the form that supplied each delivered value (a
+per-agent value's line is keyed by the per-agent key, its layer column reads
+`agents.<agent> (<layer>)` and names the shared value it shadowed; a native
+leaf's reads `native (<layer>)`), and `ah config <key> --explain` lists a
+shadowed shared value as shadowed for that agent, naming the per-agent key and
+its layer. Security-critical keys keep their own rules in each form: a
+monotonic key is monotonic within each form, compared with the strictest
+value when no lower layer set that form, and the more specific form's value
+still needs consent when a repository or workspace layer sets it. This
+precedence is the manager's default, which the operator may revisit.
 
 ### One translator: configuration becomes an implicit Extension
 
@@ -575,6 +616,28 @@ SAC-M4 (subagents and the neutral tool vocabulary) is implemented:
   records' `subagent` feature (a command run in its subagent), in
   `SUBAGENT_RECORDS` beside `COMMAND_RECORDS`.
 
+SAC-M6 (permission rules and the approval mode) is implemented, awaiting
+approval:
+
+- `crates/ah-agents/src/agent_config/permissions.rs`: the permissions
+  emitter. It translates each `allow`, `ask` and `deny` rule into the form the
+  facet records (Claude Code's process `--settings`, a Codex `.rules` file in
+  the workspace, a Gemini CLI policy file named by `--policy`, OpenCode's
+  `permission` object, Grok Build's `--deny`), never wider, marks a `deny` or
+  `ask` that is enforced less than asked as a weakening (refused under
+  `strict`), renders a supported `approval-mode` as the agent's own mode, and
+  states the launcher's existing posture (`launcher_approval`, carried by
+  `LaunchFacts::launcher_approval`, and `unattended_flag`). In an ACP stdio
+  launch a form carried by a flag the agent's ACP command does not take is
+  refused, as SAC-M7 refuses its session flags. The adapter receives what it merges into its own
+  arguments and settings as `AgentLaunchConfig::agent_config_permissions`
+  (`NativePermissions`); with no `approval-mode` it changes no launch flag;
+- `tools.rs` gains `path_rule_key` (the key a path rule uses: Claude Code's
+  `Edit(<glob>)` also governs `Write`);
+- the configuration facet's `permissions.*` records, their
+  `PermissionRules` native form (`PermissionRuleFile`) and rule features, in
+  `PERMISSION_RECORDS` beside `SUBAGENT_RECORDS`.
+
 SAC-M10 (the configuration facet, SAC-AREQ5) is implemented, awaiting
 approval: `crates/ah-scenario-format/src/agent_question/config_facet.rs` and
 `config_facet_records.rs` beside it hold an entry for every launcher agent and
@@ -614,15 +677,63 @@ values only from the configuration facet's `instructions`,
 system-prompt and first-turn text, which the launch hands to the agent
 (`crates/ah-cli/src/agent_config_launch.rs`).
 
-☐ The rest extends:
+SAC-M5 (hooks and the `ah agent-hook run` shim) is implemented, awaiting
+review and approval. Hooks are
+registered for the agents whose `hooks` facet record delivers: Claude Code,
+Codex CLI, Gemini CLI, Grok Build, Muse Code and OpenCode (measured), and
+Qwen Code, Copilot CLI, Cursor CLI and Goose (documented); Amp, Antigravity
+CLI and MiniMax Code are `unverified`, and ZCode has no session-private
+location ([Hooks.md § Native registration](Hooks.md#native-registration)).
+The implementation:
 
-- the translator, with one module per concept (SAC-M5 and SAC-M6);
-- the configuration facet's entries for the keys SAC-M11 and SAC-M12 add;
-- per-agent forms, agent-specific keys and the native pass-through: the
-  per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
-  specificity resolution in `agent_config::resolve`, and the native merge and
-  launcher-owned paths in `crates/ah-agents/src/agent_config/native.rs` and
-  each launcher.
+- `crates/ah-agents/src/agent_config/hooks/`: the hooks emitter (`mod.rs`),
+  the session hook snapshot and its digest (`session.rs`), the per-agent
+  native-to-neutral translation (`native.rs`, which reads tool names from
+  `tools.rs`), the native registrations (`registration.rs`) and the shim as a
+  library (`shim.rs`); the Claude Code, Codex CLI and Muse Code adapters merge
+  a launch form after their own hooks (`AgentLaunchConfig::agent_config_hooks`);
+- the configuration facet's `hooks` records (in `config_facet_records.rs`)
+  and their `Hooks` native form (`HookRegistration`, `HookDialect`);
+- `crates/ah-cli/src/agent_hook.rs`: `ah agent-hook run`, dispatched on the
+  argv fast path (`crates/ah-cli/src/hook_fast_path.rs`).
+
+SAC-M11 (the keys promoted from the agent-specific survey) is implemented,
+awaiting approval: their schema, validation and monotonic or consent-gated
+merge in `crates/ah-config-types/src/agent_config/` (six new
+`SecurityCriticalKey` entries); their facet records and the Promoted form in
+`crates/ah-scenario-format/src/agent_question/config_facet/promoted.rs`; and
+one emitter module per concept in `crates/ah-agents/src/agent_config/`
+(`session_behaviour.rs`, `tools_and_shell.rs`, `ui_promoted.rs`,
+`agent_sandbox.rs`, `lsp.rs`, sharing `promoted_forms.rs`), which plan into the
+session settings' outputs so each document and flag is delivered once. The
+Grok, Muse, Codex, Antigravity CLI and Claude Code adapters apply the
+launch-mode rule (no value set by the launch mode) and yield their own
+sandbox flag to `agent-sandbox`
+([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
+
+SAC-M12 (per-agent forms, agent-specific keys, the native pass-through) is
+implemented, awaiting approval:
+
+- `crates/ah-config-types/src/agent_config/`: one table per agent in
+  `schema.rs` (`AgentsTable`, each agent's struct refusing unknown keys, its
+  per-agent forms declared once by `agent_table!`), the tables read as data
+  with the agent-specific keys' classes, the deprecated aliases and the
+  reserved names in `agents.rs`, the launcher-owned native paths in
+  `launcher_owned.rs`, the per-agent forms resolved by the section's own
+  resolver under the per-agent prefix and the specificity view
+  `AgentConfigResolution::for_agent` in `resolve.rs`, and two
+  `SecurityCriticalKey` entries (`AgentConfigNative`,
+  `AgentConfigAgentSpecific`);
+- `crates/ah-scenario-format/src/agent_question/config_facet/agent_specific.rs`:
+  the facet records of the agent-specific keys, `native` and
+  `native-files.<id>`;
+- `crates/ah-agents/src/agent_config/agent_specific.rs` and `native.rs`: the
+  emitters, planning into the session settings' outputs (a native leaf last,
+  shadowing a shared value it overlaps), and `strip_launcher_owned` and
+  `strip_launcher_owned_overrides`, which the Claude Code and Codex adapters
+  apply to the session's settings and `-c` arguments;
+  `plan_for_launch` plans every emitter against the agent's view and names
+  each line's form.
 
 ## Key Integration Tests
 
@@ -656,6 +767,14 @@ SAC-M4: `sac_m4_tool_mapping_round_trip`,
 `shipped_model_tiers_are_the_lowest_layer`
 (`crates/config-core/tests/builtin_model_tiers.rs`).
 
+SAC-M6: `sac_m6_unattended_launch_unchanged_without_config` and
+`sac_m6_deny_rule_translated_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m6.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/permissions/`);
+`sac_m6_strict_weakening_fails_launch` and
+`sac_m6_rules_and_mode_reach_the_launched_agent`
+(`crates/ah-cli/tests/agent_config_sac_m6.rs`).
+
 SAC-M7: `sac_m7_effort_mapping_per_agent`,
 `sac_m7_env_refuses_launcher_owned_names`,
 `sac_m7_commit_attribution_none_for_claude` and
@@ -666,6 +785,16 @@ launch-level `sac_m7_commit_attribution_none_for_claude`,
 `sac_m7_gemini_session_settings_file_lives_with_the_session` and
 `sac_m7_launch_refuses_a_launcher_owned_variable`
 (`crates/ah-cli/tests/agent_config_sac_m7.rs`).
+
+SAC-M5: `sac_m5_hook_registration_golden_per_agent`,
+`sac_m5_host_home_never_receives_a_hook_file` and
+`sac_m5_ah_hooks_still_run_first`
+(`crates/ah-agents/tests/agent_config_sac_m5.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/hooks/`);
+`sac_m5_pre_tool_use_deny_blocks_per_agent`,
+`sac_m5_documented_payload_deny_per_agent` and
+`sac_m5_repo_hook_requires_consent`
+(`crates/ah-cli/tests/agent_config_sac_m5.rs`).
 
 SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
 `sac_m10_facet_entry_for_every_agent_and_concept`,
@@ -680,6 +809,27 @@ SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
 `sac_m3_instructions_fall_back_to_the_first_turn` and
 `sac_m3_agents_md_report_agrees_with_the_facet`.
 
+SAC-M8 (`crates/ah-cli/tests/agent_config_sac_m8.rs`, run by
+`just test-agent-config-e2e` against the agents installed on the host that
+have a test credential in the development-credentials set
+`agent-harbor-sac-e2e`, each launched through `ah <agent>` in a private home
+and under its own session bus, never with the operator's own logins or
+keyring, with its model requests read from the transparent request capture):
+`sac_m8_command_expands_in_real_agent` and
+`sac_m8_launch_report_matches_effect`.
+
+SAC-M12: `sac_m12_agent_specific_key_validated` and
+`sac_m12_repo_native_needs_consent`
+(`crates/ah-config-types/tests/agent_config_sac_m12.rs`);
+`sac_m12_per_agent_beats_shared_from_higher_layer`,
+`sac_m12_native_leaf_for_shared_concept_this_agent_only`,
+`sac_m12_native_launcher_owned_refused` and
+`sac_m12_never_writes_user_config`
+(`crates/ah-agents/tests/agent_config_sac_m12.rs`);
+`sac_m12_explain_shows_shadowed_shared_value`,
+`sac_m12_deprecated_alias_after_promotion` and
+`sac_m12_agent_specific_value_in_effect`
+(`crates/ah-cli/tests/agent_config_sac_m12.rs`).
+
 The later milestones name theirs, including SAC-M11
-(promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
-native pass-through).
+(promoted shared concepts).

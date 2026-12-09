@@ -1,6 +1,7 @@
 # Local Sandboxing on macOS
 
-<!-- cspell:ignore MACSB RMODE -->
+<!-- cspell:ignore MACSB RMODE TIOCGETA TIOCSETA TIOCSETAW TIOCSETAF TIOCDRAIN TIOCGETD TIOCGPGRP TIOCSPGRP FIONREAD TIOCEXCL -->
+<!-- cspell:words runquota runquotad RUNQUOTA -->
 
 ## Implementation Status
 
@@ -13,6 +14,7 @@
 - Capture listener and model egress under the network-denied default (MACSB-AREQ2): `✓` for `ah <agent>` ([`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `loopback_allow_rules`, [`crates/ah-cli/src/agent/model_egress.rs`](../../crates/ah-cli/src/agent/model_egress.rs)); `ah sandbox` keeps the plain `(deny network*)`
 - `~/Library/Logs` read-write (MACSB-AREQ3): `✓` for `ah <agent>` and `ah sandbox` approach 2 (`configure_macos_launcher` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); ☐ for the chroot approach, whose view does not hold the host's logs ([issue](../../issues/2026-11-18-the-chroot-approach-of-ah-sandbox-on-macos-does-not-reach-the-hosts-library-logs.org)); closed by [MACSB-AREQ4](#macsb-areq4-the-chroot-approach-chroots-into-the-whole-filesystem-agentharborfs-fskit-overlay-root-statusapproved) when that is implemented
 - Chroot into the whole-filesystem AgentHarborFS (FSKit) overlay root (MACSB-AREQ4): ☐ not implemented; approach 1 still chroots into a small staging root; blocked on Background Process Packaging BPP-M4 delivering the signed app with its FSKit extension (2026-11-23)
+- The workload's own terminal modes (MACSB-AREQ5, proposed; implemented ahead of approval as the fix for the [issue](../../issues/2026-12-07-a-recorded-claude-codes-terminal-turns-canonical-with-echo-mid-session-so-mouse-reports-show-as-text-and-keys-never-reach-it.org)): `✓` for `ah <agent>` and `ah sandbox` approach 2 (`allow_inherited_terminal` in [`crates/ah-macos-launcher/src/lib.rs`](../../crates/ah-macos-launcher/src/lib.rs), called by `configure_macos_launcher`); ☐ for approach 1's root daemon launch
 - Agent Harbor's own state hidden (§5.2): `✓` for `ah <agent>` and both approaches of `ah sandbox` (read and write denied, ancestors pinned against renaming: [`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `rename_pins_for_hidden_subpaths`; the `ah <agent>` set is `agent_harbor_hidden_state_paths` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs)); the notification channel's hook, proxy-note and monitor endpoints are bound for `ah <agent>` only
 
 ---
@@ -348,6 +350,62 @@ reads and appends to the host's `~/Library/Logs/agent-harbor.log`, a nested
 of §5.2 stay hidden, and no `/tmp/ah-sandbox-chroot/sandbox-<pid>/` staging
 root is created.
 
+### MACSB-AREQ5: The workload sets the modes of the terminal it inherits, and of no other `[status:proposed]`
+
+A sandboxed workload can read and set the modes of the terminal it inherits
+from its launcher (raw mode, echo), drain its output, read its window size,
+line discipline and pending input, and read and set its foreground process
+group (job control in an interactive shell). The
+profile allows those ioctls, and only those, on that terminal by exact path,
+so every other terminal stays refused:
+
+- the device behind each standard stream of the launcher that is a terminal
+  (`/dev/ttys005`), and
+- `/dev/tty`, when the launcher has a controlling terminal. Seatbelt checks an
+  ioctl against the path its descriptor was opened by, so a program that opens
+  `/dev/tty` itself needs that name too; `/dev/tty` only ever reaches the
+  opener's own controlling terminal.
+
+Each is one rule, `(allow file-ioctl (require-all (literal "<path>")
+(require-any (ioctl-command …) …)))`, over the commands `TIOCGETA`,
+`TIOCSETA`, `TIOCSETAW`, `TIOCSETAF`, `TIOCDRAIN`, `TIOCGWINSZ`, `TIOCGETD`,
+`TIOCGPGRP`, `TIOCSPGRP` and `FIONREAD` (`TERMINAL_IOCTL_COMMANDS` in
+[`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs)).
+Every other ioctl on the terminal stays refused, `TIOCSTI` above all: it
+pushes input into the terminal, and when that terminal is the user's own
+(`ah sandbox` run in a shell, `ah <agent> --no-record`), the next reader is
+the user's shell, outside the sandbox. `TIOCEXCL`, `TIOCFLUSH`,
+`TIOCSWINSZ` and `TIOCSCTTY` stay refused too. Some of what is allowed can
+still disturb a terminal that is the user's own, and that is accepted:
+`TIOCSETAF` discards pending input, modes the workload sets outlast it (echo
+off, for one), and `TIOCSPGRP` can move the foreground to another process
+group of the launcher's session, which the user's shell takes back when it
+next runs a job.
+
+Rationale: the profile's `(deny default)` covers `file-ioctl`, and every
+terminal mode change is an ioctl (`tcsetattr(3)` is `TIOCSETA`). Without the
+rule, `ah claude --sandbox-profile local` ran Claude Code on a terminal that
+kept canonical mode with echo. The kernel echoed every mouse report as
+`^[[<35;…M` text, and typed keys reached Claude Code only after Enter, if at
+all ([issue](../../issues/2026-12-07-a-recorded-claude-codes-terminal-turns-canonical-with-echo-mid-session-so-mouse-reports-show-as-text-and-keys-never-reach-it.org)).
+The workload could already write anything to this terminal; none of the
+listed commands puts input in front of an unsandboxed reader of it.
+
+Scope: the profile `configure_macos_launcher` builds, used by `ah <agent>` and
+by `ah sandbox`'s Seatbelt approach 2, and the `ah-macos-launcher` binary's
+`--allow-inherited-terminal`. The root daemon's launch for approach 1 builds
+its own profile from the request's fields and does not carry this rule.
+
+Test: `crates/ah-macos-launcher/tests/terminal_modes.rs` runs `stty raw -echo`
+under the real profile on a pseudo-terminal the test opens. It is refused
+without the rule and succeeds with it, through the device name and through
+`/dev/tty`. A second terminal the workload can open stays refused, and on the
+allowed one so do `TIOCEXCL` (which a blanket `file-ioctl` allowance would
+let through) and `TIOCSTI`; the same probe run unsandboxed gets both through.
+On macOS 26.5 Seatbelt refuses `TIOCSTI` to a sandboxed process even under a
+blanket allowance (measured), so the list is what keeps it refused only where
+that does not hold.
+
 ---
 
 ## 1) Scope & goals (macOS‑specific)
@@ -432,6 +490,8 @@ The supervisor maintains a cohort/session registry to classify processes (inside
 ### 4.3 Seatbelt profile (defense‑in‑depth)
 
 The Seatbelt (SBPL) profile restricts `process‑info*` and task access operations as an additional layer. This provides coarse‑grained restriction even before ES or the interpose library act.
+
+The profile denies by default, `file-ioctl` included; the terminal-mode ioctls on the workload's own terminal are the only ioctls it allows (MACSB-AREQ5).
 
 ---
 
@@ -641,6 +701,37 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
   - Optional I/O throttling via controlled access to heavy I/O paths (AgentHarborFS policy) and back‑pressure in the supervisor.
 
 - Expose live metrics to the supervisor for observability.
+
+- **Host endpoints carried into a sandbox** `[status:approved]` (approved
+  2026-12-06 by the operator; proposed 2026-12-01, restated 2026-12-04 as a
+  generic mechanism).
+  For each host integration of the launch
+  ([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)),
+  every Seatbelt profile admits a connect to **exactly that socket**, by its
+  path as given and as resolved. It is carried read-only by its own path,
+  with its ancestors pinned, as the task-manager sockets are (§5.2). The
+  profile also allows `file-read-metadata` on the socket's directory, because
+  a client may check that directory's owner and mode before it connects.
+  - **Where it appears.** At its host path: macOS has no mount namespace to
+    place it elsewhere, so `directory` and `socket-name` do not apply, and
+    `{socket}` and `{directory}` are the host path and its directory.
+  - **The client's environment.** The launcher sets the integration's `env`.
+    There is no user namespace, so `{uid}` and `{gid}` are the caller's real
+    ids, and the directory's real owner and group are what a client sees.
+  - **What it does not do.** There is no `cpu.max` to split, so
+    `delegate-cgroup` is refused on macOS and reported. A service that sizes
+    work does it by its own client-side means, not through the sandbox.
+  - **The `runquota` preset on macOS** sets only `RUNQUOTA_SOCKET`, and
+    `RUNQUOTA_CLASS` from its `class` key: macOS serves no class sockets yet,
+    so a sandbox job's class (`ci`) is claimed by name over the shared socket.
+    An agent session's sandbox gets no class.
+  - **Tests**, on macOS arm64:
+    `t_ah_sandbox_integration_socket_is_carried_and_templated_macos` against a
+    test-owned socket server, with the negative control
+    `t_ah_sandbox_without_integrations_admits_no_host_socket_macos` (a connect
+    to the same server's socket is denied); and, for the preset,
+    `t_ah_sandbox_runquota_preset_ci_step_holds_host_lease` against a
+    test-owned `runquotad`.
 
 ---
 

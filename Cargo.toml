@@ -212,6 +212,8 @@ members = [
   # cache directives, prefix fingerprints, cache-hit classification and the
   # versioned price table. Leaf library shared by the proxy, recorder and server.
   "crates/ah-llm-cost",
+  # One-shot LLM calls through the user's own agent CLI (specs/One-Shot-LLM-Calls.md).
+  "crates/ah-llm-oneshot",
   "crates/ah-llm-traffic",
   "crates/ah-llm-usage",
   "crates/ah-local-db",
@@ -448,6 +450,9 @@ members = [
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
   "crates/ah-workspace-template",
+  # SAC-M14 / AHLIB-AREQ1: the world-data loader (schema-versioned data files
+  # in ah-lib read through its overlay chain) and the provider model catalog.
+  "crates/ah-world-data",
   "crates/amp-poc-backend",
   "crates/browser-credentials-migration",
   # Testing tools
@@ -536,7 +541,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.18"
+version = "0.6.19"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -674,6 +679,7 @@ ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-link-surface = { path = "./crates/ah-link-surface" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
+ah-llm-oneshot = { path = "./crates/ah-llm-oneshot" }
 ah-llm-traffic = { path = "./crates/ah-llm-traffic" }
 ah-llm-usage = { path = "./crates/ah-llm-usage" }
 ah-local-db = { path = "./crates/ah-local-db" }
@@ -783,6 +789,7 @@ ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
 ah-workspace-template = { path = "./crates/ah-workspace-template" }
+ah-world-data = { path = "./crates/ah-world-data" }
 ahash = "0.8.12"
 amp-poc-backend = { path = "./crates/amp-poc-backend" }
 # The shared harness for the live-recorder anti-halting tests (the real

@@ -595,6 +595,22 @@ pub enum AgentProcessOwnership {
     External,
 }
 
+/// A runner a restarted daemon adopted (Agent Session Supervision §4 step 3:
+/// the recording aggregator validated it against the obligation and its
+/// manifest, `RecordingAggregator::admit_runner`), handed to the controller
+/// so that it owns the execution again ([`TaskController::adopt_runner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedRunner {
+    /// The runner's PID, the obligation's published `process_id`.
+    pub pid: u32,
+    /// The runner's start time, its published birth identity.
+    pub start_ticks: u64,
+    /// The execution epoch the runner was launched under and adopted in.
+    pub execution_epoch: u64,
+    /// The runner's manifest, at the path the obligation records.
+    pub manifest_path: PathBuf,
+}
+
 /// A workspace hand-over ([`TaskController::transfer_workspace`]) the
 /// controller refused because it would put two sessions in one workspace or
 /// leak one: the predecessor already handed its workspace to another
@@ -679,6 +695,20 @@ pub trait TaskController: Send + Sync {
     /// shutdown_). Controllers that own no processes run none.
     async fn running_session_count(&self) -> usize {
         0
+    }
+
+    /// Own `runner`, the surviving runner of `session_id` that this daemon
+    /// adopted after a restart, as the controller owns a runner it launched:
+    /// stop and cancel retire it and join its retirement, pause and resume
+    /// require its control link, and its end settles the session (Agent
+    /// Session Supervision M4, rehydration). Returns whether the controller
+    /// took ownership; controllers that own no processes take none.
+    async fn adopt_runner(
+        &self,
+        _session_id: &str,
+        _runner: AdoptedRunner,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     /// Reserve the complete dormant-resume recipe before it can allocate a
@@ -870,6 +900,45 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Hand a delivered message to the session's recorder to type at the
+    /// agent's prompt boundary, and wait for its answer
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery). The default has no
+    /// such recorder: the caller falls back to the raw terminal write.
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        _org_id: &str,
+        _operation_id: &str,
+        _message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        Err(crate::boundary_prompts::BoundaryUnavailable::NoRecorder(
+            session_id.to_string(),
+        ))
+    }
+
+    /// The recorder adopted through the daemon's aggregator, writing to it on
+    /// `sender`, offered to type delivered prompts at the agent's boundary
+    /// (`SessionEventSeqPayload::boundary_prompts_offer`). The default
+    /// delivers no prompts, so it ignores the offer.
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        _session_id: &str,
+        _sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+    }
+
+    /// That recorder answered for a prompt it was handed
+    /// (`TaskManagerMessage::PromptDeliveryAck`).
+    async fn recorder_prompt_answer(
+        &self,
+        _session_id: &str,
+        _ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+    }
+
     /// Ask the runner of `session_id` to prepare an agent upgrade
     /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
     /// connection. The default errors: a controller with no recorder
@@ -1050,6 +1119,10 @@ impl TaskController for TaskExecutor {
         self.running_session_count().await
     }
 
+    async fn adopt_runner(&self, session_id: &str, runner: AdoptedRunner) -> anyhow::Result<bool> {
+        TaskExecutor::adopt_runner(self, session_id, runner).await
+    }
+
     async fn reserve_resumed_task(
         &self,
         session_id: &str,
@@ -1143,6 +1216,36 @@ impl TaskController for TaskExecutor {
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.inject_bytes(session_id, bytes).await
+    }
+
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        TaskExecutor::deliver_prompt_at_boundary(self, session_id, org_id, operation_id, message)
+            .await
+    }
+
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        session_id: &str,
+        sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        TaskExecutor::recorder_offers_boundary_prompts(self, session_id, sender);
+    }
+
+    async fn recorder_prompt_answer(
+        &self,
+        session_id: &str,
+        ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+        TaskExecutor::recorder_prompt_answer(self, session_id, ack);
     }
 
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -4900,6 +5003,10 @@ struct BuildOptions {
     /// services of their own where a user manager answers
     /// (`TaskExecutor::with_runner_units`): the per-user daemon's server only.
     runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, handed to the
+    /// supervised runners its executor launches
+    /// (`TaskExecutor::with_daemon_task_manager_socket`).
+    daemon_task_manager_socket: Option<std::path::PathBuf>,
 }
 
 impl BuildOptions {
@@ -4914,6 +5021,7 @@ impl BuildOptions {
             per_host_database_path: None,
             runner_supervision: Default::default(),
             runner_units: false,
+            daemon_task_manager_socket: None,
         }
     }
 
@@ -4982,8 +5090,10 @@ impl DefaultServerDependencies {
         backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
         per_host_database_path: Option<String>,
         runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+        daemon_task_manager_socket: Option<std::path::PathBuf>,
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
+        options.daemon_task_manager_socket = daemon_task_manager_socket;
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
@@ -5057,6 +5167,18 @@ impl DefaultServerDependencies {
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
         let start_executor = options.start_executor;
+        // SDS5: the session listener this server's sessions are told. An
+        // embedder that serves one itself names it in the configuration
+        // (`ah daemon`, `ah acp`); any other server whose executor launches
+        // sessions binds its own here, before the executor starts (it may
+        // relaunch a persisted session at once), so every session it launches
+        // is told the address `Server::bind` then serves. A server that
+        // launches none binds none.
+        let session_listener = match config.session_listener_addr {
+            None if start_executor => crate::data_auth::SessionListenerSlot::bind_own()
+                .context("binding the server's session listener")?,
+            named => crate::data_auth::SessionListenerSlot::named(named),
+        };
         // The capability registry: the step capabilities and the connector
         // capabilities, with the tiers the served connectors give them
         // (Department-SaaS-Connectors.md § "The connector entries of the
@@ -5369,7 +5491,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -5528,20 +5654,9 @@ impl DefaultServerDependencies {
         // store is `None`.
         let notification_awaiters = Arc::new(ah_notification_routing::PendingAwaitRegistry::new());
 
-        // Notification-Routing A.6: spawn the TTL reaper when the store
-        // is wired.  The reaper sweeps notifications past `expires_at`
-        // on a 30-second cadence, transitioning them to Expired and
-        // cancelling any in-flight `publish_and_await` futures.  The
-        // JoinHandle is intentionally dropped — the reaper runs for
-        // the lifetime of the process.  Tests that need deterministic
-        // expiry call `TtlReaper::run_once` directly via the typed
-        // API.
+        // The TTL reaper is spawned once the state exists (below): it tells
+        // the responsibility feed of each digest it expires.
         if let Some(store) = notification_routes.as_ref() {
-            let reaper = ah_notification_routing::TtlReaper::new(
-                store.clone(),
-                notification_awaiters.clone(),
-            );
-            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
             // RA-M7a: queue writes the daemon did not make wake their
             // sessions' waiting monitors. Runs for the process's lifetime.
             let _watch =
@@ -5611,7 +5726,7 @@ impl DefaultServerDependencies {
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's
-        // database — the one the recipient's `ah agent monitor` reads — so the
+        // database — the one the recipient's `ah agent notifications` reads — so the
         // publisher is built over that store, and only when there is one.
         let session_store = Arc::new(match notification_routes.as_ref() {
             Some(store) => session_store.with_inbound_message_publisher(
@@ -5815,6 +5930,7 @@ impl DefaultServerDependencies {
             )
             .with_runner_supervision(options.runner_supervision.clone())
             .with_runner_units(options.runner_units)
+            .with_daemon_task_manager_socket(options.daemon_task_manager_socket.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell
@@ -5825,9 +5941,9 @@ impl DefaultServerDependencies {
             // SDS7: its token lists the contract's `data-sources` grant, limited
             // to the sources the configuration offers to agents.
             .with_session_capabilities(
-                crate::data_auth::SessionCapabilities::new(
+                crate::data_auth::SessionCapabilities::for_listener(
                     Arc::clone(&sdk_tokens),
-                    config.session_listener_addr,
+                    session_listener.clone(),
                 )
                 .with_data_access_policy(config.data_access_policy.clone())
                 .with_endpoint_brokers(Arc::clone(&endpoint_brokers))
@@ -5846,6 +5962,14 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // Task completion criteria (TCC-AREQ7): a verdict of not met
+            // reaches the agent on its own notification queue, which lives in
+            // the notification store's database, the one its `ah agent
+            // monitor` reads.
+            let task_executor = match notification_routes.as_ref() {
+                Some(store) => task_executor.with_notification_store(store.as_ref().clone()),
+                None => task_executor,
+            };
             // WA3: sessions whose contract pins a dependency closure are
             // prepared through the confined project-materializer preparer.
             let task_executor =
@@ -6207,7 +6331,12 @@ impl DefaultServerDependencies {
                             &db,
                         ))),
                         Some(Arc::clone(db.account_limit_changes())),
-                    );
+                    )
+                    // An open session idle for longer than an hour is
+                    // installed cold, no history read (HF-cold-open).
+                    .session_activity(Arc::new(crate::cache_warmth::DatabaseSessionActivity::new(
+                        Arc::clone(&db),
+                    )));
             }
             // An account's auth mode: this server's own credential registry
             // first, then the limit provider its account limits name, which
@@ -6286,6 +6415,17 @@ impl DefaultServerDependencies {
                 )
             });
         }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
+            });
+        }
         // The facts the credential status reads (operator decision R): the
         // same vault, read through a cache, unless the configuration names a
         // reader.
@@ -6299,6 +6439,9 @@ impl DefaultServerDependencies {
                         as crate::service_credential_status::SharedServiceCredentialFacts)
                 });
         }
+        let context_asks = Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+            config.context_poller_fresh,
+        ));
         let state = AppState {
             db,
             background_db,
@@ -6347,6 +6490,7 @@ impl DefaultServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
+            session_listener,
             session_exporters: Arc::default(),
             ui_auth,
             data_access,
@@ -6360,7 +6504,7 @@ impl DefaultServerDependencies {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks,
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
@@ -6640,6 +6784,26 @@ impl DefaultServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+
+        // Notification-Routing A.6: spawn the TTL reaper when the store
+        // is wired.  The reaper sweeps notifications past `expires_at`
+        // on a 30-second cadence, transitioning them to Expired and
+        // cancelling any in-flight `publish_and_await` futures; an expired
+        // digest's responsibility is restated to its holder
+        // (Agent-Notification-Channel.md ANC-AREQ3).  The JoinHandle is
+        // intentionally dropped — the reaper runs for the lifetime of the
+        // process.  Tests that need deterministic expiry call
+        // `TtlReaper::run_once` directly via the typed API.
+        if let Some(store) = state.notification_routes.as_ref() {
+            let reaper = ah_notification_routing::TtlReaper::new(
+                store.clone(),
+                state.notification_awaiters.clone(),
+            )
+            .with_holder_feed(Arc::new(crate::responsibility_feed::DaemonHolderFeed {
+                state: state.clone(),
+            }));
+            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+        }
 
         // Best-effort: pick up adapter manifests from
         // $AH_AMPA_MANIFEST_DIR when set so operators can drop
@@ -7114,15 +7278,20 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    })
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

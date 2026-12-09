@@ -464,7 +464,7 @@ pub struct TlsMitmConfig {
     /// ledger (RAR1). `Default` forwards the agent's headers and records
     /// nothing.
     pub account_cache: AccountCacheCapture,
-    /// The session's first-response `ah agent monitor` bootstrap (Agent
+    /// The session's first-response `ah agent notifications` bootstrap (Agent
     /// Notification Channel M9; [`crate::monitor_bootstrap`]). When set, the
     /// session's first qualifying Anthropic Messages request is answered with
     /// the synthesized monitor-launch turn instead of being forwarded. Every
@@ -742,7 +742,16 @@ pub struct TlsMitmProxy {
     listener: TcpListener,
     interceptor: MitmInterceptor,
     task_tracker: Option<TaskTracker>,
+    /// The port an unrouted raw TLS connection is relayed to on the host its
+    /// SNI names ([`UNROUTED_TLS_PORT`] unless a test moves it; see
+    /// [`handle_tcp_mitm_connection`]).
+    unrouted_tls_port: u16,
 }
+
+/// The port a raw TLS connection whose SNI names an unrouted host is relayed
+/// to. The capture redirects provider HTTPS origins, so the connection was
+/// made to port 443 of the host it names.
+pub const UNROUTED_TLS_PORT: u16 = 443;
 
 /// What a listener does with a `CONNECT` whose target host has no route.
 ///
@@ -1123,6 +1132,7 @@ impl TlsMitmProxy {
             listener,
             interceptor,
             task_tracker,
+            unrouted_tls_port: UNROUTED_TLS_PORT,
         })
     }
 
@@ -1158,6 +1168,7 @@ impl TlsMitmProxy {
             listener,
             interceptor,
             task_tracker,
+            unrouted_tls_port: UNROUTED_TLS_PORT,
         })
     }
 
@@ -1177,7 +1188,17 @@ impl TlsMitmProxy {
             listener,
             interceptor,
             task_tracker,
+            unrouted_tls_port: UNROUTED_TLS_PORT,
         })
+    }
+
+    /// Relay a raw TLS connection whose SNI names an unrouted host to `port`
+    /// of that host instead of [`UNROUTED_TLS_PORT`]. Tests use it to stand a
+    /// local TLS server in for the other host.
+    #[must_use]
+    pub fn with_unrouted_tls_port(mut self, port: u16) -> Self {
+        self.unrouted_tls_port = port;
+        self
     }
 
     /// Return the actual local address. This is useful when binding port 0.
@@ -1265,9 +1286,12 @@ impl TlsMitmProxy {
             let (stream, peer_addr) = self.listener.accept().await?;
             let acceptor = self.interceptor.acceptor.clone();
             let context = self.interceptor.context.clone();
+            let unrouted_tls_port = self.unrouted_tls_port;
 
             let connection_task = async move {
-                if let Err(error) = handle_tcp_mitm_connection(stream, acceptor, context).await {
+                if let Err(error) =
+                    handle_tcp_mitm_connection(stream, acceptor, context, unrouted_tls_port).await
+                {
                     tracing::warn!(%peer_addr, %error, "raw TLS MITM connection failed");
                 }
             };
@@ -1284,18 +1308,241 @@ impl TlsMitmProxy {
     }
 }
 
+/// One connection to the local listener: a `CONNECT` request, or a raw TLS
+/// connection the command-trace shim redirected here.
+///
+/// The shim redirects by destination address, and several host names can
+/// share one address (Copilot CLI's `api.individual.githubcopilot.com` and
+/// `api.githubcopilot.com`), so a redirected connection may be for a host
+/// that has no route. Such a connection is routed by its TLS SNI, not by the
+/// address it was made to: one whose SNI names a routed host is intercepted
+/// under that host's certificate; one whose SNI names an unrouted host is
+/// relayed unopened to that host (`unrouted_tls_port`), exactly as a
+/// `CONNECT` to an unrouted host is tunnelled
+/// ([`ConnectPolicy::TunnelUnrouted`]), so the client completes TLS with the
+/// host's own certificate instead of failing on the listener's. Collection
+/// mode forwards nothing it cannot inspect and refuses it instead.
 async fn handle_tcp_mitm_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     context: MitmProxyContext,
+    unrouted_tls_port: u16,
 ) -> Result<()> {
-    let mut prefix = [0_u8; 8];
-    let read = stream.peek(&mut prefix).await.context("peek MITM connection")?;
-    if prefix[..read].starts_with(b"CONNECT ") {
+    // One deadline covers every byte read before the connection is routed:
+    // the prefix below and the ClientHello after it. A client that connects
+    // and sends nothing (or too little) is closed when it passes.
+    let deadline = tokio::time::Instant::now() + FIRST_BYTES_DEADLINE;
+    const CONNECT_PREFIX: &[u8] = b"CONNECT ";
+    let mut prefix = [0_u8; CONNECT_PREFIX.len()];
+    // Enough bytes to decide: the whole prefix, or bytes that already cannot
+    // begin one (a TLS record starts with 0x16).
+    let read = peek_until(
+        &stream,
+        &mut prefix,
+        deadline,
+        "the connection's first bytes",
+        |bytes| !CONNECT_PREFIX.starts_with(bytes),
+    )
+    .await?;
+    if prefix[..read].starts_with(CONNECT_PREFIX) {
         return handle_connect_proxy_connection(stream, acceptor, context).await;
     }
 
+    if let Some(sni) = peek_client_hello_sni(&stream, deadline).await? {
+        let host = normalize_host(&sni);
+        if !context.routes.contains_key(&host) {
+            if let Some(guard) = &context.collection_mode {
+                guard.refuse_connect(&host);
+                return Ok(());
+            }
+            return relay_unrouted_tls(stream, &host, unrouted_tls_port).await;
+        }
+    }
+
     handle_raw_tls_connection(stream, acceptor, context).await
+}
+
+/// Relay a raw TLS connection, unread, to `port` of `host`.
+async fn relay_unrouted_tls(mut downstream: TcpStream, host: &str, port: u16) -> Result<()> {
+    let mut upstream = TcpStream::connect((host, port))
+        .await
+        .with_context(|| format!("connect unrouted TLS host {host}:{port}"))?;
+    tokio::io::copy_bidirectional(&mut downstream, &mut upstream)
+        .await
+        .with_context(|| format!("relay unrouted TLS connection to {host}:{port}"))?;
+    Ok(())
+}
+
+/// The largest ClientHello [`peek_client_hello_sni`] waits for: one TLS
+/// record (2^14 bytes of payload) and its header.
+const MAX_CLIENT_HELLO_PEEK: usize = 5 + 16 * 1024;
+
+/// How long [`handle_tcp_mitm_connection`] waits, from accepting a
+/// connection, for the bytes it routes the connection by: the 8-byte prefix
+/// that tells a `CONNECT` from a raw TLS connection, then the whole
+/// ClientHello record. A connection that has not sent them by then is closed.
+const FIRST_BYTES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Peek at `stream` (without consuming anything) into `buffer` until
+/// `enough` accepts the bytes, the buffer is full, or the peer has closed
+/// (a read of 0 bytes). Returns how many bytes are in `buffer`; fails once
+/// `deadline` passes, naming `what` was awaited.
+///
+/// The deadline is checked on every pass, not only around the read:
+/// `timeout_at` polls its future before its timer, so a `peek` that is always
+/// ready (a short read that never grows) would never time out there and the
+/// loop would spin forever.
+async fn peek_until(
+    stream: &TcpStream,
+    buffer: &mut [u8],
+    deadline: tokio::time::Instant,
+    what: &str,
+    enough: impl Fn(&[u8]) -> bool,
+) -> Result<usize> {
+    loop {
+        let read = tokio::time::timeout_at(deadline, stream.peek(buffer))
+            .await
+            .with_context(|| format!("wait for {what}"))?
+            .with_context(|| format!("peek {what}"))?;
+        if read == 0 || read == buffer.len() || enough(&buffer[..read]) {
+            return Ok(read);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("{what} did not arrive within {FIRST_BYTES_DEADLINE:?}");
+        }
+        // `peek` returns at once with what is buffered; give the rest a
+        // moment to arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// The SNI of the TLS ClientHello waiting on `stream`, read without
+/// consuming it (`peek`), so the connection can still be intercepted or
+/// relayed byte for byte. `None` when the client sent no SNI or the bytes
+/// are not a ClientHello (the TLS acceptor then answers them as before).
+/// Fails when the whole record has not arrived by `deadline`.
+async fn peek_client_hello_sni(
+    stream: &TcpStream,
+    deadline: tokio::time::Instant,
+) -> Result<Option<String>> {
+    let mut buffer = vec![0_u8; MAX_CLIENT_HELLO_PEEK];
+    let read = peek_until(
+        stream,
+        &mut buffer,
+        deadline,
+        "the TLS ClientHello",
+        |bytes| parse_client_hello_sni(bytes) != ClientHelloSni::Incomplete,
+    )
+    .await?;
+    match parse_client_hello_sni(&buffer[..read]) {
+        ClientHelloSni::Sni(name) => Ok(Some(name)),
+        ClientHelloSni::Incomplete | ClientHelloSni::NoSni | ClientHelloSni::NotClientHello => {
+            Ok(None)
+        }
+    }
+}
+
+/// What the first bytes of a connection say about its TLS SNI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClientHelloSni {
+    /// Not yet a whole ClientHello record.
+    Incomplete,
+    /// A ClientHello without a `host_name` server name.
+    NoSni,
+    /// Not a TLS handshake record holding a ClientHello.
+    NotClientHello,
+    /// The ClientHello's `host_name`.
+    Sni(String),
+}
+
+/// Parse the SNI out of a TLS ClientHello record (RFC 8446 §4.1.2,
+/// <https://www.rfc-editor.org/rfc/rfc8446#section-4.1.2>; the `server_name`
+/// extension, RFC 6066 §3, <https://www.rfc-editor.org/rfc/rfc6066#section-3>).
+/// Only the first record is read: a ClientHello split across records (it
+/// would have to exceed 16 KiB) is reported without its SNI.
+pub(crate) fn parse_client_hello_sni(bytes: &[u8]) -> ClientHelloSni {
+    use ClientHelloSni::{Incomplete, NoSni, NotClientHello, Sni};
+    /// A cursor over the record that answers `None` past its end.
+    struct Reader<'a>(&'a [u8]);
+    impl<'a> Reader<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            if self.0.len() < n {
+                return None;
+            }
+            let (head, tail) = self.0.split_at(n);
+            self.0 = tail;
+            Some(head)
+        }
+        fn u8(&mut self) -> Option<usize> {
+            self.take(1).map(|b| usize::from(b[0]))
+        }
+        fn u16(&mut self) -> Option<usize> {
+            self.take(2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+        }
+        fn u24(&mut self) -> Option<usize> {
+            self.take(3)
+                .map(|b| (usize::from(b[0]) << 16) | (usize::from(b[1]) << 8) | usize::from(b[2]))
+        }
+    }
+
+    if bytes.is_empty() {
+        return Incomplete;
+    }
+    // TLSPlaintext: content type 22 (handshake), legacy version, length.
+    if bytes[0] != 22 {
+        return NotClientHello;
+    }
+    if bytes.len() < 5 {
+        return Incomplete;
+    }
+    let record_len = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
+    if bytes.len() < 5 + record_len {
+        return Incomplete;
+    }
+    let parse = || -> Option<ClientHelloSni> {
+        let mut record = Reader(&bytes[5..5 + record_len]);
+        // Handshake: msg_type 1 (client_hello), uint24 length.
+        if record.u8()? != 1 {
+            return Some(NotClientHello);
+        }
+        let body_len = record.u24()?;
+        let mut hello = Reader(record.take(body_len)?);
+        hello.take(2 + 32)?; // legacy_version, random
+        let session_id = hello.u8()?;
+        hello.take(session_id)?;
+        let suites = hello.u16()?;
+        hello.take(suites)?;
+        let compression = hello.u8()?;
+        hello.take(compression)?;
+        if hello.0.is_empty() {
+            return Some(NoSni);
+        }
+        let extensions_len = hello.u16()?;
+        let mut extensions = Reader(hello.take(extensions_len)?);
+        while !extensions.0.is_empty() {
+            let kind = extensions.u16()?;
+            let len = extensions.u16()?;
+            let mut data = Reader(extensions.take(len)?);
+            if kind != 0 {
+                continue;
+            }
+            let list_len = data.u16()?;
+            let mut names = Reader(data.take(list_len)?);
+            while !names.0.is_empty() {
+                let name_type = names.u8()?;
+                let name_len = names.u16()?;
+                let name = names.take(name_len)?;
+                if name_type == 0 {
+                    return Some(match std::str::from_utf8(name) {
+                        Ok(name) if !name.is_empty() => Sni(name.to_string()),
+                        _ => NoSni,
+                    });
+                }
+            }
+        }
+        Some(NoSni)
+    };
+    parse().unwrap_or(NotClientHello)
 }
 
 async fn handle_connect_proxy_connection(
@@ -3318,7 +3565,7 @@ where
     }
 
     // Agent Notification Channel M9: the session's first qualifying request is
-    // answered with the synthesized `ah agent monitor` launch turn and never
+    // answered with the synthesized `ah agent notifications` launch turn and never
     // forwarded; every later request has that turn folded out before it goes
     // upstream (and before shielding and recording, which see what the
     // provider is sent).
@@ -7335,6 +7582,16 @@ async fn apply_manager_feed_stage(
     if !crate::manager_feed::is_messages_inference(method, path) {
         return FeedStageOutcome::Forward(body);
     }
+    // A fork of a baseline whose seed failed never reaches the model (FM20
+    // follow-up 3A).
+    if let Some(reason) = stage.fork_refusal() {
+        tracing::warn!(
+            component = "llm-api-proxy",
+            operation = "manager_feed",
+            "refusing a fork's turn: {reason}"
+        );
+        return FeedStageOutcome::Refuse(400, reason);
+    }
     let feed_conversation = match stage.feed_conversation(method, path, headers) {
         Ok(conversation) => conversation,
         Err(error) => {
@@ -10530,6 +10787,61 @@ mod tests {
         };
         assert!(found, "expected event for the steered tool-call identity");
         backend_task.abort();
+    }
+
+    /// The ClientHello a real TLS client (rustls) sends for `name`.
+    fn client_hello_for(name: &str) -> Vec<u8> {
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+            aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(name.to_string())
+            .expect("server name");
+        let mut connection =
+            tokio_rustls::rustls::ClientConnection::new(Arc::new(config), server_name)
+                .expect("client connection");
+        let mut bytes = Vec::new();
+        connection.write_tls(&mut bytes).expect("write the ClientHello");
+        bytes
+    }
+
+    #[test]
+    fn client_hello_sni_is_read_from_a_real_client_hello() {
+        let hello = client_hello_for("api.individual.githubcopilot.com");
+        assert_eq!(
+            parse_client_hello_sni(&hello),
+            ClientHelloSni::Sni("api.individual.githubcopilot.com".to_string())
+        );
+        // Every proper prefix is incomplete, never a wrong answer.
+        for cut in [1, 4, 5, 40, hello.len() - 1] {
+            assert_eq!(
+                parse_client_hello_sni(&hello[..cut]),
+                ClientHelloSni::Incomplete
+            );
+        }
+        assert_eq!(
+            parse_client_hello_sni(b"GET / HTTP/1.1\r\n"),
+            ClientHelloSni::NotClientHello
+        );
+        // A handshake record holding something other than a ClientHello.
+        assert_eq!(
+            parse_client_hello_sni(&[22, 3, 1, 0, 4, 2, 0, 0, 0]),
+            ClientHelloSni::NotClientHello
+        );
+        // A ClientHello with no extensions has no SNI.
+        let mut body = vec![3, 3];
+        body.extend([0_u8; 32]);
+        body.extend([0, 0, 2, 0x13, 0x01, 1, 0]);
+        let mut record = vec![22, 3, 1];
+        let handshake_len = body.len() + 4;
+        record.extend((handshake_len as u16).to_be_bytes());
+        record.push(1);
+        record.extend(&(body.len() as u32).to_be_bytes()[1..]);
+        record.extend(body);
+        assert_eq!(parse_client_hello_sni(&record), ClientHelloSni::NoSni);
     }
 
     #[test]

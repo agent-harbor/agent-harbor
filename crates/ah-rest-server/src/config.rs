@@ -551,9 +551,13 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
-    /// SDS5: the address of the daemon's token-only session listener, when
-    /// the embedding daemon binds one (`BoundServer::with_session_listener`).
-    /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
+    /// SDS5: the address of the token-only session listener, when the
+    /// embedder binds and serves it itself (`ah daemon` through
+    /// `BoundServer::with_session_listener`, `ah acp` through
+    /// `Server::spawn_session_listener`). Launched sessions are told it as
+    /// `AH_DAEMON_SESSION_URL`. `None` makes a server whose executor launches
+    /// sessions bind its own on loopback and serve it from `Server::bind`
+    /// (`crate::data_auth::SessionListenerSlot`).
     pub session_listener_addr: Option<SocketAddr>,
 
     /// Where to serve `GET /metrics` (Prometheus text format), on a listener
@@ -742,6 +746,12 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The history vault the hub opens the chat bundles it is sent with
+    /// (HSS6, HSS-AREQ10: the hub is a device of the vault;
+    /// [`crate::handlers::chat_history_import`]). `None` uses the vault of
+    /// the daemon's credential registry (`credential_registry`), when it has
+    /// one; without either, the chat-history import answers `503 no-vault`.
+    pub chat_history_vault: Option<crate::handlers::chat_history_import::SharedChatHistoryVault>,
     /// Where the secret-free facts of the sealed service credentials are read
     /// for `GET /api/v1/extensions/{name}/credential-status`
     /// ([`crate::service_credential_status`], operator decision R). `None`
@@ -1305,6 +1315,16 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the budget-pause worker passes over the sessions paused by
+    /// budget (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause, Smart
+    /// Inbox Escalation, and Resumption Flow"): each pass releases every
+    /// session no cap blocks any more (§ "Release when no cap blocks";
+    /// `crate::budget_release`) and then retires the idle agent processes
+    /// whose grace period has run out (`crate::budget_pause`). The first
+    /// pass runs when the server starts. A window that rolls over or a
+    /// policy change is acted on by the next pass.
+    pub budget_pause_poll_interval: std::time::Duration,
+
     /// The non-global hosts and networks a multi-tenant server's repository
     /// state fetcher, which the workspace feed consumes, may fetch from
     /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
@@ -1448,6 +1468,15 @@ pub struct ServerConfig {
     /// the database: the operation is retried if repeating it is safe, and
     /// blocked as an ambiguous effect otherwise.
     pub operation_execution_lease: std::time::Duration,
+
+    /// How recently a remote proxy of an organization must have polled for
+    /// context asks for the hub to count it as polling
+    /// ([`crate::context_asks::ContextAskBroker::proxy_polling`]): past it a
+    /// viewer's context breakdown is `503 holder_unreachable` at once instead
+    /// of waiting out an ask no one will take. Defaults to
+    /// [`crate::context_asks::POLLER_FRESH`]; tests that stop a proxy set it
+    /// short so the refusal comes within seconds.
+    pub context_poller_fresh: std::time::Duration,
 
     /// The workflow commands and integration actions operations may invoke,
     /// and the wait-event buffer's limits (`[operations]`; see
@@ -1756,6 +1785,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            chat_history_vault: None,
             service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,
@@ -1860,6 +1890,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            budget_pause_poll_interval: crate::budget_pause::BUDGET_PAUSE_POLL_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -1874,6 +1905,7 @@ impl Default for ServerConfig {
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
+            context_poller_fresh: crate::context_asks::POLLER_FRESH,
             operations: crate::operation_registry::OperationsConfig::default(),
             recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
@@ -2332,8 +2364,17 @@ pub async fn resolve_org_context_in_workspace(
     };
     let paths = config_core::paths::discover_paths(workspace_root);
     let resolved = resolve_session_config(db, &selectors, &paths, None).await?;
+    org_context_from_configuration(&resolved.json)
+}
 
-    match resolved.json.get("org") {
+/// The org context of a merged configuration document (CFG4): its `org`
+/// subtree deserialized and lowered, `None` when it has no `[org]` sections,
+/// and an error when they are malformed (see
+/// [`resolve_session_org_context`] for what callers do with each).
+pub fn org_context_from_configuration(
+    configuration: &serde_json::Value,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    match configuration.get("org") {
         Some(value) if !value.is_null() => {
             let cfg: ah_config_types::org::OrgConfig = serde_json::from_value(value.clone())
                 .map_err(|e| anyhow::anyhow!("malformed [org] configuration sections: {e}"))?;
@@ -2639,6 +2680,15 @@ pub struct RateLimitConfig {
 
     /// Burst size
     pub burst_size: u64,
+
+    /// Messages one session may send as itself per minute
+    /// (`specs/REST-Service/API.md` § Send Prompt, "A session as the
+    /// sender"); TOML `rate_limit.session_messages_per_minute`.
+    pub session_messages_per_minute: u32,
+
+    /// Messages from sessions one target session takes per minute; TOML
+    /// `rate_limit.session_messages_per_target_per_minute`.
+    pub session_messages_per_target_per_minute: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -2646,6 +2696,9 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 60,
             burst_size: 10,
+            session_messages_per_minute: crate::session_sender::DEFAULT_MESSAGES_PER_MINUTE,
+            session_messages_per_target_per_minute:
+                crate::session_sender::DEFAULT_MESSAGES_PER_TARGET_PER_MINUTE,
         }
     }
 }
@@ -3234,6 +3287,12 @@ pub struct TomlRateLimitConfig {
 
     /// Burst size
     pub burst_size: Option<u64>,
+
+    /// [`RateLimitConfig::session_messages_per_minute`].
+    pub session_messages_per_minute: Option<u32>,
+
+    /// [`RateLimitConfig::session_messages_per_target_per_minute`].
+    pub session_messages_per_target_per_minute: Option<u32>,
 }
 
 /// Platform section of TOML config
@@ -3721,6 +3780,14 @@ impl ServerConfig {
 
         if let Some(burst) = toml.rate_limit.burst_size {
             config.rate_limit.burst_size = burst;
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_minute {
+            config.rate_limit.session_messages_per_minute = bound.max(1);
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_target_per_minute {
+            config.rate_limit.session_messages_per_target_per_minute = bound.max(1);
         }
 
         // Merge platform config

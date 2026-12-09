@@ -28,6 +28,7 @@ use ah_config_types::agent_config::{AgentConfigResolution, NoConsent, resolve_ag
 use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
 use ah_config_types::sandbox_profiles::ConfigLayerView;
 use ah_domain_types::AgentSoftware;
+use ah_domain_types::agent_config_names::config_agent_name;
 use ah_scenario_format::agent_question::config_facet::{
     COMMANDS, CONFIG_FACET_RECORDS_FILE, CONFIG_FACETS, CONFIG_KEYS, CheckExpectation,
     ConfigFacetEntry, ConfigFacets, ConfigObservation, ConfigSupport, NO_RECORD, Observed,
@@ -106,11 +107,58 @@ fn schema_paths(node: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
     for (name, child) in properties {
         let path = format!("{prefix}{name}");
         if path == "agents" {
-            let fields = child["additionalProperties"]["properties"]
-                .as_object()
-                .expect("agents.<agent> has properties");
-            for field in fields.keys() {
-                out.push(format!("agents.<agent>.{field}"));
+            // SAC-M12: one table per agent. The keys every table has are
+            // `agents.<agent>.<field>`; a per-agent form of a shared key is
+            // covered by the shared key's own facet key (the same record);
+            // the agent's own keys and `native-files` ids are spelled with
+            // the agent. An alias (`claude-code`, `agy`, `cursor-gui`, …;
+            // Agent-Specific.md § Agent names) is its agent, walked once
+            // under the canonical name.
+            let agents = child["properties"].as_object().expect("agents has properties");
+            for (agent, table) in agents {
+                let canonical = ah_domain_types::agent_config_names::config_agent(agent)
+                    .unwrap_or_else(|| {
+                        panic!("the schema's agent `{agent}` is a configuration name")
+                    });
+                if canonical.name != agent {
+                    continue;
+                }
+                // The keys every table shares are written once, in the
+                // definition each table references (`$ref`, SAC-M12).
+                let root: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../../specs/config.schema.expected.json"
+                ))
+                .expect("the checked-in configuration schema parses");
+                let mut fields = table["properties"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_else(|| panic!("agents.{agent} has properties"));
+                if let Some(reference) = table["$ref"].as_str() {
+                    let name = reference.trim_start_matches("#/definitions/");
+                    let shared = root["definitions"][name]["properties"]
+                        .as_object()
+                        .unwrap_or_else(|| panic!("{reference} has properties"));
+                    fields.extend(shared.clone());
+                }
+                for (field, schema) in &fields {
+                    match field.as_str() {
+                        "model" | "effort" | "fallback-models" | "secondary-model" | "keymap"
+                        | "native" => out.push(format!("agents.<agent>.{field}")),
+                        "native-files" => {
+                            let files = schema["properties"]
+                                .as_object()
+                                .or_else(|| schema["anyOf"][0]["properties"].as_object())
+                                .cloned()
+                                .unwrap_or_default();
+                            for id in files.keys() {
+                                out.push(format!("agents.{agent}.native-files.{id}"));
+                            }
+                        }
+                        shared if properties.contains_key(shared) => {}
+                        "lsp" => {}
+                        own => out.push(format!("agents.{agent}.{own}")),
+                    }
+                }
             }
         } else if child.get("properties").is_some() {
             schema_paths(child, &format!("{path}."), out);
@@ -177,6 +225,7 @@ fn plan_for(resolution: &AgentConfigResolution, target: &TargetAgent) -> AgentCo
         resolution,
         extensions: Vec::new(),
         consent: &NoConsent,
+        hook_runtime: Default::default(),
     };
     plan(&inputs, target, &context)
 }
@@ -244,6 +293,14 @@ fn sac_m10_facet_entry_for_every_agent_and_concept() {
             .unwrap_or_else(|| panic!("{agent:?} has a seeded version"))
             .1;
         for key in CONFIG_KEYS {
+            // An agent's own key (`agents.claude.language`, SAC-M12) has a
+            // record for that agent only.
+            if !key.is_per_agent()
+                && key.key.starts_with("agents.")
+                && !key.key.starts_with(&format!("agents.{}.", config_agent_name(agent)))
+            {
+                continue;
+            }
             let key = key.for_agent(agent);
             let facet = CONFIG_FACETS.lookup(agent, seeded, &key);
             log.record(&format!("{} {seeded:?} {key}", agent.cli_arg()), facet);
@@ -603,8 +660,12 @@ fn sac_m10_unknown_version_reads_unverified() {
         assert!(launch.report.lines.len() >= 15, "{:#?}", launch.report);
         for line in &launch.report.lines {
             assert_eq!(line.result, ReportResult::Unsupported, "{line:?}");
+            // A `deny` or `ask` rule that cannot be delivered is marked a
+            // weakening first (SAC-M6, Permissions.md § Translation).
             assert!(
-                line.detail.starts_with(&format!("unverified: {NO_RECORD}")),
+                line.detail
+                    .trim_start_matches(ah_agents::agent_config::permissions::WEAKENING)
+                    .starts_with(&format!("unverified: {NO_RECORD}")),
                 "every key is reported unverified: {line:?}"
             );
         }

@@ -157,8 +157,8 @@ async fn test_unregistered_kind_is_refused_by_default() {
     );
 
     // The same kind, registered, is admitted — and the class it is
-    // registered in does not change that, so all three of the spec's
-    // classes are usable and no fourth group exists to register into.
+    // registered in does not change that, so all four of the spec's
+    // classes are usable and no fifth group exists to register into.
     for class in AdmissionClass::ALL {
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(kind(FINISHED), class);
@@ -1013,7 +1013,7 @@ async fn test_a_replacement_reaches_live_readers_once_and_late_readers_alone() {
 /// call that wrote it, read back by a stream reader (also from the start and
 /// once a coalescing refresh has updated a replacement in place), drained by a
 /// hook, projected into the notice every rendering reader prints, and on the
-/// JSON wire `ah agent monitor` writes. An ordinary event says nothing.
+/// JSON wire `ah agent notifications` writes. An ordinary event says nothing.
 ///
 /// The discriminator is the reserved retraction source, so a publisher
 /// claiming it — appending, or replacing — is refused and changes nothing.
