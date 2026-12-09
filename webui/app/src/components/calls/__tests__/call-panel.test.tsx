@@ -345,6 +345,74 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     expect(shown).toContain('turns 2, 4');
   });
 
+  /** Lays `element` out at `left`, `top` (jsdom lays nothing out). */
+  const place = (element: HTMLElement, left: number, top: number) => {
+    element.getBoundingClientRect = () =>
+      ({
+        left,
+        top,
+        width: 80,
+        height: 30,
+        right: left + 80,
+        bottom: top + 30,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    return element;
+  };
+
+  it('wcall_areq10_the_arrows_move_between_the_verdict_s_buttons', () => {
+    const { call } = mount({ events: [...ENDED] });
+    call.emit(toConfirm());
+    const confirm = place(screen.getByTestId('call-verdict-confirm'), 1000, 1000);
+    const edit = place(screen.getByTestId('call-verdict-edit'), 1100, 1000);
+    const discard = place(screen.getByTestId('call-verdict-discard'), 1200, 1000);
+    confirm.focus();
+    fireEvent.keyDown(confirm, { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(edit);
+    fireEvent.keyDown(edit, { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(discard);
+    fireEvent.keyDown(discard, { key: 'ArrowLeft' });
+    expect(document.activeElement).toBe(edit);
+  });
+
+  it('wcall_areq10_the_arrows_keep_their_role_in_the_verdict_editor', () => {
+    const { call } = mount({ events: [...ENDED] });
+    call.emit(toConfirm());
+    fireEvent.click(screen.getByTestId('call-verdict-edit'));
+    const editor = place(screen.getByTestId('call-verdict-editor'), 1000, 900);
+    place(screen.getByTestId('call-verdict-confirm'), 1000, 1000);
+    editor.focus();
+    fireEvent.keyDown(editor, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(editor);
+  });
+
+  it('wcall_areq10_back_closes_the_verdict_editor_then_collapses_the_panel', () => {
+    const onCollapse = vi.fn();
+    const { call } = mount({ events: [...ENDED] }, { onCollapse });
+    call.emit(toConfirm());
+    fireEvent.click(screen.getByTestId('call-verdict-edit'));
+    fireEvent.keyDown(screen.getByTestId('call-verdict-editor'), { key: 'Escape' });
+    expect(screen.queryByTestId('call-verdict-editor')).toBeNull();
+    expect(onCollapse).not.toHaveBeenCalled();
+    // A remote's Back (webOS keyCode 461) collapses the panel; it never confirms.
+    fireEvent.keyDown(screen.getByTestId('call-verdict-confirm'), {
+      key: 'Unidentified',
+      keyCode: 461,
+    });
+    expect(onCollapse).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('call-verdict').dataset['state']).toBe('to_confirm');
+  });
+
+  it('wcall_areq10_back_during_a_call_collapses_the_panel_and_never_hangs_up', () => {
+    const onCollapse = vi.fn();
+    mount({}, { onCollapse });
+    fireEvent.keyDown(screen.getByTestId('call-hang-up'), { key: 'Escape' });
+    expect(onCollapse).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('call-state').textContent).toMatch(/^Listening/);
+  });
+
   it('a low confidence is shown first', () => {
     mount({
       events: [

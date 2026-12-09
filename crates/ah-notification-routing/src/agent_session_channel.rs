@@ -15,10 +15,12 @@
 //! starts a turn when its `Monitor` tool reports a line. The launch tiers
 //! ANC-AREQ7 also names (a verified `native-hook`, `proxy-inject`) deliver
 //! only at the agent's next tool call or request, so a message to an idle
-//! agent would wait for a turn something else starts; they are not counted
-//! until the operator rules on how such an event is woken (notif-routing's
-//! issue of 2026-12-08). `inject-next-turn` and `inject-mid-turn` are TUI
-//! injection, which types into the terminal like the fallback itself.
+//! agent would wait for a turn something else starts. The approved amendment
+//! gives those tiers a typed backstop (TUI injection types an event no
+//! delivering reader passed when the agent reaches its prompt); until that
+//! backstop exists they are not counted, and their messages are typed by the
+//! fallback. `inject-next-turn` and `inject-mid-turn` are TUI injection,
+//! which types into the terminal like the fallback itself.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;

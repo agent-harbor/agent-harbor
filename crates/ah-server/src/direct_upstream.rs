@@ -1095,6 +1095,18 @@ async fn supervise(weak: std::sync::Weak<Inner>) {
                 keep
             });
             for name in &names {
+                // A worker that ended while its server is still in the pool
+                // is started again, and said so: a finished handle kept here
+                // would otherwise leave the server's sessions unsent for the
+                // daemon's life, with nothing logged.
+                if workers.get(name).is_some_and(JoinHandle::is_finished) {
+                    warn!(
+                        event = "upstream_worker_restarted",
+                        server = %name,
+                        "the server's upload worker had ended; starting it again"
+                    );
+                    workers.remove(name);
+                }
                 if !workers.contains_key(name) {
                     let upload =
                         tokio::spawn(run_upload_worker(Arc::downgrade(&inner), name.clone()));
@@ -1946,6 +1958,43 @@ fn awaits_adoption(recorded: &RecordedLifecycle, window: Duration) -> bool {
         .is_some_and(|stopped_at| now_ms < stopped_at.saturating_add(window.as_millis() as u64))
 }
 
+/// Run `fut`, one local step of `session_id`'s upload to `server` (`step`
+/// names it: its description, the adoption of a name, its deletion), for at
+/// most the request timeout. `None` when it took longer, logged at WARN with
+/// the step and the session.
+///
+/// The worker's hub requests were always bounded ([`with_timeout`]); its
+/// local steps were not, and a description that never ended held every
+/// other session's registration back without a log line: bare-002 on
+/// 2026-12-08 registered 2 of 52 owed sessions after one start and none
+/// after the next (issue
+/// `2026-12-08-the-daemons-upload-worker-stops-registering-owed-sessions-without-a-log-line`).
+/// A step that runs out is dropped, and the session waits its turn again
+/// ([`Pass::RetrySession`]) while the others go on.
+async fn local_step<T>(
+    inner: &Inner,
+    step: &'static str,
+    session_id: &str,
+    server: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match tokio::time::timeout(inner.config.request_timeout, fut).await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            warn!(
+                event = "upstream_local_step_stalled",
+                session_id = %session_id,
+                server = %server,
+                step,
+                timeout_ms = inner.config.request_timeout.as_millis() as u64,
+                "a local step of the session's upload did not finish in time; the other sessions \
+                 go on and this one is retried later"
+            );
+            None
+        }
+    }
+}
+
 async fn with_timeout<T>(
     inner: &Inner,
     fut: impl std::future::Future<Output = Result<T, RestClientError>>,
@@ -2086,7 +2135,15 @@ async fn deleted_by_server(
         outbox,
         format!("the server deleted the session (410 Gone to the {what})"),
     );
-    if let Err(reason) = inner.local.delete_session(session_id).await {
+    let deleted = local_step(
+        inner,
+        "delete",
+        session_id,
+        server,
+        inner.local.delete_session(session_id),
+    )
+    .await;
+    if let Some(Err(reason)) = deleted {
         warn!(
             event = "upstream_session_not_deleted_here",
             session_id = %session_id,
@@ -2280,10 +2337,16 @@ async fn register_in_bulk(
         if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
             continue;
         }
-        // What the per-session route would meet again is left to it.
-        let Ok(prepared) = prepare_registration(inner, server, session_id, &outbox, entry).await
-        else {
-            continue;
+        // What the per-session route would meet again is left to it; a
+        // description that stalled waits its turn there, so this pass does
+        // not wait for it a second time.
+        let prepared = match prepare_registration(inner, server, session_id, &outbox, entry).await {
+            Ok(prepared) => prepared,
+            Err(Pass::RetrySession) => {
+                defer_session(entry, &inner.config);
+                continue;
+            }
+            Err(_) => continue,
         };
         let wanted = registration_key(&prepared.registration);
         if entry.registration.as_ref() == Some(&wanted) {
@@ -2552,7 +2615,17 @@ async fn prepare_registration(
     sent.recorded = Some(sent.tail.lifecycle().clone());
     // A session the daemon cannot describe is still registered (AD-AREQ1),
     // bare: no host, agent or description. `local_record` says which.
-    let described = inner.local.describe(session_id).await;
+    let Some(described) = local_step(
+        inner,
+        "describe",
+        session_id,
+        server,
+        inner.local.describe(session_id),
+    )
+    .await
+    else {
+        return Err(Pass::RetrySession);
+    };
     let local_record = described.is_some();
     // Either way it names this daemon (Fleet-Observability.md D6).
     let mut registration = DirectSessionRegistration {
@@ -2613,12 +2686,18 @@ async fn registration_accepted(
     // SH-AREQ3: the name the server gave the session, when it is another one,
     // becomes its name here; the next registration (with every server)
     // carries it.
-    adopt_registered_handle(
-        inner.local.as_ref(),
+    local_step(
+        inner,
+        "adopt_name",
         session_id,
         server,
-        registration,
-        answer,
+        adopt_registered_handle(
+            inner.local.as_ref(),
+            session_id,
+            server,
+            registration,
+            answer,
+        ),
     )
     .await;
 }

@@ -18,6 +18,26 @@ export interface VoiceSurface {
   label: string;
 }
 
+/**
+ * A surface's capabilities (specs/Voice-Channel.md § Surface capabilities),
+ * each absent when a declaration leaves it out: the hub then keeps the one
+ * declared before.
+ */
+export interface VoiceSurfaceCapabilities {
+  kind?: 'browser' | 'app' | 'pwa' | 'endpoint';
+  mic?: boolean;
+  speaker?: boolean;
+  screen?: 'none' | 'small' | 'desktop' | 'large';
+  inputs?: ('keyboard' | 'pointer' | 'touch' | 'dpad' | 'voice')[];
+  /** A device someone other than the user may operate (a TV, a shared room). */
+  shared?: boolean;
+}
+
+/** A declaration of a surface (`PUT /api/v1/voice/surfaces/{surfaceId}`). */
+export interface VoiceSurfaceDeclaration extends VoiceSurfaceCapabilities {
+  label: string;
+}
+
 export type VoiceRingKind = 'call_request' | 'urgent_call';
 
 /** A ringing call, as `GET /api/v1/voice/rings` lists it. */

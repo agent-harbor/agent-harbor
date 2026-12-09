@@ -4202,8 +4202,14 @@ pub const VIEWING_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration:
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InboxClaimRequest {
-    /// The session id of the deciding Manager.
-    pub claimant: String,
+    /// The session id of the deciding Manager, or a scheduler's
+    /// `evaluation-scheduler:` key. Every caller names it except a Manager
+    /// session claiming with its own token, whose claimant is its own session
+    /// id: for that caller it may be left out, and naming any other claimant
+    /// is refused `403` (`specs/REST-Service/API.md` § Claim an inbox item, "A
+    /// Manager session's own claim").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimant: Option<String>,
 }
 
 /// An inbox item's claim: who holds it and when it lapses. The answer to a
@@ -13430,6 +13436,18 @@ pub struct TaskControlAffectedSession {
     pub id: String,
     /// Session status after the operation.
     pub status: SessionStatus,
+    /// The mechanism that paused a supervised session the daemon launched or
+    /// adopted, one of the containment controller's mechanism names:
+    /// `cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its
+    /// process tree was stopped with signals) or `job-suspend` (every
+    /// process of its Job Object was suspended). Present only in the answer
+    /// of a pause of such a session.
+    #[serde(
+        rename = "pauseMechanism",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pause_mechanism: Option<String>,
 }
 
 /// A session skipped during task-level lifecycle fan-out.
@@ -13473,7 +13491,10 @@ pub struct TaskControlResponse {
     #[serde(rename = "skippedSessions", default)]
     pub skipped_sessions: Vec<TaskControlSkippedSession>,
     /// Per-session failures. A non-empty list is returned with aggregate
-    /// `status = "partial"` and HTTP 502.
+    /// `status = "partial"` and HTTP 502, or HTTP 409 when no session was
+    /// affected and every failure is a refusal that changed nothing (a pause
+    /// or resume of a daemon-launched session that no mechanism can pause or
+    /// resume).
     #[serde(rename = "failedSessions", default)]
     pub failed_sessions: Vec<TaskControlFailedSession>,
     /// Human-readable message about the operation result

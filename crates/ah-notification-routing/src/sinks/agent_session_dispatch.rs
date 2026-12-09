@@ -113,7 +113,7 @@ pub trait AgentSessionDispatch: Send + Sync {
 ///     [`AgentSessionRecords`](crate::agent_session_records::AgentSessionRecords),
 ///     which resolves a session id *within the authenticated organization* and
 ///     reports the `org_id` of the session record rather than the requested
-///     one.  `ah agent monitor` reads its queue through it, and its cross-tenant
+///     one.  `ah agent notifications` reads its queue through it, and its cross-tenant
 ///     refusal is pinned at two layers.
 ///   * **whether a monitor is draining that queue** — still unanswered.  Only
 ///     the session bootstrap that starts one monitor per session can report

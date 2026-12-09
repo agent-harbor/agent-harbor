@@ -14,7 +14,7 @@
 //! Everything here runs against the production server built by
 //! `DefaultServerDependencies` over a real SQLite file: the HTTP handlers, the
 //! durable delivery inbox, its finalization, and the notification store whose
-//! queue `ah agent monitor` reads. The only doubles are the live-transport
+//! queue `ah agent notifications` reads. The only doubles are the live-transport
 //! controllers (an agent process that acknowledges a structured prompt) and
 //! the Manager's LLM (`ScriptedManagerLlm`), neither of which is under test.
 //!
@@ -226,7 +226,7 @@ impl Harness {
         (task.task_id, session_id)
     }
 
-    /// The session's notification queue, read the way `ah agent monitor`
+    /// The session's notification queue, read the way `ah agent notifications`
     /// reads it: a separate connection to the same file, admitting nothing.
     async fn queue_of(&self, session_id: &str) -> Vec<NotificationEvent> {
         let store = NotificationStore::open_at_url(&format!("sqlite:{}", self.database.display()))
@@ -719,6 +719,86 @@ async fn test_a_peer_message_rides_an_attached_channel_and_reports_its_progress(
         1,
         "a typed message publishes no pointer"
     );
+
+    harness.stop().await;
+}
+
+/// notif-routing's review of B1: the channel route's evidence **is** the
+/// route (the pointer is published only for a row that records it), so it is
+/// written with the acknowledgement or not at all. Here the database refuses
+/// that write: the operation is not acknowledged without its evidence, and the
+/// message, which nothing has delivered yet, is typed instead. It is never
+/// lost between the two routes.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_a_channel_route_that_cannot_be_recorded_types_the_message_instead() {
+    use ah_notification_routing::MonitorPresence;
+    use ah_rest_api_contract::{ParticipantTrust, SessionDeliverer, cross_agent_messaging};
+    use ah_rest_server::session_delivery::deliver_to_session_as;
+
+    let mut log = TestLog::new("channel-route-unrecorded");
+    let agent = Arc::new(AcknowledgingAgent::default());
+    let agent_dyn: Arc<dyn TaskController> = agent.clone();
+    let harness = Harness::start(agent_dyn.clone()).await;
+    let (_task_id, session_id) = harness.live_session().await;
+    let org = TenantContext::default().org_id().as_str().to_string();
+    let store = NotificationStore::open_at_url(&format!("sqlite:{}", harness.database.display()))
+        .await
+        .expect("open the notification store");
+    MonitorPresence::new(store.pool().clone())
+        .heartbeat(&org, &session_id, NO_EVENT_SEEN, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+
+    // The database refuses to record the channel route, as a full disk or a
+    // failing write would.
+    sqlx::query(
+        "CREATE TRIGGER refuse_channel_evidence \
+         BEFORE UPDATE OF delivery_evidence ON session_delivery_operations \
+         WHEN NEW.delivery_evidence = 'channel' \
+         BEGIN SELECT RAISE(ABORT, 'refused for the test'); END",
+    )
+    .execute(store.pool())
+    .await
+    .expect("install the refusal");
+
+    deliver_to_session_as(
+        harness.state.session_store.clone(),
+        Some(agent_dyn),
+        None,
+        &session_id,
+        SessionStatus::Running,
+        "please re-run the migration check",
+        SessionDeliverer::System,
+        Some(cross_agent_messaging::peer_agent_sender(
+            "ses_sender",
+            "reviewer",
+            ParticipantTrust::Trusted,
+        )),
+    )
+    .await
+    .expect("the message is delivered all the same");
+    let typed = agent.prompts.lock().expect("prompts").clone();
+    log.record(format!("typed: {typed:?}"));
+    assert_eq!(
+        typed.len(),
+        1,
+        "typed, since the channel route was not recorded"
+    );
+    assert!(typed[0].1.contains("please re-run the migration check"));
+    assert!(
+        harness.queue_of(&session_id).await.is_empty(),
+        "no pointer for a typed message"
+    );
+    let evidence: Option<String> = sqlx::query_scalar(
+        "SELECT delivery_evidence FROM session_delivery_operations WHERE session_id = ?",
+    )
+    .bind(&session_id)
+    .fetch_one(store.pool())
+    .await
+    .expect("read the operation");
+    assert_ne!(evidence.as_deref(), Some("channel"));
 
     harness.stop().await;
 }

@@ -66,7 +66,7 @@ fn config() -> ManagerAgentConfig {
     config.seed.system_prompt_path = Some("~/dotfiles/docs/prompt.md".into());
     config.seed.watches = vec![ManagerSeedWatch {
         name: "fleet-events".into(),
-        command: "ah agent monitor".into(),
+        command: "ah agent notifications".into(),
         description: None,
     }];
     config.seed.inherit_env = vec!["EXTRA".into()];
@@ -114,7 +114,7 @@ fn the_seed_reads_the_workspace_in_the_specs_order() {
     assert!(a.script.watches.is_empty(), "version 1 plays no watches");
     assert!(a.script.handoff.text.contains("fleet-events"));
     assert!(a.system_prompt.starts_with("ROLE PROMPT\n\nFleet prompt."));
-    assert!(a.system_prompt.contains("ah agent monitor"));
+    assert!(a.system_prompt.contains("ah agent notifications"));
     assert!(a.allowed_tools.contains(&format!("Bash({journal})")));
 }
 

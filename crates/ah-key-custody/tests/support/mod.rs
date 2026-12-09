@@ -191,6 +191,36 @@ impl TestBroker {
         }
     }
 
+    /// A MAC-only broker that also holds decision keys in `decisions`
+    /// (APR-AREQ14), with the same peer policy as [`TestBroker::start`].
+    pub fn start_decisions(
+        pinned: &[PathBuf],
+        connections: usize,
+        decisions: ah_key_custody::decision::DecisionService,
+    ) -> Self {
+        let dir = short_tempdir();
+        let socket = dir.path().join("custody.sock");
+        let key = ReadKey::generate().expect("random key");
+        let expected_key = ReadKey::from_bytes(*key.expose_for_storage());
+        let policy = PeerPolicy {
+            // SAFETY: geteuid cannot fail.
+            served_uid: unsafe { libc::geteuid() },
+            pinned: PinnedExecutables::new(pinned, 0).expect("pin the store probe"),
+            trusted_owner_uid: 0,
+            min_ptrace_scope: 1,
+        };
+        let broker = Broker::bind(&socket, 0o600, policy, key)
+            .expect("bind the broker")
+            .with_decisions(decisions);
+        let thread = std::thread::spawn(move || broker.serve(Some(connections)).expect("serve"));
+        Self {
+            socket,
+            expected_key,
+            thread: Some(thread),
+            _dir: dir,
+        }
+    }
+
     /// Wait for the broker to finish its connections and return what it
     /// decided.
     pub fn finish(mut self) -> Vec<Outcome> {

@@ -71,7 +71,7 @@ impl NoticeTrust {
 ///   with updated detail (a stalled command's periodic `process.timeout`
 ///   reminder) — the earlier event is stale, the condition is not.
 ///
-/// One type for both the queue's event (`ah agent monitor`'s JSON) and the
+/// One type for both the queue's event (`ah agent notifications`'s JSON) and the
 /// rendered notice, so the two cannot disagree on the spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -651,7 +651,7 @@ mod tests {
         let stall = AgentNotice {
             kind: "thinking.stall".into(),
             severity: "warning".into(),
-            follow_up: Some("ah agent monitor".into()),
+            follow_up: Some("ah agent notifications".into()),
             ..notice(3, NoticeTrust::Substrate, "no workspace change for 10m")
         };
         assert_eq!(

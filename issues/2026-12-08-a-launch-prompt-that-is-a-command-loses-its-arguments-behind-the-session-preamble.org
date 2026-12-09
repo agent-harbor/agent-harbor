@@ -1,0 +1,77 @@
+#+TITLE: A launch prompt that is a command loses its arguments behind the session preamble (Copilot CLI)
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-08
+  :resolved: 2026-12-08
+  :observed_in: arch (x86-64 Linux), agent-harbor =agents= at =9586b5146069= plus the SAC-M8 residuals, Copilot CLI 1.0.105
+  :area: =crates/ah-cli/src/agent/start.rs= (composing the first turn, =compose_first_turn_for=)
+  :END:
+
+* Observed
+
+  =ah copilot … "/sacm8-review src/lib.rs"= (interactive, so Copilot CLI
+  gets =--interactive <prompt>=) sent the model the skill's template with
+  =$ARGUMENTS= empty ("SACM8CMD7Q: Review  for correctness bugs", SAC-M8
+  matrix run of 2026-12-08, =.result/sac-m8-residuals/matrix-copilot-1.log=).
+  The pane shows why: Copilot CLI has no system-prompt channel, so =ah=
+  put its session preamble (the Agent Harbor environment instructions) in
+  front of the line, and the first turn Copilot CLI received was the
+  preamble followed by =/sacm8-review src/lib.rs=. Copilot CLI given the
+  bare line (=--interactive "/sacm8cmd src/lib.rs"=, outside =ah=) or the line
+  typed into its TUI replaced =$ARGUMENTS= with =src/lib.rs=.
+
+* Expected
+
+  =specs/Shared-Agent-Configuration/README.md= (SAC-AREQ1): typing
+  =/<name> <args>= runs the command with those arguments. A launch whose
+  prompt is a command line should reach the agent as that line, with the
+  preamble on another channel or a later turn, as an empty start's preamble
+  rides the first follow-up.
+
+* Notes
+
+  - Typed into the TUI, the command expands with its arguments; the SAC-M8
+    matrix types it (=Drive::Tui=) for Copilot CLI.
+  - Other agents without a system-prompt channel are likely affected the same
+    way; only Copilot CLI was observed.
+
+* Resolution (2026-12-08, SAC-M8)
+
+  Operator decision (2026-12-08, relayed by sac-mgr): on an agent with no
+  system-prompt channel, the session preamble travels in the agent's native
+  instruction file at its session-private location (SAC-M3's instructions
+  channel), so the first user message is exactly what the user typed.
+  =AgentStartArgs::session_preamble_for_instruction_file=
+  (=crates/ah-cli/src/agent_config_launch.rs=) splits the composed first
+  turn into the preamble and the typed prompt (=SessionPreamble::split=) for
+  a fresh or seeded launch with a prompt, in a managed home, of an agent the
+  snapshot's system text has no channel on. The instructions emitter
+  (=crates/ah-agents/src/agent_config/instructions.rs=) puts the preamble at
+  the head of the instruction file, before the user's instructions, and
+  =apply_to_launch= gives the agent the typed line alone. Without a usable
+  file (no file form, host home, location occupied, remote executor) the
+  turn is unchanged. Claude Code, continuations and empty starts (preamble on
+  the first follow-up, delivered once) are unchanged.
+
+  Regression tests: =sac_m8_launch_prompt_reaches_the_agent_alone_and_the_preamble_rides_its_file=
+  (=crates/ah-cli/tests/agent_config_sac_m2.rs=; the real =ah= with a
+  recording stand-in for Codex, Gemini CLI, Qwen Code, Copilot CLI, OpenCode,
+  Goose, Grok, Amp and Antigravity CLI: the argument is exactly
+  =/review src/lib.rs=, the preamble heads the instruction file while the
+  agent runs, and the file is gone afterwards),
+  =sac_m8_preamble_and_instructions_share_the_file_in_order=,
+  =sac_m8_session_preamble_heads_the_instruction_file=
+  (=crates/ah-agents/tests/agent_config_sac_m3.rs=) and
+  =an_empty_start_keeps_its_preamble_for_the_first_follow_up=. The real-agent
+  case is =sac_m8_launch_prompt_command_expands_in_real_agent=
+  (=crates/ah-cli/tests/agent_config_sac_m8.rs=), not yet run. Spec:
+  =specs/Configuration.md= § "The session preamble of an =assembly= launch"
+  and =specs/Shared-Agent-Configuration/Instructions-and-Rules.md= § Delivery,
+  pending approval.
+
+  ZCode is not in the deterministic test (operator rule: zcode is never run
+  here; its launcher is not exercised even with a stand-in). Cursor CLI, Muse
+  and MiniMax Code have no instruction file, so their preamble still rides
+  the first turn.

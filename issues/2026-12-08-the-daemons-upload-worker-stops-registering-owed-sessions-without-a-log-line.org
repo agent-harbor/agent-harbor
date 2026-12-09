@@ -1,0 +1,71 @@
+#+TITLE: The daemon's upload worker stops registering owed sessions after the first few, without a log line
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the worker bounds its local steps like its requests and restarts a worker that ended (crates/ah-server/src/direct_upstream.rs: local_step, supervise)
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor-cli 0.6.22 on nixos-ci-bare-002 (daemon starts 11:10:20Z and 11:45:23Z); found by ni-diag and its investigator (bundle on m4: ~/.local/state/ni-diag/nixos-ci-bare-002-fbal-m2@agent-upgrades-20261208T113414Z)
+  :area: =crates/ah-server/src/direct_upstream.rs= (=run_upload_worker=, =register_in_bulk=, =prepare_registration=, =supervise=)
+  :spec: =specs/Auto-Daemonization.md= § AHR streaming upstream, "A server's slow answers and refusals"
+  :END:
+
+* Observed
+
+  After the daemon's 11:10:20Z start, 52 sessions were owed to the hub
+  (=upstream_session_owed=). The worker registered the first two in its order
+  (=158adb49= at 11:10:59, =17721f5d= at 11:11:04) and then nothing, for half
+  an hour: the live =681146cc= (fbal-m2, started 11:22) logged
+  =upstream_session_owed= and =local_session_registered= but never
+  =upstream_session_registered=. After the next start (11:45:23Z) it
+  registered none at all. No WARN or ERROR from =direct_upstream= followed
+  either start, and no outbox was written after it.
+
+  What it was not:
+  - not a failed request: every hub request is bounded by the request
+    timeout (30 s), and the first failure of a session's streak is a WARN;
+    none was logged;
+  - not a dead worker: release builds abort on a panic and the daemon lived;
+    the pool logged no offline or catalog change, so the worker's silent
+    returns did not fire;
+  - not an unreadable recording: =RecordingTail::catch_up= reads copies of
+    three of the owed recordings to their ends (=17738195=: 7,269 records,
+    1,986 acknowledged);
+  - not database contention on the second start (12 slow statements, no slow
+    pool acquires).
+
+  So the worker sat in an await that never ended. Its hub requests were
+  bounded, its local steps were not: =LocalSessions::describe= (on a daemon,
+  the REST session view and two database transactions), =adopt_name= and
+  =delete_session=. And the bulk registration prepares every live session
+  before it sends anything, so one description that never ends holds every
+  registration back, without a word. Which local step stalled on bare-002 is
+  not known: the daemon cannot be stack-dumped without root (ptrace_scope 1,
+  no gdb, a non-dumpable process under the runquota group), and a thread dump
+  shows no parked async task. The fix's WARN names it the next time.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § AHR streaming upstream: a request that
+  times out defers its session alone and the uploader goes on with the
+  others. The same must hold for the uploader's own steps, and a stall must
+  be visible in the log.
+
+* Fix
+
+  - =local_step= runs each local step (describe, adopt_name, delete) for at
+    most the request timeout; one that runs out is a WARN
+    (=upstream_local_step_stalled=, with the session and the step) and defers
+    that session (=Pass::RetrySession=); in the bulk preparation the session
+    is deferred, so a pass does not wait for it twice.
+  - =supervise= starts again a worker that ended while its server is still in
+    the pool, with a WARN (=upstream_worker_restarted=); a finished handle was
+    kept for the daemon's life before.
+  - Spec amended (the paragraph above).
+
+* Test
+
+  =crates/ah-server/tests/direct_upstream_stall.rs=: 50 live owed sessions,
+  the description of one never ends, a stand-in hub with the bulk route.
+  Before the fix none of the other 49 was registered within 4 s (bare-002's
+  picture); after it all are, a session started later is too, and a WARN
+  names the stalled session and =describe=.

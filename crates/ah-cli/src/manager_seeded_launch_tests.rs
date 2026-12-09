@@ -31,7 +31,7 @@ fn seed(watches: bool) -> SeedAssembly {
         watches: if watches {
             vec![ManagerSeedWatch {
                 name: "fleet-events".into(),
-                command: "ah agent monitor".into(),
+                command: "ah agent notifications".into(),
                 description: None,
             }]
         } else {
@@ -140,7 +140,7 @@ fn watches_are_armed_through_the_forks_first_message() {
     )
     .unwrap();
     let message = watches_message(&seed(true)).unwrap();
-    assert!(message.contains("`ah agent monitor`") && message.contains("re-arm"));
+    assert!(message.contains("`ah agent notifications`") && message.contains("re-arm"));
     assert!(with.fork.args.contains(&message));
     let without = plan(
         &seed(false),

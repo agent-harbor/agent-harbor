@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use ah_core::task_manager_wire::{
     PROMPT_ACK_AMBIGUOUS, PROMPT_ACK_DELIVERED, PROMPT_ACK_NOT_DELIVERED, PROMPT_ACK_PROCESSED,
-    PromptDeliveryAckPayload, PromptOperationPayload, TaskManagerMessage,
+    PROMPT_ACK_UNCONFIRMED, PromptDeliveryAckPayload, PromptOperationPayload, TaskManagerMessage,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -43,12 +43,14 @@ pub const ANSWER_SLACK: Duration = Duration::from_secs(15);
 pub enum BoundaryOutcome {
     /// Submitted, as a turn of its own, and the submit was confirmed.
     Delivered,
-    /// Never pasted (or its text stayed in the composer after every submit
-    /// key): it can be sent again.
+    /// Never pasted: it can be sent again.
     NotDelivered(String),
     /// Pasted, and whether it was submitted is unknown: never sent again on
     /// its own.
     Ambiguous(String),
+    /// Pasted and its submit key written; the recorder could not read the
+    /// composer to confirm the submit, and nothing showed the text stayed.
+    Unconfirmed,
 }
 
 /// Why a prompt could not be handed to a recorder at the boundary.
@@ -162,6 +164,7 @@ impl BoundaryPrompts {
             PROMPT_ACK_DELIVERED => BoundaryOutcome::Delivered,
             PROMPT_ACK_NOT_DELIVERED => BoundaryOutcome::NotDelivered(detail),
             PROMPT_ACK_AMBIGUOUS => BoundaryOutcome::Ambiguous(detail),
+            PROMPT_ACK_UNCONFIRMED => BoundaryOutcome::Unconfirmed,
             other => BoundaryOutcome::Ambiguous(format!(
                 "the recorder answered with an unknown outcome {other}: {detail}"
             )),

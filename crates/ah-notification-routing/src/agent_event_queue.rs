@@ -10,7 +10,7 @@
 //!
 //! The source survey established that the agents with native support
 //! consume external content through hooks that drain on each tool call or
-//! model step, not by tailing a pipe.  `ah agent monitor` (M2) is
+//! model step, not by tailing a pipe.  `ah agent notifications` (M2) is
 //! therefore *one reader* of this queue, not the primitive; the hook
 //! drainers, the typed steer call and the proxy note are other readers of
 //! the same rows.
@@ -1168,7 +1168,7 @@ impl AgentEventQueue {
     ///
     /// This is the read a **hook-mediated** reader needs
     /// (`specs/Agent-Notification-Channel.md` § "The primitive: a
-    /// session-scoped queue", milestone M4). `ah agent monitor` keeps its
+    /// session-scoped queue", milestone M4). `ah agent notifications` keeps its
     /// position in its own memory because it is one long-lived process; a
     /// hook is a fresh process on every tool call or model step, so its
     /// position lives in `agent_session_reader_cursors` (migration 0004)
@@ -1387,7 +1387,7 @@ impl AgentEventQueue {
     ///
     /// Two readers that deliver into the **same agent** use this to never hand
     /// it one event twice: the Active Proxy note (`proxy-inject`) skips what
-    /// the session's own `ah agent monitor` has written out
+    /// the session's own `ah agent notifications` has written out
     /// ([`crate::agent_session_presence::MONITOR_DELIVERED_READER`]).
     pub async fn peek_for_reader_above(
         &self,
@@ -1511,7 +1511,7 @@ impl AgentEventQueue {
     }
 
     /// [`Self::advance_reader_cursor`] for a batch [`Self::peek_for_reader_above`]
-    /// showed, refused whenever the session's own `ah agent monitor` may be
+    /// showed, refused whenever the session's own `ah agent notifications` may be
     /// delivering the same events into the same agent.
     ///
     /// Every check runs in **one write transaction**, after the writer lock is

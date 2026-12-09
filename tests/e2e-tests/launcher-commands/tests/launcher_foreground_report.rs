@@ -21,7 +21,7 @@
 //! proxy, so nothing can reach a provider. Nothing in Agent Harbor is mocked.
 //!
 //! The result is read the way a caller reads it: the report file in the store,
-//! `ah session report <id>`, and `ah agent monitor --session <id>` for the
+//! `ah session report <id>`, and `ah agent notifications --session <id>` for the
 //! `session.finished` event.
 //!
 //! @tag ah-cli
@@ -459,13 +459,13 @@ impl Fixture {
         }
     }
 
-    /// The one `session.finished` event `ah agent monitor` reads for the
+    /// The one `session.finished` event `ah agent notifications` reads for the
     /// session: a launch publishes it once, not once per layer that settles it.
     fn finished_event(&self, session_id: &str) -> serde_json::Value {
         let monitored = self.ah(&["agent", "monitor", "--session", session_id]);
         assert!(
             monitored.status.success(),
-            "`ah agent monitor --session {session_id}` drains the ended session's queue:\n{}",
+            "`ah agent notifications --session {session_id}` drains the ended session's queue:\n{}",
             self.describe(&monitored)
         );
         let mut finished: Vec<serde_json::Value> = String::from_utf8_lossy(&monitored.stdout)

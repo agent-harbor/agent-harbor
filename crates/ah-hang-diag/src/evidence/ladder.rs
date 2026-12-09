@@ -101,7 +101,7 @@ pub enum EscalationStep {
 /// capability record:
 ///
 ///   * `monitor` — the conclusion is published as a class-1 event onto the
-///     session's notification queue and streamed by `ah agent monitor`;
+///     session's notification queue and streamed by `ah agent notifications`;
 ///   * `auto_background` — the command shim takes the hung foreground command
 ///     over and returns the `[AH-ANTI-HALT]` block **in the tool result**, so
 ///     the conclusion reaches the agent in-band and the queue must not carry a
@@ -123,7 +123,7 @@ pub enum EscalationStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StallDelivery {
-    /// Publish to the session's notification queue (`ah agent monitor`).
+    /// Publish to the session's notification queue (`ah agent notifications`).
     #[default]
     Monitor,
     /// Already delivered in the command's own tool result (auto-backgrounding

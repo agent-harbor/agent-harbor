@@ -325,7 +325,8 @@ pub struct SessionDeliveryOperation {
     /// mirror and in-process projection.
     pub projection_completed_at: Option<String>,
     /// What confirmed the delivery ([`DELIVERY_EVIDENCE_STRUCTURED`],
-    /// [`DELIVERY_EVIDENCE_BOUNDARY`], [`DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED`]);
+    /// [`DELIVERY_EVIDENCE_BOUNDARY`], [`DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED`],
+    /// [`DELIVERY_EVIDENCE_CHANNEL`], [`DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED`]);
     /// `None` while nothing has.
     pub delivery_evidence: Option<String>,
     /// When the session's recorder saw the agent start the turn the message
@@ -344,6 +345,11 @@ pub const DELIVERY_EVIDENCE_BOUNDARY: &str = "boundary";
 /// a recorder that predates boundary delivery; nothing confirms it reached
 /// the agent.
 pub const DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED: &str = "terminal_unverified";
+/// [`SessionDeliveryOperation::delivery_evidence`]: the session's recorder
+/// typed the message at the agent's prompt boundary and wrote its submit key,
+/// and could not read the agent's composer to confirm the submit. Accepted,
+/// never delivered, and never processed.
+pub const DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED: &str = "boundary_unconfirmed";
 /// [`SessionDeliveryOperation::delivery_evidence`]: delivered on the
 /// session's notification channel as a `session.messaged` pointer, with no
 /// keystrokes (`specs/Agent-Notification-Channel.md` ANC-AREQ7). The row says
@@ -377,7 +383,8 @@ impl PromptStatus {
 
 impl SessionDeliveryOperation {
     /// How far the message got into the agent, by what confirmed it: a raw
-    /// terminal write confirms nothing, so it stays accepted.
+    /// terminal write, or a boundary submit the recorder could not confirm,
+    /// confirms nothing, so it stays accepted.
     pub fn prompt_status(&self) -> PromptStatus {
         if self.processed_at.is_some() {
             return PromptStatus::Processed;
@@ -390,7 +397,11 @@ impl SessionDeliveryOperation {
         let evidence_confirms = match self.delivery_evidence.as_deref() {
             // A channel pointer is delivered when the agent's reader wrote
             // it out, which only the notification store knows.
-            Some(DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED | DELIVERY_EVIDENCE_CHANNEL) => false,
+            Some(
+                DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED
+                | DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED
+                | DELIVERY_EVIDENCE_CHANNEL,
+            ) => false,
             // A row from before the evidence column, or a route that records
             // none, keeps what its state says.
             _ => true,
@@ -1621,17 +1632,42 @@ impl<'a> SessionDeliveryStore<'a> {
         operation_id: &str,
         owner: &str,
     ) -> SessionDeliveryStoreResult<()> {
+        self.acknowledge(operation_id, owner, None).await
+    }
+
+    /// [`Self::mark_acknowledged`], recording `evidence` in the same write.
+    /// For a route whose evidence **is** the delivery (a message delivered on
+    /// the session's notification channel, [`DELIVERY_EVIDENCE_CHANNEL`],
+    /// is published as a pointer only because the row says so): the row is
+    /// never acknowledged without it.
+    pub async fn mark_acknowledged_with_evidence(
+        &self,
+        operation_id: &str,
+        owner: &str,
+        evidence: &str,
+    ) -> SessionDeliveryStoreResult<()> {
+        self.acknowledge(operation_id, owner, Some(evidence)).await
+    }
+
+    async fn acknowledge(
+        &self,
+        operation_id: &str,
+        owner: &str,
+        evidence: Option<&str>,
+    ) -> SessionDeliveryStoreResult<()> {
         let mut tx = self.begin_operation().await?;
         let now = db_now_conn(tx.as_mut()).await?;
         let sql = portable_conn(
             tx.as_mut(),
             "UPDATE session_delivery_operations \
              SET state = 'acknowledged', transport_acked_at = ?, claim_owner = NULL, \
-                 claim_deadline = NULL, last_error = NULL, updated_at = ? \
+                 claim_deadline = NULL, last_error = NULL, \
+                 delivery_evidence = COALESCE(?, delivery_evidence), updated_at = ? \
              WHERE operation_id = ? AND state = 'in_flight' AND claim_owner = ?",
         );
         let affected = sqlx::query(&sql)
             .bind(&now)
+            .bind(evidence)
             .bind(&now)
             .bind(operation_id)
             .bind(owner)
