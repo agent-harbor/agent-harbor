@@ -51,5 +51,18 @@ tss-esapi = { version = "7.7", optional = true }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = { workspace = true }
 
+# The macOS decision key store (APR-AREQ12, piece 2): a Secure Enclave key
+# through Security.framework, its prompt through LAContext. The same versions
+# ah-macos-keychain and ah-user-presence use, so no new lockfile entry.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { workspace = true }
+core-foundation-sys = { workspace = true }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+security-framework = { version = "3.7", default-features = false }
+security-framework-sys = { version = "2.17", default-features = false, features = [
+  "OSX_10_13",
+] }
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

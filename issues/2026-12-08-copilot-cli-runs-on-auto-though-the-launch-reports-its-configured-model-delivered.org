@@ -59,3 +59,35 @@
     measurement waits for the Copilot row's test credential.
   - Copilot's =agents.copilot.model= record is =LAUNCHER= (the launcher's
     own option), not a measurement of Copilot CLI's interactive session.
+  - Agent Harbor's side, read from the code (2026-12-08, SAC-M8, no Copilot
+    run): the interactive launch carries the model. The record's
+    =LauncherModel= form sets the plan's default model
+    (=DeliveryPlan::model=); =apply_to_launch=
+    (=crates/ah-cli/src/agent_config_launch.rs=) copies it into
+    =AgentLaunchConfig::model= when the launch names none, in
+    =attach_agent_config=, which =run_launch= calls before every
+    adapter's =prepare_launch=; =CopilotAgent::prepare_launch=
+    (=crates/ah-agents/src/copilot.rs=) adds =--model <id>= and
+    =COPILOT_MODEL= in both modes. Test
+    =sac_m8_interactive_copilot_launch_carries_the_configured_model=
+    (=crates/ah-cli/tests/agent_config_sac_m2.rs=): a real interactive
+    =ah copilot= with =[agent-config.agents.copilot] model =
+    "claude-haiku-4.5"= and a recording stand-in for Copilot CLI is run with
+    =--interactive /review src/lib.rs … --model claude-haiku-4.5=; a launch
+    that names =--model gpt-5-mini= keeps it. So the first reading above
+    stands: what remains is how Copilot CLI 1.0.105's interactive session
+    treats the argument, to be measured with the row's test credential.
+  - Measured against the SAC-M8 stand-in provider (2026-12-09, arch,
+    Copilot CLI 1.0.105, dummy placeholder token, private home; logs under
+    =.result/sac-m8-standin/=): with =--model claude-haiku-4.5= on the
+    interactive launch's argv and a model catalog (=GET /models=) that did
+    not list that model, both requests of the command's turn named
+    =claude-sonnet-4= (=matrix-4.log=, the row failed its model line). With
+    the catalog listing =claude-haiku-4.5= as a Copilot catalog entry
+    (=llm-api-proxy test-server --catalog-model=), both named
+    =claude-haiku-4.5= and the model line passed (=matrix-5.log=,
+    =final-matrix.log=); Copilot CLI did not call =POST /auto= either time.
+    So Copilot CLI 1.0.105 honours =--model= when its catalog offers the
+    model and silently runs another when it does not. What the operator's
+    login's catalog offered on 2026-12-08, and why that run went to Auto,
+    is not measured (no real Copilot run); the issue stays open for that.

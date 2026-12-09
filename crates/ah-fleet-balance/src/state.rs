@@ -34,8 +34,10 @@ pub enum Resource {
 /// ready work (Balance-Model.md, Backlog supply `B`, decided 2026-11-27).
 /// An unknown supply takes no part in [`Supplies::throughput`],
 /// [`classify`] or [`deficit_sessions`]: it is never read as 0. The pool's
-/// state is `unknown` in either case, so `classify` and the deficit only
-/// ever see a known subset when a caller asks for them directly.
+/// state is `unknown` when the backlog is, and when the operator verdict is
+/// while a source of the operator signals exists; with no such source an
+/// unknown `O` leaves the state to the other three supplies (design choice
+/// of agent-upgrades 2026-12-07, `OperatorInput::source_present`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Supplies {
     /// `C`.
