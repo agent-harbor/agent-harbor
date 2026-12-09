@@ -1621,7 +1621,7 @@ pub async fn post_session_message(
 /// peer/advisor agent message. An **advisor** edge (`advisory` / under-granted
 /// category) is a `HoldForApproval` policy outcome (M3) and routes into the
 /// moderated-driving approval queue **instead of** reaching the agent directly; a
-/// granted, non-advisory peer message delivers directly as `[from: <peer> (agent)]`.
+/// granted, non-advisory peer message delivers directly as the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`).
 pub async fn post_agent_message(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     axum::Extension(principal): axum::Extension<RequestPrincipal>,

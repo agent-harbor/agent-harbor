@@ -12016,10 +12016,20 @@ fn prompt_delivery_error_has_reportable_operation(
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<crate::middleware::tenant::RequestPrincipal>,
+    data_principal: Option<Extension<crate::data_auth::DataPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
 ) -> ServerResult<Response> {
+    // A session sending as itself, by its own capability token (ANC-AREQ7):
+    // the token alone names the sender, from the server's record.
+    let sender = match data_principal {
+        Some(Extension(crate::data_auth::DataPrincipal::AgentSession {
+            session_id: sender_id,
+            ..
+        })) => Some(session_sender_of(&state, &sender_id, &session_id, &payload).await?),
+        _ => None,
+    };
     // The body is checked first, so an invalid one is refused here for a
     // fleet session too; a session this server does not hold is looked up
     // in its fleet, as for a priority change.
@@ -12048,6 +12058,18 @@ pub async fn prompt_session(
         )
         .await);
     }
+    if let Some(sender) = &sender {
+        if let Err(wait) = crate::session_sender::admit(
+            &sender.session_id,
+            &session_id,
+            state.config.rate_limit.session_messages_per_minute,
+            state.config.rate_limit.session_messages_per_target_per_minute,
+            std::time::Instant::now(),
+        ) {
+            return Ok(session_message_bound_reached(wait));
+        }
+    }
+    let participant = sender.as_ref().map(|sender| sender.participant()).or(participant);
     deliver_admitted_prompt(
         &state,
         &tenant_ctx,
@@ -12055,9 +12077,64 @@ pub async fn prompt_session(
         session,
         participant,
         payload,
+        sender.as_ref(),
     )
     .await
     .map(IntoResponse::into_response)
+}
+
+/// The sending session a session capability token names, for a message to
+/// `target`: from the server's record of it. A body `from` beside the token,
+/// or a message to itself, is `400` (`specs/REST-Service/API.md` § Send
+/// Prompt to Existing Session, "A session as the sender").
+async fn session_sender_of(
+    state: &AppState,
+    sender_id: &str,
+    target: &str,
+    payload: &SessionPromptRequest,
+) -> ServerResult<crate::session_sender::SenderIdentity> {
+    if payload.from.is_some() {
+        return Err(ServerError::BadRequest(
+            "a session's capability token names the sender; a request carrying one takes no \
+             `from`"
+                .to_string(),
+        ));
+    }
+    if sender_id == target {
+        return Err(ServerError::BadRequest(
+            "a session cannot send a message to itself".to_string(),
+        ));
+    }
+    let sender = state
+        .session_store
+        .get_session(sender_id)
+        .await
+        .map_err(|error| ServerError::Internal(format!("look up the sending session: {error}")))?
+        .ok_or_else(|| {
+            ServerError::DataAuthRequired(
+                "the session capability token's session does not exist".to_string(),
+            )
+        })?;
+    Ok(crate::session_sender::SenderIdentity::of(&sender.session))
+}
+
+/// `429` for a session message past its sender's or its target's bound, with
+/// when to try again. Nothing was recorded.
+fn session_message_bound_reached(wait: std::time::Duration) -> Response {
+    let mut response = (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "code": "session_message_bound",
+            "message": "too many messages from this session, or to that one, in the last \
+                        minute; nothing was sent",
+            "retryAfterSeconds": wait.as_secs(),
+        })),
+    )
+        .into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&wait.as_secs().to_string()) {
+        response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 /// Deliver a prompt to a session this server runs, never relaying it: what a
@@ -12087,6 +12164,7 @@ pub async fn prompt_session_here(
         session,
         participant,
         payload,
+        None,
     )
     .await;
     if delivered.is_err() {
@@ -12269,6 +12347,7 @@ async fn deliver_admitted_prompt(
     session: InternalSession,
     participant: Option<ah_rest_api_contract::Participant>,
     payload: SessionPromptRequest,
+    sender: Option<&crate::session_sender::SenderIdentity>,
 ) -> ServerResult<Json<SessionPromptResponse>> {
     let message = payload.prompt.trim();
 
@@ -12277,12 +12356,18 @@ async fn deliver_admitted_prompt(
     // resume recipe, and records history only after that route succeeds.
     let operation_id =
         payload.operation_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let idempotency_key = serde_json::to_string(&serde_json::json!({
+    let mut identity = serde_json::json!({
         "version": 1,
         "prompt": &payload.prompt,
         "from": &payload.from,
-    }))
-    .map_err(|error| ServerError::Internal(format!("serialize prompt identity: {error}")))?;
+    });
+    // The sending session, as the server recorded it from its token: what
+    // the channel route reads to frame the text inline (ANC-AREQ7).
+    if let Some(sender) = sender {
+        identity["fromSession"] = sender.recorded();
+    }
+    let idempotency_key = serde_json::to_string(&identity)
+        .map_err(|error| ServerError::Internal(format!("serialize prompt identity: {error}")))?;
     let delivery_store = state
         .session_store
         .session_delivery_store(tenant_ctx.org_id().as_str())
@@ -12363,7 +12448,11 @@ async fn deliver_admitted_prompt(
             session_id: &session_id,
             liveness_status: session.session.status,
             message,
-            deliverer: ah_rest_api_contract::SessionDeliverer::Human,
+            deliverer: if sender.is_some() {
+                ah_rest_api_contract::SessionDeliverer::System
+            } else {
+                ah_rest_api_contract::SessionDeliverer::Human
+            },
             from: participant,
             operation_id: operation_id.clone(),
             idempotency_key,

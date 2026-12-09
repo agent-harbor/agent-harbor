@@ -234,6 +234,7 @@ pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;
 pub mod session_queue;
+pub mod session_sender;
 pub mod session_snapshot_intents;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
