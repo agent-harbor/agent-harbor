@@ -2097,7 +2097,8 @@ The new build started by an in-place exec in `db-claimed` mode stops
 before its first database write, migration, lease or ownership claim,
 with an error that names the rolling restart. The hand-over fails, and the
 previous build keeps serving. Single-node and single-owner hubs are
-unaffected.
+unaffected (approved by the operator on 2026-12-09, relayed by
+agent-upgrades).
 
 ### FHA-AREQ5: A verified copy from SQLite to PostgreSQL with a bounded cutover `[status:approved]` (operator, 2026-12-01)
 

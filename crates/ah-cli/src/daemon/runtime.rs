@@ -1439,6 +1439,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut exec_requests =
         super::exec_in_place::ExecRequests::install(config.exec_in_place, &config.pid_file_path)?;
     super::exec_in_place::log_startup();
+    // FHA-M8: before anything touches the database. A hub replica sharing its
+    // database is never handed over in place; the new build of such a
+    // hand-over stops here, and the previous build keeps serving.
+    super::exec_in_place::refuse_a_replica_sharing_its_database()?;
     // The new build of an in-place hand-over opens its databases without
     // migrating them until it commits, right before it serves: until then a
     // failure runs the previous build again, which must find its database as

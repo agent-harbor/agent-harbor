@@ -627,7 +627,9 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               in `db-claimed` mode stops before its
                               first database write, migration, lease or
                               ownership claim. It fails the hand-over,
-                              and the previous build keeps serving.
+                              and the previous build keeps serving
+                              (approved 2026-12-09 by operator,
+                              relayed by agent-upgrades).
   AH_NODE_ID                  This replica's id: stable across its
                               restarts, distinct between replicas.
                               Required in `db-claimed` mode; a single
