@@ -1025,7 +1025,7 @@ async fn ask_user_cli_exit_statuses() {
             && again.stderr.contains(&handed_at_ms.to_string())
             && !again.stderr.contains("inbox item")
             && !again.stderr.contains(&format!("{on_terminal}@"))
-            && again.stderr.contains("ah agent monitor"),
+            && again.stderr.contains("ah agent notifications"),
         "a second hand-over is refused, naming the command and since when it is with a person: \
          {again}"
     );
@@ -1223,7 +1223,7 @@ async fn test_a_command_with_a_person_when_a_passthrough_session_ends_is_recorde
         handed.ok()
             && handed.stdout.contains(&id)
             && handed.stdout.contains("waits for a person")
-            && handed.stdout.contains("ah agent monitor"),
+            && handed.stdout.contains("ah agent notifications"),
         "the command is handed to a person: {handed}\n{}",
         diagnostics(&log)
     );

@@ -6,7 +6,9 @@
 # Linux release builds, and run their libc-facing unit tests against musl
 # (the `sandbox-crates-musl` Nix check, nix/packages.nix). prek runs it only
 # when the pushed range touches a sandbox crate, a crate they depend on, the
-# lockfile or the Nix build of the check (`files` in .pre-commit-config.yaml).
+# lockfile, the Cargo configuration, the flake or the Nix build of the check
+# (`files` in .pre-commit-config.yaml). scripts/hooks/test_sandbox_musl_trigger.py
+# checks that pattern against the `cargo metadata` closure of the gated crates.
 #
 # Why: the release builds link against musl, and the libc crate does not
 # define every glibc function for musl (`statx`, for one, only under

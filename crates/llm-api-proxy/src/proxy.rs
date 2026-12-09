@@ -2477,7 +2477,7 @@ pub struct LlmApiProxy {
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
     /// Agent Notification Channel M9: each prepared session's first-response
-    /// `ah agent monitor` bootstrap, keyed by the session's API key. Kept
+    /// `ah agent notifications` bootstrap, keyed by the session's API key. Kept
     /// apart from [`SessionConfig`], which identical routing configurations
     /// share: the bootstrap's at-most-once latch belongs to one session.
     monitor_bootstraps:
@@ -2831,7 +2831,7 @@ impl LlmApiProxy {
         Ok(())
     }
 
-    /// Bootstrap `ah agent monitor` on the first qualifying request of the
+    /// Bootstrap `ah agent notifications` on the first qualifying request of the
     /// session whose API key is `api_key` (Agent Notification Channel M9,
     /// [`crate::monitor_bootstrap`]). The spec's ledger must be writable by
     /// this proxy; a bootstrap that cannot be audited is refused. The spec

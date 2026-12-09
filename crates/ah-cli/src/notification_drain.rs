@@ -39,7 +39,7 @@
 //!     the hook's ([`HOOK_READER`], at most [`MAX_EVENTS_PER_DELIVERY`] per
 //!     drain), the `proxy-inject` reader of the Active Proxy note (M5), whose
 //!     transparent-capture proxy runs in the sandbox with the agent and is denied
-//!     the same write, the session's own `ah agent monitor`
+//!     the same write, the session's own `ah agent notifications`
 //!     ([`DrainReader::Monitor`]), which records its presence and its deliveries
 //!     through it so the note never delivers what the monitor streams, or the
 //!     `tui-inject` reader of TUI injection (M6, [`DrainReader::TuiInject`]),
@@ -131,7 +131,7 @@ pub enum DrainReader {
     /// The `proxy-inject` reader: the response note of a transparent-capture
     /// proxy that runs inside the sandbox with its agent (M5).
     ProxyInject,
-    /// The session's own `ah agent monitor`, inside the sandbox with its
+    /// The session's own `ah agent notifications`, inside the sandbox with its
     /// agent: it drains nothing, and records through the endpoint its
     /// presence and, before every write, how far it is about to deliver
     /// ([`MonitorPresence`]), so the Active Proxy note sees it (M5).
@@ -943,7 +943,7 @@ pub const ENV_NOTIFICATION_DRAIN_SOCKET: &str = "AH_NOTIFICATION_DRAIN_SOCKET";
 pub const ENV_NOTIFICATION_PROXY_DRAIN_SOCKET: &str = "AH_NOTIFICATION_PROXY_DRAIN_SOCKET";
 
 /// The socket of a monitor endpoint bound outside the sandbox (M5): the
-/// session's own `ah agent monitor`, which runs in the sandbox with its agent
+/// session's own `ah agent notifications`, which runs in the sandbox with its agent
 /// and is denied the database write, records its presence and its deliveries
 /// through it. Scoped by [`ENV_NOTIFICATION_DRAIN_SESSION_ID`] like the others.
 /// `ah sandbox` hands it down to a nested `ah agent start`, which scrubs it

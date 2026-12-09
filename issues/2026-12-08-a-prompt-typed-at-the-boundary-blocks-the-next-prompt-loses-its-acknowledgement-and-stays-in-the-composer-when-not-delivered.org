@@ -1,0 +1,136 @@
+#+TITLE: A prompt typed at the boundary blocks the next prompt, can lose its acknowledgement, and stays in the composer when "not delivered"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: a code review of agent-harbor =agents= @ 3509fb68ddfe ("fix(delivery): type a live session's prompt at the agent's boundary"), the review owed before landing; nothing was run
+  :area: =crates/ah-rest-server/src/session_delivery.rs= (live delivery order), =crates/ah-tui/src/record.rs= (=send_prompt_acks=), =crates/ah-tui/src/notification_inject.rs= (=verify=, =turn_started=), =specs/Session-Lifecycle.md= § Unified Delivery
+  :END:
+
+* Observed
+
+  Found by reading the code. Each item gives the scenario that fails.
+
+** 1. A second prompt to a busy session is rejected after 35 seconds
+
+   =deliver= lets only the oldest unresolved operation of a session through
+   and waits for it at most =LIVE_DELIVERY_ORDER_TIMEOUT= (35 s,
+   =session_delivery.rs= line 104, used at line 867). Since 3509fb68ddfe, a
+   prompt stays =in_flight= while the recorder holds it for the agent's
+   boundary, which takes up to two minutes plus the confirmation (the server
+   renews its lease for that, line 650).
+
+   Scenario: the agent is two minutes into a turn. =ah session prompt A= waits
+   for the boundary. =ah session prompt B=, sent a few seconds later, waits
+   behind A, reaches the 35 s deadline and is refused with "timed out waiting
+   for the earlier ordered input". Before 3509fb68ddfe, A's raw write ended at
+   once and B was never blocked.
+
+   The recorder's own ordered queue (tested by
+   =prompts_are_typed_in_order_one_boundary_each=) never receives a second
+   prompt in production, because the server never sends one while the first
+   is held. This contradicts Session-Lifecycle.md line 143: "The recorder
+   holds it in an ordered queue". No test sends two prompts through the
+   server.
+
+** 2. Prompt acknowledgements travel on the frame path that drops under backpressure
+
+   =send_prompt_acks= (=record.rs= around line 6895) sends =PromptDeliveryAck=
+   with =RecorderControlLink::forward_frame=. That path is documented as "may
+   be dropped under backpressure" (=recorder_control_link.rs=, the method's
+   doc comment): it is =try_send=, and while the link is down only size
+   updates survive. =send_frame= is the reliable path, which queues a frame
+   for the next connection.
+
+   A submitted prompt starts a burst of terminal output, so the queue is most
+   likely to be full exactly when the =delivered= and =processed= answers are
+   sent. A dropped answer leaves the server waiting until its bound runs out,
+   and the operation becomes =uncertain=. An =uncertain= operation then blocks
+   every later delivery to that session ("blocked by uncertain earlier
+   operation"). The answers =abandon_prompts= sends while the recorder ends
+   are dropped the same way.
+
+** 3. "Not delivered after the third Enter" leaves the prompt in the composer, and the operator's held input is written after it
+
+   When the text is still in the composer after the third carriage return,
+   =verify= answers =NotDelivered= ("stayed") and then writes the operator
+   input it held. The unit test asserts exactly this
+   (=notification_inject.rs= around line 1744: =written.last()= is the held
+   input, "the held input follows").
+
+   The server records =rejected=, and Session-Lifecycle.md lines 166 to 175
+   tell the caller it "may send it again". But the message is in the agent's
+   composer, with the operator's keystrokes appended. A resend waits behind
+   that unsent text. The operator's next Enter submits the stale prompt mixed
+   with their own text, so the message can arrive twice, once as part of a
+   turn that is not its own.
+
+** 4. "Processed" can be credited to a turn the prompt did not start (likely)
+
+   =turn_started= gives =awaiting_processed= to the next turn start of any
+   kind. Three cases go wrong:
+   - With a mid-turn steering boundary, the prompt joins the running turn and
+     no new turn starts, so the operator's next turn, possibly minutes later,
+     is recorded as the prompt's =processed=.
+   - The same happens after a submit accepted on a composer the screen
+     cannot read.
+   - A second delivered prompt overwrites =awaiting_processed=, so the first
+     is never marked processed.
+
+** 5. The spec and the API disagree about an unreadable composer
+
+   Session-Lifecycle.md line 163 says "A composer the screen cannot read is
+   taken as submitted once the carriage return was written". REST-Service/API.md
+   line 4220 defines =delivered= as "the agent received it as a turn of its
+   own". An agent with no composer declaration therefore gets =delivered=
+   from the carriage return alone. The repository's integration test's
+   stand-in agent most likely reads as unreadable, so the verify-and-retry
+   path is not exercised end to end.
+
+** Test gaps
+
+   - No test drives the server's real =deliver_at_boundary= against
+     =BoundaryPrompts=: the unit tests stub =deliver_prompt_at_boundary= in
+     =DeliveryRecordingController=, and the test file's header does not
+     justify the new stub, as the repository requires for every mock.
+   - Nothing tests these cases: lease renewal, two prompts to one session
+     (item 1), a lost acknowledgement (item 2), or verification on an
+     unreadable composer (item 5).
+
+* Expected
+
+  Session-Lifecycle.md § Unified Delivery, as landed with 3509fb68ddfe:
+  - the recorder holds prompts "in an ordered queue", so a second prompt
+    waits behind the first rather than failing on a server timeout shorter
+    than the hold;
+  - a _not delivered_ message is one the gate "never pasted", and the caller
+    "may send it again". So a message that was pasted and is still in the
+    composer is not _not delivered_. Proposed: it is _ambiguous_
+    (=uncertain=), and the spec's _not delivered_ bullet drops "the text
+    stayed in the composer after the third carriage return";
+  - an answer "like a structured acknowledgement" reaches the server. The
+    acknowledgements belong on the reliable frame path.
+
+  For items 4 and 5 the specs are not precise enough. Proposed: =processed=
+  is credited only to a turn whose start follows this prompt's verified
+  submit, with no other submit in between. Under a mid-turn boundary,
+  =processed= is the end of that turn. =delivered= on an unreadable composer
+  either gets its own evidence value or the API definition says it is
+  unconfirmed.
+
+* Evidence
+
+  - =git show 3509fb68ddfe= and the files named under =:area:=, read at
+    =origin/agents= on 2026-12-08.
+  - What the review found sound:
+    - an operation id is typed at most once;
+    - a notice and a prompt never share one composer;
+    - a repeated Enter never submits the operator's text;
+    - dim suggestions are ignored;
+    - =paste_safe= replaces ESC, so =ESC[201~= cannot close the paste;
+    - the capability marker is accepted only on an attested recorder
+      connection;
+    - the four migration checksums match the fixture.
+  - Owner: ra-cli-start (agent-upgrades' lane), who wrote 3509fb68ddfe.
+    Fixes go forward on =agents=.

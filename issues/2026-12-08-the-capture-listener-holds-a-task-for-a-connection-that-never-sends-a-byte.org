@@ -1,0 +1,55 @@
+#+TITLE: The capture listener holds a task for a connection that never sends a byte
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-08
+  :resolved: 2026-12-08
+  :observed_in: agent-harbor =agents= at =477cf0fe572f= (SAC-M8 review on arch); found by reading the code
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=handle_tcp_mitm_connection=, the first =stream.peek= of the 8-byte prefix)
+  :END:
+
+* Observed
+
+  =handle_tcp_mitm_connection= first peeks 8 bytes to tell a =CONNECT=
+  request from a redirected TLS connection. That peek has no deadline. A client
+  that connects to the capture listener and sends nothing keeps its task (and
+  its socket) alive for as long as the connection stays open. The later
+  ClientHello read is bounded (10 s, SAC-M8), but it is never reached.
+
+* Expected
+
+  =specs/LLM-Request-Capture.md= (Transparent interpose/MITM path, step 4)
+  bounds the ClientHello read so a stalled client cannot hold the listener.
+  The prefix read is the same kind of read and should have the same kind of
+  bound: a connection that has sent no complete prefix within the deadline is
+  closed, and a test shows it.
+
+* Notes
+
+  - The listener binds loopback for one launch, so the reach is local
+    processes of that host; it is a resource leak, not an interception gap.
+  - Not introduced by SAC-M8; recorded during its review.
+
+* Resolution (2026-12-08, SAC-M8)
+
+  =handle_tcp_mitm_connection= (=crates/llm-api-proxy/src/mitm.rs=) now
+  takes one deadline when it accepts a connection, =FIRST_BYTES_DEADLINE=
+  (10 s, the bound the ClientHello read already had), and both reads that
+  route the connection run against it: the 8-byte prefix that tells a
+  =CONNECT= from a redirected TLS connection, then the ClientHello. Both go
+  through one helper, =peek_until=, which checks the deadline on every pass
+  as well as around the read, so a peek that keeps returning the same short
+  read (=timeout_at= polls its future before its timer and never fires
+  there) cannot spin past it. The prefix read stops early once the bytes can
+  no longer begin =CONNECT = (a TLS record starts with =0x16=), so a TLS
+  client is not held for eight bytes. A connection with no complete prefix
+  by the deadline is closed, neither intercepted nor relayed.
+
+  Regression test: =raw_tls_mitm_closes_a_connection_that_sends_no_prefix=
+  (=crates/llm-api-proxy/tests/raw_tls_mitm.rs=): one client that sends
+  nothing and one that sends =CONN= and stops are both closed within 20 s,
+  and neither reaches the unrouted host. =specs/LLM-Request-Capture.md=
+  (Transparent interpose/MITM path, step 4) now states that the bound covers
+  the first bytes.
+

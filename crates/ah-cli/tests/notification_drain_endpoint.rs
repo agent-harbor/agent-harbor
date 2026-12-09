@@ -1966,7 +1966,7 @@ async fn test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_
     );
 }
 
-/// Spawn the session's own `ah agent monitor` inside `ah sandbox --mode
+/// Spawn the session's own `ah agent notifications` inside `ah sandbox --mode
 /// static --no-escape --session-id <session>`, the way an agent of that
 /// session starts it itself — no bootstrap, no flags beyond the database it
 /// names (which the sandbox hides from it: `Sensitive-Data-Sources.md` § "The
@@ -2239,7 +2239,7 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
 
 /// **A sandboxed monitor following another session is refused, and says
 /// why.** An agent of session S, inside `ah sandbox --mode static --no-escape
-/// --session-id S`, runs `ah agent monitor --session C` for a session C it
+/// --session-id S`, runs `ah agent notifications --session C` for a session C it
 /// launched. The sandbox hides the daemon database, and the monitor endpoint
 /// `ah sandbox` hosts is scoped to S, so no route reads C's queue in there
 /// (`specs/Agent-Notification-Channel.md` § "The command"). The monitor exits

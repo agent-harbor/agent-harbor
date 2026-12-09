@@ -418,7 +418,7 @@ fn handover_refusal(
              `ah agent kill {id}` and ask the user, in your reply, to run it themselves"
         ),
         HandoverRefusal::AlreadyWithPerson => "it stays with the person until they hand it \
-             back or it ends, and `ah agent monitor` reports when it does; keep working or end \
+             back or it ends, and `ah agent notifications` reports when it does; keep working or end \
              your turn"
             .to_string(),
         // Only a hand-back is refused this way; an `ask-user` answer

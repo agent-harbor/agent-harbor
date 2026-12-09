@@ -6880,7 +6880,7 @@ fn send_prompt_acks(
     use crate::notification_inject::PromptOutcome;
     use ah_core::task_manager_wire::{
         PROMPT_ACK_AMBIGUOUS, PROMPT_ACK_DELIVERED, PROMPT_ACK_NOT_DELIVERED, PROMPT_ACK_PROCESSED,
-        PromptDeliveryAckPayload,
+        PROMPT_ACK_UNCONFIRMED, PromptDeliveryAckPayload,
     };
     for ack in tui_injection.take_prompt_acks() {
         let Some(link) = link else {
@@ -6891,8 +6891,11 @@ fn send_prompt_acks(
             PromptOutcome::NotDelivered(why) => (PROMPT_ACK_NOT_DELIVERED, why),
             PromptOutcome::Ambiguous(why) => (PROMPT_ACK_AMBIGUOUS, why),
             PromptOutcome::Processed => (PROMPT_ACK_PROCESSED, String::new()),
+            PromptOutcome::Unconfirmed => (PROMPT_ACK_UNCONFIRMED, String::new()),
         };
-        link.forward_frame(TaskManagerMessage::PromptDeliveryAck(
+        // Never dropped: a lost answer leaves the server holding the
+        // operation, and every later message to the session behind it.
+        link.queue_frame(TaskManagerMessage::PromptDeliveryAck(
             PromptDeliveryAckPayload {
                 operation_id: ack.operation_id.into_bytes(),
                 accepted,
@@ -9229,7 +9232,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         ));
     }
     // Every process of a session carries its id, whatever launched the
-    // recording. It is what `ah agent monitor`, `ah agent list-background`
+    // recording. It is what `ah agent notifications`, `ah agent list-background`
     // and the rest resolve the session from without a flag, and it is the
     // tag the crash-recovery sweep matches in a process's **kernel**
     // environment when a descendant has double-forked away from every other

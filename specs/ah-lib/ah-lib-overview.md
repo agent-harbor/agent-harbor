@@ -8,7 +8,7 @@ Namespace `AHLIB`.
 
 <a id="ahlib-areq1"></a>
 
-### AHLIB-AREQ1: ah-lib carries world data, updated independently of Agent Harbor releases behind a stable, versioned contract `[status:proposed]`
+### AHLIB-AREQ1: ah-lib carries world data, updated independently of Agent Harbor releases behind a stable, versioned contract `[status:approved]`
 
 Stated by the operator on 2026-12-08:
 

@@ -217,7 +217,10 @@ The production-grade path is transparent capture:
    with the host's own certificate. Collection mode refuses it instead. The
    SNI is read without consuming the ClientHello, and a connection that has
    not sent its whole ClientHello record within 10 seconds is closed, neither
-   intercepted nor relayed.
+   intercepted nor relayed. The same bound covers the connection's first
+   bytes, read to tell a `CONNECT` request from a redirected TLS connection:
+   the 10 seconds run from accepting the connection, so one that sends
+   nothing, or stops inside its first bytes, is closed when they pass.
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream
@@ -228,7 +231,7 @@ The production-grade path is transparent capture:
    the launcher passes `--monitor-bootstrap <spec>` (and `--ah-session-id`
    explicitly), and the MITM answers the session's first main-loop Anthropic
    Messages request — of the agent's own top-level conversation, when it
-   qualifies — with the Agent Harbor-synthesized `ah agent monitor` launch turn
+   qualifies — with the Agent Harbor-synthesized `ah agent notifications` launch turn
    instead of forwarding it. The turn is recorded in
    `<out-dir>/synthesized-turns.jsonl`, is not emitted as an LLM API call, and
    is folded out of every later request before it is forwarded

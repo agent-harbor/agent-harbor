@@ -19,14 +19,20 @@ pub mod recorded_execution;
 pub mod recovery_decision;
 pub mod recovery_instruction_text;
 pub mod recovery_registry_report;
+#[cfg(target_os = "linux")]
+pub mod replacement_stop;
 pub mod requirements;
 #[cfg(target_os = "linux")]
 pub mod runner_adoption;
 pub mod runner_reports;
 pub mod runner_settings;
+#[cfg(target_os = "linux")]
+pub mod runner_stop;
 pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod session_oom;
+#[cfg(target_os = "linux")]
+pub mod session_pause;
 
 pub use canonical_launch::{
     CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, WORKSPACE_BINDING_SETTING, WORKSPACE_BOUND,

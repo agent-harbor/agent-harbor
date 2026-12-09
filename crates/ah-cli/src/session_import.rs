@@ -1597,33 +1597,39 @@ fn convert_lines(header: &ImportHeader, format: RecordFormat, bytes: &[u8]) -> C
         let (timestamp, projection) = project_record(&mut context, format, line_offset, text);
         builder.push_record(timestamp, projection);
     }
-    let recognized_records_only = builder.unrecognized_records == 0
-        && builder.unconverted_inputs == 0
-        && match format {
-            RecordFormat::ClaudeCode { .. } => builder.stats.native_records > 0,
-            // A Codex rollout says what it is in its `session_meta` header,
-            // as `holds_recognized_records` requires of a read.
-            RecordFormat::Codex => builder.session_headers > 0,
-            // The Grok reader converts or names a reason for every record
-            // type it knows and hands any other on as `Unknown`
-            // (`GrokSessionWatcher::no_event_reason`), so a transcript whose
-            // every record was understood and none converted is an empty
-            // session: Grok 1.0.77 writes `chat_history.jsonl` with its
-            // `system` record when a session starts, and the skill and memory
-            // listing (a synthetic `system_reminder` user record) right after
-            // it, before the user's first prompt (FSA2m, m1-mini).
-            RecordFormat::Grok => builder.stats.native_records > 0,
-            // Gemini CLI's reader converts every record shape Gemini CLI
-            // writes, names a reason for each that converts to no event and
-            // hands any other on as `Unknown` (`GeminiRecordReader::read`).
-            // The file must start with its metadata record, which says it is
-            // a Gemini CLI session: one of that record alone is what Gemini
-            // CLI writes for a session that never got a prompt (FSA8,
-            // high-mem-server).
-            RecordFormat::Gemini => builder.session_headers > 0,
-            // No other line format's record vocabulary is pinned yet.
-            _ => false,
-        };
+    // A file of no bytes, which the agent created and never wrote, has no
+    // record at all: an empty session in every format
+    // (`specs/Native-Session-Migration.md` R2), as the audit counts it. A
+    // file whose only line has no newline yet is not empty: that record is
+    // still being written.
+    let recognized_records_only = bytes.is_empty()
+        || (builder.unrecognized_records == 0
+            && builder.unconverted_inputs == 0
+            && match format {
+                RecordFormat::ClaudeCode { .. } => builder.stats.native_records > 0,
+                // A Codex rollout says what it is in its `session_meta` header,
+                // as `holds_recognized_records` requires of a read.
+                RecordFormat::Codex => builder.session_headers > 0,
+                // The Grok reader converts or names a reason for every record
+                // type it knows and hands any other on as `Unknown`
+                // (`GrokSessionWatcher::no_event_reason`), so a transcript whose
+                // every record was understood and none converted is an empty
+                // session: Grok 1.0.77 writes `chat_history.jsonl` with its
+                // `system` record when a session starts, and the skill and memory
+                // listing (a synthetic `system_reminder` user record) right after
+                // it, before the user's first prompt (FSA2m, m1-mini).
+                RecordFormat::Grok => builder.stats.native_records > 0,
+                // Gemini CLI's reader converts every record shape Gemini CLI
+                // writes, names a reason for each that converts to no event and
+                // hands any other on as `Unknown` (`GeminiRecordReader::read`).
+                // The file must start with its metadata record, which says it is
+                // a Gemini CLI session: one of that record alone is what Gemini
+                // CLI writes for a session that never got a prompt (FSA8,
+                // high-mem-server).
+                RecordFormat::Gemini => builder.session_headers > 0,
+                // No other line format's record vocabulary is pinned yet.
+                _ => false,
+            });
     let mut converted = builder.finish(header, ConversionMode::Lines, true);
     converted.recognized_records_only = recognized_records_only;
     converted
