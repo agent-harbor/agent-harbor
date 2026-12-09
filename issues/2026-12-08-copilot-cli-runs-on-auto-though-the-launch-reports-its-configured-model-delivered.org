@@ -59,3 +59,21 @@
     measurement waits for the Copilot row's test credential.
   - Copilot's =agents.copilot.model= record is =LAUNCHER= (the launcher's
     own option), not a measurement of Copilot CLI's interactive session.
+  - Agent Harbor's side, read from the code (2026-12-08, SAC-M8, no Copilot
+    run): the interactive launch carries the model. The record's
+    =LauncherModel= form sets the plan's default model
+    (=DeliveryPlan::model=); =apply_to_launch=
+    (=crates/ah-cli/src/agent_config_launch.rs=) copies it into
+    =AgentLaunchConfig::model= when the launch names none, in
+    =attach_agent_config=, which =run_launch= calls before every
+    adapter's =prepare_launch=; =CopilotAgent::prepare_launch=
+    (=crates/ah-agents/src/copilot.rs=) adds =--model <id>= and
+    =COPILOT_MODEL= in both modes. Test
+    =sac_m8_interactive_copilot_launch_carries_the_configured_model=
+    (=crates/ah-cli/tests/agent_config_sac_m2.rs=): a real interactive
+    =ah copilot= with =[agent-config.agents.copilot] model =
+    "claude-haiku-4.5"= and a recording stand-in for Copilot CLI is run with
+    =--interactive /review src/lib.rs … --model claude-haiku-4.5=; a launch
+    that names =--model gpt-5-mini= keeps it. So the first reading above
+    stands: what remains is how Copilot CLI 1.0.105's interactive session
+    treats the argument, to be measured with the row's test credential.

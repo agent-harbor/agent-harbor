@@ -1001,7 +1001,9 @@ it). The mechanism is `ah_server::exec_handover`; the daemon's side is
    request id, and the installed-version directory and store it publishes,
    step 4) and sends the daemon `SIGWINCH`, whose default disposition is to
    ignore it, so a daemon of an older build is not killed by it: the
-   coordinator reports that the request was not taken and names the operator action.
+   coordinator reports that the request was not taken and names the operator action:
+   stop that daemon with its clean stop, `SIGTERM` by its pid (`kill -TERM <pid>`;
+   `ah` has no stop command), then rerun the activation.
 3. **Check, then drain.** The daemon takes the request, runs the target
    (`--version` must succeed) and records `accepted` with the target's file
    identity (device, inode, size, modification time, mode and owner, the same
@@ -1784,7 +1786,15 @@ The generic command is safe for activation hooks:
   daemon binary that can answer `--version`, before attempting handoff or
   recording it as the current installed version.
 - If no daemon PID file exists, or if the PID file is stale, it exits
-  successfully after updating the current pointer.
+  successfully after updating the current pointer, unless a daemon holds the
+  instance lock: that daemon is running and has not published its PID file
+  yet (it is starting, or an `ah` of another build started it on demand). The
+  command then waits for its PID file (up to 300 s,
+  `AH_DAEMON_ACTIVATION_START_WAIT_SECS`) and hands it over as below; when the
+  lock is released without one, nothing runs and only the pointer is
+  published; when the wait runs out, the activation fails and publishes
+  nothing, since no daemon was handed over (issue
+  `2026-12-08-an-activation-that-hands-nothing-over-returns-0-while-a-daemon-without-a-pid-file-runs`).
 - If a live old daemon is present, it starts
   `${installedVersionDir}/bin/ah server start --upgrade-from <pid-file>` and
   passes the old advertised sockets from the PID file. The command publishes

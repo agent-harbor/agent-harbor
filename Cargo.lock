@@ -3167,12 +3167,18 @@ name = "ah-key-custody"
 version = "0.6.19"
 dependencies = [
  "ah-process-output",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "getrandom 0.3.4",
  "hex",
  "hmac",
  "libc",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
  "p256",
  "secret-service",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
