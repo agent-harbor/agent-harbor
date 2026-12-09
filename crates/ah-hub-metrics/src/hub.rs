@@ -77,8 +77,14 @@ pub struct HubMetrics {
     /// Prompts relayed to a direct session's origin, by how the origin
     /// answered (G1 f4): `answered` (accepted), `queued` (its answer budget
     /// ran out while it still delivers), `refused` (not accepted), `busy`
-    /// (its cap on in-flight relayed prompts), `error` (no answer).
+    /// (its cap on in-flight relayed prompts), `error` (no answer),
+    /// `relayed` (answered `202 relayed` after the short wait; the origin's
+    /// answer is published when it comes).
     pub direct_prompt_relays_total: Family<Counter>,
+    /// Daemon-channel answers that came after this server stopped waiting
+    /// for them, by request kind (`prompt`, `files`, `logs`, …): an origin
+    /// that answers, only too slowly (hub-perf-ingest, 2026-12-08).
+    pub daemon_channel_late_replies_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     /// Bounded reads of a session's history gap, and the events they read
     /// (HHP-M6: a topic's catch-up from a cursor).
@@ -290,8 +296,14 @@ impl HubMetrics {
             ),
             direct_prompt_relays_total: Family::new(
                 "ah_hub_direct_prompt_relays_total",
-                "Prompts relayed to a direct session's origin, by its answer (answered, queued, refused, busy, error).",
+                "Prompts relayed to a direct session's origin, by its answer (answered, queued, refused, busy, error, relayed).",
                 &["outcome"],
+                Counter::default,
+            ),
+            daemon_channel_late_replies_total: Family::new(
+                "ah_hub_daemon_channel_late_replies_total",
+                "Daemon-channel answers that arrived after this server stopped waiting, by request kind.",
+                &["kind"],
                 Counter::default,
             ),
             history_loads_total: Family::new(
@@ -523,6 +535,7 @@ impl HubMetrics {
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
             &self.direct_prompt_relays_total,
+            &self.daemon_channel_late_replies_total,
             &self.history_loads_total,
             &self.history_load_events_total,
             &self.history_gap_reads_total,
@@ -625,9 +638,11 @@ impl HubMetrics {
         }
         self.wait_facts_watched.with(&[]);
         // G1 f4: every relay outcome, from 0.
-        for outcome in ["answered", "queued", "refused", "busy", "error"] {
+        for outcome in ["answered", "queued", "refused", "busy", "error", "relayed"] {
             self.direct_prompt_relays_total.with(&[outcome]);
         }
+        // A late reply of a prompt, the case the series was added for, from 0.
+        self.daemon_channel_late_replies_total.with(&["prompt"]);
         // HHP-M3: the ended-card cache.
         for result in ["hit", "miss"] {
             self.ended_cards_lookups_total.with(&[result]);
