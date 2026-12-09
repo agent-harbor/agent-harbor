@@ -97,7 +97,7 @@ TCT-AREQ3, TCT-AREQ4).
 | `ah tui`, `ah tui dashboard`, and bare `ah` when `ui = "tui"` ([CLI/tui.md](CLI/tui.md))                              | manager |
 
 - A pinned window opens on the view its launch chose (`--agent-ui-style`:
-  `native` the agent's TUI, `ah` the session column;
+  `native` the agent's TUI, the default for `ah <agent>`; `ah` the session column;
   [Agent-Activity-TUI-PRD.md → SessionViewer Relationship](Agent-Activity-TUI-PRD.md#sessionviewer-relationship)).
   A manager window opens on the session column (the home state below:
   a new conversation).
