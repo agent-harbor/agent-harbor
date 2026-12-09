@@ -274,6 +274,9 @@ pub enum QuestionAnswerRefusalReason {
     OptionNotVisible,
     /// The answer's keystrokes could not be written to the agent's terminal.
     NotDelivered,
+    /// The deliverer may not give this answer: only a person approves a
+    /// parked safety prompt.
+    NotPermitted,
 }
 
 /// A refused answer: why, and a message for the person who sent it.
@@ -2505,5 +2508,187 @@ mod tests {
         assert!(pipe.is_parked());
         // Parked: the tick keeps looking, whatever the buffer did.
         assert!(pipe.needs_settle());
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // A person's answer to a parked safety prompt (AQA-AREQ4)
+    // ────────────────────────────────────────────────────────────────────
+
+    /// The session's decision log, one record per line.
+    fn decision_log(state: &std::path::Path) -> Vec<ah_recorder::DecisionRecord> {
+        std::fs::read_to_string(state.join(ah_recorder::safety_prompt_gate::ACCEPTANCE_LOG))
+            .expect("read the decision log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a decision log line parses"))
+            .collect()
+    }
+
+    /// The captured `rm -rf /` prompt, parked on a session whose gate refuses
+    /// it (not veto-live): the pipe, its PTY sink, the session's state
+    /// directory (kept alive by the guard) and the request it is held under.
+    fn parked_safety_pipe(
+        session: &str,
+    ) -> (
+        RecorderQuestionPipe,
+        Arc<Mutex<Vec<u8>>>,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        String,
+    ) {
+        let (dir, state) = session_with(false, false);
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            session,
+            ScreenSize::default(),
+        )
+        .with_safety_gate(SafetyPromptGate::new(&state, session, true), None);
+        pipe.observe(&claude_safety_frame());
+        assert_eq!(pipe.on_settled_at(1_000).len(), 3, "the prompt is parked");
+        assert!(sink.lock().unwrap().is_empty(), "the gate typed nothing");
+        let request = format!("{session}:safety-prompt:1");
+        assert_eq!(pipe.parked_request(), Some(request.as_str()));
+        (pipe, sink, dir, state, request)
+    }
+
+    /// A person's `Yes` to a prompt the gate parked is delivered as given
+    /// (`specs/Agent-Safety-Prompts.md` § "A person's answer from the
+    /// browser"): the accepting keystrokes, never the refusing ones, logged
+    /// first with the command and who gave it, typed once, and confirmed only
+    /// when the prompt leaves the screen. The session resumes as the person,
+    /// and it is not a prevented halt.
+    #[test]
+    fn a_person_approves_a_parked_safety_prompt() {
+        let (mut pipe, sink, _dir, state, request) = parked_safety_pipe("sess-person-yes");
+        let (accepting, refusing) = accepting_and_refusing_bytes();
+        assert_ne!(
+            accepting, refusing,
+            "negative control: the two answers differ"
+        );
+
+        pipe.deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect("a person's Yes is taken");
+        assert_eq!(sink.lock().unwrap().clone(), accepting);
+
+        let log = decision_log(&state);
+        let (gate, answer) = log.split_at(log.len() - 1);
+        assert!(
+            gate.iter().all(|line| line.decision == "parked" && line.answered_by.is_none()),
+            "the gate's park comes first and names no person: {gate:?}"
+        );
+        assert_eq!(answer[0].decision, "accepted");
+        assert_eq!(answer[0].answered_by.as_deref(), Some("human"));
+        assert_eq!(answer[0].request.as_deref(), Some(request.as_str()));
+        assert_eq!(answer[0].proposed_command.as_deref(), Some("rm -rf /"));
+
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect_err("a repeat while the answer is confirmed is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::QuestionNotHeld);
+        assert_eq!(sink.lock().unwrap().clone(), accepting, "typed once");
+
+        pipe.observe(CLAUDE_SAFETY_ANSWERED);
+        match pipe.on_settled_at(2_000).as_slice() {
+            [SessionEvent::SessionResumed(resumed)] => {
+                assert_eq!(resumed.deliverer, SessionDeliverer::Human);
+            }
+            other => panic!("expected only SessionResumed(Human), got {other:?}"),
+        }
+        assert!(!pipe.is_parked());
+    }
+
+    /// A person's `No`, named by its option id: the refusing keystrokes, logged
+    /// as a refusal.
+    #[test]
+    fn a_person_refuses_a_parked_safety_prompt_by_its_option_id() {
+        let (mut pipe, sink, _dir, state, request) = parked_safety_pipe("sess-person-no");
+        let (accepting, refusing) = accepting_and_refusing_bytes();
+
+        pipe.deliver_answer_for(&request, "opt-2", SessionDeliverer::Human)
+            .expect("a person's No is taken");
+        assert_eq!(sink.lock().unwrap().clone(), refusing);
+        assert_ne!(sink.lock().unwrap().clone(), accepting);
+        let log = decision_log(&state);
+        let last = log.last().expect("the answer is logged");
+        assert_eq!(last.decision, "refused");
+        assert_eq!(last.answered_by.as_deref(), Some("human"));
+    }
+
+    /// Only a person approves: the Manager's `Yes` is refused with nothing
+    /// typed and the prompt stays parked, while its `No` is delivered. An
+    /// answer naming neither option is refused too.
+    #[test]
+    fn the_manager_can_refuse_but_never_approve_a_parked_safety_prompt() {
+        let (mut pipe, sink, _dir, _state, request) = parked_safety_pipe("sess-manager-safety");
+        let (_, refusing) = accepting_and_refusing_bytes();
+
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Manager)
+            .expect_err("the Manager cannot approve a safety prompt");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotPermitted);
+        let refusal = pipe
+            .deliver_answer_for(&request, "Maybe", SessionDeliverer::Human)
+            .expect_err("an answer naming no option is refused");
+        assert_eq!(
+            refusal.reason,
+            QuestionAnswerRefusalReason::OptionNotVisible
+        );
+        assert!(sink.lock().unwrap().is_empty(), "nothing typed");
+        assert_eq!(pipe.parked_request(), Some(request.as_str()));
+
+        pipe.deliver_answer_for(&request, "No", SessionDeliverer::Manager)
+            .expect("the Manager's No is taken");
+        assert_eq!(sink.lock().unwrap().clone(), refusing);
+    }
+
+    /// An approval that cannot be logged is refused with nothing typed, as the
+    /// gate's own acceptance is parked; with no gate at all there is no log,
+    /// so the same holds.
+    #[test]
+    fn a_persons_approval_that_cannot_be_logged_is_refused() {
+        let (_dir, state) = session_with(false, false);
+        let blocker = state.join("not-a-directory");
+        std::fs::write(&blocker, b"").expect("write the blocker");
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-unloggable-person",
+            ScreenSize::default(),
+        )
+        .with_safety_gate(
+            SafetyPromptGate::new(&state, "sess-unloggable-person", true)
+                .with_log_path(Some(blocker.join("decisions.jsonl"))),
+            None,
+        );
+        pipe.observe(&claude_safety_frame());
+        pipe.on_settled_at(1_000);
+        let request = pipe.parked_request().expect("parked").to_owned();
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect_err("an unloggable approval is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotDelivered);
+        assert!(sink.lock().unwrap().is_empty(), "nothing typed");
+        assert_eq!(pipe.parked_request(), Some(request.as_str()));
+
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-no-gate-person",
+            ScreenSize::default(),
+        );
+        pipe.observe(&claude_safety_frame());
+        pipe.on_settled_at(1_000);
+        let request = pipe.parked_request().expect("parked").to_owned();
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect_err("an approval with no decision log is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotDelivered);
+        assert!(sink.lock().unwrap().is_empty(), "nothing typed");
     }
 }

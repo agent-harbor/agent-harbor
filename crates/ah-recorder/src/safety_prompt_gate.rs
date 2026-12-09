@@ -377,6 +377,10 @@ pub struct DecisionRecord {
     pub cause: String,
     /// The evidence, on an acceptance.
     pub evidence: Option<GateEvidence>,
+    /// Who answered a parked prompt (`human`, `manager`), when it was not
+    /// the gate's own decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
 }
 
 /// Where a session's commands are delivered.
@@ -1015,6 +1019,7 @@ impl SafetyPromptGate {
                 GateDecision::Accept { evidence } => Some(evidence.clone()),
                 GateDecision::Park { .. } => None,
             },
+            answered_by: None,
         };
         if let Some(path) = &self.log_path {
             if let Some(parent) = path.parent() {
