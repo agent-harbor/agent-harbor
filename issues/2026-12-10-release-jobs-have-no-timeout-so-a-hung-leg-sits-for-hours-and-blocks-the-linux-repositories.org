@@ -1,0 +1,41 @@
+#+TITLE: Release jobs have no timeout, so a hung leg sits for hours and blocks the Linux repositories
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: Release run 48330124163 (tag v0.6.19, 2eaeb76efff9), 2026-12-09
+  :area: =.github/workflows/release.yml= (job and step timeouts), the self-hosted runner fleet
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  Run 48330124163 sat for 7 h 50 min without finishing:
+
+  - "Build Electron Linux (x64)" ran on =gpu-server-001-agent-harbor-002=
+    from 14:59Z; its log was silent from 21:50:41Z (nix store deletions, a
+    garbage collection) on, and the step "Build the Electron Linux x64
+    AppImage" never ended.
+  - "Build Windows installers (arm64)" stayed 7 h in "Set up the Reprobuild
+    dev environment" on a GARM runner.
+  - The Linux arm64 and portable aarch64 legs stayed queued behind them, so the
+    Linux package repositories could not be published.
+
+  The jobs carry no timeout that ends such a leg. It was cancelled by hand
+  after 62 min of log silence and re-run on the same tag.
+
+* Expected
+
+  A release leg that does not finish ends and reports, so the release is
+  blocked for minutes to an hour, not for a night. The Linux repositories also
+  should not wait on the Windows and macOS legs when a release is a deliberate
+  Linux-only one.
+
+* Options
+
+  1. =timeout-minutes= on every release job and on the long steps (AppImage
+     build, dev-env setup), set from the observed healthy times.
+  2. A workflow input selecting the legs of a Linux-only release, so a hung or
+     blocked Windows or macOS leg is not part of the run.
