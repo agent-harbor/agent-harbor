@@ -75,6 +75,7 @@ pub mod hooks;
 pub mod installed_version;
 pub mod session_store;
 mod session_writer;
+pub mod tool_output;
 
 pub use session_writer::{
     CodexContentBlock, CodexEventMsgPayload, CodexFunctionCallPayload, CodexGitState,

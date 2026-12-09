@@ -2762,7 +2762,8 @@ fn background_launch_in(
         // — the header, not the command's output after "Output:", which the
         // command itself writes; its call's `cmd` is the command string.
         BackgroundReporter::Codex => {
-            let header = result.split("\nOutput:").next().unwrap_or(result);
+            let header = crate::codex_session::tool_output::split_exec_result(result)
+                .map_or(result, |parts| parts.header);
             header
                 .contains("Process running with session ID")
                 .then_some(command)

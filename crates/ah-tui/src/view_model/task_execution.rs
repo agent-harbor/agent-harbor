@@ -1946,6 +1946,20 @@ impl TaskExecutionViewModel {
     }
 }
 
+/// The line a finished tool's card shows: the first line of what the command
+/// printed, or `Completed` for an output with no line.
+///
+/// A Codex shell result starts with a header the model reads (`Chunk ID:`,
+/// `Wall time:`, … then `Output:`); the command's own output follows it, so
+/// the card shows that output's first line rather than the header's. A path
+/// the command printed first is then on the card, where its mark can be
+/// clicked (`specs/Clickable-Identifiers.md` CLK-AREQ1).
+fn tool_output_first_line(output: &str) -> String {
+    let printed = ah_agents::codex_session::tool_output::split_exec_result(output)
+        .map_or(output, |parts| parts.output);
+    printed.lines().next().unwrap_or("Completed").to_string()
+}
+
 /// Process a SessionEvent to update activity rows, using the production
 /// wall-clock for any `Instant` captured during the event handling.
 ///
@@ -1956,18 +1970,6 @@ impl TaskExecutionViewModel {
 /// Callers that need deterministic time (notably the scenario snapshot
 /// runner) should use [`process_activity_event_with_clock`] and pass a
 /// [`crate::clock::ManualClock`].
-/// The line a finished tool's card shows: the last non-blank line of its
-/// output (what the call printed last; a wrapper an agent puts first, such as
-/// Codex's chunk header, is not it), or `Completed` for an output with none.
-fn tool_output_last_line(output: &str) -> String {
-    output
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("Completed")
-        .to_string()
-}
-
 pub fn process_activity_event(
     activity_entries: &mut Vec<AgentActivityRow>,
     event: &SessionEvent,
@@ -2124,9 +2126,9 @@ pub fn process_activity_event_with_clock(
                 *status = *result_status;
                 // Record completion time for static timestamp display
                 *end_time = Some(clock.now());
-                // The output's last line, unless the call already streamed one.
+                // The output's first line, unless the call already streamed one.
                 if last_line.is_none() {
-                    *last_line = Some(tool_output_last_line(tool_output));
+                    *last_line = Some(tool_output_first_line(tool_output));
                 }
                 modified = true;
             } else {
@@ -2961,15 +2963,11 @@ mod tests {
         }
     }
 
-    /// A tool's card shows the last line its output printed
-    /// (`specs/Clickable-Identifiers.md` CLK-AREQ1: a path a tool printed is
-    /// on the Agent Activity card, where its mark can be clicked).
-    #[test]
-    fn a_tool_result_completes_its_call_row_with_the_last_output_line() {
-        let output =
-            "Chunk ID: 6ad9ea\nProcess exited with code 0\nOutput:\nhelpers live in src/bar.rs\n\n";
+    /// The card a tool result completes, for a call of `tool_name` whose
+    /// result is `output`.
+    fn completed_tool_row(tool_name: &str, output: &str) -> AgentActivityRow {
         let tool_use = SessionEvent::ToolUse {
-            tool_name: "exec_command".to_string(),
+            tool_name: tool_name.to_string(),
             tool_args: serde_json::json!({ "cmd": "printf x" }),
             tool_execution_id: "exec-1".to_string(),
             status: ToolStatus::Started,
@@ -2980,18 +2978,48 @@ mod tests {
             assert!(process_activity_event(&mut rows, &event, 100));
         }
         assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
-        let AgentActivityRow::ToolUse {
-            tool_name,
-            last_line,
-            completed,
-            ..
-        } = &rows[0]
-        else {
-            panic!("a tool row: {rows:?}");
+        let row = rows.remove(0);
+        let AgentActivityRow::ToolUse { completed, .. } = &row else {
+            panic!("a tool row: {row:?}");
         };
-        assert_eq!(tool_name, "exec_command");
         assert!(*completed);
-        assert_eq!(last_line.as_deref(), Some("helpers live in src/bar.rs"));
+        row
+    }
+
+    fn card_line(row: &AgentActivityRow) -> Option<&str> {
+        match row {
+            AgentActivityRow::ToolUse { last_line, .. } => last_line.as_deref(),
+            other => panic!("a tool row: {other:?}"),
+        }
+    }
+
+    /// A Codex result's card shows the first line the command printed, after
+    /// the header Codex writes for the model, not the header's first line
+    /// (`specs/Clickable-Identifiers.md` CLK-AREQ1: a path a tool printed is
+    /// on the Agent Activity card, where its mark can be clicked).
+    #[test]
+    fn a_tool_result_card_shows_the_first_output_line_after_codexs_header() {
+        let output = "Chunk ID: 6ad9ea\nWall time: 0.0100 seconds\nProcess exited with code 0\n\
+                      Original token count: 9\nOutput:\nhelpers live in src/bar.rs\nmore\n";
+        let row = completed_tool_row("exec_command", output);
+        assert_eq!(card_line(&row), Some("helpers live in src/bar.rs"));
+
+        let silent = "Wall time: 0.0100 seconds\nProcess exited with code 0\nOutput:\n";
+        let row = completed_tool_row("exec_command", silent);
+        assert_eq!(
+            card_line(&row),
+            Some("Completed"),
+            "a command that printed nothing"
+        );
+    }
+
+    /// A result with no Codex header shows its own first line.
+    #[test]
+    fn a_tool_result_card_without_a_header_shows_the_first_output_line() {
+        let row = completed_tool_row("bash", "src/bar.rs:3: helpers\nsecond line\n");
+        assert_eq!(card_line(&row), Some("src/bar.rs:3: helpers"));
+        let row = completed_tool_row("bash", "");
+        assert_eq!(card_line(&row), Some("Completed"));
     }
 
     fn sandbox_completed_event(estimated_tokens: Option<usize>) -> SessionEvent {
