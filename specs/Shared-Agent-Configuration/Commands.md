@@ -33,7 +33,7 @@ characters.
 | `arguments`     | array of names        | Names for the positional arguments, in order (`["file", "focus"]`). Names are `[a-z][a-z0-9_]*`.                                        |
 | `model`         | string                | Run the command on this model (an agent-neutral model name, see [Session-Settings.md](Session-Settings.md#model-and-reasoning-effort)). |
 | `subagent`      | string                | Run the command in this subagent ([Subagents.md](Subagents.md)) instead of the main conversation.                                       |
-| `agents`        | array of agent names  | Deliver only to these agents (the `--agent` spellings). Absent: every agent.                                                            |
+| `agents`        | array of agent names  | Deliver only to these agents (their [configuration names](Agent-Specific.md#agent-names)). Absent: every agent.                         |
 | `enabled`       | bool, default `true`  | `false` removes a command a lower layer declared. A table with only `enabled` is a toggle ([README § The model](README.md#the-model)).  |
 | `required`      | bool, default `false` | Fail the launch when the command cannot be delivered to the launched agent.                                                             |
 

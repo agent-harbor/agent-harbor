@@ -868,7 +868,10 @@ repos:
         entry: bash scripts/hooks/check-sandbox-musl.sh
         language: system
         files: ^(?:crates/(?:sandbox-(?:cgroups|core|devices|fs|net|proto|seccomp)|sbx-helper|ah-(?:automation-pacing|config-types|domain-types|hub-metrics|logging|proc-contain|process-output|rest-api-contract))/|Cargo\.(?:lock|toml)$|\.cargo/config\.toml$|rust-toolchain(?:\.toml)?$|nix/(?:packages|workspace-rust-platform)\.nix$|flake\.nix$|flake\.lock$|scripts/hooks/check-sandbox-musl\.sh$)
-        pass_filenames: false
+        # The matching paths of the pushed range, for push_scope.py to tell
+        # the push's own change from what a merge of `agents` brought in.
+        pass_filenames: true
+        require_serial: true
         stages: [pre-push, manual]
 
       # The pattern above, recomputed: it must cover the whole workspace
@@ -944,7 +947,19 @@ repos:
         # lints the whole workspace.
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|hooks/push_scope|test_clippy_push_gate|hook_test_env)\.py|scripts/hooks/clippy-lint-args\.sh)$
+        pass_filenames: false
+
+      - id: verify-light-gate
+        name: verify a push is judged by its own change
+        # specs/Agents-Branch-Gates.md AGG-AREQ2. The tests push through the
+        # real `sandbox-crates-musl` hook (a stand-in `nix` records the build)
+        # to a local bare remote: a registered branch leaves the check to the
+        # landing queue, and a push whose matching paths came from a merge of
+        # `agents` builds nothing, while its own change to them still builds.
+        entry: python3 -m unittest scripts/test_light_gate.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/push_scope|test_light_gate|hook_test_env|land_queue)\.py|scripts/hooks/check-sandbox-musl\.sh)$
         pass_filenames: false
 
       - id: verify-land-queue

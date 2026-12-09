@@ -4987,6 +4987,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         rest_handle.abort();
         let _ = rest_handle.await;
     }
+    // Unless this daemon execs in place, its sockets stop listening now, with
+    // their servers: the duplicates kept for an exec would hold them until the
+    // process exits, after the PID file and the instance lock are released,
+    // and a hand-over's successor binding the REST port then fails.
+    if exec_plan.is_none() {
+        super::exec_in_place::release_listeners();
+    }
 
     watchdog.test_stall_if_requested(StallPoint::BeforePidRelease);
     // Release the PID files and then the instance lock, in that order: a

@@ -6,29 +6,31 @@ last_updated: 2026-12-08
 
 # One-Shot LLM Calls
 
-> **Status:** Approved 2026-12-08, [the direct path](#a-direct-path-for-a-configured-provider)
-> included. Nothing is built. The operator, 2026-12-07 (relayed by
+> **Status:** Approved 2026-12-08; revised and approved 2026-12-09: [a configured provider](#a-configured-provider-as-the-proxys-upstream)
+> is the LLM API proxy's upstream, and a warm session is a recorded launch. VUC-T7b built the
+> harness path (`crates/ah-llm-oneshot`). The operator, 2026-12-07 (relayed by
 > voice-mgr): strategy 4 of [Voice Transcription](Voice-Transcription.md#correction-strategies)
 > runs "in the same way agent harbor runs any LLM - though an automatically chosen
 > account/subscription", and "My idea was to launch the third-party harness in non-interactive
 > mode. We cannot reliably impersonate the third-party harnesses as sometimes they build traps
 > designed to catch 3rd party tools impersonating them". VUC-T7b builds the design
 > test-first. The conversation-kind router
-> ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat))
+> ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat))
 > is its second caller. Its plan (FM26) amends CKR-AREQ1 to cite this spec. The router's keys and
 > what it does on a failure are in CKR-AREQ1, not here.
 >
 > _Approved 2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._
 > _Approved 2026-12-08 by ZK (One-Shot-LLM-Calls, final)._
+> _Approved 2026-12-09 by ZK (One-Shot: provider as proxy upstream; warm recorded)._
 
 ## Summary
 
 Agent Harbor sometimes asks a model one short question for itself, with no agent session around it.
 Two examples: whether a transcript's identifiers were misheard (strategy 4), and whether a new
 message is for the Manager or for web chat (the router). A **one-shot call** is that question, asked
-by default by **launching the user's own agent CLI in its non-interactive mode**. Only when the
-caller's configuration explicitly names an endpoint of the user's own is it sent there directly
-instead ([the direct path](#a-direct-path-for-a-configured-provider)). It goes through the same
+by **launching the user's own agent CLI in its non-interactive mode**. When the caller's
+configuration names a provider of the user's own, the same launch is given it as the LLM API
+proxy's upstream ([A configured provider](#a-configured-provider-as-the-proxys-upstream)). It goes through the same
 launch path as `ah <agent>`, with the agent's `fast` model and the prompt. The answer comes back
 under a deadline, for one user, on an account chosen as for any launch. The call is counted and
 listed like any other request.
@@ -56,18 +58,18 @@ handling are therefore the same everywhere.
 
 ### Inputs
 
-| Input       | Meaning                                                                                                                                                     |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `principal` | The user and tenant the call is made for. Required, with no default ([Where it runs](#where-it-runs)).                                                      |
-| `purpose`   | A stable label naming the caller, such as `voice.contextual_pass` or `router.conversation_kind`. It is recorded with the call.                              |
-| `agent`     | The agent to launch. Default: the principal's default agent.                                                                                                |
-| `model`     | A model tier (`fast`, `balanced`, `strongest`) or the agent's own model name. Default `fast`.                                                               |
-| `provider`  | Optional: an `[[llm-provider]]` entry of the user's own, for [the direct path](#a-direct-path-for-a-configured-provider).                                   |
-| `system`    | The instructions. Text.                                                                                                                                     |
-| `input`     | The question. Text, already redacted by the caller.                                                                                                         |
-| `answer`    | `text`, or `json` with a schema: a JSON Schema object of at most 4 KiB, using only `object`, `string` (optionally `enum`), `number`, `boolean` and `array`. |
-| `deadline`  | How long the caller waits, from the call's start. Required.                                                                                                 |
-| `context`   | Optional: the session, conversation or utterance the call serves, for the call's record.                                                                    |
+| Input       | Meaning                                                                                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `principal` | The user and tenant the call is made for. Required, with no default ([Where it runs](#where-it-runs)).                                                                 |
+| `purpose`   | A stable label naming the caller, such as `voice.contextual_pass` or `router.conversation_kind`. It is recorded with the call.                                         |
+| `agent`     | The agent to launch. Default: the principal's default agent.                                                                                                           |
+| `model`     | A model tier (`fast`, `balanced`, `strongest`) or the agent's own model name. Default `fast`.                                                                          |
+| `provider`  | Optional: an `[[llm-provider]]` entry of the user's own, the proxy's upstream for the launch ([A configured provider](#a-configured-provider-as-the-proxys-upstream)). |
+| `system`    | The instructions. Text.                                                                                                                                                |
+| `input`     | The question. Text, already redacted by the caller.                                                                                                                    |
+| `answer`    | `text`, or `json` with a schema: a JSON Schema object of at most 4 KiB, using only `object`, `string` (optionally `enum`), `number`, `boolean` and `array`.            |
+| `deadline`  | How long the caller waits, from the call's start. Required.                                                                                                            |
+| `context`   | Optional: the session, conversation or utterance the call serves, for the call's record.                                                                               |
 
 A caller sets `agent` and `model` only from its own configuration: `[voice.correction]
 contextual_pass_model`, `contextual_pass_agent` and `contextual_pass_provider`, or `[router]
@@ -96,7 +98,7 @@ It is made the way `ah <agent> --non-interactive` makes one, with the following 
   mode where it cannot turn them off. Its working directory is a fresh, empty scratch directory,
   never the user's repository, and the directory is deleted after the call. It holds nothing but
   the answer schema's file for an agent that takes its schema as a file, because a sandboxed agent
-  sees only that directory. It keeps no session
+  sees only that directory. _Approved 2026-12-09 by ZK (One-Shot amendments 1 and 3)._ It keeps no session
   history where the agent offers that, for example Claude Code's `--no-session-persistence` and
   Codex's `--ephemeral`.
   It loads none of the user's own customizations either: instruction files such as
@@ -178,7 +180,7 @@ On failure, it returns one of these typed failures, each with a short message:
 
 The caller decides what a failure means. Strategy 4 logs the failure, and the read-back goes on
 without its corrections. The router's handling of a failure is in
-[CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat); this spec adds none. Nothing in an answer chooses an account, a model, a
+[CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat); this spec adds none. Nothing in an answer chooses an account, a model, a
 workspace, a profile or a permission: the library returns the answer and does nothing else with it.
 
 ## Where it runs
@@ -268,9 +270,12 @@ still the harness, so it is not impersonation. The same timing showed Claude Cod
   answered locally, with no request, in about 0.02 s, and the next question's request holds none
   of the earlier turns (xps-nixos, 2026-12-09). The per-agent table names the command
   (`fresh-thread`).
-- A warm session is launched with `ah <agent> --no-record`, with the harness's multi-turn mode
-  after `--`: a recorded launch gives the agent no input from a pipe, and `--non-interactive` needs
-  the question at launch.
+- A warm session is a recorded launch like any other: `ah <agent>` without `--non-interactive`
+  (which needs the question at launch), with the harness's multi-turn mode after `--`, its questions
+  on standard input. The operator, 2026-12-09 (relayed by voice-mgr): "warm must be recorded".
+  Today's recorder gives the agent no input from a pipe; it must, and until it does, warm sessions
+  are not used: every call is cold. _Approved 2026-12-09 by ZK (One-Shot: provider as proxy upstream; warm recorded)._
+  ([the issue](../issues/2026-12-09-a-recorded-launch-gives-the-agent-no-input-from-a-pipe.org)).
 - A harness with no multi-turn non-interactive input has only cold calls.
 
 _Approved 2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._
@@ -281,55 +286,47 @@ A caller may pin an endpoint, such as the operator's inference node, in two ways
 
 - through a harness that supports the endpoint itself, such as OpenCode's provider configuration or
   an agent's own custom base-URL setting. The call launches that harness with that setting;
-- through [the direct path](#a-direct-path-for-a-configured-provider), when the endpoint is the
-  user's own `[[llm-provider]]`.
+- as the LLM API proxy's upstream for the launch, when the endpoint is the user's own
+  `[[llm-provider]]` ([A configured provider](#a-configured-provider-as-the-proxys-upstream)).
 
 Agent Harbor never presents a harness's subscription credential to an endpoint.
 
-## A direct path for a configured provider
+## A configured provider as the proxy's upstream
 
-The operator, 2026-12-08 (relayed by voice-mgr): "I guess it's
-reasonable to support a faster path where we make the request if an LLM provider URL is configured.
-Do we already have an LLM client crates for OpenAI and Anthropic style APIs? We probably have such
-code in the proxy, right?" _Approved 2026-12-08 by ZK (One-Shot-LLM-Calls, final)._
+The operator, 2026-12-09 (relayed by voice-mgr): "When the
+user wants a specific provider URL to be used, it must also name the provider type (OpenAI or
+Anthropic). We pass this information to the proxy, so the proxy can reach this provider. The 3rd-party
+agent is told to use the proxy." This replaces the "direct path" approved on 2026-12-08, in which
+Agent Harbor would have sent the request itself; there is no such path. _Approved 2026-12-09 by ZK (One-Shot: provider as proxy upstream; warm recorded)._
 
-**When it applies.** Only when the caller's configuration explicitly names a `provider`
-(`contextual_pass_provider`, `[router] llm-provider`); the harness path is the default. The
-`provider` is an `[[llm-provider]]` entry
-([Configuration.md → LLM Provider Presets](Configuration.md#llm-provider-presets)) with its own URL
-and its own key. That is the user's own endpoint, such as an inference node or their own API key,
-not a harness's subscription. Agent Harbor then sends the request itself, with no harness. This is
-not impersonation: it is the user's provider, called as that provider documents. Without a
-`provider`, the call launches the harness, which is the only path for subscription accounts.
+**When it applies.** Only when the caller's configuration names a `provider`
+(`contextual_pass_provider`, `[router] llm-provider`). Without one, the launch reaches the agent's own
+provider as every launch does. The `provider` is an `[[llm-provider]]` entry
+([Configuration.md → LLM Provider Presets](Configuration.md#llm-provider-presets)): a URL, a type
+(`api-style`: `openai` or `anthropic`) and a reference to its key. It is the user's own endpoint, such
+as an inference node or their own API key, not a harness's subscription.
 
-**What it does.** One request in the provider's API style (Anthropic Messages, OpenAI Chat
-Completions or OpenAI Responses, as the entry says), with no tools. The model is the entry's model,
-or the call's model name. For `answer = json`, the request uses the provider's structured-output
-option where it has one, and the answer is validated against the schema as on the harness path.
-The deadline cancels the request (`timeout`), and the failures are the same, except that
-`no_one_shot_mode` cannot occur and `harness_failed` becomes `error`. It has no warm session and
-needs none, because there is no process to start.
+**What it does.** The call is the same launch as any other one-shot call: the user's agent, through
+`ah <agent> --non-interactive`, with its tools off and nothing of the user's. The one difference is the
+upstream. The launch names the provider (`--llm-api <name>`, which resolves the entry), and the LLM API
+proxy, which the agent is pointed at as in every captured launch, forwards the agent's requests to
+that provider's URL with its key, in that provider's type. Where the agent speaks another type than the
+provider (Claude Code speaks Anthropic's, an inference node may speak OpenAI's), the proxy converts
+between them with the converters it has (`crates/llm-api-proxy/src/converters/`). The model is the
+entry's model, or the call's model name. The failures are those of any call. A warm session works the
+same way: it is the same launch, kept running.
 
-**Capture and usage.** The request goes through the LLM API proxy's explicit route, the same one a
-launch pinned to an `[[llm-provider]]` uses
-([LLM-Request-Capture.md → Explicit proxy/configuration override path](LLM-Request-Capture.md#explicit-proxyconfiguration-override-path)).
-The usage record, the role `auxiliary` and the Auxiliary calls list are therefore the same as on
-the harness path.
+**Capture and usage.** They are those of any launch, because the agent's requests pass through the
+proxy ([LLM-Request-Capture.md → A launch with its own endpoint is captured](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
+Nothing here needs another capture route.
 
-**What exists, and what it reuses.** There is no standalone LLM client crate. At agents
-`5939945037ae`:
-
-- `crates/llm-api-proxy` has the request and response types and their converters. The Anthropic
-  and OpenAI Chat types come from the `anthropic-ai-sdk` (0.2) and `async-openai` (0.29) crates it
-  depends on. Its own Responses types are in `openai_responses_types.rs`. The converters between
-  them are in `converters/` (`anthropic_to_openai.rs`, `openai_to_anthropic.rs`,
-  `anthropic_to_responses.rs`, `responses_to_*`). It forwards to its backends with `reqwest`, behind
-  a circuit breaker (`backends/backend.rs`).
-- `crates/ah-voice` has an OpenAI-style audio HTTP client (`http_backends.rs`), for speech only.
-
-The direct path reuses the proxy's types, not a new client. A small client module that builds one
-request from those types and reads one answer is factored out of `llm-api-proxy`, so that the proxy
-and the one-shot library share it. This is done together with the proxy's maintainers.
+**What falls short today.** A launch given an `[[llm-provider]]` passes the proxy its URL and key
+(`resolve_llm_api_alias`, `crates/ah-cli/src/common_agent_flags.rs`) but not its type, and the
+capture wrapper forwards the agent's requests to that URL unconverted. An agent whose type differs from
+the provider's therefore cannot reach it. The launch is to pass the type, and the proxy is to convert
+on that route
+([the issue](../issues/2026-12-09-a-launch-pinned-to-an-llm-provider-drops-its-api-style-so-the-proxy-cannot-convert-for-it.org)).
+Until that lands, a configured provider works only with an agent of the same type.
 
 ## Usage and the auxiliary calls view
 
@@ -354,7 +351,7 @@ The library is a Rust crate, `ah-llm-oneshot` (name proposed). It has one async 
 takes the inputs above and returns the result or a typed failure, and it optionally keeps warm
 sessions. It runs `ah <agent> --non-interactive` as a process, so the account selection and the
 capture are the launch's own (`crates/ah-agents/src/one_shot.rs` recognises one-shot launches; it
-does not launch them). The local daemon and the desktop voice pipeline link it.
+does not launch them). _Approved 2026-12-09 by ZK (One-Shot amendments 1 and 3)._ The local daemon and the desktop voice pipeline link it.
 
 Its tests launch the real installed harnesses against the LLM API proxy's scenario mock. That mock
 stands in for the provider and is the only mock. The tests cover the account selection and the
@@ -365,7 +362,7 @@ session's restart.
 
 - [Voice-Transcription.md → Correction Strategies](Voice-Transcription.md#correction-strategies):
   strategy 4, the first caller.
-- [External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat):
+- [External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat):
   the conversation-kind router, the second caller.
 - [CLI/direct-launchers.md](CLI/direct-launchers.md), [Model-Selection.md](Model-Selection.md),
   [Credentials-Management.md → Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),

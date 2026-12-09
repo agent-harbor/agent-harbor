@@ -81,6 +81,26 @@
   requests are settled under decides whether the task's =campaign= row,
   and so its ceiling, counts them.
 
+  2026-12-09 (Spend Circuit-Breakers round N): the design is written in
+  [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]]
+  § "The session's gate in its proxy" (under § "Boundary 1"; items 1-7:
+  the server builds the gate, the proxy asks it per turn over
+  =POST /api/v1/sessions/{id}/spend/admit= and =.../spend/settle= with a
+  per-session spend credential, the limits in force at each admission,
+  the Manager's evaluation sessions under the evaluated campaign, fail-closed
+  admission, and a launch no proxy can gate refused while a cap applies),
+  with § "Boundary 1" item 3 "The scopes a turn is recorded under". It is
+  pending the operator's review (M12 Spec Changes, round N) and three
+  questions (M12-a: through the server or the ledger directly; M12-b: the
+  Manager's campaign; M12-c: a launch no proxy can gate). The build is
+  milestone M12 (planned). Also found while reading for it: the remote
+  proxy (=llm-api-proxy/src/remote/server.rs=) shares one =TlsMitmConfig=
+  across every capture session, so a single =spend_gate= cannot gate per
+  session as built; and the Manager's model requests run in sessions
+  spawned per evaluation with no link to the evaluated task
+  (=manager_fresh_spawn=), so a gate resolved for them as for any session
+  would record them under the wrong campaign and the role =unknown=.
+
 * Related
 
   - [[file:2026-12-05-the-turn-gate-admits-on-committed-spend-and-writes-nothing-before-the-send-so-concurrent-turns-all-pass-a-nearly-full-cap.org]]:

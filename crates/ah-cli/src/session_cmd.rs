@@ -1507,11 +1507,40 @@ pub async fn handle_session_command(
         SessionCommands::Prompt(args) => {
             let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
+            // ANC-AREQ7: inside a session, the session sends as itself to its
+            // own daemon, and a message to another server is tagged as the
+            // client's claim.
+            let sender = prompt_sender_from(
+                std::env::var("AH_SESSION_ID").ok().filter(|id| !id.trim().is_empty()),
+                &crate::rest_cli::resolve_target_endpoint(&args.rest, config),
+                crate::history_cmd::client::session_credentials_from_env()?,
+                &ah_domain_types::session_handle::this_host_qualifier(),
+            );
+            let prompt = match &sender {
+                PromptSender::Claim { tag } => format!("{tag}\n{prompt}"),
+                _ => prompt,
+            };
             let request = SessionPromptRequest {
                 prompt,
                 from,
                 operation_id: args.operation_id.clone(),
             };
+            if let PromptSender::OwnSession { base, token } = &sender {
+                let client = ah_rest_client::RestClient::from_url(
+                    base,
+                    ah_rest_client::AuthConfig {
+                        method: ah_rest_client::AuthMethod::SessionToken(token.to_string()),
+                        ..ah_rest_client::AuthConfig::default()
+                    },
+                )?;
+                let response = client.prompt_session(&args.session_id, &request).await?;
+                if json {
+                    print_json(&response)?;
+                } else if response.accepted {
+                    write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
+                }
+                return prompt_outcome(&args.session_id, &response);
+            }
             // Federated-Remote-Daemon M3: a session on a connected server is
             // prompted through the local daemon's pooled connection.
             let brokered = Box::pin(crate::session_broker::broker_session_operation(
@@ -6276,6 +6305,46 @@ fn origin_busy_message(session_id: &str, retry_after: u64) -> String {
     )
 }
 
+/// How `ah session prompt` sends (ANC-AREQ7, "The fallback mimics the fleet
+/// tooling").
+#[derive(Debug, PartialEq, Eq)]
+enum PromptSender {
+    /// Inside a session, to the daemon that launched it: as the session
+    /// itself, with its capability token, through its session listener
+    /// (`base`). The server records the sender and tags the message.
+    OwnSession {
+        base: String,
+        token: zeroize::Zeroizing<String>,
+    },
+    /// Inside a session, to another server, where its token means nothing:
+    /// the text opens with `tag`, worded as the client's claim.
+    Claim { tag: String },
+    /// Not inside a session: a person's prompt, untagged.
+    Person,
+}
+
+/// [`PromptSender`] for a process whose session is `session_id` (its
+/// `AH_SESSION_ID`), sending to `target`, holding the session's listener and
+/// token (`credentials`) on host `host`.
+fn prompt_sender_from(
+    session_id: Option<String>,
+    target: &crate::rest_cli::TargetEndpoint,
+    credentials: Option<(String, zeroize::Zeroizing<String>)>,
+    host: &str,
+) -> PromptSender {
+    let Some(session_id) = session_id else {
+        return PromptSender::Person;
+    };
+    if matches!(target, crate::rest_cli::TargetEndpoint::LocalDaemon) {
+        if let Some((base, token)) = credentials {
+            return PromptSender::OwnSession { base, token };
+        }
+    }
+    PromptSender::Claim {
+        tag: ah_rest_api_contract::agent_message_claim_tag(&session_id, Some(host)),
+    }
+}
+
 /// Wait for the answer of the machine running a direct session to a prompt the
 /// server answered `relayed` for: follow the session's event stream for the
 /// `prompt_delivery` of `request.operation_id`. Once following, the prompt is
@@ -7378,6 +7447,69 @@ mod local_session_socket_dir_tests {
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
 /// resolved on the server `ah session watch --server` names, the one its
 /// panes will follow them on.
+#[cfg(test)]
+mod prompt_sender_tests {
+    use super::*;
+    use crate::rest_cli::TargetEndpoint;
+
+    fn credentials() -> Option<(String, zeroize::Zeroizing<String>)> {
+        Some((
+            "http://127.0.0.1:7/".to_string(),
+            zeroize::Zeroizing::new("tok".to_string()),
+        ))
+    }
+
+    /// ANC-AREQ7: inside a session, a prompt to its own daemon is sent as
+    /// the session; one to another server is tagged as the client's claim;
+    /// outside a session it is a person's, untagged.
+    #[test]
+    fn a_session_sends_as_itself_at_home_and_as_a_claim_elsewhere() {
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::OwnSession {
+                base: "http://127.0.0.1:7/".to_string(),
+                token: zeroize::Zeroizing::new("tok".to_string()),
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::Configured("https://hub".to_string()),
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses_a (lab-01), as the sending client says; not typed \
+                      by the operator]"
+                    .to_string()
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses]\n[a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                None,
+                ""
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses___a (host not reported), as the sending client \
+                      says; not typed by the operator]"
+                    .to_string()
+            },
+            "no token: a claim, its names reduced"
+        );
+        assert_eq!(
+            prompt_sender_from(None, &TargetEndpoint::LocalDaemon, credentials(), "lab-01"),
+            PromptSender::Person
+        );
+    }
+}
+
 #[cfg(test)]
 mod relayed_prompt_tests {
     use super::*;
@@ -10342,7 +10474,15 @@ mod approve_budget_tests {
                     scope: ah_local_db::FragmentScope::Org,
                     scope_key: String::new(),
                     fragment_name: "m5b-org".to_string(),
-                    document: org(),
+                    // The campaign's $10.00 cap is the server's policy too:
+                    // a pause no current cap blocks is released, not refused
+                    // (`specs/Spend-Circuit-Breakers.md` § "Release when no
+                    // cap blocks").
+                    document: {
+                        let mut document = org();
+                        document["spend"] = serde_json::json!({ "per_campaign_usd": 10 });
+                        document
+                    },
                     enforced: Vec::new(),
                     updated_by: None,
                 },

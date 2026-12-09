@@ -347,6 +347,18 @@ daemon) still govern the popup.
   With no server it computes the balance of this machine alone: compute from
   this host, inference from the local account store, backlog from the local
   workspaces.
+  _Design choices, agent-upgrades 2026-12-07 (the operator may overrule):_
+  - This host's compute stays `unknown` until a host-measures source exists
+    (Fleet-Capacity.md Signal 1; FM8 of the Fleet and Campaign Manager plan).
+  - The local workspaces are the daemon's registered workspaces: the backlog
+    counts the ready work of each of them. Their checkout roots are recorded
+    when `ah workspace enroll` runs inside a checkout (FBAL-M12, decided
+    2026-12-09); until then the backlog with no server is `unknown`.
+  - Aggregating the connected servers' balances is not built yet. FBAL-M10 of
+    the Fleet Balance plan builds it.
+- The routes are `account-limits` data endpoints (decided 2026-12-06), so the
+  Background Process needs the GUI token to read them. It tags these requests
+  as tray traffic ([Auto-Daemonization.md](../Auto-Daemonization.md)).
 - The Background Process subscribes only while the popup is open. It keeps the
   last snapshot in memory, so the popup renders at once from it and then
   updates live. The header shows the snapshot's age when it is older than one

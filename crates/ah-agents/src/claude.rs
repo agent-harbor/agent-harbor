@@ -1211,7 +1211,15 @@ impl AgentExecutor for ClaudeAgent {
             process_settings.get_or_insert_with(|| serde_json::json!({}))["apiKeyHelper"] =
                 serde_json::json!("");
         }
-        if let Some(settings) = agent_config_settings {
+        if let Some(mut settings) = agent_config_settings {
+            // The launcher-owned paths (`agent_config::native`), which the
+            // resolver never delivers; `statusLine` is `ui.status-line`'s
+            // form, chained above.
+            crate::agent_config::native::strip_launcher_owned(
+                "claude",
+                &mut settings,
+                &["statusLine"],
+            );
             merge_under(
                 process_settings.get_or_insert_with(|| serde_json::json!({})),
                 settings,
