@@ -3320,16 +3320,22 @@ under load. The tables read as follows:
     they still read the file. So is a sandboxed process.
   - With no daemon answering, a read fails at once. Its caller then takes the
     path it already has for a launch outside any registry.
-  - Only the records that read nothing queue behind the session's
-    registration, in the handle's ordered queue above. These are the
-    binding of a session's first launch, its workspace facts, its account
-    notices and a remote launch's record. They queue with the same
-    deadlines, and are dropped with a warning when the deadline passes.
-  - Two writes fail at once rather than queue. Re-binding a resumed session's
-    account moves it from dormant to resuming, a decision on the session's
-    state: replayed later, it could re-bind a session another launch has
-    resumed meanwhile. Completing resuming to live follows only a re-bind the
-    daemon performed, so with no daemon it has nothing to complete.
+  - Only the records nothing waits on queue behind the session's
+    registration, in the handle's ordered queue above: its workspace facts
+    and its account notices. They queue with the same deadlines, and are
+    dropped with a warning when the deadline passes.
+  - Three writes fail at once rather than queue:
+    - Re-binding a resumed session's account moves it from dormant to
+      resuming, a decision on the session's state. Replayed later, it could
+      re-bind a session another launch has resumed meanwhile.
+    - Completing resuming to live follows only a re-bind the daemon
+      performed, so with no daemon it has nothing to complete.
+    - Recording the account binding is where the store checks the account
+      against the session's governing data sources (SDS7). So a launch on
+      this hub whose binding cannot be recorded is refused, as one whose
+      binding the data sources refuse is (amended 2026-12-09, hub-ha's
+      review of R1). A remote launch's binding is also recorded at once;
+      its data-source check is made separately, at the launch.
   - The starting-point check fails closed. A check that cannot be made,
     because the daemon does not answer or refuses, counts the starting point
     as in use, so the collector deletes nothing. Its claims stay in the file:
