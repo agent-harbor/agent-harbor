@@ -362,7 +362,8 @@ pub struct DecisionRecord {
     /// The correlation id the prompt was surfaced under, when the caller has
     /// one (the native-TUI park's request id, the MCP tool-use id).
     pub request: Option<String>,
-    /// `accepted` or `parked`.
+    /// `accepted` or `parked` for the gate's decisions; `accepted` or
+    /// `refused` for an answer given to a parked prompt.
     pub decision: String,
     /// The refusal, when parked.
     pub refusal: Option<GateRefusal>,
@@ -1021,21 +1022,57 @@ impl SafetyPromptGate {
             },
             answered_by: None,
         };
-        if let Some(path) = &self.log_path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut line = serde_json::to_vec(&record)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            line.push(b'\n');
-            use std::io::Write as _;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?
-                .write_all(&line)?;
-        }
+        self.append_record(&record)?;
         Ok(record)
+    }
+
+    /// Append a person's (or the Manager's) answer to a parked prompt to the
+    /// decision log: `accepted` or `refused`, with the command the prompt
+    /// proposed and `answered_by` naming who answered
+    /// (`specs/Agent-Safety-Prompts.md` § "A person's answer from the
+    /// browser"). The gate is not consulted: it decides only the answers
+    /// Agent Harbor gives by itself.
+    pub fn log_answer(
+        &self,
+        request: Option<&str>,
+        facts: &SafetyPromptFacts,
+        accepted: bool,
+        answered_by: &str,
+    ) -> io::Result<DecisionRecord> {
+        let record = DecisionRecord {
+            decided_at: chrono::Utc::now().to_rfc3339(),
+            session_id: self.session_id.clone(),
+            request: request.map(str::to_string),
+            decision: if accepted { "accepted" } else { "refused" }.to_string(),
+            refusal: None,
+            reason: format!("answered by {answered_by} while the prompt was parked"),
+            proposed_command: facts.proposed_command.clone(),
+            tool: facts.tool.clone(),
+            cause: facts.cause.clone(),
+            evidence: None,
+            answered_by: Some(answered_by.to_string()),
+        };
+        self.append_record(&record)?;
+        Ok(record)
+    }
+
+    /// Append one record to the decision log, when this gate has one.
+    fn append_record(&self, record: &DecisionRecord) -> io::Result<()> {
+        let Some(path) = &self.log_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut line = serde_json::to_vec(record)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        line.push(b'\n');
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(&line)
     }
 
     /// The session's enforcement self-test, if one is recorded and current.
