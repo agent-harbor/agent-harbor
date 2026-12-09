@@ -2291,6 +2291,18 @@ AD-AREQ5):
    to that session's transcript: [AHR-Event-Fusion.md](AHR-Event-Fusion.md)
    § "Native Session Ownership Invariant"); a sub-agent's model and Claude
    Code's `<synthetic>` stand-in are never reported.
+   The registration is built without reading the session's history: from
+   the session's stored row, reconciled with its recording's folded summary
+   ([Session-Activity-States.md](Session-Activity-States.md) § "Recording
+   summaries are kept as recordings are written") by the rule the session
+   list applies, so it shows what the list shows. A session whose recording
+   has no summary yet is registered as stored, and again once the summary
+   changes what it shows. The daemon builds registrations on every upload
+   pass and after every reconnect, and a recording can be gigabytes:
+   decoding the whole history there grew daemons by gigabytes on each
+   reconnect, until the memory guard stopped them (gpu-server-002 and arch,
+   2026-12-09). A history read that its reader stops awaiting (a step's
+   timeout, an aborted task) also stops decoding, at its next block.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them
    locally (to its own `recordings_dir/{session_id}/events.ahr`)
