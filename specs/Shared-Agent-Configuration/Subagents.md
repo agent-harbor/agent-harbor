@@ -108,15 +108,16 @@ configured server neither grants nor removes its tools. A server's tools
 reach a subagent through `tools` (`mcp:<server>`).
 
 `model` names a tier or a model: `inherit` (or absent) writes no model, a
-tier resolves through `agent-config.model-tiers.<tier>.<agent>` (any
-`--agent` spelling of the agent; the defaults that ship in ah-lib are its
-lowest layer, [Session-Settings.md](Session-Settings.md#model-and-reasoning-effort)),
+tier resolves through `agent-config.model-tiers.<tier>.<agent>` (the
+agent's [configuration name](Agent-Specific.md#agent-names) or an alias) and otherwise through ah-lib's world data,
+limited to the models the agent version can select
+([Session-Settings.md](Session-Settings.md#model-and-reasoning-effort)),
 and a tier with no model for the agent is a `partial` loss (the subagent runs
 on the session's model). Commands resolve their `model` through the same
 resolver. Every configured `model-tiers` value gets a report line:
 `delivered` naming the subagents and commands that used it, or `ignored` when
-none of the launch uses the tier or it is for another agent; a shipped
-default gets one only when an item used it.
+none of the launch uses the tier or it is for another agent; a world-data
+tier model gets one only when an item used it.
 
 ## Native forms
 
@@ -134,7 +135,7 @@ Implementation Details; `max-turns`, `skills` and `mcp-servers` on
 | Codex CLI                       | `$CODEX_HOME/agents/<name>.toml` in the session's home: `name`, `description`, `developer_instructions`, `model`, `model_reasoning_effort` (`max` → `xhigh`); no tool list               | partial from 0.167.1: listed as a `spawn_agent` role with its model and effort, but `codex exec` offers `spawn_agent` only with `multi_agent_v2`, which the launch does not enable; a restricted subagent is `unsupported` (never wider); `max-turns`, `skills`, `mcp-servers` unverified for that reason                                                           |
 | Gemini CLI                      | `agents/<name>.md` in the session's `~/.gemini/`: `name`, `description`, `tools`, `model`, `max_turns`; allow list (the schema refuses any other key)                                    | supported from 0.68.0: listed in `<available_subagents>`, invoked with only the listed tools on its `model`; `max_turns` ends it at the limit; no skills field; `mcp_servers` takes inline definitions, not names, so `mcp-servers` is unsupported                                                                                                                  |
 | Qwen Code                       | `agents/<name>.md` in the session's `~/.qwen/`: `name`, `description`, `tools`, `disallowedTools`, `model`; allow and deny lists                                                         | unverified: not installed on the measuring host                                                                                                                                                                                                                                                                                                                     |
-| Copilot CLI                     | `$COPILOT_HOME/agents/<name>.agent.md`: `name`, `description`, `tools`, `model`, `reasoningEffort`, `mcp-servers`; allow list                                                            | unverified: not installed on the measuring host                                                                                                                                                                                                                                                                                                                     |
+| Copilot CLI                     | `$COPILOT_HOME/agents/<name>.agent.md`: `name`, `description`, `tools`, `model`, `reasoningEffort`, `mcp-servers`; allow list                                                            | supported from 1.0.105 (measured in SAC-M8): offered to the model, which delegates to it through `task` (`agent_type: <name>`), and run with exactly the listed tools; `model`, `reasoningEffort` and `mcp-servers` unverified (documented, not measured); no `max-turns` or `skills` field is documented                                                           |
 | Cursor CLI                      | `.cursor/agents/<name>.md` (delivery rule 3; the CLI reads only the project directory): `name`, `description`, `model`, `readonly`                                                       | supported from 2026.11.10-731fb78, from the installed build's source (`computeAgentsDirs`; `readonly` refuses shell, write, delete and MCP calls), not from a captured request; tools only through `readonly` (the parser also reads a comma-separated `tools`, whose effect is not measured); `model` unverified; no `max-turns`, `skills` or `mcp-servers` field  |
 | OpenCode                        | `agents/<name>.md` in the session's `$XDG_CONFIG_HOME/opencode/`: `description`, `mode: subagent`, `model`, `steps`, `permission: {"*": deny, <key>: allow}`                             | supported from 1.19.5: listed by `task`, invoked with only the allowed tools on its `model`; `steps` is partial (a soft limit: tool calls past it still run); no skills or MCP server field                                                                                                                                                                         |
 | Grok Build                      | `--agents '<json>'`                                                                                                                                                                      | unsupported from 1.0.77: the definition is accepted but never offered to the model, whose `spawn_subagent` tool takes no agent type                                                                                                                                                                                                                                 |

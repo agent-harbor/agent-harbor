@@ -243,7 +243,7 @@ fn transcript(samples: &[Sample]) -> String {
 }
 
 /// Statuses that mean the session's work is over, per the one vocabulary
-/// `ah agent monitor` exits on.
+/// `ah agent notifications` exits on.
 fn ended(status: &str) -> bool {
     ah_notification_routing::lifecycle_of_status(status)
         == ah_notification_routing::SessionLifecycle::Ended
@@ -708,7 +708,7 @@ fn a_loop_that_dies_before_launching_still_settles_the_registered_children() -> 
     // `lifecycle_of_status` rather than `TerminalOutcome::from_status`: the
     // latter answers `None` for both of M3's new states, so it would class a
     // legitimately `finished` child as live. This is the same vocabulary
-    // `ah agent monitor` exits on.
+    // `ah agent notifications` exits on.
     let live: Vec<(&String, &String)> = children
         .iter()
         .filter(|(_, status)| !ah_notification_routing::lifecycle_of_status(status).has_ended())

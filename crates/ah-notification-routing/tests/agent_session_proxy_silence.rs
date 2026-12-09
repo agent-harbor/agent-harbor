@@ -15,7 +15,7 @@
 //! Every test drives the **production** `ProductionProxySilenceNotifier` —
 //! the publisher the launcher hands the recorder — into a real migrated
 //! SQLite queue, and reads the result back with `read_from`, the call
-//! `ah agent monitor` makes. The properties under test are properties of that
+//! `ah agent notifications` makes. The properties under test are properties of that
 //! path: admission (a process that runs no proxy detector must not be
 //! admitting the kind), the coalescing key that makes "one incident per
 //! silent period" true, the retraction new traffic performs, and the trust

@@ -1,0 +1,59 @@
+#+TITLE: A one-shot call through Codex, Gemini CLI or agy carries the user's own instruction files, and no launch option leaves them out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: Codex CLI 0.167.1, Gemini CLI 0.68.0, Antigravity (agy) 1.5.18 on xps-nixos; agent-harbor =agents= at =f77fb19cbfcc= (crates/ah-llm-oneshot, ah-lib/agent-config/one-shot.toml)
+  :area: the launcher's home isolation for a one-shot launch (crates/ah-cli/src/agent/start.rs, specs/CLI/direct-launchers.md =--home-isolation=); ah-lib/agent-config/one-shot.toml
+  :END:
+
+* Observed
+
+  [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] § The launch (amended 2026-12-09) says a one-shot call
+  "loads none of the user's own customizations either: instruction files such as
+  =~/.claude/CLAUDE.md=, skills, plugins, hooks and MCP servers".
+
+  A marker was planted in each agent's home-level instruction file in a fresh HOME
+  (=~/.codex/AGENTS.md=, =~/.gemini/GEMINI.md=; for agy, =~/.gemini/GEMINI.md=,
+  =~/.gemini/AGENTS.md=, =~/.agy/AGENTS.md= and =~/.antigravity/AGENTS.md=). Each agent's
+  one-shot mode was then run with the one-shot table's flags against a local stub that
+  records whether a request body holds the marker. No real calls were made.
+
+  | Agent            | Request held the marker |
+  |------------------+-------------------------|
+  | Codex 0.167.1    | yes                     |
+  | Gemini CLI 0.68.0 | yes                    |
+  | agy 1.5.18       | yes                     |
+
+  None of the three has a per-run switch that leaves out the home-level file and keeps
+  the user's login. The Codex and Gemini CLI sources were read (third-party clones
+  at =ba0d0e1f74= and =0.67.0-nightly.20261020=):
+  - *Codex* reads =$CODEX_HOME/AGENTS.override.md=, else =$CODEX_HOME/AGENTS.md=, for every
+    root thread (=codex-home/src/instructions/mod.rs=, =core/src/thread_manager.rs=).
+    =--ignore-user-config= skips only =config.toml=. =-c project_doc_max_bytes=0= drops
+    project docs, not the home file.
+  - *Gemini CLI* loads the global =GEMINI.md= from its home dir regardless of folder trust
+    (=packages/core/src/context/memoryContextManager.ts=). =context.fileName= only adds
+    names. =GEMINI_SYSTEM_MD= replaces the base prompt, but the memory is still appended.
+  - *agy* lists no such option in its =--help=.
+
+  The only way found is to give the agent a home directory that holds its login and
+  nothing else (=CODEX_HOME=, =GEMINI_CLI_HOME=). That is the launcher's job: it already
+  manages agent homes (=--home-isolation=) and projects stored accounts into them.
+
+  Claude Code has its own switch (=--safe-mode=), which the one-shot table passes.
+
+* Expected
+
+  An =ah= launch can be asked to start the agent with its login and none of the user's
+  customizations. That covers the home-level and project instruction files, skills,
+  plugins, hooks and MCP servers. Each agent's home layout is handled by the launcher,
+  which owns it, and a one-shot call asks for it.
+
+* Meanwhile
+
+  VUC-T7b takes the Codex, Gemini CLI and agy rows out of the one-shot table, so those
+  agents answer =no_one_shot_mode=. Their measured flags stay in the file, commented,
+  with this issue named. Claude Code is the only agent that serves one-shot calls until
+  this is fixed.

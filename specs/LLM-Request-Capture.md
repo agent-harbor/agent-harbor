@@ -206,7 +206,21 @@ The production-grade path is transparent capture:
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
-   classifies each request.
+   classifies each request. A redirected connection is routed by its TLS SNI,
+   not by the address it was made to: several host names can share one
+   provider address (Copilot CLI's `api.githubcopilot.com` and
+   `api.individual.githubcopilot.com`), so a connection redirected for one
+   routed host's address may name another host. One whose SNI names a routed
+   host is intercepted under a certificate for that name; one whose SNI names
+   a host with no route is relayed unopened to that host's port 443, as a
+   `CONNECT` to an unrouted host is tunnelled, so the client completes TLS
+   with the host's own certificate. Collection mode refuses it instead. The
+   SNI is read without consuming the ClientHello, and a connection that has
+   not sent its whole ClientHello record within 10 seconds is closed, neither
+   intercepted nor relayed. The same bound covers the connection's first
+   bytes, read to tell a `CONNECT` request from a redirected TLS connection:
+   the 10 seconds run from accepting the connection, so one that sends
+   nothing, or stops inside its first bytes, is closed when they pass.
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream
@@ -217,7 +231,7 @@ The production-grade path is transparent capture:
    the launcher passes `--monitor-bootstrap <spec>` (and `--ah-session-id`
    explicitly), and the MITM answers the session's first main-loop Anthropic
    Messages request — of the agent's own top-level conversation, when it
-   qualifies — with the Agent Harbor-synthesized `ah agent monitor` launch turn
+   qualifies — with the Agent Harbor-synthesized `ah agent notifications` launch turn
    instead of forwarding it. The turn is recorded in
    `<out-dir>/synthesized-turns.jsonl`, is not emitted as an LLM API call, and
    is folded out of every later request before it is forwarded
@@ -372,6 +386,42 @@ host.
 - The proxy classifies the requests to that endpoint by the agent's provider
   protocol, so inference exchanges become `LlmApiCall` records as they do on a
   production host.
+
+**An endpoint of another API type is converted, streaming.** The operator, 2026-12-09 (relayed by voice-mgr): a
+provider the user names "must also name the provider type (OpenAI or
+Anthropic). We pass this information to the proxy, so the proxy can reach this
+provider"; the conversion is to "stream properly".
+
+- **Where the type comes from.** A launch given an `[[llm-provider]]`
+  (`--llm-api <name>`) carries the entry's `api-style`
+  ([Configuration.md → LLM Provider Presets](Configuration.md#llm-provider-presets)):
+  `anthropic` is Anthropic Messages, `openai` is OpenAI Chat Completions. The
+  launch passes it to the proxy with the route, as the upstream's type. A
+  launch given a bare URL names no type, and its endpoint is taken to speak the
+  agent's own protocol.
+- **When the proxy converts.** Only when the upstream's type differs from the
+  agent's protocol (Claude Code speaks Anthropic Messages, Codex OpenAI
+  Responses, OpenCode OpenAI Chat Completions or Anthropic Messages as it is
+  configured). The proxy then rewrites each request into the upstream's type,
+  sends it to the upstream's path for that type with the entry's key in that
+  type's header, and rewrites each response back into the agent's protocol.
+  Where the types match, nothing is converted, as today.
+- **Streaming.** A request the agent sends with streaming on is sent upstream
+  with streaming on, and the response is converted event by event as it
+  arrives, never buffered into a whole answer first. The agent receives a
+  complete, valid stream of its own protocol: for Anthropic Messages,
+  `message_start`, a `content_block_start`, its deltas and its
+  `content_block_stop` for each text, thinking and tool-use block with its own
+  index, then `message_delta` with the stop reason and usage, and
+  `message_stop`; for OpenAI, the chunks (Chat Completions) or the typed events
+  (Responses) of that protocol, each tool call with its own index. An error
+  the upstream reports mid-stream reaches the agent as its protocol's error
+  event. A request without streaming is converted whole, request and response.
+- **What is recorded.** The capture records the exchange as the agent sent
+  and received it, classified by the agent's protocol, as on any route, with
+  the upstream's type and the usage the upstream reported.
+
+_Approved 2026-12-09 by ZK (LRC streaming conversion)._
 
 The launch records the captured profile. A launch given
 `--llm-api-proxy-url` is not wrapped: its endpoint is an Agent Harbor LLM API

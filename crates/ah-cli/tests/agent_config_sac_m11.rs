@@ -47,10 +47,14 @@ use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
 use ah_config_types::sandbox_profiles::ConfigLayerView;
 use ah_domain_types::AgentSoftware;
 use ah_process_output::ReliableOutput;
+use ah_scenario_format::agent_question::config_facet::config_facet;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
 use failure_log::FailureLog;
+
+#[path = "common/installed_agent.rs"]
+mod installed_agent;
 
 const SUITE: &str = "agent-config-sac-m11";
 const REQUIRE_REAL_AGENTS_ENV: &str = "AH_TEST_REQUIRE_REAL_AGENTS";
@@ -164,15 +168,18 @@ impl Session {
 }
 
 /// The program that runs `agent`: the launchers' own override seam
-/// (`AH_<AGENT>_BINARY`, `ah_agents::binary_resolver`), else the name on
-/// `PATH`. A development shell can put an older agent first on `PATH`; the
-/// override points the test at the installed one.
+/// (`AH_<AGENT>_BINARY`, `ah_agents::binary_resolver`), else the host's
+/// installed agent, else the development shell's pinned one
+/// ([`installed_agent::installed_agent_program`]). A bare `PATH` lookup made
+/// the result depend on the shell: the development shell's Codex 0.154.0,
+/// which no capability record covers, came first and failed the test
+/// (`sac_m11_agent_lookup_is_deterministic`).
 fn agent_program(agent: &str) -> String {
     let variable = format!("AH_{}_BINARY", agent.to_ascii_uppercase());
-    std::env::var(&variable)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| agent.to_string())
+    installed_agent::installed_agent_program(agent, &variable).map_or_else(
+        || agent.to_string(),
+        |path| path.to_string_lossy().into_owned(),
+    )
 }
 
 /// The agent's version line, or `None` when it is not installed.
@@ -222,16 +229,30 @@ fn record(log: &mut FailureLog, label: &str, value: &str) {
     log.note(&format!("== {label}\n{value}"));
 }
 
-/// Each agent the test needs, or a skip (or, required, a failure) naming it.
-fn installed(agent: &str, missing: &mut Vec<String>) -> Option<(String, String)> {
+/// Each agent the test needs, or a skip (or, required, a failure) naming it:
+/// an agent that is not installed, or one whose installed version no
+/// capability record of `key` covers. At such a version the launch report
+/// lists the value `unsupported` (unverified) and nothing is delivered, so
+/// there is no effect to observe; that is reported by name with the version,
+/// never asserted as a delivery failure and never passed silently.
+fn installed(
+    agent: &str,
+    software: AgentSoftware,
+    key: &str,
+    missing: &mut Vec<String>,
+) -> Option<(String, String)> {
     let program = agent_program(agent);
-    match probe_version(&program) {
-        Some(version) => Some((program, version)),
-        None => {
-            missing.push(agent.to_string());
-            None
-        }
+    let Some(version) = probe_version(&program) else {
+        missing.push(format!("{agent}: not installed"));
+        return None;
+    };
+    if config_facet(software, Some(&version), key).basis.is_none() {
+        missing.push(format!(
+            "{agent}: {program} reports {version:?}, which no capability record of {key} covers"
+        ));
+        return None;
     }
+    Some((program, version))
 }
 
 #[test]
@@ -241,7 +262,9 @@ fn sac_m11_promoted_value_in_effect_real_agent() {
     let mut observed = Vec::new();
 
     // ---- agent-sandbox in Codex.
-    if let Some((program, version)) = installed("codex", &mut missing) {
+    if let Some((program, version)) =
+        installed("codex", AgentSoftware::Codex, "agent-sandbox", &mut missing)
+    {
         let session = Session::new();
         std::fs::write(session.workspace.join(".env"), "secret\n").unwrap();
         std::fs::write(session.workspace.join("a.txt"), "readable\n").unwrap();
@@ -298,7 +321,12 @@ denied-paths = ["**/.env"]
     }
 
     // ---- checkpointing in OpenCode.
-    if let Some((program, version)) = installed("opencode", &mut missing) {
+    if let Some((program, version)) = installed(
+        "opencode",
+        AgentSoftware::Opencode,
+        "checkpointing",
+        &mut missing,
+    ) {
         let session = Session::new();
         let resolution = resolve_user("[agent-config]\ncheckpointing = false\n");
         let plan = session.plan(&resolution, AgentSoftware::Opencode, Some(version.clone()));
@@ -328,7 +356,12 @@ denied-paths = ["**/.env"]
     }
 
     // ---- compaction.threshold in Muse.
-    if let Some((program, version)) = installed("muse", &mut missing) {
+    if let Some((program, version)) = installed(
+        "muse",
+        AgentSoftware::Muse,
+        "compaction.threshold",
+        &mut missing,
+    ) {
         let session = Session::new();
         let resolution = resolve_user("[agent-config.compaction]\nthreshold = 0.75\n");
         let plan = session.plan(&resolution, AgentSoftware::Muse, Some(version.clone()));
@@ -374,16 +407,75 @@ denied-paths = ["**/.env"]
 
     record(&mut log, "observed", &observed.join("\n"));
     if !missing.is_empty() {
-        let reason = format!("not installed: {}", missing.join(", "));
+        let reason = missing.join("; ");
         if std::env::var_os(REQUIRE_REAL_AGENTS_ENV).is_some() {
-            panic!("{REQUIRE_REAL_AGENTS_ENV} is set and {reason}");
+            panic!("{REQUIRE_REAL_AGENTS_ENV} is set and an agent cannot be measured: {reason}");
         }
-        for agent in &missing {
+        for skip in &missing {
+            let agent = skip.split(':').next().unwrap_or(skip);
             ci_skip_tracker::record_skipped_test(
                 &format!("sac_m11_promoted_value_in_effect_real_agent[{agent}]"),
-                "the agent is not installed",
+                skip,
             );
         }
-        eprintln!("SAC-M11 real-agent test: {reason}; observed: {observed:?}");
+        eprintln!("SAC-M11 real-agent test skipped: {reason}; observed: {observed:?}");
     }
+}
+
+/// The lookup is fixed, not whatever `PATH` puts first: the override seam,
+/// then the host's Nix profile, then `PATH` in order (the development
+/// shell's `/nix/store` pins last). Regression: the test once ran the
+/// development shell's Codex 0.154.0 and failed by environment accident.
+#[test]
+fn sac_m11_agent_lookup_is_deterministic() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let make = |dir: &str| {
+        let dir = root.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("codex"), "#!/bin/sh\n").unwrap();
+        dir
+    };
+    let home = root.path().join("home");
+    let profile = make("home/.nix-profile/bin");
+    let first = make("first");
+    let second = make("second");
+    let path = vec![first.clone(), second.clone()];
+    assert_eq!(
+        installed_agent::resolve_in("codex", Some(&home), &path),
+        Some(profile.join("codex")),
+        "the host's Nix profile comes before PATH"
+    );
+    assert_eq!(
+        installed_agent::resolve_in("codex", None, &path),
+        Some(first.join("codex")),
+        "then PATH in order"
+    );
+    assert_eq!(
+        installed_agent::resolve_in("codex", None, &[root.path().join("none"), second.clone()]),
+        Some(second.join("codex"))
+    );
+    assert_eq!(
+        installed_agent::resolve_in("absent", Some(&home), &path),
+        None
+    );
+    // A version no record covers is the named skip above, not a failure;
+    // a measured one is run.
+    assert!(
+        config_facet(
+            AgentSoftware::Codex,
+            Some("codex-cli 0.154.0"),
+            "agent-sandbox"
+        )
+        .basis
+        .is_none()
+    );
+    assert!(
+        config_facet(
+            AgentSoftware::Codex,
+            Some("codex-cli 0.167.1"),
+            "agent-sandbox"
+        )
+        .basis
+        .is_some()
+    );
 }

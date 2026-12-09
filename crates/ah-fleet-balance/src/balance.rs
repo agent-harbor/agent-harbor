@@ -99,9 +99,7 @@ impl BalanceModel {
         Ok(FleetBalanceSnapshot {
             at: now,
             horizon_hours: self.config.horizon_hours(),
-            // `validate` refuses an interval that does not fit.
-            sample_interval_seconds: u32::try_from(self.config.sample_interval.num_seconds())
-                .unwrap_or(u32::MAX),
+            sample_interval_seconds: whole_seconds_at_least_one(self.config.sample_interval),
             pools,
             total: computed.total,
             perishable: computed.perishable,
@@ -113,6 +111,19 @@ impl BalanceModel {
             away_waste: None,
         })
     }
+}
+
+/// `interval` in whole seconds, rounded up and at least 1, as the snapshot
+/// serves `sample_interval_seconds`: the schema's minimum is 1
+/// (`specs/Schemas/fleet-balance-snapshot.v1.schema.json`), and the event
+/// throttle reads 0 as no interval at all. A sub-second interval, which only
+/// tests configure, is served as 1 (verifier finding F4, 2026-12-09).
+/// `validate` refuses an interval whose seconds do not fit a `u32`.
+fn whole_seconds_at_least_one(interval: chrono::Duration) -> u32 {
+    let millis = interval.num_milliseconds().max(1);
+    // `millis` is positive, so this is the ceiling of `millis / 1000`.
+    let seconds = (millis + 999) / 1000;
+    u32::try_from(seconds).unwrap_or(u32::MAX)
 }
 
 /// One pool before the hysteresis.
@@ -343,11 +354,17 @@ fn compute(
             backlog: Some(backlog_unknown),
         };
         // The executors' share is per pool: of the executors that satisfy
-        // this pool. The accounts' share is fleet-wide, as inference is.
+        // this pool. The accounts' share is fleet-wide, as inference is. An
+        // unknown operator verdict counts only once a source of the operator
+        // signals exists (`OperatorInput::source_present`; Balance-Model.md,
+        // Binding resource and state, design choice of agent-upgrades
+        // 2026-12-07): without one it is reported under `unknown.operator`
+        // alone, and the state is read from the other supplies (`O` is
+        // `None`, so `classify` leaves it out).
         let too_many_unknown =
             exceeds(pool.unknown_executors, pool.executors, config.unknown_limit)
                 || exceeds(unknown_accounts, in_rotation, config.unknown_limit)
-                || operator_unknown == 1
+                || (operator_unknown == 1 && inputs.operator.source_present)
                 || backlog_unknown == 1;
         let current_state = if too_many_unknown {
             BalanceState::Unknown

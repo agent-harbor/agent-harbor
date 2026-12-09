@@ -10,7 +10,11 @@
  * as their features land.
  */
 
-import { Match, Switch, type JSX } from 'solid-js';
+import { Match, Show, Switch, createSignal, type JSX } from 'solid-js';
+
+import { apiClient } from '../../lib/api.js';
+import { createBrowserDeviceNameService } from '../../lib/voice/calls/api-services';
+import type { DeviceNameService } from '../../lib/voice/calls/device-name';
 
 import {
   browserNotificationApi,
@@ -21,12 +25,27 @@ import {
 export interface CallsSettingsProps {
   /** The browser's Notification; tests pass a fake. Absent prop: the browser's. */
   notifications?: NotificationPermissionApi | undefined;
+  /** "This device's name"; tests pass a fake. Absent: this browser's. */
+  deviceName?: DeviceNameService | undefined;
 }
 
 export function CallsSettings(props: CallsSettingsProps): JSX.Element {
   const permission = createNotifyPermission(
     'notifications' in props ? props.notifications : browserNotificationApi(),
   );
+  const deviceName = props.deviceName ?? createBrowserDeviceNameService(apiClient);
+  const [name, setName] = createSignal(deviceName.current());
+  const [saved, setSaved] = createSignal<'idle' | 'saving' | 'saved' | 'failed'>('idle');
+  const saveName = async () => {
+    setSaved('saving');
+    try {
+      await deviceName.save(name());
+      setName(deviceName.current());
+      setSaved('saved');
+    } catch {
+      setSaved('failed');
+    }
+  };
   return (
     <div class="max-w-2xl space-y-6" data-testid="calls-settings-tab">
       <section class="space-y-2" data-testid="calls-notify">
@@ -65,6 +84,49 @@ export function CallsSettings(props: CallsSettingsProps): JSX.Element {
             </p>
           </Match>
         </Switch>
+      </section>
+      <section class="space-y-2" data-testid="calls-device-name">
+        <h3 class="text-base font-semibold">This device's name</h3>
+        <p class="text-sm text-secondary">
+          Other tabs and devices say "Answered on" this name when a call is answered here. By
+          default it is the browser and the system ({deviceName.defaultName}).
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            class="input w-72"
+            aria-label="This device's name"
+            maxLength={80}
+            value={name()}
+            onInput={event => {
+              setName(event.currentTarget.value);
+              setSaved('idle');
+            }}
+            data-testid="calls-device-name-input"
+          />
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={saved() === 'saving'}
+            onClick={() => void saveName()}
+            data-testid="calls-device-name-save"
+          >
+            Save
+          </button>
+          <Show when={saved() === 'saved'}>
+            <span
+              class="text-sm text-secondary"
+              role="status"
+              data-testid="calls-device-name-saved"
+            >
+              Saved.
+            </span>
+          </Show>
+          <Show when={saved() === 'failed'}>
+            <span class="text-sm text-status-error" role="alert">
+              Saved in this browser; the hub did not take it yet.
+            </span>
+          </Show>
+        </div>
       </section>
     </div>
   );

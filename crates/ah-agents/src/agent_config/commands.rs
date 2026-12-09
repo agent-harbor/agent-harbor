@@ -30,7 +30,7 @@ use ah_config_types::agent_config::validate::{TemplateFeatures, analyse_template
 use ah_config_types::agent_config::{AgentConfigResolution, ConsentQuery};
 use ah_domain_types::AgentSoftware;
 use ah_scenario_format::agent_question::config_facet::{
-    COMMANDS, ConfigFacet, ConfigSupport, NativeForm,
+    COMMAND_HEADLESS, COMMANDS, ConfigFacet, ConfigSupport, NativeForm, shadowing_built_in_command,
 };
 pub use ah_scenario_format::agent_question::config_facet::{CommandFile, TemplateDialect};
 
@@ -1003,6 +1003,20 @@ fn decide_inner(
             "the capability model records no native command form for this agent version".into(),
         );
     };
+    // A command named like one of the agent's own slash commands would never
+    // run: typing its name runs the built-in (Copilot CLI 1.0.105's `/review`
+    // started its code-review agent, never the skill of that name).
+    let native_name = flat(&command.name);
+    if shadowing_built_in_command(target.agent, &native_name) {
+        return refuse(
+            ReportResult::Unsupported,
+            format!(
+                "`/{native_name}` is one of {}'s own commands, which runs instead of a command \
+                 of that name",
+                target.agent.display_name()
+            ),
+        );
+    }
     for (used, feature) in used_features(&analysis.features) {
         if !used {
             continue;
@@ -1090,6 +1104,19 @@ fn decide_inner(
     }
 }
 
+/// Why a command is not delivered to a headless launch (`non_interactive`
+/// is `Some(true)`) of an agent whose facet records that a headless launch
+/// does not expand commands ([`COMMAND_HEADLESS`]); `None` otherwise.
+fn headless_refusal(target: &TargetAgent, non_interactive: Option<bool>) -> Option<String> {
+    if non_interactive != Some(true) {
+        return None;
+    }
+    match target.facet(COMMANDS).feature(COMMAND_HEADLESS) {
+        ConfigSupport::Unsupported(reason) => Some(reason.to_string()),
+        _ => None,
+    }
+}
+
 /// The template features a command uses, by their names in the facet.
 fn used_features(used: &TemplateFeatures) -> [(bool, &'static str); 4] {
     [
@@ -1139,17 +1166,32 @@ impl ConceptEmitter for Commands {
                 report.push(line);
                 continue;
             }
+            // A form whose agent expands commands only in its interactive
+            // session (Copilot CLI): nothing is written for a headless launch,
+            // and a launch of unknown mode carries the loss.
+            let headless = headless_refusal(target, delivery.launch().non_interactive);
             match decide_inner(&command, target, inputs.resolution, inputs.consent) {
                 Outcome::Refuse { result, detail } => {
                     line.result = result;
                     line.detail = detail;
                 }
+                Outcome::Render { .. } if headless.is_some() => {
+                    line.result = ReportResult::Unsupported;
+                    line.detail = headless.unwrap_or_default();
+                }
                 Outcome::Render {
                     native,
-                    losses,
+                    mut losses,
                     tier,
                 } => match delivery.place(&sites, &native.relative, native.contents.into_bytes()) {
                     Ok(placement) => {
+                        if delivery.launch().non_interactive.is_none() {
+                            if let ConfigSupport::Unsupported(reason) =
+                                target.facet(COMMANDS).feature(COMMAND_HEADLESS)
+                            {
+                                losses.push(format!("in a headless launch: {reason}"));
+                            }
+                        }
                         if let Some(tier) = tier {
                             report.use_model_tier(&tier, format!("command {}", native.native_name));
                         }

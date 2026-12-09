@@ -3742,7 +3742,7 @@ pub use bundle::{
     BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
     ImportReport, ImportTarget, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES,
     ParsedBundle, SkipReason, StoredImportTarget, VerifiedBundle, bundle_entry_from,
-    export_bundle_from, import_bundle_into, import_decision_in,
+    export_bundle_from, format_created_at, import_bundle_into, import_decision_in,
 };
 
 // ===========================================================================

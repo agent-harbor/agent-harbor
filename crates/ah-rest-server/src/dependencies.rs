@@ -900,6 +900,45 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Hand a delivered message to the session's recorder to type at the
+    /// agent's prompt boundary, and wait for its answer
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery). The default has no
+    /// such recorder: the caller falls back to the raw terminal write.
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        _org_id: &str,
+        _operation_id: &str,
+        _message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        Err(crate::boundary_prompts::BoundaryUnavailable::NoRecorder(
+            session_id.to_string(),
+        ))
+    }
+
+    /// The recorder adopted through the daemon's aggregator, writing to it on
+    /// `sender`, offered to type delivered prompts at the agent's boundary
+    /// (`SessionEventSeqPayload::boundary_prompts_offer`). The default
+    /// delivers no prompts, so it ignores the offer.
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        _session_id: &str,
+        _sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+    }
+
+    /// That recorder answered for a prompt it was handed
+    /// (`TaskManagerMessage::PromptDeliveryAck`).
+    async fn recorder_prompt_answer(
+        &self,
+        _session_id: &str,
+        _ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+    }
+
     /// Ask the runner of `session_id` to prepare an agent upgrade
     /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
     /// connection. The default errors: a controller with no recorder
@@ -1177,6 +1216,36 @@ impl TaskController for TaskExecutor {
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.inject_bytes(session_id, bytes).await
+    }
+
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        TaskExecutor::deliver_prompt_at_boundary(self, session_id, org_id, operation_id, message)
+            .await
+    }
+
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        session_id: &str,
+        sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        TaskExecutor::recorder_offers_boundary_prompts(self, session_id, sender);
+    }
+
+    async fn recorder_prompt_answer(
+        &self,
+        session_id: &str,
+        ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+        TaskExecutor::recorder_prompt_answer(self, session_id, ack);
     }
 
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -5422,7 +5491,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -5581,20 +5654,9 @@ impl DefaultServerDependencies {
         // store is `None`.
         let notification_awaiters = Arc::new(ah_notification_routing::PendingAwaitRegistry::new());
 
-        // Notification-Routing A.6: spawn the TTL reaper when the store
-        // is wired.  The reaper sweeps notifications past `expires_at`
-        // on a 30-second cadence, transitioning them to Expired and
-        // cancelling any in-flight `publish_and_await` futures.  The
-        // JoinHandle is intentionally dropped — the reaper runs for
-        // the lifetime of the process.  Tests that need deterministic
-        // expiry call `TtlReaper::run_once` directly via the typed
-        // API.
+        // The TTL reaper is spawned once the state exists (below): it tells
+        // the responsibility feed of each digest it expires.
         if let Some(store) = notification_routes.as_ref() {
-            let reaper = ah_notification_routing::TtlReaper::new(
-                store.clone(),
-                notification_awaiters.clone(),
-            );
-            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
             // RA-M7a: queue writes the daemon did not make wake their
             // sessions' waiting monitors. Runs for the process's lifetime.
             let _watch =
@@ -5664,7 +5726,7 @@ impl DefaultServerDependencies {
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's
-        // database — the one the recipient's `ah agent monitor` reads — so the
+        // database — the one the recipient's `ah agent notifications` reads — so the
         // publisher is built over that store, and only when there is one.
         let session_store = Arc::new(match notification_routes.as_ref() {
             Some(store) => session_store.with_inbound_message_publisher(
@@ -6269,7 +6331,12 @@ impl DefaultServerDependencies {
                             &db,
                         ))),
                         Some(Arc::clone(db.account_limit_changes())),
-                    );
+                    )
+                    // An open session idle for longer than an hour is
+                    // installed cold, no history read (HF-cold-open).
+                    .session_activity(Arc::new(crate::cache_warmth::DatabaseSessionActivity::new(
+                        Arc::clone(&db),
+                    )));
             }
             // An account's auth mode: this server's own credential registry
             // first, then the limit provider its account limits name, which
@@ -6346,6 +6413,17 @@ impl DefaultServerDependencies {
                     Arc::new(crate::payment_methods::VaultPaymentMethods::from_environment(dir))
                         as crate::payment_methods::SharedPaymentMethods,
                 )
+            });
+        }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
             });
         }
         // The facts the credential status reads (operator decision R): the
@@ -6706,6 +6784,26 @@ impl DefaultServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+
+        // Notification-Routing A.6: spawn the TTL reaper when the store
+        // is wired.  The reaper sweeps notifications past `expires_at`
+        // on a 30-second cadence, transitioning them to Expired and
+        // cancelling any in-flight `publish_and_await` futures; an expired
+        // digest's responsibility is restated to its holder
+        // (Agent-Notification-Channel.md ANC-AREQ3).  The JoinHandle is
+        // intentionally dropped — the reaper runs for the lifetime of the
+        // process.  Tests that need deterministic expiry call
+        // `TtlReaper::run_once` directly via the typed API.
+        if let Some(store) = state.notification_routes.as_ref() {
+            let reaper = ah_notification_routing::TtlReaper::new(
+                store.clone(),
+                state.notification_awaiters.clone(),
+            )
+            .with_holder_feed(Arc::new(crate::responsibility_feed::DaemonHolderFeed {
+                state: state.clone(),
+            }));
+            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+        }
 
         // Best-effort: pick up adapter manifests from
         // $AH_AMPA_MANIFEST_DIR when set so operators can drop
@@ -7180,15 +7278,20 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    })
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

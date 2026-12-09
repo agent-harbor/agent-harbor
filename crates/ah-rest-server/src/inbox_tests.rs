@@ -1395,6 +1395,7 @@ fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
             timestamp: at(20),
         },
     );
+    let events_len = events.len();
     let mut released = events.clone();
     released.push(approved);
     assert!(
@@ -1409,6 +1410,24 @@ fn test_a_budget_pause_holds_until_an_approval_or_a_resume() {
     assert!(
         WaitFold::of(&resumed).waiting().is_none(),
         "a resume releases it"
+    );
+    // A release when no cap blocks (`specs/Spend-Circuit-Breakers.md`
+    // § "Release when no cap blocks") releases it too, before the system's
+    // resume that follows it: a release into a session with no live
+    // process records no resume of its own.
+    let mut expired = released.clone();
+    expired.truncate(events_len);
+    expired.push(SessionEvent::BudgetConstraintExpired(
+        ah_rest_api_contract::SessionBudgetConstraintExpiredEvent {
+            scope: b"campaign".to_vec(),
+            window: b"per_campaign".to_vec(),
+            unit: b"usd".to_vec(),
+            timestamp: at(20),
+        },
+    ));
+    assert!(
+        WaitFold::of(&expired).waiting().is_none(),
+        "a release when no cap blocks releases it"
     );
     // A cancellation dismisses it, as it dismisses every wait.
     let cancelled = WaitFold::of(&[budget_trip(10, 0)]);
@@ -2182,7 +2201,7 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     // The backfill replays the racer; a live resume is stored meanwhile and
     // starts its row. The replay, which saw only the question, is not written
     // over it.
-    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer")
+    let replayed = crate::wait_state::rebuild_row(pool, &source, "backfill-racer", "test")
         .await
         .expect("rebuild")
         .expect("a readable history");

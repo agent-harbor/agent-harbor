@@ -5272,7 +5272,7 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
 /// session and its own reader. A nested `ah agent start` uses whichever its
 /// session needs — the hook's for an agent with a verified hook, the note's for
 /// a transparent-capture proxy running in here with an agent of the
-/// `proxy-inject` tier, the monitor's for the agent's own `ah agent monitor`,
+/// `proxy-inject` tier, the monitor's for the agent's own `ah agent notifications`,
 /// which records its presence and deliveries through it so the note never
 /// delivers what it streams — and the others stay idle; none can drain another
 /// session's queue or act as another reader.
@@ -5923,7 +5923,11 @@ pub fn configure_macos_launcher(
         .harden_process(true)
         .mmap_exec_policy(mmap_exec_policy)
         // Needed for AF_UNIX socket metadata access used by the interpose daemon handshake.
-        .allow_file_map();
+        .allow_file_map()
+        // MACSB-AREQ5: the workload inherits this process's standard
+        // streams, and with them its terminal; without this an interactive
+        // agent cannot set raw mode, and its terminal echoes what is typed.
+        .allow_inherited_terminal();
 
     if let Some(root) = root {
         let root_string = root.to_string_lossy().to_string();

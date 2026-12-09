@@ -107,6 +107,41 @@ pub fn consent_permits(block: Option<&ManagerRequest>, act: ActKind) -> bool {
     }
 }
 
+/// The act a Manager takes on a waiting inbox item of `kind`, whose consent
+/// its claim needs (`specs/REST-Service/API.md` § Claim an inbox item, "A
+/// Manager session's own claim"): a question is [`ActKind::AnswerQuestion`]
+/// and a permission gate [`ActKind::DecidePermission`], told apart as the
+/// evaluation scheduler tells them apart
+/// ([`crate::evaluation_scheduler::question_gate_of`]: a pending question no
+/// question text explains may be a gate). An ended turn is a prompt
+/// ([`ActKind::Prompt`]), which the scheduler also lets any consented session
+/// take. `None` for the kinds the scheduler never hands a Manager (a login,
+/// an approval, a budget, async feedback, a sudo or egress gate, an AREQ, an
+/// interactive command, a call's verdict, an unreviewed note): those are a
+/// person's to decide, and no consent covers them.
+pub fn act_for_item(kind: ah_inbox::InboxItemKind, has_question: bool) -> Option<ActKind> {
+    use ah_inbox::InboxItemKind;
+    use ah_manager_agent::decision::QuestionGate;
+    match kind {
+        InboxItemKind::BlockedQuestion | InboxItemKind::PermissionGate => {
+            match crate::evaluation_scheduler::question_gate_of(kind, has_question) {
+                QuestionGate::Question => Some(ActKind::AnswerQuestion),
+                QuestionGate::Permission => Some(ActKind::DecidePermission),
+            }
+        }
+        InboxItemKind::EndedTurn => Some(ActKind::Prompt),
+        InboxItemKind::LoginRequest
+        | InboxItemKind::ApprovalRequest
+        | InboxItemKind::BudgetApprovalRequired
+        | InboxItemKind::AsyncFeedback
+        | InboxItemKind::SecurityApproval
+        | InboxItemKind::AreqApproval
+        | InboxItemKind::InteractiveCommand
+        | InboxItemKind::CallVerdict
+        | InboxItemKind::UnreviewedNote => None,
+    }
+}
+
 /// Enforce the consent of `target_session_id` against a Manager caller doing
 /// `act` as `tenant`. `Ok` for a caller that is not a Manager (no claim):
 /// that is the installer's own act. See the module documentation for the
@@ -635,6 +670,12 @@ const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -
 ///   raised as its own session ([`manager_feedback_session`]); answering one
 ///   stays the consent-guarded `respond` below.
 ///
+/// - `POST` and `DELETE /inbox/items/:item_id/claim` are the Manager session's
+///   own claim (approved 2026-12-06 by operator, relayed by fm-mgr): under its
+///   session id only, and a claim only on an item whose session consented to
+///   the item's act. `POST /sessions/:id/manager-decision` stays off the list:
+///   a Manager session answers through the guarded routes above.
+///
 /// FM23 step 3a's `ah inbox answer` and `ah inbox approve` (B32) add no entry:
 /// they post to `/sessions/:id/feedback/:request/respond` and
 /// `/sessions/:id/permissions/:req_id` below, which are guarded. The routes that
@@ -783,6 +824,23 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
         "POST",
         "/sessions/:id/domain-approvals/:rid/decision",
         "guarded: ActKind::DecidePermission",
+    ),
+    // The Manager session's own claim (approved 2026-12-06 by operator, relayed
+    // by fm-mgr; `specs/REST-Service/API.md` § Claim an inbox item, "A Manager
+    // session's own claim"): the handler records it under the token's Manager
+    // session id, refuses any other claimant, and a claim needs the item
+    // session's consent to the item's act ([`act_for_item`]); a release needs
+    // none.
+    allow(
+        "POST",
+        "/inbox/items/:item_id/claim",
+        "the Manager session's own claim, under its session id; guarded: the item's act \
+         (act_for_item)",
+    ),
+    allow(
+        "DELETE",
+        "/inbox/items/:item_id/claim",
+        "release the Manager session's own claim, under its session id; no consent",
     ),
     // Briefing, NOT consent-guarded (approved 2026-11-28 by operator, relayed
     // by fm-mgr): `ah agent command message`, to any session of the tenant.
@@ -1038,10 +1096,14 @@ pub mod guarded {
     }
 
     /// `POST /api/v1/sessions/{id}/prompt`: [`ActKind::Prompt`].
+    // Each argument is an axum extractor the route needs; the session
+    // principal is the eighth (ANC-AREQ7, a session as the sender).
+    #[allow(clippy::too_many_arguments)]
     pub async fn prompt_session(
         Extension(tenant_ctx): Extension<TenantContext>,
         Extension(principal): Extension<RequestPrincipal>,
         manager: Option<Extension<ManagerCaller>>,
+        data_principal: Option<Extension<crate::data_auth::DataPrincipal>>,
         State(state): State<AppState>,
         Path(session_id): Path<String>,
         headers: HeaderMap,
@@ -1052,6 +1114,7 @@ pub mod guarded {
         let send = sessions::prompt_session(
             Extension(tenant_ctx),
             Extension(principal),
+            data_principal,
             State(state.clone()),
             Path(session_id.clone()),
             Json(payload),

@@ -6869,6 +6869,77 @@ fn read_input_burst() -> std::io::Result<Vec<Event>> {
     Ok(events)
 }
 
+/// Send the answers for delivered prompts the TUI injection host holds up the
+/// recorder's control link, as `PromptDeliveryAck`
+/// (`specs/Session-Lifecycle.md` § Unified Delivery). With no link there is
+/// nobody to answer: the answers are dropped, as no prompt can have arrived.
+fn send_prompt_acks(
+    tui_injection: &mut crate::notification_inject::TuiInjectionHost,
+    link: Option<&crate::recorder_control_link::RecorderControlLink>,
+) {
+    use crate::notification_inject::PromptOutcome;
+    use ah_core::task_manager_wire::{
+        PROMPT_ACK_AMBIGUOUS, PROMPT_ACK_DELIVERED, PROMPT_ACK_NOT_DELIVERED, PROMPT_ACK_PROCESSED,
+        PROMPT_ACK_UNCONFIRMED, PromptDeliveryAckPayload,
+    };
+    for ack in tui_injection.take_prompt_acks() {
+        // The launch's own prompt is no operation of the server's: its
+        // answer is this recording's to log (`specs/Configuration.md` § "The
+        // launch prompt of an `assembly` launch").
+        if ack.operation_id == crate::notification_inject::LAUNCH_PROMPT_OPERATION_ID {
+            log_launch_prompt_outcome(&ack.outcome);
+            continue;
+        }
+        let Some(link) = link else {
+            continue;
+        };
+        let (accepted, detail) = match ack.outcome {
+            PromptOutcome::Delivered => (PROMPT_ACK_DELIVERED, String::new()),
+            PromptOutcome::NotDelivered(why) => (PROMPT_ACK_NOT_DELIVERED, why),
+            PromptOutcome::Ambiguous(why) => (PROMPT_ACK_AMBIGUOUS, why),
+            PromptOutcome::Processed => (PROMPT_ACK_PROCESSED, String::new()),
+            PromptOutcome::Unconfirmed => (PROMPT_ACK_UNCONFIRMED, String::new()),
+        };
+        // Never dropped: a lost answer leaves the server holding the
+        // operation, and every later message to the session behind it.
+        link.queue_frame(TaskManagerMessage::PromptDeliveryAck(
+            PromptDeliveryAckPayload {
+                operation_id: ack.operation_id.into_bytes(),
+                accepted,
+                detail: detail.into_bytes(),
+            },
+        ));
+    }
+}
+
+/// Log what became of the launch prompt the recorder typed into the agent
+/// ([`crate::notification_inject::TuiInjectionHost::enqueue_launch_prompt`]).
+/// A prompt that was never typed, or whose submit is not confirmed, is a
+/// warning: the person who launched the session has to type it again.
+fn log_launch_prompt_outcome(outcome: &crate::notification_inject::PromptOutcome) {
+    use crate::notification_inject::PromptOutcome;
+    match outcome {
+        PromptOutcome::Delivered | PromptOutcome::Processed | PromptOutcome::Unconfirmed => info!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            ?outcome,
+            "the launch prompt was typed into the agent as a user message of its own"
+        ),
+        PromptOutcome::NotDelivered(reason) => warn!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            %reason,
+            "the launch prompt was not typed into the agent; it has to be typed again"
+        ),
+        PromptOutcome::Ambiguous(reason) => warn!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            %reason,
+            "the launch prompt was pasted into the agent, and its submit is not confirmed"
+        ),
+    }
+}
+
 /// The half of [`write_operator_input`] that does not need a PTY: stamp the
 /// attended clock, then run the composer model and say what to write.
 ///
@@ -6961,10 +7032,91 @@ fn note_human_attention(attended: &std::sync::atomic::AtomicU64) {
 fn tui_injection_screen_facts(
     session: &RecordingSession,
     question_pipe: Option<&crate::native_tui_question_pipe::RecorderQuestionPipe>,
+    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
 ) -> crate::notification_inject::ScreenFacts {
     crate::notification_inject::ScreenFacts {
         bracketed_paste: session.term_features().bracketed_paste_2004,
         question_on_screen: question_pipe.is_some_and(|pipe| pipe.question_on_screen()),
+        composer: composer_on_screen(session, declaration),
+    }
+}
+
+/// The agent's composer as its screen shows it, read by its declaration the
+/// way a live upgrade's safe checkpoint reads it ([`composer_reading`]: a dim
+/// suggestion in an empty composer reads as empty). With no declaration, or a
+/// screen it cannot read whole, the screen says nothing.
+fn composer_on_screen(
+    session: &RecordingSession,
+    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
+) -> crate::notification_inject::ComposerOnScreen {
+    use crate::notification_inject::ComposerOnScreen;
+    let Some(declaration) = declaration else {
+        return ComposerOnScreen::Unknown;
+    };
+    composer_on_screen_text(declaration, &session.visible_texts())
+}
+
+/// [`composer_on_screen`] for a screen's texts already taken.
+fn composer_on_screen_text(
+    declaration: &ah_agent_activity::LiveUpgradeDeclaration,
+    screen: &ah_recorder::screen_snapshot::ScreenText,
+) -> crate::notification_inject::ComposerOnScreen {
+    use crate::notification_inject::ComposerOnScreen;
+    match composer_reading(Some(declaration), Some(screen)) {
+        ah_agent_activity::Draft::Empty => ComposerOnScreen::Empty,
+        ah_agent_activity::Draft::Text(_) => ComposerOnScreen::Text,
+        ah_agent_activity::Draft::Unreadable => ComposerOnScreen::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod composer_on_screen_tests {
+    use super::composer_on_screen_text;
+    use crate::notification_inject::ComposerOnScreen;
+    use ah_recorder::screen_snapshot::ScreenText;
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    fn screen(plain: &[&str], undimmed: &[&str]) -> ScreenText {
+        ScreenText {
+            plain: plain.join("\n"),
+            undimmed: undimmed.join("\n"),
+        }
+    }
+
+    /// The gate's screen reading (`specs/Agent-Notification-Channel.md`
+    /// § TUI injection, "The operator is not composing"): a draft the
+    /// keystroke model never saw, such as one restored after a resume, holds
+    /// injections back, and Claude Code's dim suggested prompt in an empty
+    /// composer does not, or an idle session would hold its notices and
+    /// prompts for ever.
+    #[test]
+    fn a_restored_draft_holds_and_a_dim_suggestion_does_not() {
+        let claude = ah_agent_activity::declaration_for("claude-code").expect("claude-code");
+        let restored = ["❯ fix the flaky test", RULE, "  ? for shortcuts"];
+        let restored = [&[RULE][..], &restored[..]].concat();
+        assert_eq!(
+            composer_on_screen_text(claude, &screen(&restored, &restored)),
+            ComposerOnScreen::Text,
+            "a restored draft is text in the composer"
+        );
+        let ghost = [
+            RULE,
+            "❯ Try \"refactor the auth module\"",
+            RULE,
+            "  ? for shortcuts",
+        ];
+        let ghost_undimmed = [RULE, "❯", RULE, "  ? for shortcuts"];
+        assert_eq!(
+            composer_on_screen_text(claude, &screen(&ghost, &ghost_undimmed)),
+            ComposerOnScreen::Empty,
+            "a dim suggestion is not typed text"
+        );
+        let empty = [RULE, "❯", RULE, "  ? for shortcuts"];
+        assert_eq!(
+            composer_on_screen_text(claude, &screen(&empty, &empty)),
+            ComposerOnScreen::Empty
+        );
     }
 }
 
@@ -9115,7 +9267,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         ));
     }
     // Every process of a session carries its id, whatever launched the
-    // recording. It is what `ah agent monitor`, `ah agent list-background`
+    // recording. It is what `ah agent notifications`, `ah agent list-background`
     // and the rest resolve the session from without a flag, and it is the
     // tag the crash-recovery sweep matches in a process's **kernel**
     // environment when a descendant has double-forked away from every other
@@ -9859,6 +10011,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         crate::notification_inject::log_unhosted_decision("passthrough");
                         let _ = response_tx.send(ah_recorder::ipc::Response::error(
                             "the passthrough recorder hosts no TUI injection; queued events stay queued".into(),
+                        ));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::LaunchPrompt { response_tx, .. }) => {
+                        // Nothing here can type at the agent's prompt
+                        // boundary: refused, so the launch keeps the prompt
+                        // in the agent's first turn.
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the passthrough recorder types no launch prompt".into(),
                         ));
                     }
                     Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
@@ -11280,6 +11440,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Set up IPC server for snapshot notifications (always needed for UI interaction)
     let (scoped_ipc_socket, socket_path, ipc_server, mut ipc_rx) =
         setup_recorder_ipc_socket(current_byte_offset.clone()).await?;
+    // The token the launch this recorder wraps presents with its launch
+    // prompt (`ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV`): handed to the
+    // child through the environment, which `ah agent start` removes before
+    // the agent starts, so only that launch can have a prompt typed.
+    let launch_prompt_token = uuid::Uuid::new_v4().simple().to_string();
+    env::set_var(
+        ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV,
+        &launch_prompt_token,
+    );
 
     info!("IPC server started, socket: {:?}", socket_path);
     debug!(
@@ -11687,6 +11856,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // `InterruptTurn` from the task manager: type the agent's interrupt keys
     // (`specs/REST-Service/API.md` § Interrupt the Current Turn).
     let (tm_interrupt_tx, mut tm_interrupt_rx) = mpsc::unbounded_channel::<()>();
+    // `SendPromptOperation` from the task manager: a delivered message to type
+    // at the agent's prompt boundary (`specs/Session-Lifecycle.md` § Unified
+    // Delivery), through the TUI injection gate.
+    let (tm_prompt_tx, mut tm_prompt_rx) =
+        mpsc::unbounded_channel::<ah_core::task_manager_wire::PromptOperationPayload>();
     let interrupt_keys = args
         .agent_software
         .as_deref()
@@ -11844,6 +12018,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         prepare: tm_prepare_tx.clone(),
                         answer: tm_answer_tx.clone(),
                         interrupt: tm_interrupt_tx.clone(),
+                        prompt: Some(tm_prompt_tx.clone()),
                     },
                     spool,
                     args.supervision.daemon_sockets(),
@@ -13774,7 +13949,23 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // flush sleep follows the current block's first-record timestamp, so its
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
+        // Answers for delivered prompts go up the control link as soon as
+        // any arm of the previous pass produced them.
+        send_prompt_acks(&mut tui_injection, control_link.as_ref());
+        // Operator input held while a prompt's submit was confirmed, when a
+        // turn start confirmed it.
+        let released = tui_injection.take_released_input();
+        if !released.is_empty() {
+            write_operator_input(
+                &mut session,
+                &mut tui_injection,
+                &attended_at_ns,
+                OperatorInputSource::Human,
+                &released,
+            );
+        }
         let tui_submit_due = tui_injection.submit_due();
+        let tui_verify_due = tui_injection.verify_due();
         // While the relay defers a frame for a terminal still taking the last
         // one, the `drained` arm brings the loop back instead: waking it each
         // interval would only have the frame deferred again. Once the
@@ -14450,15 +14641,43 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // queue may hold something unoffered or the daemon holds no wait
                     // for it (RA-M4).
                     _ = tui_offer_tick.tick(), if tui_injection.needs_offer_ticks() => {
-                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                        // A delivered prompt goes first; the offer waits while
+                        // one does (`TuiInjectionHost::maybe_offer`).
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
+                        if let Some((paste, pending)) =
+                            tui_injection.next_prompt_paste(std::time::Instant::now(), screen)
+                        {
+                            if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                                let view_model = switchable.native_mut();
+                                view_model.refocus_on_agent_input();
+                                update_row_metadata_with_autofollow(view_model, viewer_config);
+                                needs_redraw = true;
+                            }
+                            let written = session.write_input(&paste).is_ok();
+                            tui_injection.prompt_paste_outcome(pending, written, tokio::time::Instant::now());
+                        }
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
                         tui_injection.maybe_offer(std::time::Instant::now(), screen);
+                    }
+                    // A delivered message for the agent: held for its prompt
+                    // boundary and typed by the arm above.
+                    Some(prompt) = tm_prompt_rx.recv() => {
+                        match String::from_utf8(prompt.operation_id) {
+                            Ok(operation_id) => {
+                                let text = String::from_utf8_lossy(&prompt.prompt).into_owned();
+                                tui_injection.enqueue_prompt(operation_id, text, std::time::Instant::now());
+                            }
+                            Err(error) => {
+                                warn!(component = "ah-tui", operation = "tui_inject", %error, "ignoring a prompt operation whose id is not UTF-8");
+                            }
+                        }
                     }
                     // TUI injection: the injector claimed a notice. It is typed only if
                     // the gate is still open now — checked and written in this one
                     // step of the loop, so no operator keystroke lands in between —
                     // and on the same InjectInput path task-manager frames take.
                     Some(event) = tui_injection.next_event() => {
-                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
                         if let Some((paste, pending)) =
                             tui_injection.handle_event(event, std::time::Instant::now(), screen)
                         {
@@ -14480,6 +14699,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     } => {
                         tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
+                    }
+                    // A delivered prompt's submit is confirmed by its composer,
+                    // as `fleet-campaign send` confirms its Enter: the submit key
+                    // again while the text stays, up to three presses.
+                    _ = async {
+                        match tui_verify_due {
+                            Some(due) => tokio::time::sleep_until(due).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        let composer = composer_on_screen(&session, recorded_declaration);
+                        tui_injection.verify(std::time::Instant::now(), composer, |bytes| session.write_input(bytes).is_ok());
                     }
                     // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
                     injected = recv_until_closed(&mut tm_inject_rx, &mut tm_inject_open, "task manager inject") => {
@@ -16077,6 +16308,22 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             };
                             let _ = response_tx.send(response);
                         }
+                            Some(ah_recorder::ipc::IpcCommand::LaunchPrompt { token, text, response_tx }) => {
+                                // The launch's own prompt (`ah agent start`,
+                                // before the agent starts): typed at the
+                                // boundary after the agent's first turn, by the
+                                // delivered-prompt arm of this loop. Only from
+                                // the launch this recorder handed its token to.
+                                let taken = tui_injection.enqueue_launch_prompt(&launch_prompt_token, &token, text, std::time::Instant::now());
+                                let response = match taken {
+                                    Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                    Err(reason) => {
+                                        warn!(component = "ah-tui", operation = "launch_prompt", %reason, "refused a launch prompt");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
                             Some(ah_recorder::ipc::IpcCommand::Gate { report, response_tx }) => {
                                 // A report from the gate link (`gate`), sent
                                 // on to the daemon like every session event.
@@ -16520,6 +16767,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             server.shutdown().await;
         }
     }
+
+    // Prompts still held were not delivered; say so before the link closes.
+    tui_injection.abandon_prompts();
+    send_prompt_acks(&mut tui_injection, control_link.as_ref());
 
     // The end record (§3.3) goes with the last frames.
     runner_supervision::stop_heartbeats(runner_heartbeats).await;

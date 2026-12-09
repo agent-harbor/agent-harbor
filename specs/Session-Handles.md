@@ -266,7 +266,7 @@ nobody rebinds anything.
 
 _Why:_ the operator, 2026-11-17, on delivering alerts to the home fleet's main
 manager: "The notification system intended for reaching agents in the
-`ah agent monitor` mechanism. It needs to know that a particular session is
+`ah agent notifications` mechanism. It needs to know that a particular session is
 the main manager". A handle is a name the window happens to have. A producer
 that reaches "the main manager" by a hard-coded handle breaks silently when
 the manager moves to another window or host. The binding says which session

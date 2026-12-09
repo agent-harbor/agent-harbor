@@ -84,6 +84,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::open_streams::{OpenStreams, UpstreamStreamKind};
 use crate::server_pool::{ConnectionState, ServerConnectionPool};
 
 /// What the daemon knows about one of its sessions, and how it reaches the
@@ -122,6 +123,16 @@ pub trait LocalSessions: Send + Sync {
         _query: &ListSessionFsSnapshotsQuery,
     ) -> DaemonDiffAnswer {
         not_served()
+    }
+
+    /// This machine's prompt status changes as they happen
+    /// (`SessionStore::subscribe_prompt_status_changes`), so a server that
+    /// relayed a prompt here learns when it was delivered or processed after
+    /// it was answered. `None` (the default) tells nothing.
+    fn prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ah_rest_server::models::PromptStatusChange>> {
+        None
     }
 
     /// Deliver `request` to the session, a message a server relays: the
@@ -302,6 +313,88 @@ pub trait LocalSessions: Send + Sync {
     /// default keeps every name.
     async fn adopt_name(&self, _session_id: &str, _name: &SessionName) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// Write `digest`, a responsibility's standing entry a server sends, into
+    /// the session's queue (`specs/Agent-Notification-Channel.md` ANC-AREQ3):
+    /// the status and body of [`standing_digest_answer`] over this machine's
+    /// notification store. Asked only for a session this machine sends that
+    /// server. The default serves none.
+    async fn standing_digest(
+        &self,
+        _session_id: &str,
+        _digest: &ah_notification_routing::StandingDigest,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+}
+
+/// Write a responsibility's standing entry a server sent
+/// ([`DaemonChannelRequest::StandingDigest`]) into `session_id`'s queue in
+/// `store`, this machine's notification store (the file the session's readers
+/// drain), composing its text from the line's checked fields
+/// ([`ah_notification_routing::apply_standing_digest`]). `200` with the
+/// `outcome` (`appended`, `replaced`, `unchanged`, `retracted`,
+/// `nothing_standing`) and the entry's `eventId`; `422` for a line whose
+/// fields fail their checks; `500` when the queue fails. Nothing is reported
+/// as delivered to the server: the digest stays pending there until the
+/// holder acknowledges it.
+pub async fn standing_digest_answer(
+    store: &ah_notification_routing::NotificationStore,
+    session_id: &str,
+    digest: &ah_notification_routing::StandingDigest,
+) -> DaemonDiffAnswer {
+    use ah_notification_routing::{DutyError, StandingOutcome};
+    let queue = ah_notification_routing::responsibility_duty_queue(store);
+    let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let loggable = ah_rest_server::handlers::direct_sessions::loggable_id(session_id);
+    match ah_notification_routing::apply_standing_digest(&queue, &org_id, session_id, digest).await
+    {
+        Ok(outcome) => {
+            let (outcome, event_id) = match outcome {
+                StandingOutcome::Appended(event) => ("appended", Some(event.id)),
+                StandingOutcome::Replaced(event) => ("replaced", Some(event.id)),
+                StandingOutcome::Unchanged(id) => ("unchanged", Some(id)),
+                StandingOutcome::Retracted(id) => ("retracted", Some(id)),
+                StandingOutcome::NothingStanding => ("nothing_standing", None),
+            };
+            info!(
+                event = "standing_digest_applied",
+                session_id = %loggable,
+                outcome,
+                unacknowledged = digest.unacknowledged,
+                "a server's standing digest was written into the session's queue"
+            );
+            DaemonDiffAnswer {
+                status: 200,
+                body: serde_json::json!({ "outcome": outcome, "eventId": event_id }),
+            }
+        }
+        Err(DutyError::Invalid(reason)) => {
+            warn!(
+                event = "standing_digest_refused",
+                session_id = %loggable,
+                reason = %reason,
+                "refused a server's standing digest"
+            );
+            DaemonDiffAnswer {
+                status: 422,
+                body: serde_json::json!({ "code": "standing_digest_invalid", "message": reason }),
+            }
+        }
+        Err(DutyError::Queue(error)) => {
+            let reason = scrubbed(&error.to_string());
+            warn!(
+                event = "standing_digest_not_written",
+                session_id = %loggable,
+                reason = %reason,
+                "a server's standing digest could not be written into the session's queue"
+            );
+            DaemonDiffAnswer {
+                status: 500,
+                body: serde_json::json!({ "code": "standing_digest_not_written", "message": reason }),
+            }
+        }
     }
 }
 
@@ -816,6 +909,14 @@ impl DirectUpstream {
             config.relayed_prompt_answer_budget,
             config.relayed_prompts_max_in_flight,
         ));
+        // A relayed prompt's later progress goes to the server that relayed
+        // it; the forwarder ends with this upstream.
+        if let Some(changes) = local.prompt_status_changes() {
+            tokio::spawn(forward_prompt_status(
+                Arc::downgrade(&relayed_prompts),
+                changes,
+            ));
+        }
         let this = Self {
             inner: Arc::new(Inner {
                 pool,
@@ -1013,6 +1114,18 @@ async fn supervise(weak: std::sync::Weak<Inner>) {
                 keep
             });
             for name in &names {
+                // A worker that ended while its server is still in the pool
+                // is started again, and said so: a finished handle kept here
+                // would otherwise leave the server's sessions unsent for the
+                // daemon's life, with nothing logged.
+                if workers.get(name).is_some_and(JoinHandle::is_finished) {
+                    warn!(
+                        event = "upstream_worker_restarted",
+                        server = %name,
+                        "the server's upload worker had ended; starting it again"
+                    );
+                    workers.remove(name);
+                }
                 if !workers.contains_key(name) {
                     let upload =
                         tokio::spawn(run_upload_worker(Arc::downgrade(&inner), name.clone()));
@@ -1864,6 +1977,43 @@ fn awaits_adoption(recorded: &RecordedLifecycle, window: Duration) -> bool {
         .is_some_and(|stopped_at| now_ms < stopped_at.saturating_add(window.as_millis() as u64))
 }
 
+/// Run `fut`, one local step of `session_id`'s upload to `server` (`step`
+/// names it: its description, the adoption of a name, its deletion), for at
+/// most the request timeout. `None` when it took longer, logged at WARN with
+/// the step and the session.
+///
+/// The worker's hub requests were always bounded ([`with_timeout`]); its
+/// local steps were not, and a description that never ended held every
+/// other session's registration back without a log line: bare-002 on
+/// 2026-12-08 registered 2 of 52 owed sessions after one start and none
+/// after the next (issue
+/// `2026-12-08-the-daemons-upload-worker-stops-registering-owed-sessions-without-a-log-line`).
+/// A step that runs out is dropped, and the session waits its turn again
+/// ([`Pass::RetrySession`]) while the others go on.
+async fn local_step<T>(
+    inner: &Inner,
+    step: &'static str,
+    session_id: &str,
+    server: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match tokio::time::timeout(inner.config.request_timeout, fut).await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            warn!(
+                event = "upstream_local_step_stalled",
+                session_id = %session_id,
+                server = %server,
+                step,
+                timeout_ms = inner.config.request_timeout.as_millis() as u64,
+                "a local step of the session's upload did not finish in time; the other sessions \
+                 go on and this one is retried later"
+            );
+            None
+        }
+    }
+}
+
 async fn with_timeout<T>(
     inner: &Inner,
     fut: impl std::future::Future<Output = Result<T, RestClientError>>,
@@ -2004,7 +2154,15 @@ async fn deleted_by_server(
         outbox,
         format!("the server deleted the session (410 Gone to the {what})"),
     );
-    if let Err(reason) = inner.local.delete_session(session_id).await {
+    let deleted = local_step(
+        inner,
+        "delete",
+        session_id,
+        server,
+        inner.local.delete_session(session_id),
+    )
+    .await;
+    if let Some(Err(reason)) = deleted {
         warn!(
             event = "upstream_session_not_deleted_here",
             session_id = %session_id,
@@ -2198,10 +2356,16 @@ async fn register_in_bulk(
         if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
             continue;
         }
-        // What the per-session route would meet again is left to it.
-        let Ok(prepared) = prepare_registration(inner, server, session_id, &outbox, entry).await
-        else {
-            continue;
+        // What the per-session route would meet again is left to it; a
+        // description that stalled waits its turn there, so this pass does
+        // not wait for it a second time.
+        let prepared = match prepare_registration(inner, server, session_id, &outbox, entry).await {
+            Ok(prepared) => prepared,
+            Err(Pass::RetrySession) => {
+                defer_session(entry, &inner.config);
+                continue;
+            }
+            Err(_) => continue,
         };
         let wanted = registration_key(&prepared.registration);
         if entry.registration.as_ref() == Some(&wanted) {
@@ -2470,7 +2634,17 @@ async fn prepare_registration(
     sent.recorded = Some(sent.tail.lifecycle().clone());
     // A session the daemon cannot describe is still registered (AD-AREQ1),
     // bare: no host, agent or description. `local_record` says which.
-    let described = inner.local.describe(session_id).await;
+    let Some(described) = local_step(
+        inner,
+        "describe",
+        session_id,
+        server,
+        inner.local.describe(session_id),
+    )
+    .await
+    else {
+        return Err(Pass::RetrySession);
+    };
     let local_record = described.is_some();
     // Either way it names this daemon (Fleet-Observability.md D6).
     let mut registration = DirectSessionRegistration {
@@ -2531,12 +2705,18 @@ async fn registration_accepted(
     // SH-AREQ3: the name the server gave the session, when it is another one,
     // becomes its name here; the next registration (with every server)
     // carries it.
-    adopt_registered_handle(
-        inner.local.as_ref(),
+    local_step(
+        inner,
+        "adopt_name",
         session_id,
         server,
-        registration,
-        answer,
+        adopt_registered_handle(
+            inner.local.as_ref(),
+            session_id,
+            server,
+            registration,
+            answer,
+        ),
     )
     .await;
 }
@@ -3049,8 +3229,12 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 .open_event_stream_with_headers(&format!("/api/v1{DAEMON_CHANNEL_PATH}"), headers),
         )
         .await;
+        let open_streams = inner.pool.open_streams();
         let mut stream = match opened {
-            Ok(stream) => stream,
+            // Counted on the server's connection while it is open.
+            Ok(stream) => {
+                stream.holding(open_streams.open(&server, UpstreamStreamKind::ReverseStream))
+            }
             Err(err) => {
                 debug!(server = %server, error = %scrubbed_error(&err), "cannot open the reverse stream; retrying");
                 backoff = next_channel_backoff(backoff, &inner.config);
@@ -3136,6 +3320,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             };
             let stream = StreamContext {
                 client: &client,
+                open_streams: &open_streams,
                 device_id: &device_id,
                 server: &server,
                 same_server: &same_server,
@@ -3190,6 +3375,8 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
 /// recordings directory its uploads are recorded in.
 struct StreamContext<'a> {
     client: &'a RestClient,
+    /// Where an attachment's reply is counted while it streams.
+    open_streams: &'a OpenStreams,
     device_id: &'a str,
     server: &'a str,
     same_server: &'a [String],
@@ -3349,7 +3536,11 @@ fn handle_request(
             let local = local.clone();
             let headers = origin_headers(device_id);
             let inputs = inputs.clone();
+            // The reply is a request body streamed for the attachment's whole
+            // life, so it is counted on the server's connection until then.
+            let open = stream.open_streams.open(stream.server, UpstreamStreamKind::AttachReply);
             tokio::spawn(async move {
+                let _open = open;
                 serve_attach(&client, headers, &local, &id, &session_id, attach, input_rx).await;
                 lock(&inputs).remove(&id);
             });
@@ -3399,10 +3590,14 @@ fn handle_request(
             let local = local.clone();
             let prompts = stream.relayed_prompts.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            let target = PushTarget {
+                client: client.clone(),
+                device_id: device_id.to_string(),
+            };
             answer_json(client, device_id, id, "prompt", async move {
                 prompt_for_server(
                     sent_there,
-                    relay_prompt(prompts, local, session_id, operation_id, request),
+                    relay_prompt(prompts, local, session_id, operation_id, request, target),
                 )
                 .await
             });
@@ -3491,6 +3686,25 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::StandingDigest {
+            id,
+            session_id,
+            digest,
+        } => {
+            // A write into the session's queue, so only for a session this
+            // machine sends to this server, as for a prompt: a server may
+            // write only to what it was given
+            // (Agent-Notification-Channel.md ANC-AREQ3, "only for a session
+            // it registered with that hub").
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "standing digest", async move {
+                prompt_for_server(sent_there, async move {
+                    local.standing_digest(&session_id, &digest).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::StopManager {
             id,
             session_id,
@@ -3551,6 +3765,61 @@ pub(crate) struct RelayedPrompts {
     in_flight: Mutex<HashSet<String>>,
     budget: Duration,
     max_in_flight: usize,
+    /// Every operation a server relayed here, for telling that server when
+    /// its prompt gets further into the agent after it was answered
+    /// ([`push_prompt_status`]): by operation id, oldest first, bounded.
+    relayed: Mutex<RelayedOperations>,
+}
+
+/// How many relayed operations are remembered for their later status, and
+/// for how long.
+const RELAYED_OPERATIONS_KEPT: usize = 4096;
+const RELAYED_OPERATION_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+struct RelayedOperations {
+    by_operation: HashMap<String, RelayedOperation>,
+    order: std::collections::VecDeque<String>,
+}
+
+/// A relayed operation: its session, where to tell its server, and how far
+/// that server has been told it got.
+struct RelayedOperation {
+    session_id: String,
+    target: PushTarget,
+    told: u8,
+    relayed_at: Instant,
+}
+
+/// The server a relayed prompt came from, as its reverse stream reaches it.
+#[derive(Clone)]
+pub(crate) struct PushTarget {
+    client: RestClient,
+    device_id: String,
+}
+
+/// How far a `promptStatus` says a prompt got; a server is told only of
+/// progress.
+fn prompt_status_rank(status: &str) -> u8 {
+    match status {
+        "processed" => 3,
+        "delivered" => 2,
+        "accepted" => 1,
+        _ => 0,
+    }
+}
+
+/// The `promptStatus` an answer to a relayed prompt reports: the field, or
+/// `delivered` for an accepted answer from a server that predates it.
+fn answered_prompt_status(answer: &DaemonDiffAnswer) -> Option<String> {
+    if !(200..300).contains(&answer.status) {
+        return None;
+    }
+    if let Some(status) = answer.body.get("promptStatus").and_then(serde_json::Value::as_str) {
+        return Some(status.to_string());
+    }
+    (answer.body.get("accepted").and_then(serde_json::Value::as_bool) == Some(true))
+        .then(|| "delivered".to_string())
 }
 
 /// How [`RelayedPrompts::admit`] took a relayed prompt.
@@ -3582,6 +3851,61 @@ impl RelayedPrompts {
             in_flight: Mutex::new(HashSet::new()),
             budget,
             max_in_flight,
+            relayed: Mutex::default(),
+        }
+    }
+
+    /// Remember `operation_id` of `session_id`, relayed by `target`'s server.
+    fn remember(&self, operation_id: &str, session_id: &str, target: PushTarget) {
+        let mut relayed = lock(&self.relayed);
+        let now = Instant::now();
+        if !relayed.by_operation.contains_key(operation_id) {
+            relayed.order.push_back(operation_id.to_string());
+        }
+        relayed.by_operation.insert(
+            operation_id.to_string(),
+            RelayedOperation {
+                session_id: session_id.to_string(),
+                target,
+                told: 0,
+                relayed_at: now,
+            },
+        );
+        while let Some(oldest) = relayed.order.front().cloned() {
+            let stale = relayed
+                .by_operation
+                .get(&oldest)
+                .is_none_or(|op| now.duration_since(op.relayed_at) > RELAYED_OPERATION_TTL);
+            if !stale && relayed.order.len() <= RELAYED_OPERATIONS_KEPT {
+                break;
+            }
+            relayed.order.pop_front();
+            relayed.by_operation.remove(&oldest);
+        }
+    }
+
+    /// Note that `operation_id`'s server knows it got as far as
+    /// `prompt_status`; the target to tell when this is news to it.
+    fn progressed(
+        &self,
+        operation_id: &str,
+        session_id: &str,
+        prompt_status: &str,
+    ) -> Option<PushTarget> {
+        let rank = prompt_status_rank(prompt_status);
+        let mut relayed = lock(&self.relayed);
+        let op = relayed.by_operation.get_mut(operation_id)?;
+        if op.session_id != session_id || op.told >= rank {
+            return None;
+        }
+        op.told = rank;
+        Some(op.target.clone())
+    }
+
+    /// Note what `operation_id`'s server learned from its answer.
+    fn answered(&self, operation_id: &str, session_id: &str, answer: &DaemonDiffAnswer) {
+        if let Some(status) = answered_prompt_status(answer) {
+            let _ = self.progressed(operation_id, session_id, &status);
         }
     }
 
@@ -3629,7 +3953,9 @@ async fn relay_prompt(
     session_id: String,
     operation_id: String,
     request: SessionPromptRequest,
+    target: PushTarget,
 ) -> DaemonDiffAnswer {
+    prompts.remember(&operation_id, &session_id, target);
     let entry = match prompts.admit(&operation_id) {
         RelayAdmission::Deliver(entry) => entry,
         RelayAdmission::AlreadyInFlight => {
@@ -3658,10 +3984,22 @@ async fn relay_prompt(
     let started = Instant::now();
     let budget = prompts.budget;
     let (task_session, task_operation) = (session_id.clone(), operation_id.clone());
+    let task_prompts = Arc::clone(&prompts);
     let mut delivery = tokio::spawn(async move {
         let _entry = entry;
         let answer = local.prompt(&task_session, request).await;
         let elapsed = started.elapsed();
+        // Settled after its server was answered that it is still being
+        // delivered: tell the server how far it got.
+        if elapsed > budget {
+            if let Some(status) = answered_prompt_status(&answer) {
+                if let Some(target) =
+                    task_prompts.progressed(&task_operation, &task_session, &status)
+                {
+                    push_prompt_status(&target, &task_session, &task_operation, &status).await;
+                }
+            }
+        }
         info!(
             event = "upstream_relayed_prompt_settled",
             operation_id = %task_operation,
@@ -3675,7 +4013,10 @@ async fn relay_prompt(
         answer
     });
     match tokio::time::timeout(budget, &mut delivery).await {
-        Ok(Ok(answer)) => answer,
+        Ok(Ok(answer)) => {
+            prompts.answered(&operation_id, &session_id, &answer);
+            answer
+        }
         Ok(Err(err)) => DaemonDiffAnswer {
             status: 500,
             body: serde_json::json!({
@@ -3819,6 +4160,76 @@ fn answer_json(
             debug!(error = %err, "could not deliver a {what} answer");
         }
     });
+}
+
+/// Tell the server a relayed prompt came from that it got as far as
+/// `prompt_status` (`POST /api/v1/daemon-channel/prompt-status`): the server
+/// republishes it on the session's event stream. Best effort, like an
+/// answer: a server that cannot be reached learns it from a retry.
+async fn push_prompt_status(
+    target: &PushTarget,
+    session_id: &str,
+    operation_id: &str,
+    prompt_status: &str,
+) {
+    let push = ah_rest_api_contract::PromptStatusPush {
+        session_id: session_id.to_string(),
+        operation_id: operation_id.to_string(),
+        prompt_status: prompt_status.to_string(),
+    };
+    let path = format!(
+        "/api/v1{}",
+        ah_rest_api_contract::DAEMON_CHANNEL_PROMPT_STATUS_PATH
+    );
+    let result: Result<serde_json::Value, RestClientError> = target
+        .client
+        .request_json_with_headers(
+            reqwest::Method::POST,
+            &path,
+            origin_headers(&target.device_id),
+            Some(&push),
+        )
+        .await;
+    match result {
+        Ok(_) => info!(
+            event = "upstream_relayed_prompt_status_pushed",
+            operation_id = %operation_id,
+            session_id = %session_id,
+            prompt_status = %prompt_status,
+            "told the server a prompt it relayed got further into the agent"
+        ),
+        Err(err) => debug!(
+            error = %err,
+            operation_id = %operation_id,
+            "could not tell the server a relayed prompt's later status"
+        ),
+    }
+}
+
+/// Forward this machine's prompt status changes ([`LocalSessions::prompt_status_changes`])
+/// of the operations servers relayed here to those servers, until the
+/// upstream ends.
+async fn forward_prompt_status(
+    prompts: std::sync::Weak<RelayedPrompts>,
+    mut changes: tokio::sync::broadcast::Receiver<ah_rest_server::models::PromptStatusChange>,
+) {
+    loop {
+        let change = match changes.recv().await {
+            Ok(change) => change,
+            // A lagged receiver skips what it missed: a retry tells those.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        let Some(prompts) = prompts.upgrade() else {
+            return;
+        };
+        let status = change.prompt_status.as_str();
+        let target = prompts.progressed(&change.operation_id, &change.session_id, status);
+        drop(prompts);
+        if let Some(target) = target {
+            push_prompt_status(&target, &change.session_id, &change.operation_id, status).await;
+        }
+    }
 }
 
 /// Serve one attachment: answer, then stream the session's terminal to the
@@ -4206,6 +4617,23 @@ async fn own_handle(
 
 #[async_trait::async_trait]
 impl LocalSessions for AppStateLocalSessions {
+    async fn standing_digest(
+        &self,
+        session_id: &str,
+        digest: &ah_notification_routing::StandingDigest,
+    ) -> DaemonDiffAnswer {
+        let Some(store) = self.state.notification_routes.as_ref() else {
+            return DaemonDiffAnswer {
+                status: 503,
+                body: serde_json::json!({
+                    "code": "notification_store_unavailable",
+                    "message": "this daemon has no notification store to queue into",
+                }),
+            };
+        };
+        standing_digest_answer(store, session_id, digest).await
+    }
+
     async fn viewer_intent(&self, session_id: &str, intent: ViewerIntent) -> DaemonDiffAnswer {
         let Some(dashboards) = &self.dashboards else {
             // No registry means no viewer of this machine's to reach.
@@ -4325,6 +4753,12 @@ impl LocalSessions for AppStateLocalSessions {
     /// caller presents no credential here, so `from` is authorized as a local
     /// caller's (specs/REST-Service/API.md § Send Prompt to Existing Session,
     /// "A direct session").
+    fn prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ah_rest_server::models::PromptStatusChange>> {
+        self.state.session_store.subscribe_prompt_status_changes()
+    }
+
     async fn prompt(&self, session_id: &str, request: SessionPromptRequest) -> DaemonDiffAnswer {
         json_answer(
             ah_rest_server::handlers::sessions::prompt_session_here(

@@ -1197,7 +1197,7 @@ enum Commands {
         #[arg(long = "collection-mode", value_name = "AGENT")]
         collection_mode: Option<String>,
 
-        /// The session's first-response `ah agent monitor` bootstrap (Agent
+        /// The session's first-response `ah agent notifications` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
         /// capability record. The session's first qualifying Anthropic Messages
@@ -1565,6 +1565,21 @@ enum Commands {
         /// Symbols for scenario rule evaluation (KEY=VAL). Repeatable.
         #[arg(long = "scenario-define", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         scenario_defines: Vec<String>,
+
+        /// A file holding one JSON object whose values `${var:NAME}`
+        /// placeholders read, each time a response that uses one is served
+        /// (Scenario-Format.md "Runtime Placeholders"). A test writes a value
+        /// it learns after the agent started; until then the turn that needs
+        /// it is answered with a retryable error.
+        #[arg(long = "scenario-vars", value_name = "FILE")]
+        scenario_vars: Option<PathBuf>,
+
+        /// A model id the server's model catalog (`GET /models`) lists after
+        /// its default model, so a client that only runs a model its
+        /// catalog offers can be given that model (Scenario-Format.md
+        /// "Model catalog"). Repeatable.
+        #[arg(long = "catalog-model", value_name = "ID", action = clap::ArgAction::Append)]
+        catalog_models: Vec<String>,
 
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
@@ -1982,6 +1997,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             scenario_defines,
+            scenario_vars,
+            catalog_models,
             notification_socket,
         } => {
             run_test_server(
@@ -1998,6 +2015,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 scenario_defines,
+                scenario_vars,
+                catalog_models,
                 notification_socket,
             )
             .await?;
@@ -3365,7 +3384,7 @@ fn build_monitor_bootstrap(
             tracing::warn!(
                 component = "llm-api-proxy",
                 operation = "monitor_bootstrap",
-                "not bootstrapping ah agent monitor for this session: {error:#}"
+                "not bootstrapping ah agent notifications for this session: {error:#}"
             );
             None
         }
@@ -6221,6 +6240,8 @@ async fn run_test_server(
     log_responses: bool,
     minimize_logs: bool,
     scenario_defines: Vec<String>,
+    scenario_vars: Option<PathBuf>,
+    catalog_models: Vec<String>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6267,9 +6288,11 @@ async fn run_test_server(
     config.scenario.strict_tools_validation = strict_tools_validation;
     config.scenario.minimize_logs = minimize_logs;
     config.scenario.backend_style = backend_style;
+    config.scenario.catalog_models = catalog_models;
     if !scenario_defines.is_empty() {
         config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
+    config.scenario.vars_file = scenario_vars;
 
     // Create the proxy
     tracing::info!(
@@ -6319,6 +6342,7 @@ async fn run_test_server(
     let proxy_for_chat_compat = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_minimax_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let proxy_for_models_root = proxy.clone();
@@ -6329,6 +6353,7 @@ async fn run_test_server(
     let event_tx_chat_compat = notification_event_tx.clone();
     let event_tx_chat_root = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
+    let event_tx_minimax_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
     let app = add_cursor_routes(
@@ -6401,6 +6426,25 @@ async fn run_test_server(
                         headers,
                         body,
                         event_tx_messages.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            // MiniMax's Anthropic-compatible API mounts the Messages route
+            // under `/anthropic` (base URL `https://api.minimax.io/anthropic`),
+            // so MiniMax Code on a Token Plan key, connect-redirected to this
+            // server, posts `/anthropic/v1/messages`; the capture classifies
+            // that path as inference on the MiniMax hosts
+            // (`mitm::is_known_llm_inference_endpoint`).
+            .route(
+                "/anthropic/v1/messages",
+                post(move |headers: HeaderMap, body| {
+                    handle_anthropic_messages(
+                        proxy_for_minimax_messages.clone(),
+                        headers,
+                        body,
+                        event_tx_minimax_messages.clone(),
                         false,
                         None,
                     )
@@ -9677,7 +9721,7 @@ async fn handle_prepare_session(
             }
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
             // Agent Notification Channel M9: the session's first-response
-            // `ah agent monitor` bootstrap, when the launcher resolved one. It
+            // `ah agent notifications` bootstrap, when the launcher resolved one. It
             // never fails the session: a session without its monitor still does
             // its work, so a refused bootstrap is reported and logged instead.
             let monitor_bootstrap = match body.get("monitor_bootstrap") {
@@ -9693,7 +9737,7 @@ async fn handle_prepare_session(
                                 tracing::warn!(
                                     component = "llm-api-proxy",
                                     operation = "monitor_bootstrap",
-                                    "not bootstrapping ah agent monitor for this session: {error:#}"
+                                    "not bootstrapping ah agent notifications for this session: {error:#}"
                                 );
                                 format!("disabled: {error:#}")
                             }
@@ -14818,7 +14862,7 @@ timeline:
                      "description_field": "description", "persistent_field": "persistent",
                      "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
             "session_id": "ses-flag", "org_id": "org-flag", "database": null,
-            "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "command": "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "ledger": null
         })
         .to_string();
@@ -14865,7 +14909,7 @@ timeline:
             "a spec that names no organization is refused"
         );
         let blank_command = spec.replace(
-            "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());

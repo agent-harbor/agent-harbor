@@ -13,6 +13,8 @@ repository.workspace = true
 [dependencies]
 # Fleet scenarios name each session's front-end (`OriginFrontEnd`).
 ah-domain-types = { workspace = true }
+# `agentToolUse.capture` patterns are checked when a scenario is loaded.
+regex = "1.10"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = "0.9"

@@ -1,0 +1,53 @@
+#+TITLE: The pool keeps reusing a connection that answers nothing, so the server stays offline until the server closes it
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- a probe timeout or an unreachable request makes the next attempt dial a fresh connection (crates/ah-server/src/server_pool.rs, ClientCache::redial)
+  :recorded: 2026-12-09
+  :observed_in: gpu-server-002, 0.6.24 daemon started 05:02:38Z on 2026-12-09 (the 0.6.24 reapply); hub macbook-2012; evidence relayed by agent-upgrades
+  :area: =crates/ah-server/src/server_pool.rs= (=ClientCache=, the attempt loop's ending handling)
+  :spec: =specs/Auto-Daemonization.md= § Daemon as local proxy, item 1
+  :END:
+
+* Observed
+
+  The daemon came online at 05:02:42Z, opened its reverse stream and
+  registered sessions until 05:03:26. At 05:03:37 the pool logged
+  =upstream server offline ... failure=ProbeFailed error=health probe timed
+  out after 10000 ms=. It stayed offline (80 probe failures) until
+  =online ... recovered=true outage_ms=2408856= at 05:43:46, six seconds after
+  the hub closed the daemon's stream (05:43:40). Meanwhile the hub held the
+  daemon's reverse stream open with no traffic after 05:03:24.
+
+  The reverse stream has a 45 s idle timeout and the persistent transport
+  sends HTTP/2 PINGs (20 s, 10 s timeout, also while idle), so a dead TCP
+  connection is closed within about 30 s. This one was alive and answered
+  nothing: the PINGs were answered, and every probe, reopen and upload
+  multiplexed onto it waited. After a failed attempt the pool reset its
+  cached clients only after a refusal or an unresolved target, so every
+  retry reused the same connection, and only the hub's close freed it.
+
+  Why the connection stopped answering is not settled (the hub's
+  per-connection stream counts for 05:03-05:43Z are being read, through
+  lane2): the connection's concurrent-stream limit filled by long-lived
+  streams, or a hub-side stall of that connection. The fix does not depend
+  on which.
+
+  The outage's end, a reconnect burst after 40 minutes, is what preceded
+  the 0.79 -> 4.7 GB growth captured at
+  gpu-server-002:~/.local/state/daemon-growth/gpu-server-002-0.6.24-20261209T0557Z/.
+
+* Fix
+
+  After an attempt ends in a probe failure or an unreachable request, the
+  pool forgets its pooled connections but keeps the target and the
+  credential (the next client is derived from the last one, so its renewal
+  hook and renewed token carry over) and dials a fresh connection.
+
+* Test
+
+  =server_connection_pool::server_connection_pool_leaves_a_connection_that_answers_nothing=:
+  a stand-in hub whose first connection, once wedged, keeps answering
+  HTTP/2 PINGs but no request, while later connections are served. Before
+  the fix the pool was not online again within 60 s; after it, it is,
+  over a second connection, and requests are answered.

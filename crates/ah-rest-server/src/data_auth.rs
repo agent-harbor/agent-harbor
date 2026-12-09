@@ -497,6 +497,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         // handler.
         return Some(&[]);
     }
+    // The chat-history ingestion route (HSS6) writes the owner's history and
+    // serves no source: it is not a data endpoint, and its own credential
+    // rule ([`authorize_chat_history_import`]) admits no session token.
+    if is_chat_history_import_route(path) {
+        return None;
+    }
     let read = matches!(*method, Method::GET | Method::HEAD);
     if read && is_session_search_route(path) {
         return Some(SESSION_HISTORY_SOURCES);
@@ -1502,6 +1508,9 @@ pub async fn data_endpoint_auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
+    if is_chat_history_import_route(&path) {
+        return authorize_chat_history_import(&state, req, next).await;
+    }
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
     }
@@ -1523,6 +1532,9 @@ pub async fn data_endpoint_auth_middleware(
             }
             if is_session_manager_route(req.method(), &path) {
                 return authorize_session_manager_route(&state, req, next, &path).await;
+            }
+            if is_session_sender_route(req.method(), &path) {
+                return authorize_session_sender(&state, req, next).await;
             }
             return ServerError::Forbidden(
                 "a session capability token is accepted only on data endpoints".to_string(),
@@ -1639,6 +1651,92 @@ pub async fn data_endpoint_auth_middleware(
             response
         }
     }
+}
+
+/// Whether `path` is the hub's chat-history ingestion route
+/// (`/api/v1/chat-history/import`, HSS6), whatever the method: every method
+/// of it goes through [`authorize_chat_history_import`].
+pub fn is_chat_history_import_route(path: &str) -> bool {
+    path == crate::handlers::chat_history_import::CHAT_HISTORY_IMPORT_PATH
+}
+
+/// The deployment and credential checks of the chat-history ingestion route,
+/// in the spec's order (`specs/Hub-Synced-Session-Search.md` § "The
+/// ingestion route", "The credential", "Order of checks" steps 1 and 2):
+///
+/// 1. a multi-tenant server answers `501 not-served` before it reads the
+///    body or the credential;
+/// 2. the route admits the credential `ah session import --upload`
+///    presents: the owner's REST credential (`ApiKey` or `Bearer`), which the
+///    tenant middleware then validates, only when REST authentication is
+///    configured (otherwise it would prove nothing, as on the data
+///    endpoints); or an enrollment token (`AhRecordingToken`), which the
+///    tenant middleware admits here only with the `chat_history_import`
+///    scope. A session capability token is refused `403`, whatever it may
+///    read: an agent session must not write into the owner's chat history.
+///    A UI credential and an SDK token are refused `403` too: the route
+///    admits no other credential. No credential, or a scheme the server does
+///    not know, is `401`.
+///
+/// The request limit (step 2's other half) is the route's own layer, and the
+/// size and the bundle (step 3) are the handler's
+/// (`crate::handlers::chat_history_import`).
+async fn authorize_chat_history_import(state: &AppState, mut req: Request, next: Next) -> Response {
+    use crate::handlers::chat_history_import::ImportRefusal;
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return ImportRefusal::not_served().into_response();
+    }
+    let refusal = match presented_credential(req.headers()) {
+        Presented::RestCredential => {
+            if crate::auth::AuthConfig::from_server_config(&state.config).requires_auth() {
+                req.extensions_mut().insert(DataPrincipal::RestCredential);
+                return next.run(req).await;
+            }
+            ServerError::DataAuthRequired(
+                "this hub has no REST authentication configured, so an ApiKey or Bearer \
+                 credential cannot be verified; use the enrollment's token"
+                    .to_string(),
+            )
+        }
+        Presented::UnknownScheme
+            if req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("AhRecordingToken ")) =>
+        {
+            // The tenant middleware validates the token and its scope.
+            return next.run(req).await;
+        }
+        Presented::SessionToken(_) => ServerError::Forbidden(
+            "a session capability token cannot write the owner's chat history; the hub's \
+             chat-history import admits the owner's credential or an enrollment token with \
+             the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::UiToken(_) | Presented::SdkToken(_) => ServerError::Forbidden(
+            "the hub's chat-history import admits the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::None if ui_session_cookie(req.headers()).is_some() => ServerError::Forbidden(
+            "the hub's chat-history import admits the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+        Presented::None | Presented::UnknownScheme => ServerError::DataAuthRequired(
+            "the hub's chat-history import needs the owner's credential or an enrollment \
+             token with the chat_history_import scope"
+                .to_string(),
+        ),
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "chat_history_import_auth_failure",
+        reason = %refusal,
+        "refused a chat-history import request"
+    );
+    refusal.into_response()
 }
 
 /// Admit a request to the account limits ingest route
@@ -2353,6 +2451,50 @@ fn principal_session(principal: &DataPrincipal) -> &str {
     }
 }
 
+/// Whether `method` `path` is a route a session sends a message on as itself
+/// (ANC-AREQ7, `specs/REST-Service/API.md` § Send Prompt to Existing Session,
+/// "A session as the sender"): `POST /api/v1/sessions/{id}/prompt` and
+/// `POST /api/v1/sessions/{id}/messages`, for one non-empty `{id}`.
+pub fn is_session_sender_route(method: &Method, path: &str) -> bool {
+    if method != Method::POST {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let (Some(id), Some(last), None) = (segments.next(), segments.next(), segments.next()) else {
+        return false;
+    };
+    !id.is_empty() && matches!(last, "prompt" | "messages")
+}
+
+/// Admit a session capability token on a [`is_session_sender_route`]: on a
+/// single-user server, as the token's session, live; a multi-tenant server
+/// refuses it (`401`), as no session of a hub's tenants holds a token it
+/// minted. The handler records the token's session as the sender.
+async fn authorize_session_sender(state: &AppState, mut req: Request, next: Next) -> Response {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return ServerError::DataAuthRequired(
+            "a session capability token sends messages only on the daemon that launched the \
+             session"
+                .to_string(),
+        )
+        .into_response();
+    }
+    let Presented::SessionToken(token) = presented_credential(req.headers()) else {
+        return ServerError::DataAuthRequired("no session capability token".to_string())
+            .into_response();
+    };
+    let principal = match authorize_session_token(state, token, &[], true).await {
+        Ok(principal) => principal,
+        Err(error) => return error.into_response(),
+    };
+    insert_single_user_context(&mut req, &principal);
+    req.extensions_mut().insert(principal);
+    next.run(req).await
+}
+
 /// Whether a session capability token is admitted on `method` `path` at the
 /// session listener at all: a data endpoint, or one of the session's tool,
 /// browser, ledger, telemetry or Manager routes. Task and session creation
@@ -2360,6 +2502,7 @@ fn principal_session(principal: &DataPrincipal) -> &str {
 /// session token (Task-Completion-Criteria.md TCC-AREQ9).
 pub fn session_token_route(method: &Method, path: &str) -> bool {
     data_endpoint_sources(method, path).is_some()
+        || is_session_sender_route(method, path)
         || is_session_tool_route(method, path)
         || is_session_browser_route(path)
         || is_session_ledger_route(path)

@@ -2477,7 +2477,7 @@ pub struct LlmApiProxy {
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
     /// Agent Notification Channel M9: each prepared session's first-response
-    /// `ah agent monitor` bootstrap, keyed by the session's API key. Kept
+    /// `ah agent notifications` bootstrap, keyed by the session's API key. Kept
     /// apart from [`SessionConfig`], which identical routing configurations
     /// share: the bootstrap's at-most-once latch belongs to one session.
     monitor_bootstraps:
@@ -2831,7 +2831,7 @@ impl LlmApiProxy {
         Ok(())
     }
 
-    /// Bootstrap `ah agent monitor` on the first qualifying request of the
+    /// Bootstrap `ah agent notifications` on the first qualifying request of the
     /// session whose API key is `api_key` (Agent Notification Channel M9,
     /// [`crate::monitor_bootstrap`]). The spec's ledger must be writable by
     /// this proxy; a bootstrap that cannot be audited is refused. The spec
@@ -3668,7 +3668,9 @@ impl LlmApiProxy {
             let mut player = player.write().await;
             let response = player.play_request(request).await?;
             let hold = player.request_post_response_hold_handle(request, &response);
-            let delay = player.response_delay_for_request(request);
+            // A role's `responseDelayMs` and the served response's own `hold`
+            // (Scenario-Format.md): the longer of the two applies.
+            let delay = player.response_delay_for_request(request).max(player.take_response_hold());
             (response, hold, delay)
         };
         if let Some(hold) = terminal_hold {
@@ -5122,7 +5124,7 @@ impl LlmApiProxy {
         let config = self.config.read().await;
         let default_provider = &config.routing.default_provider;
 
-        let models = if config.scenario.agent_type.as_deref() == Some("grok") {
+        let mut models = if config.scenario.agent_type.as_deref() == Some("grok") {
             vec![ah_domain_types::model_defaults::provider_model("xai")]
         } else if let Some(provider) = config.providers.get(default_provider) {
             if !provider.models.is_empty() {
@@ -5138,8 +5140,22 @@ impl LlmApiProxy {
             )]
         };
 
-        let model_objects: Vec<serde_json::Value> =
-            models.iter().map(|m| Self::build_model_info(m)).collect();
+        for extra in &config.scenario.catalog_models {
+            if !models.contains(extra) {
+                models.push(extra.clone());
+            }
+        }
+        let copilot = config.scenario.agent_type.as_deref() == Some("copilot");
+        let model_objects: Vec<serde_json::Value> = models
+            .iter()
+            .map(|m| {
+                let mut info = Self::build_model_info(m);
+                if copilot {
+                    Self::add_copilot_model_fields(&mut info, m);
+                }
+                info
+            })
+            .collect();
 
         Ok(ProxyResponse::with_defaults(
             200,
@@ -5152,6 +5168,51 @@ impl LlmApiProxy {
             HashMap::new(),
             None,
         ))
+    }
+
+    /// Add the fields a GitHub Copilot model catalog entry has to a catalog
+    /// entry, for a Copilot CLI client: the chat capability with its limits
+    /// and supports, an enabled policy and the model picker. Copilot CLI
+    /// 1.0.105 given `--model` for a model its catalog did not list ran
+    /// another (SAC-M8, 2026-12-09), so a scenario server that should serve
+    /// a Copilot CLI launch its configured model lists that model
+    /// (`--catalog-model`) in the shape of a Copilot catalog entry.
+    fn add_copilot_model_fields(info: &mut serde_json::Value, model_slug: &str) {
+        let Some(object) = info.as_object_mut() else {
+            return;
+        };
+        object.insert("name".into(), model_slug.into());
+        object.insert("vendor".into(), "agent-harbor".into());
+        object.insert("version".into(), model_slug.into());
+        object.insert("preview".into(), false.into());
+        object.insert("model_picker_enabled".into(), true.into());
+        object.insert(
+            "capabilities".into(),
+            serde_json::json!({
+                "family": model_slug,
+                "object": "model_capabilities",
+                "type": "chat",
+                "tokenizer": "o200k_base",
+                "limits": {
+                    "max_context_window_tokens": 128000,
+                    "max_output_tokens": 16384,
+                    "max_prompt_tokens": 128000
+                },
+                "supports": {
+                    "streaming": true,
+                    "tool_calls": true,
+                    "parallel_tool_calls": true
+                }
+            }),
+        );
+        object.insert(
+            "policy".into(),
+            serde_json::json!({ "state": "enabled", "terms": "" }),
+        );
+        object.insert(
+            "supported_endpoints".into(),
+            serde_json::json!(["/chat/completions"]),
+        );
     }
 
     /// Build a model info object compatible with the Codex `ModelInfo` struct.
@@ -5992,6 +6053,42 @@ mod tests {
             ids,
             vec![ah_domain_types::model_defaults::provider_model("xai")]
         );
+    }
+
+    /// `--catalog-model`: the catalog lists each extra model once after the
+    /// default one, and for a Copilot CLI client each entry carries a Copilot
+    /// catalog entry's chat capability and enabled policy (SAC-M8: Copilot
+    /// CLI ran another model when its catalog lacked the configured one).
+    #[tokio::test]
+    async fn scenario_models_list_the_catalog_models_in_copilot_shape() {
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.agent_type = Some("copilot".to_string());
+        config.scenario.catalog_models = vec![
+            "claude-haiku-4.5".to_string(),
+            "claude-haiku-4.5".to_string(),
+        ];
+        let proxy = LlmApiProxy::new(config).await.expect("proxy");
+        let response = proxy.list_models_scenario().await.expect("models");
+        let data = response.payload["data"].as_array().expect("data array");
+        let ids: Vec<_> = data.iter().filter_map(|model| model["id"].as_str()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(ids[1], "claude-haiku-4.5");
+        for model in data {
+            assert_eq!(model["capabilities"]["type"], "chat");
+            assert_eq!(model["policy"]["state"], "enabled");
+            assert_eq!(model["model_picker_enabled"], true);
+        }
+
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.agent_type = Some("codex".to_string());
+        config.scenario.catalog_models = vec!["gpt-6-luna".to_string()];
+        let proxy = LlmApiProxy::new(config).await.expect("proxy");
+        let response = proxy.list_models_scenario().await.expect("models");
+        let data = response.payload["data"].as_array().expect("data array");
+        assert_eq!(data.last().unwrap()["slug"], "gpt-6-luna");
+        assert!(data.iter().all(|model| model.get("capabilities").is_none()));
     }
 
     /// AL9 verification: a 429 that names no reset time falls back to the

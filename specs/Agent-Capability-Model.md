@@ -290,6 +290,18 @@ The **configuration facet** records, per `(agent, version-scope)`, which
 agent hosts and in which native form. Like the screen-facts facet it is a
 facet of the agent, not of a mode.
 
+The facet holds only facts that stem from the agent's own code: the keys a
+version accepts, their native forms, its model provider where its code fixes
+one, and the models its built-in catalog offers (read from the harness's own
+catalog where it ships one: Codex `models.json`, Antigravity CLI's catalog).
+Which model fills each model tier, and the upstream providers' current models
+and prices, change over time without an agent release; they are world data in
+`ah-lib`
+([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)),
+and the tier resolver limits the world data's tier models to the ones this
+facet says the version can select
+([Session-Settings.md § Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+
 - **Shape.** One entry per concept key of that suite, shared (`commands`,
   `agent-sandbox`, `compaction.threshold`, …) or agent-specific
   (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
@@ -320,7 +332,9 @@ facet of the agent, not of a mode.
     commands);
   - `features`: for a concept with sub-features, each one's support (a command
     template's `arguments`, `positional`, `shell` and `file` placeholders, its
-    per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
+    per-command `model` and its `subagent`, and `headless`: whether a
+    headless launch expands a command, a record listing it `unsupported`
+    delivering commands to interactive launches only; a subagent's `tools`, `model`, `effort`,
     `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
     instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
     a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,
@@ -339,7 +353,10 @@ facet of the agent, not of a mode.
   `agent-config` schema it covers: most cover one path, `instructions` covers
   its `text`, `files` and the `inherit` switch that only steers their merge,
   `model-tiers` its three tiers, and a per-agent key (`agents.<agent>.model`)
-  is spelled with the agent's `--agent` name. A `supported` entry with no
+  is spelled with the agent's canonical configuration name
+  ([Agent-Specific.md § Agent names](Shared-Agent-Configuration/Agent-Specific.md#agent-names):
+  `cursor` for the Cursor GUI, `antigravity-cli` for agy; SAC-M12, approval:
+  pending), not its launcher spelling. A `supported` entry with no
   `native_form` is a value the agent needs nothing for: an agent that already
   reads `AGENTS.md`, an agent that adds no commit attribution, and
   `permissions.strict`, which Agent Harbor applies at launch (SAC-M6's
@@ -531,8 +548,33 @@ facet of the agent, not of a mode.
   are `unverified` (`Any`). OpenCode `lsp.servers` has a second record, from
   `2.0.0` (V2), `unsupported`.
 
-  ☐ SAC-M12's agent-specific keys, `native` (with Cursor's `known_paths`)
-  and `native-files.<id>` get entries with their schema keys.
+  SAC-M12's records (`config_facet/agent_specific.rs`; measured 2026-12-08
+  on xps-nixos; approval: pending). Each agent-specific key
+  (`agents.claude.language`, …) is spelled with its agent and has a record
+  for that agent only; its form is the **AgentSpecific** form
+  (`NativeForm::AgentSpecific(SpecificForm)`: a settings key, its fields
+  at their own keys, a `-c` override, a flag, a flag per entry, a variable, a
+  keyed map, `false`-only, or a project file). `supported` from the measured
+  version: Claude Code `language` (`2.1.322`), Codex `model-verbosity`
+  (`0.167.1`), OpenCode `formatters` (`1.19.5`), Grok Build `goal`
+  (`1.0.77`), MiniMax Code `prompt-mode` (`0.7.6`, `exec` only, in
+  `LAUNCH_MODE_FLAGS`), Copilot CLI `start-mode` (`1.0.40`, as `--mode`;
+  from `1.0.105` the documented `defaultMode`, unverified) and Goose
+  `builtin-extensions` (`1.50.1`); every other key `unverified`, with the
+  documented form and the reason (not measured, not installed, needs a
+  login, or ZCode never run). `agents.<agent>.native` has a record for every
+  launcher agent, its form the **NativePassThrough** form
+  (`NativeForm::NativePassThrough(NativeTarget)`: a session-private settings
+  document, one `-c` override per leaf in TOML or JSON, or a file in the
+  launcher's home): `supported` for Claude Code, Codex, Gemini CLI, OpenCode,
+  Amp, Grok Build, Muse, Antigravity CLI and the Cursor CLI (from
+  `2026.11.10-731fb78`, with `known_paths` read from its bundled default
+  settings); `unverified` for Copilot CLI, Qwen Code, Goose and ZCode;
+  `unsupported(no-session-private-location)` for MiniMax Code and the GUI
+  launchers. `native-files.<id>`: OpenCode `tui` `supported`; the Cursor CLI
+  `sandbox`, Grok Build `sandbox`, Antigravity CLI `keybindings` and MiniMax
+  Code `tui` `unverified`. The per-agent form of a shared key reads the
+  shared key's record.
 
 - **The upkeep check.** Step (b) of the
   [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches
@@ -561,6 +603,10 @@ this version`. The proposed adaptation of step (c) updates the facet: the
   holds from and the support the observation suggests. ZCode entries are
   checked from its documentation and source only, since running `zcode`
   opens its desktop application.
+  The check also reads the release's built-in model catalog against the
+  world data: a tier whose provider catalog names models the release's
+  catalog does not offer gets a line (`codex 0.170.0: model tier fast,
+world data: gpt-6-luna, not in the release's catalog`).
 
 <a id="mode-events"></a>
 

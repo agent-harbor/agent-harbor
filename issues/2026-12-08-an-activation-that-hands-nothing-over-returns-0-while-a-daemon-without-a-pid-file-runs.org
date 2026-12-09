@@ -1,0 +1,55 @@
+#+TITLE: An activation that hands nothing over returns 0 while a daemon without a PID file runs
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the activation waits for a daemon holding the instance lock to publish its PID file, and fails if it does not (crates/ah-cli/src/daemon/activate.rs)
+  :recorded: 2026-12-08
+  :observed_in: high-mem-server and arch, 2026-12-08 (=reapply022.sh=, 0.6.22 over infra's 0.6.17 fleet-server); reported by main-manager via agent-upgrades
+  :area: =crates/ah-cli/src/daemon/activate.rs= (=activate_primary=)
+  :spec: =specs/Daemon-Hot-Upgrades.md= (the activation command's bullets)
+  :END:
+
+* Observed
+
+  After infra's CD rewrote the per-user activation pointer to its 0.6.17
+  fleet-server, long-lived 0.6.17 =ah claude= clients started 0.6.17 daemons
+  on demand. =ah daemon activate-installed-version= (0.6.22) then returned 0
+  with empty output, no 0.6.22 PID file appeared, and the client-spawned
+  0.6.17 daemon kept running.
+
+  The activation read no PID file and took that for "no daemon": it
+  published the pointer, logged at INFO (so nothing was printed) and
+  returned 0. A daemon holds its instance lock from early in its start and
+  publishes its PID file only at the end of it, which can take minutes (247 s
+  on arch on 2026-12-08, "marking stale persisted sessions interrupted").
+
+  Asked as well: does an old client actively replace a running newer daemon,
+  or only respawn one after it exits? At 0.6.17
+  (=crates/ah-server/src/current_build.rs= =decide_replacement=), a client
+  whose expected version differs from the live daemon's *replaces* it
+  (=SIGTERM=, then its own spawn) when the activation pointer does not name
+  the daemon's build and does name the client's. While the pointer names the
+  newer build it keeps it (=KeepCurrent=). So once infra's CD rewrote the
+  pointer to its 0.6.17 fleet-server, every long-lived 0.6.17 client could
+  stop a 0.6.22 or 0.6.24 daemon and start 0.6.17.
+
+* Expected
+
+  An activation that did not take effect must not return 0.
+
+* Fix
+
+  With no PID file, the activation checks the instance lock. When a daemon
+  holds it, the activation waits for its PID file (up to 300 s,
+  =AH_DAEMON_ACTIVATION_START_WAIT_SECS=) and hands it over as any running
+  daemon; when the lock is released without one, nothing runs and only the
+  pointer is published; when the wait runs out, it fails, names why and
+  publishes nothing. Spec amended.
+
+* Test
+
+  =daemon_deployed_version_activation::an_activation_beside_a_daemon_without_a_pid_file_does_not_report_success=:
+  the test holds the instance lock with no PID file; the activation must fail
+  within a bounded wait and say why. Red before the fix (it returned 0).
+  Control: =daemon_activate_installed_version_external_immutable_updates_current=
+  (no lock, no PID file) still succeeds.
