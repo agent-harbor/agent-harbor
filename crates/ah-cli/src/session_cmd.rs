@@ -6314,7 +6314,10 @@ async fn wait_for_relayed_prompt(
             else {
                 continue;
             };
-            if delivery.operation_id == operation_id {
+            // A later status change of the prompt is not its answer.
+            if delivery.operation_id == operation_id
+                && (delivery.answer.is_some() || delivery.code.is_some())
+            {
                 return anyhow::Ok(Some(delivery));
             }
         }
@@ -7391,6 +7394,7 @@ mod relayed_prompt_tests {
             status,
             answer,
             code: code.map(str::to_string),
+            prompt_status: None,
         }
     }
 

@@ -224,41 +224,17 @@ impl WarmSession {
     }
 
     /// Ask one question; read the turn's result under `deadline`.
+    ///
+    /// After the first question, a row with a `fresh-thread` command sends it
+    /// first, so the question sees none of the earlier turns
+    /// (specs/One-Shot-LLM-Calls.md § Latency, "Calls must stay independent").
     pub async fn ask(&mut self, prompt: &str, row: &OneShotRow, deadline: Instant) -> TurnEnd {
-        let message = serde_json::json!({
-            "type": "user",
-            "message": {"role": "user", "content": prompt}
-        });
-        let mut line = message.to_string();
-        line.push('\n');
+        let fresh_thread = row.fresh_thread.as_deref().filter(|_| self.turns > 0);
         let turn = async {
-            self.stdin
-                .write_all(line.as_bytes())
-                .await
-                .map_err(|error| format!("writing the question: {error}"))?;
-            self.stdin
-                .flush()
-                .await
-                .map_err(|error| format!("writing the question: {error}"))?;
-            loop {
-                let Some(line) = self
-                    .lines
-                    .next_line()
-                    .await
-                    .map_err(|error| format!("reading the answer: {error}"))?
-                else {
-                    let status = self.child.try_wait().ok().flatten();
-                    let tail = self.stderr_tail.lock().expect("stderr tail").clone();
-                    return Err(format!(
-                        "the session ended ({}): {}",
-                        status.map(|s| s.to_string()).unwrap_or_else(|| "still running".into()),
-                        tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default()
-                    ));
-                };
-                if let Some(output) = read_output(row.output, &line) {
-                    return Ok(output);
-                }
+            if let Some(command) = fresh_thread {
+                self.send_and_read(command, row).await?;
             }
+            self.send_and_read(prompt, row).await
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, turn).await {
@@ -269,6 +245,43 @@ impl WarmSession {
             }
             Ok(Err(why)) => TurnEnd::Broken(why),
             Err(_) => TurnEnd::TimedOut,
+        }
+    }
+
+    /// Send one user message; read until its turn's result.
+    async fn send_and_read(&mut self, text: &str, row: &OneShotRow) -> Result<AgentOutput, String> {
+        let message = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": text}
+        });
+        let mut line = message.to_string();
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| format!("writing the question: {error}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|error| format!("writing the question: {error}"))?;
+        loop {
+            let Some(line) = self
+                .lines
+                .next_line()
+                .await
+                .map_err(|error| format!("reading the answer: {error}"))?
+            else {
+                let status = self.child.try_wait().ok().flatten();
+                let tail = self.stderr_tail.lock().expect("stderr tail").clone();
+                return Err(format!(
+                    "the session ended ({}): {}",
+                    status.map(|s| s.to_string()).unwrap_or_else(|| "still running".into()),
+                    tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default()
+                ));
+            };
+            if let Some(output) = read_output(row.output, &line) {
+                return Ok(output);
+            }
         }
     }
 
@@ -323,6 +336,7 @@ mod tests {
                 "--tools",
                 "",
                 "--no-session-persistence",
+                "--safe-mode",
             ]
         );
         assert!(files.is_empty());

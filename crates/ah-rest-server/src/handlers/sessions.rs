@@ -12506,6 +12506,12 @@ pub async fn get_session_delivery(
             .await
             .map_err(|error| ServerError::Internal(error.to_string()))?;
         if recorded {
+            state.session_store.notify_prompt_status(crate::models::PromptStatusChange {
+                org_id: tenant_ctx.org_id().as_str().to_string(),
+                session_id: session_id.clone(),
+                operation_id: operation_id.clone(),
+                prompt_status: ah_local_db::PromptStatus::Processed,
+            });
             store
                 .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
                 .await

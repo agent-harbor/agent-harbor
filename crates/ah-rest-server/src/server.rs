@@ -2858,6 +2858,25 @@ impl Server {
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
             )
+            // ICH1 D6: an `interactive_command` inbox item's actions on the
+            // command it names, and its PTY stream (specs/REST-Service/API.md
+            // § Commands Handed to a Person).
+            .route(
+                "/sessions/:id/commands/:command_id/keys",
+                post(handlers::session_commands::post_keys),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/kill",
+                post(handlers::session_commands::post_kill),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/hand-back",
+                post(handlers::session_commands::post_hand_back),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/pty",
+                get(handlers::session_commands::stream_pty),
+            )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
             .route(
@@ -2970,6 +2989,10 @@ impl Server {
             .route(
                 "/daemon-channel/:request_id",
                 post(handlers::direct_sessions::daemon_channel_answer),
+            )
+            .route(
+                "/daemon-channel/prompt-status",
+                post(handlers::direct_sessions::daemon_channel_prompt_status),
             )
             // M10 — AHR upstream streaming
             // The default 2 MiB body limit would refuse a single large frame

@@ -95,6 +95,46 @@ pub enum Request {
     /// The request a [`Request::GateParked`] reported ended: recorded as the
     /// `ah.gate.decided` observation. A frame of the gate link only.
     GateDecided(GateDecidedPayload),
+    /// The launch prompt of the launch this recorder wraps, as UTF-8: the
+    /// prompt the user gave an interactive launch whose agent has no
+    /// system-prompt channel, which the recorder types into the agent's input
+    /// as a user message of its own once the agent's first turn (the session
+    /// preamble) has ended (`specs/Configuration.md` § "The launch prompt of
+    /// an `assembly` launch"). Sent by `ah agent start` before the agent
+    /// starts, with the token the recorder handed its own child
+    /// ([`LAUNCH_PROMPT_TOKEN_ENV`]); the recorder takes one per recording.
+    /// Appended last, so every earlier variant keeps its union index.
+    LaunchPrompt(LaunchPromptPayload),
+}
+
+/// The environment variable a recorder hands the launch it records: the
+/// token a [`Request::LaunchPrompt`] must carry. `ah agent start` reads it
+/// and removes it from its environment before the agent starts, so neither
+/// the agent nor a launch the agent makes of its own (which inherits the
+/// recorder's IPC socket) can have the recorder type into the agent.
+pub const LAUNCH_PROMPT_TOKEN_ENV: &str = "AH_RECORDER_LAUNCH_PROMPT_TOKEN";
+
+/// Whether `presented`, the token a [`Request::LaunchPrompt`] carries, is the
+/// recorder's own `expected` one ([`LAUNCH_PROMPT_TOKEN_ENV`]). An empty
+/// token never matches. The comparison takes the same time wherever the two
+/// first differ, so a process that reaches the recorder's socket cannot
+/// learn the token byte by byte from how long a refusal takes; only the
+/// length is not hidden, and every recorder's token has the same length.
+pub fn launch_prompt_token_matches(expected: &str, presented: &str) -> bool {
+    let (expected, presented) = (expected.as_bytes(), presented.as_bytes());
+    if expected.is_empty() || expected.len() != presented.len() {
+        return false;
+    }
+    expected.iter().zip(presented).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+/// Payload of [`Request::LaunchPrompt`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LaunchPromptPayload {
+    /// The recorder's [`LAUNCH_PROMPT_TOKEN_ENV`], UTF-8.
+    pub token: Vec<u8>,
+    /// The launch prompt, UTF-8.
+    pub prompt: Vec<u8>,
 }
 
 /// Payload of [`Request::GateParked`].
@@ -495,6 +535,14 @@ pub enum IpcCommand {
         report: ah_rest_api_contract::SessionAgentSessionReportEvent,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
+    /// The launch prompt to type at the agent's prompt boundary
+    /// ([`Request::LaunchPrompt`]).
+    LaunchPrompt {
+        /// The token the sender presented ([`LAUNCH_PROMPT_TOKEN_ENV`]).
+        token: String,
+        text: String,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
     /// Record a gate report, which came on the gate link
     /// ([`crate::gate_link`]); the link does not wait for the answer.
     Gate {
@@ -795,6 +843,24 @@ async fn handle_connection(
             report,
             response_tx,
         },
+        Request::LaunchPrompt(payload) => match (
+            String::from_utf8(payload.token),
+            String::from_utf8(payload.prompt),
+        ) {
+            (Ok(token), Ok(text)) => IpcCommand::LaunchPrompt {
+                token,
+                text,
+                response_tx,
+            },
+            // Answered here: the recorder only ever types text.
+            _ => {
+                return write_response(
+                    reader.into_inner(),
+                    &Response::error("the launch prompt is not UTF-8".into()),
+                )
+                .await;
+            }
+        },
         Request::GateParked(_) | Request::GateDecided(_) => unreachable!("answered above"),
         Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
@@ -928,6 +994,19 @@ impl IpcClient {
     /// `ah_domain_types::tui_inject::TuiInjectDecision`).
     pub async fn notify_tui_injection(&self, decision: Vec<u8>) -> io::Result<Response> {
         self.send_request(Request::TuiInjection(decision)).await
+    }
+
+    /// Hand the recorder the launch prompt to type into the agent once its
+    /// first turn has ended ([`Request::LaunchPrompt`]), with the token the
+    /// recorder handed this launch. A success answer
+    /// means the recorder holds it; the launch then leaves it out of the
+    /// agent's first turn.
+    pub async fn notify_launch_prompt(&self, token: &str, prompt: &str) -> io::Result<Response> {
+        self.send_request(Request::LaunchPrompt(LaunchPromptPayload {
+            token: token.as_bytes().to_vec(),
+            prompt: prompt.as_bytes().to_vec(),
+        }))
+        .await
     }
 
     /// Tell the recorder a deep-research run of its session produced the
@@ -1430,6 +1509,82 @@ mod tests {
         let bytes = request.as_ssz_bytes();
         assert_eq!(bytes[0], 5);
         assert_eq!(Request::from_ssz_bytes(&bytes).expect("decode"), request);
+    }
+
+    /// The launch prompt (`specs/Configuration.md` § "The launch prompt of
+    /// an `assembly` launch") reaches the recorder with the token the sender
+    /// presented, for the recorder to check, and the recorder's answer
+    /// reaches the sender. A prompt that is not UTF-8 is refused before the
+    /// recorder sees it. The variant is appended after every earlier one.
+    #[tokio::test]
+    async fn a_launch_prompt_reaches_the_recorder_with_its_token() {
+        let request = Request::LaunchPrompt(LaunchPromptPayload {
+            token: b"t".to_vec(),
+            prompt: b"/review src/lib.rs".to_vec(),
+        });
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(Request::from_ssz_bytes(&bytes).expect("decode"), request);
+        let gate_decided = Request::GateDecided(GateDecidedPayload {
+            gate: Vec::new(),
+            request_id: 0,
+            outcome: Vec::new(),
+        });
+        assert_eq!(
+            bytes[0],
+            gate_decided.as_ssz_bytes()[0] + 1,
+            "appended last"
+        );
+
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = tmp_dir.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket_path.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start ipc server");
+        let recorder = tokio::spawn(async move {
+            match commands.recv().await {
+                Some(IpcCommand::LaunchPrompt {
+                    token,
+                    text,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(Response::error("held".into()));
+                    (token, text, commands)
+                }
+                other => panic!("expected a launch prompt, got {other:?}"),
+            }
+        });
+        let client = IpcClient::new(socket_path.clone());
+        let response = client
+            .notify_launch_prompt("token-1", "/review src/lib.rs")
+            .await
+            .expect("send");
+        assert_eq!(response.error_message().as_deref(), Some("held"));
+        let (token, text, mut commands) = recorder.await.expect("recorder task");
+        assert_eq!(token, "token-1");
+        assert_eq!(text, "/review src/lib.rs");
+
+        let refused = client
+            .send_request(Request::LaunchPrompt(LaunchPromptPayload {
+                token: b"token-1".to_vec(),
+                prompt: vec![0xff, 0xfe],
+            }))
+            .await
+            .expect("send");
+        assert!(
+            refused.error_message().is_some_and(|m| m.contains("UTF-8")),
+            "{refused:?}"
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "the refused prompt never reached the recorder"
+        );
+        server.shutdown().await;
     }
 
     /// A gate report on this socket, which the agent reaches, is refused

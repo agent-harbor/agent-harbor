@@ -20030,17 +20030,22 @@ async fn the_seeded_launch_never_chooses_a_disabled_account() {
     );
 }
 
-/// SAC-M8 (`specs/Configuration.md` § "The session preamble of an `assembly`
-/// launch"): the session preamble a launch may carry in the agent's
-/// instruction file is offered only for a launch with a first turn of its
-/// own. An empty start offers none, so nothing writes the preamble into the
-/// file and it rides the first follow-up instead, exactly once. A launch
-/// with a prompt offers the text in front of the prompt, split from the
-/// prompt as typed; an agent with a system-prompt channel (Claude Code) and a
-/// host-home launch offer none.
+/// SAC-M8 (`specs/Configuration.md` § "The launch prompt of an `assembly`
+/// launch"): which launches have their prompt typed as a user message of its
+/// own after the session preamble's turn.
+///
+/// The first turn without the prompt is offered only for an interactive
+/// launch with a prompt, of an agent with no system-prompt channel: it is
+/// the composed turn with the prompt taken off its end. A headless launch, an
+/// empty start (whose preamble rides its first follow-up, delivered once) and
+/// Claude Code (a channel) are offered none. The recorder can type it only
+/// where the agent's TUI contract is verified for the version it reports, and
+/// hooks it needs installed only in a managed home; and a turn that does not
+/// end with the prompt on a line of its own is never split.
 #[tokio::test]
 #[serial_test::serial(env)]
-async fn an_empty_start_keeps_its_preamble_for_the_first_follow_up() {
+async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_end() {
+    use ah_agents::notification_capability::{TuiTurnSignal, TurnHookFormat};
     let _env = crate::test_env::EnvSnapshot::take();
     let _profile = crate::test_env::TestUserProfile::enter();
     use super::super::account_resolution::ResolvedCredentials;
@@ -20055,35 +20060,9 @@ async fn an_empty_start_keeps_its_preamble_for_the_first_follow_up() {
         Wrapper::parse_from(argv).args
     };
     const TYPED: &str = "/review src/lib.rs";
+    const HEADING: &str = "# Agent Harbor Environment System Instructions";
 
-    // An empty start: no file preamble, and the follow-up carries it.
-    let empty = parse(&["--agent", "codex"]);
-    let config = empty
-        .build_agent_config(
-            AgentSoftware::Codex,
-            &ResolvedCredentials::EnvironmentFallback,
-        )
-        .await
-        .unwrap();
-    assert!(config.prompt.is_none(), "an empty start has no first turn");
-    assert_eq!(
-        empty
-            .session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
-            .unwrap(),
-        None,
-        "an empty start offers no preamble for the instruction file"
-    );
-    let follow_up = empty
-        .role_preamble_for_first_follow_up()
-        .unwrap()
-        .expect("a follow-up preamble");
-    assert!(
-        follow_up.starts_with("# Agent Harbor Environment System Instructions"),
-        "the first follow-up carries the preamble: {follow_up}"
-    );
-
-    // A launch with a prompt: the text in front of the prompt, and the
-    // prompt as typed.
+    // An interactive launch with a prompt: the composed turn without it.
     let typed = parse(&["--agent", "codex", "--prompt", TYPED]);
     let config = typed
         .build_agent_config(
@@ -20093,24 +20072,47 @@ async fn an_empty_start_keeps_its_preamble_for_the_first_follow_up() {
         .await
         .unwrap();
     let composed = config.prompt.clone().expect("the composed first turn");
-    let preamble = typed
-        .session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
+    let first_turn = typed
+        .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, false)
         .unwrap()
-        .expect("a launch with a prompt offers its preamble");
-    assert_eq!(preamble.typed, TYPED);
-    assert!(
-        preamble.text.starts_with("# Agent Harbor Environment System Instructions"),
-        "{}",
-        preamble.text
-    );
-    assert_eq!(composed, format!("{}\n\n{TYPED}", preamble.text));
+        .expect("an interactive launch with a prompt types it");
+    assert!(first_turn.starts_with(HEADING), "{first_turn}");
+    assert!(!first_turn.contains(TYPED), "{first_turn}");
+    assert_eq!(composed, format!("{first_turn}\n\n{TYPED}"));
+    // Headless: nothing to type into.
     assert_eq!(
-        typed.role_preamble_for_first_follow_up().unwrap(),
+        typed
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, true)
+            .unwrap(),
         None,
-        "a launch with a first turn carries no follow-up preamble"
+        "a headless launch keeps its prompt in its one turn"
     );
 
-    // Claude Code has a system-prompt channel: unchanged.
+    // An empty start: no first turn, and its first follow-up carries the
+    // preamble.
+    let empty = parse(&["--agent", "codex"]);
+    let config = empty
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Codex, &config, false)
+            .unwrap(),
+        None
+    );
+    assert!(
+        empty
+            .role_preamble_for_first_follow_up()
+            .unwrap()
+            .is_some_and(|preamble| preamble.starts_with(HEADING)),
+        "the first follow-up carries the preamble"
+    );
+
+    // Claude Code has a system-prompt channel: its first turn is the prompt.
     let claude = parse(&["--agent", "claude", "--prompt", TYPED]);
     let config = claude
         .build_agent_config(
@@ -20122,30 +20124,60 @@ async fn an_empty_start_keeps_its_preamble_for_the_first_follow_up() {
     assert_eq!(config.prompt.as_deref(), Some(TYPED));
     assert_eq!(
         claude
-            .session_preamble_for_instruction_file(AgentSoftware::Claude, &config)
+            .first_turn_before_typed_launch_prompt(AgentSoftware::Claude, &config, false)
             .unwrap(),
         None
     );
 
-    // The user's own home has no session-private instruction file.
-    let host = parse(&[
-        "--agent",
-        "codex",
-        "--home-isolation",
-        "host",
-        "--prompt",
-        TYPED,
-    ]);
-    let config = host
-        .build_agent_config(
-            AgentSoftware::Codex,
-            &ResolvedCredentials::EnvironmentFallback,
-        )
-        .await
-        .unwrap();
+    // The recorder sees the first turn end only under a verified contract.
     assert_eq!(
-        host.session_preamble_for_instruction_file(AgentSoftware::Codex, &config)
-            .unwrap(),
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot))
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.105"), true).is_err(),
+        "a version outside the verified range"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, None, true).is_err(),
+        "an unknown version"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), false).is_err(),
+        "installed hooks need a managed home"
+    );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Codex, Some("0.162.1"), false),
+        Ok(TuiTurnSignal::NotNeeded),
+        "Codex's boundary needs no installed hook"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Amp, Some("0.0.1794369644"), true).is_err(),
+        "no contract for Amp"
+    );
+
+    // Only a turn that ends with the prompt, on a line of its own, behind
+    // something, is split; the broker's preambles join with one newline.
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("BASE\n\nTASK\n\n{TYPED}"), TYPED).as_deref(),
+        Some("BASE\n\nTASK")
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("SUDO\n{TYPED}"), TYPED).as_deref(),
+        Some("SUDO")
+    );
+    assert_eq!(first_turn_without_launch_prompt(TYPED, TYPED), None);
+    assert_eq!(
+        first_turn_without_launch_prompt("BASE\n\nsomething else", TYPED),
         None
     );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("BASE{TYPED}"), TYPED),
+        None
+    );
+    assert_eq!(
+        first_turn_without_launch_prompt(&format!("\n\n{TYPED}"), TYPED),
+        None
+    );
+    assert_eq!(first_turn_without_launch_prompt("BASE\n\n", ""), None);
 }

@@ -213,6 +213,14 @@ enum PipeState {
         prompt: Box<RecognizedSafetyPrompt>,
         deadline: Instant,
     },
+    /// A person's (or the Manager's) answer to a parked safety prompt was
+    /// typed; awaiting the re-read screen to show the prompt gone. Not yet
+    /// confirmed when `deadline` passes, it is parked again under `request`.
+    ConfirmingSafetyAnswer {
+        request: String,
+        deliverer: SessionDeliverer,
+        deadline: Instant,
+    },
 }
 
 /// The recorder-driven native-TUI question pipe.
@@ -274,6 +282,9 @@ pub enum QuestionAnswerRefusalReason {
     OptionNotVisible,
     /// The answer's keystrokes could not be written to the agent's terminal.
     NotDelivered,
+    /// The deliverer may not give this answer: only a person approves a
+    /// parked safety prompt.
+    NotPermitted,
 }
 
 /// A refused answer: why, and a message for the person who sent it.
@@ -478,6 +489,11 @@ impl RecorderQuestionPipe {
                 prompt,
                 deadline,
             } => self.settle_confirming_safety(request, *prompt, deadline, now),
+            PipeState::ConfirmingSafetyAnswer {
+                request,
+                deliverer,
+                deadline,
+            } => self.settle_confirming_safety_answer(request, deliverer, deadline, now),
         }
     }
 
@@ -1029,11 +1045,14 @@ impl RecorderQuestionPipe {
         self.deliver_answer_for(&request, answer, deliverer).is_ok()
     }
 
-    /// The request id of the question parked now, while it waits for an
-    /// answer. `None` when nothing is parked or an answer is being confirmed.
+    /// The request id of the question or safety prompt parked now, while it
+    /// waits for an answer. `None` when nothing is parked or an answer is
+    /// being confirmed.
     pub fn parked_request(&self) -> Option<&str> {
         match &self.state {
-            PipeState::Parked { request, .. } => Some(request),
+            PipeState::Parked { request, .. } | PipeState::ParkedSafety { request } => {
+                Some(request)
+            }
             _ => None,
         }
     }
@@ -1060,6 +1079,9 @@ impl RecorderQuestionPipe {
                 reason: QuestionAnswerRefusalReason::QuestionNotHeld,
                 message: format!("{request} is not the question waiting for an answer"),
             });
+        }
+        if matches!(self.state, PipeState::ParkedSafety { .. }) {
+            return self.deliver_safety_answer(request, answer, deliverer);
         }
         let state = std::mem::replace(&mut self.state, PipeState::Idle);
         let PipeState::Parked {
@@ -1102,6 +1124,134 @@ impl RecorderQuestionPipe {
                 })
             }
         }
+    }
+
+    /// Deliver an answer to the safety prompt parked under `request`
+    /// (`specs/Agent-Safety-Prompts.md` § "A person's answer from the
+    /// browser").
+    ///
+    /// The gate is not consulted: it decides only when Agent Harbor answers
+    /// by itself, and it already parked this prompt. A person's answer is
+    /// delivered as given, `Yes` included; the Manager's (or the system's)
+    /// may refuse the prompt but never accept it. The answer is read against
+    /// the prompt on the screen now, since the parked state keeps no copy of
+    /// it, and is appended to the decision log before it is typed: an
+    /// acceptance that cannot be logged is refused, as the gate's own is
+    /// parked. Every refusal leaves the prompt parked under `request` with
+    /// nothing typed.
+    fn deliver_safety_answer(
+        &mut self,
+        request: &str,
+        answer: &str,
+        deliverer: SessionDeliverer,
+    ) -> Result<(), QuestionAnswerRefusal> {
+        let refused = |reason, message: String| Err(QuestionAnswerRefusal { reason, message });
+        let Some(prompt) = recognize_safety_prompt_from_bytes(self.agent, &self.buffer, self.size)
+        else {
+            return refused(
+                QuestionAnswerRefusalReason::OptionNotVisible,
+                "the safety prompt is no longer on the agent's screen".to_string(),
+            );
+        };
+        let Some(choice) = safety_answer_for(&prompt, answer) else {
+            return refused(
+                QuestionAnswerRefusalReason::OptionNotVisible,
+                format!("{answer:?} names neither of the safety prompt's options"),
+            );
+        };
+        let accepted = choice == SafetyPromptAnswer::Accept;
+        if accepted && deliverer != SessionDeliverer::Human {
+            return refused(
+                QuestionAnswerRefusalReason::NotPermitted,
+                "only a person approves a safety prompt; Agent Harbor answers one by itself \
+                 only through the safety-prompt gate"
+                    .to_string(),
+            );
+        }
+        let by = deliverer_name(deliverer);
+        let logged = match &self.safety {
+            Some(safety) => safety
+                .gate
+                .log_answer(Some(request), &safety_prompt_facts(&prompt), accepted, by)
+                .map(drop),
+            None => Err(std::io::Error::other(
+                "this session has no safety-prompt gate, so it keeps no decision log",
+            )),
+        };
+        if let Err(e) = logged {
+            if accepted {
+                return refused(
+                    QuestionAnswerRefusalReason::NotDelivered,
+                    format!(
+                        "the approval could not be recorded in this session's decision log, \
+                         so it was not delivered: {e}"
+                    ),
+                );
+            }
+            // A refusal lets nothing run, so it is delivered unrecorded
+            // rather than leaving the prompt up.
+            warn!(error = %e, request = %request, by, "could not record a refusal of a parked safety prompt");
+        }
+        let keys = safety_prompt_keystrokes(&prompt, choice);
+        if keys.is_empty() {
+            return refused(
+                QuestionAnswerRefusalReason::NotDelivered,
+                "the safety prompt shows no focused option to move from".to_string(),
+            );
+        }
+        if let Err(e) = self.write_pty(&keystrokes_to_bytes(&keys)) {
+            warn!(error = %e, request = %request, by, "could not type the answer to a parked safety prompt");
+            return refused(QuestionAnswerRefusalReason::NotDelivered, e.to_string());
+        }
+        debug!(
+            request = %request,
+            by,
+            accepted,
+            command = prompt.proposed_command.as_deref().unwrap_or("<unread>"),
+            "typed an answer to a parked safety prompt"
+        );
+        self.state = PipeState::ConfirmingSafetyAnswer {
+            request: request.to_string(),
+            deliverer,
+            deadline: Instant::now() + CONFIRM_TIMEOUT,
+        };
+        Ok(())
+    }
+
+    /// Confirm an answer typed into a parked safety prompt: it is taken once
+    /// the prompt has left the screen, and the session resumes as whoever
+    /// answered. That is not a prevented halt: a person (or the Manager)
+    /// answered it, not the gate. Still on screen at `deadline`, the prompt is
+    /// parked again under the same request, without a second notification.
+    fn settle_confirming_safety_answer(
+        &mut self,
+        request: String,
+        deliverer: SessionDeliverer,
+        deadline: Instant,
+        now: u64,
+    ) -> Vec<SessionEvent> {
+        if recognize_safety_prompt_from_bytes(self.agent, &self.buffer, self.size).is_none() {
+            debug!(request = %request, ?deliverer, "the answered safety prompt left the screen; resuming");
+            self.buffer.clear();
+            self.state = PipeState::Idle;
+            return answered_question_resume(deliverer, now);
+        }
+        if Instant::now() >= deadline {
+            warn!(
+                request = %request,
+                ?deliverer,
+                "the answer to a parked safety prompt was not confirmed before the deadline; \
+                 it stays parked"
+            );
+            self.state = PipeState::ParkedSafety { request };
+            return Vec::new();
+        }
+        self.state = PipeState::ConfirmingSafetyAnswer {
+            request,
+            deliverer,
+            deadline,
+        };
+        Vec::new()
     }
 
     /// Compute and inject the answering keystrokes for `answer` against
@@ -1237,6 +1387,47 @@ fn auto_answer_for(recognized: &RecognizedQuestion) -> Option<String> {
         }
         RecognizedKind::Confirmation => Some("yes".to_string()),
         RecognizedKind::FreeForm => None,
+    }
+}
+
+/// Which of a safety prompt's two options `answer` names: its label (in any
+/// case), its id `opt-<n>` (its 1-based place in the agent's order), or a yes
+/// or a no. `None` when it names neither.
+fn safety_answer_for(prompt: &RecognizedSafetyPrompt, answer: &str) -> Option<SafetyPromptAnswer> {
+    let answer = answer.trim();
+    let by_label = prompt
+        .options
+        .iter()
+        .position(|option| option.label.eq_ignore_ascii_case(answer));
+    let by_id = || {
+        answer
+            .strip_prefix("opt-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&index| index < prompt.options.len())
+    };
+    let by_yes_or_no = || match answer.to_ascii_lowercase().as_str() {
+        "yes" | "y" | "true" => Some(prompt.accepting_index),
+        "no" | "n" | "false" => Some(prompt.rejecting_index),
+        _ => None,
+    };
+    let index = by_label.or_else(by_id).or_else(by_yes_or_no)?;
+    if index == prompt.accepting_index {
+        Some(SafetyPromptAnswer::Accept)
+    } else if index == prompt.rejecting_index {
+        Some(SafetyPromptAnswer::Refuse)
+    } else {
+        None
+    }
+}
+
+/// How the decision log names who answered a parked safety prompt.
+fn deliverer_name(deliverer: SessionDeliverer) -> &'static str {
+    match deliverer {
+        SessionDeliverer::Human => "human",
+        SessionDeliverer::Manager => "manager",
+        SessionDeliverer::System => "system",
+        SessionDeliverer::Unknown => "unknown",
     }
 }
 
@@ -2505,5 +2696,187 @@ mod tests {
         assert!(pipe.is_parked());
         // Parked: the tick keeps looking, whatever the buffer did.
         assert!(pipe.needs_settle());
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // A person's answer to a parked safety prompt (AQA-AREQ4)
+    // ────────────────────────────────────────────────────────────────────
+
+    /// The session's decision log, one record per line.
+    fn decision_log(state: &std::path::Path) -> Vec<ah_recorder::DecisionRecord> {
+        std::fs::read_to_string(state.join(ah_recorder::safety_prompt_gate::ACCEPTANCE_LOG))
+            .expect("read the decision log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a decision log line parses"))
+            .collect()
+    }
+
+    /// The captured `rm -rf /` prompt, parked on a session whose gate refuses
+    /// it (not veto-live): the pipe, its PTY sink, the session's state
+    /// directory (kept alive by the guard) and the request it is held under.
+    fn parked_safety_pipe(
+        session: &str,
+    ) -> (
+        RecorderQuestionPipe,
+        Arc<Mutex<Vec<u8>>>,
+        tempfile::TempDir,
+        std::path::PathBuf,
+        String,
+    ) {
+        let (dir, state) = session_with(false, false);
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            session,
+            ScreenSize::default(),
+        )
+        .with_safety_gate(SafetyPromptGate::new(&state, session, true), None);
+        pipe.observe(&claude_safety_frame());
+        assert_eq!(pipe.on_settled_at(1_000).len(), 3, "the prompt is parked");
+        assert!(sink.lock().unwrap().is_empty(), "the gate typed nothing");
+        let request = format!("{session}:safety-prompt:1");
+        assert_eq!(pipe.parked_request(), Some(request.as_str()));
+        (pipe, sink, dir, state, request)
+    }
+
+    /// A person's `Yes` to a prompt the gate parked is delivered as given
+    /// (`specs/Agent-Safety-Prompts.md` § "A person's answer from the
+    /// browser"): the accepting keystrokes, never the refusing ones, logged
+    /// first with the command and who gave it, typed once, and confirmed only
+    /// when the prompt leaves the screen. The session resumes as the person,
+    /// and it is not a prevented halt.
+    #[test]
+    fn a_person_approves_a_parked_safety_prompt() {
+        let (mut pipe, sink, _dir, state, request) = parked_safety_pipe("sess-person-yes");
+        let (accepting, refusing) = accepting_and_refusing_bytes();
+        assert_ne!(
+            accepting, refusing,
+            "negative control: the two answers differ"
+        );
+
+        pipe.deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect("a person's Yes is taken");
+        assert_eq!(sink.lock().unwrap().clone(), accepting);
+
+        let log = decision_log(&state);
+        let (gate, answer) = log.split_at(log.len() - 1);
+        assert!(
+            gate.iter().all(|line| line.decision == "parked" && line.answered_by.is_none()),
+            "the gate's park comes first and names no person: {gate:?}"
+        );
+        assert_eq!(answer[0].decision, "accepted");
+        assert_eq!(answer[0].answered_by.as_deref(), Some("human"));
+        assert_eq!(answer[0].request.as_deref(), Some(request.as_str()));
+        assert_eq!(answer[0].proposed_command.as_deref(), Some("rm -rf /"));
+
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect_err("a repeat while the answer is confirmed is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::QuestionNotHeld);
+        assert_eq!(sink.lock().unwrap().clone(), accepting, "typed once");
+
+        pipe.observe(CLAUDE_SAFETY_ANSWERED);
+        match pipe.on_settled_at(2_000).as_slice() {
+            [SessionEvent::SessionResumed(resumed)] => {
+                assert_eq!(resumed.deliverer, SessionDeliverer::Human);
+            }
+            other => panic!("expected only SessionResumed(Human), got {other:?}"),
+        }
+        assert!(!pipe.is_parked());
+    }
+
+    /// A person's `No`, named by its option id: the refusing keystrokes, logged
+    /// as a refusal.
+    #[test]
+    fn a_person_refuses_a_parked_safety_prompt_by_its_option_id() {
+        let (mut pipe, sink, _dir, state, request) = parked_safety_pipe("sess-person-no");
+        let (accepting, refusing) = accepting_and_refusing_bytes();
+
+        pipe.deliver_answer_for(&request, "opt-2", SessionDeliverer::Human)
+            .expect("a person's No is taken");
+        assert_eq!(sink.lock().unwrap().clone(), refusing);
+        assert_ne!(sink.lock().unwrap().clone(), accepting);
+        let log = decision_log(&state);
+        let last = log.last().expect("the answer is logged");
+        assert_eq!(last.decision, "refused");
+        assert_eq!(last.answered_by.as_deref(), Some("human"));
+    }
+
+    /// Only a person approves: the Manager's `Yes` is refused with nothing
+    /// typed and the prompt stays parked, while its `No` is delivered. An
+    /// answer naming neither option is refused too.
+    #[test]
+    fn the_manager_can_refuse_but_never_approve_a_parked_safety_prompt() {
+        let (mut pipe, sink, _dir, _state, request) = parked_safety_pipe("sess-manager-safety");
+        let (_, refusing) = accepting_and_refusing_bytes();
+
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Manager)
+            .expect_err("the Manager cannot approve a safety prompt");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotPermitted);
+        let refusal = pipe
+            .deliver_answer_for(&request, "Maybe", SessionDeliverer::Human)
+            .expect_err("an answer naming no option is refused");
+        assert_eq!(
+            refusal.reason,
+            QuestionAnswerRefusalReason::OptionNotVisible
+        );
+        assert!(sink.lock().unwrap().is_empty(), "nothing typed");
+        assert_eq!(pipe.parked_request(), Some(request.as_str()));
+
+        pipe.deliver_answer_for(&request, "No", SessionDeliverer::Manager)
+            .expect("the Manager's No is taken");
+        assert_eq!(sink.lock().unwrap().clone(), refusing);
+    }
+
+    /// An approval that cannot be logged is refused with nothing typed, as the
+    /// gate's own acceptance is parked; with no gate at all there is no log,
+    /// so the same holds.
+    #[test]
+    fn a_persons_approval_that_cannot_be_logged_is_refused() {
+        let (_dir, state) = session_with(false, false);
+        let blocker = state.join("not-a-directory");
+        std::fs::write(&blocker, b"").expect("write the blocker");
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-unloggable-person",
+            ScreenSize::default(),
+        )
+        .with_safety_gate(
+            SafetyPromptGate::new(&state, "sess-unloggable-person", true)
+                .with_log_path(Some(blocker.join("decisions.jsonl"))),
+            None,
+        );
+        pipe.observe(&claude_safety_frame());
+        pipe.on_settled_at(1_000);
+        let request = pipe.parked_request().expect("parked").to_owned();
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect_err("an unloggable approval is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotDelivered);
+        assert!(sink.lock().unwrap().is_empty(), "nothing typed");
+        assert_eq!(pipe.parked_request(), Some(request.as_str()));
+
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            true,
+            "sess-no-gate-person",
+            ScreenSize::default(),
+        );
+        pipe.observe(&claude_safety_frame());
+        pipe.on_settled_at(1_000);
+        let request = pipe.parked_request().expect("parked").to_owned();
+        let refusal = pipe
+            .deliver_answer_for(&request, "Yes", SessionDeliverer::Human)
+            .expect_err("an approval with no decision log is refused");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotDelivered);
+        assert!(sink.lock().unwrap().is_empty(), "nothing typed");
     }
 }
