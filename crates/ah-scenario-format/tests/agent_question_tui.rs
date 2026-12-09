@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    Keystroke, PromptContext, PromptStep, QuestionDriver, RecognizedKind, RecognizedQuestion,
-    drive, keystrokes_to_bytes, recognize, review_step_visible,
+    Keystroke, PromptContext, PromptKind, PromptStep, QuestionDriver, RecognizedKind,
+    RecognizedQuestion, drive, keystrokes_to_bytes, recognize, review_step_visible,
 };
 use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
 use vt100::Parser;
@@ -2132,6 +2132,7 @@ fn test_copilot_folder_trust_dialog_is_not_a_permission_gate() {
         !recognized.gate,
         "a folder-trust dialog is not a permission gate"
     );
+    assert_eq!(recognized.context.prompt_kind, Some(PromptKind::Dialog));
     match &recognized.kind {
         RecognizedKind::Choice {
             options,
@@ -2524,6 +2525,7 @@ fn test_claude_folder_trust_dialog_is_recognized_as_a_dialog() {
         !recognized.gate,
         "a folder-trust dialog is not a permission gate"
     );
+    assert_eq!(recognized.context.prompt_kind, Some(PromptKind::Dialog));
     assert_eq!(
         recognized.prompt,
         "Quick safety check: Is this a project you created or one you trust? (Like your own \
@@ -2578,6 +2580,7 @@ fn test_codex_sign_in_menu_is_recognized_as_a_dialog() {
     let recognized = recognize(QuestionAgent::Codex, parser.screen())
         .expect("the sign-in menu waits on the operator and must be recognized");
     assert!(!recognized.gate, "a sign-in menu is not a permission gate");
+    assert_eq!(recognized.context.prompt_kind, Some(PromptKind::Login));
     assert_eq!(recognized.prompt, "Choose how you want to use Codex.");
     assert_eq!(
         recognized.context.title.as_deref(),
@@ -2619,6 +2622,7 @@ fn test_gemini_authentication_dialog_is_recognized_as_a_dialog() {
         !recognized.gate,
         "an authentication dialog is not a permission gate"
     );
+    assert_eq!(recognized.context.prompt_kind, Some(PromptKind::Login));
     assert_eq!(
         recognized.prompt,
         "How would you like to authenticate for this project?"
@@ -2642,4 +2646,174 @@ fn test_gemini_authentication_dialog_is_recognized_as_a_dialog() {
         ]
     );
     assert_eq!(recognized.focused_index(), Some(0));
+}
+
+/// Load a golden screen fixture captured at `rows` x `cols`.
+fn golden_parser_sized(name: &str, rows: u16, cols: u16) -> Parser {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden-screens")
+        .join(format!("{name}.screen"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read golden {}: {e}", path.display()));
+    render_sized(&text, cols, rows)
+}
+
+/// Claude Code 2.1.322's plan approval (`claude_2_1_322_plan_approval`, the
+/// `ExitPlanMode` dialog at 80x24) reaches the browser whole (AQA-AREQ4;
+/// Agent-Prompt-Parity E18): its heading, its question and its three options,
+/// the last taking typed feedback. It is a plan approval, not a permission
+/// gate. The plan does not fit: its box has no closing rule and shows a `↓`,
+/// so the part on screen is not offered as the plan.
+#[test]
+fn test_claude_plan_approval_is_recognized_as_a_plan_approval() {
+    let parser = golden_parser("claude_2_1_322_plan_approval");
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the plan approval waits on the operator and must be recognized");
+    assert_eq!(recognized.agent, QuestionAgent::Claude);
+    assert!(!recognized.gate, "a plan approval is not a permission gate");
+    assert_eq!(
+        recognized.context.prompt_kind,
+        Some(PromptKind::PlanApproval)
+    );
+    assert_eq!(
+        recognized.prompt,
+        "Claude has written up a plan and is ready to execute. Would you like to proceed?"
+    );
+    assert_eq!(recognized.context.title.as_deref(), Some("Ready to code?"));
+    assert_eq!(
+        recognized.context.detail, None,
+        "only part of the plan is on the screen"
+    );
+    assert_eq!(recognized.context.command, None);
+    assert_eq!(
+        option_fields(&recognized),
+        [
+            ("Yes, and use auto mode", None, false, None),
+            ("Yes, manually approve edits", None, false, None),
+            (
+                "Tell Claude what to change",
+                Some("shift+tab to approve with this feedback"),
+                true,
+                None
+            ),
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+    let keystrokes = drive(
+        &recognized,
+        &answered_by(&recognized, "Yes, manually approve edits"),
+    );
+    assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
+}
+
+/// The same dialog at 80x50 (`claude_2_1_322_plan_approval_whole`): the plan
+/// fits between its two dashed rules, so it is the prompt's `detail`, one row
+/// per line as Claude wraps it.
+#[test]
+fn test_claude_plan_approval_carries_the_whole_plan() {
+    let parser = golden_parser_sized("claude_2_1_322_plan_approval_whole", 50, 80);
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the plan approval waits on the operator and must be recognized");
+    assert_eq!(
+        recognized.context.prompt_kind,
+        Some(PromptKind::PlanApproval)
+    );
+    assert_eq!(recognized.context.title.as_deref(), Some("Ready to code?"));
+    assert_eq!(
+        recognized.context.detail.as_deref(),
+        Some(
+            "1. Open calc.py and add def subtract(a, b): return a - b alongside the\n   \
+             existing functions.\n2. Verify by running python -c \"from calc import subtract; \
+             assert\n   subtract(5, 3) == 2\"."
+        )
+    );
+    assert_eq!(
+        choice_labels(&recognized),
+        [
+            "Yes, and use auto mode",
+            "Yes, manually approve edits",
+            "Tell Claude what to change"
+        ]
+    );
+}
+
+/// Codex CLI 0.169.0's plan approval (`codex_0_169_0_plan_approval`): the
+/// "Implement this plan?" menu Codex opens under its proposed plan in Plan mode
+/// reaches the browser whole (AQA-AREQ4; Agent-Prompt-Parity E18): its question,
+/// its three options with their descriptions (the second wrapped onto a
+/// second row), and the plan above it as the `detail`. It is a plan approval,
+/// not a permission gate.
+#[test]
+fn test_codex_plan_approval_is_recognized_as_a_plan_approval() {
+    let parser = golden_parser("codex_0_169_0_plan_approval");
+    let recognized = recognize(QuestionAgent::Codex, parser.screen())
+        .expect("the plan approval waits on the operator and must be recognized");
+    assert_eq!(recognized.agent, QuestionAgent::Codex);
+    assert!(!recognized.gate, "a plan approval is not a permission gate");
+    assert_eq!(
+        recognized.context.prompt_kind,
+        Some(PromptKind::PlanApproval)
+    );
+    assert_eq!(recognized.prompt, "Implement this plan?");
+    assert_eq!(recognized.context.title, None);
+    assert_eq!(
+        recognized.context.detail.as_deref(),
+        Some(
+            "1. Add subtract(a, b) to calc.py, returning a - b and matching add\u{2019}s style.\n\n\
+             2. Verify positive, negative, equal, and reversed operands; confirm add still\n   \
+             works."
+        )
+    );
+    assert_eq!(recognized.context.command, None);
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(
+        choice_options(&recognized),
+        [
+            (
+                "Yes, implement this plan".to_string(),
+                some("Switch to Default and start coding")
+            ),
+            (
+                "Yes, clear context and implement".to_string(),
+                some("Start a fresh thread (current context: 1% used)")
+            ),
+            (
+                "No, stay in Plan mode".to_string(),
+                some("Continue planning with the model")
+            ),
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+    let keystrokes = drive(
+        &recognized,
+        &answered_by(&recognized, "No, stay in Plan mode"),
+    );
+    assert_eq!(
+        keystrokes,
+        vec![Keystroke::Down, Keystroke::Down, Keystroke::Enter]
+    );
+}
+
+/// When the proposed plan's heading has scrolled off, the rows above the menu
+/// are only the end of the plan, so no `detail` is offered; the menu is still
+/// a plan approval.
+#[test]
+fn test_codex_plan_approval_without_its_plan_heading_has_no_detail() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden-screens/codex_0_169_0_plan_approval.screen");
+    let text = std::fs::read_to_string(&path).expect("read the Codex plan-approval golden");
+    let heading = text
+        .lines()
+        .position(|line| line.contains("Proposed Plan"))
+        .expect("the golden shows the plan's heading");
+    let scrolled: String = text.lines().skip(heading + 1).map(|line| format!("{line}\n")).collect();
+    let parser = render_sized(&scrolled, 80, 24);
+    let recognized = recognize(QuestionAgent::Codex, parser.screen())
+        .expect("the menu is on screen and must be recognized");
+    assert_eq!(
+        recognized.context.prompt_kind,
+        Some(PromptKind::PlanApproval)
+    );
+    assert_eq!(recognized.prompt, "Implement this plan?");
+    assert_eq!(recognized.context.detail, None);
 }

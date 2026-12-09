@@ -2080,3 +2080,217 @@ async fn test_the_tracker_stays_bounded_by_the_last_hours_sessions() {
         "at most {most} requests held (bound {bound}, ever {ever})"
     );
 }
+
+/// `events` as `session_id`'s recording under `dir`; its path.
+fn recording_of(
+    dir: &std::path::Path,
+    session_id: &str,
+    events: &[SessionEvent],
+) -> std::path::PathBuf {
+    let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+        dir.to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    for batch in events.chunks(1_000) {
+        registry.append_events(session_id, batch).expect("append").expect("written");
+    }
+    registry.flush_session(session_id);
+    crate::ahr_events::events_ahr_path(dir, session_id)
+}
+
+/// An xAI request (a `learned` surface, so tied pairs give gap samples):
+/// a write or a hit, at `secs`.
+fn xai_request(secs: i64, read: bool) -> SessionEvent {
+    let SessionEvent::LlmRequest(mut request) = llm_request(secs, read, None) else {
+        unreachable!()
+    };
+    request.model = b"grok-4".to_vec();
+    Arc::make_mut(request.capture.as_mut().unwrap()).provider_host = Some(b"api.x.ai".to_vec());
+    request.usage = Some(Arc::new(TokenUsage {
+        source: ah_rest_api_contract::TokenUsageSource::ProxyResponse,
+        input_tokens: Some(50_100),
+        output_tokens: Some(200),
+        input_cached_tokens: Some(if read { 50_000 } else { 0 }),
+        ..TokenUsage::default()
+    }));
+    SessionEvent::LlmRequest(request)
+}
+
+fn xai_session(id: &str) -> Session {
+    let mut session = claude_session(id, true);
+    session.agent.agent.software = AgentSoftware::Grok;
+    session.agent.model = "grok-4".to_string();
+    if let Some(provider) = session.llm_provider.as_mut() {
+        provider.base_url = "https://api.x.ai".parse().unwrap();
+        provider.api_style = LlmApiStyle::OpenAi;
+    }
+    session
+}
+
+/// A fresh tracker's estimate of `session` from `history`, and the gap
+/// samples it persisted (newest first).
+async fn estimate_from(
+    session: &Session,
+    history: WarmthHistory,
+) -> (Option<SessionCacheWarmth>, Vec<(u64, bool)>) {
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("database"));
+    let samples = Arc::new(DatabaseGapSamples::new(Arc::clone(&db)));
+    let tracker = CacheWarmthTracker::builder()
+        .clock(Arc::new(ManualWarmthClock::new(at(2_000))))
+        .gap_samples(samples.clone())
+        .build();
+    let estimate = tracker.session_warmth_reduced(session, || async { history }).await;
+    tracker.settled().await;
+    // Persisting runs in the background: until two reads agree.
+    let mut stored = Vec::new();
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let now: Vec<(u64, bool)> = samples
+            .recent(ah_local_db::DEFAULT_TENANT_ID, 50)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.gap_secs, row.hit))
+            .collect();
+        if now == stored && !now.is_empty() {
+            break;
+        }
+        stored = now;
+    }
+    (estimate, stored)
+}
+
+/// HF-warmth-stream: a hydration that reads each source as a stream and
+/// keeps only the estimate's inputs folds to the estimate, and persists the
+/// gap samples, the whole merged history gives, for a store and a recording
+/// out of order with each other and holding the same events (duplicates the
+/// merge drops: a duplicate kept would add a zero-gap sample).
+#[tokio::test]
+async fn the_estimate_from_a_streamed_hydration_equals_the_whole_history_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recorded = vec![
+        xai_request(0, false),
+        xai_request(60, true),
+        activity(30),
+        agent_cache_report(100, true, Some(300)),
+        SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "noise".to_string(),
+            None,
+            u64::try_from((T0 + 40) * 1000).unwrap(),
+        ),
+        xai_request(1_500, true),
+        xai_request(960, false),
+    ];
+    let path = recording_of(tmp.path(), "s-stream", &recorded);
+    let from_recording = crate::ahr_events::reconstruct_session_events(&path).expect("read back");
+    // The store holds two of the recording's events as the recording holds
+    // them (duplicates), and events of its own, earlier than some recorded.
+    let store = vec![
+        model_selected(5, "grok-4"),
+        from_recording[1].clone(),
+        activity(70),
+        SessionEvent::status(
+            SessionStatus::Running,
+            u64::try_from((T0 + 1) * 1000).unwrap(),
+        ),
+        xai_request(400, true),
+        from_recording[6].clone(),
+    ];
+    let whole =
+        crate::handlers::sessions::merge_session_event_sources(store.clone(), from_recording);
+    let whole_history = WarmthHistory::of_events(&whole);
+    let (inputs, read) = crate::handlers::sessions::merge_reduced_sources_of(
+        store.clone(),
+        Some(&path),
+        "s-stream",
+        warmth_input,
+    );
+    assert_eq!(
+        read,
+        store.len() + recorded.len(),
+        "every event of both sources was read"
+    );
+    assert_eq!(
+        format!("{inputs:?}"),
+        format!("{:?}", whole_history.inputs),
+        "the streamed hydration's inputs differ from the whole history's"
+    );
+    let session = xai_session("s-stream");
+    let (whole_estimate, whole_samples) = estimate_from(&session, whole_history).await;
+    let (streamed_estimate, streamed_samples) =
+        estimate_from(&session, WarmthHistory::from_inputs(inputs, read)).await;
+    assert!(!whole_samples.is_empty(), "the fixture gives gap samples");
+    assert_eq!(
+        streamed_samples, whole_samples,
+        "the streamed fold's gap samples differ"
+    );
+    assert_eq!(
+        format!("{streamed_estimate:?}"),
+        format!("{whole_estimate:?}"),
+        "the streamed fold's estimate differs"
+    );
+}
+
+/// HF-warmth-stream: hydrating a session from a long recording holds one of
+/// its events at a time and keeps only the estimate's inputs: for 50,000
+/// events of which 500 are LLM requests, 500 inputs and never more than one
+/// decoded event at once (the whole read held all 50,000).
+#[test]
+fn a_hydration_holds_the_estimates_inputs_not_the_history() {
+    const EVENTS: usize = 50_000;
+    const EVERY: usize = 100;
+    let tmp = tempfile::tempdir().unwrap();
+    let events: Vec<SessionEvent> = (0..EVENTS)
+        .map(|index| {
+            let secs = i64::try_from(index).unwrap();
+            if index % EVERY == 0 {
+                xai_request(secs, index % (2 * EVERY) == 0)
+            } else {
+                SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    format!("line {index}: {}", "x".repeat(200)),
+                    None,
+                    u64::try_from((T0 + secs) * 1000).unwrap(),
+                )
+            }
+        })
+        .collect();
+    let path = recording_of(tmp.path(), "s-large", &events);
+    drop(events);
+    crate::handlers::sessions::reduced_read_held(true);
+    let (inputs, read) = crate::handlers::sessions::merge_reduced_sources_of(
+        Vec::new(),
+        Some(&path),
+        "s-large",
+        warmth_input,
+    );
+    let held = crate::handlers::sessions::reduced_read_held(false);
+    assert_eq!(read, EVENTS, "the whole recording was read");
+    assert_eq!(inputs.len(), EVENTS / EVERY, "only the requests were kept");
+    assert!(
+        held <= 1,
+        "the hydration held {held} events of the recording at once"
+    );
+}
+
+/// HF-warmth-stream: a streamed hydration still counts as one history load
+/// of its caller (`ah_hub_history_loads_total{caller=cache_warmth}`).
+#[tokio::test]
+async fn a_streamed_hydration_is_counted_as_a_history_load() {
+    let store = crate::models::InMemorySessionStore::new();
+    let before = crate::handlers::sessions::history_loads_of("s-counted");
+    let _ = crate::handlers::sessions::load_session_history_reduced(
+        &store,
+        None,
+        "s-counted",
+        "cache_warmth",
+        warmth_input,
+    )
+    .await;
+    assert_eq!(
+        crate::handlers::sessions::history_loads_of("s-counted"),
+        before + 1,
+        "the hydration was not counted as a history load"
+    );
+}

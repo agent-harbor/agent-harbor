@@ -32,10 +32,17 @@
   (it runs its shutdown, and its sessions' recorders reconnect to the next
   daemon), then a rerun. The spec says so.
 
-  Not done, and a question for the operator: whether the activation should
-  stop a pre-hand-over daemon itself (=SIGTERM= by its PID file) after the
-  wait and continue, instead of naming the step. That widens what an
-  activation does to a daemon that ignored it, so it needs an approval.
+  Then, approved by the operator on 2026-12-09 (relayed by agent-upgrades):
+  the activation stops such a daemon itself and continues, but only one it
+  proves to be this user's Agent Harbor daemon of an older build (the PID
+  file is this user's and names the pid, a daemon holds the instance lock,
+  the process is alive and this user's, its advertised version is not the
+  target's). It sends =SIGTERM=, waits up to 30 s for the process to exit and
+  the lock to be released, then starts the target build as a client does (the
+  pointer already names it). What it cannot prove, or a daemon still running
+  after the wait, still ends the activation with the =kill -TERM <pid>= step.
+  Nothing is sent =SIGKILL= (=ah_server::exec_handover::stop_daemon_that_ignored_the_request=;
+  =activate_in_place= on =InPlaceOutcome::NotTaken=).
 
 * Test
 
@@ -43,3 +50,11 @@
   a process that ignores =SIGWINCH= (as a pre-hand-over daemon does) does not
   take the request; the error names =kill -TERM <its pid>= and not
   =ah server stop=. Red before the fix.
+  =exec_handover::tests::a_proven_pre_handover_daemon_that_ignored_the_request_is_stopped=:
+  a stand-in daemon (holds the instance lock, ignores =SIGWINCH=, ends on
+  =SIGTERM=) is stopped and its lock released; red with the report-only
+  helper. =an_unproven_daemon_is_never_stopped= (negative controls): a
+  process without the lock, and a daemon already at the target version, are
+  left running and the error names =kill -TERM <pid>=. The macOS wiring
+  (start of the activated build through launchd) is compiled on Linux and not
+  exercised there.

@@ -31119,12 +31119,12 @@
         "type": "object",
         "description": "Response payload for session prompt injection.",
         "required": [
-          "sessionId",
-          "accepted"
+          "sessionId"
         ],
         "properties": {
           "accepted": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Absent from a `202` relayed answer (`relayed`), which commits nothing:\nit reads as `false`, and `relayed` says why."
           },
           "currentChars": {
             "type": [
@@ -31171,6 +31171,10 @@
               "null"
             ],
             "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed` (`specs/REST-Service/API.md` § Send Prompt to Existing\nSession, `promptStatus`, a proposed amendment of 2026-12-08). Absent\nwhen the prompt was not accepted, and from servers that predate it."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "`true` on a direct session's `202` answer: the hub handed the prompt\nto the session's machine, which has not answered yet. Neither a\ncommit nor a refusal; the machine's answer arrives on the session's\nevent stream as a [`PromptDeliveryEvent`] and answers a retry with\nthe same `operationId` (`specs/REST-Service/API.md` § Send Prompt to\nExisting Session, \"A direct session\"). Absent otherwise."
           },
           "remainingChars": {
             "type": [
