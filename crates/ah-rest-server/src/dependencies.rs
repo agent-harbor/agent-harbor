@@ -6411,6 +6411,17 @@ impl DefaultServerDependencies {
                 )
             });
         }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
+            });
+        }
         // The facts the credential status reads (operator decision R): the
         // same vault, read through a cache, unless the configuration names a
         // reader.
