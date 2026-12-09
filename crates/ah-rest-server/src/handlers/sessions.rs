@@ -3961,8 +3961,10 @@ use session_history::select_ahr_events_path;
 pub(crate) use session_history::{
     count_history_gap_read, count_history_load, last_known_ahr_events_path, load_session_events,
     load_session_events_batch, load_session_events_with_ahr, load_session_history,
-    session_ahr_events_path,
+    load_session_history_reduced, session_ahr_events_path,
 };
+#[cfg(test)]
+pub(crate) use session_history::{merge_reduced_sources_of, reduced_read_held};
 
 pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
@@ -6575,8 +6577,17 @@ pub async fn session_view(
     if detail == SessionDetail::Full {
         internal_session.session.activity.cache_warmth = state
             .cache_warmth
-            .session_warmth(&internal_session.session, || async {
-                load_session_events_with_ahr(&state, &session_id, "session_detail").await.events
+            .session_warmth_reduced(&internal_session.session, || async {
+                // Only the estimate's inputs, read as a stream (HF-warmth-stream).
+                let (inputs, events_read) = load_session_history_reduced(
+                    state.session_store.as_ref(),
+                    state.config.recordings_dir.as_deref(),
+                    &session_id,
+                    "session_detail",
+                    crate::cache_warmth::warmth_input,
+                )
+                .await;
+                crate::cache_warmth::WarmthHistory::from_inputs(inputs, events_read)
             })
             .await;
     }

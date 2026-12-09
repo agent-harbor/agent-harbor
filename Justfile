@@ -4510,8 +4510,10 @@ webui-admin-build:
 # configuration, a repository's .mcp.json, the session home); a repository's
 # tracked .mcp.json is left byte-identical; a task naming a missing Extension is
 # refused. Runs a real `ah server` and `ah agent start` with the real Claude
-# Code and a scripted model (see the script's header). AH_BIN names the `ah`
-# binary; ROOT, when set, is the scratch root (never under /tmp).
+# Code and a scripted model, `llm-api-proxy test-server` playing a scenario
+# (see the script's header). AH_BIN names the `ah` binary; `llm-api-proxy` is
+# LLM_API_PROXY, else the one beside AH_BIN, else on PATH; ROOT, when set, is
+# the scratch root (never under /tmp).
 t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
     python3 tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah "${AH_BIN:-}" ${ROOT:+--root "$ROOT"}
 

@@ -1566,6 +1566,14 @@ enum Commands {
         #[arg(long = "scenario-define", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         scenario_defines: Vec<String>,
 
+        /// A file holding one JSON object whose values `${var:NAME}`
+        /// placeholders read, each time a response that uses one is served
+        /// (Scenario-Format.md "Runtime Placeholders"). A test writes a value
+        /// it learns after the agent started; until then the turn that needs
+        /// it is answered with a retryable error.
+        #[arg(long = "scenario-vars", value_name = "FILE")]
+        scenario_vars: Option<PathBuf>,
+
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
         /// and broadcasts them to connected clients (e.g., the recorder).
@@ -1982,6 +1990,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             scenario_defines,
+            scenario_vars,
             notification_socket,
         } => {
             run_test_server(
@@ -1998,6 +2007,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 scenario_defines,
+                scenario_vars,
                 notification_socket,
             )
             .await?;
@@ -6221,6 +6231,7 @@ async fn run_test_server(
     log_responses: bool,
     minimize_logs: bool,
     scenario_defines: Vec<String>,
+    scenario_vars: Option<PathBuf>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6270,6 +6281,7 @@ async fn run_test_server(
     if !scenario_defines.is_empty() {
         config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
+    config.scenario.vars_file = scenario_vars;
 
     // Create the proxy
     tracing::info!(
