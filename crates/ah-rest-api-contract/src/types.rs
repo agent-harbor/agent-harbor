@@ -3683,7 +3683,9 @@ pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
 /// to Existing Session, "A direct session"), on the session's event stream
 /// as SSE event [`PROMPT_DELIVERY_SSE_EVENT`]. Like `cache_warmth` it is not
 /// a timeline event: never persisted or replayed, and a client that decodes
-/// only `session` frames skips it. Exactly one of `answer` and `code` is set.
+/// only `session` frames skips it. Exactly one of `answer`, `code` and
+/// `promptStatus` is set: the machine's answer, its silence, or a later
+/// status change of a prompt it answered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -3702,6 +3704,11 @@ pub struct PromptDeliveryEvent {
     /// machine's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// A later change the machine reported for a prompt it already answered
+    /// (or is still delivering): `delivered` or `processed`, as
+    /// `promptStatus` on the prompt response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_status: Option<String>,
 }
 
 /// The SSE event type of a [`PromptDeliveryEvent`] frame.
