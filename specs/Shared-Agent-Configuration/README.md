@@ -810,12 +810,21 @@ SAC-M3 (`crates/ah-agents/tests/agent_config_sac_m3.rs`, golden files in
 `sac_m3_agents_md_report_agrees_with_the_facet`.
 
 SAC-M8 (`crates/ah-cli/tests/agent_config_sac_m8.rs`, run by
-`just test-agent-config-e2e` against the agents installed on the host that
-have a test credential in the development-credentials set
-`agent-harbor-sac-e2e`, each launched through `ah <agent>` in a private home
-and under its own session bus, never with the operator's own logins or
-keyring, with its model requests read from the transparent request capture):
-`sac_m8_command_expands_in_real_agent` and
+`just test-agent-config-e2e` against the agents installed on the host). The
+matrix checks what each agent sends, not what a model answers. Each agent is
+launched through `ah <agent>` in a private home and under its own session bus,
+with dummy credentials only, never a real key, login or keyring. The
+transparent request capture routes every host of the agent's provider model to
+a local stand-in provider (`llm-api-proxy test-server` playing a scenario that,
+on the command's turn, calls the agent's own file-reading tool on the file the
+deny rule protects) and refuses every other outside connection of a process
+its connect shim loads into (a statically linked agent, which the shim cannot
+load into, reaches the stand-in only through its base-URL variables), and the
+checks read the requests the agent sent from that capture. An agent that will not
+start against the stand-in with dummy credentials is reported blocked by name,
+with the error it showed. The tests are
+`sac_m8_command_expands_in_real_agent`,
+`sac_m8_launch_prompt_command_expands_in_real_agent` and
 `sac_m8_launch_report_matches_effect`.
 
 SAC-M12: `sac_m12_agent_specific_key_validated` and
