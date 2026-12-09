@@ -1893,6 +1893,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SpendWarning(_)
         | SessionEvent::BudgetCircuitBreakerTripped(_)
         | SessionEvent::BudgetOverrideApproved(_)
+        | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)

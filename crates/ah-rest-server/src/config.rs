@@ -1315,6 +1315,16 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the budget-pause worker passes over the sessions paused by
+    /// budget (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause, Smart
+    /// Inbox Escalation, and Resumption Flow"): each pass releases every
+    /// session no cap blocks any more (§ "Release when no cap blocks";
+    /// `crate::budget_release`) and then retires the idle agent processes
+    /// whose grace period has run out (`crate::budget_pause`). The first
+    /// pass runs when the server starts. A window that rolls over or a
+    /// policy change is acted on by the next pass.
+    pub budget_pause_poll_interval: std::time::Duration,
+
     /// The non-global hosts and networks a multi-tenant server's repository
     /// state fetcher, which the workspace feed consumes, may fetch from
     /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
@@ -1880,6 +1890,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            budget_pause_poll_interval: crate::budget_pause::BUDGET_PAUSE_POLL_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),

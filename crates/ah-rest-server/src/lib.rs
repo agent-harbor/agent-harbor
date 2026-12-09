@@ -52,6 +52,7 @@ pub mod browser_network;
 pub mod budget;
 pub mod budget_approval;
 pub mod budget_pause;
+pub mod budget_release;
 pub mod cache_warmth;
 pub(crate) mod campaign_telemetry;
 pub mod changes_source;

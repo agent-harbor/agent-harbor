@@ -833,6 +833,15 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1032,
             }),
         ),
+        (
+            "BudgetConstraintExpired",
+            SessionEvent::BudgetConstraintExpired(SessionBudgetConstraintExpiredEvent {
+                scope: b"scope".to_vec(),
+                window: b"window".to_vec(),
+                unit: b"unit".to_vec(),
+                timestamp: 1033,
+            }),
+        ),
     ]
 }
 
