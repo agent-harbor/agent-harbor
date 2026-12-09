@@ -165,7 +165,11 @@ have been failing, run just that test on `origin/agents` with
 ## Landing on `agents`
 
 Two ways, chosen per branch. The policy is metacraft-dev-guidelines
-`policies/agents-landing-queue.md`.
+`policies/agents-landing-queue.md`. What the local gates may run, and what
+they leave to the queue, is [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md)
+(the gates on `agents` are light; a push is judged by its own change, so
+the `agents` commits a branch merged after a landing trigger no musl build
+and no workspace lint).
 
 - **Registered branch (the landing queue).** Your launcher or manager ran
   `python3 scripts/land_queue.py register --branch <b> --session <handle> --hub macbook-2012 [--manager <handle>]`.
