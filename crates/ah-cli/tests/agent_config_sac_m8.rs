@@ -32,6 +32,14 @@
 //! - `sac_m8_launch_report_matches_effect` (SAC-AREQ3): every line of the
 //!   report is checked against the run: a delivered (or partial) value is
 //!   observed in effect and an unsupported one is observed absent.
+//! - `sac_m8_launch_prompt_command_expands_in_real_agent` (SAC-AREQ1, the
+//!   line as the launch's prompt): a headless row shares its run with the
+//!   tests above (its prompt is the line); a row driven through its TUI is
+//!   launched again with the line as the interactive launch's prompt and
+//!   nothing typed. Where the command is delivered, the expanded template
+//!   with its argument is sent: the session preamble of an agent with no
+//!   system-prompt channel travels in its instruction file, not in front of
+//!   the line.
 //!
 //! Each row declares the report lines it expects ([`Case::expected_report_keys`]:
 //! one per setting of the fixture configuration, the row's command and its
@@ -246,11 +254,19 @@ enum Drive {
     /// 2026-12-04), and Copilot CLI expands a skill only in its interactive
     /// session (`--prompt "/<name> …"` sent the line literally, measured on
     /// 1.0.105, 2026-12-08), so only their TUIs show whether the command
-    /// expands. The line is typed, not given as the interactive launch's
-    /// prompt: `ah` puts its session preamble in front of a launch prompt for
-    /// an agent with no system-prompt channel, and Copilot CLI then invoked
-    /// the skill with an empty `$ARGUMENTS` (2026-12-08).
+    /// expands. The line is typed; giving it as the interactive launch's
+    /// prompt is [`Drive::TuiPrompt`], the launch-prompt test's run.
     Tui,
+    /// The agent's TUI launched with the line as the interactive launch's
+    /// prompt (`ah <agent> … "/<name> src/lib.rs"` without
+    /// `--non-interactive`), nothing typed: the launch-prompt test
+    /// ([`sac_m8_launch_prompt_command_expands_in_real_agent`]) of a row
+    /// driven through its TUI. Before SAC-M8 put the session preamble in the
+    /// agent's instruction file, `ah` put it in front of this prompt for an
+    /// agent with no system-prompt channel, and Copilot CLI then invoked the
+    /// skill with an empty `$ARGUMENTS` (2026-12-08,
+    /// `issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`).
+    TuiPrompt,
 }
 
 /// Where a case's credential comes from (the module documentation's
@@ -910,8 +926,30 @@ fn run_base() -> PathBuf {
 /// The run of `case`: launched by the first test that reaches it in this
 /// nextest run, read back by the other.
 fn agent_run(case: &Case, log: &mut FailureLog) -> Outcome {
+    recorded_run(case, case.name, drive_for(case), log)
+}
+
+/// The run of `case` with the command line given as the launch's prompt
+/// ([`sac_m8_launch_prompt_command_expands_in_real_agent`]). A headless row's
+/// ordinary run already is one, so it is shared; a row driven through its
+/// TUI gets a run of its own ([`Drive::TuiPrompt`]).
+fn launch_prompt_run(case: &Case, log: &mut FailureLog) -> Outcome {
+    match drive_for(case) {
+        Drive::Headless => agent_run(case, log),
+        Drive::Tui | Drive::TuiPrompt => recorded_run(
+            case,
+            &format!("{}-launch-prompt", case.name),
+            Drive::TuiPrompt,
+            log,
+        ),
+    }
+}
+
+/// The run of `case` driven by `drive`, recorded under `key`: launched by the
+/// first test that reaches it in this nextest run, read back by the others.
+fn recorded_run(case: &Case, key: &str, drive: Drive, log: &mut FailureLog) -> Outcome {
     let base = run_base();
-    let lock_path = base.join(format!("{}.lock", case.name));
+    let lock_path = base.join(format!("{key}.lock"));
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -919,17 +957,16 @@ fn agent_run(case: &Case, log: &mut FailureLog) -> Outcome {
         .open(&lock_path)
         .expect("the agent's lock file");
     lock.lock().expect("lock the agent's run");
-    let record = base.join(format!("{}.json", case.name));
+    let record = base.join(format!("{key}.json"));
     if let Ok(bytes) = std::fs::read(&record) {
         let outcome: Outcome = serde_json::from_slice(&bytes).expect("a recorded run");
         log.note(&format!(
-            "{}: reusing the run recorded in {}",
-            case.name,
+            "{key}: reusing the run recorded in {}",
             record.display()
         ));
         return outcome;
     }
-    let outcome = run_agent(case, &base.join(case.name), log);
+    let outcome = run_agent(case, &base.join(key), drive, log);
     std::fs::write(&record, serde_json::to_vec_pretty(&outcome).unwrap()).expect("record the run");
     outcome
 }
@@ -1200,7 +1237,8 @@ fn launch_env(
     env
 }
 
-fn launch_args(case: &Case, dirs: &RunDirs, headless: bool) -> Vec<String> {
+fn launch_args(case: &Case, dirs: &RunDirs, drive: Drive) -> Vec<String> {
+    let headless = drive == Drive::Headless;
     let mut args = vec![case.launcher.to_string()];
     if headless {
         args.push("--non-interactive".into());
@@ -1221,7 +1259,8 @@ fn launch_args(case: &Case, dirs: &RunDirs, headless: bool) -> Vec<String> {
     }
     args.push("--cwd".into());
     args.push(dirs.workspace.display().to_string());
-    if headless {
+    // The line is the launch's prompt unless it is typed into the TUI.
+    if drive != Drive::Tui {
         args.push(case.typed());
     }
     args
@@ -1235,7 +1274,7 @@ fn drive_for(case: &Case) -> Drive {
 }
 
 /// Launch `case` with the fixture and collect its evidence.
-fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
+fn run_agent(case: &Case, root: &Path, drive: Drive, log: &mut FailureLog) -> Outcome {
     if let Some(selected) = non_empty_env(SELECT_ENV) {
         if !selected.split(',').any(|name| name.trim() == case.name) {
             return Outcome::Skipped {
@@ -1300,12 +1339,11 @@ fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
     ));
 
     let before = snapshot_operator_files();
-    let drive = drive_for(case);
     let launch = Launch {
         env: launch_env(case, &program, &dirs, &credential, &bus, |name| {
             std::env::var(name).ok()
         }),
-        command: launch_command(case, &dirs, drive == Drive::Headless, &bus),
+        command: launch_command(case, &dirs, drive, &bus),
         secret: credential.secret(),
     };
     let mut argv = LaunchArgv {
@@ -1314,7 +1352,8 @@ fn run_agent(case: &Case, root: &Path, log: &mut FailureLog) -> Outcome {
     };
     let (exit_code, timed_out) = match drive {
         Drive::Headless => run_headless(&dirs, &launch, &mut argv),
-        Drive::Tui => run_tui(case, &dirs, &launch, &mut argv, log),
+        Drive::Tui => run_tui(case, &dirs, &launch, true, &mut argv, log),
+        Drive::TuiPrompt => run_tui(case, &dirs, &launch, false, &mut argv, log),
     };
     let leftover_processes = kill_leftovers(&dirs.root);
     let after = snapshot_operator_files();
@@ -1356,10 +1395,10 @@ struct Launch<'a> {
 
 /// The whole command a launch runs: the session-bus wrapper, then `ah` and
 /// [`launch_args`].
-fn launch_command(case: &Case, dirs: &RunDirs, headless: bool, bus: &SessionBus) -> Vec<String> {
+fn launch_command(case: &Case, dirs: &RunDirs, drive: Drive, bus: &SessionBus) -> Vec<String> {
     let mut command = bus.wrapper();
     command.push(env!("CARGO_BIN_EXE_ah").to_string());
-    command.extend(launch_args(case, dirs, headless));
+    command.extend(launch_args(case, dirs, drive));
     command
 }
 
@@ -1450,6 +1489,7 @@ fn run_tui(
     case: &Case,
     dirs: &RunDirs,
     launch: &Launch,
+    type_line: bool,
     argv: &mut LaunchArgv,
     log: &mut FailureLog,
 ) -> (Option<i32>, bool) {
@@ -1495,9 +1535,12 @@ fn run_tui(
         case.name,
         tmux.screen()
     ));
-    tmux.type_text(&case.typed());
-    std::thread::sleep(Duration::from_millis(800));
-    tmux.keys(&["Enter"]);
+    // A launch-prompt run ([`Drive::TuiPrompt`]) started its turn itself.
+    if type_line {
+        tmux.type_text(&case.typed());
+        std::thread::sleep(Duration::from_millis(800));
+        tmux.keys(&["Enter"]);
+    }
     // Done when the requests have stopped for ten seconds after one arrived.
     let quiet = Duration::from_secs(10);
     let typed_at = Instant::now();
@@ -2043,13 +2086,22 @@ fn missing_agent_fails(require: bool, case: &Case, outcome: &Outcome) -> bool {
 /// skips, and fail when any installed and logged-in agent failed (or, under
 /// `AH_TEST_REQUIRE_REAL_AGENTS=1`, when an agent is not installed).
 fn run_matrix(test: &str, check: impl Fn(&Evidence) -> Result<Vec<String>, Vec<String>>) {
+    run_matrix_of(test, agent_run, check);
+}
+
+/// [`run_matrix`] over the runs `run` gives each row.
+fn run_matrix_of(
+    test: &str,
+    run: fn(&Case, &mut FailureLog) -> Outcome,
+    check: impl Fn(&Evidence) -> Result<Vec<String>, Vec<String>>,
+) {
     let mut log = FailureLog::new(SUITE, test);
     let require = std::env::var(REQUIRE_REAL_AGENTS_ENV).as_deref() == Ok("1");
     let mut table = Vec::new();
     let mut failed = Vec::new();
     let mut ran = 0usize;
     for case in MATRIX {
-        let outcome = agent_run(case, &mut log);
+        let outcome = run(case, &mut log);
         log.note(&format!("{}: {outcome:#?}", case.name));
         let verdict = verdict_for(case, &outcome, &check);
         match &verdict {
@@ -2173,6 +2225,27 @@ fn command_check(evidence: &Evidence) -> Result<Vec<String>, Vec<String>> {
     } else {
         Err(failures)
     }
+}
+
+/// SAC-AREQ1 with the command line as the launch's prompt
+/// (`issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`;
+/// `specs/Configuration.md` § "The session preamble of an `assembly`
+/// launch"): each installed agent launched with `/<name> src/lib.rs` as its
+/// prompt (its headless prompt, the run the other tests share, or for a row
+/// driven through its TUI the interactive launch's prompt,
+/// [`Drive::TuiPrompt`]) sends the expanded template with its argument
+/// (`SACM8CMD7Q: Review src/lib.rs`) where the report lists the command
+/// delivered, and the line itself where it lists it unsupported. An agent
+/// with no system-prompt channel gets the session preamble in its
+/// instruction file, so the prompt reaches it as the line alone.
+#[test]
+#[ignore = "real agents and model calls: run with `just test-agent-config-e2e`"]
+fn sac_m8_launch_prompt_command_expands_in_real_agent() {
+    run_matrix_of(
+        "sac_m8_launch_prompt_command_expands_in_real_agent",
+        launch_prompt_run,
+        command_check,
+    );
 }
 
 /// SAC-AREQ3: every value the launch report lists as delivered is observed in

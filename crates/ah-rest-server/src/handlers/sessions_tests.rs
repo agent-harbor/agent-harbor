@@ -2545,6 +2545,40 @@ async fn recording_summaries_resume_where_the_stored_fold_stopped() {
     assert_eq!(summary.status, Some(SessionStatus::Completed));
 }
 
+/// The whole-recording summary knows when its recording last grew, as the
+/// stored fold does, from the record headers of the one pass it makes over
+/// the file: it reads the file once and decodes the session-info records
+/// alone, as before, and the two summaries' `latest_record_at` agree.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_whole_recording_summary_knows_when_its_recording_grew_in_its_one_pass() {
+    let temp = tempfile::TempDir::new().expect("recordings tempdir");
+    let recordings_dir = temp.path().join("recordings");
+    let state = recordings_state(&recordings_dir).await;
+    let id = "grown".to_string();
+    record_status(&state_registry(&state), &id, SessionStatus::Running, 0);
+    record_status(&state_registry(&state), &id, SessionStatus::Completed, 1);
+    summary_maintainer(&state).settle().await;
+    let path = crate::ahr_events::events_ahr_path(&recordings_dir, &id);
+    let before = crate::ahr_events::session_info_decodes::count(&path);
+
+    let whole = legacy_recording_summary(&recordings_dir, &id).expect("a whole summary");
+    assert_eq!(
+        crate::ahr_events::session_info_decodes::count(&path),
+        before + 1,
+        "one pass over the file, as before"
+    );
+    assert!(
+        whole.latest_record_at.is_some(),
+        "it knows when the recording grew: {whole:?}"
+    );
+    let stored = crate::recording_summaries::listed_summaries(&state, std::slice::from_ref(&id))
+        .await
+        .remove(&id)
+        .expect("a summary");
+    assert_eq!(stored.latest_record_at, whole.latest_record_at);
+}
+
 /// The maintainer decodes recordings on the blocking pool: on a
 /// current-thread runtime, another task runs while one is being folded.
 #[tokio::test(flavor = "current_thread")]
