@@ -970,20 +970,55 @@ Body: one AHH1 bundle, format version 2, at most 80 MiB
   agent session must not write into the owner's chat history. An `ah ask`
   inside a session sends its chat with the daemon's credential, never the
   session's.
+- **A hub without REST authentication** answers `401` to an `ApiKey` or
+  `Bearer` credential: with no REST authentication configured, such a
+  credential cannot be verified. Only the enrollment's token, whose signature
+  the hub checks, is admitted there. The session-import routes accept an
+  unauthenticated request on such a hub; this route never does, because it
+  unlocks the vault. _Decided (session-search-mgr, 2026-12-08)._
+- **The media type.** The body is sent as
+  `application/vnd.agent-harbor.ahh`. The route compares the media type's
+  essence, its type and subtype, without regard to ASCII case, which
+  [RFC 9110 §8.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.3.1)
+  makes insignificant, and ignores its parameters (`; charset=binary` is
+  accepted). A request without `Content-Type`, or with any other media type,
+  is refused `415` `unsupported-media-type` before its body is read.
+  _Decided (session-search-mgr, 2026-12-08)._
+- **The request limit.** 120 requests a minute per device or per
+  credential, with a backstop of 600 a minute, in the route's own buckets:
+  a host's session imports never use up its chat imports, nor the reverse.
+  The limiter is the session-import routes' (Fleet-Session-Archive.md §3,
+  "Request limits of the import routes"), so the buckets are counted as
+  theirs are. An enrollment token is counted per executor it was issued to.
+  The owner's credential is counted per device its `X-AH-Device-Id` header
+  names, and in the tenant's backstop; without the header, in the tenant's
+  unknown device, which is the backstop's size. _Decided (session-search-mgr,
+  2026-12-08)._
 - **Order of checks.** The route checks, and answers the first failure:
   1. the deployment: a multi-tenant server answers `501` `not-served`
-     before it reads the body, as it refuses chat import in the store
-     ("The chat-session seam on PostgreSQL");
-  2. the credential (above) and the request limit, per credential, as the
-     session-import routes limit theirs (Fleet-Session-Archive.md §3,
-     "Request limits of the import routes"), with a bucket of its own;
-  3. the size (`413` `too-large`), then the bundle's structure, recipient,
-     signer and signature, then the hub's vault unlock, the data key and
-     every entry: steps 1 to 6 of the import, with the same codes. The
-     vault is unlocked only after the signature verifies, and locked again
-     when the request ends, as the server's vault-backed stores unlock it
-     per operation
-     (`VaultSessionCredentials::unlocked`, `crates/ah-rest-server/src/session_credentials.rs`).
+     before it reads the body or the credential, as it refuses chat import
+     in the store ("The chat-session seam on PostgreSQL");
+  2. the credential (above), then the request limit (above);
+  3. the media type (`415` `unsupported-media-type`), then the size (`413`
+     `too-large`, from `Content-Length` before any byte is read, else as the
+     body grows past 80 MiB), then the bundle's structure;
+  4. the hub's vault: `503` `no-vault` when the hub has none. This comes
+     before the recipient and signer check because that check needs the
+     vault's public keys, which are read without an unlock;
+  5. the bundle's recipient, signer and signature, then the hub's vault
+     unlock, the data key and every entry: the import's checks, with the
+     same codes. The vault is unlocked only after the signature
+     verifies, and is locked again as soon as the data key is unwrapped,
+     before any entry is opened or written
+     (`ChatHistoryVault::unwrap_data_key`,
+     `crates/ah-rest-server/src/handlers/chat_history_import.rs`);
+  6. the store: `503` `history-key-missing` when a SQLite hub cannot load
+     its history master key, `503` `index-opening` while a SQLite hub's
+     history index is still opening (the first open after an upgrade
+     migrates the legacy history, which can take minutes or hours), and
+     `500` `store-error` when the store fails in any other way. A PostgreSQL
+     hub has neither `503`: it seals nothing under a master key and has no
+     history file to open. _Decided (session-search-mgr, 2026-12-08)._
 - **Scope.** The store is opened for the request's tenant and member, as
   every chat-history route opens it (`open_session_store_for_tenant`): tenant
   zero's one member on a SQLite hub, the owner principal `single-user` on a
@@ -997,21 +1032,106 @@ Body: one AHH1 bundle, format version 2, at most 80 MiB
   SDS30's; the route adds none.
 - **Response `200`.** The import report, in the JSON form of
   `ah chat-history import --json` without `file`: `dryRun`, `sourceDevice`,
-  `createdAt`, `sessionCount`, `inserted`, `updated`, `skipped` with its four
-  reasons, and `sessions` with each session's `action` and `reason`.
-- **Errors.** The body is `{"error": {"code", "message"}}`, with the codes
-  of the import ([CLI/chat-history.md → "Errors"](CLI/chat-history.md#errors)):
+  `recipientDevice`, `createdAt`, `sessionCount`, `inserted`, `updated`,
+  `skipped` with its four reasons, and `sessions` with each session's
+  `action` and `reason`.
+- **Errors.** The route's own refusals have the body
+  `{"error": {"code", "message"}}`, with the codes of the import
+  ([CLI/chat-history.md → "Errors"](CLI/chat-history.md#errors)) and the
+  route's own. The `401`, `403` and `429` of the credential and the request
+  limit, and the limiter's `400` for an `X-AH-Device-Id` that is not a
+  device id, come from the authentication, tenant and rate-limit middleware
+  and keep the body of the layer that answers. The authentication and
+  rate-limit layers answer with a problem document (`ProblemDetails`,
+  `crates/ah-rest-server/src/error.rs`): no credential, a session, UI or SDK
+  token, an `ApiKey` or `Bearer` on a hub without REST authentication, and
+  the `429`. The tenant middleware answers a credential it validates and
+  refuses, such as an API key that does not authenticate or an enrollment
+  token that does not validate or lacks the scope, with its own
+  `{"error": "unauthorized" | "forbidden", "message"}`, as on every route.
+  _Decided (session-search-mgr, 2026-12-08)._
 
   | Status | Codes                                                                                                            |
   | ------ | ---------------------------------------------------------------------------------------------------------------- |
   | `400`  | `not-a-bundle`, `unsupported-version`, `truncated`, `malformed`, `bad-entry`                                     |
-  | `401`  | no credential, or one that does not authenticate                                                                 |
+  | `401`  | no credential, one that does not authenticate, or an `ApiKey` or `Bearer` on a hub without REST authentication   |
   | `403`  | `wrong-recipient`, `unknown-source`, `bad-signature`, `key-unwrap-failed`; a credential the route does not admit |
   | `413`  | `too-large`                                                                                                      |
-  | `429`  | the request limit                                                                                                |
-  | `500`  | `write-failed` (adds `sessionId` and `writtenBeforeFailure`), `store-error`                                      |
+  | `415`  | `unsupported-media-type`                                                                                         |
+  | `429`  | the request limit, with `Retry-After`                                                                            |
+  | `500`  | `write-failed` (adds `sessionId` and `writtenBeforeFailure`); `store-error`, a store that fails                  |
   | `501`  | `not-served` (a multi-tenant server)                                                                             |
-  | `503`  | `vault-locked`, `no-vault`                                                                                       |
+  | `503`  | `vault-locked`, `no-vault`; `history-key-missing`, `index-opening` (a SQLite hub, above)                         |
+
+### How a device obtains the import token
+
+_Approved 2026-12-08 by session-search-mgr (design)._
+
+Serves: HSS-AREQ3, HSS-AREQ4. It completes Decision 2 for a device that has
+no API key for its hub: the enrollment's token with the
+`chat_history_import` scope. It mirrors the issuance of the
+`session_import` scope
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Authentication"; [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)), and
+differs from it only where a chat import differs: it unlocks the hub's
+vault, and a multi-tenant server does not serve it.
+
+- **The control message.** The executor asks for the token with a new
+  control message, `IssueChatHistoryImportToken` (no fields), on its
+  SVID-authenticated fleet connection. The gateway answers with the
+  existing `RecordingUploadTokenIssued` or `RecordingUploadTokenRefused`.
+- **What the gateway signs.** A recording-upload token
+  (`RecordingUploadClaims`, signed by the same key) with the scope
+  `chat_history_import`. The gateway takes the executor id and organization
+  from the SVID, as for `session_import`. The token names no session, and
+  it has the lifetime of a recording-upload token (at most an hour). The
+  gateway refuses it on a multi-tenant server (recognised as for
+  `session_import`, `authoritative_executor_tenant`), since the route
+  answers `501` there.
+- **Where it is accepted.** The tenant middleware accepts the scope only on
+  `POST /api/v1/chat-history/import`, and only on a single-user server;
+  every other route refuses it, and the recording handlers refuse it on
+  their routes. The tenant context is tenant zero, and the chats belong to
+  the store's one member (on PostgreSQL the owner principal
+  `single-user`), whatever owner the SVID names: a single-owner hub has one
+  owner.
+- **Why a scope of its own.** A `session_import` token admits the session
+  import and recording routes; a chat import unlocks the hub's vault. Each
+  credential admits the least it needs, so neither scope admits the other's
+  routes.
+- **The control socket.** `ah chat-history sync` and the creation-time send
+  of `ah ask` run as the user, not inside the enrollment daemon that holds
+  the fleet connection, so they ask the daemon over its owner-only control
+  socket (mode 0600):
+  - a new `ControlRequest` variant, `ChatImportToken`, on the wire
+    `{"verb": "chat-import-token", "name": <optional>}` (an explicit serde
+    rename), where `name` is the enrollment, the default one when absent;
+  - answered by a new `ControlResponse` variant, `ChatImportToken`, on the
+    wire with `kind` `chat-import-token` and the fields `enrollment`,
+    `remote_server`, `token` and `expires_in_secs`, or by `Error` when there
+    is no such enrollment, it is not connected, or the server refused. The
+    daemon asks over the enrollment's live connection, trying a transport
+    failure three times; a refusal is final. The token is never printed
+    (its `Debug` is redacted);
+  - the client asks again when the hub refuses an expired token, once per
+    request.
+- **Which credential the client presents.** As `ah session import --upload`
+  resolves it: the server's configured credential when it has one (the
+  session `ah login` stored for it, else its `[servers.<name>]` API key);
+  otherwise this token, from the enrollment whose `remote_server` is the
+  hub's URL. With no hub named, the hub is the default enrollment's, with
+  its token.
+- **The uploader is recorded.** The route records who uploaded each bundle,
+  so a bad bundle can be traced to its device: for this token, the
+  executor id it carries (the value the gateway took from the SVID); for a
+  configured API key or login session, that credential's own principal.
+  The uploader is in the import's log line and in the `200` body.
+- **Milestone.** HSS6 step 1 built the scope, its minting
+  (`RecordingUploadTokens`) and its acceptance; its tests mint tokens
+  directly. The control message, the gateway's answer and the control-socket
+  request are built before `ah chat-history sync` (HSS6 step 2), and tested
+  over a real hub and an enrolled executor; step 2 also records the
+  uploader and tests it for each kind of credential.
 
 ### Browser-automation chats are indexed when they are created
 
@@ -1173,10 +1293,28 @@ chat service.
 - `chat_import_route_refuses_a_session_capability_token`: a session
   capability token is refused `403` and nothing is written; the API key and
   a token with the `chat_history_import` scope are admitted.
+- `chat_import_route_refuses_a_rest_credential_without_rest_auth` (SQLite
+  only): a hub without REST authentication answers `401` to an `ApiKey`, a
+  `Bearer` and no credential, although it has a vault. These `401`s, the
+  credential refusals of the test above and the request limit's `429`
+  (`chat_import_route_limits_requests_per_credential`) carry their layer's
+  body (above, "Errors"), never the route's `{"error": {"code"}}`.
 - `chat_import_route_is_scoped_to_the_tenant_and_member`: the rows land
   under tenant zero's member on SQLite and under `single-user` on the
   single-owner PostgreSQL hub; a multi-tenant server answers `501` before it
   reads the body.
+- `chat_import_route_refuses_another_media_type`: no `Content-Type`, or any
+  media type but `application/vnd.agent-harbor.ahh`, is `415`
+  `unsupported-media-type` before the body is read, with nothing written;
+  the media type in another case and with a parameter is accepted.
+- `chat_import_route_accepts_a_bundle_over_two_mib`: a valid bundle larger
+  than the HTTP framework's default 2 MiB body limit is imported.
+- `chat_import_route_answers_503_while_the_index_opens` and
+  `chat_import_route_answers_503_without_the_history_key` (SQLite only):
+  `503` `index-opening` while the history index's open is held, then the
+  same bundle imported once it finishes; `503` `history-key-missing` with
+  no history master key. `chat_import_route_keeps_500_for_a_store_failure`:
+  a store that fails is `500` `store-error`, on both backends.
 - `browser_chat_is_searchable_without_sync` (the plan's second clause): an
   `ah ask` through the fake host is found on the hub by `source:browser`
   and a phrase of its answer, with no sync run; a continued ask appends its

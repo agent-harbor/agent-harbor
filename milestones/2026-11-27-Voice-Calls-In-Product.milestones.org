@@ -332,7 +332,7 @@
 
 *** Deliverables
     - [X] The surface declaration (Voice-Channel § Surface capabilities) on the ring stream's subscription and in every response; the hub keeps each surface's latest declaration, field by field (=voice_surfaces.rs=; the subscription names its surface with =?surface==, REST-Service/API.md)
-    - [ ] =PUT /api/v1/voice/surfaces/{surfaceId}= and =GET /api/v1/voice/surfaces=; the WebUI fills in its surface from the browser, and Settings → Calls names and corrects it. Done: the two routes on the hub. Open: the WebUI's side
+    - [X] =PUT /api/v1/voice/surfaces/{surfaceId}= and =GET /api/v1/voice/surfaces=; the WebUI fills in its surface from the browser, and Settings → Calls names and corrects it: each tab declares its surface before following the ring stream (=surface-declaration.ts=, =api-services.ts=), and Settings → Calls keeps "This device's name" per browser (=device-name.ts=, =CallsSettings.tsx=). Open with the operator: the spec's surface is per device and browser, the WebUI's per tab
 
 *** Verification
     - test_name: vcp_m1i_surfaces

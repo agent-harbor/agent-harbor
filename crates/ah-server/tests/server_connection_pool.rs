@@ -110,7 +110,7 @@ enum Protocols {
 }
 
 /// How long the upstream keeps each connection it accepts.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Lifetime {
     /// Until the client closes it or the upstream stops.
     Persistent,
@@ -118,6 +118,13 @@ enum Lifetime {
     /// serve the stream's response head (so the pool counts the server as
     /// online), far shorter than the pool's stability window.
     DropAfter(Duration),
+    /// Kept like [`Self::Persistent`], but once `wedged` is set every request
+    /// that arrives on the FIRST connection the upstream accepted waits
+    /// forever. The connection itself stays healthy: hyper keeps answering
+    /// its HTTP/2 PINGs. Later connections are served normally. This is the
+    /// connection gpu-server-002's daemon held for 40 minutes on 2026-12-08:
+    /// alive, answering nothing.
+    WedgeFirst(Arc<std::sync::atomic::AtomicBool>),
 }
 
 #[derive(Default)]
@@ -227,9 +234,28 @@ impl Upstream {
                     let Ok((stream, _)) = listener.accept().await else {
                         return;
                     };
-                    counters.accepted.fetch_add(1, Ordering::SeqCst);
+                    let nth = counters.accepted.fetch_add(1, Ordering::SeqCst) + 1;
                     counters.open.fetch_add(1, Ordering::SeqCst);
-                    let service = hyper_util::service::TowerToHyperService::new(app.clone());
+                    let app = match &lifetime {
+                        Lifetime::WedgeFirst(wedged) if nth == 1 => {
+                            let wedged = wedged.clone();
+                            app.clone().layer(axum::middleware::from_fn(
+                                move |request: axum::extract::Request,
+                                      next: axum::middleware::Next| {
+                                    let wedged = wedged.clone();
+                                    async move {
+                                        if wedged.load(Ordering::SeqCst) {
+                                            std::future::pending::<()>().await;
+                                        }
+                                        next.run(request).await
+                                    }
+                                },
+                            ))
+                        }
+                        _ => app.clone(),
+                    };
+                    let service = hyper_util::service::TowerToHyperService::new(app);
+                    let lifetime = lifetime.clone();
                     let open = counters.clone();
                     connections.lock().unwrap().spawn(async move {
                         let mut builder = hyper_util::server::conn::auto::Builder::new(
@@ -241,7 +267,7 @@ impl Upstream {
                         let serve =
                             builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
                         match lifetime {
-                            Lifetime::Persistent => {
+                            Lifetime::Persistent | Lifetime::WedgeFirst(_) => {
                                 let _ = serve.await;
                             }
                             // Dropping the connection future closes the
@@ -1065,6 +1091,76 @@ async fn server_connection_pool_closes_the_connection_when_a_server_leaves() {
 // the tests above use.
 
 /// A loopback address with no listener behind it: a connection is refused.
+/// A connection that stays alive but answers nothing (it keeps answering
+/// HTTP/2 PINGs, so no keep-alive closes it) must not hold the server
+/// offline: gpu-server-002's daemon probed the hub over one such connection
+/// for 40 minutes (05:03-05:43Z, 2026-12-09) and came back 6 s after the hub
+/// closed it. Once a probe times out, the pool dials a fresh connection,
+/// which the server serves, and the server is online again within 60 s.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_leaves_a_connection_that_answers_nothing() {
+    let log = TestLog::new("wedged-connection");
+    let wedged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let upstream = Upstream::start_with(
+        "127.0.0.1:0".parse().unwrap(),
+        Protocols::Auto,
+        Lifetime::WedgeFirst(wedged.clone()),
+    )
+    .await;
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(500),
+            ..BackoffPolicy::default()
+        }),
+        Arc::new(CatalogOnlyResolver),
+    );
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), API_KEY)));
+    wait_for(
+        &mut events,
+        Duration::from_secs(30),
+        "online",
+        presence("hub", true),
+    )
+    .await;
+    assert_eq!(upstream.accepted(), 1, "precondition: one connection");
+
+    wedged.store(true, Ordering::SeqCst);
+    log.note("the first connection now answers nothing");
+    wait_for(
+        &mut events,
+        Duration::from_secs(30),
+        "offline",
+        presence("hub", false),
+    )
+    .await;
+    let wedged_at = Instant::now();
+    wait_for(
+        &mut events,
+        Duration::from_secs(60),
+        "online again over a fresh connection",
+        presence("hub", true),
+    )
+    .await;
+    log.note(format!(
+        "online again {:?} after going offline; connections accepted: {}",
+        wedged_at.elapsed(),
+        upstream.accepted()
+    ));
+    assert!(
+        upstream.accepted() >= 2,
+        "the pool came back over a new connection, not the wedged one"
+    );
+    let reply = echo(&pool, 1).await;
+    assert_eq!(
+        reply["echo"]["request"], 1,
+        "requests are answered again: {reply}"
+    );
+    pool.shutdown();
+    upstream.stop().await;
+}
+
 fn refusing_addr() -> SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
     let addr = listener.local_addr().expect("local addr");

@@ -885,6 +885,10 @@ struct ClientCache {
     /// One client per address index and transport version. Every one shares
     /// the first client's renewal hook (see [`Self::client`]).
     clients: Vec<(usize, HttpVersionPreference, RestClient)>,
+    /// After [`Self::redial`], the client the next ones are derived from, so
+    /// they keep its renewal hook and renewed credential though none of its
+    /// connections is reused.
+    credential_source: Option<RestClient>,
 }
 
 impl ClientCache {
@@ -892,6 +896,23 @@ impl ClientCache {
     /// resolve), so the next attempt resolves it again.
     fn reset(&mut self) {
         self.target = None;
+        self.clients.clear();
+        self.credential_source = None;
+    }
+
+    /// Forget every pooled connection but keep the target and the credential,
+    /// so the next attempt dials a fresh connection.
+    ///
+    /// A connection can stay alive and answer nothing: the server keeps
+    /// answering its HTTP/2 PINGs, so no keep-alive closes it, and every
+    /// request multiplexed onto it waits. Reusing it kept gpu-server-002's
+    /// daemon offline for 40 minutes on 2026-12-09, until the hub closed it
+    /// (issue
+    /// `2026-12-09-the-pool-keeps-reusing-a-connection-that-answers-nothing-so-the-server-stays-offline`).
+    fn redial(&mut self) {
+        if let Some((_, _, client)) = self.clients.first() {
+            self.credential_source = Some(client.clone());
+        }
         self.clients.clear();
     }
 
@@ -939,8 +960,13 @@ impl ClientCache {
         // its renewal hook and renewed credential, and only its address changes.
         let unresolved =
             |err: RestClientError| Ending::new(FailureKind::Unresolved, describe_error(&err));
-        let base = match self.clients.first() {
-            Some((_, _, client)) => client.with_base_url(address).map_err(unresolved)?,
+        let source = self
+            .clients
+            .first()
+            .map(|(_, _, client)| client)
+            .or(self.credential_source.as_ref());
+        let base = match source {
+            Some(client) => client.with_base_url(address).map_err(unresolved)?,
             None => {
                 let client =
                     RestClient::from_url(address, target.auth.clone()).map_err(unresolved)?;
@@ -1069,6 +1095,14 @@ async fn run_connection(
         }
         if ending.kind == FailureKind::Rejected || ending.kind == FailureKind::Unresolved {
             state.clients.reset();
+        } else if matches!(
+            ending.kind,
+            FailureKind::ProbeFailed | FailureKind::Unreachable
+        ) {
+            // A probe that got no answer in time, or a request that could not
+            // reach the server: the connection may be alive and answering
+            // nothing, so the next attempt does not reuse it.
+            state.clients.redial();
         }
         if ending.kind.ends_the_connection() {
             // The address that was serving failed: the next connect tries `url` first.

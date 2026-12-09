@@ -3961,8 +3961,10 @@ use session_history::select_ahr_events_path;
 pub(crate) use session_history::{
     count_history_gap_read, count_history_load, last_known_ahr_events_path, load_session_events,
     load_session_events_batch, load_session_events_with_ahr, load_session_history,
-    session_ahr_events_path,
+    load_session_history_reduced, session_ahr_events_path,
 };
+#[cfg(test)]
+pub(crate) use session_history::{merge_reduced_sources_of, reduced_read_held};
 
 pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
@@ -6575,8 +6577,17 @@ pub async fn session_view(
     if detail == SessionDetail::Full {
         internal_session.session.activity.cache_warmth = state
             .cache_warmth
-            .session_warmth(&internal_session.session, || async {
-                load_session_events_with_ahr(&state, &session_id, "session_detail").await.events
+            .session_warmth_reduced(&internal_session.session, || async {
+                // Only the estimate's inputs, read as a stream (HF-warmth-stream).
+                let (inputs, events_read) = load_session_history_reduced(
+                    state.session_store.as_ref(),
+                    state.config.recordings_dir.as_deref(),
+                    &session_id,
+                    "session_detail",
+                    crate::cache_warmth::warmth_input,
+                )
+                .await;
+                crate::cache_warmth::WarmthHistory::from_inputs(inputs, events_read)
             })
             .await;
     }
@@ -11950,6 +11961,7 @@ fn session_prompt_delivery_response(
     SessionPromptResponse {
         session_id,
         accepted,
+        relayed: false,
         operation_id: Some(operation_id),
         delivery_state: Some(state.as_str().to_string()),
         // How far an accepted message got into the agent; nothing for one
@@ -12165,17 +12177,48 @@ async fn relay_direct_session_prompt(
         .operation_id
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
         .clone();
-    let answer = state
-        .daemon_channels
-        .request_prompt(
-            tenant_ctx.org_id().as_str(),
-            origin_device_id,
-            session_id,
-            payload,
-        )
-        .await;
+    // A retry of a prompt the hub answered `202 relayed` for, whose origin
+    // has answered since: answered with that, without asking again.
+    let recorded = state.daemon_channels.recorded_prompt_answer(
+        tenant_ctx.org_id().as_str(),
+        session_id,
+        &operation_id,
+    );
+    let answer = match recorded {
+        Some(answer) => Ok(crate::daemon_channel::PromptRelay::Answered(answer)),
+        None => {
+            state
+                .daemon_channels
+                .request_prompt_relayed(
+                    tenant_ctx.org_id().as_str(),
+                    origin_device_id,
+                    session_id,
+                    payload,
+                )
+                .await
+        }
+    };
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(crate::daemon_channel::PromptRelay::Answered(answer)) => answer,
+        Ok(crate::daemon_channel::PromptRelay::Relayed) => {
+            // Handed to the origin, which has not answered within the short
+            // wait: neither a commit nor a refusal. Its answer arrives on the
+            // session's event stream (`prompt_delivery`) and answers a retry.
+            count_direct_prompt_relay("relayed");
+            // Exactly the approved shape: no `accepted` (nothing is
+            // committed, and a client that predates `relayed` must not read
+            // `accepted: false` as a refusal) and no `promptStatus`.
+            return (
+                axum::http::StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "sessionId": session_id,
+                    "operationId": operation_id,
+                    "relayed": true,
+                    "deliveryState": "relayed",
+                })),
+            )
+                .into_response();
+        }
         Err(error) => {
             count_direct_prompt_relay("error");
             return (
@@ -12276,6 +12319,7 @@ async fn deliver_admitted_prompt(
         return Ok(Json(SessionPromptResponse {
             session_id,
             accepted: false,
+            relayed: false,
             operation_id: None,
             delivery_state: None,
             prompt_status: None,
@@ -12297,6 +12341,7 @@ async fn deliver_admitted_prompt(
             return Ok(Json(SessionPromptResponse {
                 session_id,
                 accepted: false,
+                relayed: false,
                 operation_id: None,
                 delivery_state: None,
                 prompt_status: None,
@@ -12330,6 +12375,10 @@ async fn deliver_admitted_prompt(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?;
 
+    let prompt_status = match operation.as_ref() {
+        Some(operation) => Some(reported_prompt_status(state, operation).await),
+        None => None,
+    };
     match (delivery, operation) {
         (Ok(_), Some(operation)) => Ok(Json(session_prompt_delivery_response(
             session_id,
@@ -12337,7 +12386,7 @@ async fn deliver_admitted_prompt(
             operation.state,
             None,
             operation.last_error.clone(),
-            Some(operation.prompt_status()),
+            prompt_status,
         ))),
         (Err(error), Some(operation))
             if prompt_delivery_error_has_reportable_operation(&error, operation.state) =>
@@ -12352,7 +12401,7 @@ async fn deliver_admitted_prompt(
                 operation.state,
                 unavailable,
                 operation.last_error.clone().or_else(|| Some(error.to_string())),
-                Some(operation.prompt_status()),
+                prompt_status,
             )))
         }
         (Err(error), Some(_)) => Err(error),
@@ -12366,8 +12415,9 @@ async fn deliver_admitted_prompt(
 /// Read one durable delivery operation addressed to a session.
 ///
 /// The retrieval half of the agent notification channel's `manager.corrected`
-/// pointer (`specs/Agent-Notification-Channel.md` § "3. Messages addressed to
-/// this agent"): the event names the delivery operation's id, never its text,
+/// and `session.messaged` pointers (`specs/Agent-Notification-Channel.md`
+/// § "3. Messages addressed to this agent"): the event names the delivery
+/// operation's id, never its text,
 /// and this returns the text together with who sent it, so the agent reads
 /// the correction deliberately and attributes it correctly. Scoped to the
 /// caller's tenant and to the named session: an id that belongs to another
@@ -12377,7 +12427,8 @@ async fn deliver_admitted_prompt(
     path = "/api/v1/sessions/{session_id}/delivery-operations/{operation_id}",
     params(
         ("session_id" = String, Path, description = "Session the delivery was addressed to"),
-        ("operation_id" = String, Path, description = "Stable delivery operation identifier")
+        ("operation_id" = String, Path, description = "Stable delivery operation identifier"),
+        ah_rest_api_contract::SessionDeliveryReadQuery
     ),
     responses(
         (status = 200, description = "The delivery operation", body = SessionDeliveryOperationResponse),
@@ -12396,6 +12447,7 @@ pub async fn get_session_delivery(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path((session_id, operation_id)): Path<(String, String)>,
+    Query(read): Query<ah_rest_api_contract::SessionDeliveryReadQuery>,
 ) -> ServerResult<Json<SessionDeliveryOperationResponse>> {
     validate_delivery_operation_id(&operation_id)?;
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
@@ -12412,6 +12464,28 @@ pub async fn get_session_delivery(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::NotFound("session delivery operation not found".to_string()))?;
+    // The addressed session reading a message its notification channel
+    // carried: the agent retrieved it, so it is processed (ANC-AREQ7). Only
+    // the addressed session's own read counts; anyone else reads without a
+    // trace.
+    let operation = if read.retrieved_by.as_deref() == Some(session_id.as_str()) {
+        let recorded = store
+            .mark_retrieved(&session_id, &operation_id)
+            .await
+            .map_err(|error| ServerError::Internal(error.to_string()))?;
+        if recorded {
+            store
+                .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
+                .await
+                .map_err(|error| ServerError::Internal(error.to_string()))?
+                .unwrap_or(operation)
+        } else {
+            operation
+        }
+    } else {
+        operation
+    };
+    let prompt_status = reported_prompt_status(&state, &operation).await;
     Ok(Json(SessionDeliveryOperationResponse {
         session_id: operation.session_id.clone(),
         operation_id: operation.operation_id.clone(),
@@ -12419,7 +12493,28 @@ pub async fn get_session_delivery(
         source_kind: operation.source_kind.clone(),
         sender: crate::inbound_messages::delivery_sender(&operation).as_str().to_string(),
         message: operation.message,
+        prompt_status: Some(prompt_status.as_str().to_string()),
     }))
+}
+
+/// How far `operation`'s message got into the agent, as the API reports it
+/// (`promptStatus`). The durable row decides, except for a message delivered
+/// on the session's notification channel: that is `delivered` once a reader
+/// that writes into the agent passed its `session.messaged` pointer, which
+/// only the notification store knows (ANC-AREQ7).
+pub(crate) async fn reported_prompt_status(
+    state: &AppState,
+    operation: &ah_local_db::SessionDeliveryOperation,
+) -> ah_local_db::PromptStatus {
+    let status = operation.prompt_status();
+    if status == ah_local_db::PromptStatus::Accepted
+        && operation.state == ah_local_db::SessionDeliveryState::Delivered
+        && operation.delivery_evidence.as_deref() == Some(ah_local_db::DELIVERY_EVIDENCE_CHANNEL)
+        && state.session_store.session_message_reached_agent(operation).await == Some(true)
+    {
+        return ah_local_db::PromptStatus::Delivered;
+    }
+    status
 }
 
 /// Reconcile an ambiguous durable prompt operation from external evidence.
@@ -15009,6 +15104,7 @@ pub(crate) async fn build_session_event_sse(
     // serve this follower.
     if let Some(topic) = state.session_store.follower_topic(session_id).await {
         let warmth = super::topic_event_stream::topic_warmth(&topic);
+        let deliveries = prompt_delivery_sse_stream(state, session_id);
         let state = state.clone();
         let session_id = session_id.to_string();
         let timeline: LazyTimeline = Box::pin(async move {
@@ -15043,7 +15139,10 @@ pub(crate) async fn build_session_event_sse(
         });
         return Ok(sse_with_keep_alive(merge_lazy_timeline(
             timeline,
-            Box::pin(stream::select(warmth, usage)),
+            Box::pin(stream::select(
+                Box::pin(stream::select(warmth, deliveries)) as SessionSseStream,
+                usage,
+            )),
         )));
     }
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
@@ -15056,7 +15155,10 @@ pub(crate) async fn build_session_event_sse(
     // SSE event type (module `crate::cache_warmth`).
     let side: SessionSseStream = if live_receiver.is_some() {
         Box::pin(stream::select(
-            cache_warmth_sse_stream(state, session_id),
+            Box::pin(stream::select(
+                cache_warmth_sse_stream(state, session_id),
+                prompt_delivery_sse_stream(state, session_id),
+            )) as SessionSseStream,
             usage,
         ))
     } else {
@@ -15309,6 +15411,34 @@ fn cache_warmth_sse_stream(state: &AppState, session_id: &str) -> SessionSseStre
             },
             // Another session's, or a lagged receiver's gap: the next read
             // of the session has the estimate.
+            Ok(_) | Err(_) => None,
+        };
+        async move { frame }
+    }))
+}
+
+/// The session's relayed prompts' outcomes, as their own SSE event type
+/// ([`ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT`]): what a direct
+/// session's machine answered for a prompt this server answered `202
+/// relayed` for. Like `cache_warmth` they carry no id and are never
+/// replayed: a client that missed one retries the prompt under the same
+/// operation id and is answered with the recorded answer.
+pub(crate) fn prompt_delivery_sse_stream(state: &AppState, session_id: &str) -> SessionSseStream {
+    let session_id = session_id.to_string();
+    let deliveries = BroadcastStream::new(state.daemon_channels.subscribe_prompt_deliveries());
+    Box::pin(deliveries.filter_map(move |published| {
+        let frame = match published {
+            Ok(published) if published.delivery.session_id == session_id => {
+                match serde_json::to_string(&published.delivery) {
+                    Ok(payload) => Some(Ok(Event::default()
+                        .event(ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT)
+                        .data(payload))),
+                    Err(error) => {
+                        tracing::warn!(%error, "SSE: could not encode a prompt_delivery");
+                        None
+                    }
+                }
+            }
             Ok(_) | Err(_) => None,
         };
         async move { frame }

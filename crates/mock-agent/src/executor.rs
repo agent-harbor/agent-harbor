@@ -1596,6 +1596,9 @@ fn push_actions_for_event(
                     // cost. It has no ACP surface: the agent reports usage from
                     // what the provider told it, and this mock is the agent.
                     ResponseElement::Usage { .. } => {}
+                    // When the mocked PROVIDER delivers its response: nothing
+                    // an agent that plays the timeline itself has to do.
+                    ResponseElement::Hold { .. } => {}
                 }
             }
         }
@@ -3372,6 +3375,8 @@ mod tests {
                 status: None,
                 tool_execution: None,
                 meta: None,
+                verbatim: false,
+                capture: None,
             },
         }];
         let live = vec![tool_call, assistant];
@@ -3416,6 +3421,8 @@ mod tests {
                     status: Some("ok".to_string()),
                     tool_execution: None,
                     meta: None,
+                    verbatim: false,
+                    capture: None,
                 },
             },
             meta: None,

@@ -139,9 +139,22 @@ impl BundleEntry {
         }
     }
 
-    /// Check that the entry is a session export selects (a human chat
-    /// session) with usable routing fields. Import refuses anything else, so
-    /// a bundle can never write an `ah ask` consultation or a coding session.
+    /// Check that the entry is a chat session a bundle may carry, with usable
+    /// routing fields (`specs/Encrypted-Chat-History-Database.md` § "Moving
+    /// history between devices", import step 6):
+    ///
+    /// - a human chat session, the sessions export selects;
+    /// - or a chat Agent Harbor's browser automation created (origin
+    ///   `agent_ask`, HSS6), when it carries a provider conversation id and no
+    ///   `ahrPath`: the path of a recording on the device that made it means
+    ///   nothing elsewhere. Export never selects one; the hub sync and the
+    ///   creation-time send write them
+    ///   (`specs/Hub-Synced-Session-Search.md` § "Browser-automation chats are
+    ///   indexed when they are created").
+    ///
+    /// Import refuses anything else, so a bundle can never write an `ah ask`
+    /// consultation without a provider conversation (nor one tied to a local
+    /// recording) or a coding session.
     fn validate(&self) -> Result<(), String> {
         for (name, value) in [
             ("sessionId", &self.session_id),
@@ -155,8 +168,22 @@ impl BundleEntry {
         if matches!(self.provider_conversation_id.as_deref(), Some(id) if id.trim().is_empty()) {
             return Err("providerConversationId is empty".to_string());
         }
-        if !matches!(self.origin, ChatOrigin::Human { .. }) {
-            return Err("only human chat sessions travel in a bundle".to_string());
+        match &self.origin {
+            ChatOrigin::Human { .. } => {}
+            ChatOrigin::AgentAsk { ahr_path, .. } => {
+                if self.provider_conversation_id.is_none() {
+                    return Err(
+                        "an agent_ask chat travels in a bundle only with its provider \
+                         conversation id"
+                            .to_string(),
+                    );
+                }
+                if ahr_path.is_some() {
+                    return Err(
+                        "an agent_ask chat travels in a bundle without an ahrPath".to_string()
+                    );
+                }
+            }
         }
         if self.provider == "coding"
             || self.payload.extra_metadata.contains_key("task_id")
@@ -682,8 +709,10 @@ impl<'a> ParsedBundle<'a> {
     /// header names this vault's Ed25519 key as signer; the signature over
     /// every preceding byte verifies under it; `unwrap` (this vault's identity
     /// X25519 private key) recovers the data key; and every entry opens under
-    /// its AAD, parses, is a human chat session and is not a duplicate. The
-    /// first failure is returned.
+    /// its AAD, parses, is a chat session a bundle may carry (a human chat,
+    /// or a browser-automation chat with its provider conversation id; see
+    /// `BundleEntry::validate`) and is not a duplicate. The first failure is
+    /// returned.
     pub fn verify(
         self,
         trust: &BundleTrust,
@@ -884,6 +913,50 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
+    /// The report in the JSON form `ah chat-history import --json` prints,
+    /// without its `file` (`specs/CLI/chat-history.md` § "ah chat-history
+    /// import", OUTPUT): the body of a `200` from the hub's
+    /// `POST /api/v1/chat-history/import`
+    /// (`specs/Hub-Synced-Session-Search.md` § "The ingestion route"), and
+    /// what the command adds `file` to. `header` is the imported bundle's.
+    pub fn to_json(&self, header: &BundleHeader) -> serde_json::Value {
+        let skipped = self.unchanged + self.older + self.kept_captured + self.account_conflict;
+        let sessions: Vec<serde_json::Value> = self
+            .sessions
+            .iter()
+            .map(|s| match s.action {
+                ImportAction::Inserted => {
+                    serde_json::json!({ "sessionId": s.session_id, "action": "inserted" })
+                }
+                ImportAction::Updated => {
+                    serde_json::json!({ "sessionId": s.session_id, "action": "updated" })
+                }
+                ImportAction::Skipped(reason) => serde_json::json!({
+                    "sessionId": s.session_id,
+                    "action": "skipped",
+                    "reason": reason.as_str(),
+                }),
+            })
+            .collect();
+        serde_json::json!({
+            "dryRun": self.dry_run,
+            "sourceDevice": header.source_device,
+            "recipientDevice": header.recipient_device,
+            "createdAt": format_created_at(header.created_at_ms),
+            "sessionCount": header.session_count,
+            "inserted": self.inserted,
+            "updated": self.updated,
+            "skipped": {
+                "total": skipped,
+                "unchanged": self.unchanged,
+                "older": self.older,
+                "keptCaptured": self.kept_captured,
+                "accountConflict": self.account_conflict,
+            },
+            "sessions": sessions,
+        })
+    }
+
     fn record(&mut self, session_id: String, action: ImportAction) {
         match action {
             ImportAction::Inserted => self.inserted += 1,
@@ -895,6 +968,15 @@ impl ImportReport {
         }
         self.sessions.push(ImportedSession { session_id, action });
     }
+}
+
+/// A bundle's creation time (Unix milliseconds) as the import report prints
+/// it: RFC 3339 in UTC with milliseconds, or the number itself when it is out
+/// of range.
+pub fn format_created_at(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| ms.to_string())
 }
 
 /// Whether time `a` is after time `b` (both RFC 3339). An unparsable stored
@@ -1716,6 +1798,106 @@ mod tests {
         let identity = Identity::new();
         let mut builder = BundleBuilder::new(&identity.header(1)).unwrap();
         assert_eq!(builder.push(&ask).unwrap_err().code(), "bad-entry");
+
+        // An `agent_ask` entry without a provider conversation id is refused
+        // too, with or without a recording path (import step 6, HSS6).
+        for ahr_path in [None, Some("/tmp/x.ahr".to_string())] {
+            let mut ask = entry("conv-1", "2026-10-02T00:00:00.000Z", "one", true);
+            ask.provider_conversation_id = None;
+            ask.origin = ChatOrigin::AgentAsk {
+                in_agent_shell: false,
+                incognito: false,
+                ahr_session_id: Some("ses-1".to_string()),
+                ahr_path,
+            };
+            let mut builder = BundleBuilder::new(&identity.header(1)).unwrap();
+            let err = builder.push(&ask).unwrap_err();
+            assert_eq!(err.code(), "bad-entry");
+            assert!(
+                err.to_string().contains("provider conversation id"),
+                "{err}"
+            );
+        }
+    }
+
+    /// HSS6 (`specs/Encrypted-Chat-History-Database.md` § "Moving history
+    /// between devices", import step 6): a chat Agent Harbor's browser
+    /// automation created (origin `agent_ask`, a provider conversation id,
+    /// `ahrSessionId` and no `ahrPath`) travels in a bundle, verifies, and is
+    /// imported by the same rules as a human chat; a second import of the
+    /// same bundle leaves it `unchanged`. Export still selects human chats
+    /// only (`export_selects_human_chat_sessions_and_round_trips`).
+    #[tokio::test]
+    async fn bundle_carries_browser_automation_chats() {
+        let identity = Identity::new();
+        let mut ask = entry("conv-ask", "2026-10-02T00:00:00.000Z", "quokka", false);
+        ask.origin = ChatOrigin::AgentAsk {
+            in_agent_shell: true,
+            incognito: false,
+            ahr_session_id: Some("ses-1".to_string()),
+            ahr_path: None,
+        };
+        let human = entry("conv-human", "2026-10-02T00:00:00.000Z", "wombat", true);
+        let bytes = build(&identity, &[ask.clone(), human.clone()]);
+        assert_eq!(open(&identity, &bytes).unwrap(), vec![ask.clone(), human]);
+
+        let target = store(13).await;
+        let verified = ParsedBundle::parse(&bytes)
+            .unwrap()
+            .verify(&identity.trust(), identity.unwrap())
+            .unwrap();
+        let first = target.import_bundle(&verified, false).await.unwrap();
+        assert_eq!((first.inserted, first.updated), (2, 0), "{first:?}");
+        let stored = target.bundle_entry(&ask.session_id).await.unwrap().expect("stored");
+        assert_eq!(stored.origin, ask.origin, "the origin is kept");
+        let again = target.import_bundle(&verified, false).await.unwrap();
+        assert_eq!(
+            (again.inserted, again.updated, again.unchanged),
+            (0, 0, 2),
+            "{again:?}"
+        );
+    }
+
+    /// The report's JSON is the form `ah chat-history import --json` prints
+    /// without its `file`, which the hub's ingestion route answers.
+    #[test]
+    fn import_report_json_has_the_commands_fields() {
+        let identity = Identity::new();
+        let mut report = ImportReport {
+            dry_run: true,
+            ..ImportReport::default()
+        };
+        report.record("a".to_string(), ImportAction::Inserted);
+        report.record("b".to_string(), ImportAction::Updated);
+        report.record(
+            "c".to_string(),
+            ImportAction::Skipped(SkipReason::KeptCaptured),
+        );
+        let json = report.to_json(&identity.header(3));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "dryRun": true,
+                "sourceDevice": "device-a-0001",
+                "recipientDevice": "device-b",
+                "createdAt": "2026-09-21T14:13:20.000Z",
+                "sessionCount": 3,
+                "inserted": 1,
+                "updated": 1,
+                "skipped": {
+                    "total": 1,
+                    "unchanged": 0,
+                    "older": 0,
+                    "keptCaptured": 1,
+                    "accountConflict": 0,
+                },
+                "sessions": [
+                    {"sessionId": "a", "action": "inserted"},
+                    {"sessionId": "b", "action": "updated"},
+                    {"sessionId": "c", "action": "skipped", "reason": "kept-captured"},
+                ],
+            })
+        );
     }
 
     #[tokio::test]

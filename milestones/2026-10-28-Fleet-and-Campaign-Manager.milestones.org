@@ -2682,6 +2682,18 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       file: crates/ah-cli/src/manager_seeded_launch_tests.rs
       description: ah manager tui takes --account or --accounts-strategy, not both.
       status: passing
+    - test_name: an_account_not_in_good_standing_is_never_chosen_implicitly
+      file: crates/ah-cli/src/agent/account_resolution.rs
+      description: An account whose standing is not active (MAS-AREQ8) is never chosen implicitly; the account in good standing is (step-0 smoke 7).
+      status: passing
+    - test_name: the_seeded_launch_never_chooses_a_disabled_account
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: The seeded launch's up-front choice skips a disabled Claude account and pins none when it is the only one (step-0 smoke 7).
+      status: passing
+    - test_name: a_dense_file_near_the_read_cap_is_split_conservatively
+      file: crates/ah-cli/src/manager_seed_assembly_tests.rs
+      description: A dense file near Claude Code's Read cap is read in ranges each under 20,000 tokens by a bytes/2 + 1-per-line estimate (step-0 smoke 7).
+      status: passing
 
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
    :PROPERTIES:
