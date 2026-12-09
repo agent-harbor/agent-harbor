@@ -1,5 +1,7 @@
 # State Persistence
 
+<!-- cspell:words DBSTATUS DIRECTONLY -->
+
 This document specifies how Agent Harbor (AH) persists CLI/TUI state locally and how it aligns with a remote server. It defines selection rules, storage locations, and the **base local SQL schema** used by the local state database and mirrored (logically) by a single-node server. It is **not** the whole-system schema authority: the durable-HA tables (instance leases, shards/gateways, operations/commands, retirements, inventory leases, routing, policy-decision log, salvage-window extensions, event spool) are owned by [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) and related specs. The [schema-ownership index](#schema-ownership-index) below names each table's owner.
 
 ## Overview
@@ -404,6 +406,14 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
   - `TaskStore::update`.
 
   On PostgreSQL the same statement is the row or advisory lock that serializes the operation under READ COMMITTED. A test for each such path holds the SQLite writer lock on a file-backed WAL database and requires the operation to wait and succeed. Example: `team_mutations_write_first_and_wait_for_a_concurrent_sqlite_writer`.
+
+- **Every connection's page cache is sized by its pool.** On a SQLCipher file a page-cache miss reads the page and decrypts it (an HMAC-SHA512 and an AES pass per page). SQLite's default cache of about 2 MiB per connection holds little of a multi-gigabyte file's b-tree, so its interior pages are evicted and decrypted again on every miss. Every SQLite connection the hub opens sets `PRAGMA cache_size = -<KiB>` right after its key, from its pool's configured size. The connections are those of the pools `main`, `read`, `side`, `notification` and its poll pool `notification_poll`, and `history`, plus the `backup` connection. The sizes are per pool, from the hub option `sqlitePageCache` (per pool, in MiB). Unset, a pool keeps SQLite's default of about 2 MiB. The hub refuses to start when the sum over the pools of `max_connections` × cache exceeds the option's `budgetMiB` (default 1024, ceiling 2048). Pools keep their caches warm: a pool with a cache configured has no idle timeout and a connection lifetime of hours, and the `history` pool keeps at least one connection.
+- **The page cache is observed per pool.** Every SQLite connection of the process can call `ah_db_status`. It is an SQL function registered once per process with `sqlite3_auto_extension`, before the first pool opens. It is `SQLITE_DIRECTONLY` (no schema, trigger or view can call it) and not deterministic. A pool's connection names its pool to the function when it connects. When a connection is released to its pool, the pool runs `SELECT ah_db_status()`, at most once a second per connection. The call reads the connection's `SQLITE_DBSTATUS_CACHE_HIT`, `SQLITE_DBSTATUS_CACHE_MISS` and `SQLITE_DBSTATUS_CACHE_USED` and adds their change since its last read to its pool's totals. The read never fails a release; a failed read is counted. The hub exports, per pool:
+  - `ah_hub_db_page_cache_hits_total{pool}` and `ah_hub_db_page_cache_misses_total{pool}` (counters), and `ah_hub_db_page_cache_used_bytes{pool}` (gauge), each summed over the pool's connections;
+  - `ah_hub_db_page_cache_budget_bytes{pool}` (gauge): the configured cache × `max_connections`;
+  - `ah_hub_db_connections_closed_total{pool,reason}` (counter), since a closed connection's cache is lost. `lifetime` is a connection older than the pool's maximum lifetime. `idle` is one unused for the pool's idle timeout. `error` is any other close, such as a connection that failed;
+  - `ah_hub_db_status_errors_total{pool}` (counter): failed status reads and failed pool namings.
+- **Slow acquires are labelled by their own pool.** `sqlx` names no pool in its acquisition event, so `ah_hub_db_pool_acquire_duration_seconds{pool}` tells the pools apart by their slow-acquire thresholds, one per pool. `read` uses 1 s and `main` 2 s. `side`, `notification`, `notification_poll` and `history` use 2 s plus 1, 2, 3 and 4 ms. A slow `history` acquisition is therefore labelled `history`, not `main`.
 
 ### Security and Privacy
 
