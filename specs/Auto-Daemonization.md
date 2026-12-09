@@ -3150,6 +3150,52 @@ under load. The tables read as follows:
   - The daemon on such a hub answers a version-skew decline as a failure, so
     no writer is told to write the file itself.
 
+- **On such a hub, the session registry's other readers and writers go
+  through the daemon too** (amended 2026-12-09 for FHA-M4, row 2 of the
+  `daemon.sqlite` table that hub-ha routed to the operator; it lands with the
+  item above). They are the processes on the hub's host, other than the daemon
+  and its REST server, that read or write the session tables:
+  - a launch's account affinity, which reads the session's row, the live
+    per-account session counts and the limit snapshots, re-binds a resumed
+    session's account and records the binding;
+  - the recorder's account handoff;
+  - cost lineage;
+  - sub-session reporting;
+  - the reads by session id of the connector launch, `detach`, the workspace
+    commands, the sudo broker and the session forker;
+  - the starting-point garbage collector's check of whether a session still
+    uses a starting point;
+  - the session-table reads of the command-line listings.
+
+  Each asks the daemon for a named registry operation on the session-write
+  request, which the daemon performs on its own store: the hub's database on
+  such a hub, the file on a SQLite host.
+  - They take this route wherever the queue-location marker does not cleanly
+    say the file holds the state, or the environment selects a PostgreSQL hub.
+    On such a hub they never open the file. A SQLite host is unchanged: there
+    they still read the file. So is a sandboxed process.
+  - With no daemon answering, a read fails at once. Its caller then takes the
+    path it already has for a launch outside any registry.
+  - Only the records that read nothing queue behind the session's
+    registration, in the handle's ordered queue above. These are the
+    binding of a session's first launch, its workspace facts, its account
+    notices and a remote launch's record. They queue with the same
+    deadlines, and are dropped with a warning when the deadline passes.
+  - Two writes fail at once rather than queue. Re-binding a resumed session's
+    account moves it from dormant to resuming, a decision on the session's
+    state: replayed later, it could re-bind a session another launch has
+    resumed meanwhile. Completing resuming to live follows only a re-bind the
+    daemon performed, so with no daemon it has nothing to complete.
+  - The starting-point check fails closed. A check that cannot be made,
+    because the daemon does not answer or refuses, counts the starting point
+    as in use, so the collector deletes nothing. Its claims stay in the file:
+    the starting points are this host's own.
+  - These operations give a caller nothing it could not already read or
+    write. They are served on the same-user control socket, behind the
+    session-write request's own gate, and a lookup by session id or by a list
+    of ids never crosses the caller's organization where the store is scoped
+    by organization.
+
 The milestones' own readings are in their entries in the plan: RA-M2 and
 RA-M8 for launches, RA-M6 (a liveness check, 29.5 ms to 16 µs on a host with
 1 442 processes) and RA-M10 (about 240 TLS handshakes an hour per remote-mode
