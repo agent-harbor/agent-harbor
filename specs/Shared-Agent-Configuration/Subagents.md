@@ -108,8 +108,8 @@ configured server neither grants nor removes its tools. A server's tools
 reach a subagent through `tools` (`mcp:<server>`).
 
 `model` names a tier or a model: `inherit` (or absent) writes no model, a
-tier resolves through `agent-config.model-tiers.<tier>.<agent>` (any
-`--agent` spelling of the agent) and otherwise through ah-lib's world data,
+tier resolves through `agent-config.model-tiers.<tier>.<agent>` (the
+agent's [configuration name](Agent-Specific.md#agent-names) or an alias) and otherwise through ah-lib's world data,
 limited to the models the agent version can select
 ([Session-Settings.md](Session-Settings.md#model-and-reasoning-effort)),
 and a tier with no model for the agent is a `partial` loss (the subagent runs

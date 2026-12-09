@@ -1049,16 +1049,16 @@
         },
         "agents": {
           "additionalProperties": false,
-          "description": "Per-agent settings, keyed by the `--agent` spelling (`specs/Shared-Agent-Configuration/Agent-Specific.md` § The agent table): the per-agent forms of the shared keys, the per-agent-only keys, the agent's own keys, and the native pass-through.",
+          "description": "Per-agent settings, keyed by the agent's configuration name (`specs/Shared-Agent-Configuration/Agent-Specific.md` § Agent names): the per-agent forms of the shared keys, the per-agent-only keys, the agent's own keys, and the native pass-through.",
           "properties": {
             "agy": {
               "$ref": "#/definitions/AgentForms",
-              "description": "Antigravity CLI.",
+              "description": "Antigravity CLI, spelled with its binary's name (alias of `antigravity-cli`).",
               "properties": {
                 "approval-mode": {
                   "anyOf": [
                     {
-                      "description": "`agents.agy.approval-mode`: Antigravity's own modes.",
+                      "description": "`agents.antigravity-cli.approval-mode`: Antigravity's own modes.",
                       "oneOf": [
                         {
                           "description": "Proceed while sandboxed.",
@@ -1085,7 +1085,7 @@
                 "artifact-review": {
                   "anyOf": [
                     {
-                      "description": "`agents.agy.artifact-review`.",
+                      "description": "`agents.antigravity-cli.artifact-review`.",
                       "oneOf": [
                         {
                           "description": "Wait for review.",
@@ -1205,7 +1205,178 @@
             },
             "antigravity": {
               "$ref": "#/definitions/AgentForms",
-              "description": "The Antigravity GUI launcher.",
+              "description": "The Antigravity GUI application.",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "antigravity-app": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Antigravity GUI application (alias of `antigravity`).",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "antigravity-cli": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Antigravity CLI.",
+              "properties": {
+                "approval-mode": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.antigravity-cli.approval-mode`: Antigravity's own modes.",
+                      "oneOf": [
+                        {
+                          "description": "Proceed while sandboxed.",
+                          "enum": [
+                            "proceed-in-sandbox"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Ask for everything.",
+                          "enum": [
+                            "strict"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Antigravity's own approval modes (`toolPermission`); a neutral mode is `permissions.approval-mode`. Security-critical."
+                },
+                "artifact-review": {
+                  "anyOf": [
+                    {
+                      "description": "`agents.antigravity-cli.artifact-review`.",
+                      "oneOf": [
+                        {
+                          "description": "Wait for review.",
+                          "enum": [
+                            "asks-for-review"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "The agent decides.",
+                          "enum": [
+                            "agent-decides"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "description": "Never wait.",
+                          "enum": [
+                            "always-proceed"
+                          ],
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Whether plans and artifacts wait for review (`artifactReviewPolicy`). Security-critical."
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "keybindings": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "`keybindings.json`.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "non-workspace-access": {
+                  "description": "Tools may touch any path outside the workspace (`allowNonWorkspaceAccess`). Security-critical.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "antigravity-gui": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Antigravity GUI application (alias of `antigravity`).",
               "properties": {
                 "native-files": {
                   "additionalProperties": false,
@@ -1833,6 +2004,156 @@
               ],
               "unevaluatedProperties": false
             },
+            "cursor": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Cursor GUI application.",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "cursor-agent": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "Cursor CLI, spelled with its binary's name (alias of `cursor-cli`).",
+              "properties": {
+                "http1": {
+                  "description": "HTTP/1.1 for the agent stream (`network.useHttp1ForAgent`).",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "properties": {
+                    "sandbox": {
+                      "additionalProperties": {
+                        "anyOf": [
+                          {
+                            "description": "A boolean.",
+                            "type": "boolean"
+                          },
+                          {
+                            "description": "An integer.",
+                            "format": "int64",
+                            "type": "integer"
+                          },
+                          {
+                            "description": "A float.",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          {
+                            "description": "A string.",
+                            "type": "string"
+                          },
+                          {
+                            "description": "An array, a leaf replaced whole across layers.",
+                            "items": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "type": "array"
+                          },
+                          {
+                            "additionalProperties": {
+                              "$ref": "#/definitions/NativeValue"
+                            },
+                            "description": "A table: one more level of the native path.",
+                            "type": "object"
+                          }
+                        ],
+                        "description": "One value of the native pass-through (`agents.<agent>.native`, `Agent-Specific.md` § The native pass-through): any TOML value but a date or a time, which have no JSON or YAML form (`super::validate` refuses them). A table is a level of the native path, not a leaf."
+                      },
+                      "description": "The agent's sandbox settings file.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "worktree-setup": {
+                  "additionalProperties": false,
+                  "description": "Commands run when Cursor makes a worktree (`.cursor/worktrees.json`). Security-critical.",
+                  "properties": {
+                    "all": {
+                      "description": "On every platform.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "unix": {
+                      "description": "On Unix.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    },
+                    "windows": {
+                      "description": "On Windows.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": [
+                        "array",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
+            "cursor-app": {
+              "$ref": "#/definitions/AgentForms",
+              "description": "The Cursor GUI application (alias of `cursor`).",
+              "properties": {
+                "native-files": {
+                  "additionalProperties": false,
+                  "description": "The native pass-through of the agent's other settings files, by file id.",
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ],
+              "unevaluatedProperties": false
+            },
             "cursor-cli": {
               "$ref": "#/definitions/AgentForms",
               "description": "Cursor CLI.",
@@ -1947,7 +2268,7 @@
             },
             "cursor-gui": {
               "$ref": "#/definitions/AgentForms",
-              "description": "The Cursor GUI launcher.",
+              "description": "The Cursor GUI application (alias of `cursor`).",
               "properties": {
                 "native-files": {
                   "additionalProperties": false,
@@ -2245,7 +2566,7 @@
             },
             "mcode": {
               "$ref": "#/definitions/AgentForms",
-              "description": "MiniMax Code, spelled with its alias.",
+              "description": "MiniMax Code, spelled with its binary's name (alias of `minimax-code`).",
               "properties": {
                 "approval-mode": {
                   "anyOf": [
@@ -2930,7 +3251,7 @@
             "description": "`agent-config.commands.<name>`: a user-defined slash command.\n\nA table that sets only `enabled` toggles the definition a lower layer made; any other table is a complete definition that replaces a lower layer's.",
             "properties": {
               "agents": {
-                "description": "Deliver only to these agents (`--agent` spellings). Absent: every agent.",
+                "description": "Deliver only to these agents (configuration names: `cursor` is the Cursor GUI, `cursor-cli` the CLI). Absent: every agent.",
                 "items": {
                   "type": "string"
                 },

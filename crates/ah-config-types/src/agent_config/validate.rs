@@ -292,13 +292,19 @@ pub fn validate_env_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// An agent, as the `--agent` option spells it (`claude`, `codex`,
-/// `cursor-cli`, …): anything `AgentSoftware::from_str_flexible` accepts.
+/// An agent, as Shared Agent Configuration names it (`claude`, `cursor`,
+/// `cursor-cli`, `agy`, …; `Agent-Specific.md` § Agent names): a name or an
+/// alias of [`super::agents::CONFIG_AGENT_NAMES`], exactly. The `ah <agent>`
+/// launcher spellings are not read here: `cursor` is the Cursor GUI in
+/// configuration and the Cursor CLI on the command line.
 pub fn validate_agent_name(name: &str) -> Result<(), String> {
-    if ah_domain_types::AgentSoftware::from_str_flexible(name).is_some() {
+    if super::agents::config_agent(name).is_some() {
         Ok(())
     } else {
-        Err(format!("`{name}` is not an agent Agent Harbor launches"))
+        Err(format!(
+            "`{name}` is not an agent name of Shared Agent Configuration (one of {})",
+            super::agents::accepted_spellings()
+        ))
     }
 }
 
@@ -541,27 +547,21 @@ pub fn layer_faults(layer: &serde_json::Value) -> Vec<(String, String)> {
 /// agent (a reserved one named so), and a key of one agent set under
 /// another (`agents.claude.model-verbosity`: "an error naming both").
 fn raw_agents_faults(section: &serde_json::Value) -> Vec<(String, String)> {
-    use super::agents::{AGENT_SPELLINGS, RESERVED_AGENTS, owner_of, specific_key};
+    use super::agents::{
+        RESERVED_AGENTS, accepted_spellings, canonical_agent, owner_of, specific_key,
+    };
     let mut faults = Faults::default();
     let Some(agents) = section.get("agents").and_then(serde_json::Value::as_object) else {
         return Vec::new();
     };
     for (name, table) in agents {
-        let canonical = AGENT_SPELLINGS
-            .iter()
-            .find(|(canonical, alias)| canonical == name || *alias == Some(name.as_str()))
-            .map(|(canonical, _)| *canonical);
-        let Some(agent) = canonical else {
+        let Some(agent) = canonical_agent(name) else {
             let problem = if RESERVED_AGENTS.contains(&name.as_str()) {
                 format!("`{name}` is reserved for a launcher to come; no launcher exists yet")
             } else {
                 format!(
-                    "`{name}` is not an agent's `--agent` spelling (one of {})",
-                    AGENT_SPELLINGS
-                        .iter()
-                        .map(|(agent, _)| format!("`{agent}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "`{name}` is not an agent name of Shared Agent Configuration (one of {})",
+                    accepted_spellings()
                 )
             };
             faults.push(format!("agents.{name}"), problem);
@@ -608,19 +608,25 @@ fn unknown_common_key(key: &str) -> bool {
 /// twice, the per-agent forms (checked as the shared keys are), the
 /// per-agent-only keys, the agent's own keys and the native pass-through.
 fn agents_faults(faults: &mut Faults, table: &super::schema::AgentsTable) {
-    use super::agents::{AGENT_SPELLINGS, DEPRECATED_ALIASES, agent_views};
+    use super::agents::{CONFIG_AGENT_NAMES, DEPRECATED_ALIASES, agent_views};
     let views = agent_views(table);
-    for (agent, alias) in AGENT_SPELLINGS {
-        let Some(alias) = alias else { continue };
+    // One agent written under two of its spellings (`cursor` and
+    // `cursor-gui`, `antigravity-cli` and `agy`) in one layer: the layer is
+    // at fault, whichever spelling it meant (`Agent-Specific.md` § Agent
+    // names). Each spelling after the first is reported at its own key.
+    for agent in CONFIG_AGENT_NAMES {
         let spellings: Vec<&str> =
-            views.iter().filter(|v| v.agent == *agent).map(|v| v.spelling).collect();
-        if spellings.len() > 1 {
-            faults.push(
-                format!("agents.{alias}"),
-                format!(
-                    "`{agent}` and its alias `{alias}` are the same agent; this layer sets both"
-                ),
-            );
+            views.iter().filter(|v| v.agent == agent.name).map(|v| v.spelling).collect();
+        if let [first, rest @ ..] = spellings.as_slice() {
+            for spelling in rest {
+                faults.push(
+                    format!("agents.{spelling}"),
+                    format!(
+                        "`{first}` and `{spelling}` are the same agent (`{}`); this layer sets both",
+                        agent.name
+                    ),
+                );
+            }
         }
     }
     for view in &views {
@@ -854,10 +860,25 @@ pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
         ("balanced", &section.model_tiers.balanced),
         ("strongest", &section.model_tiers.strongest),
     ] {
+        let mut written: Vec<(&str, &str)> = Vec::new();
         for (agent, model) in models.iter().flatten() {
             let key = format!("model-tiers.{tier}.{agent}");
             if let Err(problem) = validate_agent_name(agent) {
                 faults.push(key.clone(), problem);
+            }
+            // Two spellings of one agent in one layer's tier, as in the
+            // agent table (`Agent-Specific.md` § Agent names).
+            if let Some(canonical) = super::agents::canonical_agent(agent) {
+                if let Some((first, _)) = written.iter().find(|(_, seen)| *seen == canonical) {
+                    faults.push(
+                        key.clone(),
+                        format!(
+                            "`{first}` and `{agent}` are the same agent (`{canonical}`); \
+                             this layer sets both"
+                        ),
+                    );
+                }
+                written.push((agent, canonical));
             }
             faults.nonempty(&key, model);
         }

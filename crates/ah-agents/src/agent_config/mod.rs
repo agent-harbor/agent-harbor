@@ -65,6 +65,7 @@ pub mod ui_promoted;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ah_config_types::agent_config::agents::{config_agent, config_agent_name};
 use ah_config_types::agent_config::{AgentConfigResolution, ConsentLookup, LayerRef};
 use ah_domain_types::AgentSoftware;
 use ah_extensions::ExtensionManifest;
@@ -218,15 +219,20 @@ pub fn shadow<T: NamedItem>(
     kept
 }
 
-/// Whether an item restricted to `agents` (`--agent` spellings) is for
-/// `target`. `None` or an empty list: every agent.
+/// Whether an item restricted to `agents` is for `target`. `None` or an
+/// empty list: every agent.
+///
+/// The names are Shared Agent Configuration's agent names
+/// (`Agent-Specific.md` § Agent names), not the `ah <agent>` launcher
+/// spellings: `cursor` is the Cursor GUI here, while `ah cursor` runs the
+/// Cursor CLI, so the launcher's flexible parsing must not be used.
 pub fn applies_to(agents: Option<&[String]>, target: AgentSoftware) -> bool {
     match agents {
         None => true,
         Some([]) => true,
-        Some(list) => list.iter().any(|name| {
-            AgentSoftware::from_str_flexible(name).is_some_and(|agent| agent == target)
-        }),
+        Some(list) => list
+            .iter()
+            .any(|name| config_agent(name).is_some_and(|agent| agent.software == target)),
     }
 }
 
@@ -393,7 +399,7 @@ pub fn plan_for_launch(
     // The section as this agent receives it: its per-agent forms over the
     // shared values (`README.md` § Per-agent forms and precedence). Every
     // emitter reads this view, so none of them needs to know the forms.
-    let projected = inputs.resolution.for_agent(target.agent.cli_arg());
+    let projected = inputs.resolution.for_agent(config_agent_name(target.agent));
     let inputs = &AgentConfigInputs {
         resolution: &projected,
         extensions: inputs.extensions.clone(),
@@ -534,19 +540,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_filters_use_the_flexible_spellings() {
+    fn agent_filters_use_the_configuration_names() {
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
         assert!(applies_to(None, AgentSoftware::Claude));
         assert!(applies_to(Some(&[]), AgentSoftware::Claude));
+        assert!(applies_to(Some(&list(&["claude"])), AgentSoftware::Claude));
         assert!(applies_to(
-            Some(&["claude".to_string()]),
+            Some(&list(&["claude-code"])),
             AgentSoftware::Claude
         ));
+        assert!(!applies_to(Some(&list(&["gemini"])), AgentSoftware::Claude));
+        // The `-cli` rule (Agent-Specific.md § Agent names): every spelling
+        // reaches its agent and no other.
+        let cases: &[(&str, AgentSoftware, AgentSoftware)] = &[
+            ("cursor", AgentSoftware::Cursor, AgentSoftware::CursorCli),
+            (
+                "cursor-gui",
+                AgentSoftware::Cursor,
+                AgentSoftware::CursorCli,
+            ),
+            (
+                "cursor-app",
+                AgentSoftware::Cursor,
+                AgentSoftware::CursorCli,
+            ),
+            (
+                "cursor-cli",
+                AgentSoftware::CursorCli,
+                AgentSoftware::Cursor,
+            ),
+            (
+                "cursor-agent",
+                AgentSoftware::CursorCli,
+                AgentSoftware::Cursor,
+            ),
+            (
+                "antigravity",
+                AgentSoftware::Antigravity,
+                AgentSoftware::AntiGravity,
+            ),
+            (
+                "antigravity-gui",
+                AgentSoftware::Antigravity,
+                AgentSoftware::AntiGravity,
+            ),
+            (
+                "antigravity-app",
+                AgentSoftware::Antigravity,
+                AgentSoftware::AntiGravity,
+            ),
+            (
+                "antigravity-cli",
+                AgentSoftware::AntiGravity,
+                AgentSoftware::Antigravity,
+            ),
+            (
+                "agy",
+                AgentSoftware::AntiGravity,
+                AgentSoftware::Antigravity,
+            ),
+            (
+                "minimax-code",
+                AgentSoftware::MinimaxCode,
+                AgentSoftware::Claude,
+            ),
+            ("mcode", AgentSoftware::MinimaxCode, AgentSoftware::Claude),
+        ];
+        for (name, reaches, not) in cases {
+            assert!(
+                applies_to(Some(&list(&[name])), *reaches),
+                "`{name}` reaches {reaches:?}"
+            );
+            assert!(
+                !applies_to(Some(&list(&[name])), *not),
+                "`{name}` is not {not:?}"
+            );
+        }
+        // The launcher's looser spellings are not configuration names.
         assert!(!applies_to(
-            Some(&["gemini".to_string()]),
-            AgentSoftware::Claude
+            Some(&list(&["Cursor"])),
+            AgentSoftware::CursorCli
         ));
-        assert!(applies_to(
-            Some(&["cursor-cli".to_string()]),
+        assert!(!applies_to(Some(&list(&["Cursor"])), AgentSoftware::Cursor));
+        assert!(!applies_to(
+            Some(&list(&["cursorcli"])),
             AgentSoftware::CursorCli
         ));
     }

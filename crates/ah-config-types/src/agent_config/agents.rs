@@ -9,7 +9,7 @@
 //! table refuses the keys of every other agent. The validator and the
 //! resolver read every agent's table the same way, so this module turns a
 //! layer's [`AgentsTable`] into one [`AgentTableView`] per agent it sets: the
-//! agent's `--agent` spelling, the spelling the layer wrote, the per-agent
+//! agent's canonical name, the spelling the layer wrote, the per-agent
 //! forms of the shared keys as an [`AgentConfigSection`] (read by the same
 //! resolver as the shared section, `README.md` § Per-agent forms and
 //! precedence), the native pass-through and the agent's own keys as JSON.
@@ -23,34 +23,47 @@ use serde_json::{Map, Value};
 
 use super::schema::{AgentConfigSection, AgentsTable};
 
-/// The `--agent` spellings the table accepts, with the alias each may also
-/// be written as (`Agent-Specific.md` § The agent table).
-pub const AGENT_SPELLINGS: &[(&str, Option<&str>)] = &[
-    ("claude", Some("claude-code")),
-    ("codex", None),
-    ("gemini", None),
-    ("qwen", None),
-    ("copilot", None),
-    ("cursor-cli", None),
-    ("opencode", None),
-    ("amp", None),
-    ("goose", None),
-    ("grok", None),
-    ("agy", None),
-    ("muse", None),
-    ("zcode", None),
-    ("minimax-code", Some("mcode")),
-    ("cursor-gui", None),
-    ("antigravity", None),
-];
+/// The agent names the table accepts, with their aliases: the table of
+/// `ah_domain_types::agent_config_names` (`Agent-Specific.md` § Agent
+/// names), which the configuration facet spells its keys with too.
+pub use ah_domain_types::agent_config_names::{
+    CONFIG_AGENT_NAMES, ConfigAgentName, config_agent, config_agent_name, config_agent_of,
+};
+
+/// The canonical name of the agent `spelling` names (its name or an alias),
+/// if it is one.
+pub fn canonical_agent(spelling: &str) -> Option<&'static str> {
+    config_agent(spelling).map(|agent| agent.name)
+}
+
+/// Every accepted spelling, canonical names first in table order, for a
+/// message listing them.
+pub fn accepted_spellings() -> String {
+    CONFIG_AGENT_NAMES
+        .iter()
+        .map(|agent| {
+            if agent.aliases.is_empty() {
+                format!("`{}`", agent.name)
+            } else {
+                let aliases: Vec<String> =
+                    agent.aliases.iter().map(|alias| format!("`{alias}`")).collect();
+                format!("`{}` (alias {})", agent.name, aliases.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Names reserved for the launchers to come: their tables are specified, and
 /// until a launcher exists they fail validation as an unknown agent.
 pub const RESERVED_AGENTS: &[&str] = &["crush", "kimi"];
 
-/// The GUI launchers, which have no session-private settings file: every key
-/// of their table is reported `unsupported(no-session-private-location)`.
-pub const GUI_AGENTS: &[&str] = &["cursor-gui", "antigravity"];
+/// Whether the agent named `name` (canonical) is a GUI launcher, which has no
+/// session-private settings file: every key of its table is reported
+/// `unsupported(no-session-private-location)`.
+pub fn is_gui_agent(name: &str) -> bool {
+    config_agent(name).is_some_and(ConfigAgentName::is_gui)
+}
 
 /// How an agent-specific key is merged and trusted (`Agent-Specific.md`
 /// § The agent table: **U** and **SC**).
@@ -73,7 +86,7 @@ pub enum SpecificClass {
 /// One agent-specific key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpecificKey {
-    /// The agent's `--agent` spelling.
+    /// The agent's canonical name.
     pub agent: &'static str,
     /// The key, relative to `agent-config.agents.<agent>.`.
     pub key: &'static str,
@@ -159,9 +172,9 @@ pub const SPECIFIC_KEYS: &[SpecificKey] = &[
     critical("grok", "load-envrc"),
     plain("grok", "goal"),
     plain("grok", "worktree-mode"),
-    critical("agy", "approval-mode"),
-    critical("agy", "artifact-review"),
-    critical("agy", "non-workspace-access"),
+    critical("antigravity-cli", "approval-mode"),
+    critical("antigravity-cli", "artifact-review"),
+    critical("antigravity-cli", "non-workspace-access"),
     critical("zcode", "approval-mode"),
     plain("zcode", "features"),
     user_only("zcode", "locale"),
@@ -191,7 +204,7 @@ pub fn owner_of(key: &str) -> Option<&'static str> {
 /// and the launch report each time it is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeprecatedAlias {
-    /// The agent's `--agent` spelling.
+    /// The agent's canonical name.
     pub agent: &'static str,
     /// The deprecated spelling, relative to `agent-config.agents.<agent>.`.
     pub alias: &'static str,
@@ -215,9 +228,9 @@ pub const DEPRECATED_ALIASES: &[DeprecatedAlias] = &[DeprecatedAlias {
 /// One agent's table in one layer, read as data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentTableView {
-    /// The agent's `--agent` spelling (`claude`, `minimax-code`).
+    /// The agent's canonical name (`claude`, `minimax-code`).
     pub agent: &'static str,
-    /// The spelling the layer wrote (`claude-code`, `mcode` for an alias).
+    /// The spelling the layer wrote (`claude-code`, `agy` for an alias).
     pub spelling: &'static str,
     /// The per-agent forms of the shared keys, as a section the resolver
     /// reads like the shared one (its `agents` table is empty).
@@ -278,8 +291,8 @@ pub fn is_common_key(key: &str) -> bool {
     COMMON_KEYS.contains(&key)
 }
 
-/// Every agent table `table` sets, in [`AGENT_SPELLINGS`] order (an alias
-/// right after its agent's own spelling).
+/// Every agent table `table` sets, in [`CONFIG_AGENT_NAMES`] order (each
+/// alias right after its agent's own name).
 pub fn agent_views(table: &AgentsTable) -> Vec<AgentTableView> {
     let mut views = Vec::new();
     macro_rules! view {
@@ -337,6 +350,8 @@ pub fn agent_views(table: &AgentsTable) -> Vec<AgentTableView> {
             )
         }};
     }
+    // Each field is one spelling of `CONFIG_AGENT_NAMES`; the test
+    // `every_spelling_has_a_table_field` checks that the two agree.
     view!(claude, "claude", "claude");
     view!(claude_code, "claude", "claude-code");
     view!(codex, "codex", "codex");
@@ -344,17 +359,23 @@ pub fn agent_views(table: &AgentsTable) -> Vec<AgentTableView> {
     view!(qwen, "qwen", "qwen");
     view!(copilot, "copilot", "copilot");
     view!(cursor_cli, "cursor-cli", "cursor-cli");
+    view!(cursor_agent, "cursor-cli", "cursor-agent");
     view!(opencode, "opencode", "opencode");
     view!(amp, "amp", "amp");
     view!(goose, "goose", "goose");
     view!(grok, "grok", "grok");
-    view!(agy, "agy", "agy");
+    view!(antigravity_cli, "antigravity-cli", "antigravity-cli");
+    view!(agy, "antigravity-cli", "agy");
     view!(muse, "muse", "muse");
     view!(zcode, "zcode", "zcode");
     view!(minimax_code, "minimax-code", "minimax-code");
     view!(mcode, "minimax-code", "mcode");
-    view!(cursor_gui, "cursor-gui", "cursor-gui");
+    view!(cursor, "cursor", "cursor");
+    view!(cursor_gui, "cursor", "cursor-gui");
+    view!(cursor_app, "cursor", "cursor-app");
     view!(antigravity, "antigravity", "antigravity");
+    view!(antigravity_gui, "antigravity", "antigravity-gui");
+    view!(antigravity_app, "antigravity", "antigravity-app");
     views
 }
 
@@ -424,13 +445,13 @@ fn without_nulls(value: Value) -> Value {
     }
 }
 
-/// Whether `table` loads as `agent`'s table (`agent` is a `--agent`
-/// spelling of [`AGENT_SPELLINGS`]). The validator asks it key by key, so a
+/// Whether `table` loads as `agent`'s table (`agent` is a canonical name of
+/// [`CONFIG_AGENT_NAMES`]). The validator asks it key by key, so a
 /// value of the wrong type or outside a key's values is reported at its own
 /// dotted key rather than at the agent's table.
 pub fn fits_agent_table(agent: &str, table: &Value) -> bool {
     use super::schema::{
-        AgySettings, AmpSettings, ClaudeSettings, CodexSettings, CopilotSettings,
+        AmpSettings, AntigravityCliSettings, ClaudeSettings, CodexSettings, CopilotSettings,
         CursorCliSettings, GeminiSettings, GooseSettings, GrokSettings, GuiAgentSettings,
         MinimaxCodeSettings, MuseSettings, OpenCodeSettings, QwenSettings, ZcodeSettings,
     };
@@ -448,11 +469,11 @@ pub fn fits_agent_table(agent: &str, table: &Value) -> bool {
         "amp" => fits::<AmpSettings>(table),
         "goose" => fits::<GooseSettings>(table),
         "grok" => fits::<GrokSettings>(table),
-        "agy" => fits::<AgySettings>(table),
+        "antigravity-cli" => fits::<AntigravityCliSettings>(table),
         "muse" => fits::<MuseSettings>(table),
         "zcode" => fits::<ZcodeSettings>(table),
         "minimax-code" => fits::<MinimaxCodeSettings>(table),
-        "cursor-gui" | "antigravity" => fits::<GuiAgentSettings>(table),
+        "cursor" | "antigravity" => fits::<GuiAgentSettings>(table),
         _ => false,
     }
 }

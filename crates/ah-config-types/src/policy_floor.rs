@@ -2209,10 +2209,7 @@ fn agent_config_per_agent_key(dotted: &str) -> Option<SecurityCriticalKey> {
     if head == "native" || head == "native-files" {
         return Some(SecurityCriticalKey::AgentConfigNative);
     }
-    let agent = crate::agent_config::agents::AGENT_SPELLINGS
-        .iter()
-        .find(|(canonical, alias)| *canonical == agent || *alias == Some(agent))
-        .map_or(agent, |(canonical, _)| *canonical);
+    let agent = crate::agent_config::agents::canonical_agent(agent).unwrap_or(agent);
     if let Some(spec) = crate::agent_config::agents::specific_key(agent, head) {
         use crate::agent_config::agents::SpecificClass;
         return matches!(

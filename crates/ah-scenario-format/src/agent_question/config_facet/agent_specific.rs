@@ -549,19 +549,19 @@ pub const AGENT_SPECIFIC_FACETS: &[ConfigFacetEntry] = &[
     ),
     documented(
         AntiGravity,
-        "agents.agy.approval-mode",
+        "agents.antigravity-cli.approval-mode",
         NEEDS_LOGIN,
         setting(AgySettings, "toolPermission"),
     ),
     documented(
         AntiGravity,
-        "agents.agy.artifact-review",
+        "agents.antigravity-cli.artifact-review",
         NEEDS_LOGIN,
         setting(AgySettings, "artifactReviewPolicy"),
     ),
     documented(
         AntiGravity,
-        "agents.agy.non-workspace-access",
+        "agents.antigravity-cli.non-workspace-access",
         NEEDS_LOGIN,
         setting(AgySettings, "allowNonWorkspaceAccess"),
     ),
@@ -739,7 +739,7 @@ pub const NATIVE_FACETS: &[ConfigFacetEntry] = &[
     ),
     native(
         AntiGravity,
-        "agents.agy.native",
+        "agents.antigravity-cli.native",
         AGY_V,
         "1.5.5",
         NativeTarget::Settings(AgySettings),
@@ -795,7 +795,7 @@ pub const NATIVE_FACETS: &[ConfigFacetEntry] = &[
     record(
         Cursor,
         VersionScope::Any,
-        "agents.cursor-gui.native",
+        "agents.cursor.native",
         Unsupported("no-session-private-location: the GUI launcher has no session settings file"),
         None,
         DOCUMENTED,
@@ -845,7 +845,7 @@ pub const NATIVE_FILES_FACETS: &[ConfigFacetEntry] = &[
     record(
         AntiGravity,
         scope(AntiGravity),
-        "agents.agy.native-files.keybindings",
+        "agents.antigravity-cli.native-files.keybindings",
         Unverified(NEEDS_LOGIN),
         None,
         DOCUMENTED,

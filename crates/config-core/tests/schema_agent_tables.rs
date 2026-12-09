@@ -52,6 +52,23 @@ fn cases() -> Vec<(Value, bool)> {
         ),
         (doc(json!({ "claude-code": { "thinking": true } })), true),
         (doc(json!({ "mcode": { "prompt-mode": "coding" } })), true),
+        // The `-cli` rule's names and aliases (Agent-Specific.md § Agent
+        // names): the binary-name aliases take their CLI's keys, the bare,
+        // `-gui` and `-app` spellings the GUI application's table.
+        (doc(json!({ "cursor-agent": { "http1": true } })), true),
+        (
+            doc(json!({ "antigravity-cli": { "artifact-review": "agent-decides" } })),
+            true,
+        ),
+        (
+            doc(json!({ "agy": { "non-workspace-access": false } })),
+            true,
+        ),
+        (doc(json!({ "cursor": { "model": "m" } })), true),
+        (doc(json!({ "cursor-gui": { "model": "m" } })), true),
+        (doc(json!({ "cursor-app": { "model": "m" } })), true),
+        (doc(json!({ "antigravity-gui": { "model": "m" } })), true),
+        (doc(json!({ "antigravity-app": { "model": "m" } })), true),
         (doc(json!({ "claude": null })), true),
         // A key of another agent, an unknown key, a common key of the wrong
         // type, a value outside an enum, an unknown native-files id, a
@@ -71,6 +88,16 @@ fn cases() -> Vec<(Value, bool)> {
             false,
         ),
         (doc(json!({ "kimi": {} })), false),
+        // The bare `cursor` and `antigravity` are the GUI applications: their
+        // CLI's keys are another agent's; the launcher's looser spellings
+        // are not names.
+        (doc(json!({ "cursor": { "http1": true } })), false),
+        (
+            doc(json!({ "antigravity": { "artifact-review": "agent-decides" } })),
+            false,
+        ),
+        (doc(json!({ "cursorcli": {} })), false),
+        (doc(json!({ "Cursor": {} })), false),
     ]
 }
 

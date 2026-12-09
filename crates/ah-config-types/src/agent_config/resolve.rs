@@ -733,8 +733,8 @@ struct Resolver<'a> {
     /// and precedence: "Each of the shared key, the per-agent key and the
     /// native leaf is resolved over the layers by the rules of this section").
     prefix: String,
-    /// The per-agent forms of each agent, by `--agent` spelling, each read
-    /// by a resolver of its own over the same layers.
+    /// The per-agent forms of each agent, by canonical configuration name,
+    /// each read by a resolver of its own over the same layers.
     forms: BTreeMap<&'static str, Resolver<'a>>,
 }
 
@@ -799,6 +799,10 @@ impl<'a> Resolver<'a> {
             ("strongest", section.model_tiers.strongest),
         ] {
             for (agent, model) in models.into_iter().flatten() {
+                // Keyed by the canonical name, so `agy` in one layer and
+                // `antigravity-cli` in another are one value resolved by
+                // precedence, and the report shows the canonical key.
+                let agent = super::agents::canonical_agent(&agent).map_or(agent, str::to_string);
                 self.out.model_tiers.entry(tier).or_default().insert(
                     agent,
                     Sourced {
@@ -1780,7 +1784,8 @@ fn value_text<T: serde::Serialize>(value: &T) -> String {
 }
 
 impl AgentConfigResolution {
-    /// The section as `agent` (its `--agent` spelling) receives it: every
+    /// The section as `agent` (its canonical configuration name,
+    /// `Agent-Specific.md` § Agent names) receives it: every
     /// key its per-agent forms set replaces the shared value for it
     /// (`README.md` § Per-agent forms and precedence, step 2: "a more
     /// specific value set in any layer beats a less specific one set in a
@@ -1965,12 +1970,8 @@ impl AgentConfigResolution {
                 None => (Some(rest), None),
             },
         };
-        let agent_filter = agent_filter.map(|agent| {
-            super::agents::AGENT_SPELLINGS
-                .iter()
-                .find(|(canonical, alias)| *canonical == agent || *alias == Some(agent))
-                .map_or(agent, |(canonical, _)| *canonical)
-        });
+        let agent_filter =
+            agent_filter.map(|agent| super::agents::canonical_agent(agent).unwrap_or(agent));
         let wants = |key: &str| {
             key_filter.is_none_or(|filter| {
                 key == filter

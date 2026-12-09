@@ -215,6 +215,26 @@ the agent's own vocabulary through the [native pass-through](Agent-Specific.md#t
 Named items (`commands.<name>`, …) are restricted to agents by their `agents`
 field instead.
 
+**Agent names.** `<agent>` here, in `model-tiers.<tier>.<agent>` and in every
+`agents` list is the agent's configuration name, which follows the `-cli`
+rule of [Agent-Specific.md § Agent names](Agent-Specific.md#agent-names): the
+bare product name is the GUI application, `<name>-cli` the command-line
+agent, `<name>-gui` and `<name>-app` alias the GUI, and the vendor's binary
+name aliases the agent it launches. The names are `claude` (alias
+`claude-code`), `codex`, `gemini`, `qwen`, `copilot`, `cursor-cli` (alias
+`cursor-agent`), `opencode`, `amp`, `goose`, `grok`, `antigravity-cli` (alias
+`agy`), `muse`, `zcode`, `minimax-code` (alias `mcode`), and the GUI
+applications `cursor` (aliases `cursor-gui`, `cursor-app`) and `antigravity`
+(aliases `antigravity-gui`, `antigravity-app`). They differ from the
+launcher's on purpose: `ah <agent>` keeps the vendor binary's name, so
+`ah cursor` runs the Cursor CLI and `ah agy` the Antigravity CLI, while in
+configuration `cursor` is the Cursor GUI and `antigravity` the Antigravity
+GUI; the Cursor CLI is `cursor-cli` or `cursor-agent`, the Antigravity CLI
+`antigravity-cli` or `agy`. A name is matched exactly; an alias is read as
+its agent's name, which the schema, the launch report and `--explain` show;
+two spellings of one agent in one layer fail the layer. (SAC-M12, approval:
+pending.)
+
 For each agent and concept, the delivered value is chosen in two steps:
 
 1. **Layers per key.** Each of the shared key, the per-agent key and the

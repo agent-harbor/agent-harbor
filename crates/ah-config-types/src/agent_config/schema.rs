@@ -73,9 +73,8 @@ pub struct AgentConfigSection {
     /// Reasoning effort for every agent that has a setting for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
-    /// Per-agent settings, keyed by the `--agent` spelling
-    /// (`specs/Shared-Agent-Configuration/Agent-Specific.md` § The agent
-    /// table): the per-agent forms of the shared keys, the per-agent-only
+    /// Per-agent settings, keyed by the agent's configuration name
+    /// (`specs/Shared-Agent-Configuration/Agent-Specific.md` § Agent names): the per-agent forms of the shared keys, the per-agent-only
     /// keys, the agent's own keys, and the native pass-through.
     #[serde(default, skip_serializing_if = "AgentsTable::is_empty")]
     pub agents: AgentsTable,
@@ -370,7 +369,8 @@ pub struct CommandEntry {
     pub model: Option<String>,
     /// Run the command in this subagent instead of the main conversation.
     pub subagent: Option<String>,
-    /// Deliver only to these agents (`--agent` spellings). Absent: every agent.
+    /// Deliver only to these agents (configuration names: `cursor` is the
+    /// Cursor GUI, `cursor-cli` the CLI). Absent: every agent.
     pub agents: Option<Vec<String>>,
     /// `false` removes a command a lower layer declared. Default `true`.
     pub enabled: Option<bool>,
@@ -1001,7 +1001,8 @@ agent_table! {
 }
 
 agent_table! {
-    /// `agent-config.agents.cursor-cli`: Cursor CLI.
+    /// `agent-config.agents.cursor-cli` (alias `cursor-agent`, its binary):
+    /// Cursor CLI.
     CursorCliSettings, native_files: SandboxNativeFiles {
         /// Commands run when Cursor makes a worktree
         /// (`.cursor/worktrees.json`). Security-critical.
@@ -1062,8 +1063,9 @@ agent_table! {
 }
 
 agent_table! {
-    /// `agent-config.agents.agy`: Antigravity CLI.
-    AgySettings, native_files: AgyNativeFiles {
+    /// `agent-config.agents.antigravity-cli` (alias `agy`, its binary):
+    /// Antigravity CLI.
+    AntigravityCliSettings, native_files: AgyNativeFiles {
         /// Antigravity's own approval modes (`toolPermission`); a neutral
         /// mode is `permissions.approval-mode`. Security-critical.
         approval_mode: AgyApprovalMode,
@@ -1113,73 +1115,101 @@ agent_table! {
 }
 
 agent_table! {
-    /// `agent-config.agents.cursor-gui` and `.antigravity`: the GUI
-    /// launchers, which have no session-private settings file.
+    /// `agent-config.agents.cursor` and `.antigravity` (aliases `-gui` and
+    /// `-app`): the GUI applications, which have no session-private settings
+    /// file.
     GuiAgentSettings, native_files: NoNativeFiles {}
 }
 
-/// `agent-config.agents`: one table per agent, keyed by its `--agent`
-/// spelling. `claude-code` and `mcode` are aliases of `claude` and
-/// `minimax-code`; two spellings of one agent in one layer are a fault of the
-/// layer. `crush` and `kimi` are reserved for the launchers to come and fail
+/// `agent-config.agents`: one table per agent, keyed by its configuration
+/// name (`Agent-Specific.md` § Agent names: the bare product name is the GUI
+/// application, `<name>-cli` the command-line agent). Each alias
+/// (`claude-code`, `cursor-agent`, `agy`, `mcode`, `cursor-gui`,
+/// `cursor-app`, `antigravity-gui`, `antigravity-app`) is the same agent's
+/// table; two spellings of one agent in one layer are a fault of the layer.
+/// `crush` and `kimi` are reserved for the launchers to come and fail
 /// validation until a launcher exists, as any other name does.
+///
+/// Each table is boxed: the agent structs are large, and a table of two
+/// dozen of them held inline overflows a debug build's stack while serde
+/// deserializes it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AgentsTable {
     /// Claude Code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude: Option<ClaudeSettings>,
+    pub claude: Option<Box<ClaudeSettings>>,
     /// Claude Code, spelled with its alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_code: Option<ClaudeSettings>,
+    pub claude_code: Option<Box<ClaudeSettings>>,
     /// Codex CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codex: Option<CodexSettings>,
+    pub codex: Option<Box<CodexSettings>>,
     /// Gemini CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gemini: Option<GeminiSettings>,
+    pub gemini: Option<Box<GeminiSettings>>,
     /// Qwen Code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qwen: Option<QwenSettings>,
+    pub qwen: Option<Box<QwenSettings>>,
     /// GitHub Copilot CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub copilot: Option<CopilotSettings>,
+    pub copilot: Option<Box<CopilotSettings>>,
     /// Cursor CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor_cli: Option<CursorCliSettings>,
+    pub cursor_cli: Option<Box<CursorCliSettings>>,
+    /// Cursor CLI, spelled with its binary's name (alias of `cursor-cli`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_agent: Option<Box<CursorCliSettings>>,
     /// OpenCode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opencode: Option<OpenCodeSettings>,
+    pub opencode: Option<Box<OpenCodeSettings>>,
     /// Amp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub amp: Option<AmpSettings>,
+    pub amp: Option<Box<AmpSettings>>,
     /// Goose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goose: Option<GooseSettings>,
+    pub goose: Option<Box<GooseSettings>>,
     /// Grok Build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grok: Option<GrokSettings>,
+    pub grok: Option<Box<GrokSettings>>,
     /// Antigravity CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agy: Option<AgySettings>,
+    pub antigravity_cli: Option<Box<AntigravityCliSettings>>,
+    /// Antigravity CLI, spelled with its binary's name (alias of
+    /// `antigravity-cli`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy: Option<Box<AntigravityCliSettings>>,
     /// Muse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub muse: Option<MuseSettings>,
+    pub muse: Option<Box<MuseSettings>>,
     /// ZCode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zcode: Option<ZcodeSettings>,
+    pub zcode: Option<Box<ZcodeSettings>>,
     /// MiniMax Code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub minimax_code: Option<MinimaxCodeSettings>,
-    /// MiniMax Code, spelled with its alias.
+    pub minimax_code: Option<Box<MinimaxCodeSettings>>,
+    /// MiniMax Code, spelled with its binary's name (alias of
+    /// `minimax-code`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcode: Option<MinimaxCodeSettings>,
-    /// The Cursor GUI launcher.
+    pub mcode: Option<Box<MinimaxCodeSettings>>,
+    /// The Cursor GUI application.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor_gui: Option<GuiAgentSettings>,
-    /// The Antigravity GUI launcher.
+    pub cursor: Option<Box<GuiAgentSettings>>,
+    /// The Cursor GUI application (alias of `cursor`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub antigravity: Option<GuiAgentSettings>,
+    pub cursor_gui: Option<Box<GuiAgentSettings>>,
+    /// The Cursor GUI application (alias of `cursor`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_app: Option<Box<GuiAgentSettings>>,
+    /// The Antigravity GUI application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<Box<GuiAgentSettings>>,
+    /// The Antigravity GUI application (alias of `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_gui: Option<Box<GuiAgentSettings>>,
+    /// The Antigravity GUI application (alias of `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_app: Option<Box<GuiAgentSettings>>,
 }
 
 impl AgentsTable {
@@ -1388,7 +1418,7 @@ pub struct GrokWorktreeMode {
     pub fork: Option<WorktreeChoice>,
 }
 
-/// `agents.agy.approval-mode`: Antigravity's own modes.
+/// `agents.antigravity-cli.approval-mode`: Antigravity's own modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgyApprovalMode {
@@ -1398,7 +1428,7 @@ pub enum AgyApprovalMode {
     Strict,
 }
 
-/// `agents.agy.artifact-review`.
+/// `agents.antigravity-cli.artifact-review`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgyArtifactReview {
@@ -1486,8 +1516,8 @@ pub enum KeymapValue {
     Table(BTreeMap<String, KeymapValue>),
 }
 
-/// `agent-config.model-tiers`: each tier's model, per agent (`--agent`
-/// spelling to model).
+/// `agent-config.model-tiers`: each tier's model, per agent (configuration
+/// name or alias to model).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ModelTiersEntry {

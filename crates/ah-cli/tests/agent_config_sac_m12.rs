@@ -201,6 +201,72 @@ fn sac_m12_explain_shows_shadowed_shared_value() {
     );
 }
 
+/// `ah config --explain` shows an agent's canonical configuration name
+/// (`Agent-Specific.md` § Agent names): a value written under an alias (the
+/// binary's `agy`, the GUI's `cursor-gui`) is explained under
+/// `antigravity-cli` and `cursor`, whether the question names the alias or
+/// the canonical name.
+#[test]
+fn sac_m12_explain_shows_canonical_agent_names() {
+    let mut log = FailureLog::new(SUITE, "sac_m12_explain_shows_canonical_agent_names");
+    let fixture = Fixture::new(
+        "[agent-config.agents.agy]\nweb-search = false\n\n\
+         [agent-config.agents.cursor-gui]\nmodel = \"gui-model\"\n",
+        "[agent-config]\nweb-search = true\n",
+    );
+    let out = fixture.ah(&["config", "agent-config.web-search", "--explain"]);
+    log.output("explain web-search", &out);
+    assert!(out.status.success(), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let shadow = stdout
+        .lines()
+        .find(|line| line.contains("shadowed for antigravity-cli"))
+        .unwrap_or_else(|| panic!("no line for the canonical name: {stdout}"));
+    assert!(
+        shadow.contains("agent-config.agents.antigravity-cli.web-search = false"),
+        "{shadow}"
+    );
+    assert!(
+        !stdout.contains("agents.agy"),
+        "the alias is not shown: {stdout}"
+    );
+
+    for (question, canonical) in [
+        (
+            "agent-config.agents.agy",
+            "agent-config.agents.antigravity-cli.web-search = false",
+        ),
+        (
+            "agent-config.agents.antigravity-cli",
+            "agent-config.agents.antigravity-cli.web-search = false",
+        ),
+        (
+            "agent-config.agents.cursor-gui",
+            "agent-config.agents.cursor.model = \"gui-model\"",
+        ),
+        (
+            "agent-config.agents.cursor-app",
+            "agent-config.agents.cursor.model = \"gui-model\"",
+        ),
+        (
+            "agent-config.agents.cursor",
+            "agent-config.agents.cursor.model = \"gui-model\"",
+        ),
+    ] {
+        let out = fixture.ah(&["config", question, "--explain"]);
+        log.output(question, &out);
+        assert!(out.status.success(), "{question}: {}", text(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(canonical), "{question}: {stdout}");
+    }
+    // The Cursor CLI is not the bare `cursor`: its question shows nothing of
+    // the GUI's value.
+    let out = fixture.ah(&["config", "agent-config.agents.cursor-agent", "--explain"]);
+    log.output("cursor-agent", &out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("gui-model"), "{stdout}");
+}
+
 /// An agent-specific key promoted to a shared key (Qwen Code's
 /// `side-models.fast`, promoted to `agents.<agent>.secondary-model`) is still
 /// accepted as its per-agent form, with a deprecation line in `ah config`

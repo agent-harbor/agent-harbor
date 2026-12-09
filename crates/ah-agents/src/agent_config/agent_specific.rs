@@ -13,7 +13,7 @@
 //! shares a document with a shared key (Claude Code's `--settings`) lands in
 //! the same document. Another agent's key is reported `ignored` ("for … only").
 
-use ah_config_types::agent_config::agents::GUI_AGENTS;
+use ah_config_types::agent_config::agents::{config_agent_name, is_gui_agent};
 use ah_config_types::agent_config::{AgentConfigResolution, LayerRef};
 use ah_scenario_format::agent_question::config_facet::agent_specific::{
     KeyedConvert, SpecificForm,
@@ -31,7 +31,7 @@ const GUI_NO_LOCATION: &str =
 
 /// Plan every agent-specific key the resolution sets.
 pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Outputs) {
-    let launched = facets.agent().cli_arg();
+    let launched = config_agent_name(facets.agent());
     for (agent, settings) in &resolution.agents {
         for (key, value) in &settings.specific {
             let dotted = format!("agent-config.agents.{agent}.{key}");
@@ -46,7 +46,7 @@ pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out:
                 );
                 continue;
             }
-            if GUI_AGENTS.contains(&agent.as_str()) {
+            if is_gui_agent(agent) {
                 out.refuse(
                     dotted,
                     name,

@@ -2426,9 +2426,15 @@ impl ConfigKey {
         self.key.contains(Self::AGENT)
     }
 
-    /// The key as the facet records it for `agent`.
+    /// The key as the facet records it for `agent`: spelled with the
+    /// agent's configuration name (`cursor` for the Cursor GUI,
+    /// `antigravity-cli` for agy; `Agent-Specific.md` § Agent names), not its
+    /// launcher spelling.
     pub fn for_agent(&self, agent: AgentSoftware) -> String {
-        self.key.replace(Self::AGENT, agent.cli_arg())
+        self.key.replace(
+            Self::AGENT,
+            ah_domain_types::agent_config_names::config_agent_name(agent),
+        )
     }
 }
 
@@ -2577,9 +2583,9 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!("agents.grok.load-envrc"),
     key!("agents.grok.goal"),
     key!("agents.grok.worktree-mode"),
-    key!("agents.agy.approval-mode"),
-    key!("agents.agy.artifact-review"),
-    key!("agents.agy.non-workspace-access"),
+    key!("agents.antigravity-cli.approval-mode"),
+    key!("agents.antigravity-cli.artifact-review"),
+    key!("agents.antigravity-cli.non-workspace-access"),
     key!("agents.zcode.approval-mode"),
     key!("agents.zcode.features"),
     key!("agents.zcode.locale"),
@@ -2592,7 +2598,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     key!("agents.cursor-cli.native-files.sandbox"),
     key!("agents.opencode.native-files.tui"),
     key!("agents.grok.native-files.sandbox"),
-    key!("agents.agy.native-files.keybindings"),
+    key!("agents.antigravity-cli.native-files.keybindings"),
     key!("agents.minimax-code.native-files.tui"),
 ];
 
@@ -3317,5 +3323,56 @@ mod tests {
             assert_eq!(HookDialect::from_id(dialect.id()), Some(dialect));
         }
         assert_eq!(HookDialect::from_id("nope"), None);
+    }
+
+    /// Every per-agent record is spelled with its agent's canonical
+    /// configuration name (`Agent-Specific.md` § Agent names), as
+    /// [`ConfigKey::for_agent`] looks it up: the Cursor GUI's records are
+    /// `agents.cursor.*`, the Antigravity CLI's `agents.antigravity-cli.*`,
+    /// and no record keeps a launcher spelling (`cursor-gui`, `agy`) or an
+    /// alias, which no lookup would ever reach.
+    #[test]
+    fn per_agent_records_use_the_canonical_configuration_names() {
+        use ah_domain_types::agent_config_names::config_agent_name;
+        let mut checked = 0;
+        for entry in CONFIG_FACETS.entries() {
+            let Some(rest) = entry.key.strip_prefix("agents.") else {
+                continue;
+            };
+            let agent = rest.split('.').next().unwrap_or_default();
+            assert_eq!(
+                agent,
+                config_agent_name(entry.agent),
+                "{:?}'s record {} names another agent",
+                entry.agent,
+                entry.key
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "per-agent records exist");
+        let model = CONFIG_KEYS
+            .iter()
+            .find(|key| key.key == "agents.<agent>.model")
+            .expect("the per-agent model key");
+        assert_eq!(
+            model.for_agent(AgentSoftware::Cursor),
+            "agents.cursor.model"
+        );
+        assert_eq!(
+            model.for_agent(AgentSoftware::CursorCli),
+            "agents.cursor-cli.model"
+        );
+        assert_eq!(
+            model.for_agent(AgentSoftware::AntiGravity),
+            "agents.antigravity-cli.model"
+        );
+        assert_eq!(
+            model.for_agent(AgentSoftware::Antigravity),
+            "agents.antigravity.model"
+        );
+        assert_eq!(
+            model.for_agent(AgentSoftware::MinimaxCode),
+            "agents.minimax-code.model"
+        );
     }
 }

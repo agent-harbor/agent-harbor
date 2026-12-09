@@ -28,7 +28,7 @@
 //! rule: a launcher that merges the session's settings document into its own
 //! drops every launcher-owned path from it first.
 
-use ah_config_types::agent_config::agents::GUI_AGENTS;
+use ah_config_types::agent_config::agents::{config_agent_name, is_gui_agent};
 use ah_config_types::agent_config::launcher_owned::LAUNCHER_OWNED_NATIVE;
 use ah_config_types::agent_config::{AgentConfigResolution, NativeLeaf};
 use ah_scenario_format::agent_question::config_facet::agent_specific::{
@@ -43,7 +43,7 @@ use super::session_settings::{Effect, Facets, Outputs, doc_label};
 
 /// Plan every native leaf the resolution holds.
 pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out: &mut Outputs) {
-    let launched = facets.agent().cli_arg();
+    let launched = config_agent_name(facets.agent());
     let version = facets.target.version.as_deref().unwrap_or("of unknown version");
     for (agent, settings) in &resolution.agents {
         for (target, leaves) in &settings.native {
@@ -63,7 +63,7 @@ pub(super) fn plan(resolution: &AgentConfigResolution, facets: &Facets<'_>, out:
                 let facet_key = format!("agents.{agent}.{target}");
                 let facet = facets.get(&facet_key);
                 let refusal = match (facet.support, facet.native_form) {
-                    _ if GUI_AGENTS.contains(&agent.as_str()) => Some((
+                    _ if is_gui_agent(agent) => Some((
                         ReportResult::Unsupported,
                         "no-session-private-location: the GUI launcher has no session-private \
                          settings file"

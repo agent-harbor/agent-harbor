@@ -6,7 +6,7 @@ last_updated: 2026-12-04
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
 
-<!-- cspell:words Zcode zcode Minimax minimax mcode agy Qwen qwen Antigravity opencode keymap autopilot kimi KIMI sysadmin envrc toolPermission keybindings jsonc readwrite -->
+<!-- cspell:words Zcode zcode Minimax minimax mcode agy cursorcli Qwen qwen Antigravity opencode keymap autopilot kimi KIMI sysadmin envrc toolPermission keybindings jsonc readwrite -->
 
 # Agent-specific settings and the native pass-through
 
@@ -39,21 +39,69 @@ per-agent-only keys of Session-Settings.md (`model`, `fallback-models`,
 `secondary-model`, `keymap`), the keys of this page, `native` and
 `native-files`.
 
-`<agent>` is the `--agent` spelling: `claude`, `codex`, `gemini`, `qwen`,
-`copilot`, `cursor-cli`, `opencode`, `amp`, `goose`, `grok`, `agy`, `muse`,
-`zcode`, `minimax-code`, and the GUI launchers `cursor-gui` and
-`antigravity`. An alias (`claude-code`, `mcode`) is read as its
-`--agent` spelling; two spellings of one agent in one layer are a fault of the
-layer. `crush` and `kimi` are reserved for the launchers to come: their tables
-are specified below, and until a launcher exists they fail validation as an
-unknown agent, as any other name does.
+`<agent>` is the agent's configuration name, below. `crush` and `kimi` are
+reserved for the launchers to come: their tables are specified below, and until
+a launcher exists they fail validation as an unknown agent, as any other name
+does.
 
 Each agent's table refuses unknown keys, so a key of one agent set under
 another (`agents.claude.model-verbosity`) is an error naming both. The GUI
-launchers `cursor-gui` and `antigravity` have no session-private settings
+applications `cursor` and `antigravity` have no session-private settings
 file; every key here is reported `unsupported(no-session-private-location)`
-for them. (SAC-M12, approval: pending: the Cursor GUI launcher's `--agent`
-spelling is `cursor-gui`; `cursor` reads as the Cursor CLI.)
+for them.
+
+### Agent names
+
+Shared Agent Configuration names an agent the same way wherever it names one:
+the `<agent>` of `agent-config.agents.<agent>` and of
+`agent-config.model-tiers.<tier>.<agent>`, and every `agents = [...]` list of
+an item (commands, skills, rules, subagents, hooks, MCP and LSP servers,
+output styles). The names follow the **`-cli` rule**:
+
+- the bare product name is the GUI application: `cursor` is Cursor (the
+  editor), `antigravity` is Antigravity (the editor);
+- `<name>-cli` is the command-line agent: `cursor-cli`, `antigravity-cli`;
+- `<name>-gui` and `<name>-app` are aliases of the GUI application;
+- the vendor's own binary name is an alias of the agent it launches.
+
+An agent whose name is its binary's name (`claude`, `codex`, `goose`, …) has
+no other spelling under the rule.
+
+| Agent              | Name              | Aliases                              |
+| ------------------ | ----------------- | ------------------------------------ |
+| Claude Code        | `claude`          | `claude-code`                        |
+| Codex CLI          | `codex`           |                                      |
+| Gemini CLI         | `gemini`          |                                      |
+| Qwen Code          | `qwen`            |                                      |
+| GitHub Copilot CLI | `copilot`         |                                      |
+| Cursor CLI         | `cursor-cli`      | `cursor-agent` (its binary)          |
+| OpenCode           | `opencode`        |                                      |
+| Amp                | `amp`             |                                      |
+| Goose              | `goose`           |                                      |
+| Grok Build         | `grok`            |                                      |
+| Antigravity CLI    | `antigravity-cli` | `agy` (its binary)                   |
+| Muse               | `muse`            |                                      |
+| ZCode              | `zcode`           |                                      |
+| MiniMax Code       | `minimax-code`    | `mcode` (its binary)                 |
+| Cursor (GUI)       | `cursor`          | `cursor-gui`, `cursor-app`           |
+| Antigravity (GUI)  | `antigravity`     | `antigravity-gui`, `antigravity-app` |
+
+These names are not the launcher's. `ah <agent>` and `--agent` keep each
+vendor binary's name, because that is what the user types already: `ah cursor`
+runs the Cursor CLI and `ah agy` the Antigravity CLI. In configuration,
+`cursor` is the Cursor GUI (the launcher's `ah cursor-gui`), and the Cursor
+CLI is `cursor-cli` or its binary-name alias `cursor-agent`; `antigravity` is
+the Antigravity GUI (`ah antigravity`), and the Antigravity CLI is
+`antigravity-cli` or its binary-name alias `agy`.
+
+A name is matched exactly: no case folding, and none of the launcher's other
+spellings (`cursorcli`, `anti-gravity`). Any other name fails validation,
+listing the names. An alias is read as its agent's name, which is what the
+schema, the launch report and `ah config --explain` show. Two spellings of one
+agent in one layer (`cursor` and `cursor-gui`, or `model-tiers.fast.agy` and
+`model-tiers.fast.antigravity-cli`) are a fault of the layer, reported at the
+second spelling; in different layers they are one agent's values, merged by
+precedence. (SAC-M12, approval: pending.)
 
 **Merge.** A scalar or array key resolves by layer precedence; an array is
 replaced whole. A keyed map (`formatters.<name>`, `model-aliases.<name>`)
@@ -295,7 +343,7 @@ Native target: `$COPILOT_HOME/settings.json`. Launcher-owned:
 `trustedFolders`, `autoUpdate`, `stream` (headless and custom-endpoint
 launches), and every key of `config.json`.
 
-### Cursor CLI (`cursor-cli`)
+### Cursor CLI (`cursor-cli`, alias `cursor-agent`)
 
 | Key                   | Type                                                 | Meaning                                   | Native target                             |
 | --------------------- | ---------------------------------------------------- | ----------------------------------------- | ----------------------------------------- |
@@ -361,7 +409,7 @@ Native target: the `crush.json` shape, written beside the session `crushrc`
 that `CRUSH_GLOBAL_CONFIG` names. Agent Harbor generates the `crushrc` itself,
 quoting every value; nothing from configuration is executed as shell text.
 
-### Antigravity CLI (`agy`)
+### Antigravity CLI (`antigravity-cli`, alias `agy`)
 
 | Key                         | Type                                                     | Meaning                                        | Native target                              |
 | --------------------------- | -------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------ |
@@ -408,7 +456,7 @@ KEY=JSON` per leaf. Launcher-owned: `schema_version`, `endpoint_transport`,
 Native target: the session's `~/.zcode/cli/config.json`. Launcher-owned:
 `features.mcp`, `hooks.enabled`, and `v2/provider_config.json`.
 
-### MiniMax Code (`minimax-code`)
+### MiniMax Code (`minimax-code`, alias `mcode`)
 
 | Key                  | Type                              | Meaning                              | Native target                                               |
 | -------------------- | --------------------------------- | ------------------------------------ | ----------------------------------------------------------- |

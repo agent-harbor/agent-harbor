@@ -113,9 +113,15 @@ impl Facets<'_> {
     }
 
     /// The record of a per-agent key (`agents.<agent>.model`), spelled with
-    /// the agent's `--agent` spelling as the facet records it.
+    /// the agent's configuration name as the facet records it.
     pub(super) fn per_agent(&self, key: &str) -> ConfigFacet {
-        self.get(&format!("agents.{}.{key}", self.target.agent.cli_arg()))
+        self.get(&format!("agents.{}.{key}", self.config_name()))
+    }
+
+    /// The launched agent's configuration name (`Agent-Specific.md` § Agent
+    /// names): what its `agent-config.agents.<agent>` keys are spelled with.
+    pub(super) fn config_name(&self) -> &'static str {
+        ah_config_types::agent_config::agents::config_agent_name(self.target.agent)
     }
 
     pub(super) fn agent(&self) -> AgentSoftware {

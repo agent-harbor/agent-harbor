@@ -20,7 +20,8 @@
 //! dotted key split at its dots, and an Amp key (Amp's settings keys are flat
 //! names that hold dots) one segment.
 
-/// The launcher-owned native paths of each agent, by `--agent` spelling.
+/// The launcher-owned native paths of each agent, by configuration name
+/// (`Agent-Specific.md` § Agent names).
 pub const LAUNCHER_OWNED_NATIVE: &[(&str, &[&[&str]])] = &[
     (
         // `ah claude`: its process `--settings` document carries the
@@ -108,7 +109,7 @@ pub const LAUNCHER_OWNED_NATIVE: &[(&str, &[&[&str]])] = &[
         ],
     ),
     (
-        "agy",
+        "antigravity-cli",
         &[
             &["trustedWorkspaces"],
             &["model"],

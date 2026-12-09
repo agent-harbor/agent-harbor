@@ -353,7 +353,10 @@ facet says the version can select
   `agent-config` schema it covers: most cover one path, `instructions` covers
   its `text`, `files` and the `inherit` switch that only steers their merge,
   `model-tiers` its three tiers, and a per-agent key (`agents.<agent>.model`)
-  is spelled with the agent's `--agent` name. A `supported` entry with no
+  is spelled with the agent's canonical configuration name
+  ([Agent-Specific.md § Agent names](Shared-Agent-Configuration/Agent-Specific.md#agent-names):
+  `cursor` for the Cursor GUI, `antigravity-cli` for agy; SAC-M12, approval:
+  pending), not its launcher spelling. A `supported` entry with no
   `native_form` is a value the agent needs nothing for: an agent that already
   reads `AGENTS.md`, an agent that adds no commit attribution, and
   `permissions.strict`, which Agent Harbor applies at launch (SAC-M6's

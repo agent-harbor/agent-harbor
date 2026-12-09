@@ -31,6 +31,7 @@ use ah_config_types::agent_config::{
 use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
 use ah_config_types::sandbox_profiles::ConfigLayerView;
 use ah_domain_types::AgentSoftware;
+use ah_domain_types::agent_config_names::config_agent_name;
 use serde_json::Value;
 
 /// A per-test log under `.result/sac-m12-tests/`, named on failure only.
@@ -471,12 +472,12 @@ prompt-mode = "coding"
     ] {
         let plan = launch.plan(&resolution, agent, version);
         log.record(&format!("{agent:?}"), (&plan.report, &plan.delivery));
-        let cli = agent.cli_arg();
+        let name = config_agent_name(agent);
         for report_line in plan
             .report
             .lines
             .iter()
-            .filter(|line| line.key.starts_with(&format!("agent-config.agents.{cli}.")))
+            .filter(|line| line.key.starts_with(&format!("agent-config.agents.{name}.")))
         {
             checked += 1;
             match report_line.result {
@@ -525,6 +526,129 @@ prompt-mode = "coding"
         "-c",
         "hide_agent_reasoning=true"
     ));
+}
+
+/// The `-cli` rule in a launch (`Agent-Specific.md` § Agent names): in
+/// configuration the bare `cursor` and `antigravity` are the GUI
+/// applications, `cursor-cli`/`antigravity-cli` the CLIs, and each alias
+/// (`cursor-agent`, `agy`, `cursor-gui`, `antigravity-app`) is read as its
+/// agent and reported under the canonical name. An item's `agents` list
+/// reads the same names.
+#[test]
+fn sac_m12_agent_names_follow_the_cli_rule() {
+    let mut log = TestLog::new("sac_m12_agent_names_follow_the_cli_rule");
+    let launch = Launch::new(AgentHome::Managed);
+    let resolution = resolve(&[user(
+        r#"
+[agent-config.agents.cursor]
+model = "cursor-gui-model"
+
+[agent-config.agents.cursor-agent]
+model = "cursor-cli-model"
+
+[agent-config.agents.agy]
+model = "agy-model"
+
+[agent-config.agents.antigravity-app]
+model = "antigravity-gui-model"
+
+[agent-config.commands.for-the-gui]
+description = "Only for the Cursor GUI"
+prompt = "x"
+agents = ["cursor"]
+
+[agent-config.commands.for-the-cli]
+description = "Only for the Cursor CLI, by its binary's name"
+prompt = "x"
+agents = ["cursor-agent"]
+"#,
+    )]);
+    log.record("resolution agents", &resolution.agents);
+    let names: Vec<&str> = resolution.agents.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        ["antigravity", "antigravity-cli", "cursor", "cursor-cli"],
+        "every alias is read as its agent's canonical name"
+    );
+
+    let for_only = |plan: &AgentConfigPlan, key: &str, owner: &str| {
+        let line = line(plan, key);
+        assert_eq!(line.result, ReportResult::Ignored, "{line:?}");
+        assert_eq!(line.detail, format!("for {owner} only"), "{line:?}");
+    };
+    let its_own = |plan: &AgentConfigPlan, key: &str| {
+        let line = line(plan, key);
+        assert!(
+            !line.detail.ends_with(" only"),
+            "the launched agent's own value is not another agent's: {line:?}"
+        );
+    };
+    let no_alias_keys = |plan: &AgentConfigPlan| {
+        for alias in ["cursor-agent", "agy", "cursor-gui", "antigravity-app"] {
+            assert!(
+                !plan
+                    .report
+                    .lines
+                    .iter()
+                    .any(|line| line.key.starts_with(&format!("agent-config.agents.{alias}."))),
+                "the report shows canonical names, not `{alias}`: {:#?}",
+                plan.report.lines
+            );
+        }
+    };
+
+    // `ah cursor` (the Cursor CLI): `agents.cursor` is the GUI's.
+    let cli = launch.plan(
+        &resolution,
+        AgentSoftware::CursorCli,
+        Some("2026.11.10-731fb78"),
+    );
+    log.record("cursor-cli", &cli.report);
+    its_own(&cli, "agent-config.agents.cursor-cli.model");
+    // Delivered through the facet record spelled with the canonical name.
+    let model = line(&cli, "agent-config.agents.cursor-cli.model");
+    assert_eq!(model.result, ReportResult::Delivered, "{model:?}");
+    assert!(model.detail.contains("cursor-cli-model"), "{model:?}");
+    for_only(&cli, "agent-config.agents.cursor.model", "cursor");
+    for_only(
+        &cli,
+        "agent-config.agents.antigravity-cli.model",
+        "antigravity-cli",
+    );
+    for_only(&cli, "agent-config.commands.for-the-gui", "cursor");
+    assert_ne!(
+        line(&cli, "agent-config.commands.for-the-cli").result,
+        ReportResult::Ignored,
+        "`cursor-agent` in an `agents` list is the Cursor CLI"
+    );
+    no_alias_keys(&cli);
+
+    // `ah cursor-gui` (the Cursor GUI): `agents.cursor` is its own.
+    let gui = launch.plan(&resolution, AgentSoftware::Cursor, None);
+    log.record("cursor gui", &gui.report);
+    its_own(&gui, "agent-config.agents.cursor.model");
+    for_only(&gui, "agent-config.agents.cursor-cli.model", "cursor-cli");
+    for_only(&gui, "agent-config.commands.for-the-cli", "cursor-agent");
+    no_alias_keys(&gui);
+
+    // `ah agy` (the Antigravity CLI) and `ah antigravity` (its GUI).
+    let agy = launch.plan(&resolution, AgentSoftware::AntiGravity, Some("1.5.5"));
+    log.record("antigravity-cli", &agy.report);
+    its_own(&agy, "agent-config.agents.antigravity-cli.model");
+    let model = line(&agy, "agent-config.agents.antigravity-cli.model");
+    assert_eq!(model.result, ReportResult::Delivered, "{model:?}");
+    assert!(model.detail.contains("agy-model"), "{model:?}");
+    for_only(&agy, "agent-config.agents.antigravity.model", "antigravity");
+    no_alias_keys(&agy);
+    let antigravity = launch.plan(&resolution, AgentSoftware::Antigravity, None);
+    log.record("antigravity gui", &antigravity.report);
+    its_own(&antigravity, "agent-config.agents.antigravity.model");
+    for_only(
+        &antigravity,
+        "agent-config.agents.antigravity-cli.model",
+        "antigravity-cli",
+    );
+    no_alias_keys(&antigravity);
 }
 
 /// Every file under `root` and its bytes.

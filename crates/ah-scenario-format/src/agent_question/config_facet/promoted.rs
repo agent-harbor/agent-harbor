@@ -3311,7 +3311,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
     ),
     no(
         AntiGravity,
-        "agents.agy.fallback-models",
+        "agents.antigravity-cli.fallback-models",
         "`fallbackModel` is an unknown setting",
     ),
     yes(
@@ -3324,7 +3324,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
         "agents.goose.fallback-models",
         "Goose has no fallback models",
     ),
-    unv(Cursor, "agents.cursor-gui.fallback-models", GUI_CURSOR),
+    unv(Cursor, "agents.cursor.fallback-models", GUI_CURSOR),
     unv(
         Antigravity,
         "agents.antigravity.fallback-models",
@@ -3389,7 +3389,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
     ),
     no(
         AntiGravity,
-        "agents.agy.secondary-model",
+        "agents.antigravity-cli.secondary-model",
         "Antigravity CLI has no secondary model",
     ),
     yes(
@@ -3402,7 +3402,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
         "agents.goose.secondary-model",
         "Goose has no secondary model",
     ),
-    unv(Cursor, "agents.cursor-gui.secondary-model", GUI_CURSOR),
+    unv(Cursor, "agents.cursor.secondary-model", GUI_CURSOR),
     unv(
         Antigravity,
         "agents.antigravity.secondary-model",
@@ -3458,7 +3458,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
     ),
     unv(
         AntiGravity,
-        "agents.agy.keymap",
+        "agents.antigravity-cli.keymap",
         "the location of Antigravity's `keybindings.json` was not found",
     ),
     no(
@@ -3471,7 +3471,7 @@ pub const PROMOTED_FACETS: &[ConfigFacetEntry] = &[
         "agents.goose.keymap",
         "Goose has no key bindings setting",
     ),
-    unv(Cursor, "agents.cursor-gui.keymap", GUI_CURSOR),
+    unv(Cursor, "agents.cursor.keymap", GUI_CURSOR),
     unv(Antigravity, "agents.antigravity.keymap", GUI_ANTIGRAVITY),
     unv(Zcode, "agents.zcode.keymap", ZCODE_NOT_RUN),
 ];

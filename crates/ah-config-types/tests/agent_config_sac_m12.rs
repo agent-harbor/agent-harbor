@@ -158,7 +158,7 @@ recipe-repo = "acme/recipes"
 goal = false
 worktree-mode = { new-session = "never" }
 
-[agent-config.agents.agy]
+[agent-config.agents.antigravity-cli]
 artifact-review = "agent-decides"
 
 [agent-config.agents.zcode]
@@ -251,6 +251,156 @@ model-source = "token_plan"
     }
     let empty = AgentConfigSection::default();
     assert!(agent_views(&empty.agents).is_empty());
+}
+
+/// The agent names of the `-cli` rule (`Agent-Specific.md` § Agent names):
+/// each spelling (the name, `-gui`, `-app`, the vendor binary's name) is read
+/// as its agent; the bare `cursor` and `antigravity` are the GUI
+/// applications; an agent written twice in one layer fails the layer at the
+/// second spelling; in two layers the spellings are one agent's values; a
+/// name is matched exactly.
+#[test]
+fn sac_m12_agent_names_follow_the_cli_rule() {
+    let mut log = TestLog::new("sac_m12_agent_names_follow_the_cli_rule");
+
+    // Each spelling, alone in a layer, lands on its canonical agent.
+    for (spelling, canonical) in [
+        ("claude", "claude"),
+        ("claude-code", "claude"),
+        ("cursor", "cursor"),
+        ("cursor-gui", "cursor"),
+        ("cursor-app", "cursor"),
+        ("cursor-cli", "cursor-cli"),
+        ("cursor-agent", "cursor-cli"),
+        ("antigravity", "antigravity"),
+        ("antigravity-gui", "antigravity"),
+        ("antigravity-app", "antigravity"),
+        ("antigravity-cli", "antigravity-cli"),
+        ("agy", "antigravity-cli"),
+        ("minimax-code", "minimax-code"),
+        ("mcode", "minimax-code"),
+    ] {
+        let body = format!("[agent-config.agents.{spelling}]\nmodel = \"m-{spelling}\"\n");
+        let faults = user_layer_faults(&mut log, &body);
+        assert!(faults.is_empty(), "`{spelling}` loads: {faults:?}");
+        let config = Layers::new(&body, "")
+            .load()
+            .agent_config(SessionPolicy::UNRESTRICTED, &NoConsent);
+        let agents: Vec<&str> = config.agents.keys().map(String::as_str).collect();
+        assert_eq!(agents, [canonical], "`{spelling}` is `{canonical}`");
+        assert_eq!(
+            config.agents[canonical].model.as_ref().map(|model| model.value.as_str()),
+            Some(format!("m-{spelling}").as_str())
+        );
+    }
+
+    // The bare names are the GUI applications: a Cursor CLI or Antigravity
+    // CLI key under them is another agent's key, and their table has the
+    // GUI's (keyless) shape.
+    for (body, key, needle) in [
+        (
+            "[agent-config.agents.cursor]\nhttp1 = true\n",
+            "agent-config.agents.cursor.http1",
+            "is a key of cursor-cli, not of cursor",
+        ),
+        (
+            "[agent-config.agents.antigravity]\nartifact-review = \"agent-decides\"\n",
+            "agent-config.agents.antigravity.artifact-review",
+            "is a key of antigravity-cli, not of antigravity",
+        ),
+        // Both present in one layer: the second spelling is at fault.
+        (
+            "[agent-config.agents.cursor]\nmodel = \"a\"\n\n\
+             [agent-config.agents.cursor-gui]\nmodel = \"b\"\n",
+            "agent-config.agents.cursor-gui",
+            "`cursor` and `cursor-gui` are the same agent (`cursor`); this layer sets both",
+        ),
+        (
+            "[agent-config.agents.cursor-gui]\nmodel = \"a\"\n\n\
+             [agent-config.agents.cursor-app]\nmodel = \"b\"\n",
+            "agent-config.agents.cursor-app",
+            "this layer sets both",
+        ),
+        (
+            "[agent-config.agents.antigravity-cli]\nmodel = \"a\"\n\n\
+             [agent-config.agents.agy]\nmodel = \"b\"\n",
+            "agent-config.agents.agy",
+            "`antigravity-cli` and `agy` are the same agent (`antigravity-cli`)",
+        ),
+        (
+            "[agent-config.agents.cursor-cli]\nmodel = \"a\"\n\n\
+             [agent-config.agents.cursor-agent]\nmodel = \"b\"\n",
+            "agent-config.agents.cursor-agent",
+            "this layer sets both",
+        ),
+        (
+            "[agent-config.model-tiers.fast]\nagy = \"a\"\nantigravity-cli = \"b\"\n",
+            "agent-config.model-tiers.fast.antigravity-cli",
+            "`agy` and `antigravity-cli` are the same agent (`antigravity-cli`)",
+        ),
+        // Names are exact: the launcher's other spellings are not read.
+        (
+            "[agent-config.agents.Cursor]\nmodel = \"a\"\n",
+            "agent-config.agents.Cursor",
+            "not an agent name of Shared Agent Configuration",
+        ),
+        (
+            "[agent-config.model-tiers.fast]\ncursorcli = \"a\"\n",
+            "agent-config.model-tiers.fast.cursorcli",
+            "not an agent name of Shared Agent Configuration",
+        ),
+        (
+            "[agent-config.commands.x]\ndescription = \"x\"\nprompt = \"x\"\n\
+             agents = [\"anti-gravity\"]\n",
+            "agent-config.commands.x.agents.0",
+            "not an agent name of Shared Agent Configuration",
+        ),
+    ] {
+        let faults = user_layer_faults(&mut log, body);
+        assert!(
+            faults.iter().any(|(fault, problem)| fault == key && problem.contains(needle)),
+            "{key} ({needle}) fails the layer for {body:?}: {faults:?}"
+        );
+    }
+
+    // Anti-vacuity for the lists: every spelling is a valid list entry.
+    let listed = "[agent-config.commands.x]\ndescription = \"x\"\nprompt = \"x\"\n\
+                  agents = [\"cursor\", \"cursor-gui\", \"cursor-app\", \"cursor-agent\", \
+                  \"antigravity-gui\", \"antigravity-app\", \"agy\", \"antigravity-cli\"]\n";
+    let faults = user_layer_faults(&mut log, listed);
+    assert!(
+        faults.is_empty(),
+        "every spelling is a list entry: {faults:?}"
+    );
+
+    // In two layers, two spellings are one agent: the higher layer's value
+    // wins, keyed by the canonical name (the model tiers too).
+    let resolved = Layers::new(
+        "[agent-config.agents.agy]\nmodel = \"from-user\"\n\
+         [agent-config.model-tiers.fast]\nagy = \"fast-user\"\n",
+        "[agent-config.agents.antigravity-cli]\nmodel = \"from-repo\"\n\
+         [agent-config.model-tiers.fast]\nantigravity-cli = \"fast-repo\"\n",
+    )
+    .load();
+    let config = resolved.agent_config(SessionPolicy::UNRESTRICTED, &NoConsent);
+    log.record("two layers", (&config.agents, &config.model_tiers));
+    let agents: Vec<&str> = config.agents.keys().map(String::as_str).collect();
+    assert_eq!(agents, ["antigravity-cli"]);
+    assert_eq!(
+        config.agents["antigravity-cli"]
+            .model
+            .as_ref()
+            .map(|model| model.value.as_str()),
+        Some("from-repo")
+    );
+    let fast: Vec<(&str, &str)> = config.model_tiers["fast"]
+        .iter()
+        .map(|(agent, model)| (agent.as_str(), model.value.as_str()))
+        .collect();
+    assert!(
+        fast.contains(&("antigravity-cli", "fast-repo")) && !fast.iter().any(|(a, _)| *a == "agy"),
+        "the model tier is keyed by the canonical name: {fast:?}"
+    );
 }
 
 /// A native leaf from the repository layer is withheld until consented,
