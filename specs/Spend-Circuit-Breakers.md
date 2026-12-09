@@ -1748,18 +1748,19 @@ own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`
    cap of the window as the layers resolve it at the approval, plus every
    approved top-up of the window, this one included. Its hard threshold is
    the policy's too. A policy edited since the trip is honoured, so the
-   ceiling an approval checks and reports is the one the gates weigh. On
-   the task's `campaign` `per_campaign` window, which the policy does not
-   cap, the cap is the task's own ceiling, as the turn gate weighs it
-   (§ "Boundary 1", item 1). When no current cap caps the window in the
-   tripped unit, there is nothing to approve: the session is released
-   (§ "Release when no cap blocks") and the approval is answered
-   `409 not_paused_by_budget`, or, when another of its caps still blocks
-   it, `409 session_paused_by_budget` naming that cap. _The task's own
-   ceiling as the base and these two replies are pending the operator's
-   review (M5 Spec Changes, the approval of a window no current cap caps)._
-   An absolute (`set`) ceiling is measured against the ceiling in force at the approval (the policy's
-   cap plus the window's approved top-ups), not the trip's.
+   ceiling an approval checks and reports is the one the gates weigh. When
+   the policy no longer caps the window in the tripped unit, there is
+   nothing to approve: the session is released automatically
+   (§ "Release when no cap blocks"). _Pending the operator's review (M5
+   Spec Changes, the approval of a window no current cap caps): on the
+   task's `campaign` `per_campaign` window, which the policy does not cap,
+   the cap is the task's own ceiling, as the turn gate weighs it
+   (§ "Boundary 1", item 1); an approval of a window no current cap caps
+   is answered `409 not_paused_by_budget`, or, when another of the
+   session's caps still blocks it, `409 session_paused_by_budget` naming
+   that cap._ An absolute (`set`) ceiling is measured against the ceiling
+   in force at the approval (the policy's cap plus the window's approved
+   top-ups), not the trip's.
 3. _The effective ceiling._ No ceiling is stored as a number. Every
    `SpendGate`, which is the proxies' turn gate, the dispatch gate and the
    Manager's turn gate, adds the approved top-ups of each limit's window
@@ -2019,7 +2020,7 @@ the cap that blocks is pending the operator's decision (M5 Spec Changes, the
 session still blocked by another cap)._
 
 _The caps weighed and the cadence of the pass (this paragraph) and the
-release on arrival (the end of the next paragraph) are pending the
+release on arrival (the end of the next paragraph, marked there) are pending the
 operator's review (M5 Spec Changes, the release's caps and triggers)._ The
 caps weighed are those of the session's turn gate: every policy cap a turn
 of the session is weighed against and its task's own ceiling, each raised by
@@ -2035,9 +2036,10 @@ While a cap still blocks, a message delivered to a `paused_by_budget`
 session, a Manager decision for one, and a plain `POST /sessions/{id}/resume`
 are refused with `409 session_paused_by_budget`. The reply names the cap that
 blocks and how to approve; only an approval resumes the session then, because
-a turn started another way would be refused by the gate again. A plain
-resume, a message through `POST /sessions/{id}/prompt` and a Manager decision
-weigh the session's caps when they arrive: when none blocks, the session is
+a turn started another way would be refused by the gate again. _Pending
+the operator's review (M5 Spec Changes, the release's caps and triggers):_ a
+plain resume, a message through `POST /sessions/{id}/prompt` and a Manager
+decision weigh the session's caps when they arrive: when none blocks, the session is
 released with the sessions paused on the same ceiling, and the message or
 decision is then delivered (a plain resume has nothing more to do). The other
 delivery routes refuse naming the cap the session's pause stands on.
