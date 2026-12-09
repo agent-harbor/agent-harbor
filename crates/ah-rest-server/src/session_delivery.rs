@@ -2748,10 +2748,16 @@ async fn deliver_to_session_as_inner(
         })?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
-    // A budget pause is released by an approval alone: a message would
-    // resume the session into a turn its spend gate refuses again.
+    // While a cap blocks it, a budget pause is released by an approval
+    // alone: a message would resume the session into a turn its spend gate
+    // refuses again. (The prompt route releases a pause no cap blocks before
+    // it delivers: `crate::budget_release::admit_continuation`.)
     if current_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if current_status != liveness_status {
         tracing::debug!(
@@ -2900,10 +2906,15 @@ pub async fn resume_session_continuation(
     session_id: &str,
     liveness_status: SessionStatus,
 ) -> ServerResult<bool> {
-    // A budget pause is resumed by an approval, which raises the ceiling
-    // first; a plain resume would start a turn the spend gate refuses.
+    // While a cap blocks it, a budget pause is resumed by an approval, which
+    // raises the ceiling first; a plain resume would start a turn the spend
+    // gate refuses.
     if liveness_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if matches!(
         liveness_status.liveness(),
@@ -2919,8 +2930,16 @@ pub async fn resume_session_continuation(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    // While a cap blocks it, a budget pause is resumed by an approval, which
+    // raises the ceiling first; a plain resume would start a turn the spend
+    // gate refuses. (The resume route releases a pause no cap blocks first:
+    // `crate::budget_release::admit_continuation`.)
     if current.session.status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     let org_id = current
         .session
@@ -3128,10 +3147,14 @@ pub async fn deliver_manager_decision(
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
-    // As for any delivery: only a budget approval resumes a budget pause,
-    // and the Manager never decides one.
+    // As for any delivery: while a cap blocks it, only a budget approval
+    // resumes a budget pause, and the Manager never decides one.
     if current_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if current_status != liveness_status {
         tracing::debug!(

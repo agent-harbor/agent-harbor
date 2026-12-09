@@ -15,7 +15,8 @@ last_updated: 2026-10-22
 > and ✓ M4 (the dispatch gate and soft warnings); ◐ M5 (graceful pause and
 > approval; the money figures of the Smart Inbox card wait on the server's
 > plan-cost pricing and on the currency rule, which awaits approval, and the
-> round H1 Spec Changes await approval); ◐ M6
+> round H1 Spec Changes and those of the release when no cap blocks await
+> approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
 > Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section, and the
 > approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ◐ M8 (the ledger's spend on the org chart, item 12 of that section; the per-person spend and the dollar figures in the WebUI wait on decisions, and its Spec Changes await approval); ◐ M10 (the task's own ceiling as a turn-gate scope, Boundary 1 item 1; how a raised ceiling resumes the paused session waits on a decision, installing the gate in the proxy that serves a session is an open issue, and its Spec Changes await approval). Milestones M0–M10 in
@@ -1747,11 +1748,17 @@ own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`
    cap of the window as the layers resolve it at the approval, plus every
    approved top-up of the window, this one included. Its hard threshold is
    the policy's too. A policy edited since the trip is honoured, so the
-   ceiling an approval checks and reports is the one the gates weigh. When
-   the policy no longer caps the window in the tripped unit, there is
-   nothing to approve: the session is released automatically
-   (§ "Release when no cap blocks"). An absolute (`set`) ceiling
-   is measured against the ceiling in force at the approval (the policy's
+   ceiling an approval checks and reports is the one the gates weigh. On
+   the task's `campaign` `per_campaign` window, which the policy does not
+   cap, the cap is the task's own ceiling, as the turn gate weighs it
+   (§ "Boundary 1", item 1). When no current cap caps the window in the
+   tripped unit, there is nothing to approve: the session is released
+   (§ "Release when no cap blocks") and the approval is answered
+   `409 not_paused_by_budget`, or, when another of its caps still blocks
+   it, `409 session_paused_by_budget` naming that cap. _The task's own
+   ceiling as the base and these two replies are pending the operator's
+   review (M5 Spec Changes, the approval of a window no current cap caps)._
+   An absolute (`set`) ceiling is measured against the ceiling in force at the approval (the policy's
    cap plus the window's approved top-ups), not the trip's.
 3. _The effective ceiling._ No ceiling is stored as a number. Every
    `SpendGate`, which is the proxies' turn gate, the dispatch gate and the
@@ -2006,14 +2013,34 @@ The event releases its Smart Inbox item, the open page of the pause is
 retracted, and the session is woken as step 5 of the approval's resume
 describes (§ "Authority Check and Audit Trail"). Sessions paused on the same
 ceiling (the same `pause_key`) are released together. A session that one of
-its caps still blocks stays paused on that cap.
-☐ Not implemented: [M5](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
+its caps still blocks stays paused on that cap. _Whether its pause, Smart
+Inbox item, page and approval target stay those of the first cap or move to
+the cap that blocks is pending the operator's decision (M5 Spec Changes, the
+session still blocked by another cap)._
+
+_The caps weighed and the cadence of the pass (this paragraph) and the
+release on arrival (the end of the next paragraph) are pending the
+operator's review (M5 Spec Changes, the release's caps and triggers)._ The
+caps weighed are those of the session's turn gate: every policy cap a turn
+of the session is weighed against and its task's own ceiling, each raised by
+its window's approved top-ups, read from the same ledger rollups.
+Only a spent USD or token cap blocks. The next turn's account is not known,
+so a USD cap is weighed as for a turn billed per token. The server weighs
+every paused session when it starts and then every 30 seconds (the
+budget-pause worker's pass, which releases before it retires idle
+processes), so a window that rolls over or a policy change is acted on
+within that interval.
 
 While a cap still blocks, a message delivered to a `paused_by_budget`
 session, a Manager decision for one, and a plain `POST /sessions/{id}/resume`
 are refused with `409 session_paused_by_budget`. The reply names the cap that
 blocks and how to approve; only an approval resumes the session then, because
-a turn started another way would be refused by the gate again.
+a turn started another way would be refused by the gate again. A plain
+resume, a message through `POST /sessions/{id}/prompt` and a Manager decision
+weigh the session's caps when they arrive: when none blocks, the session is
+released with the sessions paused on the same ceiling, and the message or
+decision is then delivered (a plain resume has nothing more to do). The other
+delivery routes refuse naming the cap the session's pause stands on.
 
 ---
 

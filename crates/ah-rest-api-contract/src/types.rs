@@ -7485,6 +7485,57 @@ pub struct SessionBudgetOverrideApprovedEvent {
     pub timestamp: u64,
 }
 
+/// Spend circuit-breaker: no cap blocks a session paused by budget any more,
+/// so its budget hold is cleared without an approval
+/// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks"). The
+/// window it was paused by rolled over, or the policy no longer caps that
+/// window in the tripped unit. It names the ceiling that tripped; no
+/// `spend_budget_overrides` row stands behind it. It releases the session's
+/// budget pause as [`SessionBudgetOverrideApprovedEvent`] does, and the
+/// session's `SessionResumed` (deliverer `system`) follows it.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudgetConstraintExpiredEvent {
+    /// The scope of the ceiling that tripped, spelled as in
+    /// [`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window of the ceiling that tripped. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that tripped. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// When the hold was cleared: Unix timestamp in milliseconds, like the
+    /// other session-lifecycle events.
+    pub timestamp: u64,
+}
+
+impl SessionBudgetConstraintExpiredEvent {
+    /// The release of the ceiling `pause` stood on, at `timestamp`
+    /// (milliseconds since the Unix epoch).
+    #[must_use]
+    pub fn of_pause(pause: &BudgetPauseState, timestamp: u64) -> Self {
+        Self {
+            scope: pause.scope.as_bytes().to_vec(),
+            window: pause.window.as_bytes().to_vec(),
+            unit: pause.unit.as_bytes().to_vec(),
+            timestamp,
+        }
+    }
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -8979,6 +9030,12 @@ pub enum SessionEvent {
     /// the session store before it is published. Appended last so every
     /// earlier SSZ union index is unchanged.
     SessionSupervision(SessionSupervisionEvent),
+    /// Spend circuit-breaker: no cap blocks the budget-paused session any
+    /// more, and its hold is cleared without an approval
+    /// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it.
+    BudgetConstraintExpired(SessionBudgetConstraintExpiredEvent),
 }
 
 /// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
@@ -9629,6 +9686,7 @@ impl SessionEvent {
             SessionEvent::SessionResumedKind(event) => event.timestamp,
             // Unix milliseconds, like the other session-lifecycle events.
             SessionEvent::SessionSupervision(event) => event.timestamp,
+            SessionEvent::BudgetConstraintExpired(event) => event.timestamp,
         }
     }
 
