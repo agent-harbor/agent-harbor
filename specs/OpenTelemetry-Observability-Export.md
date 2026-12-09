@@ -458,7 +458,7 @@ over OTLP (and optional Prometheus `/metrics` scrape on the daemon/server):
 | `gen_ai.client.token.usage`        | `Histogram` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`), `ah.role`, `ah.campaign_id` |
 | `gen_ai.client.operation.duration` | `Histogram` | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                                             |
 | `ah.llm.cost.usd`                  | `Counter`   | `USD`        | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                                                     |
-| `ah.prevented_halts.count`         | `Counter`   | `{recovery}` | `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role`                                 |
+| `ah.prevented_halts.count`         | `Counter`   | `{recovery}` | `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`, `overload_resume`), `ah.role`              |
 | `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                   |
 | `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                          |
 | `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                   |
@@ -485,7 +485,8 @@ records):
   store uses — with `ah.recovery.source` mapped from the derivation's source kind
   (`proxy_rotation` → `proxy_credential_rotation`, `proxy_rate_limit` →
   `proxy_rate_limit_absorb`, `anti_halting` → `anti_halting_resume`,
-  `dispatcher_restart`, `manager_resume` → `manager_reply`) and `ah.role` when known.
+  `dispatcher_restart`, `manager_resume` → `manager_reply`, `overload_resume`) and
+  `ah.role` when known.
   The same count is the session span's `ah.anti_halting.recoveries`.
 - `gen_ai.client.token.usage` records each `LlmRequest`'s tokens per type from the
   dialect-independent split the token derivation stores

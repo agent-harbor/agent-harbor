@@ -6006,8 +6006,12 @@ pub struct SessionProxySilenceEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub detail: Vec<u8>,
-    /// The `interventionId` of the open `AntiHaltingMonitor` incident this
-    /// silence is linked to, when one explains it; empty otherwise. UTF-8.
+    /// The open incident this silence is linked to, when one explains it;
+    /// empty otherwise. UTF-8. Either the `interventionId` of an open
+    /// `AntiHaltingMonitor` incident, or the provider overload the session
+    /// is held or stopped on: `overload-resume:<episodeId>` for an open
+    /// `OverloadResume` episode, `overload-sequence:<sequenceId>` for a held
+    /// sequence.
     #[serde(
         rename = "linkedInterventionId",
         serialize_with = "session_event_json::serialize_utf8",

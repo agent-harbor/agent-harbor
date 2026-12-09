@@ -470,6 +470,23 @@ pub async fn setup_for_recording(
     Some(setup)
 }
 
+/// The Class 1 publisher `ah agent record` hands its recorder
+/// ([`ah_tui::record::RecordArgs::proxy_silence_notifier`]): the session's
+/// own notification channel, for the silence incidents it records
+/// (HD-AREQ2) and the exhausted overload resumes it gives up on (HD-AREQ6,
+/// `specs/Halt-Discovery.md` → Stop). `None` when the recording names no
+/// session or the session has no queue, as for the monitor's stalls: the
+/// AHR file then holds them alone.
+pub async fn recording_notifier(
+    session_id: Option<&str>,
+) -> Option<ah_tui::record::ProxySilenceNotifierHandle> {
+    let session_id = session_id.map(str::trim).filter(|id| !id.is_empty())?;
+    let channel = session_channel(session_id).await?;
+    Some(ah_tui::record::ProxySilenceNotifierHandle::new(
+        std::sync::Arc::new(channel.proxy_silence_notifier(session_id)),
+    ))
+}
+
 /// The session's own notification channel: its queue in the database and
 /// organization its `ah agent monitor` reads — none when the session's server
 /// said it keeps no queue

@@ -263,3 +263,78 @@ async fn test_proxy_silence_is_suppressed_during_a_rate_limit_wait_out() {
         "a deliberate wait-out costs the reader no line"
     );
 }
+
+/// HD-AREQ6 (H6 D6): an overload-resume episode that took every scheduled
+/// attempt is published once, through the same production notifier the
+/// recorder holds, as one `trust: substrate` class-1
+/// `overload.resume.exhausted` line correlated by the session and the
+/// episode, whose summary states only what Agent Harbor computed. It is
+/// admitted only where the overload-resume producer is registered.
+///
+/// @tag halt-discovery
+#[tokio::test]
+async fn test_an_exhausted_overload_resume_is_one_class_one_line() {
+    let mut log = TestLog::new("overload-resume-exhausted-one-line");
+    let mut allowlist = AdmissionAllowlist::new();
+    register_proxy_silence_producer(&mut allowlist);
+    ah_notification_routing::register_overload_resume_producer(&mut allowlist);
+    let harness = QueueHarness::with_allowlist(allowlist).await;
+    let notifier = ProductionProxySilenceNotifier::new(
+        AgentSessionProgress::new(harness.queue.clone(), SOURCE),
+        ORG,
+        SESSION,
+        SESSION,
+    );
+    let exhausted = ah_notification_routing::OverloadResumeExhausted {
+        episode_id: "seq-7#1".to_string(),
+        attempts: 3,
+        held: Duration::from_secs(3_600),
+    };
+    notifier
+        .publish_overload_resume_exhausted(&exhausted)
+        .await
+        .expect("publish the exhaustion");
+    let events = drain(&harness).await;
+    log.record(format!("{events:#?}"));
+    assert_eq!(events.len(), 1, "one line per exhausted episode");
+    let line = &events[0];
+    assert_eq!(
+        line.kind.as_str(),
+        ah_notification_routing::OVERLOAD_RESUME_EXHAUSTED
+    );
+    assert_eq!(line.trust, Trust::Substrate);
+    assert_eq!(
+        line.correlation_id.as_deref(),
+        Some(
+            ah_notification_routing::overload_resume_exhausted_correlation_id(SESSION, "seq-7#1")
+                .as_str()
+        )
+    );
+    assert_eq!(
+        line.summary,
+        ah_notification_routing::overload_resume_exhausted_summary(SESSION, &exhausted)
+    );
+    assert!(
+        line.summary.contains("3 wakes") && line.summary.contains("seq-7#1"),
+        "the summary names the attempts and the episode: {}",
+        line.summary
+    );
+
+    // Default-deny: without the producer's registrar the line is refused.
+    let mut silence_only = AdmissionAllowlist::new();
+    register_proxy_silence_producer(&mut silence_only);
+    let refusing = QueueHarness::with_allowlist(silence_only).await;
+    let refused = ProductionProxySilenceNotifier::new(
+        AgentSessionProgress::new(refusing.queue.clone(), SOURCE),
+        ORG,
+        SESSION,
+        SESSION,
+    )
+    .publish_overload_resume_exhausted(&exhausted)
+    .await
+    .expect_err("an unregistered kind is refused at admission");
+    assert!(
+        refused.contains(ah_notification_routing::OVERLOAD_RESUME_EXHAUSTED),
+        "the refusal names the kind: {refused}"
+    );
+}

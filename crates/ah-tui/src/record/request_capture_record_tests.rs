@@ -895,6 +895,97 @@ fn a_silence_links_to_an_open_anti_halting_incident() {
     }
 }
 
+/// H6 D6: a silence the overload explains links to it instead of raising
+/// a second alarm (`specs/Halt-Discovery.md` → "The silence detector"): a
+/// request in flight while the proxy holds the turn links to the held
+/// sequence, and once the turn ended and an overload-resume episode is
+/// open, every class but `awaiting_tool` links to the episode. The AHR
+/// event names the link; nothing is published.
+#[test]
+#[serial_test::parallel(env)]
+fn a_silence_the_overload_explains_links_to_it() {
+    use ah_core::expected_events_client::{silence_classes, silence_states};
+    use ah_rest_api_contract::types::{
+        AwaitingInputKind, OVERLOAD_HOLD_PHASE_HANDED_OFF, SessionProxyOverloadHoldEvent,
+    };
+    let rule = ah_recorder::overload_resume::OverloadResumeMonitor::default();
+    let decide = |class: u8| {
+        let mut policy = RecorderSilencePolicy::new(
+            Arc::new(AtomicU64::new(0)),
+            Some("the session is non-interactive"),
+            Default::default(),
+        )
+        .with_overload_resume(rule.clone());
+        let recorded = policy
+            .decide(&silence_notification(
+                silence_states::OPENED,
+                class,
+                10,
+                true,
+            ))
+            .unwrap_or_else(|| panic!("class {class} is a halt"));
+        let link = match recorded.event {
+            SessionEvent::ProxySilence(event) => {
+                String::from_utf8(event.linked_intervention_id).expect("utf-8")
+            }
+            other => panic!("expected ProxySilence, got {other:?}"),
+        };
+        (recorded.channel == SilenceChannelAction::Silent, link)
+    };
+    assert_eq!(
+        decide(silence_classes::AWAITING_UPSTREAM),
+        (false, String::new()),
+        "nothing held: raised"
+    );
+
+    rule.observe(&SessionEvent::ProxyOverloadHold(
+        SessionProxyOverloadHoldEvent {
+            sequence_id: b"seq".to_vec(),
+            phase: OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes().to_vec(),
+            outcome: Vec::new(),
+            transport: b"mitm-http".to_vec(),
+            attempts: 1,
+            waited_ms: 50,
+            retry_after_secs: 1,
+            handoffs: 1,
+            held_ms: 50,
+            timestamp: 1,
+        },
+    ));
+    assert_eq!(
+        decide(silence_classes::AWAITING_UPSTREAM),
+        (true, "overload-sequence:seq".to_string()),
+        "a request the proxy holds is the held sequence's"
+    );
+    assert_eq!(
+        decide(silence_classes::ERROR_RETURNED),
+        (false, String::new()),
+        "nothing resumes that session yet: raised"
+    );
+
+    rule.observe(&SessionEvent::session_awaiting_input_kind(
+        "codex-task-complete",
+        AwaitingInputKind::TurnEnded,
+        2,
+    ));
+    for class in [
+        silence_classes::AWAITING_UPSTREAM,
+        silence_classes::ERROR_RETURNED,
+        silence_classes::TURN_ENDED,
+    ] {
+        assert_eq!(
+            decide(class),
+            (true, "overload-resume:seq#1".to_string()),
+            "class {class}: the open episode is resuming the session"
+        );
+    }
+    assert_eq!(
+        decide(silence_classes::AWAITING_TOOL),
+        (false, String::new()),
+        "a resumed turn stuck in a tool is a halt of its own"
+    );
+}
+
 /// A class this build does not know (a newer proxy) records nothing
 /// rather than an incident it cannot name.
 #[test]

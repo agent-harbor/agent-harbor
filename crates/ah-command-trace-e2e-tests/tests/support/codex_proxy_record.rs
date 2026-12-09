@@ -282,6 +282,40 @@ pub(crate) struct CodexRecordOptions {
     /// [`record_codex_interactive`] runs such a session, because it never
     /// ends by itself.
     pub(crate) interactive: bool,
+    /// Give the session a notification queue: a migrated daemon database in
+    /// the run's isolated `AH_HOME`, written directly by the recorder (no
+    /// daemon runs, and `AH_DAEMON_PID_FILE` names none, so the developer's
+    /// own daemon is never asked). [`class_one_lines`] reads it back.
+    pub(crate) notification_queue: bool,
+}
+
+/// The daemon database of a run's isolated `AH_HOME`
+/// ([`CodexRecordOptions::notification_queue`]).
+pub(crate) fn notification_database(dir: &Path) -> PathBuf {
+    dir.join(".test-ah-state").join("daemon.sqlite")
+}
+
+/// Every line on session `session_id`'s notification queue in the run's
+/// database, in order, as `ah agent monitor` reads them.
+pub(crate) async fn class_one_lines(
+    dir: &Path,
+    session_id: &str,
+) -> Vec<ah_notification_routing::NotificationEvent> {
+    let url = format!("sqlite:{}", notification_database(dir).display());
+    let store = ah_notification_routing::NotificationStore::open_at_url(&url)
+        .await
+        .expect("open the run's notification store");
+    ah_notification_routing::AgentEventQueue::new(
+        store.pool().clone(),
+        ah_notification_routing::AdmissionAllowlist::new(),
+    )
+    .read_from(
+        ah_local_db::DEFAULT_TENANT_ID,
+        session_id,
+        ah_notification_routing::NO_EVENT_SEEN,
+    )
+    .await
+    .expect("read the session's queue")
 }
 
 /// What a run left behind. The directory is kept until the caller removes it
@@ -862,6 +896,23 @@ async fn launch(run: CodexRecordRun, options: CodexRecordOptions) -> Launched {
     std::fs::create_dir_all(dir.join(".test-ah-state")).expect("create isolated AH_HOME");
     cmd.env("_AH_TEST_HOME", dir.join(".test-home"))
         .env("AH_HOME", dir.join(".test-ah-state"));
+    if options.notification_queue {
+        let database = notification_database(dir);
+        let url = format!("sqlite:{}", database.display());
+        drop(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("migrate the run's daemon database"),
+        );
+        drop(
+            ah_notification_routing::NotificationStore::open_at_url(&url)
+                .await
+                .expect("migrate the run's notification schema"),
+        );
+        cmd.env("AH_DAEMON_DB_PATH", &database)
+            .env("AH_DAEMON_PID_FILE", dir.join("no-daemon.pid"))
+            .env_remove("AH_TENANT_ID");
+    }
 
     Launched {
         cmd,

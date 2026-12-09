@@ -29500,7 +29500,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "The `interventionId` of the open `AntiHaltingMonitor` incident this\nsilence is linked to, when one explains it; empty otherwise. UTF-8."
+            "description": "The open incident this silence is linked to, when one explains it;\nempty otherwise. UTF-8. Either the `interventionId` of an open\n`AntiHaltingMonitor` incident, or the provider overload the session\nis held or stopped on: `overload-resume:<episodeId>` for an open\n`OverloadResume` episode, `overload-sequence:<sequenceId>` for a held\nsequence."
           },
           "silentMs": {
             "type": "integer",

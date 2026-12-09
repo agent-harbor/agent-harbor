@@ -754,9 +754,26 @@
       ah-domain-types, =a_repository_cannot_set_the_overload_resume_max_hold=
       and =request_capture_wrapper_hands_the_proxy_the_measured_overload_timing=
       in ah-cli, each red first and proven by a mutation.)
-    - [ ] A resumed session counted once as a prevented halt (new source in
+    - [X] A resumed session counted once as a prevented halt (new source in
       Prevented-Halts-Metric.md's table); exhaustion published as a Class 1
       line; an open episode suppresses a second silence alarm.
+      (=PreventedHaltsDerivation= counts an =OverloadResume= episode closed
+      =llm_traffic_succeeded= after a prompted wake once, as
+      =overload_resume=, and folds the resumed turn's absorbed overload into
+      it; the recorder publishes one =overload.resume.exhausted= class-1
+      line per exhausted episode (=OverloadResumeMonitor::subscribe_exhaustion=,
+      =record::overload_resume_notices=), and =ah agent record= now hands
+      its recorder the session's queue; a silence an open episode explains
+      (every class but =awaiting_tool=), or an =awaiting_upstream= silence
+      while a held sequence is open, links to it
+      (=overload-resume:= / =overload-sequence:= in =linkedInterventionId=)
+      and publishes nothing. =max_hold= under 1 ms is refused.
+      =codex_overload_resume_episode.rs= =resume_after_recovery_*= (counted
+      once) and =exhausted_wakes_send_no_prompt_rewriting= (one class-1
+      line), 19/19 on 0.154.0 and 0.167.1, red on 0.167.1 with the
+      derivation's resume source and the recorder's queue removed; unit
+      tests in ah-recorder, ah-analytics, ah-notification-routing, ah-tui
+      and ah-command-trace-server, each red first or proven by a mutation.)
 
 *** Verification
     Test-first: each test is shown failing on the code before the change.

@@ -413,7 +413,20 @@ pub struct OverloadResumeTracker {
     opened: u32,
     /// Probes sent so far in this recording, for their ids.
     probes: u64,
+    /// The held sequence the proxy has not ended yet: the latest one a
+    /// hand-off or a `failed` notice named, until its `ended` notice. Read
+    /// by [`Self::silence_link`]. Tracked whether or not the resume is on:
+    /// the proxy holds the turn either way.
+    held_sequence: Option<String>,
 }
+
+/// [`OverloadResumeTracker::silence_link`]'s prefix of a link to an open
+/// overload-resume episode: `overload-resume:<episode id>`.
+pub const SILENCE_LINK_EPISODE_PREFIX: &str = "overload-resume:";
+
+/// [`OverloadResumeTracker::silence_link`]'s prefix of a link to a held
+/// sequence: `overload-sequence:<sequence id>`.
+pub const SILENCE_LINK_SEQUENCE_PREFIX: &str = "overload-sequence:";
 
 impl OverloadResumeTracker {
     /// The rule under `config`.
@@ -457,6 +470,7 @@ impl OverloadResumeTracker {
     /// Under `max_attempts = 0` nothing arms and nothing opens: the feature
     /// is off ([`OverloadResumeConfig::enabled`]).
     pub fn observe_at(&mut self, event: &SessionEvent, now_ms: u64) -> Option<SessionEvent> {
+        self.follow_held_sequence(event);
         if !self.config.enabled() {
             return None;
         }
@@ -540,6 +554,54 @@ impl OverloadResumeTracker {
                 Some(opened)
             }
             _ => None,
+        }
+    }
+
+    /// What a session-silence incident of `class` (`awaiting_upstream`,
+    /// `awaiting_tool`, `error_returned` or `turn_ended`) links to instead
+    /// of raising an alarm of its own (`specs/Halt-Discovery.md` → "The
+    /// silence detector"), as the incident's link id; `None` when the
+    /// overload explains nothing and the incident is raised.
+    ///
+    /// - **An open episode** explains every class but `awaiting_tool`: the
+    ///   session is stopped on the overload and the episode is resuming it,
+    ///   while a resumed turn that stops inside a tool is a halt of its own.
+    ///   The link is [`SILENCE_LINK_EPISODE_PREFIX`] and the episode's id.
+    /// - **A held sequence with no episode** explains only
+    ///   `awaiting_upstream`: the proxy is holding the agent's request. The
+    ///   link is [`SILENCE_LINK_SEQUENCE_PREFIX`] and the sequence's id.
+    pub fn silence_link(&self, class: &str) -> Option<String> {
+        if let Some(episode) = self.open_episode() {
+            return (class != "awaiting_tool")
+                .then(|| format!("{SILENCE_LINK_EPISODE_PREFIX}{}", episode.id));
+        }
+        if class != "awaiting_upstream" {
+            return None;
+        }
+        self.held_sequence
+            .as_ref()
+            .map(|sequence| format!("{SILENCE_LINK_SEQUENCE_PREFIX}{sequence}"))
+    }
+
+    /// Follow the held sequence the proxy's notices name
+    /// ([`Self::silence_link`]): a hand-off or a `failed` notice holds it,
+    /// its `ended` notice releases it.
+    fn follow_held_sequence(&mut self, event: &SessionEvent) {
+        let SessionEvent::ProxyOverloadHold(hold) = event else {
+            return;
+        };
+        if hold.phase == OVERLOAD_HOLD_PHASE_ENDED.as_bytes() {
+            if self
+                .held_sequence
+                .as_ref()
+                .is_some_and(|held| held.as_bytes() == hold.sequence_id)
+            {
+                self.held_sequence = None;
+            }
+        } else if hold.phase == OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes()
+            || hold.phase == OVERLOAD_HOLD_PHASE_FAILED.as_bytes()
+        {
+            self.held_sequence = Some(String::from_utf8_lossy(&hold.sequence_id).into_owned());
         }
     }
 
@@ -736,6 +798,10 @@ pub struct OverloadResumeMonitor {
     tracker: Arc<Mutex<OverloadResumeTracker>>,
     /// Bumped whenever [`Self::observe`] changed the schedule.
     schedule: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Told of each episode that closed as
+    /// [`EpisodeCloseReason::AttemptsExhausted`]
+    /// ([`Self::subscribe_exhaustion`]).
+    exhaustion: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<OverloadResumeEpisode>>>>,
 }
 
 impl Default for OverloadResumeMonitor {
@@ -751,6 +817,7 @@ impl OverloadResumeMonitor {
         Self {
             tracker: Arc::new(Mutex::new(OverloadResumeTracker::new(config))),
             schedule: Arc::new(tokio::sync::watch::channel(0).0),
+            exhaustion: Arc::default(),
         }
     }
 
@@ -789,9 +856,52 @@ impl OverloadResumeMonitor {
 
     /// Run `f` on the tracker. A poisoned lock still holds a consistent
     /// tracker: every transition is a few field assignments.
+    ///
+    /// An episode `f` closes as [`EpisodeCloseReason::AttemptsExhausted`]
+    /// is reported to [`Self::subscribe_exhaustion`]'s receivers, after the
+    /// lock is released.
     pub fn with_tracker<R>(&self, f: impl FnOnce(&mut OverloadResumeTracker) -> R) -> R {
-        let mut tracker = self.tracker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        f(&mut tracker)
+        let (result, exhausted) = {
+            let mut tracker = self.tracker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let open_before = tracker.open_episode().map(|episode| episode.id.clone());
+            let result = f(&mut tracker);
+            // Only the transition: an episode open before `f` and closed as
+            // exhausted after it, so each is reported once.
+            let exhausted = open_before.and_then(|id| {
+                tracker
+                    .episode
+                    .as_ref()
+                    .filter(|episode| {
+                        episode.id == id
+                            && episode.state
+                                == EpisodeState::Closed(EpisodeCloseReason::AttemptsExhausted)
+                    })
+                    .cloned()
+            });
+            (result, exhausted)
+        };
+        if let Some(episode) = exhausted {
+            self.exhaustion
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|subscriber| subscriber.send(episode.clone()).is_ok());
+        }
+        result
+    }
+
+    /// A receiver told of every episode that closes as
+    /// [`EpisodeCloseReason::AttemptsExhausted`], once each, whichever
+    /// path closed it (the last wake's probe through [`Self::with_tracker`],
+    /// or the resumed turn's end through [`Self::observe`]): the recorder
+    /// publishes the Class 1 line of `specs/Halt-Discovery.md` → Stop from
+    /// it.
+    #[must_use]
+    pub fn subscribe_exhaustion(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<OverloadResumeEpisode> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.exhaustion.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(tx);
+        rx
     }
 }
 
@@ -1464,5 +1574,135 @@ mod tests {
         assert!(!changed(), "a turn end that changes nothing");
         assert!(monitor.observe_at(&ended("seq", "answered"), 2_200).is_some());
         assert!(changed(), "the episode closed");
+    }
+
+    /// D6: a silence the overload explains links to it instead of raising
+    /// a second alarm (`specs/Halt-Discovery.md` → "The silence
+    /// detector"). While an episode is open, every class but
+    /// `awaiting_tool` links to the episode: the session is stopped on the
+    /// overload and the episode is resuming it, whereas a resumed turn
+    /// stuck in a tool is a halt of its own. Before the turn ends, a
+    /// request held in flight (`awaiting_upstream`) links to the held
+    /// sequence, which the proxy is still holding; no other class does,
+    /// since nothing is resuming that session yet. Nothing links once the
+    /// sequence ended, and nothing links without one.
+    #[test]
+    fn a_silence_links_to_the_open_episode_or_the_held_sequence() {
+        let classes = [
+            "awaiting_upstream",
+            "awaiting_tool",
+            "error_returned",
+            "turn_ended",
+        ];
+        let links =
+            |tracker: &OverloadResumeTracker| classes.map(|class| tracker.silence_link(class));
+        let mut tracker = OverloadResumeTracker::new(scaled(1000));
+        assert_eq!(links(&tracker), [None, None, None, None], "nothing held");
+
+        tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 1);
+        let sequence = Some("overload-sequence:seq".to_string());
+        assert_eq!(
+            links(&tracker),
+            [sequence.clone(), None, None, None],
+            "the held sequence explains a request in flight only"
+        );
+        tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_FAILED, 1, 60), 2);
+        assert_eq!(
+            links(&tracker),
+            [sequence, None, None, None],
+            "a failed notice leaves the sequence open"
+        );
+
+        tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 2, 70), 3);
+        opened(tracker.observe_at(&turn_ended(), 4));
+        let episode = Some("overload-resume:seq#1".to_string());
+        assert_eq!(
+            links(&tracker),
+            [episode.clone(), None, episode.clone(), episode],
+            "the open episode explains every class but awaiting_tool"
+        );
+
+        resume_event(tracker.observe_at(&ended("seq", "answered"), 5));
+        assert_eq!(
+            links(&tracker),
+            [None, None, None, None],
+            "the answer ended the sequence and closed the episode"
+        );
+    }
+
+    /// The held sequence is tracked with the resume off too: the proxy
+    /// holds the turn whatever the recorder does after it.
+    #[test]
+    fn the_held_sequence_links_with_the_resume_off() {
+        let mut tracker = OverloadResumeTracker::new(scaled(0));
+        tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 1);
+        assert_eq!(
+            tracker.silence_link("awaiting_upstream").as_deref(),
+            Some("overload-sequence:seq")
+        );
+        tracker.observe_at(&ended("seq", "answered"), 2);
+        assert_eq!(tracker.silence_link("awaiting_upstream"), None);
+    }
+
+    /// D6: the monitor tells its exhaustion subscribers of an episode that
+    /// closed as `attempts_exhausted`, once, on either path that closes
+    /// one: the last wake's probe (the driver, through `with_tracker`) and
+    /// the last resumed turn ending without an answer (`observe`). Any
+    /// other close tells them nothing.
+    #[test]
+    fn the_monitor_reports_each_exhausted_episode_once() {
+        // The last wake's probe.
+        let monitor = OverloadResumeMonitor::new(scaled(1));
+        let mut exhausted = monitor.subscribe_exhaustion();
+        monitor.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 0);
+        monitor.observe_at(&turn_ended(), 0);
+        let probe_id = monitor.with_tracker(|tracker| tracker.wake_at(500)).unwrap().probe_id;
+        monitor.with_tracker(|tracker| {
+            tracker.probe_result_at(probe_id, ProbeOutcome::Overloaded, 501)
+        });
+        let episode = exhausted.try_recv().expect("the exhausted episode is reported");
+        assert_eq!(
+            (episode.id.as_str(), episode.attempts, episode.state),
+            (
+                "seq#1",
+                1,
+                EpisodeState::Closed(EpisodeCloseReason::AttemptsExhausted)
+            )
+        );
+        monitor.with_tracker(|tracker| tracker.close_at(EpisodeCloseReason::SessionEnded, 600));
+        assert!(exhausted.try_recv().is_err(), "reported once");
+
+        // The last resumed turn ending without an answer.
+        let monitor = OverloadResumeMonitor::new(scaled(1));
+        let mut exhausted = monitor.subscribe_exhaustion();
+        monitor.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 0);
+        monitor.observe_at(&turn_ended(), 0);
+        let probe_id = monitor.with_tracker(|tracker| tracker.wake_at(500)).unwrap().probe_id;
+        monitor.with_tracker(|tracker| {
+            tracker.probe_result_at(probe_id, ProbeOutcome::Recovered, 501);
+            tracker.prompt_sent_at(600)
+        });
+        assert!(exhausted.try_recv().is_err(), "the prompt is no exhaustion");
+        resume_event(monitor.observe_at(&turn_ended(), 2_000));
+        assert_eq!(
+            exhausted.try_recv().expect("reported").id,
+            "seq#1",
+            "the resumed turn ended without an answer and no attempt is left"
+        );
+        assert!(exhausted.try_recv().is_err(), "reported once");
+
+        // Other closes report nothing.
+        for close in [
+            EpisodeCloseReason::LlmTrafficSucceeded,
+            EpisodeCloseReason::HumanInput,
+            EpisodeCloseReason::SessionEnded,
+        ] {
+            let monitor = OverloadResumeMonitor::new(scaled(3));
+            let mut exhausted = monitor.subscribe_exhaustion();
+            monitor.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 0);
+            monitor.observe_at(&turn_ended(), 0);
+            monitor.with_tracker(|tracker| tracker.close_at(close, 10));
+            assert!(exhausted.try_recv().is_err(), "{close:?}");
+        }
     }
 }

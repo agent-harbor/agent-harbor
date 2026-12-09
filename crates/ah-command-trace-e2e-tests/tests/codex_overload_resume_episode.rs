@@ -113,12 +113,19 @@ struct Recorded {
     resumes: Vec<SessionOverloadResumeEvent>,
     /// `TurnEnded` waits recorded.
     turn_ends: usize,
+    /// The prevented halts the session's events count, by source `kind`,
+    /// one entry per episode: `ah_analytics::PreventedHaltsDerivation`, the
+    /// one rule every surface's count comes from.
+    prevented: Vec<&'static str>,
 }
 
 fn recorded(events: &[SessionEvent]) -> Recorded {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let mut recorded = Recorded::default();
+    let derivation = ah_analytics::PreventedHaltsDerivation::new();
+    let session = ah_analytics::SessionContext::new("session");
     for event in events {
+        recorded.prevented.extend(derivation.first_sighting(&session, event));
         match event {
             SessionEvent::ProxyOverloadHold(hold) => recorded.holds.push((
                 text(&hold.sequence_id),
@@ -628,6 +635,7 @@ async fn record_tui(
     scenario_yaml: String,
     ah_config: String,
     keystroke_on_open: bool,
+    notification_queue: bool,
     done: fn(&Recorded) -> bool,
     limit: Duration,
     settle: Duration,
@@ -651,6 +659,7 @@ async fn record_tui(
                 "stream_max_retries = 0".to_string(),
             ],
             ah_config: Some(ah_config),
+            notification_queue,
             ..CodexRecordOptions::default()
         },
         move |session| {
@@ -730,6 +739,7 @@ async fn assert_resume_after_recovery(path: ProxyPath) {
         overloaded_for(4_000),
         resume_config(10, "1s", "2s"),
         false,
+        false,
         closed_episode,
         Duration::from_secs(90),
         Duration::from_secs(2),
@@ -776,6 +786,14 @@ async fn assert_resume_after_recovery(path: ProxyPath) {
         prompt_requests(&run.request_log) >= 1,
         "Codex sent the resumed turn with the prompt; {context}"
     );
+    // H6 D6, Verification bullet 1: the episode is one prevented halt,
+    // counted once from the AHR's events by the metric's own rule, and
+    // nothing else in the session counts (the hand-offs reached Codex).
+    assert_eq!(
+        recorded.prevented,
+        vec![ah_analytics::prevented_halts::kind::OVERLOAD_RESUME],
+        "the resumed session is counted once: {recorded:?}; {context}"
+    );
     run.cleanup();
 }
 
@@ -790,6 +808,7 @@ async fn assert_human_keystroke_ends_the_episode(path: ProxyPath) {
         overloaded_for(600_000),
         resume_config(10, "5s", "10s"),
         true,
+        false,
         closed_episode,
         Duration::from_secs(90),
         // Past the first wake the episode would have taken.
@@ -827,6 +846,7 @@ async fn assert_exhausted_wakes_send_no_prompt(path: ProxyPath) {
         overloaded_for(600_000),
         resume_config(3, "500ms", "1s"),
         false,
+        true,
         closed_episode,
         Duration::from_secs(90),
         Duration::from_secs(2),
@@ -858,6 +878,29 @@ async fn assert_exhausted_wakes_send_no_prompt(path: ProxyPath) {
         "one probe per wake; {context}"
     );
     assert_eq!(prompt_requests(&run.request_log), 0, "no prompt; {context}");
+    // H6 D6, Verification bullet 4: the exhaustion is published as exactly
+    // one class-1 line on the session's notification queue, and the
+    // episode prevented no halt.
+    let lines = class_one_lines(&run.dir, &run.session_id).await;
+    let exhausted: Vec<_> = lines
+        .iter()
+        .filter(|line| line.kind.as_str() == ah_notification_routing::OVERLOAD_RESUME_EXHAUSTED)
+        .collect();
+    assert_eq!(
+        exhausted.len(),
+        1,
+        "one class-1 line for the exhausted episode: {lines:#?}; {context}"
+    );
+    assert!(
+        exhausted[0].summary.contains(&run.session_id)
+            && exhausted[0].summary.contains("3 wakes")
+            && exhausted[0].trust == ah_notification_routing::Trust::Substrate,
+        "the line names the session and its wakes: {lines:#?}; {context}"
+    );
+    assert!(
+        recorded.prevented.is_empty(),
+        "an exhausted episode prevented nothing: {recorded:?}; {context}"
+    );
     run.cleanup();
 }
 
@@ -873,6 +916,7 @@ async fn assert_wake_times_double_to_the_cap(path: ProxyPath) {
         "hd-resume-schedule",
         overloaded_for(600_000),
         resume_config(6, "500ms", "2s"),
+        false,
         false,
         closed_episode,
         Duration::from_secs(90),
@@ -915,6 +959,7 @@ async fn assert_disabled_resume_sends_no_probe(path: ProxyPath) {
         "hd-resume-disabled",
         overloaded_for(600_000),
         resume_config(0, "500ms", "1s"),
+        false,
         false,
         |recorded| {
             recorded.turn_ends >= 1 && recorded.holds.iter().any(|hold| hold.1 == "handed_off")

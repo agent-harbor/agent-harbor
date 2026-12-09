@@ -3524,6 +3524,9 @@ struct RecorderSilencePolicy {
     /// recorded but not published). Only a recorded period gets a `closed`
     /// event, and only a published one is retracted.
     raised: std::collections::HashMap<Vec<u8>, bool>,
+    /// The session's overload-resume rule: an open episode or held sequence
+    /// that explains a silence is linked like an open stall (H6 D6).
+    overload_resume: ah_recorder::overload_resume::OverloadResumeMonitor,
 }
 
 /// Whether an open Anti-Halting Monitor stall incident can explain a silence
@@ -3602,7 +3605,17 @@ impl RecorderSilencePolicy {
             unattended,
             open_incidents,
             raised: std::collections::HashMap::new(),
+            overload_resume: Default::default(),
         }
+    }
+
+    /// Link silences to `rule`'s open episode or held sequence.
+    fn with_overload_resume(
+        mut self,
+        rule: ah_recorder::overload_resume::OverloadResumeMonitor,
+    ) -> Self {
+        self.overload_resume = rule;
+        self
     }
 
     /// Whether a human typed into the session after `at_ns`.
@@ -3725,13 +3738,19 @@ impl RecorderSilencePolicy {
                         "a session silence is linked to an open anti-halting incident"
                     );
                 }
-                let linked_id =
-                    linked.as_ref().map(|open| open.intervention_id.clone()).unwrap_or_default();
+                // Else the overload the session is held or stopped on
+                // (`OverloadResumeTracker::silence_link`), prefixed by kind.
+                let linked_id = linked
+                    .as_ref()
+                    .map(|open| open.intervention_id.clone())
+                    .or_else(|| self.overload_resume.with_tracker(|rule| rule.silence_link(class)));
+                let linked = linked_id.is_some();
+                let linked_id = linked_id.unwrap_or_default();
                 let detail = String::from_utf8_lossy(&data.detail).into_owned();
                 // Linked: the monitor's own `stall.concluded` already told the
                 // reader what is wrong, so this is recorded with the link and
                 // raises nothing of its own.
-                let channel = match linked.is_some() {
+                let channel = match linked {
                     true => SilenceChannelAction::Silent,
                     false => SilenceChannelAction::Publish(ah_notification_routing::ProxySilence {
                         incident_id: incident_id.clone(),
@@ -6312,6 +6331,7 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
 
 pub mod overload_probe;
 mod overload_resume_driver;
+mod overload_resume_notices;
 pub mod runner_supervision;
 mod session_containment;
 mod upgrade_stop;
@@ -12189,6 +12209,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // HD-AREQ6: the overload-resume driver's way to the capture's provider
     // probe, over the notification connection the listener below makes.
     let overload_probe_link = overload_probe::OverloadProbeLink::default();
+    // H6 D6: the one overload-resume rule, shared with the silence policy;
+    // an episode it closes as exhausted is published on the channel.
+    let overload_resume_rule = overload_resume_notices::rule(args.overload_resume.as_ref());
+    overload_resume_notices::spawn_exhaustion_alarm(
+        &overload_resume_rule,
+        args.proxy_silence_notifier.as_ref().map(ProxySilenceNotifierHandle::notifier),
+    );
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -12206,7 +12233,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             Arc::clone(&attended_at_ns),
             unattended_session_reason,
             open_stall_incidents.clone(),
-        );
+        )
+        .with_overload_resume(overload_resume_rule.clone());
         let silence_event_tx = silence_event_tx.clone();
         let silence_notifier = args
             .proxy_silence_notifier
@@ -13193,9 +13221,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // HD-AREQ6: the overload-resume rule runs under the launcher's
     // `[anti_halting.overload_resume]`, set before any session event is
     // written through it.
-    if let Some(config) = args.overload_resume.clone() {
-        session.set_overload_resume_config(config);
-    }
+    session.set_overload_resume(overload_resume_rule);
     session.attach_backlog(pty_backlog);
     #[cfg(unix)]
     if let Some(channel) = supervisor_stop {

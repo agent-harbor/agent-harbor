@@ -1909,6 +1909,7 @@ dependencies = [
  "ah-ipc",
  "ah-llm-cost",
  "ah-local-db",
+ "ah-notification-routing",
  "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",

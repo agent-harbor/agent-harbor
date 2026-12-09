@@ -552,7 +552,7 @@ record` (interactive or `--headless`) declares it, and only while the
   it has held the turn,
   measured on the proxy's clock from that first overload. A silence
   incident raised while a sequence is open links to the sequence by its id
-  instead of raising a separate alarm (H6, last deliverable).
+  instead of raising a separate alarm (**The silence detector**, below).
 - **The AHR record.** The recorder writes each notice as a
   `ProxyOverloadHold` event and each episode transition as an
   `OverloadResume` event:
@@ -680,6 +680,19 @@ record` (interactive or `--headless`) declares it, and only while the
   and the next wake's probe decides (the manager's design
   (anti-halting-mgr, 2026-12-05)); the sequence stays open too, so the
   resumed turn's answer still ends it and closes the episode.
+  The Class 1 line is one `overload.resume.exhausted` event
+  ([Agent-Notification-Channel.md § "1. Halting and stall detection"](Agent-Notification-Channel.md#1-halting-and-stall-detection)),
+  published once per episode by the recorder that ran its schedule, on the
+  session's own queue: `trust: substrate`, correlated by the session and
+  the episode, its summary naming the session, the episode, the wakes taken
+  and how long the proxy had held the turn. It is published whichever way
+  the last attempt failed (its probe, or the turn its prompt resumed ending
+  without an answer), and never retracted: Agent Harbor has stopped
+  resuming the session. A session with no notification queue (none named,
+  or its server keeps none) has the episode's `closed` event as its only
+  record, and the recorder logs that. `ah agent record` hands its recorder
+  the session's queue as the direct launchers do, for this line and for
+  the silence incidents it records.
   `max_attempts` is reached as soon as the episode cannot take another
   attempt: when the probe of its `max_attempts`-th wake does not find the
   provider answering, or when the turn that wake's prompt resumed ends
@@ -703,9 +716,35 @@ record` (interactive or `--headless`) declares it, and only while the
     end: the old recorder writes no close.
 - **Count it.** A resumed session is a prevented halt
   ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md), source "Resumed
-  after an overload"), one count per episode.
-- **The silence detector.** A silence incident raised while an episode is
-  open links to the episode instead of raising a second alarm.
+  after an overload"), one count per episode: an episode that closed
+  `llm_traffic_succeeded` after its prompt was typed. An episode closed for
+  a human, the session's end or exhaustion is not counted, nor one whose
+  traffic succeeded with no prompt typed. The resumed turn's request may
+  meet an overload the proxy absorbs; that absorbed overload is the
+  answer that closes the episode, so it is not counted a second time under
+  "Rate-limit absorbed".
+- **The silence detector.** A silence the overload explains links to it
+  instead of raising a second alarm: the incident is written to the AHR
+  with the link in `linkedInterventionId`, and nothing is published for it
+  on the notification channel, as for a silence an open Anti-Halting
+  Monitor incident explains (§ "Session silence detection"). The link
+  names its kind: `overload-resume:<episode id>` or
+  `overload-sequence:<sequence id>`.
+  - **An open episode** explains every class but `awaiting_tool`: the
+    session is stopped on the overload and the episode is resuming it,
+    while a resumed turn that stops inside a tool is a halt of its own and
+    is raised.
+  - **A held sequence with no open episode** (a hand-off was delivered and
+    no answer has followed: before the turn ends, with the resume off, or
+    after an episode closed without the answer) explains only
+    `awaiting_upstream`: the proxy is holding the agent's request. Another
+    class there is raised, since nothing is resuming that session.
+    Linking to the held sequence is the manager's call (anti-halting-mgr,
+    2026-12-02, pending the operator's confirmation).
+    The sequence is followed whether or not the resume is on, since the
+    proxy holds the turn either way.
+  - An Anti-Halting Monitor incident that explains the silence takes
+    precedence; with neither, the incident is raised as before.
 
 ### Configuration
 
@@ -714,15 +753,17 @@ record` (interactive or `--headless`) declares it, and only while the
 max_attempts = 1000        # 0 disables; at the cap this is about 10 days
 first_interval = "2m"      # humantime; a bare number is refused
 max_interval = "15m"
-max_hold = "60m"           # HD-AREQ7: one turn's total overload hold; a zero is refused
+max_hold = "60m"           # HD-AREQ7: one turn's total overload hold; under 1ms is refused
 prompt = "The session was interrupted due to Codex server overload. Please resume all work. (Sent automatically by Agent Harbor.)"
 ```
 
 The defaults are agent-proposed apart from those HD-AREQ6 states (a very
 high `max_attempts`, a cap of about 15 minutes) and HD-AREQ7 states
 (`max_hold`, 60 minutes). The table also refuses a
-zero `first_interval`, a `first_interval` longer than `max_interval`, a zero
-`max_hold` and an empty `prompt`; a refused value is reported, naming the key, and the
+zero `first_interval`, a `first_interval` longer than `max_interval`, a
+`max_hold` under 1 ms (zero included: the cap reaches the proxy in whole
+milliseconds, where a shorter one would read `0`, which is no cap) and an
+empty `prompt`; a refused value is reported, naming the key, and the
 defaults apply, as for any unusable `[anti_halting]` value
 ([Configuration.md](Configuration.md#anti_haltingoverload_resume-section)).
 `prompt` and `max_attempts` are read from trusted scopes only (the user's
@@ -776,8 +817,11 @@ A silence incident is written to the session's AHR and delivered through the
 [notification channel](Agent-Notification-Channel.md). When the
 `AntiHaltingMonitor` already has an open incident that explains the silence (a
 hang it diagnosed, a process timeout it is tracking), the silence incident
-links to it instead of raising a second alarm. One incident is raised per
-silent period; new LLM traffic closes it.
+links to it instead of raising a second alarm. So does a silence a provider
+overload explains: the session's open overload-resume episode, or the held
+sequence of a request the proxy is still holding (§ "Resuming after an
+overload the proxy could not absorb" → "The silence detector"). One incident
+is raised per silent period; new LLM traffic closes it.
 
 ## Investigation of silent sessions
 

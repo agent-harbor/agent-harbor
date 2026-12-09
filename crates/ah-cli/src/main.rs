@@ -1096,6 +1096,13 @@ async fn run() -> Result<()> {
                 )
                 .await
                 .map(Box::new);
+                // HD-AREQ2/HD-AREQ6: the session's Class 1 publisher, for its
+                // silence incidents and its exhausted overload resumes.
+                if args.proxy_silence_notifier.is_none() {
+                    args.proxy_silence_notifier =
+                        ah_cli::live_anti_halting::recording_notifier(args.session_id.as_deref())
+                            .await;
+                }
                 // LRC-AREQ1: a recorded agent in remote-proxy mode has its
                 // usage records from the hub that vouches for the proxy. A
                 // direct launcher that runs the recorder in-process hands it

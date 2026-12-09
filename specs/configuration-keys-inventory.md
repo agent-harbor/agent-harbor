@@ -701,7 +701,7 @@ Codex server overload. Please resume all work. (Sent automatically by Agent Harb
 - `anti_halting.overload_resume.max_hold` (duration text, default `"60m"`) - The longest the
   capture proxy holds one agent turn in total on provider overloads, across the agent's
   re-sends; past it each overload is handed back at once and the resume schedule takes over.
-  Needs a unit and must be longer than zero. Not read by the recorder's schedule: `ah agent
+  Needs a unit and must be at least 1ms. Not read by the recorder's schedule: `ah agent
 record` declares it to the capture proxy of the command it records
   (`AH_OVERLOAD_MAX_TURN_HOLD_MS`, `llm-api-proxy`'s `OverloadPolicy::max_turn_hold_ms`), and
   only while the resume is on. Trusted scopes only

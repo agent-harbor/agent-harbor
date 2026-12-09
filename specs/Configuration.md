@@ -3929,8 +3929,9 @@ HD-AREQ6), typed by `OverloadResumeSettings` beside `ProxySilenceSettings`.
 Every duration **requires a unit**, like every other `[anti_halting]`
 duration: a bare number is refused. The table also refuses a
 `first_interval` of zero, a `first_interval` longer than `max_interval`, a
-`max_hold` of zero, an empty `prompt` and a `max_attempts` that is not a
-whole number in range.
+`max_hold` under 1 ms (zero included: the cap reaches the proxy in whole
+milliseconds, where a shorter one would read `0`, which means no cap), an
+empty `prompt` and a `max_attempts` that is not a whole number in range.
 
 `max_hold` (HD-AREQ7) is not part of the recorder's schedule: `ah agent
 record` declares it to the capture proxy of the command it records, which

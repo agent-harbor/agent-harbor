@@ -893,8 +893,9 @@ impl Default for AntiHaltingSettings {
 /// in total, across the agent's re-sends, before it stops absorbing and
 /// hands the overload back at once. It does not pace the recorder: the
 /// recorder declares it to the capture proxy of the command it records
-/// (`ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`). A
-/// positive duration with a unit, default 60 minutes.
+/// (`ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`), in
+/// whole milliseconds. A duration with a unit, at least 1ms, default 60
+/// minutes.
 ///
 /// **This subsection takes the underscore spelling only**, as
 /// `[anti_halting.proxy_silence]` does and for the same reason: the floor
@@ -975,12 +976,18 @@ impl OverloadResumeSettings {
                     .to_string(),
             );
         }
-        if self.max_hold.is_zero() {
-            return Err(
-                "[anti_halting.overload_resume] max_hold must be longer than zero: a zero cap \
-                 would hand every overload back at once, with no absorption at all"
-                    .to_string(),
-            );
+        // Under 1ms, zero included: a zero cap would hand every overload
+        // back at once, and the cap reaches the proxy in whole milliseconds
+        // (`AH_OVERLOAD_MAX_TURN_HOLD_MS`), where a shorter one reads `0`,
+        // which the proxy takes for no cap at all.
+        if self.max_hold < Duration::from_millis(1) {
+            return Err(format!(
+                "[anti_halting.overload_resume] max_hold ({}us) must be at least 1ms: a zero cap \
+                 would hand every overload back at once, with no absorption at all, and the cap \
+                 is declared to the proxy in whole milliseconds, where a shorter one would read \
+                 0, which is no cap",
+                self.max_hold.as_micros()
+            ));
         }
         Ok(())
     }
@@ -2877,6 +2884,11 @@ mod tests {
         }))
         .expect("a scaled cap loads");
         assert_eq!(scaled.overload_resume.max_hold, Duration::from_millis(750));
+        let shortest: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload_resume": { "max_hold": "1ms" }
+        }))
+        .expect("the shortest cap the proxy can be told loads");
+        assert_eq!(shortest.overload_resume.max_hold, Duration::from_millis(1));
         let round_trip: AntiHaltingSettings =
             serde_json::from_value(serde_json::to_value(&settings).expect("serialize"))
                 .expect("the written settings read back");
@@ -2907,6 +2919,32 @@ mod tests {
             !notices.iter().any(|notice| notice.key.contains("max_hold")),
             "max_hold is a key of the table: {notices:#?}"
         );
+    }
+
+    /// A `max_hold` under a millisecond is refused like a zero one. The
+    /// cap reaches the proxy in whole milliseconds
+    /// (`AH_OVERLOAD_MAX_TURN_HOLD_MS`), where such a value reads `0`, and
+    /// `0` there means no cap at all: the opposite of what was asked. The
+    /// configuration's own duration text has no unit below `ms`, so this
+    /// guards the settings built in code, which `validate` checks too.
+    #[test]
+    fn test_overload_resume_max_hold_under_a_millisecond_is_refused() {
+        for short in [Duration::from_micros(500), Duration::from_micros(999)] {
+            let settings = OverloadResumeSettings {
+                max_hold: short,
+                ..OverloadResumeSettings::default()
+            };
+            let error = settings.validate().expect_err("a sub-millisecond cap is refused");
+            assert!(
+                error.contains("max_hold") && error.contains("1ms"),
+                "{short:?} is refused, naming max_hold and the 1ms floor: {error}"
+            );
+        }
+        let shortest = OverloadResumeSettings {
+            max_hold: Duration::from_millis(1),
+            ..OverloadResumeSettings::default()
+        };
+        assert_eq!(shortest.validate(), Ok(()), "1ms is the shortest cap");
     }
 
     /// `max_attempts = 0` disables overload resume (HD-AREQ6); any other
