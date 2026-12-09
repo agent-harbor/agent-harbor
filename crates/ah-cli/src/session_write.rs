@@ -37,8 +37,9 @@ use serde::{Deserialize, Serialize};
 
 /// The version of the request this module and the daemon's executor speak. A
 /// daemon that speaks another version answers [`SessionWriteReply::Unsupported`]
-/// and the wrapper writes the registry itself.
-pub const SESSION_WRITE_PROTOCOL_VERSION: u32 = 1;
+/// and the wrapper writes the registry itself. Defined beside the registry
+/// operations in `ah-core`, which the crates below this one send.
+pub use ah_core::session_registry_wire::{RegistryOp, SESSION_WRITE_PROTOCOL_VERSION};
 
 /// How long a wrapper waits for the daemon to perform an operation that does
 /// no Git capture. Past it the daemon is busy on its own database, which is a
@@ -257,65 +258,6 @@ pub enum SessionOp {
     /// [`SessionWriteReply::Registry`]; an older daemon cannot decode it and
     /// declines it.
     Registry(RegistryOp),
-}
-
-/// A named operation on the session registry ([`SessionOp::Registry`]): what
-/// the processes on a hub's host other than the daemon read and write there.
-/// Each names what the registry does, never SQL, and the daemon performs it
-/// with the same code a SQLite host runs on its file
-/// ([`crate::daemon::session_writer::execute_registry`]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "registry", rename_all = "snake_case")]
-pub enum RegistryOp {
-    /// The session's row: `Option<SessionRecord>`.
-    Get { session_id: String },
-    /// The session's persisted account affinity:
-    /// `Option<SessionAccountAffinity>`.
-    AccountAffinity { session_id: String },
-    /// The live sessions per account: a map of counts.
-    LiveAccountSessionCounts,
-    /// The latest values of every account-limit window: `Vec<WindowValues>`.
-    LatestLimitWindows,
-    /// Re-bind a resumed session's account, moving it from dormant to
-    /// resuming, with the launcher's own choice: `ResumedAccountBinding`.
-    ResumeAccountAffinity {
-        session_id: String,
-        candidates: Vec<ah_local_db::ResumeAccountCandidate>,
-        choice: Option<String>,
-        at_ms: u64,
-    },
-    /// Complete resuming to live: `bool`, whether it was resuming.
-    MarkResumedLive { session_id: String },
-    /// Record the session's account affinity: `bool`, whether it was recorded.
-    RecordAccountAffinity {
-        session_id: String,
-        affinity: ah_domain_types::SessionAccountAffinity,
-    },
-    /// Record the launch's workspace facts: `bool`, whether the row exists.
-    RecordWorkspaceFacts {
-        session_id: String,
-        facts: ah_domain_types::WorkspaceFacts,
-    },
-    /// Append a `log` event to the session's events (a launch's account
-    /// notice): nothing.
-    RecordAccountNotice { session_id: String, payload: String },
-}
-
-impl RegistryOp {
-    /// Whether, on a hub with no daemon answering, this operation fails at
-    /// once instead of queueing behind the handle's earlier writes. Every
-    /// read does, and so do the two state transitions: a re-bind replayed
-    /// later could re-bind a session another launch has resumed meanwhile,
-    /// and completing resuming to live follows only a re-bind the daemon
-    /// performed. Only the records that read nothing queue.
-    pub fn fails_fast(&self) -> bool {
-        !matches!(
-            self,
-            Self::RecordAccountAffinity { .. }
-                | Self::RecordWorkspaceFacts { .. }
-                | Self::RecordAccountNotice { .. }
-        )
-    }
 }
 
 impl SessionOp {
@@ -604,6 +546,58 @@ impl SessionWriteRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session-write payload a registry operation is sent with from below
+    /// `ah-cli` (`ah_core::session_registry_wire`, the recorder's and the
+    /// TUI's registry reads) is the one `SessionWriteRequest` encodes, and the
+    /// reply is read the way `SessionWriteReply` writes it.
+    #[test]
+    fn the_registry_payload_built_below_ah_cli_is_the_requests_own() {
+        use ah_core::session_registry_wire::{registry_reply_value, registry_request_payload};
+        let database = PathBuf::from("/state/daemon.sqlite");
+        for op in [
+            RegistryOp::AccountAffinity {
+                session_id: "ses-1".to_string(),
+            },
+            RegistryOp::LiveAccountSessionCounts,
+        ] {
+            let ours = serde_json::to_value(SessionWriteRequest {
+                version: SESSION_WRITE_PROTOCOL_VERSION,
+                database: database.clone(),
+                run_id: "registry-read".to_string(),
+                reviewers: Vec::new(),
+                launch_baseline_wait_ms: None,
+                op: SessionOp::Registry(op.clone()),
+            })
+            .expect("encode the request");
+            let theirs: serde_json::Value = serde_json::from_slice(
+                &registry_request_payload(&database, "registry-read", &op).expect("encode"),
+            )
+            .expect("decode");
+            assert_eq!(ours, theirs);
+        }
+        let reply = |reply: SessionWriteReply| {
+            registry_reply_value(serde_json::to_value(reply).expect("encode the reply"))
+        };
+        assert_eq!(
+            reply(SessionWriteReply::Registry {
+                value: serde_json::Value::Bool(true)
+            }),
+            Ok(serde_json::Value::Bool(true))
+        );
+        assert!(
+            reply(SessionWriteReply::Failed {
+                message: "no".to_string()
+            })
+            .is_err()
+        );
+        assert!(
+            reply(SessionWriteReply::Unsupported {
+                message: "old".to_string()
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn every_outcome_round_trips_through_the_wire() {

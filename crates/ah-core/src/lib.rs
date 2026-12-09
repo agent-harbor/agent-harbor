@@ -47,6 +47,7 @@ pub mod mitmproxy_parser;
 pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;
+pub mod session_registry_wire;
 pub mod supervised_launch_wire;
 pub use ah_proc_contain::server_secrets;
 // Path forms of every OS, read lexically on any host: a transcript's working

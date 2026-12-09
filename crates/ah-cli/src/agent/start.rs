@@ -15431,14 +15431,9 @@ impl AgentStartArgs {
                 .await
             {
                 // SDS7: a binding the session's governing set refuses is
-                // never run; any other failure to record is degraded
-                // bookkeeping, as before.
-                if error.chain().any(|cause| {
-                    matches!(
-                        cause.downcast_ref::<ah_local_db::Error>(),
-                        Some(ah_local_db::Error::DataSourcePolicy(_))
-                    )
-                }) {
+                // never run, nor is one a hub could not check; any other
+                // failure to record is degraded bookkeeping, as before.
+                if crate::agent::session_affinity::binding_error_refuses_launch(&error) {
                     return Err(error.context("refusing to launch"));
                 }
                 tracing::warn!(

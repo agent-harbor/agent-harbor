@@ -67,6 +67,40 @@ pub struct LaunchAccountAffinity {
     session_id: Option<String>,
 }
 
+/// A launch's account binding that a hub's daemon did not record (none
+/// answered, or it failed): the store's check against the session's
+/// governing data sources (SDS7) was not made, so the launch must not run
+/// ([`binding_error_refuses_launch`]).
+#[derive(Debug)]
+pub struct BindingUncheckedOnHub(pub String);
+
+impl std::fmt::Display for BindingUncheckedOnHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the session's account binding could not be checked against its data sources on \
+             this hub: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for BindingUncheckedOnHub {}
+
+/// Whether a failure to record a launch's account binding refuses the
+/// launch: the governing data sources refused the account (SDS7), or on a
+/// hub the binding could not be recorded, so their check was not made. Any
+/// other failure (the file on a SQLite host could not be written) is
+/// degraded bookkeeping, and the launch goes on.
+pub fn binding_error_refuses_launch(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ah_local_db::Error>(),
+            Some(ah_local_db::Error::DataSourcePolicy(_))
+        ) || cause.downcast_ref::<BindingUncheckedOnHub>().is_some()
+    })
+}
+
 /// The run id a launch's registry handle is opened under: its operations
 /// name their session themselves.
 const AFFINITY_RUN_ID: &str = "launch-affinity";
@@ -570,6 +604,10 @@ impl LaunchAccountAffinity {
             })
             .await
         {
+            Some(crate::run_sessions::RegistryAnswer::Failed(why)) if self.hub.is_some() => {
+                Err(anyhow::Error::new(BindingUncheckedOnHub(why)))
+                    .context("recording the session's account binding")
+            }
             Some(answer) => match answer.error() {
                 Some(error) => Err(error).context("recording the session's account binding"),
                 None => Ok(()),
@@ -1569,6 +1607,98 @@ mod tests {
         (dir, daemon_db, hub, route)
     }
 
+    /// The hub's daemon as the processes below `ah-cli` reach it
+    /// (`ah_server::session_registry_reader`), in this process: each read is
+    /// performed on this test's runtime, which owns the hub's pool.
+    #[derive(Debug)]
+    struct InProcessRegistry {
+        writer: std::sync::Arc<crate::daemon::session_writer::DaemonSessionWriter>,
+        database: PathBuf,
+        runtime: tokio::runtime::Handle,
+    }
+
+    #[async_trait::async_trait]
+    impl ah_server::session_registry_reader::RegistryReader for InProcessRegistry {
+        async fn read(
+            &self,
+            op: &crate::session_write::RegistryOp,
+        ) -> std::result::Result<serde_json::Value, String> {
+            let payload = ah_core::session_registry_wire::registry_request_payload(
+                &self.database,
+                "registry-read",
+                op,
+            )
+            .map_err(|error| error.to_string())?;
+            let writer = std::sync::Arc::clone(&self.writer);
+            let reply = self
+                .runtime
+                .spawn(async move { writer.perform_registry(&payload).await })
+                .await
+                .map_err(|error| error.to_string())?;
+            ah_core::session_registry_wire::registry_reply_value(
+                serde_json::to_value(reply).map_err(|error| error.to_string())?,
+            )
+        }
+    }
+
+    /// R2: on a PostgreSQL hub the recorder's account handoff reads the
+    /// session's affinity from the hub's database through the daemon, and
+    /// numbers it into the stream; `daemon.sqlite` is never opened or
+    /// created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn the_recorders_account_handoff_on_a_postgres_hub_reads_through_the_daemon() {
+        let id = "ses-r2-handoff";
+        let (_dir, daemon_db, hub, _route) = postgres_hub(id, "running").await;
+        let store = SessionStore::for_database(&hub, &TenantContext::default());
+        let bound = launch_affinity(
+            SessionAccountAffinity::default(),
+            &Account::new("hub-account".to_string(), AgentSoftware::Claude),
+            Some("anthropic".to_string()),
+            None,
+            10,
+        );
+        store.record_account_affinity(id, &bound).await.expect("bind the hub's row");
+        let writer =
+            crate::daemon::session_writer::DaemonSessionWriter::for_hub(&daemon_db, hub.clone());
+        let registry = std::sync::Arc::new(InProcessRegistry {
+            writer,
+            database: daemon_db.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        assert!(
+            ah_server::session_registry_reader::registry_is_the_daemons(&daemon_db),
+            "the hub's marker makes the registry the daemon's"
+        );
+        let mut producer =
+            ah_server::producer_account_handoff::ProducerAccountHandoff::with_registry(
+                id,
+                Some(daemon_db.clone()),
+                ah_server::session_registry_reader::registry_is_the_daemons(&daemon_db).then_some(
+                    registry
+                        as std::sync::Arc<dyn ah_server::session_registry_reader::RegistryReader>,
+                ),
+            );
+        let input = ah_rest_api_contract::SessionEvent::UserInput(
+            ah_rest_api_contract::SessionUserInputEvent {
+                content: b"go".to_vec(),
+                input_type: b"text".to_vec(),
+                user_id: None,
+                user_name: None,
+                timestamp: 2,
+            },
+        );
+        let pending = producer.refresh(&input).await;
+        assert!(
+            pending.is_some(),
+            "the hub's affinity is numbered into the stream"
+        );
+        assert!(
+            !daemon_db.exists(),
+            "the recorder opened daemon.sqlite on a hub"
+        );
+    }
+
     /// On a PostgreSQL hub a launch reads its session's row and the live
     /// per-account counts from the hub's database through the daemon, and
     /// records its binding and workspace facts there. `daemon.sqlite`, which
@@ -1701,6 +1831,18 @@ mod tests {
             .await;
         assert!(rebind.is_err(), "the re-bind fails at once: {rebind:?}");
         launch.mark_live(id).await;
+        // The binding is not a blind record: with no daemon it fails at once,
+        // with the error that refuses the launch, and is never replayed.
+        let binding = launch
+            .record_launch(
+                &record,
+                &Account::new("persisted".to_string(), AgentSoftware::Claude),
+                None,
+                &[],
+            )
+            .await
+            .expect_err("no daemon on a hub: the binding cannot be checked");
+        assert!(binding_error_refuses_launch(&binding), "{binding:#}");
         launch
             .record_workspace_facts(&record, &ah_domain_types::WorkspaceFacts::default())
             .await;
@@ -1764,5 +1906,26 @@ mod tests {
             !daemon_db.exists(),
             "the launch created daemon.sqlite on a hub"
         );
+    }
+
+    /// Which failures to record a launch's binding refuse the launch
+    /// (`start.rs`): a data-source policy refusal and an unchecked binding on
+    /// a hub do; any other failure (the file could not be written) does not.
+    #[test]
+    fn a_binding_refused_or_unchecked_on_a_hub_refuses_the_launch() {
+        let refused = anyhow::Error::new(ah_local_db::Error::DataSourcePolicy(
+            ah_domain_types::DisjointDataSourcePolicy {
+                source: "directory:fixture".to_string(),
+                reason: ah_domain_types::DisjointDataSourceReason::NoBoundAccount,
+            },
+        ))
+        .context("recording the session's account binding");
+        assert!(binding_error_refuses_launch(&refused));
+        let unchecked = anyhow::Error::new(BindingUncheckedOnHub("no daemon answered".into()))
+            .context("recording the session's account binding");
+        assert!(binding_error_refuses_launch(&unchecked));
+        let degraded = anyhow::anyhow!("database is locked")
+            .context("recording the session's account binding");
+        assert!(!binding_error_refuses_launch(&degraded));
     }
 }

@@ -61,7 +61,11 @@ struct RowReader {
 }
 
 impl RowReader {
-    fn spawn(session_id: String, daemon_db: PathBuf) -> std::io::Result<Self> {
+    fn spawn(
+        session_id: String,
+        daemon_db: PathBuf,
+        registry: Option<std::sync::Arc<dyn crate::session_registry_reader::RegistryReader>>,
+    ) -> std::io::Result<Self> {
         let (requests, received) = std::sync::mpsc::channel::<Reply>();
         std::thread::Builder::new()
             .name("ah-account-handoff-row".to_string())
@@ -81,7 +85,12 @@ impl RowReader {
                 let mut pool: Option<ah_local_db::AnyPool> = None;
                 while let Ok(reply) = received.recv() {
                     let read = match runtime.as_ref() {
-                        Some(runtime) => runtime.block_on(read_row(&mut pool, &daemon_db, &session_id)),
+                        Some(runtime) => runtime.block_on(read_row(
+                            &mut pool,
+                            &daemon_db,
+                            registry.as_deref(),
+                            &session_id,
+                        )),
                         None => Err("no runtime to read the row".to_string()),
                     };
                     match reply {
@@ -123,12 +132,26 @@ impl RowReader {
     }
 }
 
-/// One read of `session_id`'s affinity, opening the database on the first.
+/// One read of `session_id`'s affinity: through the daemon on a hub whose
+/// state is in PostgreSQL (`registry`; `daemon.sqlite` holds no registry
+/// there and is never opened), else from the file, opening it on the first.
 async fn read_row(
     pool: &mut Option<ah_local_db::AnyPool>,
     daemon_db: &std::path::Path,
+    registry: Option<&dyn crate::session_registry_reader::RegistryReader>,
     session_id: &str,
 ) -> RowRead {
+    if let Some(registry) = registry {
+        let value = registry
+            .read(
+                &ah_core::session_registry_wire::RegistryOp::AccountAffinity {
+                    session_id: session_id.to_string(),
+                },
+            )
+            .await?;
+        return serde_json::from_value::<Option<SessionAccountAffinity>>(value)
+            .map_err(|error| format!("the daemon's answer did not decode: {error}"));
+    }
     if pool.is_none() {
         let opened = ah_local_db::connection::open_sqlite_read_only_with_max(daemon_db, 1)
             .await
@@ -207,8 +230,35 @@ impl ProducerAccountHandoff {
     /// producer that writes no handoff (logged).
     #[must_use]
     pub fn for_daemon_database(session_id: &str, daemon_db: Option<PathBuf>) -> Self {
+        // On a hub whose state is in PostgreSQL the row is the daemon's to
+        // read (`specs/Auto-Daemonization.md` § "Work that runs once per
+        // host", the registry's other readers).
+        let registry = daemon_db
+            .as_deref()
+            .filter(|path| crate::session_registry_reader::registry_is_the_daemons(path))
+            .map(|path| {
+                std::sync::Arc::new(
+                    crate::session_registry_reader::DaemonRegistryReader::for_database(
+                        path,
+                        ROW_READ_TIMEOUT,
+                    ),
+                )
+                    as std::sync::Arc<dyn crate::session_registry_reader::RegistryReader>
+            });
+        Self::with_registry(session_id, daemon_db, registry)
+    }
+
+    /// [`Self::for_daemon_database`] reading the row through `registry` when
+    /// given (a hub's daemon, or a test's), else from the file.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_registry(
+        session_id: &str,
+        daemon_db: Option<PathBuf>,
+        registry: Option<std::sync::Arc<dyn crate::session_registry_reader::RegistryReader>>,
+    ) -> Self {
         let reader = match daemon_db {
-            Some(path) => match RowReader::spawn(session_id.to_string(), path) {
+            Some(path) => match RowReader::spawn(session_id.to_string(), path, registry) {
                 Ok(reader) => Some(reader),
                 Err(error) => {
                     warn!(session_id, %error, "cannot start the reader of the session's row; its recording carries no account handoff");

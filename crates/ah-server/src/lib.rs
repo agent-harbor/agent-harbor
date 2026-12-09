@@ -39,6 +39,7 @@ pub mod rpc;
 pub mod server_pool;
 pub mod session_adoption;
 pub mod session_index;
+pub mod session_registry_reader;
 pub mod session_router;
 pub mod spawn;
 pub mod supervised_launch;
