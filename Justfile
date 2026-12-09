@@ -5601,6 +5601,14 @@ test-arm64-release-parallelism-contract:
 test-windows-rust-target-std-contract:
     @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
 
+# repro.nim names `oq` and the reprobuild-packages revision repro.lock pins
+# realizes it, at a version in range, for every platform oq ships for
+# (Windows x64 and arm64 included). Reads the sibling reprobuild-packages
+# checkout (REPROBUILD_PACKAGES_ROOT or ../reprobuild-packages) and exits
+# 2 without one; not in CI's lint job, which has no reprobuild-packages checkout.
+test-repro-dev-env-oq-contract:
+    @python3 "{{root-dir}}/tests/repro_dev_env_oq_contract.py"
+
 # The macOS app's claude-code-acp runs from the bundle with Electron as
 # Node.js (K1 (a)): the staging, the launcher, the release and fleet signing
 # wiring and the release check script, against fixtures; runs anywhere.
