@@ -1710,6 +1710,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
         SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
+        SessionEvent::BudgetConstraintExpired(_) => "budget_constraint_expired",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1869,6 +1870,12 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.window),
             event.delta,
             event.new_limit
+        ),
+        SessionEvent::BudgetConstraintExpired(event) => format!(
+            "Budget hold cleared: {} {} {} no longer blocks",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            String::from_utf8_lossy(&event.unit)
         ),
         SessionEvent::DispatcherRestarted(event) => {
             format!("Dispatcher restarted (seq {})", event.restart_seq)
@@ -3961,8 +3968,10 @@ use session_history::select_ahr_events_path;
 pub(crate) use session_history::{
     count_history_gap_read, count_history_load, last_known_ahr_events_path, load_session_events,
     load_session_events_batch, load_session_events_with_ahr, load_session_history,
-    session_ahr_events_path,
+    load_session_history_reduced, session_ahr_events_path,
 };
+#[cfg(test)]
+pub(crate) use session_history::{merge_reduced_sources_of, reduced_read_held};
 
 pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
@@ -6575,8 +6584,17 @@ pub async fn session_view(
     if detail == SessionDetail::Full {
         internal_session.session.activity.cache_warmth = state
             .cache_warmth
-            .session_warmth(&internal_session.session, || async {
-                load_session_events_with_ahr(&state, &session_id, "session_detail").await.events
+            .session_warmth_reduced(&internal_session.session, || async {
+                // Only the estimate's inputs, read as a stream (HF-warmth-stream).
+                let (inputs, events_read) = load_session_history_reduced(
+                    state.session_store.as_ref(),
+                    state.config.recordings_dir.as_deref(),
+                    &session_id,
+                    "session_detail",
+                    crate::cache_warmth::warmth_input,
+                )
+                .await;
+                crate::cache_warmth::WarmthHistory::from_inputs(inputs, events_read)
             })
             .await;
     }
@@ -11854,6 +11872,19 @@ pub async fn resume_session(
 ) -> ServerResult<()> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // A budget pause: refused naming the cap that blocks it, or, when none
+    // does, released, which resumes and wakes the session
+    // (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+    if Box::pin(crate::budget_release::admit_continuation(
+        &state,
+        &internal_session.session,
+    ))
+    .await?
+    .is_some()
+    {
+        return Ok(());
+    }
+
     let resumed = crate::session_delivery::resume_session_continuation(
         state.session_store.clone(),
         state.task_controller.clone(),
@@ -11950,6 +11981,7 @@ fn session_prompt_delivery_response(
     SessionPromptResponse {
         session_id,
         accepted,
+        relayed: false,
         operation_id: Some(operation_id),
         delivery_state: Some(state.as_str().to_string()),
         // How far an accepted message got into the agent; nothing for one
@@ -12165,17 +12197,48 @@ async fn relay_direct_session_prompt(
         .operation_id
         .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
         .clone();
-    let answer = state
-        .daemon_channels
-        .request_prompt(
-            tenant_ctx.org_id().as_str(),
-            origin_device_id,
-            session_id,
-            payload,
-        )
-        .await;
+    // A retry of a prompt the hub answered `202 relayed` for, whose origin
+    // has answered since: answered with that, without asking again.
+    let recorded = state.daemon_channels.recorded_prompt_answer(
+        tenant_ctx.org_id().as_str(),
+        session_id,
+        &operation_id,
+    );
+    let answer = match recorded {
+        Some(answer) => Ok(crate::daemon_channel::PromptRelay::Answered(answer)),
+        None => {
+            state
+                .daemon_channels
+                .request_prompt_relayed(
+                    tenant_ctx.org_id().as_str(),
+                    origin_device_id,
+                    session_id,
+                    payload,
+                )
+                .await
+        }
+    };
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(crate::daemon_channel::PromptRelay::Answered(answer)) => answer,
+        Ok(crate::daemon_channel::PromptRelay::Relayed) => {
+            // Handed to the origin, which has not answered within the short
+            // wait: neither a commit nor a refusal. Its answer arrives on the
+            // session's event stream (`prompt_delivery`) and answers a retry.
+            count_direct_prompt_relay("relayed");
+            // Exactly the approved shape: no `accepted` (nothing is
+            // committed, and a client that predates `relayed` must not read
+            // `accepted: false` as a refusal) and no `promptStatus`.
+            return (
+                axum::http::StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "sessionId": session_id,
+                    "operationId": operation_id,
+                    "relayed": true,
+                    "deliveryState": "relayed",
+                })),
+            )
+                .into_response();
+        }
         Err(error) => {
             count_direct_prompt_relay("error");
             return (
@@ -12223,10 +12286,22 @@ async fn deliver_admitted_prompt(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: String,
-    session: InternalSession,
+    mut session: InternalSession,
     participant: Option<ah_rest_api_contract::Participant>,
     payload: SessionPromptRequest,
 ) -> ServerResult<Json<SessionPromptResponse>> {
+    // A budget pause: refused naming the cap that blocks it, or, when none
+    // does, released, and the prompt is delivered to the session as the
+    // release left it (`specs/Spend-Circuit-Breakers.md` § "Release when no
+    // cap blocks").
+    if let Some(status) = Box::pin(crate::budget_release::admit_continuation(
+        state,
+        &session.session,
+    ))
+    .await?
+    {
+        session.session.status = status;
+    }
     let message = payload.prompt.trim();
 
     // Session-Lifecycle M1/M2 is the single prompt-delivery boundary. It
@@ -12276,6 +12351,7 @@ async fn deliver_admitted_prompt(
         return Ok(Json(SessionPromptResponse {
             session_id,
             accepted: false,
+            relayed: false,
             operation_id: None,
             delivery_state: None,
             prompt_status: None,
@@ -12297,6 +12373,7 @@ async fn deliver_admitted_prompt(
             return Ok(Json(SessionPromptResponse {
                 session_id,
                 accepted: false,
+                relayed: false,
                 operation_id: None,
                 delivery_state: None,
                 prompt_status: None,
@@ -12429,6 +12506,12 @@ pub async fn get_session_delivery(
             .await
             .map_err(|error| ServerError::Internal(error.to_string()))?;
         if recorded {
+            state.session_store.notify_prompt_status(crate::models::PromptStatusChange {
+                org_id: tenant_ctx.org_id().as_str().to_string(),
+                session_id: session_id.clone(),
+                operation_id: operation_id.clone(),
+                prompt_status: ah_local_db::PromptStatus::Processed,
+            });
             store
                 .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
                 .await
@@ -15059,6 +15142,7 @@ pub(crate) async fn build_session_event_sse(
     // serve this follower.
     if let Some(topic) = state.session_store.follower_topic(session_id).await {
         let warmth = super::topic_event_stream::topic_warmth(&topic);
+        let deliveries = prompt_delivery_sse_stream(state, session_id);
         let state = state.clone();
         let session_id = session_id.to_string();
         let timeline: LazyTimeline = Box::pin(async move {
@@ -15093,7 +15177,10 @@ pub(crate) async fn build_session_event_sse(
         });
         return Ok(sse_with_keep_alive(merge_lazy_timeline(
             timeline,
-            Box::pin(stream::select(warmth, usage)),
+            Box::pin(stream::select(
+                Box::pin(stream::select(warmth, deliveries)) as SessionSseStream,
+                usage,
+            )),
         )));
     }
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
@@ -15106,7 +15193,10 @@ pub(crate) async fn build_session_event_sse(
     // SSE event type (module `crate::cache_warmth`).
     let side: SessionSseStream = if live_receiver.is_some() {
         Box::pin(stream::select(
-            cache_warmth_sse_stream(state, session_id),
+            Box::pin(stream::select(
+                cache_warmth_sse_stream(state, session_id),
+                prompt_delivery_sse_stream(state, session_id),
+            )) as SessionSseStream,
             usage,
         ))
     } else {
@@ -15359,6 +15449,34 @@ fn cache_warmth_sse_stream(state: &AppState, session_id: &str) -> SessionSseStre
             },
             // Another session's, or a lagged receiver's gap: the next read
             // of the session has the estimate.
+            Ok(_) | Err(_) => None,
+        };
+        async move { frame }
+    }))
+}
+
+/// The session's relayed prompts' outcomes, as their own SSE event type
+/// ([`ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT`]): what a direct
+/// session's machine answered for a prompt this server answered `202
+/// relayed` for. Like `cache_warmth` they carry no id and are never
+/// replayed: a client that missed one retries the prompt under the same
+/// operation id and is answered with the recorded answer.
+pub(crate) fn prompt_delivery_sse_stream(state: &AppState, session_id: &str) -> SessionSseStream {
+    let session_id = session_id.to_string();
+    let deliveries = BroadcastStream::new(state.daemon_channels.subscribe_prompt_deliveries());
+    Box::pin(deliveries.filter_map(move |published| {
+        let frame = match published {
+            Ok(published) if published.delivery.session_id == session_id => {
+                match serde_json::to_string(&published.delivery) {
+                    Ok(payload) => Some(Ok(Event::default()
+                        .event(ah_rest_api_contract::PROMPT_DELIVERY_SSE_EVENT)
+                        .data(payload))),
+                    Err(error) => {
+                        tracing::warn!(%error, "SSE: could not encode a prompt_delivery");
+                        None
+                    }
+                }
+            }
             Ok(_) | Err(_) => None,
         };
         async move { frame }

@@ -1250,3 +1250,55 @@ async fn vcp_1e_a_delegated_decision_is_recorded_as_decided() {
         "the engine is told nothing"
     );
 }
+
+/// A call's verdict that waits to be confirmed is an inbox item
+/// (`specs/Inbox-Prioritization.md` § Inbox Items, `call_verdict`;
+/// `specs/REST-Service/API.md` § Inbox): `verdict:<callId>`, no session (no
+/// session raised the call), with its `call` block, "Call verdict · <title>",
+/// and it leaves the inbox once the verdict is confirmed.
+#[tokio::test]
+async fn vcp_1e_a_verdict_to_confirm_is_an_inbox_item() {
+    let (engine_addr, engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    let (call, _events, _media) = a_hung_up_call_with_its_verdict(&hub, &engine).await;
+
+    let (status, inbox) = hub.get("/inbox").await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    let items = inbox["items"].as_array().expect("items");
+    let item = items
+        .iter()
+        .find(|item| item["kind"] == "call_verdict")
+        .unwrap_or_else(|| panic!("the verdict is listed: {inbox}"));
+    assert_eq!(item["id"], format!("verdict:{call}"));
+    assert_eq!(
+        item["call"],
+        json!({ "callId": call, "n": 1, "title": "A force-push to dev" })
+    );
+    assert!(
+        item.get("session").is_none(),
+        "no session raised the call: {item}"
+    );
+    assert!(
+        item["explanation"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Call verdict · A force-push to dev")),
+        "{item}"
+    );
+
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/verdicts/1"),
+            json!({ "action": "confirm" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, inbox) = hub.get("/inbox").await;
+    assert!(
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|item| item["kind"] != "call_verdict"),
+        "a confirmed verdict leaves the inbox: {inbox}"
+    );
+}

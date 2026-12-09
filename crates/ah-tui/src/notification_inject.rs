@@ -89,6 +89,15 @@
 //! when it waited [`PROMPT_HOLD`] or the recording ended, ambiguous when its
 //! submit key could not follow the paste, and processed when the turn it
 //! submitted started.
+//!
+//! The launch's own prompt takes the same path
+//! ([`TuiInjectionHost::enqueue_launch_prompt`]): for an interactive launch of
+//! an agent with no system-prompt channel, `ah agent start` hands it over
+//! before the agent starts, the agent's first turn carries only the session
+//! preamble, and the prompt is typed as a user message of its own at the
+//! boundary after that turn (`specs/Configuration.md` § "The launch prompt of
+//! an `assembly` launch"). Its answers are logged, not sent to the server,
+//! which holds no operation for it.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -524,6 +533,19 @@ impl PromptGate {
         Ok(())
     }
 
+    /// Whether the agent's turn has ended and settled, whatever boundary
+    /// this gate opens at: the launch prompt is typed after the agent's first
+    /// turn even into a steering agent, so it is a turn of its own.
+    pub fn check_turn_ended(&self, now: Instant) -> Result<(), Hold> {
+        match self.at_prompt_since {
+            None => Err(Hold::NoBoundary),
+            Some(since) if now.saturating_duration_since(since) < SETTLE_AFTER_BOUNDARY => {
+                Err(Hold::Settling)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
     /// The part of [`Self::check`] that needs nothing from the screen, so a
     /// caller can skip reading the screen while it already fails.
     pub fn check_input(&self, now: Instant) -> Result<(), Hold> {
@@ -889,6 +911,13 @@ pub fn spawn_injector(
 /// (`specs/Session-Lifecycle.md` § Unified Delivery).
 pub const PROMPT_HOLD: Duration = Duration::from_secs(120);
 
+/// The operation id the recorder holds the launch's own prompt under
+/// ([`TuiInjectionHost::enqueue_launch_prompt`]). It names no operation of the
+/// server's: its answers are logged, never sent up the control connection
+/// (`specs/Configuration.md` § "The launch prompt of an `assembly` launch").
+/// A delivered prompt's id is the server's UUID, so it never equals this.
+pub const LAUNCH_PROMPT_OPERATION_ID: &str = "ah-launch-prompt";
+
 /// How long after a delivered prompt's submit key the recorder looks at the
 /// agent's composer to see that it was submitted, as `fleet-campaign send`
 /// does after its Enter.
@@ -1080,6 +1109,9 @@ pub struct TuiInjectionHost {
     prompts: BoundaryPrompts,
     in_flight: Option<InFlight>,
     verifying: Option<Verifying>,
+    /// Whether this recording already took its launch prompt
+    /// ([`Self::enqueue_launch_prompt`]): it takes one.
+    launch_prompt_taken: bool,
 }
 
 impl Default for TuiInjectionHost {
@@ -1092,6 +1124,7 @@ impl Default for TuiInjectionHost {
             prompts: BoundaryPrompts::default(),
             in_flight: None,
             verifying: None,
+            launch_prompt_taken: false,
         }
     }
 }
@@ -1460,6 +1493,56 @@ impl TuiInjectionHost {
         });
     }
 
+    /// Take the launch's own prompt ([`ah_recorder::ipc::Request::LaunchPrompt`])
+    /// to type at the agent's prompt boundary, as a user message of its own
+    /// after the agent's first turn (`specs/Configuration.md` § "The launch
+    /// prompt of an `assembly` launch"). It goes first in the queue, under
+    /// [`LAUNCH_PROMPT_OPERATION_ID`], and is then typed, confirmed and
+    /// answered like a delivered prompt.
+    ///
+    /// `ah agent start` sends it before the agent starts, and the IPC socket
+    /// is reachable from the agent, so the request must carry `presented`,
+    /// the token this recording handed only the launch it records
+    /// (`expected`, [`ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV`]): one
+    /// without it is refused and does not use up the recording's one launch
+    /// prompt. A recording takes one: a second is refused, as is a blank
+    /// prompt.
+    ///
+    /// # Errors
+    ///
+    /// Why the prompt was refused; the launch then keeps it in the agent's
+    /// first turn.
+    pub fn enqueue_launch_prompt(
+        &mut self,
+        expected_token: &str,
+        presented_token: &str,
+        text: String,
+        now: Instant,
+    ) -> Result<(), String> {
+        if !ah_recorder::ipc::launch_prompt_token_matches(expected_token, presented_token) {
+            return Err("the launch prompt does not carry this recording's token".to_string());
+        }
+        if self.launch_prompt_taken {
+            return Err("this recording already took its launch prompt".to_string());
+        }
+        if text.trim().is_empty() {
+            return Err("the launch prompt is blank".to_string());
+        }
+        self.launch_prompt_taken = true;
+        info!(
+            component = COMPONENT,
+            operation = OPERATION,
+            queued = self.prompts.queue.len(),
+            "holding the launch prompt for the agent's prompt boundary after its first turn"
+        );
+        self.prompts.queue.push_front(QueuedPrompt {
+            operation_id: LAUNCH_PROMPT_OPERATION_ID.to_string(),
+            text,
+            expires_at: now + PROMPT_HOLD,
+        });
+        Ok(())
+    }
+
     /// The next delivered prompt to paste, when the gate is open: the bytes to
     /// write to the PTY now, reported back with [`Self::prompt_paste_outcome`].
     /// A prompt that waited past [`PROMPT_HOLD`] is answered as not delivered
@@ -1483,8 +1566,18 @@ impl TuiInjectionHost {
             }
         }
         self.prompts.queue.front()?;
+        let launch_prompt = self
+            .prompts
+            .queue
+            .front()
+            .is_some_and(|prompt| prompt.operation_id == LAUNCH_PROMPT_OPERATION_ID);
         let verdict = if self.in_flight.is_some() || self.verifying.is_some() {
             Err(Hold::InFlight)
+        } else if launch_prompt {
+            self.gate
+                .check_turn_ended(now)
+                .and_then(|()| self.gate.check_input(now))
+                .and_then(|()| self.gate.check(now, screen()))
         } else {
             self.gate.check_input(now).and_then(|()| self.gate.check(now, screen()))
         };
@@ -2220,6 +2313,83 @@ mod tests {
             .map(|(id, _)| id)
             .collect();
         assert_eq!(ids, vec!["op-a".to_string(), "op-b".to_string()]);
+    }
+
+    /// The launch prompt (`specs/Configuration.md` § "The launch prompt of
+    /// an `assembly` launch") is typed after the agent's first turn, as a
+    /// user message of its own: never while that turn runs, even into a
+    /// steering agent whose gate takes delivered messages mid-turn, and
+    /// before a message delivered meanwhile, which waits for the next
+    /// boundary. Only a request carrying the recording's token is taken; a
+    /// recording takes one, and a blank one is refused. Its
+    /// answer carries [`LAUNCH_PROMPT_OPERATION_ID`], which the recorder logs
+    /// instead of sending.
+    #[test]
+    fn the_launch_prompt_is_typed_after_the_first_turn_once_and_first() {
+        const TOKEN: &str = "token-1";
+        let start = Instant::now();
+        for boundary in [InjectionBoundary::NextTurn, InjectionBoundary::MidTurnSteer] {
+            let mut host = TuiInjectionHost {
+                gate: PromptGate::new(boundary),
+                ..TuiInjectionHost::default()
+            };
+            // Only the launch the recording handed its token to: a request
+            // without it (a launch the agent makes of its own, which
+            // inherits the socket) is refused and takes nothing.
+            for wrong in ["", "token-2", "token-", "token-12"] {
+                assert!(
+                    host.enqueue_launch_prompt(TOKEN, wrong, "/evil".into(), start).is_err(),
+                    "{boundary:?}: token {wrong:?}"
+                );
+            }
+            assert!(
+                host.enqueue_launch_prompt("", "", "/evil".into(), start).is_err(),
+                "{boundary:?}: an empty token never matches"
+            );
+            assert!(
+                host.enqueue_launch_prompt(TOKEN, TOKEN, "  \n".into(), start).is_err(),
+                "blank"
+            );
+            host.enqueue_launch_prompt(TOKEN, TOKEN, "/review src/lib.rs".into(), start)
+                .expect("taken");
+            assert!(
+                host.enqueue_launch_prompt(TOKEN, TOKEN, "/other".into(), start).is_err(),
+                "{boundary:?}: a recording takes one launch prompt"
+            );
+            host.enqueue_prompt("op-later".into(), "later".into(), start);
+
+            // The agent's first turn (the session preamble) runs.
+            host.turn_started();
+            assert!(
+                type_next_prompt(&mut host, quiet(start)).is_none(),
+                "{boundary:?}: nothing is typed while the first turn runs"
+            );
+            let ended = quiet(start);
+            host.turn_ended(ended);
+            let typed = type_next_prompt(&mut host, quiet(ended)).expect("the launch prompt");
+            assert_eq!(
+                typed,
+                vec![
+                    b"\x1b[200~/review src/lib.rs\x1b[201~".to_vec(),
+                    b"\r".to_vec()
+                ],
+                "{boundary:?}: the line as the user types it, then its submit"
+            );
+            assert_eq!(
+                acks(&mut host),
+                vec![(
+                    LAUNCH_PROMPT_OPERATION_ID.to_string(),
+                    PromptOutcome::Delivered
+                )],
+                "{boundary:?}"
+            );
+            if boundary == InjectionBoundary::NextTurn {
+                assert!(
+                    type_next_prompt(&mut host, quiet(quiet(ended))).is_none(),
+                    "the delivered message waits for the launch prompt's turn to end"
+                );
+            }
+        }
     }
 
     /// A prompt goes before a notice batch: no offer is made while one

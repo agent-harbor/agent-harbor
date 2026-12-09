@@ -359,20 +359,6 @@ pub struct LaunchFacts {
     /// in this launch, which reports it `unsupported`; the value itself
     /// never depends on the mode.
     pub non_interactive: Option<bool>,
-    /// Agent Harbor's session preamble for an agent with no system-prompt
-    /// channel: the text the launch would otherwise put in front of the
-    /// first user turn (the session prompt's system text and task
-    /// fragments, its notification section and the other launch-time
-    /// fragments). The instructions emitter carries it at the head of the
-    /// agent's native user-level instruction file when that file has a
-    /// session-private location in this launch, and records the file in
-    /// [`delivery::DeliveryPlan::session_preamble_file`]; otherwise it plans
-    /// nothing for it and the launch keeps it in the first turn
-    /// (`specs/Configuration.md` § "System Prompt Modes & Delivery
-    /// Channels"; `specs/Shared-Agent-Configuration/Instructions-and-Rules.md`
-    /// § Delivery). `None` for an agent with a system-prompt channel, a
-    /// launch with no initial prompt, and `ah agent-config preview`.
-    pub session_preamble: Option<String>,
 }
 
 impl LaunchFacts {

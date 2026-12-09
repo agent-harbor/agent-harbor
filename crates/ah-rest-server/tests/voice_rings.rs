@@ -557,3 +557,113 @@ async fn malformed_responses_are_refused_and_change_nothing() {
         );
     }
 }
+
+/// A notification's action (VCP-M5's PWA) answers through the service
+/// worker's same-origin `fetch`: the WebUI's session cookie, with the
+/// `Sec-Fetch-Site: same-origin` a browser sends on it
+/// (https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header), and no
+/// page. API.md: "The response routes of call requests and urgent calls
+/// accept the user's session cookie from a service worker's same-origin
+/// `fetch`".
+///
+/// The hub here requires a credential (an API key is configured), so the
+/// two negative controls mean something: a decline with no credential is
+/// refused, and the cookie on a cross-site post is refused, and the call
+/// still rings after both.
+#[tokio::test]
+async fn vcp_1a_a_notification_action_responds_with_the_webui_cookie() {
+    use ah_rest_server::data_auth::{UI_SESSION_COOKIE, UiCredentialKind};
+    const KEY: &str = "vcp-1a-service-worker-key";
+    let mut log = TestLog::new("service_worker_cookie");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        deployment_mode: DeploymentMode::SingleUser,
+        api_key: Some(KEY.to_string()),
+        acp: AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+            ..AcpConfig::default()
+        },
+        voice_call: VoiceCallServerConfig::with_ring_timeout(Duration::from_secs(45)),
+        ..ServerConfig::default()
+    };
+    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+    let url = |path: &str| format!("{}/api/v1{path}", harness.rest_url);
+    let client = reqwest::Client::new();
+
+    let created = client
+        .post(url("/manager/call-requests"))
+        .header("authorization", format!("ApiKey {KEY}"))
+        .json(&json!({ "title": "Decline from a notification", "situation": "s" }))
+        .send()
+        .await
+        .expect("publish");
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let ring = created.json::<Value>().await.expect("json")["requestId"]
+        .as_str()
+        .expect("request id")
+        .to_string();
+    let still_rings = || async {
+        let rings = client
+            .get(url("/voice/rings"))
+            .header("authorization", format!("ApiKey {KEY}"))
+            .send()
+            .await
+            .expect("rings")
+            .json::<Value>()
+            .await
+            .expect("json");
+        rings["rings"]
+            .as_array()
+            .is_some_and(|rings| rings.iter().any(|r| r["ringId"] == ring.as_str()))
+    };
+
+    let code = harness.ui_auth.mint(UiCredentialKind::LoginCode).expect("a login code");
+    let secret = harness
+        .ui_auth
+        .exchange_login_code(&code)
+        .await
+        .expect("the exchange")
+        .expect("a live code")
+        .0;
+    let cookie = format!("{UI_SESSION_COOKIE}={secret}");
+    let decline = || {
+        client
+            .post(url(&format!("/manager/call-requests/{ring}/decline")))
+            .json(&json!({ "surface": { "id": "phone-sw", "label": "Phone" } }))
+    };
+
+    let anonymous = decline().send().await.expect("no credential");
+    log.line(format!("anonymous: {}", anonymous.status()));
+    assert!(
+        anonymous.status().is_client_error(),
+        "no credential is refused: {}",
+        anonymous.status()
+    );
+
+    let cross_site = decline()
+        .header("cookie", &cookie)
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .expect("a cross-site post");
+    log.line(format!("cross-site: {}", cross_site.status()));
+    assert!(
+        cross_site.status().is_client_error(),
+        "the cookie on a cross-site post is refused: {}",
+        cross_site.status()
+    );
+    assert!(still_rings().await, "the call still rings");
+
+    let accepted = decline()
+        .header("cookie", &cookie)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .expect("the service worker's fetch");
+    let status = accepted.status();
+    let body = accepted.text().await.unwrap_or_default();
+    log.line(format!("same-origin: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!still_rings().await, "the decline ended the ring");
+}

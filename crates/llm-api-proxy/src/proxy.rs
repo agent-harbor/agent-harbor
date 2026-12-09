@@ -3668,7 +3668,9 @@ impl LlmApiProxy {
             let mut player = player.write().await;
             let response = player.play_request(request).await?;
             let hold = player.request_post_response_hold_handle(request, &response);
-            let delay = player.response_delay_for_request(request);
+            // A role's `responseDelayMs` and the served response's own `hold`
+            // (Scenario-Format.md): the longer of the two applies.
+            let delay = player.response_delay_for_request(request).max(player.take_response_hold());
             (response, hold, delay)
         };
         if let Some(hold) = terminal_hold {

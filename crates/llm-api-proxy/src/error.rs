@@ -41,6 +41,16 @@ pub enum Error {
     #[error("Scenario authoring error: {message}")]
     ScenarioAuthoring { message: String },
 
+    /// A runtime placeholder (`${capture:…}`, `${var:…}`) whose value does
+    /// not exist YET: the tool result it reads has not arrived, or the test
+    /// has not written the variable (Scenario-Format.md "Runtime
+    /// Placeholders"). Playback answers it with a retryable error and keeps
+    /// the scenario cursor where it was, so the agent's retry gets the same
+    /// turn once the value exists. Never absorbed by a fallback that would
+    /// answer with something else instead.
+    #[error("Scenario value pending: {message}")]
+    ScenarioPending { message: String },
+
     #[error("Authentication error: {message}")]
     Authentication { message: String },
 
