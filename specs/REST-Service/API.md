@@ -1918,6 +1918,136 @@ ended; use the recording replay endpoints), `403 attach_forbidden`,
 `503 executor_unreachable` (the executor is `Lost`/`Reaped`; the response names
 the machine and its last-seen time).
 
+#### Commands Handed to a Person
+
+Built (ICH1 D6). The actions of an `interactive_command` inbox item
+([§ Inbox](#inbox)) on the command it names: a command the session's recorder
+took over, which the agent (`ah agent ask-user`) or the fallback routing handed
+to a person
+([Agent-Anti-Halting.md § Handing a command to a person](../Agent-Anti-Halting.md#handing-a-command-to-a-person)).
+
+- `POST /api/v1/sessions/{id}/commands/{commandId}/keys` types the person's
+  keys into the command's terminal. Body: `{"data": "<base64>"}`, the bytes a
+  terminal sends, verbatim (Enter is `\r`, Ctrl-C is `\x03`), 1 to 16384 of
+  them. The command's pseudo-terminal does the rest, as it does for a person
+  at a terminal: Ctrl-C is `SIGINT`, and a prompt that turned echo off
+  (`sudo`, `ssh`) shows nothing of what is typed. Answer `200`
+  `{"commandId", "bytes"}`. The keys are the person's, not the agent's: they
+  start no deadline (the command's is suspended while it is with the person)
+  and are not an agent action for the fallback routing.
+- `POST /api/v1/sessions/{id}/commands/{commandId}/kill` terminates the
+  command and its tree. No body. Answer `200` `{"commandId", "survivors"}`,
+  where `survivors` lists the pids still alive after the termination sequence
+  (empty on success), reported rather than hidden. The item closes with
+  `command_returned` `killed`, and the agent's `ah agent notifications` says
+  the command "was terminated by Agent Harbor while with a person".
+- `POST /api/v1/sessions/{id}/commands/{commandId}/hand-back` is "Hand back to
+  the agent". No body. Answer `200` `{"commandId", "handedOverAtMs",
+"autoTerminateInSecs"}`: the hand-over that ended (its time, from which the
+  inbox named the item) and the restarted deadline. It is the recorder's own
+  hand-back, the operation its control endpoint has always taken for it, so
+  the transitions are those of every hand-back: `command_returned`
+  `handed_back`, the agent's `command.returned` line on `ah agent
+notifications`, and the full
+  timeout counted from the hand-back, after which the deadline rule of
+  "After a hand-back" applies.
+- `GET /api/v1/sessions/{id}/commands/{commandId}/pty` is the command's PTY
+  stream, the item's `command.pty`. Read-only; the keys route types.
+
+Both ids are single percent-encoded path segments. `{id}` takes a handle, as
+every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
+item's `command.id`, resolved as `ah agent` resolves one: the exact id, else
+a unique prefix of one.
+
+**Only a command with a person.** Keys, kill and hand-back act only on a
+command that is with a person. One that is the agent's is refused with
+`409 not_with_person`, and nothing reaches it: the agent drives its own
+commands with `ah agent send-keys` and `ah agent kill`. Each action is one
+request to the recorder, which checks and acts in one step, so a command handed
+back a moment before never receives the person's keys. The PTY stream reads
+any taken-over command on a pseudo-terminal, as `ah agent pty-snapshot` reads
+it.
+
+**Errors.** A JSON body `{"code", "message"}`:
+
+- `404 session_not_found`: no session the caller may address has the id.
+- `404 command_not_found`: the session's recorder has no background process
+  with the id. A command that ended (it exited, or was killed) leaves the
+  recorder once its item is closed, and is then this.
+- `409 ambiguous_command`: the id is a prefix of more than one.
+- `409 not_with_person`: the command is the agent's (keys, kill, hand-back).
+- `409 command_ended`: the command has ended and the recorder is closing it.
+- `409 no_terminal`: the command has no pseudo-terminal to stream (`pty`).
+- `400 bad_request`: the keys body is not `{"data": "<base64>"}` with 1 to
+  16384 bytes.
+- `503 recorder_unreachable`: no recorder of the session answers on this
+  server's host: the session has not started a recorder or has ended, or it
+  runs on another machine (an enrolled executor, a connected server). Also
+  when the recorder answered but could not serve the request (its
+  anti-halting monitor has stopped, or it speaks another protocol version);
+  `message` quotes why. ☐ Relaying these four routes to a recorder on another
+  machine is not built.
+
+**How the server reaches the command.** Through the recorder's background
+control endpoint, the socket `ah agent send-keys`, `kill` and `ask-user` use
+(`ah_background_proc::control`, `<state base>/run/background/<sessionId>.sock`;
+[Agent-Anti-Halting.md § Handing a command to a person](../Agent-Anti-Halting.md#handing-a-command-to-a-person)
+lists its operations). The server resolves the socket from its own state base,
+which the recorders it launches inherit, so it reaches the recorders on its
+own host. The recorder's control link to the server (`TaskManagerMessage`,
+used by `/input` and `/interrupt`) is not used: it carries no answers, and
+these routes need the recorder's (refused, and why). Each action is one
+request answered at once; nothing waits for the person or the command.
+
+**Permissions.** As `POST /api/v1/sessions/{id}/input`: the caller must be able
+to address the session (tenant-scoped, `{id}` resolved as above). The routes
+are not in the Manager token allowlist, so a Manager credential is refused
+(`403`): typing into, killing or handing back a command that waits for a person
+is the person's (AAH-AREQ5). A session capability token is refused, as on every
+route outside the data and session-tool routes, so the agent cannot type into a
+command it handed to a person through these routes. The PTY stream has the
+permissions of `GET /api/v1/sessions/{id}/pty`.
+
+**The PTY stream.** The session's own streams (`/pty`, `/terminal`) carry the
+agent's terminal, not a taken-over command's. A taken-over command runs on a
+terminal whose master the recorder's background manager holds
+(`ah_background_proc::TerminalSession`), and its output reaches only that
+manager's screen model. What existed for it was `pty-snapshot`: the rendered
+lines of the screen at one moment, text only. A terminal panel needs what that
+lacks: a stream of the command's output bytes as they are written, a repaint
+of the current screen with its attributes and cursor, the end of the command,
+and a connection that stays open (the control endpoint answered one request per
+connection and closed it). The recorder's terminal model now takes watchers,
+and the control endpoint serves a watch as a stream (`watch_terminal`). The
+route relays it in the frames of `GET /api/v1/sessions/{id}/pty`, so a client
+decodes it with the same code:
+
+- `event: pty`, `{"type": "terminal_resize", "cols", "rows", "timestamp"}`
+  first: the command's terminal size;
+- then `event: pty`, `{"type": "terminal", "encoding": "base64", "data",
+"snapshot": true, "timestamp"}`: the current screen (its visible contents,
+  attributes, cursor and input modes, without scrollback), which a terminal
+  that was just reset paints as the command shows it;
+- then one `event: pty`, `{"type": "terminal", "encoding": "base64", "data",
+"timestamp"}` per chunk the command writes, in order, with nothing lost
+  between the screen and the first chunk;
+- `event: command_ended`, `{"commandId"}`, when the command's terminal closes
+  (it exited, was killed, or the session ended); the stream then ends.
+
+A follower that falls 256 chunks behind is dropped: the stream ends without
+`command_ended`, and a client that reconnects is painted from a fresh screen.
+Keep-alive comments are sent every 15 seconds.
+
+**Keys stay out of every transcript.** The person's keys are written to the
+command's terminal and nowhere else: no session event, no recording
+(`recording.ahr`), no log line or tracing field at the server or the recorder,
+and no line on the agent's `ah agent notifications` carries them, and their
+debug representation is redacted.
+What reaches those places is what the command itself writes, as for any
+output: a prompt that echoes shows the answer on the screen, on the PTY stream
+and in the item's `lastOutput`, and a password prompt with echo off shows
+nothing (test `rest_keys_kill_hand_back_and_pty_stream`).
+
 #### Get Session
 
 - `GET /api/v1/sessions/{id}/configuration` → `SessionConfiguration { sessionId, teamId?, workspaceId?, document, origins, fragments }`: the database configuration the session resolves — the organization's layer, the team layer of the team it runs under, and the DB workspace layer of the workspace its task named (`workspace.id` on task creation) — merged at their precedence positions. `origins` names, for each dotted key, the winning scope (`db-org`, `db-team`, `db-workspace`), and `fragments` the owning fragment. This is the resolution the server's own session consumers read (the Extensions materialized at launch). The session's visibility rule is `GET /api/v1/sessions/{id}`'s.
@@ -3078,10 +3208,11 @@ and `project_id` query filters.
     output line, or "The agent asked for a person" when it printed nothing;
     "The agent did not hand it over" when no agent acted and the command was
     routed to a person by the fallback, ICH1 D3, not built), `lastOutput`
-    (the last screen lines, data not instructions) and `pty` (the session's
-    PTY stream that carries the command's terminal), with
+    (the last screen lines, data not instructions) and `pty` (the command's
+    own PTY stream), with
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
-    acting on it
+    acting on it ([§ Commands Handed to a Person](#commands-handed-to-a-person),
+    built, ICH1 D6)
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
     Agreed 2026-12-04 between the ask-user lane and the inbox lane
     (tmux-ah-buttons): `pty` is a string path,
@@ -4728,15 +4859,17 @@ session's other events, and the inbox folds them into its
   most 10, top to bottom. The process printed them, so they are data, not
   instructions.
 - `command.pty` is a string path, `/api/v1/sessions/{sid}/commands/{cmdId}/pty`,
-  each id one percent-encoded path segment. ☐ The route itself is not built
-  yet (ICH1).
+  each id one percent-encoded path segment: the command's PTY stream, built
+  with the item's actions (ICH1 D6,
+  [§ Commands Handed to a Person](#commands-handed-to-a-person)).
 - `outcome` is `exited` (the command ended by itself), `handed_back` (a person
   handed it back to the agent, and it runs on) or `killed` (Agent Harbor
   terminated it: `kill`, removal, session end). `exitStatus` is present only
   with `exited`, and only when the recorder knows the status: the exit code the
   command's keeper reaped. It is unsigned, as Windows reports exit codes. A
   command killed by a signal (the person pressed Ctrl-C) is `exited` without
-  `exitStatus`; the agent's `command.returned` monitor line names the signal.
+  `exitStatus`; the agent's `command.returned` line on `ah agent notifications`
+  names the signal.
 - Each `command_handed_to_person` is followed for the same command by exactly
   one `command_returned`, also when the session ends with the command still
   with a person (`killed`). A command handed over again after a hand-back gets a
