@@ -246,6 +246,7 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
             let logical =
                 logical.iter().map(|line| strip_border(line.trim_end())).collect::<Vec<_>>();
             let mut question = recognize_codex(&logical)?;
+            read_codex_plan_approval(&mut question, &logical);
             if let RecognizedKind::Choice { options, .. } = &mut question.kind {
                 for option in options {
                     option.row = rows[option.row];
@@ -273,7 +274,8 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         // Claude Code's folder-trust dialog is an unnumbered option list under
         // a paragraph; the `AskUserQuestion` recognizer would take its last
         // line above the options (`Security guide`) for the question.
-        QuestionAgent::Claude => recognize_claude_folder_trust(&lines)
+        QuestionAgent::Claude => recognize_claude_plan_approval(&lines)
+            .or_else(|| recognize_claude_folder_trust(&lines))
             .or_else(|| recognize_claude_permission_prompt(&lines, usize::from(screen.size().1)))
             .or_else(|| recognize_claude(&lines)),
         // Gemini's authentication dialog draws numbered options under `●`; the
@@ -1815,6 +1817,7 @@ fn recognize_claude_folder_trust(lines: &[String]) -> Option<RecognizedQuestion>
         context: PromptContext {
             title: Some(CLAUDE_FOLDER_TRUST_HEADING.to_string()),
             detail,
+            prompt_kind: Some(PromptKind::Dialog),
             ..PromptContext::default()
         },
     })
@@ -1869,7 +1872,10 @@ fn recognize_copilot_folder_trust(lines: &[String]) -> Option<RecognizedQuestion
         },
         gate: false,
         review_step: false,
-        context: PromptContext::default(),
+        context: PromptContext {
+            prompt_kind: Some(PromptKind::Dialog),
+            ..PromptContext::default()
+        },
     })
 }
 
@@ -3112,6 +3118,7 @@ fn recognize_codex_sign_in(lines: &[String]) -> Option<RecognizedQuestion> {
         review_step: false,
         context: PromptContext {
             title,
+            prompt_kind: Some(PromptKind::Login),
             ..PromptContext::default()
         },
     })
@@ -3175,9 +3182,190 @@ fn recognize_gemini_dialog(lines: &[String]) -> Option<RecognizedQuestion> {
         context: PromptContext {
             title: (!title.is_empty()).then_some(title),
             detail,
+            prompt_kind: Some(PromptKind::Login),
             ..PromptContext::default()
         },
     })
+}
+
+/// The heading of Claude Code's plan approval, the dialog its `ExitPlanMode`
+/// tool opens in plan mode.
+const CLAUDE_PLAN_APPROVAL_HEADING: &str = "Ready to code?";
+
+/// The option of Claude Code's plan approval that takes typed feedback: the
+/// person tells Claude what to change instead of approving.
+const CLAUDE_PLAN_FEEDBACK_LABEL: &str = "Tell Claude what to change";
+
+/// Recognize Claude Code's plan approval: the `Ready to code?` heading, the
+/// plan between two dashed rules, a rule, the question paragraph, and a
+/// numbered option list with one `❯`-focused row. A row under an option that
+/// is not one is that option's description.
+///
+/// It is a plan approval, not a permission gate (`specs/Inbox-Prioritization.md`:
+/// a plan the agent asks to have approved reaches the inbox as its blocked
+/// question), and it is read whole (AQA-AREQ4): the heading is the title, the
+/// question paragraph the prompt, and every option keeps Claude Code's wording
+/// and order. The plan is the detail only when both of its rules are on screen;
+/// a plan taller than the dialog shows no closing rule (Claude draws a `↓`
+/// instead), and part of a plan is not offered as the plan.
+fn recognize_claude_plan_approval(lines: &[String]) -> Option<RecognizedQuestion> {
+    let rows: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+    let heading = rows.iter().rposition(|row| *row == CLAUDE_PLAN_APPROVAL_HEADING)?;
+    let first_option = heading
+        + 1
+        + rows[heading + 1..]
+            .iter()
+            .position(|row| row.starts_with('❯') && parse_numbered_option(row, '❯').is_some())?;
+    let rule = heading
+        + 1
+        + rows[heading + 1..first_option]
+            .iter()
+            .rposition(|row| is_horizontal_rule(row))?;
+    let paragraphs = paragraph_ranges(&rows, rule + 1, rows.len());
+    let (question_start, question_end) = *paragraphs.first()?;
+    let (options_start, options_end) = *paragraphs.get(1)?;
+    if options_start > first_option || first_option >= options_end {
+        return None;
+    }
+
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, text) in rows.iter().enumerate().take(options_end).skip(options_start) {
+        if let Some((focused, label)) = parse_numbered_option(text, '❯') {
+            options.push(RecognizedOption {
+                row,
+                free_text: label == CLAUDE_PLAN_FEEDBACK_LABEL,
+                label,
+                focused,
+                selected: focused,
+                description: None,
+                key: None,
+            });
+        } else {
+            let option = options.last_mut()?;
+            let description = option.description.get_or_insert_with(String::new);
+            if !description.is_empty() {
+                description.push('\n');
+            }
+            description.push_str(text);
+        }
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+
+    let plan_rules: Vec<usize> =
+        (heading + 1..rule).filter(|&row| is_claude_dashed_rule(rows[row])).collect();
+    let detail = match plan_rules.as_slice() {
+        [open, close, ..] => dedented_block(&lines[open + 1..*close]),
+        _ => None,
+    };
+
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Claude,
+        prompt: paragraph_text(&rows, (question_start, question_end)),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: false,
+        review_step: false,
+        context: PromptContext {
+            title: Some(CLAUDE_PLAN_APPROVAL_HEADING.to_string()),
+            detail,
+            prompt_kind: Some(PromptKind::PlanApproval),
+            ..PromptContext::default()
+        },
+    })
+}
+
+/// The question of Codex CLI's plan approval, the menu it opens under a
+/// proposed plan in Plan mode (`PLAN_IMPLEMENTATION_TITLE` in Codex's
+/// `codex-rs/tui/src/chatwidget/plan_implementation.rs`,
+/// <https://github.com/openai/codex/blob/main/codex-rs/tui/src/chatwidget/plan_implementation.rs>).
+const CODEX_PLAN_APPROVAL_PROMPT: &str = "Implement this plan?";
+
+/// The heading of the transcript cell holding Codex CLI's proposed plan
+/// (`ProposedPlanCell` in Codex's `codex-rs/tui/src/history_cell/plans.rs`,
+/// <https://github.com/openai/codex/blob/main/codex-rs/tui/src/history_cell/plans.rs>).
+const CODEX_PROPOSED_PLAN_HEADING: &str = "• Proposed Plan";
+
+/// The line Codex CLI draws after a finished turn ("Worked for 11s • 10:50"),
+/// which ends the transcript cell above it.
+const CODEX_TURN_SEPARATOR_PREFIX: &str = "Worked for ";
+
+/// Read Codex CLI's plan approval from the menu [`recognize_codex`] found:
+/// `question` is that menu, `lines` the logical rows it was read from.
+///
+/// Codex draws each option's description in a column beside its label, and
+/// the generic menu parser reads label and description as one label; here the
+/// two are split at the gap between the columns. The plan is the `detail`
+/// when its cell's heading is on screen: the cell's rows (indented two
+/// columns) up to the turn separator or the menu's question. With the heading
+/// scrolled off, the rows above the menu are only the plan's end, so there is
+/// no `detail`. Any other menu is left as it is.
+///
+/// It is a plan approval, not a permission gate (`specs/Inbox-Prioritization.md`:
+/// a plan the agent asks to have approved reaches the inbox as its blocked
+/// question).
+fn read_codex_plan_approval(question: &mut RecognizedQuestion, lines: &[String]) {
+    if question.gate || question.prompt != CODEX_PLAN_APPROVAL_PROMPT {
+        return;
+    }
+    let RecognizedKind::Choice { options, .. } = &mut question.kind else {
+        return;
+    };
+    let Some(first_option) = options.first().map(|option| option.row) else {
+        return;
+    };
+    for option in options.iter_mut() {
+        if let Some((label, description)) = option.label.split_once("  ") {
+            let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+            option.label = label.trim_end().to_string();
+            option.description = (!description.is_empty()).then_some(description);
+        }
+    }
+    let above = &lines[..first_option.min(lines.len())];
+    let detail = above
+        .iter()
+        .rposition(|line| line.trim_end() == CODEX_PROPOSED_PLAN_HEADING)
+        .and_then(|heading| {
+            let body = &above[heading + 1..];
+            let end = body
+                .iter()
+                .position(|line| {
+                    let text = line.trim();
+                    text.starts_with(CODEX_TURN_SEPARATOR_PREFIX)
+                        || text == CODEX_PLAN_APPROVAL_PROMPT
+                        || (!text.is_empty() && !line.starts_with("  "))
+                })
+                .unwrap_or(body.len());
+            dedented_block(&body[..end])
+        });
+    question.context = PromptContext {
+        detail,
+        prompt_kind: Some(PromptKind::PlanApproval),
+        ..PromptContext::default()
+    };
+}
+
+/// A block of rows as text: the indentation all its rows share removed,
+/// trailing spaces and the blank rows around it dropped, blank rows inside it
+/// kept, one row per line. `None` when every row is blank.
+fn dedented_block(rows: &[String]) -> Option<String> {
+    let first = rows.iter().position(|row| !row.trim().is_empty())?;
+    let last = rows.iter().rposition(|row| !row.trim().is_empty())?;
+    let rows = &rows[first..=last];
+    let indent = rows
+        .iter()
+        .filter(|row| !row.trim().is_empty())
+        .map(|row| row.len() - row.trim_start().len())
+        .min()?;
+    Some(
+        rows.iter()
+            .map(|row| row.get(indent..).unwrap_or("").trim_end())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// The non-empty `rows`, one per line, or `None` when there are none.
