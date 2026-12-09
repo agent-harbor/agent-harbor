@@ -1,7 +1,7 @@
 ---
 title: Shared Agent Configuration — Commands
 status: proposed
-last_updated: 2026-12-06
+last_updated: 2026-12-09
 ---
 
 <!-- cspell:words crushrc xhigh websearch webfetch goosehints geminiignore cursorignore crushignore qwenignore gooseignore cursorindexingignore aiignore agentignore MOIM qwenlm opusplan keybinds geminicli elicitations customisation autoinvoke aaif -->
@@ -84,6 +84,19 @@ interactive launch only: a headless launch reports each command
 not known (`ah agent-config preview`) reports it `partial`. A command whose
 native name is one of the agent's own commands (Copilot CLI's `/review`) is
 `unsupported`, because the built-in runs instead.
+
+**A command as the launch prompt** (☐ pending approval, SAC-M8, 2026-12-09).
+A command line given as the launch's prompt (`ah copilot "/review src/lib.rs"`)
+reaches the agent as that line, starting a user turn of its own, as if typed:
+an agent with a system-prompt channel gets the line alone as its first turn,
+and for an interactive launch of an agent with no channel, whose first turn
+carries Agent Harbor's session preamble, the recorder types the line into the
+running session once the agent has answered the preamble
+([Configuration.md § The launch prompt of an `assembly` launch](../Configuration.md#the-launch-prompt-of-an-assembly-launch)).
+Where that section's conditions do not hold, the line follows the preamble in
+the first turn, and an agent that recognises a command only at the start of a
+turn does not expand it. A headless launch is one of those: it has no running
+session to type into, so its one turn is the preamble followed by the line.
 
 The translation is exact or refused; it never guesses. Where an agent cannot
 spell something, the command is `unsupported` with the reason:

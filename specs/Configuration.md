@@ -3792,48 +3792,81 @@ Third-party agents differ in their CLI flags and protocol support for system ins
 | `full`                     | Completely replaces the agent's system prompt with Agent Harbor's autonomous engineer instructions.                                                                                          | `--system-prompt <file\|text>` or `--instruction <file\|text>` | Requires `Capability::ReplaceSystemPrompt`. Falls back to `assembly` if absent. |
 | `assembly` (or `fallback`) | Bypasses dedicated system prompt flags entirely; prepends the instructions to the initial user turn in the agent conversation.                                                               | Standard prompt stdin / argument.                              | None (universal fallback).                                                      |
 
-##### The session preamble of an `assembly` launch
+##### The launch prompt of an `assembly` launch
 
-> ☐ Pending approval (SAC-M8, 2026-12-08; operator decision relayed by
-> sac-mgr): the text below is not approved yet.
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the text below is not approved yet.
 
-What an `assembly` launch would put in front of the initial user turn is the
-**session preamble**: the system text and the task fragments of the session's
-prompt snapshot, the notification section of its delivery tier, and the
-other launch-time fragments that ride the first turn (the sub-session
-reporting fragment of a sub-session launch whose agent has no channel for it,
-the request broker's preambles when the broker is armed). When the agent reads a native
-user-level instruction file at a session-private location in this launch
-([Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery),
-step 1), the preamble travels at the head of that file instead, before the
-instructions the user configured there, and the initial user turn is exactly
-the prompt the launch was given. A prompt that is a command line
-(`/review src/lib.rs`) then reaches the agent as that line, so the agent
-expands the command with its arguments; behind a preamble, an agent that
-recognises a command only at the start of the turn would not.
+What an `assembly` launch puts in front of the initial user turn is the
+**session preamble**: the system text and the task fragments of the
+session's prompt snapshot, the notification section of its delivery tier,
+and the other launch-time text that rides the first turn (the sub-session
+reporting fragment of a sub-session launch whose agent has no channel for
+it, the request broker's preambles when the broker is armed, and
+instructions that Shared Agent Configuration delivers in the first turn,
+[Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery)
+step 3). The preamble stays there.
 
-The preamble stays in front of the initial user turn when no such file is
-usable: the agent has no user-level instruction file (Cursor CLI, Muse,
-MiniMax Code), its configuration facet does not support the file for this
-version, the launch runs on the user's own home (`--home-isolation host`) or
-on a remote executor, or another session already holds the file in a shared
-managed home (`location-occupied`). The snapshot still records the `assembly`
-delivery; the file is where that text travels. When writing the file fails
-as the session starts (a read-only managed home, a full disk, any other I/O
-error) and the file held only the preamble, the launch does not fail: the
-preamble stays in front of the initial user turn and a warning is logged;
-when the file also carries instructions the user configured, their delivery
-fails the launch as it would without the preamble. An agent with a system-prompt
-channel (`lite`, `full`) is unchanged. A continuation is unchanged too: its
-first turn is in the restored transcript. A session started with no initial
-prompt is unchanged: it has no first turn, and its preamble rides its first
-follow-up, as before, so the preamble is delivered once.
+The **launch prompt** (the prompt the user gave the launch, such as
+`/review src/lib.rs`) of an interactive launch is delivered as a separate
+user message instead of following the preamble in the same turn: the
+initial user turn carries the preamble alone, and once the agent has
+answered it and waits at its prompt, the launch prompt is typed into the
+running session exactly as the user would type it. A launch prompt that is a
+command line then starts its own turn, so an agent that recognises a command
+only at the start of a turn expands it with its arguments.
 
-The file is removed when the session ends, with the rest of the session's
-Shared Agent Configuration delivery. A managed home is shared by the agent's
-concurrent Agent Harbor sessions, so while one session's file is in place, a
-second session of the same agent reads it as well as receiving its own
-preamble in its first turn.
+The recorder that owns the agent's terminal types it. `ah agent start`
+hands it to the recorder before the agent starts (the recorder's
+`LaunchPrompt` request; a recording takes one). The request carries a token
+the recorder gives only the launch it records, in that launch's environment
+(`AH_RECORDER_LAUNCH_PROMPT_TOKEN`), which `ah agent start` removes before
+the agent starts: the agent, and a launch the agent makes of its own, which
+inherit the recorder's IPC socket, cannot have the recorder type into the
+agent. `ah agent start` takes the token out of its environment as soon as it
+reads it, so nothing it starts before the agent (the agent's `--version`
+probe) inherits it either. The recorder compares the token in constant time,
+and a request without it is refused without using up the recording's one
+launch prompt. The recorder holds it
+first in the queue of messages it types at the agent's prompt boundary, then
+types, submits and confirms it by the rules for a message delivered over the
+terminal
+([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)):
+only when the agent's turn has ended, its composer holds nothing unsent, the
+person at the terminal has stopped typing, bracketed paste is on and no
+question is on its screen; as one paste-safe bracketed paste followed by the
+carriage return. The launch prompt is not an operation of the server's: the
+recorder logs its outcome. A prompt the gate kept closed for the whole hold
+bound (two minutes from the hand-over) is not typed, and the recorder logs a
+warning; the user types it again. A message delivered to the session meanwhile
+waits behind it.
+
+The launch prompt is typed only when all of these hold; otherwise it follows
+the preamble in the initial user turn, as before:
+
+- the launch is interactive. A headless (one-shot) launch has no running
+  session to type into: its one turn is the preamble followed by the prompt.
+  A command that an agent expands only in its interactive session is
+  reported `unsupported` in a headless launch
+  ([Shared-Agent-Configuration/Commands.md](Shared-Agent-Configuration/Commands.md#template-language));
+- the launch composes an initial user turn from a prompt the user gave: a
+  fresh or seeded launch. A continuation's first turn is in its restored
+  session. A session started with no prompt has no first turn: its preamble
+  rides its first follow-up, as before;
+- the agent has no system-prompt channel for the session's system text (the
+  snapshot records `assembly`), and the preamble is not empty. With a channel
+  (`lite`, `full`) the initial user turn already is the prompt alone;
+- a recorder owns the agent's terminal and takes the prompt: not a
+  `--no-record` launch, and not the passthrough recorder;
+- the recorder can observe the agent's turn boundary in this launch: the
+  agent's TUI-injection contract
+  ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn))
+  is verified for the version the agent reports, and an agent whose
+  turn-boundary hooks Agent Harbor installs runs in an Agent Harbor-managed
+  home. The launch installs those hooks for the launch prompt even when the
+  session's notifications are not delivered by TUI injection. An agent with
+  no verified contract (Amp, Muse, MiniMax Code, ZCode), or one reporting a
+  version outside its verified range, keeps the prompt behind the preamble.
 
 #### Why Delivery Mode Matters
 

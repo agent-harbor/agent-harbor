@@ -1310,6 +1310,16 @@ async fn project_finalized_operation_locked(
     session_store
         .clear_persisted_delivery_publications(&operation.operation_id)
         .await;
+    // The message reached its agent: a session's origin tells the hub that
+    // relayed it (`direct_upstream`), once, after the checkpoint.
+    if operation.prompt_status() != ah_local_db::PromptStatus::Accepted {
+        session_store.notify_prompt_status(crate::models::PromptStatusChange {
+            org_id: operation.org_id.clone(),
+            session_id: operation.session_id.clone(),
+            operation_id: operation.operation_id.clone(),
+            prompt_status: operation.prompt_status(),
+        });
+    }
     Ok(())
 }
 
@@ -3754,6 +3764,9 @@ mod tests {
     #[serial_test::parallel(env)]
     async fn a_live_session_without_a_consumer_is_delivered_by_its_recorder_at_the_boundary() {
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let mut changes = store
+            .subscribe_prompt_status_changes()
+            .expect("the database store announces prompt status changes");
         let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
             crate::boundary_prompts::BoundaryOutcome::Delivered,
         ));
@@ -3786,6 +3799,17 @@ mod tests {
         assert_eq!(
             operation.prompt_status(),
             ah_local_db::PromptStatus::Delivered
+        );
+        // Announced once its finalization is checkpointed, for an origin to
+        // tell the hub that relayed it (part 2 of the async prompt route).
+        assert_eq!(
+            changes.try_recv().expect("the delivery is announced"),
+            crate::models::PromptStatusChange {
+                org_id: operation.org_id.clone(),
+                session_id: session_id.clone(),
+                operation_id: operation.operation_id.clone(),
+                prompt_status: ah_local_db::PromptStatus::Delivered,
+            }
         );
 
         // The recorder then saw the turn start: processed, once.
