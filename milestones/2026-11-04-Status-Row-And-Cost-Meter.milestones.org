@@ -1820,6 +1820,51 @@
       vacuity_guard: The same session and template in every case; only the snapshot mode or the environment differs.
       negative_control: Supplying the widget regardless of the multiplexer fails the first case.
 
+** M17: The leader is a widget, and =then= is template text (SVSB-AREQ20)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M16
+   :executor: the M16 driver
+   :END:
+
+   The operator's decision of 2026-12-09, recorded as Session-Viewer-Status-Bar.md SVSB-AREQ20 (amending SVSB-AREQ14, § Layout, the segment table's Leader caption row and § Configuration's template grammar), with ah-agent-record.md LRK-AREQ5 and CLI/direct-launchers.md following it: the ={leader}= widget shows the leader key alone, a template may write text between its entries, and the default templates begin ={leader:5} then {new:20} {help:40} …=, so the row reads =Ctrl+6 then n New conversation • ? All shortcuts …=. Every test is written first and seen to fail on the base before the code that makes it pass. The WebUI's status row has no leader caption (TDP-AREQ21), so no WebUI text changes.
+
+*** Deliverables
+    - [X] 1. The template grammar (=crates/ah-config-types/src/status_bar_template.rs=) reads text between entries as the text of the entry before it (=TemplateItem::text=): trimmed, each whitespace run one space, whitespace alone none; ={{= and =}}= write a brace; text before the first entry or right after a ={spacer}=, and a =}= not doubled in text, are template faults naming the text. The text of a widget named twice is dropped with it. =ah config= reports the new faults as layer faults, as before.
+    - [X] 2. The row (=crates/ah-tui/src/view/status_bar.rs=): the =leader= widget has one form, the key (=StatusShortcuts::leader_captions= and =live_keys::leader_caption= / =leader_caption_short= are gone); =StatusRow::from_template= gives each widget its entry's text, drawn after it one space away in the muted color, in the hit zone of the widget's last piece; a widget followed by text is set off from the next by one space; the first shortening step turns every text to =…=; text is shown and dropped with its widget (not supplied, meaningless in the view, given up by priority, the leader with the last leader command). =StatusView::default_template_text()= writes =then= after ={leader:5}= in all three templates.
+    - [X] 3. The tests, goldens and snapshots that pinned =Ctrl+6 then key= / =Ctrl+6 …  = are updated to the new row, and no other row changes.
+      Notes for the reviewer (2026-12-09, arch):
+      - Spec: SVSB-AREQ20 records the decision with its design: the text belongs to the entry before it and is shown and dropped with it (a widget not supplied, meaningless in the view, given up by priority, the leader with its last command); one space after text; text trimmed with whitespace runs collapsed; =…= as the text's compact form, the row's first shortening step, so =Ctrl+6 then= reads =Ctrl+6 …= where =Ctrl+6 …= was shown before and the 80-column rows keep All shortcuts; ={{= / =}}= for braces; text before the first entry or after a ={spacer}= and a lone =}= are errors. SVSB-AREQ1, SVSB-AREQ14, § Layout (templates and the three example rows, recomputed), the segment table, § Colors, § "When the row is too narrow" step 1 and § Configuration's grammar are amended; ah-agent-record.md LRK-AREQ5, CLI/direct-launchers.md (which also said "right end") and Configuration.md follow.
+      - Grammar: =parse_prioritized_template= reads text between entries (=take_text=, =normalized_text=) into =TemplateItem::text=; =TextOutsideBraces= is replaced by =TextWithoutWidget= and =UnmatchedCloseBrace=; ={a}{b}= is now valid (no text between). =config-core='s layer test checks the new fault text.
+      - Row: =StatusWidget::leader(key, …)= has one form; =with_text= gives a widget its entry's text, which adds one row form (row form 0 the own form 0 with the text whole, row form n the own form n−1 with =…=), so =Plan= stays a form index per widget; step 1 is =Level::TextCompact= on every widget with text; the separator after a widget with text is one space; the text is drawn muted in the hit zone of the widget's last piece. =StatusShortcuts::leader_captions=, =live_keys::leader_caption= and =leader_caption_short= are removed.
+      - Tests whose own templates or rows had the leader last keep the old wording as the template's text (=status_row_account='s runway templates and the =status_bar= unit rows write =\{leader\} then key=), which also shows a user template can keep it. M16's =m16_default_rows_at_80_120_and_200_columns= is renamed =m17_default_rows_at_80_120_and_200_columns= with the new rows; at 120 columns both Claude Code's and Codex's gutters now keep the changes' disk size, since =Ctrl+6 … = is a column narrower than =Ctrl+6 …  =.
+      - The WebUI's status row (TDP-AREQ21) has no leader caption: no WebUI text changes. Only =webui/app/src/stories/fixtures/workspace-index.generated.json=, a generated fixture frozen at 2026-11-23, quotes the old spec text; it is left as generated.
+      - One snapshot (=status_bar_60_cols_live_recorder=) changes: =Ctrl+6 …  ?= becomes =Ctrl+6 … ?=; no golden showed the caption.
+      - Gates (2026-12-09, arch): =ah-config-types= =status_bar_template= 8/8; =config-core= =status_bar_template_layer= 3/3; =ah-tui= (=status_row_layout=, =status_row_template=, =status_row_account=, =status_row_version=, =replay_viewer_leader=, =live_recorder_leader_key=, =runtime_ui_switch=, =snapshot_session_viewer_status_bar= and the =status_bar= / =live_keys= unit tests) 142/142 after the replay test's separator and the snapshot were brought to the new row; =ah-cli= =recorder_terminal_input_e2e= and =workspace_tools_e2e= 22/24, the two failures not M17's: =real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes= (the real Claude agent had taken the turn, "Blanching…", when the test's wait for Enter's effect ran out) and =ssh_from_a_recorded_session_is_intact= (the installed =ah= 0.6.22 command-trace shim leaked into the stand-in's =LD_PRELOAD= from this host session's environment); both screens show the new row =Ctrl+6 then ? All shortcuts • t Shell  e Editor=.
+
+*** Verification
+    - test_name: m17_template_text_grammar
+      file: crates/ah-config-types/src/status_bar_template.rs
+      description: Text between entries belongs to the entry before it, normalised; ={{= and =}}= are braces; text before the first entry, after a ={spacer}=, and a lone =}= are faults naming the text; a duplicate widget's text is dropped with it; the default templates parse with =then= on the leader.
+      status: passing (2026-12-09, arch: 1/1, with the module's 8/8. Red on the base by compile (no =TemplateItem::text=, no =TextWithoutWidget=); the falsifying mutation, the parser dropping the text, fails it, restored with its sha256 checked)
+      allowed_mocks: none
+      vacuity_guard: The test asserts the parsed text of each entry, not only that parsing succeeds.
+      falsifying_mutation: dropping the text (or reverting to the old "text outside braces" fault) fails it.
+    - test_name: m17_default_rows_at_80_120_and_200_columns
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: The native live recorder's default row for Claude Code and Codex, snapshots on and off, at 80, 120 and 200 columns, cell for cell: =Ctrl+6 then n New conversation • ? All shortcuts= at 200, =Ctrl+6 … n New conversation • ? All shortcuts= at 120, the indicators alone at 80 with snapshots and =Ctrl+6 … ? All shortcuts= without; the word =key= appears nowhere.
+      status: passing (2026-12-09, arch: red on the base, the row read =Ctrl+6 …  n New conversation= docked and dropped the disk size at 120; green after the change)
+      allowed_mocks: none
+      vacuity_guard: The rows are compared whole, gutters and spacer included.
+      falsifying_mutation: the old caption widget (=Ctrl+6 then key=, docked) fails it.
+    - test_name: m17_template_text_is_shown_and_dropped_with_its_entry
+      file: crates/ah-tui/tests/status_row_template.rs
+      description: A user template's text after a widget is drawn with it and goes with it: after a widget the view does not supply (the post-record viewer's ={leader}=), after one given up by priority on a narrow row, and with the leader when the last leader command drops; a click on =then= enters leader mode.
+      status: passing (2026-12-09, arch: red on the base, which rejected the template as "text outside braces" and drew the default row; green after the change, with the click on =then= entering leader mode)
+      allowed_mocks: none
+      vacuity_guard: Each case also shows the text while its widget is shown.
+      falsifying_mutation: drawing text whatever its widget fails it.
+
 ** M11: Per-agent side-call catalogue (LRC-AREQ1)
    :PROPERTIES:
    :status: completed
