@@ -143,6 +143,12 @@ The first rows, grounded in the installed `--help` of each agent on 2026-12-07:
 | Grok 1.0.77              | `-p`                | `-m`      | `--output-format json`, `--json-schema` | `--permission-mode plan` | `--cwd`                                                         |
 | Cursor CLI 2026.11.10    | `-p` with `--trust` | `--model` | `--output-format json`                  | `--mode plan`            | `--workspace`                                                   |
 
+Codex, Gemini CLI and agy are held out of the shipped table for now. Each of their one-shot
+runs carried the user's home-level instruction file (`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`),
+and none has a per-run switch that leaves it out while keeping the login (measured 2026-12-09). They
+return once the launcher can start an agent with its login and none of the user's customizations
+([the issue](../issues/2026-12-09-a-one-shot-call-through-codex-gemini-cli-or-agy-carries-the-users-own-instruction-files.org)).
+
 An agent with no row, or with no non-interactive mode, cannot serve one-shot calls. The call fails
 with `no_one_shot_mode`, and the caller treats that as it treats any failure. For strategy 4 the
 read-back goes on with strategies 1-3.
