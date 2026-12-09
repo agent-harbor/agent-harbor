@@ -2088,6 +2088,17 @@ Observation: the previous release passes the e2e smoke suite against the
 new schema, and the two-replica drain test fails no request and leaves no
 stream with a gap.
 
+A replica is never upgraded by
+[in-place hand-over](Daemon-Hot-Upgrades.md#in-place-hand-over-macos).
+With peers, the other replica keeps the hub available while one restarts,
+so a hand-over adds nothing. It would also defer this build's migrations
+past the start-up reconciliation, whose scope is this replica's sessions.
+The new build started by an in-place exec in `db-claimed` mode stops
+before its first database write, migration, lease or ownership claim,
+with an error that names the rolling restart. The hand-over fails, and the
+previous build keeps serving. Single-node and single-owner hubs are
+unaffected.
+
 ### FHA-AREQ5: A verified copy from SQLite to PostgreSQL with a bounded cutover `[status:approved]` (operator, 2026-12-01)
 
 `ah server db migrate` copies a hub's SQLite database (SQLCipher included)

@@ -621,6 +621,13 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               replicas starting together, exactly one
                               adopts each session. A direct session is
                               never adopted. Any other value is refused.
+                              A replica upgrades by rolling restart
+                              (FHA-AREQ4), never by in-place hand-over:
+                              a new build started by an in-place exec
+                              in `db-claimed` mode stops before its
+                              first database write, migration, lease or
+                              ownership claim. It fails the hand-over,
+                              and the previous build keeps serving.
   AH_NODE_ID                  This replica's id: stable across its
                               restarts, distinct between replicas.
                               Required in `db-claimed` mode; a single
