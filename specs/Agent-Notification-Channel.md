@@ -1940,11 +1940,28 @@ correctly.
   at start, so a host moved back to SQLite is not misread.
 - Readers (`ah agent monitor`, the hooks, the drain endpoints) read it only
   when no daemon answers. A marker that says `postgresql` means: retry with
-  backoff and say so once, never the file. Only "no such file" in a state
-  directory the reader can see means the file fallback above. Any other
-  outcome (a permission error, a marker that does not parse, a state directory
-  that is not there, as in a sandbox that does not bind it) fails closed: no
-  fallback, retry, and say why once.
+  backoff and say so once, never the file.
+- A reader whose own route is the file, rather than asking the daemon first,
+  reads the marker before it opens the file (amended 2026-12-09, hub-ha
+  following the operator's ruling on the `daemon.sqlite` table). These readers
+  are the unsandboxed hook, the recorder's TUI injection (`tui-inject`) and the
+  proxy's injection (`proxy-inject`). On a hub whose queue is in PostgreSQL,
+  each then works through the daemon only:
+  - the hook drains through the daemon's session-queue route, as a sandboxed
+    hook does;
+  - the injection readers resolve their session with a `read` past the newest
+    event, take the batch with `peek`, and claim and release through the
+    daemon.
+    With no daemon answering they deliver nothing that time. They never read
+    the file, and the proxy never falls back to writing it. The proxy's
+    monitor-presence check, which decides whether to bootstrap the session's
+    monitor, does not open the file there either. The daemon serves no presence
+    read, so the check takes the answer it gives for a database it cannot read:
+    not attached. Only "no such file" in a state
+    directory the reader can see means the file fallback above. Any other
+    outcome (a permission error, a marker that does not parse, a state directory
+    that is not there, as in a sandbox that does not bind it) fails closed: no
+    fallback, retry, and say why once.
 - The marker outlives the daemon, which is when readers need it, and it
   reaches readers the daemon did not launch (a hook, a hand-run monitor). It is
   a hint derived from the daemon's configuration and rewritten at each start,

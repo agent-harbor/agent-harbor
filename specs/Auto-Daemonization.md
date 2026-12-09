@@ -3097,7 +3097,10 @@ under load. The tables read as follows:
   residual and what closes it.
 - **On a hub whose state is in PostgreSQL, these writes never reach the file**
   (amended 2026-12-04 for FHA-M4, following from FHA-AREQ3 (operator,
-  2026-12-01): the hub holds no state outside its database). There the daemon
+  2026-12-01): the hub holds no state outside its database; this item with
+  its 2026-12-05 addenda, on the queued writes and on the accounts-snapshot
+  import, approved by the operator 2026-12-09, relayed by agent-upgrades).
+  There the daemon
   performs these writes on the hub's database, where the REST server keeps the
   same tables: the session registry's, the proxy's account-limit observations
   and its session-account ledger, and the start's import of the
