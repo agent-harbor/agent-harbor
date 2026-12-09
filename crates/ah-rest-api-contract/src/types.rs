@@ -3000,7 +3000,18 @@ pub struct SessionPromptRequest {
 pub struct SessionPromptResponse {
     #[serde(rename = "sessionId")]
     pub session_id: String,
+    /// Absent from a `202` relayed answer (`relayed`), which commits nothing:
+    /// it reads as `false`, and `relayed` says why.
+    #[serde(default)]
     pub accepted: bool,
+    /// `true` on a direct session's `202` answer: the hub handed the prompt
+    /// to the session's machine, which has not answered yet. Neither a
+    /// commit nor a refusal; the machine's answer arrives on the session's
+    /// event stream as a [`PromptDeliveryEvent`] and answers a retry with
+    /// the same `operationId` (`specs/REST-Service/API.md` § Send Prompt to
+    /// Existing Session, "A direct session"). Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
     /// Stable journal identity for an attempted delivery. Absent when no
     /// operation was created (for example, context-limit rejection).
     #[serde(
@@ -3666,6 +3677,35 @@ pub struct SessionCacheWarmthEvent {
 
 /// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
 pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
+
+/// What became of a prompt the server relayed to a direct session's machine
+/// and answered `202 relayed` for (`specs/REST-Service/API.md` § Send Prompt
+/// to Existing Session, "A direct session"), on the session's event stream
+/// as SSE event [`PROMPT_DELIVERY_SSE_EVENT`]. Like `cache_warmth` it is not
+/// a timeline event: never persisted or replayed, and a client that decodes
+/// only `session` frames skips it. Exactly one of `answer` and `code` is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDeliveryEvent {
+    pub session_id: String,
+    pub operation_id: String,
+    /// The HTTP status the machine answered with; `503` with `code`.
+    pub status: u16,
+    /// The machine's answer, as its own prompt route answers (a
+    /// [`SessionPromptResponse`] or a refusal), when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<serde_json::Value>,
+    /// `origin_no_answer` when the machine's stream dropped, or the wait
+    /// ended, before it answered: the prompt may or may not have been
+    /// delivered, and a retry with the same `operationId` is answered by the
+    /// machine's journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// The SSE event type of a [`PromptDeliveryEvent`] frame.
+pub const PROMPT_DELIVERY_SSE_EVENT: &str = "prompt_delivery";
 
 /// What an inbox item waits on (`specs/Inbox-Prioritization.md`
 /// § "Inbox Items"). The spelling of `ah inbox list --kind`.

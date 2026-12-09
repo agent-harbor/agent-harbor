@@ -767,9 +767,55 @@ fn activate_in_place(activation: InPlaceActivation<'_>) -> Result<()> {
             activation.daemon_bin.display(),
             restore()
         ),
+        Ok(ah_server::exec_handover::InPlaceOutcome::NotTaken) => {
+            // A daemon of a build that predates the in-place hand-over ignored
+            // the request (`specs/Daemon-Hot-Upgrades.md` § In-place hand-over
+            // (macOS), step 2).
+            match ah_server::exec_handover::stop_daemon_that_ignored_the_request(
+                activation.pid_file_path,
+                activation.existing.pid,
+                &super::payload_version_for_executable(activation.daemon_bin),
+                PRE_HANDOVER_STOP_WAIT,
+            ) {
+                // The pointer already names the target build: started as a
+                // client starts a daemon, it is the one that runs.
+                Ok(()) => start_activated_daemon().with_context(|| {
+                    format!(
+                        "the daemon (pid {}) of an older build ignored the in-place hand-over \
+                         and was stopped, but the activated build did not start; the next `ah` \
+                         command starts it",
+                        activation.existing.pid
+                    )
+                }),
+                Err(error) => bail!("activation failed: {error:#}; {}", restore()),
+            }
+        }
         Err(error) => bail!("activation failed: {error:#}; {}", restore()),
     }
 }
+
+/// Start the daemon the activation pointer names, as a client does
+/// (`crate::rest_cli::ensure_local_daemon_started`), from the synchronous
+/// activation: on the caller's runtime when there is one.
+#[cfg(target_os = "macos")]
+fn start_activated_daemon() -> Result<()> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| {
+            handle.block_on(crate::rest_cli::ensure_local_daemon_started())
+        }),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("a runtime to start the activated daemon")?
+            .block_on(crate::rest_cli::ensure_local_daemon_started()),
+    }
+}
+
+/// How long an activation waits for a daemon of a build that predates the
+/// in-place hand-over to stop after `SIGTERM` (its own shutdown is bounded by
+/// a 15 s deadline).
+#[cfg(target_os = "macos")]
+const PRE_HANDOVER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn run_cleanup_installed_version(args: CleanupInstalledVersionArgs) -> Result<()> {
     let activation_store = absolutize(&args.activation_store);
