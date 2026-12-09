@@ -84,6 +84,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::open_streams::{OpenStreams, UpstreamStreamKind};
 use crate::server_pool::{ConnectionState, ServerConnectionPool};
 
 /// What the daemon knows about one of its sessions, and how it reaches the
@@ -3228,8 +3229,12 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 .open_event_stream_with_headers(&format!("/api/v1{DAEMON_CHANNEL_PATH}"), headers),
         )
         .await;
+        let open_streams = inner.pool.open_streams();
         let mut stream = match opened {
-            Ok(stream) => stream,
+            // Counted on the server's connection while it is open.
+            Ok(stream) => {
+                stream.holding(open_streams.open(&server, UpstreamStreamKind::ReverseStream))
+            }
             Err(err) => {
                 debug!(server = %server, error = %scrubbed_error(&err), "cannot open the reverse stream; retrying");
                 backoff = next_channel_backoff(backoff, &inner.config);
@@ -3315,6 +3320,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             };
             let stream = StreamContext {
                 client: &client,
+                open_streams: &open_streams,
                 device_id: &device_id,
                 server: &server,
                 same_server: &same_server,
@@ -3369,6 +3375,8 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
 /// recordings directory its uploads are recorded in.
 struct StreamContext<'a> {
     client: &'a RestClient,
+    /// Where an attachment's reply is counted while it streams.
+    open_streams: &'a OpenStreams,
     device_id: &'a str,
     server: &'a str,
     same_server: &'a [String],
@@ -3528,7 +3536,11 @@ fn handle_request(
             let local = local.clone();
             let headers = origin_headers(device_id);
             let inputs = inputs.clone();
+            // The reply is a request body streamed for the attachment's whole
+            // life, so it is counted on the server's connection until then.
+            let open = stream.open_streams.open(stream.server, UpstreamStreamKind::AttachReply);
             tokio::spawn(async move {
+                let _open = open;
                 serve_attach(&client, headers, &local, &id, &session_id, attach, input_rx).await;
                 lock(&inputs).remove(&id);
             });
