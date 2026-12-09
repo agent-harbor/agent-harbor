@@ -1710,6 +1710,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
         SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
+        SessionEvent::BudgetConstraintExpired(_) => "budget_constraint_expired",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1869,6 +1870,12 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.window),
             event.delta,
             event.new_limit
+        ),
+        SessionEvent::BudgetConstraintExpired(event) => format!(
+            "Budget hold cleared: {} {} {} no longer blocks",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            String::from_utf8_lossy(&event.unit)
         ),
         SessionEvent::DispatcherRestarted(event) => {
             format!("Dispatcher restarted (seq {})", event.restart_seq)
@@ -11865,6 +11872,19 @@ pub async fn resume_session(
 ) -> ServerResult<()> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // A budget pause: refused naming the cap that blocks it, or, when none
+    // does, released, which resumes and wakes the session
+    // (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+    if Box::pin(crate::budget_release::admit_continuation(
+        &state,
+        &internal_session.session,
+    ))
+    .await?
+    .is_some()
+    {
+        return Ok(());
+    }
+
     let resumed = crate::session_delivery::resume_session_continuation(
         state.session_store.clone(),
         state.task_controller.clone(),
@@ -12266,10 +12286,22 @@ async fn deliver_admitted_prompt(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: String,
-    session: InternalSession,
+    mut session: InternalSession,
     participant: Option<ah_rest_api_contract::Participant>,
     payload: SessionPromptRequest,
 ) -> ServerResult<Json<SessionPromptResponse>> {
+    // A budget pause: refused naming the cap that blocks it, or, when none
+    // does, released, and the prompt is delivered to the session as the
+    // release left it (`specs/Spend-Circuit-Breakers.md` § "Release when no
+    // cap blocks").
+    if let Some(status) = Box::pin(crate::budget_release::admit_continuation(
+        state,
+        &session.session,
+    ))
+    .await?
+    {
+        session.session.status = status;
+    }
     let message = payload.prompt.trim();
 
     // Session-Lifecycle M1/M2 is the single prompt-delivery boundary. It

@@ -178,7 +178,7 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   the purpose `voice.contextual_pass`, the `fast` tier, `answer = json` (the `Correction` records) and
   the deadline below, in a warm one-shot session where the agent offers one; the conversation-kind
   router makes the same kind of call
-  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
+  ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat)).
   Its typed failures are logged as rejections (`late` for `timeout`, `no_model` for
   `no_fast_model` and `no_one_shot_mode`, `failed` otherwise).
   The account or subscription is chosen automatically by the

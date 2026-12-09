@@ -197,11 +197,20 @@
   the predecessor's process still runs (not a zombie), for at most 30 s
   (=serve::bind_successor_rest_listener=, used by =runtime.rs= once a
   hand-over committed). A port in use with no live predecessor fails at
-  once, as before. That fixes hand-overs from every older build. A
-  predecessor of a fixed build could also drop its REST listener before it
-  releases its lock; not done here (the retry suffices, and an older
-  predecessor would not do it anyway). Spec: =specs/Daemon-Hot-Upgrades.md=
-  step 4. Tests: =daemon::serve::successor_rest_port_tests= (red: the port
+  once, as before. That fixes hand-overs from every older build.
+
+  Why the port was still held: the predecessor's =rest-stop= phase aborts
+  its REST server, which closes the server's own descriptor, but the daemon
+  keeps a close-on-exec duplicate of every listening socket for an in-place
+  exec (=exec_handover::register_listener=), for its whole life. That
+  duplicate kept the REST port listening until the process exited, after the
+  PID file and the lock were released. A daemon that stops without an
+  in-place exec now releases those duplicates in =rest-stop=
+  (=exec_handover::release_listeners=), so a fixed predecessor frees its port
+  before its successor can take over, and the successor's retry only covers
+  older predecessors. Spec: =specs/Daemon-Hot-Upgrades.md= step 4. Test:
+  =exec_handover::tests::releasing_the_listeners_frees_a_port_whose_server_stopped=
+  (red: the port stayed in use after the server's own listener closed). Tests: =daemon::serve::successor_rest_port_tests= (red: the port
   held by a "draining predecessor" for 1.5 s failed the bind at once with
   os error 98; control: a port held without a live predecessor fails at
   once).
