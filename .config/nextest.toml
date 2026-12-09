@@ -358,6 +358,16 @@ setup = 'build-workspace-bin-ah'
 filter = 'package(=acp-client-runs-scenario) & binary(=screen_parity_matrix)'
 setup = 'build-workspace-bin-llm-api-proxy'
 
+# `ah-llm-oneshot`'s calls run the real `ah` and the installed agent against
+# `llm-api-proxy`'s scenario mock (specs/One-Shot-LLM-Calls.md § The library).
+[[profile.default.scripts]]
+filter = 'package(=ah-llm-oneshot) & binary(=harness_against_mock)'
+setup = 'build-workspace-bin-ah'
+
+[[profile.default.scripts]]
+filter = 'package(=ah-llm-oneshot) & binary(=harness_against_mock)'
+setup = 'build-workspace-bin-llm-api-proxy'
+
 [[profile.default.scripts]]
 # The same tests' takeover cells run the command relay from the target
 # directory (`ah_agents::find_relay_binary`), which `-p ah-cli` does not

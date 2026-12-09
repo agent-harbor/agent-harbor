@@ -1,0 +1,11 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A provider that answers in prose where the call asked for JSON.
+name: oneshot_not_json
+initialPrompt: Route this message
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: I think this one is for the manager.
+            relativeTime: 50
