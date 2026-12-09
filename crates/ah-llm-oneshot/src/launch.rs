@@ -291,6 +291,7 @@ mod tests {
                 "--tools",
                 "",
                 "--no-session-persistence",
+                "--safe-mode",
             ]
         );
         assert_eq!(
