@@ -3521,7 +3521,7 @@ loop's decision point and an agentic campaign manager all claim here.
       and an item of any other kind (a login, an approval, a budget, async
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
-      claim on it is refused with `403` (☐ Proposed, approval pending).
+      claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
