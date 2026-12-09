@@ -4210,6 +4210,15 @@ Behavior:
     with the same `operationId` is answered with the kept answer, without asking the origin again;
     before the answer came, a retry is relayed again, and the origin's journal delivers it at most
     once.
+  - The origin's later progress follows on the same stream. When a prompt a server relayed to it
+    gets further into the agent after the origin answered (a delivery still under way when it
+    answered settles, or the agent starts the turn the prompt began, or retrieves a message its
+    channel carried), the origin posts `POST /api/v1/daemon-channel/prompt-status`
+    `{"sessionId", "operationId", "promptStatus"}` (`delivered` or `processed`) to that server,
+    once per status, as the machine that registered the session. The server accepts it only from
+    that machine (`403` otherwise, `400` for any other status) and publishes it as
+    `prompt_delivery` `{"sessionId", "operationId", "status": 200, "promptStatus"}`. It also
+    writes the status into the answer it keeps, so a retry reports how far the prompt got.
   - `503` `{"code": "origin_no_answer", "operationId"}` means the origin's stream dropped before it
     answered: the message may or may not have been delivered, and a retry with the same
     `operationId` is answered by the origin's journal. A stream that drops after the `202` is

@@ -2971,6 +2971,10 @@ impl Server {
                 "/daemon-channel/:request_id",
                 post(handlers::direct_sessions::daemon_channel_answer),
             )
+            .route(
+                "/daemon-channel/prompt-status",
+                post(handlers::direct_sessions::daemon_channel_prompt_status),
+            )
             // M10 — AHR upstream streaming
             // The default 2 MiB body limit would refuse a single large frame
             // (an imported tool output of several MiB); the route's own bound
