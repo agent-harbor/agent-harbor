@@ -36,6 +36,10 @@
 #   question per line on standard input. Used in place of `answer-args`, and
 #   without `ah --non-interactive` (the questions are not known at launch). A
 #   row without it has only cold calls.
+# - `fresh-thread`: the message that clears the conversation in a warm session,
+#   sent before every question after the first, so that calls stay
+#   independent. Without one, only the `max_turns` restart bounds what a
+#   question can see.
 
 # Claude Code 2.1.322: `-p` comes from `ah --non-interactive`; `--output-format
 # json` prints one result object (`result`, `structured_output` with
@@ -48,7 +52,13 @@ answer-args = ["--output-format", "json"]
 schema-option = "--json-schema"
 schema-form = "inline"
 tools-off-args = ["--tools", ""]
-extra-args = ["--no-session-persistence"]
+# `--safe-mode` starts with none of the user's customizations (CLAUDE.md,
+# skills, plugins, hooks, MCP servers, custom commands), keeping the account's
+# own login (measured 2026-12-09: without it the request carried the user's
+# ~/.claude/CLAUDE.md; with it, through `ah` on a subscription account, the
+# call answered with 658 cached input tokens instead of about 11,400).
+# `--bare` would do the same but accepts only an API key.
+extra-args = ["--no-session-persistence", "--safe-mode"]
 output = "claude-json"
 # A warm session: `-p --input-format stream-json --output-format stream-json
 # --verbose` reads one user message per line and prints the same result object
@@ -62,6 +72,11 @@ warm-args = [
   "stream-json",
   "--verbose",
 ]
+# `/clear` in the stream-json input starts a fresh thread (measured on
+# 2.1.322 against a request-logging stub, 2026-12-09: answered locally in
+# 0.02 s with no request; the next question's request held only itself, where
+# without it the earlier turn was in the request).
+fresh-thread = "/clear"
 
 # Codex CLI 0.167.1: `exec` comes from `ah --non-interactive`; `--json` prints
 # one JSON event per line (the answer is the last `agent_message` item, the

@@ -99,6 +99,10 @@ It is made the way `ah <agent> --non-interactive` makes one, with the following 
   sees only that directory. It keeps no session
   history where the agent offers that, for example Claude Code's `--no-session-persistence` and
   Codex's `--ephemeral`.
+  It loads none of the user's own customizations either: instruction files such as
+  `~/.claude/CLAUDE.md`, skills, plugins, hooks and MCP servers. For Claude Code this is
+  `--safe-mode`, which keeps the account's login (`--bare` accepts only an API key). Measured
+  2026-12-09: without it, the request carried the user's `CLAUDE.md`.
 - **Standard input is closed** (`/dev/null`): the prompt goes in the agent's own argument. An agent
   given an open, empty pipe may wait for input; Claude Code 2.1.322 waits 3 s and then reports
   "stdin data received in 3s, proceeding without it" (measured on xps-nixos, 2026-12-08). A warm
@@ -254,6 +258,10 @@ still the harness, so it is not impersonation. The same timing showed Claude Cod
   one. Otherwise it restarts after `warm_max_turns` questions (default 20, initial value). T7b
   measures which harnesses offer a fresh thread, and whether an answer drifts with the earlier
   turns, for example a router answer after a run of web-chat answers.
+  Measured so far: Claude Code 2.1.322's stream-json input takes `/clear` as a fresh thread. It is
+  answered locally, with no request, in about 0.02 s, and the next question's request holds none
+  of the earlier turns (xps-nixos, 2026-12-09). The per-agent table names the command
+  (`fresh-thread`).
 - A warm session is launched with `ah <agent> --no-record`, with the harness's multi-turn mode
   after `--`: a recorded launch gives the agent no input from a pipe, and `--non-interactive` needs
   the question at launch.
