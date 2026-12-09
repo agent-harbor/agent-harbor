@@ -4733,8 +4733,10 @@ session's other events, and the inbox folds them into its
 - `outcome` is `exited` (the command ended by itself), `handed_back` (a person
   handed it back to the agent, and it runs on) or `killed` (Agent Harbor
   terminated it: `kill`, removal, session end). `exitStatus` is present only
-  with `exited`, and only when the recorder knows the status. It is unsigned,
-  as Windows reports exit codes.
+  with `exited`, and only when the recorder knows the status: the exit code the
+  command's keeper reaped. It is unsigned, as Windows reports exit codes. A
+  command killed by a signal (the person pressed Ctrl-C) is `exited` without
+  `exitStatus`; the agent's `command.returned` monitor line names the signal.
 - Each `command_handed_to_person` is followed for the same command by exactly
   one `command_returned`, also when the session ends with the command still
   with a person (`killed`). A command handed over again after a hand-back gets a
