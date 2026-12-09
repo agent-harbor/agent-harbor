@@ -4323,8 +4323,9 @@ Behavior:
     so is one whose target is the sender itself. A token whose session has ended is `401`;
   - the target is any session of the same owner on this server: what the session's user could
     already reach. A multi-tenant server refuses the token on these routes (`401`), as before;
-  - at most `session-messages-per-minute` (default 30) such messages per sender session and
-    `session-messages-per-target-per-minute` (default 60) per target are taken. Beyond either the
+  - at most `rate_limit.session_messages_per_minute` (default 30) such messages per sender
+    session and `rate_limit.session_messages_per_target_per_minute` (default 60) per target are
+    taken (the server's settings). Beyond either the
     answer is `429` with `Retry-After`, and nothing is recorded: no operation exists, and a send
     after the wait is a new one.
   - A prompt presenting a credential that may not assert a sender kind is taken as the person it

@@ -1446,7 +1446,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M12: Per-agent forms, agent-specific keys and the native pass-through
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M11
 :END:
 
@@ -1535,21 +1535,25 @@ capture or the agent's recorded session, never only on the written file).
   sections: Per-agent forms and precedence; Implementation
   summary: which keys have a per-agent form (named items, =hooks=, =instructions= and =model-tiers= do not; =lsp= only =enabled=); union lists gain the per-agent entries instead of being replaced, =env= is specific per variable, a repository layer's per-agent =strict = false= cannot turn a shared =true= off; how the launch report names the form (per-agent key, =agents.<agent> (<layer>)=, the shadowed shared value; =native (<layer>)=) and what =--explain= prints; a monotonic form compares with the strictest value when no lower layer set it. Implementation: SAC-M12's modules (replaces the ☐ list).
   why: replacing a union list or =strict= by a more specific form would let a repository's per-agent value lift a narrowing set for every agent without consent; the section did not say which keys have the form.
+  commits: 175e32859ea8, 77635c7c7c7c
   approval: approved 2026-12-09 by ZK (relayed by sac-mgr; SAC-M12 spec changes, spellings revised per the -cli rule)
 - spec: specs/Shared-Agent-Configuration/Agent-Specific.md
   sections: The agent table (agent-native approval modes); The native pass-through (merge across layers; launcher-owned leaf); Launch report and configuration facet; Per-agent keys (measured snapshot; Gemini, OpenCode and Muse native targets; Qwen deprecated alias)
   summary: (the GUI spelling is superseded by the agent-names entry below) =agents.<agent>.approval-mode= takes only the agent's own extra values (a neutral one is =agents.<agent>.permissions.approval-mode=), and from a repository layer always needs consent; a higher leaf replaces lower leaves above or under it; the launcher-owned table lives in =ah_config_types::agent_config::launcher_owned= and the Claude Code and Codex launchers read it (=statusLine= kept as =ui.status-line='s form; conditionally owned paths not listed); a native leaf shadows the shared value's line; the 2026-12-08 measurements (Claude =language=, Codex =model-verbosity=, OpenCode =formatters=, Grok =goal=, MiniMax =prompt-mode=, Copilot =start-mode= (1.0.40, =--mode=; =defaultMode= has no effect there) and Goose =builtin-extensions= (1.50.1) supported; Amp and Muse native leaves observed; the rest unverified with reasons); Gemini's native target is the session's system settings, OpenCode's the session's =OPENCODE_CONFIG= file (and =OPENCODE_TUI_CONFIG= for =tui=), Muse's one =-c= per leaf; =side-models.fast= is the deprecated alias of =agents.qwen.secondary-model= for one release.
   why: a neutral value in two per-agent keys would be two spellings of one value; the documents named as native targets are the ones SAC-M7 measured as session-private; SAC-M11 had no released agent-specific key, so the survey's Qwen "Auxiliary models" row (=fastModel=, promoted to =secondary-model=) is the one promotion with an agent-specific spelling.
+  commits: 175e32859ea8, 77635c7c7c7c
   approval: approved 2026-12-09 by ZK (relayed by sac-mgr; SAC-M12 spec changes, spellings revised per the -cli rule)
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Records)
   summary: SAC-M12's records (incl. Copilot =start-mode= 1.0.40 as =--mode= and Goose =builtin-extensions= 1.50.1, measured on the development-shell pins): own keys per agent (the AgentSpecific form), =native= per agent (the NativePassThrough form; Cursor =known_paths=), =native-files=; which are measured.
   why: SAC-AREQ5.
+  commits: 175e32859ea8, 77635c7c7c7c
   approval: approved 2026-12-09 by ZK (relayed by sac-mgr; SAC-M12 spec changes, spellings revised per the -cli rule)
 - spec: specs/Shared-Agent-Configuration/Agent-Specific.md; specs/Shared-Agent-Configuration/README.md; specs/Shared-Agent-Configuration/Commands.md; specs/Shared-Agent-Configuration/Session-Settings.md; specs/Shared-Agent-Configuration/Subagents.md; specs/Agent-Capability-Model.md
   sections: Agent-Specific.md The agent table, Agent names (new), the Cursor CLI, Antigravity CLI and MiniMax Code headings; README.md Per-agent forms and precedence (Agent names); Commands.md Definition (=agents=); Session-Settings.md Model and reasoning effort (model tiers, =<agent>=); Subagents.md (=model= tiers); Agent-Capability-Model.md Configuration Facet (Shape)
   summary: the =-cli= rule for every agent name SAC reads (=agent-config.agents.<agent>=, =model-tiers.<tier>.<agent>=, every =agents= list): the bare product name is the GUI application (=cursor=, =antigravity=), =<name>-cli= the CLI (=cursor-cli=, =antigravity-cli=), =<name>-gui= and =<name>-app= alias the GUI, the vendor binary's name aliases the agent it launches (=cursor-agent= → =cursor-cli=, =agy= → =antigravity-cli=, =mcode= → =minimax-code=); =claude-code= stays an alias of =claude=; names match exactly; the schema, the launch report, =--explain= and the facet keys show the canonical name; two spellings of one agent in one layer fail the layer at the second spelling (in two layers they are one agent's values); SAC's =cursor= is the Cursor GUI and =antigravity= the Antigravity GUI, while the launchers keep the binary names (=ah cursor= runs the Cursor CLI, =ah agy= the Antigravity CLI). Replaces the earlier reading in this milestone (=cursor-gui= for the GUI, =cursor= as the Cursor CLI, =agy= as the Antigravity CLI's name) and the reading of =agents= lists and model tiers through the launcher's =--agent= parsing that earlier milestones landed.
   why: the operator's decision of 2026-12-09 (relayed by sac-mgr): =ah <agent>= keeps each vendor binary's name for the user's muscle memory, and inside SAC the bare name is the GUI, =-cli= the CLI, with =-gui=, =-app= and the binary name as aliases. Reading =agents= lists through the launcher's flexible parsing made =cursor= the CLI and =Cursor= mean what =cursor= does not.
+  commits: 77635c7c7c7c
   approval: approved 2026-12-09 by ZK (relayed by sac-mgr; SAC configuration names, ah <agent> accepts only the agent binaries)
 
 ** SAC-M13: Windows leg
