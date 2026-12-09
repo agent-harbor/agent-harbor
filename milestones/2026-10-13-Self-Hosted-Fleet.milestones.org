@@ -6,6 +6,7 @@
   :last_updated: 2026-10-31
   :current_milestone: M7
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
+  :manager: @pf-coord
   :END:
 
 * Introduction
@@ -1697,11 +1698,25 @@
 
    =AH_API_KEY_FILE= is refused unless it is a regular file its server's user owns and neither its group nor others can access. The per-client keys of =AH_API_KEYS_DIR=, added by M3, are read with no such check: a world-readable or another user's key is accepted (issue =issues/2026-10-31-named-api-key-files-have-no-permission-check.org=).
 *** Deliverables
-    - [ ] =NamedApiKeys::load_dir= holds every key file, and the directory itself, to the rule =read_private_key_file= applies, naming the file it refuses and never its content; every harness that provisions the directory writes its keys 0600; the NixOS fleet-hub module's key directory is checked against it.
+    - [X] =NamedApiKeys::load_dir= holds every key file, and the directory itself, to the rule =read_private_key_file= applies, naming the file it refuses and never its content; every harness that provisions the directory writes its keys 0600; the NixOS fleet-hub module's key directory is checked against it.
 *** Verification
     - test_name: test_named_api_key_files_must_be_private_and_owned
       file: crates/ah-rest-server/src/auth/named_api_keys.rs
       description: A key file its group or others can access, one another user owns (by the decision, as =an_api_key_file_owned_by_another_user_is_refused=), a symbolic link to such a file and a directory its group can enter are each refused at load, so the server does not start with them; 0600 files in a 0700 directory load
-      status: pending
+      status: passing
       falsifying_mutation: The check removed from =load_dir= makes it red.
+
+*** Implementation Details
+    - Rule. Each key file is read through =crate::config::read_private_secret_file= ("named API key file"), so it is decided by =key_file_access_problem= on the opened descriptor exactly as =AH_API_KEY_FILE= is. The directory is decided by the new =key_directory_access_problem= (config.rs): owned by the server's euid or root, =mode & 0o077 == 0=, without the systemd-credential group-read exception. Both share =key_owner_problem=, the owner half of the file rule, factored out of =key_file_access_problem= (now =pub(crate)=).
+    - Directory on what is opened. =private_directory_identity= (named_api_keys.rs) opens the directory with =O_DIRECTORY | O_NONBLOCK= (a symbolic link is followed), decides on its =fstat=, and returns its device and inode; =load_dir= lists and reads through the path and then requires the path to name the same directory, refusing one replaced meanwhile. A refusal is =NamedApiKeyError::NotPrivate= naming the file or directory, never a key; =ApiKeySources::resolve= returns it as "load named API keys: ...", and =ah server start= (crates/ah-cli/src/daemon/runtime.rs) fails start-up with it, unchanged.
+    - Harnesses. The ones that provision a key directory now write it 0700 and its keys 0600, set explicitly: crates/ah-cli/tests/common/account_limits_fleet.rs (=Hub::start=, used by the account-limits tests), crates/ah-rest-server/tests/oss_named_api_keys.rs, and the config.rs and named_api_keys.rs unit tests (=private_key_dir=). oss_hub_harness.rs, fleet_connect_harness.rs, enabled_practices_ep2.rs and webui/e2e-tests/shf-m14/fleet-harness.ts only strip =AH_API_KEYS_DIR= from the environment, and bootstrap_token.rs's =api-keys= state directory (created 0700, its file 0600) is not loaded by =load_dir=; none changed.
+    - NixOS. =ah-fleet-hub.nix= already staged the named keys 0600 into a 0700 directory of the unit's 0700 RuntimeDirectory; its comment now states the rule. =tests/ah-fleet-hub-test.nix= asserts =/run/agent-harbor-hub/api-keys= is =ah-hub 700= and its =operator= key =ah-hub 600= (the hub starting is itself the check). Passed at review (2026-12-09), run through =tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh= against a debug =ah= built from this change.
+    - Spec. specs/Self-Hosted-Fleet.md §3.3 (the =AH_API_KEYS_DIR= bullet) and specs/CLI/server.md (=AH_API_KEYS_DIR=) state the rule and that the server does not start.
+    - Test runs (2026-12-09, each its own heavy-slot step). Before the fix, =just test-rust-package-focused ah-rest-server --lib test_named_api_key_files_must_be_private_and_owned= failed ("<dir>/ci must be refused: [\"ci\", \"laptop\"]", a 0640 key loaded). With it, =--lib named_api_key= 8/8. Mutation (the directory check and the private read removed from =load_dir=, keys read with =read_to_string=): 7/8, the M22 test failing the same way; restored, 8/8. config.rs key-file and key-source tests (=--lib config::tests::an_api_key=, =api_key_sources=, =a_group_writable=, =a_root_owned=, =a_key_file=, =only_a_root=, =a_refused_root=) 7/7; =--test oss_named_api_keys= 1/1; ah-cli =--test account_limits_sync e2e_two_daemons_and_server_converge_on_latest_windows= 1/1 (a hub started by =account_limits_fleet::Hub::start= with named keys). =cargo clippy -p ah-rest-server --all-targets= and =-p ah-cli --test account_limits_sync --test account_limits_cli_hub= raise no warning in the changed code.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/auth/named_api_keys.rs - =load_dir=, =private_directory_identity=, the M22 test
+    - crates/ah-rest-server/src/config.rs - =key_directory_access_problem=, =key_owner_problem=, =read_private_secret_file=
+    - crates/ah-cli/tests/common/account_limits_fleet.rs - private key directory for the account-limits hub
+    - nix/nixos-modules/tests/ah-fleet-hub-test.nix - staged key directory and file modes
 
