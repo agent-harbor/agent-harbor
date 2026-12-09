@@ -1558,6 +1558,16 @@ obligation and by the registry's typed refusals.
   the capsule's policy settings `capabilitySelection = selected` and
   `agentExecutableDigest = <digest>`. The capsule's `executable_identity`
   remains the Agent Harbor runtime that starts the agent.
+  _Amendment (2026-12-09, proposed, pending the operator's review)._ A
+  native-CLI launch also records `agentExecutablePath = <canonical path>` of
+  the executable its resolution found, but only when the digest of the file at
+  that path is the probed `agentExecutableDigest`; otherwise it records no
+  path. The two settings are the "recorded agent executable" of
+  [Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses).
+  A relaunch that runs the recorded executable points the agent's own
+  resolution at that path and is held to the digest by its own probe; a
+  capsule recorded without a path is still read, and its relaunch can only
+  compare the digest of what it resolves.
 - Supervision is promised only by an entry that is `Supported` and names its
   evidence test. A generated capability report or matrix cell renders every
   other entry (`Unproven`, `Blocked`, or `Supported` without a test) as not

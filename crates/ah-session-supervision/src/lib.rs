@@ -7,6 +7,7 @@
 
 pub mod canonical_launch;
 pub mod capability_selection;
+pub mod continuation_launch;
 pub mod inventory;
 pub mod launch;
 pub mod launch_authority;
@@ -39,9 +40,15 @@ pub use canonical_launch::{
     WORKSPACE_BRANCH_SETTING, WORKSPACE_PROVISIONAL, capsule_is_provisional, workspace_branch_id,
 };
 pub use capability_selection::{
-    ACP_CLIENT_INTEGRATION, AGENT_EXECUTABLE_SETTING, AdmissionCapability,
-    CAPABILITY_SELECTION_SETTING, NATIVE_CLI_INTEGRATION, admission_capability,
-    integration_backend, integration_kind, recovery_capability, recovery_capability_in,
+    ACP_CLIENT_INTEGRATION, AGENT_EXECUTABLE_PATH_SETTING, AGENT_EXECUTABLE_SETTING,
+    AdmissionCapability, CAPABILITY_SELECTION_SETTING, NATIVE_CLI_INTEGRATION,
+    admission_capability, integration_backend, integration_kind, recovery_capability,
+    recovery_capability_in,
+};
+pub use continuation_launch::{
+    ContinuationLaunchBasis, ContinuationLaunchError, ContinuationLaunchSpec, DriftedField,
+    PinnedAgentExecutable, PinnedPolicyDigests, PinnedWorkspace, PreparedTargetLaunch,
+    TargetLaunchDrift, TargetLaunchRefusal, continuation_launch_spec,
 };
 pub use inventory::{
     AGENT_RECOVERY_INVENTORY, AgentRecoveryInventoryEntry, COMMON_COORDINATOR_PATH,

@@ -2029,3 +2029,389 @@ async fn test_session_supervision_rest_supported_launch_logs_carry_no_credential
     );
     Ok(())
 }
+
+/// M4 deliverable 8 (`specs/Agent-Session-Supervision.md` §3, §7.5, SS-13;
+/// `specs/Live-Upgrades.md` § Which Binaries a Restart Uses): a target launch
+/// of an open obligation runs the launch the ledger pins, not what the
+/// server's configuration resolves after the first launch, and only an
+/// admitted profile transition changes it.
+///
+/// The first launch is the real `start_task` with a stand-in `claude`
+/// (`AH_CLAUDE_BINARY`, as the module comment explains). After it, the
+/// server's configuration names another `claude` of the same version (an
+/// install elsewhere). Each target launch below is prepared as one is: the
+/// real probe (`ah_agents::recovery_probe::probe`) of the executable the
+/// launch's own resolution finds in the launch's environment, decided by the
+/// real `admission_capability`, projected onto the recorded capsule, and
+/// checked against the spec read back from the ledger. The relaunch that would
+/// spawn it is milestone M5's; the probes are real processes of the binaries
+/// a launch would run.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_target_launch_consumes_the_pinned_launch_spec()
+-> anyhow::Result<()> {
+    use ah_domain_types::{
+        ContinuationOperationEvidence, ContinuationOperationKind, ContinuationOperationState,
+        ExecutorSelector, ExecutorSessionAssignment, Initiator, InitiatorKind,
+        SessionContinuationOperation, TargetExecutionProfile,
+    };
+    use ah_session_supervision::{
+        AGENT_EXECUTABLE_PATH_SETTING, AGENT_EXECUTABLE_SETTING, ContinuationLaunchBasis,
+        ContinuationLaunchError, ContinuationLaunchSpec, PreparedTargetLaunch, TargetLaunchRefusal,
+        continuation_launch_spec,
+    };
+
+    let agents = tempfile::tempdir()?;
+    // Same version, different bytes: only the digest tells them apart.
+    let stand_in = |name: &str, version: &str| -> anyhow::Result<PathBuf> {
+        let path = agents.path().join(name);
+        ah_test_process_tree::write_executable(
+            &path,
+            format!("#!/bin/sh\n# {name}\necho '{version} (Claude Code)'\n"),
+        )?;
+        Ok(std::fs::canonicalize(path)?)
+    };
+    let original = stand_in("claude-original", "2.1.312")?;
+    let ambient = stand_in("claude-ambient", "2.1.312")?;
+
+    let fixture = LaunchFixture::new(vec![(
+        "AH_CLAUDE_BINARY".to_string(),
+        original.display().to_string(),
+    )])
+    .await?;
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    fixture.executor.start_task(&session_id).await?;
+    wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+    let obligation = fixture.obligation(&session_id).await?;
+    let capsule = obligation.launch_capsule.clone().expect("a persisted launch capsule");
+    assert_eq!(
+        capsule.policy_settings.get(AGENT_EXECUTABLE_PATH_SETTING),
+        Some(&original.display().to_string()),
+        "the first launch records the canonical path of the agent it probed"
+    );
+
+    // A target launch prepared in `environment`, as the launch would record
+    // it, with `model` as its model selection.
+    let prepare = |environment: Vec<(String, String)>, model: Option<String>| {
+        let base = obligation.clone();
+        let mut projected = capsule.clone();
+        async move {
+            let environment = ah_agents::recovery_probe::LaunchEnvironment {
+                set: environment,
+                removed: Vec::new(),
+            };
+            let spec = ah_recovery_capability::registry()
+                .probe_plan(
+                    AgentSoftware::Claude,
+                    ah_recovery_capability::Backend::NativeCli,
+                )
+                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+            let outcome = ah_agents::recovery_probe::probe(
+                AgentSoftware::Claude,
+                ah_recovery_capability::Backend::NativeCli,
+                spec,
+                &environment,
+                None,
+            )
+            .await;
+            let executable =
+                ah_agents::recovery_probe::launch_executable(AgentSoftware::Claude, &environment)
+                    .expect("the launch resolves an executable");
+            let executable = std::fs::canonicalize(executable)?;
+            let digest = ah_agents::recovery_probe::executable_digest(&executable)
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let capability = ah_session_supervision::admission_capability(
+                AgentSoftware::Claude,
+                ah_recovery_capability::Backend::NativeCli,
+                Ok(&outcome),
+                "",
+            )
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?
+            .with_agent_executable_path(&executable.to_string_lossy(), &digest);
+            projected.policy_settings.extend(capability.policy_settings());
+            if let Some(model) = model {
+                projected.model = model.into();
+            }
+            let integration = base.integration_kind.clone().unwrap_or_default();
+            anyhow::Ok((
+                outcome,
+                executable,
+                capability.agent_version_constraint,
+                integration,
+                projected,
+            ))
+        }
+    };
+    let check = |spec: &ContinuationLaunchSpec,
+                 constraint: &str,
+                 integration: &str,
+                 projected: &ah_local_db::RedactedLaunchCapsule| {
+        spec.check(&PreparedTargetLaunch {
+            agent_software: AgentSoftware::Claude,
+            integration_kind: integration,
+            agent_version_constraint: constraint,
+            capsule: projected,
+        })
+    };
+    let store = fixture.obligations();
+
+    // 1. An automatic relaunch reads the recorded capsule.
+    let spec = continuation_launch_spec(&store, &session_id, None).await?;
+    assert!(matches!(
+        spec.basis,
+        ContinuationLaunchBasis::RecordedCapsule { ref capsule_revision }
+            if *capsule_revision == capsule.revision
+    ));
+    let pinned = spec.agent_executable.clone().expect("a relaunch pins the agent executable");
+    assert_eq!(
+        pinned.path.as_deref(),
+        Some(original.to_string_lossy().as_ref())
+    );
+    assert_eq!(spec.agent_version_constraint, "=2.1.312");
+
+    // 2. Prepared from the server's configuration as it is now, the relaunch
+    // would run another executable: refused, naming the agent identity.
+    let (_, executable, constraint, integration, projected) = prepare(
+        vec![(
+            "AH_CLAUDE_BINARY".to_string(),
+            ambient.display().to_string(),
+        )],
+        None,
+    )
+    .await?;
+    assert_eq!(
+        executable, ambient,
+        "vacuity: the ambient launch resolves the other file"
+    );
+    let drift = check(&spec, &constraint, &integration, &projected)
+        .expect_err("a relaunch must not follow the ambient agent");
+    let fields: Vec<_> = drift.fields.iter().map(|field| field.field).collect();
+    assert_eq!(
+        fields,
+        vec![AGENT_EXECUTABLE_SETTING, AGENT_EXECUTABLE_PATH_SETTING],
+        "only the agent executable drifted: {drift}"
+    );
+    assert!(drift.agent_identity_drifted());
+    assert!(drift.to_string().contains("only an admitted profile or version transition"));
+
+    // 3. Pointed at the recorded executable (the agent's own override
+    // variable), the same relaunch runs the pinned binary and passes.
+    let variable =
+        ah_agents::recovery_probe::launch_executable_override_variable(AgentSoftware::Claude)
+            .expect("claude resolves from a local executable");
+    let pinned_path = pinned.path.clone().expect("a recorded path");
+    let (outcome, executable, constraint, integration, projected) =
+        prepare(vec![(variable.to_string(), pinned_path.clone())], None).await?;
+    assert_eq!(executable, original);
+    assert!(
+        matches!(&outcome, ah_recovery_capability::ProbeOutcome::Succeeded { version_output, .. }
+            if version_output.starts_with("2.1.312")),
+        "the pinned executable ran and answered its version: {outcome:?}"
+    );
+    check(&spec, &constraint, &integration, &projected)
+        .map_err(|drift| anyhow::anyhow!("{drift}"))?;
+
+    // 4. The same executable with another model is not the pinned launch.
+    let (_, _, constraint, integration, projected) = prepare(
+        vec![(variable.to_string(), pinned_path.clone())],
+        Some("ambient-model".to_string()),
+    )
+    .await?;
+    let drift = check(&spec, &constraint, &integration, &projected)
+        .expect_err("a relaunch keeps the recorded model");
+    assert_eq!(
+        drift.fields.iter().map(|field| field.field).collect::<Vec<_>>(),
+        vec!["model"]
+    );
+
+    // 5. An admitted, open profile transition (SS-13: admitted requests enter
+    // `preflight`) is the one thing that changes the launch: its target runs
+    // the other executable and another model.
+    let executor_id = obligation.executor_id.clone().expect("a launched obligation's executor");
+    // A target profile names its runtime payload (the fixture's first launch
+    // is a development runtime, which names none).
+    let target_payload = ah_local_db::ActivationPayloadIdentity {
+        component: "ah-runtime".to_string(),
+        version: "m4-d8-target".to_string(),
+        root: agents.path().join("runtime").display().to_string(),
+        source: ah_local_db::ActivationPayloadSource::ActivationStoreVersion,
+    };
+    let target_profile = TargetExecutionProfile {
+        agent_software: AgentSoftware::Claude,
+        version_constraint: "=2.1.312".to_string(),
+        integration: integration.clone(),
+        recovery_capability_revision: obligation.capability_revision.clone().unwrap_or_default(),
+        model: "transition-model".to_string(),
+        provider_account_reference: capsule.provider_account_reference.clone(),
+        sandbox_policy_digest: capsule.sandbox_policy_digest.clone(),
+        approval_policy_digest: capsule.approval_policy_digest.clone(),
+        tool_policy_digest: capsule.tool_policy_digest.clone(),
+        network_policy_digest: capsule.network_policy_digest.clone(),
+        filesystem_policy_digest: capsule.filesystem_policy_digest.clone(),
+        secret_policy_digest: capsule.secret_policy_digest.clone(),
+        resource_policy_digest: capsule.resource_policy_digest.clone(),
+        activation_payloads: vec![target_payload.clone()],
+        executor: ExecutorSelector::Current,
+        import_mode: capsule.import_mode,
+        context_policy: capsule.context_policy.clone(),
+    };
+    let root = format!("m4-d8-transition-{session_id}");
+    let effects = ah_local_db::ContinuationEffectIds::derive(&TenantContext::default(), &root, 1)?;
+    let initiator = Initiator {
+        kind: InitiatorKind::Developer,
+        principal_id: "developer:test".to_string(),
+        session_id: Some(session_id.clone()),
+        granted_scope: "session.continue".to_string(),
+        request_channel: "rest".to_string(),
+        causation_event_id: format!("event:{session_id}:transition"),
+    };
+    let requested = SessionContinuationOperation::new(
+        effects.operation_id.clone(),
+        &session_id,
+        obligation.execution_epoch,
+        ContinuationOperationKind::ProfileTransition,
+        initiator,
+        target_profile,
+    )?;
+    let mut operation = requested.clone();
+    operation.transition_to(
+        ContinuationOperationState::Preflight,
+        ContinuationOperationEvidence {
+            resolved_target_executor_id: Some(executor_id.clone()),
+            target_assignment_intent_id: Some(effects.target_assignment_id.clone()),
+            target_resource_intent_ids: effects.resource_intent_ids.clone(),
+            ..Default::default()
+        },
+    )?;
+    store
+        .admit_continuation(&ah_local_db::ContinuationAdmission {
+            operation,
+            approval: None,
+            target_profile_generation: obligation.profile_generation + 1,
+            root_idempotency_key: root.clone(),
+            target_assignment: Some(ExecutorSessionAssignment::new(
+                effects.target_assignment_id.clone(),
+                &session_id,
+                &executor_id,
+                obligation.profile_generation + 1,
+                obligation.execution_epoch + 1,
+                effects.resource_intent_ids.clone(),
+            )?),
+            target_resource_plans: vec![ah_local_db::ResourceIntentPlan {
+                branch_id: format!("branch-m4-d8-{session_id}"),
+                provider: ah_local_db::ResourceProvider::Devcontainer,
+                resource_kind: "replacement-runtime".to_string(),
+                planned_name: format!("m4-d8-target-{session_id}"),
+                idempotency_token: effects.resource_intent_ids[0].clone(),
+            }],
+            fork: None,
+        })
+        .await?;
+    let transition =
+        continuation_launch_spec(&store, &session_id, Some(&effects.operation_id)).await?;
+    assert_eq!(
+        transition.profile_generation,
+        obligation.profile_generation + 1
+    );
+    assert!(transition.agent_executable.is_none());
+    let (_, _, constraint, integration, mut projected) = prepare(
+        vec![(
+            "AH_CLAUDE_BINARY".to_string(),
+            ambient.display().to_string(),
+        )],
+        Some("transition-model".to_string()),
+    )
+    .await?;
+    projected.activation_payloads = vec![target_payload.clone()];
+    check(&transition, &constraint, &integration, &projected)
+        .map_err(|drift| anyhow::anyhow!("the admitted transition's target: {drift}"))?;
+    // The same prepared launch without the transition is still refused.
+    let drift = check(&spec, &constraint, &integration, &projected)
+        .expect_err("without the transition the ambient agent and model are refused");
+    assert!(drift.agent_identity_drifted());
+    assert!(drift.fields.iter().any(|field| field.field == "model"));
+    // And the transition does not admit a model its profile does not name.
+    let drift = check(
+        &transition,
+        &constraint,
+        &integration,
+        &capsule_with_model(&projected, "ambient-model"),
+    )
+    .expect_err("the transition pins its target model");
+    assert_eq!(
+        drift.fields.iter().map(|field| field.field).collect::<Vec<_>>(),
+        vec!["model"]
+    );
+
+    // 6. A transition that is not admitted, not open, not this obligation's
+    // or not bound to its current generation changes nothing.
+    let stored = store
+        .get_continuation(&effects.operation_id)
+        .await?
+        .expect("the admitted operation");
+    let mut not_admitted = stored.clone();
+    not_admitted.operation = requested;
+    assert!(matches!(
+        ContinuationLaunchSpec::resolve(&obligation, Some(&not_admitted)),
+        Err(TargetLaunchRefusal::OperationNotAdmitted {
+            state: ContinuationOperationState::Requested,
+            ..
+        })
+    ));
+    let mut wrong_generation = stored.clone();
+    wrong_generation.target_profile_generation = obligation.profile_generation + 2;
+    assert!(matches!(
+        ContinuationLaunchSpec::resolve(&obligation, Some(&wrong_generation)),
+        Err(TargetLaunchRefusal::WrongTargetGeneration { .. })
+    ));
+    let mut advanced = obligation.clone();
+    advanced.execution_epoch += 1;
+    assert!(matches!(
+        ContinuationLaunchSpec::resolve(&advanced, Some(&stored)),
+        Err(TargetLaunchRefusal::StaleOperationEpoch { .. })
+    ));
+    let mut other = obligation.clone();
+    other.session_id = format!("{session_id}-other");
+    assert!(matches!(
+        ContinuationLaunchSpec::resolve(&other, Some(&stored)),
+        Err(TargetLaunchRefusal::OperationForAnotherSession { .. })
+    ));
+    assert!(matches!(
+        continuation_launch_spec(&store, &session_id, Some("no-such-operation")).await,
+        Err(ContinuationLaunchError::Refused(
+            TargetLaunchRefusal::UnknownOperation { .. }
+        ))
+    ));
+
+    // 7. The recorded executable replaced in place (an `npm -g` style
+    // upgrade): its path still resolves, its bytes are not the recorded ones,
+    // and the relaunch is refused rather than run (Live-Upgrades OD-12 moves
+    // such a session only through a version transition).
+    ah_test_process_tree::write_executable(
+        &original,
+        "#!/bin/sh\n# replaced in place\necho '2.1.312 (Claude Code)'\n",
+    )?;
+    let (_, executable, constraint, integration, projected) =
+        prepare(vec![(variable.to_string(), pinned_path)], None).await?;
+    assert_eq!(executable, original);
+    let drift = check(&spec, &constraint, &integration, &projected)
+        .expect_err("a replaced recorded executable is not the recorded agent");
+    assert_eq!(
+        drift.fields.iter().map(|field| field.field).collect::<Vec<_>>(),
+        vec![AGENT_EXECUTABLE_SETTING]
+    );
+    Ok(())
+}
+
+/// `capsule` with its model selection replaced by `model`.
+#[cfg(target_os = "linux")]
+fn capsule_with_model(
+    capsule: &ah_local_db::RedactedLaunchCapsule,
+    model: &str,
+) -> ah_local_db::RedactedLaunchCapsule {
+    let mut changed = capsule.clone();
+    changed.model = model.to_string().into();
+    changed
+}

@@ -17,7 +17,13 @@
 //! - the capsule's [`AGENT_EXECUTABLE_SETTING`] policy setting: the
 //!   `sha256:` digest of the agent executable the probe resolved, whenever
 //!   the probe read one. The capsule's own `executable_identity` names the
-//!   Agent Harbor runtime that starts the agent, which the launch attests.
+//!   Agent Harbor runtime that starts the agent, which the launch attests;
+//! - the capsule's [`AGENT_EXECUTABLE_PATH_SETTING`] policy setting: the
+//!   canonical path of that executable, when the adapter could read it and
+//!   its digest is the probed one ([`AdmissionCapability::with_agent_executable_path`]).
+//!   With the digest it is the "recorded agent executable" of
+//!   `specs/Live-Upgrades.md` § Which Binaries a Restart Uses, which a
+//!   relaunch runs ([`crate::continuation_launch`]).
 //!
 //! At recovery, [`recovery_capability`] re-resolves what an obligation
 //! recorded against the current registry and a fresh probe: a record whose
@@ -40,9 +46,13 @@ pub const ACP_CLIENT_INTEGRATION: &str = "acp-client";
 pub const CAPABILITY_SELECTION_SETTING: &str = "capabilitySelection";
 /// The capsule policy setting that records the probed agent executable.
 pub const AGENT_EXECUTABLE_SETTING: &str = "agentExecutableDigest";
+/// The capsule policy setting that records the canonical path of the probed
+/// agent executable (`specs/Live-Upgrades.md` § Which Binaries a Restart Uses,
+/// "Recorded agent executable").
+pub const AGENT_EXECUTABLE_PATH_SETTING: &str = "agentExecutablePath";
 /// The [`CAPABILITY_SELECTION_SETTING`] value of a selected launch; a
 /// refused one records `refused:<refusal>`.
-const SELECTED: &str = "selected";
+pub(crate) const SELECTED: &str = "selected";
 
 /// The integration kind a launch through `backend` records: the two kinds
 /// launches have always recorded for the native CLI and the ACP client, and
@@ -77,6 +87,9 @@ pub struct AdmissionCapability {
     pub selection: String,
     /// The [`AGENT_EXECUTABLE_SETTING`] value, when the probe read one.
     pub agent_executable_digest: Option<String>,
+    /// The [`AGENT_EXECUTABLE_PATH_SETTING`] value: the canonical path of the
+    /// executable whose digest is [`Self::agent_executable_digest`].
+    pub agent_executable_path: Option<String>,
     /// Why selection was refused, when it was.
     pub refusal: Option<Refusal>,
 }
@@ -91,7 +104,23 @@ impl AdmissionCapability {
         if let Some(digest) = &self.agent_executable_digest {
             settings.push((AGENT_EXECUTABLE_SETTING.to_string(), digest.clone()));
         }
+        if let Some(path) = &self.agent_executable_path {
+            settings.push((AGENT_EXECUTABLE_PATH_SETTING.to_string(), path.clone()));
+        }
         settings
+    }
+
+    /// Record `path` as the agent executable the probe read, when
+    /// `path_digest` (the digest of the file at `path`, read by the caller
+    /// after the probe) is the probed digest. A file replaced between the
+    /// probe and that read is not the probed executable, and no path is
+    /// recorded for it: the capsule never pairs a digest with a path that
+    /// names other bytes.
+    pub fn with_agent_executable_path(mut self, path: &str, path_digest: &str) -> Self {
+        if self.agent_executable_digest.as_deref() == Some(path_digest) && !path.is_empty() {
+            self.agent_executable_path = Some(path.to_string());
+        }
+        self
     }
 }
 
@@ -129,6 +158,7 @@ pub fn admission_capability(
             agent_version_constraint: format!("={}", selection.version),
             selection: SELECTED.to_string(),
             agent_executable_digest: Some(selection.executable_digest),
+            agent_executable_path: None,
             refusal: None,
         },
         Err(refusal) => AdmissionCapability {
@@ -136,6 +166,7 @@ pub fn admission_capability(
             agent_version_constraint: requested_version.to_string(),
             selection: format!("refused:{}", refusal_tag(&refusal)),
             agent_executable_digest: probed_digest,
+            agent_executable_path: None,
             refusal: Some(refusal),
         },
     })

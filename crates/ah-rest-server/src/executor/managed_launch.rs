@@ -686,6 +686,24 @@ async fn probe_admission_capability(spawn: &ManagedSpawn) -> Result<AdmissionCap
         &session.agent.agent.version,
     )
     .map_err(|refusal| anyhow::anyhow!("no recovery capability classification: {refusal}"))?;
+    // The recorded agent executable is the file and its version
+    // (`specs/Live-Upgrades.md` § Which Binaries a Restart Uses, "Recorded
+    // agent executable"): the canonical path of what the launch resolves,
+    // recorded only when its bytes are the ones the probe digested, so a
+    // relaunch can point the agent's resolution at it
+    // (`ah_session_supervision::continuation_launch`).
+    let probed_native = backend == Backend::NativeCli && decided.agent_executable_digest.is_some();
+    let decided = match probed_native
+        .then(|| ah_agents::recovery_probe::launch_executable(software, &environment))
+        .flatten()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+    {
+        Some(path) => match ah_agents::recovery_probe::executable_digest(&path).await {
+            Ok(digest) => decided.with_agent_executable_path(&path.to_string_lossy(), &digest),
+            Err(_) => decided,
+        },
+        None => decided,
+    };
     if let Some(refusal) = &decided.refusal {
         warn!(
             session_id = %session.id,
