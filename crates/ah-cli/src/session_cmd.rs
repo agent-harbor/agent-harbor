@@ -616,6 +616,28 @@ pub struct SessionDeliveryArgs {
 /// correction's text, so the correction reaches the agent only when it chose
 /// to read it — and attributed, which is what this rendering is for.
 #[must_use]
+/// The read-back path of `ah session delivery <session> <operation>`. Run
+/// inside the session the message was addressed to (`ambient_session` is its
+/// `AH_SESSION_ID`), the read is that session's retrieval of the message,
+/// which the server records (`retrievedBy`) so the sender sees it processed
+/// (ANC-AREQ7). Read from anywhere else, it is just a read.
+pub fn session_delivery_path(
+    session_id: &str,
+    operation_id: &str,
+    ambient_session: Option<&str>,
+) -> String {
+    let mut path = format!(
+        "/api/v1/sessions/{}/delivery-operations/{}",
+        crate::rest_cli::encode_path_segment_path(session_id),
+        crate::rest_cli::encode_path_segment_path(operation_id)
+    );
+    if ambient_session.map(str::trim) == Some(session_id) {
+        path.push_str("?retrievedBy=");
+        path.push_str(&crate::rest_cli::encode_path_segment_path(session_id));
+    }
+    path
+}
+
 pub fn render_session_delivery(
     delivery: &ah_rest_api_contract::SessionDeliveryOperationResponse,
 ) -> String {
@@ -1847,10 +1869,10 @@ pub async fn handle_session_command(
         SessionCommands::Delivery(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response: ah_rest_api_contract::SessionDeliveryOperationResponse = target
-                .get_json(&format!(
-                    "/api/v1/sessions/{}/delivery-operations/{}",
-                    crate::rest_cli::encode_path_segment_path(&args.session_id),
-                    crate::rest_cli::encode_path_segment_path(&args.operation_id)
+                .get_json(&session_delivery_path(
+                    &args.session_id,
+                    &args.operation_id,
+                    std::env::var("AH_SESSION_ID").ok().as_deref(),
                 ))
                 .await?;
             if json {
@@ -7212,6 +7234,29 @@ mod local_session_socket_dir_tests {
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
 /// resolved on the server `ah session watch --server` names, the one its
 /// panes will follow them on.
+#[cfg(test)]
+mod session_delivery_read_tests {
+    use super::*;
+
+    /// ANC-AREQ7: `ah session delivery` run inside the addressed session
+    /// records its retrieval (`retrievedBy`); run anywhere else it only reads.
+    #[test]
+    fn only_the_addressed_session_sends_its_read_receipt() {
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", Some("ses_a")),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1?retrievedBy=ses_a"
+        );
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", Some("ses_b")),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1"
+        );
+        assert_eq!(
+            session_delivery_path("ses_a", "op-1", None),
+            "/api/v1/sessions/ses_a/delivery-operations/op-1"
+        );
+    }
+}
+
 #[cfg(test)]
 mod watch_server_slot_tests {
     use super::*;

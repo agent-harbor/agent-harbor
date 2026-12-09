@@ -135,7 +135,7 @@ Manager Agent, a channel adapter) sends a message into a session:
      program the agent started in the terminal. Until then the message waits in the
      durable inbox, in order.
 
-     _Approved 2026-12-08 by the operator (relayed by agent-upgrades): boundary typing
+     _Approved 2026-12-08 by ZK (relayed by agent-upgrades): boundary typing
      through the recorder, its answers (delivered, unconfirmed, not delivered,
      ambiguous), processed, the queueing of later messages and at-most-once._
 

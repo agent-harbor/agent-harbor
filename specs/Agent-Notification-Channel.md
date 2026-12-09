@@ -1105,18 +1105,19 @@ The three kinds, each with a detector and a retrieval command (M7), and a
 fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
 edits through the WebUI of a file the agent owns, whose summary names only the
 targets and enumerated values Agent Harbor checked, never the operator's
-words), a fifth proposed on 2026-12-08 (`session.messaged`, ANC-AREQ7, not
-built), and a sixth built on 2026-12-08 (`command.returned`, AAH-AREQ5):
+words), a fifth approved on 2026-12-08 (`session.messaged`, under ANC-AREQ7,
+the operator's decision q15), and a sixth built on 2026-12-08 (`command.returned`,
+AAH-AREQ5):
 
-| Kind                     | Published when                                                                                                                                                                                                                                                                                                              | `follow_up`                                 |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                 | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                     | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                           | `ah agent command reply <notification>`     |
-| ☐ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from the hub's session prompt route or another agent. From another session it quotes the text in a frame naming that session; see below. Otherwise its summary names the sender as an authenticated identity or a role | `ah session delivery <session> <operation>` |
-| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                 | `ah agent edits show <id>`                  |
-| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                  | none                                        |
-| ✓ `command.returned`     | a command the agent handed to a person (`ah agent ask-user`, or the fallback routing) is handed back, or ends while with the person ([Agent-Anti-Halting.md § "Handing a command to a person"](Agent-Anti-Halting.md#handing-a-command-to-a-person), ICH1 D5, 2026-12-08). Quotes the command's last output: see below      | `ah agent pty-snapshot <id>` (handed back)  |
+| Kind                     | Published when                                                                                                                                                                                                                                                                                                                                                                    | `follow_up`                                 |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                                                                       | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                                                                           | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                                                                                 | `ah agent command reply <notification>`     |
+| ✓ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from a sender the hub vouches for. From another session it quotes the text in a frame naming that session (not built yet: the hub does not yet authenticate a session as a sender); see below. Otherwise its summary names the sender as an authenticated identity or a role | `ah session delivery <session> <operation>` |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                                                                       | `ah agent edits show <id>`                  |
+| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                                                                        | none                                        |
+| ✓ `command.returned`     | a command the agent handed to a person (`ah agent ask-user`, or the fallback routing) is handed back, or ends while with the person ([Agent-Anti-Halting.md § "Handing a command to a person"](Agent-Anti-Halting.md#handing-a-command-to-a-person), ICH1 D5, 2026-12-08). Quotes the command's last output: see below                                                            | `ah agent pty-snapshot <id>` (handed back)  |
 
 `completion.unmet` (2026-12-05) is the first exception to the pointer rule
 below. Its summary quotes the report of the validator that the task's creator
@@ -3354,7 +3355,7 @@ these hold:
   also leaves the composer uncertain. Focus reports change nothing. The model
   can therefore hold a notice back while the composer is empty, until the
   operator's next submit. It never types into the operator's text.
-  The screen is read as well (amended 2026-12-08, approved by the operator the
+  The screen is read as well (amended 2026-12-08, approved by ZK the
   same day, relayed by agent-upgrades): the composer's input line,
   read by the agent's live-upgrade declaration the way a safe checkpoint reads
   it (`ah_agent_activity::read_draft_undimmed`), must not hold text. That
@@ -3441,7 +3442,7 @@ session, such as a resume that gained or lost a proxy or gained a verified
 hook, therefore never repeats an event. A session whose own monitor could
 record nothing is declined, as the note is (§ "Active Proxy delivery").
 
-**Delivered prompts share the gate** (approved 2026-12-08 by the operator, relayed by
+**Delivered prompts share the gate** (approved 2026-12-08 by ZK, relayed by
 agent-upgrades). A message a session's live delivery sends over the
 terminal is typed by this same recorder, through this same gate, paste and submit
 ([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)). It is

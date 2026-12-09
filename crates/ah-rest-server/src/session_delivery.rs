@@ -1000,6 +1000,55 @@ impl RestSessionInbox {
             tokio::time::sleep(LIVE_DELIVERY_ORDER_POLL).await;
         }
 
+        // ANC-AREQ7: another agent's or Agent Harbor's message to a session
+        // with an active notification channel travels on that channel. The
+        // operation is acknowledged with no keystrokes; its finalization
+        // publishes the `session.messaged` pointer
+        // (`crate::inbound_messages`), and the agent reads the text with
+        // `ah session delivery`. A human's prompt stays a turn.
+        if let Some(session_store) = session_store {
+            if crate::inbound_messages::channel_sender(&operation).is_some()
+                && session_store
+                    .session_has_active_channel(&operation.org_id, &operation.session_id)
+                    .await
+            {
+                tracing::info!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    "the session's notification channel is attached; the message goes on it, \
+                     not into the terminal"
+                );
+                // The evidence is the route: the pointer is published only
+                // for a row that says `channel`, so the two are written
+                // together. Nothing has reached the agent yet, so a write
+                // that fails falls through to typing the message, unless
+                // this request no longer owns the operation.
+                match store
+                    .mark_acknowledged_with_evidence(
+                        &operation.operation_id,
+                        owner,
+                        ah_local_db::DELIVERY_EVIDENCE_CHANNEL,
+                    )
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error @ SessionDeliveryStoreError::ClaimLost { .. }) => {
+                        return Err(RunningAgentError::Transport(format!(
+                            "operation {} was routed to the session's notification channel, \
+                             but this request no longer owns it: {error}",
+                            operation.operation_id
+                        )));
+                    }
+                    Err(error) => tracing::warn!(
+                        operation_id = %operation.operation_id,
+                        session_id = %operation.session_id,
+                        %error,
+                        "could not record the channel route; typing the message instead"
+                    ),
+                }
+            }
+        }
+
         match controller
             .send_prompt_operation(&operation.session_id, &operation.operation_id, message)
             .await
