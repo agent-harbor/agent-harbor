@@ -34,6 +34,7 @@ pub mod crash_recovery;
 pub mod credential_pool_claims;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
+pub mod db_status;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
