@@ -296,10 +296,13 @@ impl DashboardInbox {
     /// this server's own items: one relayed from a connected server
     /// (`item.server`) is a session no card here shows.
     pub fn item_for<'a>(&'a self, session_ids: &[&str]) -> Option<&'a InboxItem> {
-        self.response
-            .items
-            .iter()
-            .find(|item| item.server.is_none() && session_ids.contains(&item.session.id.as_str()))
+        self.response.items.iter().find(|item| {
+            item.server.is_none()
+                && item
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session_ids.contains(&session.id.as_str()))
+        })
     }
 
     /// What a card of `session_ids` shows of its item at `now`.

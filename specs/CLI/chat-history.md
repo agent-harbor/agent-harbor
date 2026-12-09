@@ -34,6 +34,7 @@ SUBCOMMANDS
              internals with --details
   export     Write sessions to an AHH1 bundle for another device of this vault
   import     Verify an AHH1 bundle of this vault and import its sessions
+  sync       Send this device's chats to its hub's index
 
 GLOBAL OPTIONS
   --json     Emit machine-readable JSON (the same as each subcommand's --json).
@@ -552,6 +553,59 @@ OUTPUT
                        "skipped", "reason": "unchanged" | "older" |
                        "kept-captured" | "account-conflict"
                        (skipped only)}]}
+```
+
+### ah chat-history sync
+
+_Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._ The
+design, the route it writes through and what the hub can read are in
+[Hub-Synced-Session-Search.md → "On-demand chat sync and browser-automation chats (HSS6)"](../Hub-Synced-Session-Search.md#on-demand-chat-sync-and-browser-automation-chats-hss6).
+
+```text
+ah chat-history sync [OPTIONS]
+
+DESCRIPTION
+  Send this device's chats to its hub's index: the human chat sessions that
+  export selects and the chats Agent Harbor's browser automation created.
+  Each batch is an AHH1 bundle (format version 2) sealed to the vault and
+  posted to the hub's POST /api/v1/chat-history/import, which verifies it,
+  opens it with the vault's identity keys and imports it by the import's
+  rules. Only chats the hub has not acknowledged since their last local
+  write are sent, so a second run sends nothing; a resent chat is skipped
+  by the hub as unchanged. Safe to re-run and to interrupt.
+
+OPTIONS
+  --server <NAME>             The hub (default: [import] server, else the
+                              default enrollment's server).
+  --service <SERVICE>         chatgpt, claude, gemini, grok, a comma-separated
+                              list, or all (default: all).
+  --browser-profile <NAME>    A profile name or account email, or all
+                              (default: all).
+  --all                       Send every selected chat, acknowledged or not.
+  --dry-run                   The hub verifies and reports its decisions;
+                              nothing is written or acknowledged.
+  --json                      Print a JSON report.
+
+OUTPUT
+  Text: Synced to hub macbook-2012: sent=12 in 1 batch, inserted=10
+        updated=1 skipped=1 (unchanged=1 older=0 kept-captured=0
+        account-conflict=0); 1834 already acknowledged.
+        A dry run starts with "Would sync".
+  JSON: {"hub", "dryRun", "batches", "sent", "alreadyAcknowledged",
+         "inserted", "updated",
+         "skipped": {"total", "unchanged", "older", "keptCaptured",
+                     "accountConflict"},
+         "sessions": [{"sessionId", "action", "reason"}]}
+
+ERRORS
+  Exit 0 on success, 1 on failure. With --json a failure also prints
+  {"error": {"code", "message"}} on stdout. The codes are the import's
+  (Errors, below), as the hub answers them, and:
+    no-hub           No hub is named or configured; nothing is sent.
+    request-failed   The hub could not be reached, or answered outside the
+                     route's contract; the batches before it are kept.
+    not-served       The hub is a multi-tenant server.
+    unauthorized     The hub refused the credential.
 ```
 
 ### Errors

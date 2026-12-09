@@ -54,6 +54,19 @@
   cannot be resolved is answered as =outcome_unknown= (a status of its own,
   not "executor unavailable"), so a client reads before it retries.
 
+  2026-12-05: specified. =specs/Executor-Enrollment.md= § 6.9 "An
+  interrupted command" (commit =301e0fac281c=) adopts this proposal in the
+  executor rather than the server: when it marks a journal entry =started=
+  the executor records the pre-state of what the verb changes, under the
+  effect's lock (a file's or the milestone file's BLAKE3 and length; a
+  snapshot carries the command id; a view or fork is renamed into place
+  last), and on restart resolves the entry from it. Applied is =succeeded=;
+  not applied is the retryable failure =not_applied=, which the server
+  retries like a command that never started; =snapshot_delete= and
+  =fork_discard= run again. Only a state that matches neither stays
+  =outcome_unknown=, and the REST route answers =409 outcome_unknown=.
+  =specs/Durable-Execution-State-and-HA.md= § 4 points to it.
+
 * Evidence
 
   Demonstrated by a search over the code at agent-harbor =a667d8cb1e=
@@ -81,6 +94,21 @@
   records deleted from it) for =outcome_unknown=, =append_milestone_entry=,
   =milestone append= and =hosted_workspace=. Related, not the same:
   =2026-11-30-run-everywhere-reports-a-host-lost-mid-command-as-an-ordinary-failure-with-no-unknown-outcome.org=.
+
+  2026-12-05, batch k011 of the same campaign (a second deep-think reading
+  of the durability-ha cluster at =8b3c12e1541e=): the same finding, upheld
+  again by an independent reader at =41a48179e23e=. Measured at
+  =301e0fac281c=, the code still has no resolution:
+
+  #+begin_example
+  $ git grep -n -E "not_applied|outcome_unknown" -- crates/ah-rest-server/src/hosted_workspace.rs
+  crates/ah-rest-server/src/hosted_workspace.rs:321:                "dead_letter" | "expired" | "cancelled" | "failed" | "outcome_unknown" => {
+  crates/ah-rest-server/src/hosted_workspace.rs:594:        "dead_letter" | "expired" | "cancelled" | "failed" | "outcome_unknown"
+  #+end_example
+
+  The fix now implements § 6.9 "An interrupted command": the pre-state in
+  the executor's journal entry, the restart resolution per verb, the
+  =not_applied= retry, and the =409 outcome_unknown= answer.
 
 * Suggested direction
 

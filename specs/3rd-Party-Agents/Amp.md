@@ -70,9 +70,9 @@ Amp provides multiple access methods:
 
 **Options specifying which model will be used**
 
-- Officially documented model selection is via "agent modes" (smart/rush/deep) rather than a direct "pick exact model" flag. The manual describes the modes and says you can switch modes in the CLI via the command palette (`Ctrl+O`) or shortcut (`Ctrl+S`).
-- The official manual does not document a stable "CLI flag to set mode at startup" (check `amp --help` in your environment).
-- Unofficial / reverse-engineered note: a community extraction of the CLI bundle claims a `--mode` CLI option exists and maps to `experimental.agentMode` (values including smart/large/deep/rush/free). Treat this as unstable until verified against your installed `amp --help`.
+- There is no direct model flag: the **agent mode** chooses the model, system prompt and tool set. The modes are `low`, `medium`, `high`, `ultra` and `claude-code`, plus any mode a plugin registers; `smart`, `rush` and `deep` are deprecated.
+- `-m`/`--mode <value>` sets the mode at startup (case-insensitive, a plugin mode by key or label); in the TUI the command palette (`Ctrl+O`) switches it. `--features fast,plaid,pro` and `--fast` adjust the selected mode.
+- Sources: <https://ampcode.com/docs/models-and-subagents> and the local `amp --help` (build 0.0.1794369644-gb4be3c), checked 2026-12-04.
 
 **Concrete examples**
 
@@ -103,37 +103,27 @@ JSONL
 
 ### Support for custom hooks
 
-**Status: YES** (preview feature documented in the Owner's Manual)
+**Status: plugin events, no configuration hooks.** The editor-settings
+`amp.hooks` array is obsolete: the current documentation does not describe it
+and the installed binary does not contain the string. Hooks are **TypeScript
+plugins** run with Bun:
 
-Amp supports hooks configured in an `amp.hooks` array in editor settings (example: `.vscode/settings.json`). Hook events are currently tool-scoped:
+- **Files:** `.amp/plugins/*.ts` (project) and `~/.config/amp/plugins/*.ts`
+  (user). `amp plugins show-docs` prints the plugin API.
+- **Events** (`amp.on(event, handler)`): `session.start`, `tool.call` (its
+  handler returns a decision: allow, reject or modify the call),
+  `tool.result`, `agent.start`, `agent.end`, `changes.prompt`.
+- `--plugin-ready-timeout` bounds how long Amp waits for plugins to load.
+- Plugins also register commands (`amp.registerCommand`), custom agents
+  (`amp.createAgent`) and agent modes (`amp.registerAgentMode`).
 
-- `tool:pre-execute` (before a tool runs)
-- `tool:post-execute` (after a tool runs)
+Sources: <https://ampcode.com/docs/customize/plugins> and the local
+`amp plugins show-docs` (build 0.0.1794369644-gb4be3c), checked 2026-12-04.
 
-**What can hooks do? (important limitation for Agent Time Travel)**
-
-The documented hook "action" types are _not_ general "run an arbitrary command" callbacks:
-
-- `send-user-message`: injects a user message; in `tool:pre-execute` it is described as interrupting the agent and cancelling the tool call before it starts.
-- `redact-tool-input`: post-execute redaction of stored tool input (useful for side-effect-only tools or sensitive inputs).
-
-**Implication for Agent Time Travel**
-
-If "time travel" requires _executing a deterministic snapshot command after every tool call_, Amp's documented hook actions do not directly provide "run external command after each step". You can approximate step boundaries in two ways:
-
-- Use `--stream-json` and treat each emitted tool / assistant / result event as a step boundary in your own supervisor process. (Amp explicitly positions streaming JSON for "programmatic integration and real-time conversation monitoring".)
-- Use the permissions system "delegate" mechanism to call an external program before tool execution (not after). This is the closest _officially documented_ "run a program on every tool use", and it is explicitly described as being invoked every time Amp wants to run a tool (example shows delegating Bash decisions to `amp-permission-helper`).
-
-**A practical pattern for supervised time travel**
-
-If you need **after-each-step snapshots**, the most robust integration approach is to make _your TUI app_ the supervisor:
-
-- Launch Amp in `--execute --stream-json --stream-json-input`.
-- Maintain your own event loop:
-  - Send user message JSON objects on stdin.
-  - Parse stdout JSONL events.
-  - On each tool completion (or each assistant message boundary), run your snapshot routine (git commit, filesystem copy, overlayfs snapshot, etc.) in _your_ process.
-- Treat Amp's own hooks as optional guardrails (e.g., blocking dangerous edits or redacting tool inputs), rather than as the primary time-travel mechanism.
+**Implication for Agent Time Travel:** Agent Harbor does not install an Amp
+plugin. The supervisor pattern stays the robust one: launch Amp in
+`--execute --stream-json --stream-json-input`, parse the JSONL events and run
+the snapshot routine at each tool completion in the supervising process.
 
 ### How to skip the initial onboarding screens on first launch of the agent?
 
@@ -533,9 +523,37 @@ Amp's "official integration surface" for a TUI supervisor is:
 
 ### Skill Files
 
-Amp discovers skill files from `.agents/skills/<skill-name>/SKILL.md` in the project directory or `~/.config/amp/skills/` in the user's home.
+Amp discovers skill files in `~/.config/agents/skills/`, `~/.agents/skills/`,
+`~/.config/amp/skills/`, `.agents/skills/` (the project and its parents),
+`.claude/skills/`, `~/.claude/skills/`, `~/.claude/plugins/cache/`,
+`amp.skills.path`, Personal and Workspace skill repositories, and built-ins.
+The first skill found with a given `name` wins. A skill may declare
+`mcpServers` (or ship a sibling `mcp.json`). Source:
+<https://ampcode.com/docs/customize/skills>, checked 2026-12-04.
 
-Agent Harbor's `supports_skills()` returns `true` for Amp. When `--use-desktop-skill` is set, the desktop automation skill is written to `.config/amp/skills/desktop-automation/SKILL.md`.
+Agent Harbor's `supports_skills()` returns `true` for Amp. The launcher
+writes each skill to `<home>/.config/amp/skills/<name>/SKILL.md`; with
+`--use-desktop-skill` that is `.config/amp/skills/desktop-automation/SKILL.md`.
+The Extensions translator's facets for Amp are: skills **supported** at
+`.agents/skills/<name>/SKILL.md`, MCP servers **supported** through
+`amp --mcp-config` (the flag is in the local `amp --help`, build
+0.0.1794369644-gb4be3c, checked 2026-12-04).
+
+### Commands, instructions and permissions
+
+- **Commands:** Amp has no file-based slash commands; skills are its
+  user-invocable prompts, and plugins add command-palette entries.
+- **Instructions:** `AGENTS.md`, falling back to `AGENT.md` or `CLAUDE.md`
+  per directory, from the cwd up to `$HOME`; `~/.config/amp/AGENTS.md`,
+  `~/.config/AGENTS.md`; `@path` includes; an included file with `globs:` or
+  `paths:` frontmatter loads only after a matching file is touched.
+  `AMP_IGNORE_GUIDANCE_FILES` excludes files. Source:
+  <https://ampcode.com/docs/customize/agents-md>, checked 2026-12-04.
+- **Permissions:** `amp.permissions` rules `{tool, matches, action:
+allow|ask|reject|delegate, to, context}`, managed with `amp permissions
+add|list|test|edit`; `amp.tools.disable`/`enable`;
+  `amp.dangerouslyAllowAll` (user scope only). Source:
+  <https://ampcode.com/docs/cli/settings>, checked 2026-12-04.
 
 ## Capabilities
 
@@ -553,7 +571,7 @@ Amp can perform complex autonomous tasks:
 This document has been populated from research. Key items documented:
 
 - Command-line interface (execute mode, streaming JSON, multi-turn)
-- Custom hooks (preview feature; limitations for Agent Time Travel)
+- Custom hooks (TypeScript plugin events; `amp.hooks` is obsolete)
 - Onboarding bypass via `AMP_API_KEY`
 - Checkpointing (message-level Edit & Undo; no full snapshot)
 - Session continuation via `amp threads continue`
@@ -565,7 +583,7 @@ This document has been populated from research. Key items documented:
 
 **Verification recommended** (hands-on testing):
 
-1. Run `amp --help` to confirm `--mode` and other flags match this document
+1. Run `amp --help` to confirm the flags match this document (`--mode` confirmed on build 0.0.1794369644-gb4be3c)
 2. Validate local thread cache paths and format on your Amp version
 3. Test `--mcp-config` and workspace MCP approval flow
 4. Confirm `AMP_API_KEY` behaviour in CI
@@ -606,7 +624,7 @@ records for each version range.
 | `resume`           | `amp threads continue <thread-id>`; the id is the stream-JSON `session_id`. AH has an `AmpAgent` (`crates/ah-agents/src/amp.rs`) and `AgentSoftware::Amp`, but no `AgentType` arm, so no resume argv is built.                                                                                        |
 | `quit`             | unknown.                                                                                                                                                                                                                                                                                              |
 | `idle_prompt`      | unknown.                                                                                                                                                                                                                                                                                              |
-| `turn_end_report`  | none: Amp has no hooks, and `agent.end` was not seen to fire in the TUI.                                                                                                                                                                                                                              |
+| `turn_end_report`  | none: Amp has no configuration hooks (only TypeScript plugin events), and `agent.end` was not seen to fire in the TUI.                                                                                                                                                                                |
 | `sub_agent_report` | unknown.                                                                                                                                                                                                                                                                                              |
 | `background_store` | unknown; threads are stored on Amp's servers.                                                                                                                                                                                                                                                         |
 | `watcher_classes`  | unknown.                                                                                                                                                                                                                                                                                              |

@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod account_standings;
 pub mod active_team;
 pub mod admission;
+pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
@@ -67,7 +68,9 @@ pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
+pub mod llm_proxy_usage_records;
 pub mod manager_item_evaluations;
+pub mod manager_session_installers;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -103,6 +106,7 @@ pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
 pub mod singleton_leases;
+pub mod spend_admission_lock;
 pub mod spend_ledger;
 pub mod sqlcipher;
 pub mod starting_point_selection;
@@ -375,6 +379,11 @@ pub use credential_pool_claims::{
 /// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
+pub use llm_proxy_usage_records::{ProxyUsageRecordStore, StoredUsageRecord};
+/// The database's spend-admission locks: a transaction-scoped advisory lock
+/// per task and per organization on PostgreSQL (specs/Task-Orchestration-SDK.md
+/// "Spend budget").
+pub use spend_admission_lock::SpendAdmissionLock;
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
@@ -394,6 +403,10 @@ pub use workspace_breakers::{
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
 pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
+
+/// The installer of each Manager session (specs/Manager-Agent.md FM-AREQ52,
+/// FM23 step 5).
+pub use manager_session_installers::ManagerSessionInstallers;
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
@@ -416,6 +429,9 @@ pub use pending_drafts::{
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
 
+pub use approval_front_ends::{
+    ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
@@ -538,7 +554,9 @@ pub use repository_fetcher::{
     backoff_secs,
 };
 pub use session_delivery_operations::{
-    NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
+    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED, DELIVERY_EVIDENCE_CHANNEL,
+    DELIVERY_EVIDENCE_STRUCTURED, DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED, NewSessionDelivery,
+    PromptStatus, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
     SessionDeliveryProjectionEvent, SessionDeliveryState, SessionDeliveryStore,
     SessionDeliveryStoreError, SessionDeliveryStoreResult, hosted_session_delivery_worker_role,
@@ -618,17 +636,19 @@ pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 /// continuation, and executor-assignment persistence.
 pub use session_obligations::{
     ActivationPayloadIdentity, ActivationPayloadSource, AllocatedStart, AllocationFence,
-    AllocationFenceAbsenceProof, ContinuationAdmission, ContinuationAdmissionResult,
-    ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission,
-    HOSTED_SESSION_SUPERVISION_LEDGER_TABLES, InstructionConsumption, LaunchFence,
-    LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
-    NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
-    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
-    RecoveryStatusUpdate, RedactedLaunchCapsule, RunnerReportRecording,
+    AllocationFenceAbsenceProof, COMMIT_TERMINAL_EVIDENCE_SOURCE, ContinuationAdmission,
+    ContinuationAdmissionResult, ContinuationApproval, ContinuationEffectIds, ExecutionAdoption,
+    ExecutionIdentity, ForkAdmission, HOSTED_SESSION_SUPERVISION_LEDGER_TABLES,
+    InstructionConsumption, LaunchFence, LaunchFenceAbsenceProof, LaunchModelSelection,
+    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities, NewRecoveryEvidence, NewSessionObligation,
+    ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof, RecoveryAttempt,
+    RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch, RecoveryStatusUpdate,
+    RedactedLaunchCapsule, ReplacementAbsenceBoundary, ReplacementExecutionAbsence,
+    ReplacementRunnerRetirement, ReplacementStopConfirmation, RunnerReportRecording,
     RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
     SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
-    StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
-    ambiguous_instruction_generation, redact_launch_arguments,
+    StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
+    WORKSPACE_RESERVATION_LEDGER_ENV, ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
@@ -811,11 +831,12 @@ pub use hosted_executor_assignments::{
     NewHostedExecutorAssignment, end_session_command_id, hosted_session_deadline,
 };
 
-/// Durable startup image-GC reconciliation status, and the read side of the
-/// daemon's durable cloud image intents.
+/// Durable startup image-GC reconciliation status, and the daemon's durable
+/// cloud image intents.
 pub use image_gc_reconciliation::{
-    CloudImageIntentStatusStore, ImageGcReconciliationCounters, ImageGcReconciliationRun,
-    ImageGcReconciliationSource, ImageGcReconciliationStatus, ImageGcReconciliationStore,
+    CloudImageIntentRecordStore, CloudImageIntentStatusStore, ImageGcReconciliationCounters,
+    ImageGcReconciliationRun, ImageGcReconciliationSource, ImageGcReconciliationStatus,
+    ImageGcReconciliationStore,
 };
 
 /// Durable command queue (Durable-Execution-State-and-HA M5 §4): the work queue
@@ -1000,6 +1021,7 @@ pub use models::{
     ZFS_STARTING_POINT_CANDIDATE_KIND,
     ZFS_STARTING_POINT_CLOSURE_KIND,
     ZfsStartingPointClosureIdentity,
+    recorded_session_deletions,
     test_insert_minimal_session_row,
 };
 
@@ -1246,6 +1268,7 @@ mod integration_tests {
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
             origin_front_end: Default::default(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();

@@ -869,9 +869,20 @@ impl ProcessManager {
                     debug!(path = %writable.display(), "writable area absent; nothing to re-open");
                     continue;
                 }
-                mount_api::bind_onto_itself(writable)
-                    .and_then(|()| mount_api::set_readonly_recursive(writable, false))
+                // Mounts that arrived read-only and locked from an enclosing
+                // sandbox (a nested launcher's hidden state inside the
+                // workspace it hands on, §31.2) stay read-only; everything
+                // else in the area becomes writable.
+                let kept_read_only = mount_api::bind_onto_itself(writable)
+                    .and_then(|()| mount_api::reopen_writable(writable))
                     .map_err(|e| fs_err("re-open a writable sandbox area", e))?;
+                if !kept_read_only.is_empty() {
+                    info!(
+                        area = %writable.display(),
+                        ?kept_read_only,
+                        "mounts locked read-only by an enclosing sandbox stay read-only in a writable area"
+                    );
+                }
             }
             info!(
                 ?writable,

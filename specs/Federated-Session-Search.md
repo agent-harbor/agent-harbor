@@ -1,7 +1,7 @@
 ---
 title: Federated Session Search and Native Session Ingestion
 status: Draft
-last_updated: 2026-10-27
+last_updated: 2026-12-08
 ---
 
 # Federated Session Search and Native Session Ingestion
@@ -92,9 +92,9 @@ sequenceDiagram
             Daemon->>LocalScanner: Convert local native file -> AHR / SessionEvents on the fly
             Daemon-->>Dev: Render Session Viewer / Timeline
         else Session is Remote Native
-            Dev->>Daemon: ah session inspect <hit-remote-id>
-            Daemon->>Server: GET /api/v1/sessions/<hit-remote-id>/events
-            Server->>Exec: RPC StreamNativeSessionEvents(hit.path)
+            Dev->>Daemon: ah session inspect <hit.native_ref>
+            Daemon->>Server: GET /api/v1/native-sessions/<native_ref>/events
+            Server->>Exec: RPC StreamNativeSessionEvents(native_ref)
             Exec->>Exec: Convert native JSONL -> AHR / SessionEvents on the fly
             Exec-->>Server: Stream<SessionEvent>
             Server-->>Daemon: Stream<SessionEvent>
@@ -141,7 +141,8 @@ Search results are delivered **asynchronously with streaming** as soon as they a
    - Event types:
      - `event: hit` — Emitted whenever a node (local scanner, local AH index, or remote executor) finds a matching session.
      - `event: progress` — Emitted when an individual node completes its search (e.g. `{"node": "local", "status": "completed", "duration_ms": 12}`).
-     - `event: done` — Emitted when all nodes (Tier 1 and Tier 2) have completed or reached their timeout deadline.
+     - `event: done` — Emitted when all nodes (Tier 1 and Tier 2) have completed, failed or reached their timeout deadline. It counts each outcome (`completed_nodes`, `timed_out_nodes`, `failed_nodes`), so a client tells a complete search from a partial one.
+   - A query is its stream. A client that replaces a query closes the old stream, and a closed stream cancels the query: the server cancels its outstanding executor requests rather than letting them run to `timeout_ms`.
 
 ```http
 GET /api/v1/search/sessions?q=<query>&stream=true&include_native=true HTTP/1.1
@@ -158,7 +159,7 @@ event: hit
 data: {"session_kind":"agent_native","session_id":"codex-20260924","source_agent":"codex","title":"Refactor router","origin_node":"exec-gpu-01","origin_server":"prod-east",...}
 
 event: done
-data: {"total_hits":3,"completed_nodes":4,"timed_out_nodes":0,"elapsed_ms":142}
+data: {"total_hits":3,"completed_nodes":4,"timed_out_nodes":0,"failed_nodes":0,"elapsed_ms":142}
 ```
 
 ### 3.2 Tier 1: Client / Local Daemon to Local Node & Upstream Servers
@@ -177,7 +178,7 @@ The local daemon initiates parallel streaming searches across:
 
 When an Agent Harbor server receives a session search request, it executes two concurrent operations:
 
-1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry their provenance: origin node and host, native id and path (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant, which covers every recorded session in full (Fleet-Session-Archive.md §4 specifies the index, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`query`, `hits`, `total_hits`, `truncated`, `elapsed_ms`); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
+1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry their provenance: origin node and host, native id and path (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant (Fleet-Session-Archive.md §4 specifies the index, what it covers and within which bounds, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`SessionSearchResponse`, Fleet-Session-Archive.md §4); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
 2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
 
 ```protobuf
@@ -197,7 +198,7 @@ message SearchNativeSessionsResponse {
 }
 ```
 
-As each executor finishes or streams back hits, the server immediately forwards them to the downstream local daemon stream without waiting for other executors. If an individual executor is slow or fails to respond within `timeout_ms`, the server logs a warning, skips that executor, and completes the stream without failing the developer's search.
+As each executor finishes or streams back hits, the server immediately forwards them to the downstream local daemon stream without waiting for other executors. If an individual executor is slow or fails to respond within `timeout_ms`, the server logs a warning, skips that executor (its hits already forwarded stay), counts it in `done` as timed out or failed, and completes the stream without failing the developer's search.
 
 ---
 
@@ -386,6 +387,9 @@ pub enum SessionSearchHit {
         /// The pull requests the session is linked to.
         #[serde(default)]
         pull_requests: Vec<String>,
+        /// `native` or `imported`, from the entry's `coding_source`
+        /// (a hub's hits; absent from a hit that no hub served).
+        source: Option<HitSource>,
     },
     /// Discovered 3rd-party agent session running outside Agent Harbor
     AgentNative {
@@ -396,6 +400,7 @@ pub enum SessionSearchHit {
         origin_server: Option<String>,// None for local, Some("work-server") for remote
         node_hostname: String,
         native_file_path: String,
+        native_ref: Option<String>,   // a remote hit's inspection reference (§6); None for local
         working_directory: Option<String>,
         created_at: Option<DateTime<Utc>>,
         updated_at: DateTime<Utc>,
@@ -406,7 +411,33 @@ pub enum SessionSearchHit {
         has_filesystem_snapshots: bool, // false
         resumable: bool,               // the agent resumes in place (§7.1); false for a read-only source
         forkable: bool,                // true: a fork converts the session (§7.2)
+        source: Option<HitSource>,     // `imported` when a hub serves it; absent otherwise
     },
+    /// A chat of the caller's chat history, served by a hub
+    /// (Hub-Synced-Session-Search.md, "The `source:` key on the hub")
+    Chat {
+        session_id: String,           // `<provider>:<account_key>:<id>`
+        provider: String,             // "chatgpt", "claude", "gemini", "grok"
+        account: Option<String>,      // the account's label (its email), if any
+        title: String,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+        matched_snippet: String,
+        score: f32,                   // orders hits of this source only
+        tier: MatchTier,              // always `authored`: a chat's text is all authored
+        phrase: bool,
+        source: HitSource,            // `chat` (origin `human`) or `browser` (origin `agent_ask`)
+    },
+}
+
+/// Where a hit's item comes from: the values of the `source:` key.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitSource {
+    Native,   // a coding session recorded by Agent Harbor
+    Imported, // a coding session converted from a native store, or found in place
+    Chat,     // a human chat: backfilled, imported or synced
+    Browser,  // a chat Agent Harbor's browser automation created
 }
 ```
 
@@ -418,7 +449,9 @@ An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) i
 - A live session the server ran itself has `origin_node: "local"`. `task_id` is `null` in the server's hits (FSA5). The server leaves `origin_server` `null`; the client that queried it names it.
 - Absent optional fields keep the type compatible with hits produced before import existed. A hit has no `imported` flag since FSA10; a hit of an earlier server carries `imported`, which a client ignores. A client tells a hit with provenance by its `native_session_id`.
 
-**Ordering across sources.** Hits come from rankers that do not share a scale: the server's index (Fleet-Session-Archive.md §4, "Ranking"), the local history index and each native scanner. A hit's `score` therefore orders hits of the source that produced it and is never compared with another source's. Every source classifies its best match into the tiers of Fleet-Session-Archive.md §4 (`created`, `authored`, `observed`, `scattered`) and says whether the whole query matched as a phrase; a native scanner classifies by the record it matched in, as that section does for turns. A merged list, in the client or a server that merges, orders by tier, then a phrase before words, then the most recently updated session, so the order does not depend on which sources answered first or how each scales its score.
+A **chat** hit (`session_kind: "chat"`) is served by a hub that searches the caller's chats beside its session index ([Hub-Synced-Session-Search.md → "The `source:` key on the hub"](Hub-Synced-Session-Search.md#the-source-key-on-the-hub)). It is one of the caller's own chats, read through the chat-session store; `account` is the account's label, never its key. A hub sets `source` on every hit it serves, of every kind, and a `source:` filter selects among them; a hit that no hub served (a local scanner's) has none.
+
+**Ordering across sources.** Hits come from rankers that do not share a scale: the server's index (Fleet-Session-Archive.md §4, "Ranking"), the server's chat-session store, the local history index and each native scanner. A hit's `score` therefore orders hits of the source that produced it and is never compared with another source's. Every source classifies its best match into the tiers of Fleet-Session-Archive.md §4 (`created`, `authored`, `observed`, `scattered`) and says whether the whole query matched as a phrase; a native scanner classifies by the record it matched in, as that section does for turns. A merged list, in the client or a server that merges, orders by tier, then a phrase before words, then the most recently updated session, so the order does not depend on which sources answered first or how each scales its score. Chat hits follow the same rule among coding-session hits: a hub merges the two by tier, then phrase, then recency, and a chat hit's tier is `authored`.
 
 An `agent_native` hit and an imported `agent_harbor` hit for the same session, that is the same `origin_node`, agent and native session id (the `agent_native` hit's `session_id`), are one result. The merged result is the imported hit, which the server can show and resume even when the origin machine is offline.
 
@@ -468,7 +501,27 @@ An imported session, served from the server's index:
   "native_session_id": "5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f",
   "native_file_path": "/home/dev/.claude/projects/-home-dev-work-infra/5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f.jsonl",
   "node_hostname": "build-03",
-  "working_directory": "/home/dev/work/infra"
+  "working_directory": "/home/dev/work/infra",
+  "source": "imported"
+}
+```
+
+A chat, served by a hub:
+
+```json
+{
+  "session_kind": "chat",
+  "session_id": "chatgpt:id:user-0123456789abcdefABCDEF01:6751c2e0-8f3a-800c-9e21-4b7d0c2a1f55",
+  "provider": "chatgpt",
+  "account": "developer@example.org",
+  "title": "Retry policy for flaky migrations",
+  "created_at": "2026-12-01T10:02:11Z",
+  "updated_at": "2026-12-01T10:20:45Z",
+  "matched_snippet": "...back off exponentially and cap the database migration retry at...",
+  "score": 7.4,
+  "tier": "authored",
+  "phrase": true,
+  "source": "browser"
 }
 ```
 
@@ -500,6 +553,27 @@ When a developer clicks or inspects an `agent_native` session hit, Agent Harbor 
                            ▼
                  [UI View / Timeline] (Fully populated!)
 ```
+
+### Addressing a remote native session
+
+A remote native session is not a recorded session, so it has no session id on
+the server and is never read through `/api/v1/sessions/{id}`. The server that
+forwards a remote `agent_native` hit gives it a `native_ref`: an opaque
+reference the server issues and keeps, naming the executor, the native store
+root the executor's scanner found the file under, the file, its size and
+modification time when the hit was made, and the caller and scope the search
+ran for. A reference expires with the search's result set.
+
+`GET /api/v1/native-sessions/{native_ref}/events` streams the session's
+converted events. The server authorizes every request again, as the caller the
+reference was issued to, against the scope the search was allowed (an unknown,
+expired or foreign reference is `404`), and calls `StreamNativeSessionEvents`
+with the reference's executor, root and file, never with a path a client sent.
+The executor reads the file only when it lies inside one of the native store
+roots of §4 after symbolic links are resolved, and answers
+`409 native-session-changed` when the file's size or modification time no
+longer match the reference, so the caller searches again rather than reading
+a transcript the hit did not describe.
 
 ### Conversion Mechanics & Existing Code Reuse
 
@@ -551,7 +625,7 @@ Because native sessions were executed without Agent Harbor's copy-on-write files
 
 #### Mandatory Disclaimer Policy
 
-Whenever an `agent_native` session is forked, the system MUST enforce an explicit warning:
+The warning follows the session's snapshots, not its kind. Whenever a session without filesystem snapshots is forked, that is every `agent_native` session and every `agent_harbor` session whose `has_filesystem_snapshots` is `false` (an imported session, for one), the system MUST enforce an explicit warning, and the fork starts from the current files of the target workspace:
 
 > **⚠️ Warning: Forking Native Agent Session Without Filesystem Snapshots**
 >
@@ -576,7 +650,7 @@ For non-interactive scripts and CI workflows, the disclaimer can be acknowledged
 
 #### TUI & WebUI Modal
 
-In the TUI and WebUI, clicking **Fork** or pressing `F` on an `agent_native` task card opens a modal dialog featuring an amber caution icon, explaining the snapshotless condition, with `[Proceed with Fork]` and `[Cancel]` buttons.
+In the TUI and WebUI, clicking **Fork** or pressing `F` on the card of a session without filesystem snapshots opens a modal dialog featuring an amber caution icon, explaining the snapshotless condition, with `[Proceed with Fork]` and `[Cancel]` buttons.
 
 ---
 

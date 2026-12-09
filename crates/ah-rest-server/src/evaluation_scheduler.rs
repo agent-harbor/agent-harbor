@@ -48,14 +48,32 @@
 //! # What an evaluation does
 //!
 //! [`ManagerItemEvaluator`] decides under the boundary the session's
-//! `--auto-answer` set compiles to. A session with no stored set (a direct
-//! session, or a task that named none) gets the narrowest boundary, which
-//! allows only `continue`. Every evaluation, elapsed or at a deadline,
+//! `--auto-answer` set compiles to ([`session_boundary`]). Consent is the
+//! session's `--auto-answer` configuration (B34, decided 2026-11-26 by
+//! operator, relayed by fm-mgr): a session not configured with
+//! auto-answering (no stored set, as a direct session launched without
+//! `--auto-answer` or a task that named none, or a set naming no category
+//! of the boundary) gets no automated Manager action, not even `continue`.
+//! Before it claims an item or asks the Manager, the evaluator reads the
+//! session's consent (its own row; for another server's item, the item's
+//! `manager` or the owner's session) and checks the item's kind against it
+//! ([`boundary_covers`]): a question needs `questions`, a permission gate
+//! `permissions`, an ended turn any category. An item it does not cover is
+//! not evaluated and is left to the operator; its point is used up as a
+//! deferral's, so it is not retried a minute later. The owner's check when
+//! a decision arrives applies the same rule, as a race guard. Every
+//! evaluation, elapsed or at a deadline,
 //! carries out only what [`deadline_step`] allows: a category that is not
 //! permitted may only `continue`, and a session held on its question receives
 //! nothing but a permitted answer (the delivery seam refuses anything else to
 //! it too, `ManagerDelivery::carry_out`). A login
 //! request is never evaluated: the Manager cannot log in for the operator.
+//!
+//! A reframe or a pass-on (FM-AREQ55) delivers nothing and ends the
+//! scheduler's work on the wait, as a delivery does. What the Manager did
+//! with the item (a delivered answer, a reframe, a pass-on) is kept in the
+//! item's record as its disposition, which the inbox serves on the item as
+//! `managerDisposition` ([`disposition_for`]).
 //!
 //! The scheduler starts only when the server is given a Manager LLM
 //! ([`ManagerEvaluationSlot`]); without one it cannot decide anything.
@@ -69,16 +87,16 @@ use ah_inbox::{InboxItemKind, SelectorConfig};
 use ah_lib_loader::AhLib;
 use ah_llm_cost::{CacheWarmth, WarmthConfidence, WarmthState};
 use ah_manager_agent::decision::{
-    AutonomyCurve, CacheDeadline, ConsentDecision, DEFAULT_OPERATOR_ANSWERS, DeadlineConfidence,
-    DeadlineEvaluation, DeadlineStep, DecisionContext, DecisionError, DecisionFramework,
-    DecisionPoint, DecisionTimes, Evaluation, EvaluationReason, ManagerLlm, ManagerLlmError,
-    OperatorAnswer, OutstandingRequest, PromptAssembler, QuestionGate,
-    consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
-    read_operator_answers, session_status_of,
+    AutonomyCurve, CacheDeadline, ConsentBoundary, ConsentDecision, DEFAULT_OPERATOR_ANSWERS,
+    DeadlineConfidence, DeadlineEvaluation, DeadlineStep, DecisionContext, DecisionError,
+    DecisionFramework, DecisionPoint, DecisionTimes, Evaluation, EvaluationReason,
+    ManagerActionKind, ManagerLlm, ManagerLlmError, OperatorAnswer, OutstandingRequest,
+    PromptAssembler, QuestionGate, consent_boundary_from_categories, deadline_step, evaluation_at,
+    fire_margin, read_operator_answers, session_status_of,
 };
 use ah_rest_api_contract::{
-    InboxClaimOutcome, ManagerDecisionAnswer, ManagerDecisionDelivery, ManagerDecisionOutcome,
-    SessionEvent,
+    InboxClaimOutcome, InboxManagerDisposition, ManagerDecisionAnswer, ManagerDecisionDelivery,
+    ManagerDecisionOutcome, SessionEvent,
 };
 
 use crate::inbox::WaitingItem;
@@ -224,6 +242,46 @@ impl ManagerEvaluationSetup {
             holds: EvaluationHolds::default(),
             claimant: SchedulerClaimant::for_this_server(),
         }
+    }
+}
+
+/// The schedule's settings the host configures (`manager.acting-lifetime`
+/// and `manager.acting-bias`, `specs/Configuration.md` → `[manager]`
+/// Section), applied to whatever [`ManagerEvaluationSetup`] the server is
+/// given when its scheduler starts ([`start_evaluation_scheduler`]). A key
+/// left unset keeps the setup's own value, the default for a setup made by
+/// [`ManagerEvaluationSetup::new`].
+///
+/// They are applied there, not where a setup is made, because the setup is
+/// made by whichever Manager mechanism the server installs
+/// (`crate::manager_fresh_spawn`), and the schedule is the scheduler's, not
+/// the mechanism's.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ManagerScheduleSettings {
+    /// `manager.acting-lifetime`: the cache lifetime the acting point uses
+    /// when the server has no estimate for the session, and the cap on an
+    /// estimate's lifetime.
+    pub acting_lifetime: Option<Duration>,
+    /// `manager.acting-bias`: the bias at which the Manager decides again
+    /// after a deferral, within `0.0..=1.0`.
+    pub acting_bias: Option<f64>,
+}
+
+impl ManagerScheduleSettings {
+    /// Whether no key is set, so applying them changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.acting_lifetime.is_none() && self.acting_bias.is_none()
+    }
+
+    /// `setup` with the keys that are set.
+    pub fn apply(&self, mut setup: ManagerEvaluationSetup) -> ManagerEvaluationSetup {
+        if let Some(lifetime) = self.acting_lifetime {
+            setup.acting_lifetime = lifetime;
+        }
+        if let Some(bias) = self.acting_bias {
+            setup.acting_bias = bias;
+        }
+        setup
     }
 }
 
@@ -442,6 +500,9 @@ pub struct ItemTimer {
     /// An evaluation delivered a decision: the item is done with, whatever
     /// the inbox reads until the delivery releases its wait.
     delivered: bool,
+    /// What the Manager did with the item (FM-AREQ55), served on the item as
+    /// its `managerDisposition`.
+    disposition: Option<InboxManagerDisposition>,
 }
 
 impl ItemTimer {
@@ -458,6 +519,7 @@ impl ItemTimer {
             planned: None,
             in_flight: false,
             delivered: false,
+            disposition: None,
         }
     }
 
@@ -622,12 +684,32 @@ impl ItemTimer {
             self.planned = None;
         }
     }
+
+    /// The evaluation `planned` ended in a decision that ends the
+    /// scheduler's work on the wait and is recorded on the item as
+    /// `disposition` (FM-AREQ55): a delivered answer, a reframe or a
+    /// pass-on. Like a delivery, nothing is planned again.
+    pub fn disposed(
+        &mut self,
+        fired_at: Duration,
+        planned: PlannedEvaluation,
+        disposition: InboxManagerDisposition,
+    ) {
+        self.finished(fired_at, planned, true);
+        self.disposition = Some(disposition);
+    }
+
+    /// What the Manager did with the item, once it acted on it.
+    pub fn disposition(&self) -> Option<&InboxManagerDisposition> {
+        self.disposition.as_ref()
+    }
 }
 
 /// What an [`ItemTimer`] keeps across a restart (`specs/Manager-Agent.md`
 /// § The evaluation scheduler, "Across a restart"): what it already
-/// evaluated, how long the item was held and since when it is held now, and
-/// whether a decision was delivered. What is planned is not kept: it is
+/// evaluated, how long the item was held and since when it is held now,
+/// whether a decision was delivered, and what the Manager did with the item
+/// (FM-AREQ55), which the inbox serves on it. What is planned is not kept: it is
 /// planned again from this.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TimerRecord {
@@ -637,6 +719,8 @@ pub struct TimerRecord {
     pub evaluated_position: Option<Duration>,
     pub evaluated_deadlines: Vec<u64>,
     pub delivered: bool,
+    /// What the Manager did with the item.
+    pub disposition: Option<InboxManagerDisposition>,
 }
 
 impl ItemTimer {
@@ -648,6 +732,7 @@ impl ItemTimer {
             evaluated_position: self.evaluated_position,
             evaluated_deadlines: self.evaluated_deadlines.clone(),
             delivered: self.delivered,
+            disposition: self.disposition.clone(),
         }
     }
 
@@ -660,6 +745,7 @@ impl ItemTimer {
         self.evaluated_position = record.evaluated_position;
         self.evaluated_deadlines = record.evaluated_deadlines;
         self.delivered = record.delivered;
+        self.disposition = record.disposition;
     }
 }
 
@@ -750,8 +836,14 @@ impl DeadlineBasis {
 /// What the Manager made of an item at its evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvaluationOutcome {
-    /// A decision was delivered to the session.
-    Delivered,
+    /// A decision was delivered to the session, with what it records on the
+    /// item: `answered` for an answer or a product decision delivered here,
+    /// nothing for a `continue` or a decision another server delivered.
+    Delivered(Option<InboxManagerDisposition>),
+    /// The Manager reframed the item or passed it on (FM-AREQ55): nothing
+    /// was delivered, the scheduler's work on the wait ends as after a
+    /// delivery, and the disposition is recorded on the item.
+    Disposed(InboxManagerDisposition),
     /// The Manager decided and nothing was delivered: the boundary or the
     /// held rule deferred it. The point is used up, and the item is planned
     /// at its next one. Why, for the log.
@@ -793,7 +885,97 @@ struct Evaluating {
 struct Subject {
     session: ah_rest_api_contract::Session,
     events: Vec<SessionEvent>,
-    manager: Option<ah_rest_api_contract::ManagerRequest>,
+}
+
+/// The session's consent, read before its item is claimed or its Manager
+/// asked ([`ManagerItemEvaluator::consent`]), and what that read of the
+/// session the evaluation goes on with.
+struct Consent {
+    /// The boundary the session's `manager` block grants
+    /// ([`session_boundary`]).
+    boundary: ConsentBoundary,
+    read: SessionRead,
+}
+
+/// What reading a session's consent read of it, so that the evaluation does
+/// not read it again.
+enum SessionRead {
+    /// This server's own session: its row and history.
+    Local(Subject),
+    /// Another server's session: the owner's session when the consent was
+    /// read from it (the item carried no `manager`), else nothing yet.
+    Remote(Option<ah_rest_api_contract::Session>),
+}
+
+/// The boundary a session's `manager` block grants (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "Which boundary"; B34, operator decision
+/// 2026-11-26, relayed by fm-mgr: consent is the session's `--auto-answer`
+/// configuration). A block whose set names a category of the Manager's
+/// boundary compiles as [`consent_boundary_from_categories`] compiles it.
+/// A session with no block, or one whose set names none (`none`, or only
+/// `safety-prompts`, which is no boundary flag), consents to nothing: not
+/// even `continue`, which the compiled set always allows.
+pub(crate) fn session_boundary(
+    manager: Option<&ah_rest_api_contract::ManagerRequest>,
+) -> ConsentBoundary {
+    let categories = manager
+        .map(ah_rest_api_contract::ManagerRequest::effective_auto_answer)
+        .unwrap_or_default();
+    let boundary = consent_boundary_from_categories(&categories);
+    let consents = boundary.allow_async_feedback
+        || boundary.allow_answer_blocking
+        || boundary.allow_answer_permission
+        || boundary.allow_product_decision;
+    if consents {
+        boundary
+    } else {
+        ConsentBoundary {
+            allow_continue: false,
+            ..boundary
+        }
+    }
+}
+
+/// Whether `boundary` lets the Manager carry out anything at a wait of
+/// `kind` (`gate` being what a held session waits on), by the rule every
+/// evaluation obeys ([`deadline_step`]): a session held on its question
+/// receives only the answer the gate's flag permits
+/// ([`ConsentBoundary::for_gate`]: `questions` for a question,
+/// `permissions` for a permission gate); an ended turn may take any action
+/// the boundary allows, `continue` among them; the other kinds are never a
+/// decision for the Manager. An item no permitted action covers is not
+/// evaluated: it is left to the operator.
+pub(crate) fn boundary_covers(
+    boundary: &ConsentBoundary,
+    kind: InboxItemKind,
+    gate: QuestionGate,
+) -> bool {
+    match kind {
+        InboxItemKind::EndedTurn => [
+            ManagerActionKind::Continue,
+            ManagerActionKind::ContinueWhileAskingAsync,
+            ManagerActionKind::AnswerBlockingQuestion,
+            ManagerActionKind::MakeProductDecision,
+        ]
+        .into_iter()
+        .any(|action| boundary.allows(action)),
+        InboxItemKind::BlockedQuestion | InboxItemKind::PermissionGate => {
+            boundary.for_gate(Some(gate)).allows(ManagerActionKind::AnswerBlockingQuestion)
+        }
+        InboxItemKind::LoginRequest
+        | InboxItemKind::ApprovalRequest
+        | InboxItemKind::BudgetApprovalRequired
+        | InboxItemKind::AsyncFeedback
+        // A sudo or egress gate, an AREQ's approval and a terminal handed
+        // to a person are a person's decisions, as an approval is.
+        | InboxItemKind::SecurityApproval
+        | InboxItemKind::AreqApproval
+        | InboxItemKind::InteractiveCommand
+        // A call's verdict is what the user said; only the user confirms it.
+        | InboxItemKind::CallVerdict
+        // A rough note is the user's own; only the user reviews it.
+        | InboxItemKind::UnreviewedNote => false,
+    }
 }
 
 fn claim_ms(claim: &ah_rest_api_contract::InboxClaim) -> u64 {
@@ -1046,45 +1228,82 @@ impl ManagerItemEvaluator {
         }
     }
 
-    /// The session `item` is about, with its history and `manager` block:
-    /// from this server's store for its own item, from the owning server for
-    /// another server's (`specs/Manager-Agent.md` § The evaluation
-    /// scheduler, "What the owner supplies"). `None` when the session is
-    /// gone.
-    async fn subject(&self, item: &WaitingItem) -> anyhow::Result<Option<Subject>> {
+    /// The consent of the session `item` is about: its `manager` block,
+    /// from this server's row for its own item, and for another server's
+    /// as its owner stores it, on the item when the owner's inbox served it,
+    /// else on the session the owner answers now, once per evaluation
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
+    /// other servers", "Consent"). Read before the item is claimed and
+    /// before the Manager is asked. `Err` (why, for the log) when the
+    /// session is gone or cannot be read: the evaluation did not decide.
+    async fn consent(&self, item: &WaitingItem) -> Result<Consent, String> {
         let Some(server) = item.server.as_deref() else {
-            return Ok(
-                self.state.session_store.get_session(&item.session_id).await?.map(|stored| {
-                    Subject {
+            return match self.state.session_store.get_session(&item.session_id).await {
+                Ok(Some(stored)) => Ok(Consent {
+                    boundary: session_boundary(stored.manager_request.as_ref()),
+                    read: SessionRead::Local(Subject {
                         session: stored.session,
                         events: stored.events,
-                        manager: stored.manager_request,
-                    }
+                    }),
                 }),
-            );
+                Ok(None) => Err("the session is gone".into()),
+                Err(error) => Err(format!("failed: {error}")),
+            };
         };
+        if let Some(manager) = item.manager.as_ref() {
+            return Ok(Consent {
+                boundary: session_boundary(Some(manager)),
+                read: SessionRead::Remote(None),
+            });
+        }
+        let session = self
+            .upstream(server)
+            .map_err(|error| format!("the owning server could not be read: {error}"))?
+            .session(server, &item.session_id)
+            .await
+            .map_err(|error| {
+                format!(
+                    "the owning server could not be read: {}",
+                    crate::error::ServerError::from(error)
+                )
+            })?;
+        Ok(Consent {
+            boundary: session_boundary(session.manager.as_ref()),
+            read: SessionRead::Remote(Some(session)),
+        })
+    }
+
+    /// The session `item` is about, with its history: from this server's
+    /// store for its own item (as [`Self::consent`] read it), from the
+    /// owning server for another server's (`specs/Manager-Agent.md` § The
+    /// evaluation scheduler, "What the owner supplies").
+    async fn subject(&self, item: &WaitingItem, read: SessionRead) -> anyhow::Result<Subject> {
+        let session = match read {
+            SessionRead::Local(subject) => return Ok(subject),
+            SessionRead::Remote(session) => session,
+        };
+        let server = item.server.as_deref().unwrap_or_default();
         let upstream = self.upstream(server)?;
         let read = |error: crate::fleet_upstream::FleetUpstreamError| {
             anyhow::anyhow!(crate::error::ServerError::from(error).to_string())
         };
-        let (session, events) = tokio::join!(
-            upstream.session(server, &item.session_id),
-            upstream.session_history(server, &item.session_id),
-        );
-        let mut session = session.map_err(read)?;
+        let history = upstream.session_history(server, &item.session_id);
+        let (mut session, events) = match session {
+            Some(session) => (session, history.await),
+            None => {
+                let (session, events) =
+                    tokio::join!(upstream.session(server, &item.session_id), history);
+                (session.map_err(read)?, events)
+            }
+        };
         // The Manager's turn runs, and spends, here: it is admitted against
         // this server's caps, in its default organization, not against the
         // owner's organization, which this server's database does not hold.
         session.org_id = None;
-        // The consent is the session's `manager` block as its owner stores
-        // it: on the item when the owner's inbox served it, else on the
-        // session the owner answered now, once per evaluation.
-        let manager = item.manager.clone().or_else(|| session.manager.clone());
-        Ok(Some(Subject {
+        Ok(Subject {
             session,
             events: events.map_err(read)?,
-            manager,
-        }))
+        })
     }
 
     /// The operator's recent answers to `item`'s session, from this server's
@@ -1127,13 +1346,19 @@ impl ManagerItemEvaluator {
     }
 
     /// Evaluate `item` at `now_ms`, `elapsed` into its elapsed schedule,
-    /// as `planned`.
+    /// as `planned`, until `cancel` is cancelled: the user answered the
+    /// item's session or stopped the Manager on it, or the item left the
+    /// inbox (`specs/Manager-Agent.md` § The evaluation scheduler, "The
+    /// user's send wins"). A cancelled evaluation drops the Manager's turn
+    /// (an LLM request ends, a spawned Manager session is ended), delivers
+    /// nothing, and releases its claim.
     pub(crate) async fn evaluate(
         &self,
         item: &WaitingItem,
         planned: PlannedEvaluation,
         now_ms: u64,
         elapsed: Duration,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Evaluated {
         let mut decision_time = None;
         // No double decisions: the item is claimed before it is decided, and
@@ -1145,10 +1370,34 @@ impl ManagerItemEvaluator {
         // stops its own scheduler and every other one; a claim held here
         // would stop no one ("Sessions on other servers").
         let claims = &self.state.config.inbox_claims;
+        // The user's send and stop are heard here as well as in the run
+        // loop, which may be busy reading the merged inbox when they come
+        // (a fleet server's read can take seconds): the evaluation ends at
+        // once, not after that read (review of FM25 S7). Subscribed before
+        // the claim, so a send that ends the claim is not missed.
+        let mut cancellations = claims.cancellations();
         let not_evaluated = |why: String| Evaluated {
             outcome: EvaluationOutcome::NotEvaluated(why),
             decision_time: None,
         };
+        // Consent comes first (B34, operator decision 2026-11-26, relayed by
+        // fm-mgr): an item whose session's `--auto-answer` set permits the
+        // Manager nothing at a wait of its kind is not evaluated. It is not
+        // claimed, the Manager is not asked, and it is left to the operator.
+        // Its point is used up like a deferral's, so the timer plans the
+        // item's next point instead of retrying it a minute later.
+        let consent = match self.consent(item).await {
+            Ok(consent) => consent,
+            Err(why) => return not_evaluated(why),
+        };
+        if !boundary_covers(&consent.boundary, item.kind, question_gate(item)) {
+            return Evaluated {
+                outcome: EvaluationOutcome::Deferred(
+                    "not_consented: the session's --auto-answer set does not cover the item".into(),
+                ),
+                decision_time: None,
+            };
+        }
         // An item this server already delivered a decision for, from another
         // server's scheduler or its own, is still listed until the session's
         // recorder reports it resumed; it is not decided again
@@ -1163,14 +1412,28 @@ impl ManagerItemEvaluator {
         if site.is_none() && claims.decisions().answered(&item.id, item.request_id.as_deref()) {
             return not_evaluated("a decision was delivered to the item already".into());
         }
+        // An item the operator holds (the user answered it, or stopped the
+        // Manager on it) is theirs: its point is used up, as a deferral's,
+        // and the item is not retried a minute later.
+        let operators = |held: &str| Evaluated {
+            outcome: EvaluationOutcome::Deferred(format!("the operator holds the item{held}")),
+            decision_time: None,
+        };
         let evaluating = match &site {
             None => match claims.claim(&item.id, &self.claimant, now_ms) {
-                Ok(claim) => Evaluating {
-                    now_ms,
-                    elapsed,
-                    claim_expires_at_ms: claim.expires_at_ms,
-                    remote_lease_ms: None,
-                },
+                Ok(claim) => {
+                    // The inbox stream's readers see the Manager composing.
+                    self.state.inbox.change_signal().notify_waiters();
+                    Evaluating {
+                        now_ms,
+                        elapsed,
+                        claim_expires_at_ms: claim.expires_at_ms,
+                        remote_lease_ms: None,
+                    }
+                }
+                Err(held) if held.claimant == crate::inbox_claims::OPERATOR_CLAIMANT => {
+                    return operators("");
+                }
                 Err(held) => return not_evaluated(format!("claimed by {}", held.claimant)),
             },
             Some(site) => match self.claim_on(site, item).await {
@@ -1183,6 +1446,11 @@ impl ManagerItemEvaluator {
                     claim_expires_at_ms: now_ms.saturating_add(millis(claims.lifetime())),
                     remote_lease_ms: Some(claim_ms(&claim)),
                 },
+                Ok(InboxClaimOutcome::Held(held))
+                    if held.claimant == crate::inbox_claims::OPERATOR_CLAIMANT =>
+                {
+                    return operators(&format!(" on {site}"));
+                }
                 Ok(InboxClaimOutcome::Held(held)) => {
                     return not_evaluated(format!("claimed by {} on {site}", held.claimant));
                 }
@@ -1193,16 +1461,47 @@ impl ManagerItemEvaluator {
                 }
             },
         };
-        let outcome = match self
-            .try_evaluate(item, planned, evaluating, site.as_ref(), &mut decision_time)
-            .await
-        {
+        let session_cancelled = async {
+            loop {
+                match cancellations.recv().await {
+                    Ok(session_id) if session_id == item.session_id => return,
+                    // Another session's; or fallen behind, which the run loop
+                    // makes good by checking the operator's holds.
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        };
+        let cancelled = || {
+            Ok(EvaluationOutcome::NotEvaluated(
+                "cancelled: the user answered or stopped the Manager, or the item left the inbox"
+                    .into(),
+            ))
+        };
+        let evaluated = tokio::select! {
+            biased;
+            () = cancel.cancelled() => cancelled(),
+            () = session_cancelled => cancelled(),
+            evaluated = self.try_evaluate(
+                item,
+                planned,
+                evaluating,
+                site.as_ref(),
+                consent,
+                &mut decision_time,
+            ) => evaluated,
+        };
+        let outcome = match evaluated {
             Ok(outcome) => outcome,
             Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
         };
         match &site {
             None => {
-                claims.release(&item.id, &self.claimant);
+                if claims.release(&item.id, &self.claimant) {
+                    self.state.inbox.change_signal().notify_waiters();
+                }
             }
             Some(site) => self.release_on(site, &item.session_id, &item.id).await,
         }
@@ -1218,6 +1517,7 @@ impl ManagerItemEvaluator {
         planned: PlannedEvaluation,
         evaluating: Evaluating,
         site: Option<&RemoteSite>,
+        consent: Consent,
         decision_time: &mut Option<Duration>,
     ) -> anyhow::Result<EvaluationOutcome> {
         let Evaluating {
@@ -1226,13 +1526,8 @@ impl ManagerItemEvaluator {
             claim_expires_at_ms,
             remote_lease_ms,
         } = evaluating;
-        let subject = match self.subject(item).await {
-            Ok(Some(subject)) => subject,
-            Ok(None) => {
-                return Ok(EvaluationOutcome::NotEvaluated(
-                    "the session is gone".into(),
-                ));
-            }
+        let subject = match self.subject(item, consent.read).await {
+            Ok(subject) => subject,
             Err(error) if item.server.is_some() => {
                 return Ok(EvaluationOutcome::NotEvaluated(format!(
                     "the owning server could not be read: {error}"
@@ -1241,13 +1536,8 @@ impl ManagerItemEvaluator {
             Err(error) => return Err(error),
         };
         // For another server's item the consent is the session's `manager`
-        // block as its owner stores it ([`Self::subject`]).
-        let categories = subject
-            .manager
-            .as_ref()
-            .map(ah_rest_api_contract::ManagerRequest::effective_auto_answer)
-            .unwrap_or_default();
-        let consent = consent_boundary_from_categories(&categories);
+        // block as its owner stores it ([`Self::consent`]).
+        let consent = consent.boundary;
         let recent = recent_messages(&subject.events);
         // A session held on its question is waiting on a blocking RPC: any
         // message delivered to it is taken as the reply.
@@ -1279,7 +1569,14 @@ impl ManagerItemEvaluator {
             InboxItemKind::LoginRequest
             | InboxItemKind::ApprovalRequest
             | InboxItemKind::BudgetApprovalRequired
-            | InboxItemKind::AsyncFeedback => {
+            | InboxItemKind::AsyncFeedback
+            // A sudo or egress gate, an AREQ's approval and a terminal handed
+            // to a person are a person's decisions, as an approval is.
+            | InboxItemKind::SecurityApproval
+            | InboxItemKind::AreqApproval
+            | InboxItemKind::InteractiveCommand
+            | InboxItemKind::CallVerdict
+            | InboxItemKind::UnreviewedNote => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
                 ));
@@ -1383,7 +1680,7 @@ impl ManagerItemEvaluator {
         // (`specs/Agent-Question-Automation.md` § Delivering to a held
         // question). For a session not held it is the boundary's verdict.
         match deadline_step(&outcome.consent, held) {
-            DeadlineStep::Deliver(action) => outcome.consent = ConsentDecision::Act(action),
+            DeadlineStep::Deliver(action) => outcome.consent = ConsentDecision::Act(*action),
             DeadlineStep::Nothing if held && outcome.may_act() => {
                 return Ok(EvaluationOutcome::Deferred(
                     "a session held on its question receives only an answer".into(),
@@ -1449,13 +1746,28 @@ impl ManagerItemEvaluator {
         // "Only the decision crosses the substrate").
         // A direct session held here by upload is delivered by its origin,
         // down its reverse stream, where its claim was taken.
+        let ConsentDecision::Act(action) = &outcome.consent else {
+            return Ok(EvaluationOutcome::Deferred(
+                "the boundary deferred it".into(),
+            ));
+        };
+        let at = at_ms(decided_at);
         if let Some(site) = site {
-            let ConsentDecision::Act(action) = &outcome.consent else {
-                return Ok(EvaluationOutcome::Deferred(
-                    "the boundary deferred it".into(),
-                ));
-            };
             return Ok(self.deliver_on(site, item, action).await);
+        }
+        // A reframe or a pass-on sends nothing into the session; it is
+        // recorded on the item, and the scheduler's work on the wait ends
+        // (FM-AREQ55).
+        if matches!(
+            action.kind(),
+            ManagerActionKind::Reframe | ManagerActionKind::PassOn
+        ) {
+            return Ok(
+                match self.disposition_without_delivery(item, action, at).await {
+                    Some(disposition) => EvaluationOutcome::Disposed(disposition),
+                    None => EvaluationOutcome::Deferred("nothing to record".into()),
+                },
+            );
         }
         // Recorded beside the decisions other servers' schedulers deliver
         // here, so that none of them answers the item again while it is
@@ -1499,8 +1811,102 @@ impl ManagerItemEvaluator {
                 reason: None,
             },
         );
-        Ok(EvaluationOutcome::Delivered)
+        Ok(EvaluationOutcome::Delivered(disposition_for(
+            action,
+            at,
+            &self.claimant,
+            None,
+        )))
     }
+
+    /// What a reframe or a pass-on of `item`, decided at `at`, records on
+    /// it. A reframe names the request the server finds reframing the item
+    /// (the newest whose `reframes` names it) rather than the one the
+    /// Manager's reply names, and that request's session as the Manager
+    /// that decided: the server raised the request as the Manager session
+    /// its credential names. Otherwise the deciding Manager is this
+    /// scheduler's claimant, since the Manager's reply does not say which of
+    /// its sessions made it.
+    async fn disposition_without_delivery(
+        &self,
+        item: &WaitingItem,
+        action: &ah_manager_agent::decision::ManagerAction,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<InboxManagerDisposition> {
+        let reframed = match action.kind() {
+            ManagerActionKind::Reframe => self.reframed_request(item).await,
+            _ => None,
+        };
+        let request = reframed.as_ref().map(|record| record.id.0.to_string());
+        let fork = reframed
+            .and_then(|record| record.session_id)
+            .unwrap_or_else(|| self.claimant.clone());
+        disposition_for(action, at, &fork, request.as_deref())
+    }
+
+    /// The newest feedback request whose `reframes` names `item`: the
+    /// reframed question the Manager's fork created for it.
+    async fn reframed_request(
+        &self,
+        item: &WaitingItem,
+    ) -> Option<ah_local_db::FeedbackRequestRecord> {
+        let tenant = ah_local_db::TenantContext::default();
+        let store =
+            ah_local_db::FeedbackRequestStore::for_database(self.state.db.as_ref(), &tenant);
+        let filter = ah_local_db::FeedbackRequestFilter {
+            reframes_item_id: Some(item.id.clone()),
+            limit: Some(1),
+            ..ah_local_db::FeedbackRequestFilter::default()
+        };
+        match store.list(&filter).await {
+            Ok(records) => records.into_iter().next(),
+            Err(error) => {
+                tracing::warn!(item = %item.id, %error, "evaluation scheduler: could not read the item's reframed question; recording the Manager's");
+                None
+            }
+        }
+    }
+}
+
+/// What the Manager's decision `action`, carried out at `at` by the Manager
+/// session `fork_session_id`, records on the item (FM-AREQ55).
+///
+/// A delivered answer or product decision is `answered`; a reframe is
+/// `reframed`, naming `reframed_request_id` (the request the server found
+/// reframing the item) or else the request the Manager named; a pass-on is
+/// `passed_on`. A `continue`, with or without an async question, records
+/// nothing. The reason is the action's `reason`, else its `rationale`.
+pub(crate) fn disposition_for(
+    action: &ah_manager_agent::decision::ManagerAction,
+    at: chrono::DateTime<chrono::Utc>,
+    fork_session_id: &str,
+    reframed_request_id: Option<&str>,
+) -> Option<InboxManagerDisposition> {
+    use ah_rest_api_contract::ManagerDispositionKind;
+    let kind = match action.kind() {
+        ManagerActionKind::Continue | ManagerActionKind::ContinueWhileAskingAsync => return None,
+        ManagerActionKind::AnswerBlockingQuestion | ManagerActionKind::MakeProductDecision => {
+            ManagerDispositionKind::Answered
+        }
+        ManagerActionKind::Reframe => ManagerDispositionKind::Reframed,
+        ManagerActionKind::PassOn => ManagerDispositionKind::PassedOn,
+    };
+    let reframed_request_id = (kind == ManagerDispositionKind::Reframed)
+        .then(|| {
+            reframed_request_id
+                .map(str::to_string)
+                .or_else(|| action.reframed_request_id.clone())
+        })
+        .flatten();
+    Some(InboxManagerDisposition {
+        kind,
+        at,
+        fork_session_id: fork_session_id.to_string(),
+        reason: action.reason.clone().or_else(|| action.rationale.clone()).unwrap_or_default(),
+        spec_refs: action.spec_refs.clone(),
+        sources: action.sources.clone(),
+        reframed_request_id,
+    })
 }
 
 /// What a session held on `item` waits on. A permission gate is one, and so
@@ -1509,8 +1915,15 @@ impl ManagerItemEvaluator {
 /// answering it needs the `permissions` category
 /// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
 fn question_gate(item: &WaitingItem) -> QuestionGate {
-    match item.kind {
-        InboxItemKind::BlockedQuestion if item.question.is_some() => QuestionGate::Question,
+    question_gate_of(item.kind, item.question.is_some())
+}
+
+/// [`question_gate`] of an item of `kind` that does (`has_question`) or does
+/// not carry its question's text; shared with a Manager session's own claim
+/// ([`crate::manager_consent::act_for_item`]), so the two read an item alike.
+pub(crate) fn question_gate_of(kind: InboxItemKind, has_question: bool) -> QuestionGate {
+    match kind {
+        InboxItemKind::BlockedQuestion if has_question => QuestionGate::Question,
         _ => QuestionGate::Permission,
     }
 }
@@ -1535,6 +1948,7 @@ impl ManagerItemEvaluator {
                     state.session_store.as_ref(),
                     state.config.recordings_dir.as_deref(),
                     &item.session_id,
+                    "evaluation_still_waiting",
                 )
                 .await
             })
@@ -1586,11 +2000,17 @@ impl ManagerItemEvaluator {
         item: &WaitingItem,
         action: &ah_manager_agent::decision::ManagerAction,
     ) -> EvaluationOutcome {
+        let Some(action) = crate::handlers::manager_decision::wire_action(action) else {
+            return EvaluationOutcome::Deferred(format!(
+                "a {} of another server's item is not carried out here",
+                action.action.as_str()
+            ));
+        };
         let delivery = ManagerDecisionDelivery {
             item_id: item.id.clone(),
             request_id: item.request_id.clone(),
             kind: crate::inbox::wire_kind(item.kind),
-            action: crate::handlers::manager_decision::wire_action(action),
+            action,
             claimant: self.claimant.clone(),
             operation_id: Some(remote_operation_id(item)),
         };
@@ -1636,7 +2056,7 @@ impl ManagerItemEvaluator {
             Ok(ManagerDecisionAnswer::Answered(answer)) => match answer.outcome {
                 ManagerDecisionOutcome::Delivered => {
                     tracing::info!(item = %item.id, %site, operation = %answer.operation_id, "evaluation scheduler: the owning server delivered the decision");
-                    EvaluationOutcome::Delivered
+                    EvaluationOutcome::Delivered(None)
                 }
                 ManagerDecisionOutcome::Deferred => EvaluationOutcome::Deferred(format!(
                     "{site} deferred it: {}",
@@ -1665,7 +2085,10 @@ impl ManagerItemEvaluator {
                 listed.id == item.id
                     && crate::inbox::inbox_kind(listed.kind) == item.kind
                     && listed.request_id == item.request_id
-                    && !crate::inbox::status_ends_wait(item.kind, &listed.session.status)
+                    // An item no session raised is never one the scheduler holds.
+                    && listed.session.as_ref().is_some_and(|session| {
+                        !crate::inbox::status_ends_wait(item.kind, &session.status)
+                    })
             }),
             Ok(Err(error)) => {
                 tracing::warn!(item = %item.id, %server, error = %crate::error::ServerError::from(error), "evaluation scheduler: could not re-read the owner's inbox before delivery");
@@ -1757,6 +2180,12 @@ impl Tracked {
     fn replan(&mut self, schedule: &Schedule) {
         self.timer.plan(schedule, self.judged);
     }
+}
+
+/// An evaluation running: its item's session, and what cancels it.
+struct Running {
+    session_id: String,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 /// An evaluation that ended: the item, the plan it fired on, when, how long
@@ -1926,6 +2355,17 @@ pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinH
         }
         return None;
     };
+    // The host's `manager.acting-lifetime` and `manager.acting-bias` over
+    // the installed setup's defaults.
+    let setup = match state.config.manager_schedule.as_deref() {
+        Some(configured) => configured.apply(setup),
+        None => setup,
+    };
+    tracing::info!(
+        acting_lifetime = ?setup.acting_lifetime,
+        acting_bias = setup.acting_bias,
+        "the evaluation scheduler starts"
+    );
     let evaluator = Arc::new(ManagerItemEvaluator::new(state.clone(), &setup));
     Some(tokio::spawn(run(state.clone(), setup, evaluator)))
 }
@@ -1935,7 +2375,11 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
     // The items being evaluated, kept apart from their timers: an item that
     // leaves the inbox and comes back under the same id mid-evaluation gets a
     // new timer, which must not fire a second evaluation of the same wait.
-    let mut evaluating = std::collections::HashSet::<String>::new();
+    // Each with its session and what cancels it.
+    let mut evaluating = HashMap::<String, Running>::new();
+    // The user's send and stop cancel the evaluations of their session
+    // ("The user's send wins").
+    let mut cancellations = state.config.inbox_claims.cancellations();
     let mut times = DecisionTimes::default();
     let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel::<Finished>();
     let mut estimates = state.cache_warmth.subscribe();
@@ -2015,6 +2459,10 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                     }
                 }
                 for (left, server) in &left {
+                    // An evaluation of an item that left decides nothing.
+                    if let Some(evaluation) = evaluating.get(left) {
+                        evaluation.cancel.cancel();
+                    }
                     match server {
                         None => state.config.inbox_claims.end(left),
                         // On another server only this scheduler's own claim is
@@ -2089,14 +2537,21 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             entry.item.server.as_ref().is_none_or(|server| !degraded.contains(server))
         };
         for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
-            if !entry.timer.due(now_ms) || evaluating.contains(id) || !reachable(entry) {
+            if !entry.timer.due(now_ms) || evaluating.contains_key(id) || !reachable(entry) {
                 continue;
             }
             let Some(planned) = entry.timer.planned() else {
                 continue;
             };
             entry.timer.start();
-            evaluating.insert(id.clone());
+            let cancel = tokio_util::sync::CancellationToken::new();
+            evaluating.insert(
+                id.clone(),
+                Running {
+                    session_id: entry.item.session_id.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
             let elapsed = entry.timer.elapsed_at(now_ms);
             // Kept as evaluated before it runs: a server that stops while the
             // Manager decides, or after it delivered, does not decide this
@@ -2134,7 +2589,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 }),
             };
             tokio::spawn(async move {
-                let evaluated = evaluator.evaluate(&item, planned, now_ms, elapsed).await;
+                let evaluated = evaluator.evaluate(&item, planned, now_ms, elapsed, cancel).await;
                 if let Some(finished) = report.finished.as_mut() {
                     finished.evaluated = evaluated;
                 }
@@ -2147,7 +2602,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         let next_evaluation = tracked
             .iter()
             .filter(|_| read.is_some())
-            .filter(|(id, _)| !evaluating.contains(*id))
+            .filter(|(id, _)| !evaluating.contains_key(*id))
             .map(|(_, entry)| entry)
             .filter(|entry| reachable(entry))
             .filter(|entry| !entry.timer.is_held() && !entry.timer.in_flight)
@@ -2181,18 +2636,66 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 }
                 tokio::time::sleep(INBOX_READ_RETRY).await;
             } => {}
-            // A connected server's items change without waking this server.
+            // A connected server's items change without waking this server,
+            // so while one is connected the inbox is read again every poll.
+            // A server can join after this wait began (a daemon's scheduler
+            // starts before its hub connection is up, and an upstream is
+            // installed after the server starts). Its membership is checked
+            // on the same period, without waking the loop, so the first poll
+            // follows a join by at most one period instead of waiting for
+            // something of this server's own to change. A server that never
+            // joins a fleet pays one timer per period and is never woken.
             () = async {
-                match state.config.fleet_upstream.get() {
-                    Some(upstream) if !upstream.servers().is_empty() => {
-                        tokio::time::sleep(FLEET_INBOX_POLL).await;
+                let connected = || {
+                    state
+                        .config
+                        .fleet_upstream
+                        .get()
+                        .is_some_and(|upstream| !upstream.servers().is_empty())
+                };
+                if connected() {
+                    tokio::time::sleep(FLEET_INBOX_POLL).await;
+                    return;
+                }
+                loop {
+                    tokio::time::sleep(FLEET_INBOX_POLL).await;
+                    if connected() {
+                        return;
                     }
-                    _ => std::future::pending::<()>().await,
                 }
             } => {}
             _ = estimates.recv() => {}
             () = &mut changed => {}
             () = &mut holds_changed => {}
+            cancelled = cancellations.recv() => {
+                match cancelled {
+                    Ok(session_id) => {
+                        for evaluation in evaluating.values() {
+                            if evaluation.session_id == session_id {
+                                evaluation.cancel.cancel();
+                            }
+                        }
+                    }
+                    // Fallen behind: an evaluation whose item the operator
+                    // holds now is cancelled.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let now_ms = unix_ms(clock.now());
+                        for (id, evaluation) in &evaluating {
+                            let operators = state
+                                .config
+                                .inbox_claims
+                                .holder(id, now_ms)
+                                .is_some_and(|claim| {
+                                    claim.claimant == crate::inbox_claims::OPERATOR_CLAIMANT
+                                });
+                            if operators {
+                                evaluation.cancel.cancel();
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                }
+            }
             Some(done) = finished_rx.recv() => {
                 evaluating.remove(&done.item_id);
                 // Only a decision the Manager made is a decision time.
@@ -2204,9 +2707,18 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 };
                 let schedule = Schedule { decision_p90: times.p90(), ..schedule };
                 match &done.evaluated.outcome {
-                    EvaluationOutcome::Delivered => {
+                    EvaluationOutcome::Delivered(None) => {
                         entry.timer.finished(done.fired_at, done.planned, true);
                         store_record(&state, &entry.item, entry.timer.record()).await;
+                    }
+                    // What the Manager did with the item is kept with its
+                    // record, which the inbox serves on the item.
+                    EvaluationOutcome::Delivered(Some(disposition))
+                    | EvaluationOutcome::Disposed(disposition) => {
+                        tracing::info!(item = %done.item_id, kind = ?disposition.kind, "evaluation scheduler: recorded the Manager's disposition");
+                        entry.timer.disposed(done.fired_at, done.planned, disposition.clone());
+                        store_record(&state, &entry.item, entry.timer.record()).await;
+                        state.inbox.change_signal().notify_waiters();
                     }
                     EvaluationOutcome::Deferred(why) => {
                         tracing::info!(item = %done.item_id, %why, "evaluation scheduler: deferred");
@@ -2254,6 +2766,12 @@ async fn sync(
             InboxItemKind::LoginRequest
                 | InboxItemKind::ApprovalRequest
                 | InboxItemKind::AsyncFeedback
+                // A person's decisions, which the Manager never makes.
+                | InboxItemKind::SecurityApproval
+                | InboxItemKind::AreqApproval
+                | InboxItemKind::InteractiveCommand
+                | InboxItemKind::CallVerdict
+                | InboxItemKind::UnreviewedNote
         ) || managers_own_wait(&item)
         {
             let was_tracked = tracked.remove(&item.id).is_some();
@@ -2305,6 +2823,11 @@ async fn load_records(state: &AppState) -> HashMap<String, TimerRecord> {
                     evaluated_position: record.evaluated_position_ms.map(Duration::from_millis),
                     evaluated_deadlines: record.evaluated_deadlines,
                     delivered: record.delivered,
+                    // A disposition this build cannot read is dropped, not
+                    // the record: the scheduler still knows the wait is done.
+                    disposition: record
+                        .disposition
+                        .and_then(|json| serde_json::from_str(&json).ok()),
                 };
                 (record.item_id, timer)
             })
@@ -2326,6 +2849,9 @@ async fn store_record(state: &AppState, item: &WaitingItem, record: TimerRecord)
         evaluated_position_ms: record.evaluated_position.map(millis),
         evaluated_deadlines: record.evaluated_deadlines,
         delivered: record.delivered,
+        disposition: record
+            .disposition
+            .and_then(|disposition| serde_json::to_string(&disposition).ok()),
     };
     let (org_id, _) = crate::inbox::default_inbox_scope(state);
     if let Err(error) =

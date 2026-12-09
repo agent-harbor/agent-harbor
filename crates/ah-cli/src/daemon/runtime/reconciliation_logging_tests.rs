@@ -99,11 +99,13 @@ async fn the_startup_pass_logs_each_persisted_session_it_stops() {
         &tenant,
         None,
         &std::collections::HashSet::new(),
-        "2026-11-03T06:08:34Z",
+        // The reconciliation begins after the rows started (they start now):
+        // a row started after it began is left running (G7).
+        &chrono::Utc::now().to_rfc3339(),
     )
     .await
     .expect("mark the stale sessions stopped");
-    assert_eq!(stopped, 2);
+    assert_eq!(stopped.len(), 2);
 
     let text = log.text();
     let lines: Vec<&str> = text

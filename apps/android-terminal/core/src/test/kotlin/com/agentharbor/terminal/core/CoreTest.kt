@@ -116,6 +116,20 @@ class WatchdogTest {
     }
 
     @Test
+    fun `the terminal restarts a flat microphone before the hub's deaf alert`() {
+        // Phone-PWA.md § The Terminal App: 3 minutes, under Voice-Apps.md's 5-minute deaf alert.
+        val terminal = WatchdogLimits.forTerminal()
+        assertEquals(30L, terminal.noFramesSeconds)
+        assertEquals(180L, terminal.flatLevelSeconds)
+        assertTrue(terminal.flatLevelSeconds < 5 * 60)
+        val w = Watchdog(terminal)
+        for (t in 0..170 step 10) w.onFrames(nowSeconds = t.toLong(), rms = 0.0)
+        assertEquals(Verdict.OK, w.check(nowSeconds = 175))
+        for (t in 180..190 step 10) w.onFrames(nowSeconds = t.toLong(), rms = 0.0)
+        assertEquals(Verdict.RESTART_PIPELINE, w.check(nowSeconds = 190))
+    }
+
+    @Test
     fun `a restart resets the clocks`() {
         val w = Watchdog(limits)
         w.onFrames(nowSeconds = 0, rms = 0.01)

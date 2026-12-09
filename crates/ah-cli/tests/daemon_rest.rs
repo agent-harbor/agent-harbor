@@ -1190,7 +1190,7 @@ async fn session_commands_on_an_unknown_id_report_the_problem_not_a_debug_dump()
 /// `ah session cancel --reason <TEXT>` sends the reason with its
 /// `DELETE /api/v1/sessions/{id}`, and the daemon delivers it to the agent
 /// that launched the sub-session: the parent's notification queue, the one
-/// its `ah agent monitor` reads, holds the sub-session's `session.finished`
+/// its `ah agent notifications` reads, holds the sub-session's `session.finished`
 /// with outcome `cancelled`, "deleted" and the reason quoted as unverified
 /// text, with no follow-up command. The sub-session is gone from
 /// `ah session list`.

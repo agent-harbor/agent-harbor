@@ -119,6 +119,17 @@ describe('undeliveredGroups', () => {
     ]);
   });
 
+  it('reads activeBranch, falling back to initiative', () => {
+    const grouped = undeliveredGroups(
+      [
+        areq('A-AREQ1', 'approved', { activeBranch: 'branch:x' }),
+        areq('A-AREQ2', 'approved', { initiative: 'old' }),
+      ],
+      'initiative',
+    );
+    expect(grouped.map(g => g.key).sort()).toEqual(['branch:x', 'old']);
+  });
+
   it('groups by initiative, with a catch-all last', () => {
     expect(undeliveredGroups(items, 'initiative').map(g => [g.key, g.items.length])).toEqual([
       ['Ledger', 1],
@@ -275,11 +286,18 @@ describe('managerCommentText', () => {
   it('names the AREQ and the field, quotes the selection, then the comment', () => {
     expect(
       managerCommentText({
-        target: { kind: 'areq', key: 'proposal:x', title: 'X', field: 'text' },
+        target: {
+          kind: 'areq',
+          key: 'agent-harbor:FM-AREQ905@areq/add-fm-areq905',
+          title: 'X',
+          field: 'text',
+        },
         quote: 'three days',
         comment: 'One day.',
       }),
-    ).toBe('Comment on AREQ proposal:x ("X"), its text:\n\n> three days\n\nOne day.');
+    ).toBe(
+      'Comment on AREQ agent-harbor:FM-AREQ905@areq/add-fm-areq905 ("X"), its text:\n\n> three days\n\nOne day.',
+    );
   });
 
   it('names the file, the lines and the branch of a diff range', () => {

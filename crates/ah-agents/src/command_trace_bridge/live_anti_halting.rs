@@ -82,7 +82,7 @@
 //! its standard output — a stdio MCP or language server the agent launched
 //! through a shell — is released as soon as its first message shows it
 //! ([`speaks_protocol`]), long before any deadline, and so is a command that
-//! runs Agent Harbor's own `ah agent monitor`, which idles by design. Without
+//! runs Agent Harbor's own `ah agent notifications`, which idles by design. Without
 //! a configured agent host (a synthetic feed) every command-string shell
 //! outside a monitored tree is a command.
 //!
@@ -120,7 +120,7 @@
 //!   on the session's queue) or `auto_background` (`StallDelivery::InBand`:
 //!   the hung foreground command taken over, `[AH-ANTI-HALT]` in its tool
 //!   result). `mode = "auto"` asks the agent's version-pinned capability
-//!   record whether the agent can read `ah agent monitor` output while a
+//!   record whether the agent can read `ah agent notifications` output while a
 //!   foreground command runs, and the command's [`CommandLaunch`] whether it
 //!   is one. The record is looked up for the agent **and version the command
 //!   itself reports** — Claude Code tags every Bash-tool shell
@@ -187,8 +187,8 @@ use std::time::{Duration, Instant, SystemTime};
 use ah_command_trace_proto::{Request, UNATTRIBUTED_COMMAND_ID};
 // What a command is: the selection shared with the command-trace shim, which
 // applies it at spawn time for the takeover transport.
-use ah_command_trace_proto::command_selection::env_value;
 pub use ah_command_trace_proto::command_selection::invokes_shell_command;
+use ah_command_trace_proto::command_selection::{env_value, is_agent_harbor_program};
 
 pub(crate) use super::command_placement::StartMarks;
 use super::command_placement::{CommandPlacement, Placement, TracedStart};
@@ -308,6 +308,17 @@ pub trait CommandTakeover: Send + Sync {
     /// completed cleanly (the caller then degrades to queue delivery, never
     /// leaving the agent's call hanging). See the trait's contract.
     fn take_over(&self, request: TakeoverRequest<'_>) -> Result<(), TakeoverUnavailable>;
+
+    /// The exits of commands this transport took over, reported since the
+    /// last call, as `(root pid, raw wait status)`: the transport's keeper
+    /// reaps each one, so only it has the status. The monitor records them
+    /// with the session's manager on its next tick, so a command that ends
+    /// while with a person is reported with its real exit
+    /// (`specs/Agent-Anti-Halting.md` § "Handing a command to a person").
+    /// A transport that cannot report exits reports none.
+    fn taken_over_exits(&self) -> Vec<(u32, i32)> {
+        Vec::new()
+    }
 }
 
 /// What the monitor asks a [`CommandTakeover`] to detach.
@@ -352,7 +363,7 @@ pub struct TakeoverUnavailable(pub String);
 ///
 /// The configuration is resolved by whoever owns the session — the recorder
 /// (`ah agent record`), with the session's identity, organization and daemon
-/// database resolved the way `ah agent monitor` resolves them — and handed to
+/// database resolved the way `ah agent notifications` resolves them — and handed to
 /// [`CommandTraceBridgeConfig::anti_halting`](super::CommandTraceBridgeConfig::anti_halting).
 #[derive(Clone)]
 pub struct LiveAntiHaltingSetup {
@@ -458,7 +469,7 @@ impl LiveAntiHaltingSetup {
     /// Agent Harbor, with no relay between the agent and them. Under
     /// `mode = "auto"` the delivery is resolved per command at its
     /// conclusion; a command it resolves to `monitor` for (one the agent
-    /// backgrounded, an agent acting on `ah agent monitor` output) is relayed
+    /// backgrounded, an agent acting on `ah agent notifications` output) is relayed
     /// but never taken over.
     ///
     /// # Errors
@@ -631,6 +642,22 @@ enum LiveInput {
         ah_background_proc::ControlOp,
         std::sync::mpsc::Sender<ah_background_proc::ControlAnswer>,
     ),
+    /// A watch of a taken-over command's terminal (the inbox card's PTY
+    /// stream, through the control endpoint's `watch_terminal`): the watch
+    /// goes back on the reply channel, and the endpoint's connection thread
+    /// streams it from there, so the monitor task is not held.
+    #[cfg(unix)]
+    Watch(
+        String,
+        std::sync::mpsc::Sender<
+            Result<ah_background_proc::TerminalWatch, Box<ah_background_proc::ControlAnswer>>,
+        >,
+    ),
+    /// The recorded agent has exited: terminate every taken-over command now
+    /// ([`LiveAntiHaltingInput::end_taken_over`]), and answer once their
+    /// hand-over items are closed. The monitor keeps running until
+    /// [`Self::Shutdown`].
+    EndTakenOver(oneshot::Sender<()>),
     Shutdown(Option<oneshot::Sender<()>>),
 }
 
@@ -777,6 +804,27 @@ impl LiveAntiHaltingInput {
     /// session's loop and thinking-stall detectors' input.
     pub fn record_agent_activity(&self, activity: AgentActivity) {
         let _ = self.sender.send(LiveInput::Activity(activity));
+    }
+
+    /// Terminate every command the session took over (`auto_background`),
+    /// as session end does, without stopping the monitor, and return once
+    /// that is done.
+    ///
+    /// For an owner whose recording closes before it stops the monitor (the
+    /// headless passthrough recorder): a command still **with a person**
+    /// closes its hand-over item when it is terminated, and the
+    /// `command_returned` `killed` that says so is sent to the session's
+    /// event sink before this returns, so the owner can record it while the
+    /// recording is still open (`specs/Agent-Anti-Halting.md` § "Handing a
+    /// command to a person"). Session end's own termination
+    /// ([`LiveAntiHalting::shutdown`]) then finds nothing left. Bounded: a
+    /// monitor that does not answer within the drain timeout is not waited
+    /// for.
+    pub async fn end_taken_over(&self) {
+        let (done, finished) = oneshot::channel();
+        if self.sender.send(LiveInput::EndTakenOver(done)).is_ok() {
+            let _ = tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT * 2, finished).await;
+        }
     }
 }
 
@@ -939,6 +987,29 @@ impl ah_background_proc::BackgroundControl for ControlBridge {
                     CONTROL_ANSWER_TIMEOUT.as_secs()
                 ),
             },
+        }
+    }
+
+    fn watch(
+        &self,
+        id: String,
+    ) -> Result<ah_background_proc::TerminalWatch, Box<ah_background_proc::ControlAnswer>> {
+        let (reply, watch) = std::sync::mpsc::channel();
+        if self.input.sender.send(LiveInput::Watch(id, reply)).is_err() {
+            return Err(Box::new(ah_background_proc::ControlAnswer::Refused {
+                message: "this session's anti-halting monitor has stopped; its background \
+                          processes were terminated with it"
+                    .to_string(),
+            }));
+        }
+        match watch.recv_timeout(CONTROL_ANSWER_TIMEOUT) {
+            Ok(watch) => watch,
+            Err(_) => Err(Box::new(ah_background_proc::ControlAnswer::Refused {
+                message: format!(
+                    "this session's anti-halting monitor did not answer within {}s",
+                    CONTROL_ANSWER_TIMEOUT.as_secs()
+                ),
+            })),
         }
     }
 }
@@ -1139,6 +1210,112 @@ struct OpenIncident {
     preexisting: HashSet<u64>,
 }
 
+/// The session event a hand-over transition of the session's background
+/// manager is recorded as (ICH1 D0, `specs/Agent-Anti-Halting.md` §
+/// "Handing a command to a person"): `HandedOver` opens the inbox item
+/// (`command_handed_to_person`, `ts` its `enteredAt`); `HandedBack` and
+/// `Ended` close it (`command_returned`).
+#[cfg(unix)]
+fn handover_session_event(
+    transition: ah_background_proc::HandoverTransition,
+) -> RecordedSessionEvent {
+    use ah_background_proc::HandoverTransition;
+    use ah_rest_api_contract::{CommandReturnOutcome, HandedOverCommandFields};
+    match transition {
+        HandoverTransition::HandedOver { item } => RecordedSessionEvent::command_handed_to_person(
+            &item.session_id,
+            HandedOverCommandFields {
+                id: &item.command_id,
+                command_line: &item.command_line,
+                classification: item.classification.as_deref().unwrap_or_default(),
+                reason: &item.reason,
+                last_output: &item.last_output,
+            },
+            item.handed_over_at_ms,
+        ),
+        HandoverTransition::HandedBack {
+            item,
+            last_output,
+            at_ms,
+        } => RecordedSessionEvent::command_returned(
+            &item.command_id,
+            CommandReturnOutcome::HandedBack,
+            None,
+            &last_output,
+            at_ms,
+        ),
+        HandoverTransition::Ended {
+            item,
+            exit,
+            terminated,
+            last_output,
+            at_ms,
+        } => RecordedSessionEvent::command_returned(
+            &item.command_id,
+            if terminated {
+                CommandReturnOutcome::Killed
+            } else {
+                CommandReturnOutcome::Exited
+            },
+            // The agreed event carries an exit code only; a signal death is
+            // `exited` without one, and the monitor line names the signal.
+            exit.and_then(ah_background_proc::CommandExit::code),
+            &last_output,
+            at_ms,
+        ),
+    }
+}
+
+/// The `command.returned` monitor line a hand-over transition publishes
+/// (ICH1 D5, `specs/Agent-Anti-Halting.md` § "Handing a command to a person",
+/// "The monitor event"): one for each return from a person — `HandedBack` and
+/// `Ended` — and none for `HandedOver`, which the agent did itself (or the
+/// block told it the fallback would).
+#[cfg(unix)]
+fn command_return_of(
+    transition: &ah_background_proc::HandoverTransition,
+) -> Option<ah_notification_routing::CommandReturn> {
+    use ah_background_proc::{CommandExit, HandoverTransition};
+    use ah_notification_routing::{CommandReturn, ReturnedHow};
+    let (item, how, last_output) = match transition {
+        HandoverTransition::HandedOver { .. } => return None,
+        HandoverTransition::HandedBack {
+            item, last_output, ..
+        } => (item, ReturnedHow::HandedBack, last_output),
+        HandoverTransition::Ended {
+            item,
+            exit,
+            terminated,
+            last_output,
+            ..
+        } => {
+            let how = match (terminated, exit) {
+                (true, _) => ReturnedHow::Terminated,
+                (false, Some(CommandExit::Code(code))) => ReturnedHow::Exited(*code),
+                (false, Some(signalled @ CommandExit::Signal(signal))) => ReturnedHow::Signalled {
+                    signal: *signal,
+                    name: signalled.signal_name().map(str::to_string),
+                },
+                (false, None) => ReturnedHow::EndedUnknown,
+            };
+            (item, how, last_output)
+        }
+    };
+    Some(CommandReturn {
+        command_id: item.command_id.clone(),
+        handed_over_at_ms: item.handed_over_at_ms,
+        how,
+        last_output: last_output.clone(),
+    })
+}
+
+/// Where the session's background manager hands each command's return from
+/// a person for the `command.returned` line ([`command_return_of`]): shared
+/// with the manager's hand-over observer, and emptied at session end so the
+/// publishing task sees its last sender go and drains.
+type CommandReturnSender =
+    Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<ah_notification_routing::CommandReturn>>>>;
+
 /// The monitor task's state.
 struct LiveCommands {
     config: AntiHaltingConfig,
@@ -1205,6 +1382,11 @@ struct LiveCommands {
     /// The behavioural detectors' class-1 consumer, when the session has a
     /// notification channel.
     behaviour_consumer: Option<tokio::task::JoinHandle<()>>,
+    /// The sender of the commands' returns from a person (ICH1 D5), when the
+    /// session has a notification channel; see [`CommandReturnSender`].
+    command_returns: Option<CommandReturnSender>,
+    /// The task that publishes them as `command.returned` lines.
+    command_returns_consumer: Option<tokio::task::JoinHandle<()>>,
     /// Files the session has written so far (the shim's `FileWrite`s and the
     /// agent's own successful file-edit tool calls): the thinking-stall
     /// detector's progress counter.
@@ -1262,6 +1444,22 @@ impl LiveCommands {
         // retractions, on a channel of their own because they are not ladder
         // events about a command.
         let mut behaviour_consumer = None;
+        // ICH1 D5's: the session's commands coming back from a person, on the
+        // same channel, from a task of their own the hand-over observer feeds.
+        #[cfg(unix)]
+        let (command_returns, command_returns_consumer) = match &channel {
+            Some(channel) => {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                (
+                    Some(Arc::new(std::sync::Mutex::new(Some(sender)))),
+                    Some(tokio::spawn(channel.clone().run_command_returns(receiver))),
+                )
+            }
+            None => (None, None),
+        };
+        #[cfg(not(unix))]
+        let (command_returns, command_returns_consumer): (Option<CommandReturnSender>, _) =
+            (None, None);
         let consumer = match channel {
             Some(channel) => {
                 let (forwarder, receiver) = LadderEventForwarder::channel();
@@ -1299,9 +1497,23 @@ impl LiveCommands {
             agent_capability = %agent_capability.basis,
             "monitoring the session's live commands"
         );
+        // The session id names the items the watchdog opens itself, for a
+        // command a person could answer that the agent did not hand over
+        // (the fallback routing of AAH-AREQ5, ICH1 D3).
         let background = ah_background_proc::BackgroundProcessManager::new(
             config.interactive_background.to_manager_config(),
-        );
+        )
+        .with_session_id(&session_id);
+        // A command taken over through the transport is still its keeper's
+        // child, and the keeper reports its exit ([`CommandTakeover::taken_over_exits`],
+        // recorded on every tick), so a command that ends while with a person
+        // is reported with its real exit status (ICH1 D5).
+        #[cfg(unix)]
+        let background = if takeover.is_some() {
+            background.with_exit_reports()
+        } else {
+            background
+        };
         // The session's crash-recovery lease exists from here on, before
         // anything is taken over: a recorder killed with `SIGKILL` leaves a
         // restarted Agent Harbor the session to look for, and every
@@ -1320,6 +1532,49 @@ impl LiveCommands {
                 );
                 background
             }
+        };
+        // A command handed to a person (`ah agent ask-user`) and its return
+        // are recorded with the session, where the inbox folds them into its
+        // `interactive_command` item (ICH1 D0). The manager calls the
+        // observer synchronously, from this task, so it only sends.
+        // The same transitions reach the agent as `command.returned` lines on
+        // its `ah agent notifications` (ICH1 D5).
+        #[cfg(unix)]
+        let background = if session_events.is_some() || command_returns.is_some() {
+            let events = session_events.clone();
+            let returns = command_returns.clone();
+            let session = session_id.clone();
+            background.with_handover_observer(Box::new(move |transition| {
+                if let Some(returns) = &returns {
+                    if let Some(returned) = command_return_of(&transition) {
+                        let sender =
+                            returns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(sender) = sender.as_ref() {
+                            if sender.send(returned).is_err() {
+                                warn!(
+                                    component = "ah-agents",
+                                    operation = "live_anti_halting",
+                                    session_id = %session,
+                                    "the notification channel is gone; a command's return from \
+                                     a person is not reported on the monitor"
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(events) = &events {
+                    if events.send(handover_session_event(transition)).is_err() {
+                        warn!(
+                            component = "ah-agents",
+                            operation = "live_anti_halting",
+                            session_id = %session,
+                            "the session's event sink is gone; a hand-over event is not recorded"
+                        );
+                    }
+                }
+            }))
+        } else {
+            background
         };
         let process_timeouts = config.process_timeouts;
         // The session's behavioural detectors share the engine (it is never
@@ -1357,6 +1612,8 @@ impl LiveCommands {
             takeover,
             behaviour,
             behaviour_consumer,
+            command_returns,
+            command_returns_consumer,
             session_writes: 0,
             session_output_bytes: 0,
             last_command: None,
@@ -1449,6 +1706,15 @@ impl LiveCommands {
                 // the work is done either way.
                 let _ = reply.send(answer);
             }
+            #[cfg(unix)]
+            LiveInput::Watch(id, reply) => {
+                // A watcher that gave up drops the watch with the reply.
+                let _ = reply.send(self.background.watch_control(&id));
+            }
+            LiveInput::EndTakenOver(done) => {
+                self.terminate_taken_over();
+                let _ = done.send(());
+            }
             LiveInput::Shutdown(_) => {}
         }
         self.take_conclusions();
@@ -1528,7 +1794,7 @@ impl LiveCommands {
                     if is_agent_harbor_monitor(&executable, &args) {
                         self.release(
                             root,
-                            "it runs Agent Harbor's `ah agent monitor`, which waits by design",
+                            "it runs Agent Harbor's `ah agent notifications`, which waits by design",
                         );
                     }
                 }
@@ -1542,7 +1808,7 @@ impl LiveCommands {
         if is_agent_harbor_monitor(executable, args) {
             self.release(
                 key,
-                "it runs Agent Harbor's `ah agent monitor`, which waits by design",
+                "it runs Agent Harbor's `ah agent notifications`, which waits by design",
             );
             return;
         }
@@ -2045,8 +2311,16 @@ impl LiveCommands {
         // trees: every tick, a tree left without interaction for
         // `[anti_halting.interactive_background] timeout` is terminated through
         // its containment handle (`specs/Agent-Anti-Halting.md` § "Cleanup
-        // Safety Guarantees" item 4). Nothing to do while none is taken over.
+        // Safety Guarantees" item 4) — unless a person could answer it: a
+        // command on a terminal showing a secret prompt, or one whose deadline
+        // came with no agent action since its timer last started, is handed
+        // to a person instead (the fallback routing, reported through the
+        // hand-over observer). Nothing to do while none is taken over.
         if !self.background.is_empty() {
+            // First what the transport's keepers reaped: a command with a
+            // person that ended closes below with its real exit status.
+            #[cfg(unix)]
+            self.record_taken_over_exits();
             for expired in self.background.cleanup_expired() {
                 info!(
                     component = "ah-agents",
@@ -2223,7 +2497,11 @@ impl LiveCommands {
             Some(prepared) => {
                 // Adopted under the id the block just printed, so every
                 // `ah agent …` command the agent was told to run resolves it.
-                self.background.adopt_prepared_as(prepared, block.command, command_id);
+                let key = self.background.adopt_prepared_as(prepared, block.command, command_id);
+                // The classification the block printed is what an inbox item
+                // shows if the command is later handed to a person
+                // (`ah agent ask-user`).
+                self.background.set_classification(key, &block.classification);
                 true
             }
             None => self.adopt_unreserved(pid, command_id, block.command),
@@ -2342,6 +2620,10 @@ impl LiveCommands {
             auto_terminate_in: settings.timeout,
             alternatives,
             show_alternatives: settings.show_alternatives,
+            // Not known until the transport has the command's I/O: the relay
+            // sets it when the keeper hands over a pseudo-terminal
+            // (`relay_takeover`).
+            on_pseudo_terminal: false,
         }
     }
 
@@ -2468,6 +2750,47 @@ impl LiveCommands {
         };
     }
 
+    /// Record with the session's manager the exits the takeover transport's
+    /// keepers reported since the last tick ([`CommandTakeover::taken_over_exits`]).
+    #[cfg(unix)]
+    fn record_taken_over_exits(&mut self) {
+        let Some(takeover) = &self.takeover else {
+            return;
+        };
+        for (pid, wait_status) in takeover.taken_over_exits() {
+            let Some(exit) = ah_background_proc::CommandExit::from_wait_status(wait_status) else {
+                continue;
+            };
+            if !self.background.record_exit(pid, exit) {
+                debug!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid,
+                    wait_status,
+                    "a reported exit names no taken-over command of this session"
+                );
+            }
+        }
+    }
+
+    /// Terminate and reap every taken-over (`auto_background`) process tree:
+    /// session end, or the owner's [`LiveInput::EndTakenOver`] just before
+    /// it. A command still with a person closes its hand-over item here
+    /// (`HandoverTransition::Ended`, terminated).
+    fn terminate_taken_over(&mut self) {
+        let survivors = self.background.terminate_all();
+        if !survivors.is_empty() {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                ?survivors,
+                "some taken-over background process trees survived session-end teardown"
+            );
+        }
+    }
+
     /// Session end: stop every monitor (retracting standing conclusions),
     /// detach the class-1 producer and wait for it to drain.
     async fn finish(&mut self) {
@@ -2489,15 +2812,23 @@ impl LiveCommands {
         // 119, so terminate and reap them all before the session reaches a
         // terminal state (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
         // Guarantees" item 2). A session with no takeover leaves nothing to do.
-        let survivors = self.background.terminate_all();
-        if !survivors.is_empty() {
-            warn!(
-                component = "ah-agents",
-                operation = "live_anti_halting",
-                session_id = %self.session_id,
-                ?survivors,
-                "some taken-over background process trees survived session-end teardown"
-            );
+        self.terminate_taken_over();
+        // Every return is sent by now (teardown closed what was still with a
+        // person); with the sender gone, the publishing task drains and ends.
+        if let Some(returns) = self.command_returns.take() {
+            returns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        }
+        if let Some(consumer) = self.command_returns_consumer.take() {
+            if tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT, consumer).await.is_err() {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    "the notification channel did not drain within {} s; a command's return \
+                     from a person may not have reached the monitor",
+                    CHANNEL_DRAIN_TIMEOUT.as_secs()
+                );
+            }
         }
         if !self.incidents.is_empty() {
             debug!(
@@ -3427,19 +3758,19 @@ pub fn agent_shim_incompatibility(
     })
 }
 
-/// Whether `executable args…` is Agent Harbor's own `ah agent monitor`: the
-/// session's notification stream, which an agent runs as a background
-/// command and which waits for notifications by design.
+/// Whether `executable args…` is Agent Harbor's own `ah agent notifications`
+/// (or its `ah agent monitor` alias): the session's notification stream, which
+/// an agent runs as a background command and which waits for notifications by
+/// design.
 fn is_agent_harbor_monitor(executable: &str, args: &[String]) -> bool {
     let words: Vec<&str> =
         std::iter::once(executable).chain(args.iter().map(String::as_str)).collect();
     words.iter().enumerate().any(|(index, word)| {
-        let program = word.rsplit(['/', '\\']).next().unwrap_or_default();
-        matches!(program, "ah" | "ah.exe")
+        is_agent_harbor_program(word)
             && words[index + 1..]
                 .windows(2)
                 .take(8)
-                .any(|pair| pair[0] == "agent" && pair[1] == "monitor")
+                .any(|pair| pair[0] == "agent" && matches!(pair[1], "notifications" | "monitor"))
     })
 }
 
@@ -3904,10 +4235,29 @@ mod tests {
         assert!(!blocked("/bin/bash", &["agent.sh"], None));
     }
 
-    /// Agent Harbor's own `ah agent monitor`, however it is spelled.
+    /// Agent Harbor's own `ah agent notifications`, under its name or its
+    /// `ah agent monitor` alias, however it is spelled
+    /// (`specs/Agent-Notification-Channel.md` ANC-AREQ7).
     #[test]
     #[serial_test::parallel(env)]
     fn the_notification_monitor_is_recognised() {
+        assert!(is_agent_harbor_monitor(
+            "/usr/local/bin/ah",
+            &args(&["ah", "agent", "notifications", "--session=s"])
+        ));
+        assert!(is_agent_harbor_monitor(
+            "/nix/store/x/bin/.ah-wrapped",
+            &args(&[
+                "/nix/store/x/bin/.ah-wrapped",
+                "agent",
+                "notifications",
+                "--session=s"
+            ])
+        ));
+        assert!(!is_agent_harbor_monitor(
+            "/usr/local/bin/ah",
+            &args(&["ah", "agent", "evidence", "show", "notifications"])
+        ));
         assert!(is_agent_harbor_monitor(
             "/usr/local/bin/ah",
             &args(&["ah", "agent", "monitor", "--session=s"])
@@ -3915,6 +4265,15 @@ mod tests {
         assert!(is_agent_harbor_monitor(
             "/nix/store/x/bin/ah",
             &args(&["ah", "--config", "c.toml", "agent", "monitor"])
+        ));
+        assert!(is_agent_harbor_monitor(
+            "/nix/store/x/bin/.ah-wrapped",
+            &args(&[
+                "/nix/store/x/bin/.ah-wrapped",
+                "agent",
+                "monitor",
+                "--session=s"
+            ])
         ));
         assert!(!is_agent_harbor_monitor(
             "/usr/local/bin/ah",
@@ -4818,7 +5177,7 @@ mod tests {
     }
 
     /// A command that turns out to be a stdio server (its first output a
-    /// JSON-RPC message), or that runs Agent Harbor's `ah agent monitor`, is
+    /// JSON-RPC message), or that runs Agent Harbor's `ah agent notifications`, is
     /// released; a command's ordinary output keeps it monitored.
     #[test]
     #[serial_test::parallel(env)]
@@ -4833,6 +5192,10 @@ mod tests {
                 (9_003, AGENT),
                 (9_004, AGENT),
                 (9_005, 9_004),
+                (9_006, AGENT),
+                (9_007, 9_006),
+                (9_008, AGENT),
+                (9_009, 9_008),
             ],
         );
         start(
@@ -4887,6 +5250,63 @@ mod tests {
             monitored(&live),
             [9_003],
             "the notification monitor waits by design"
+        );
+
+        // A Nix-installed `ah` bootstraps the monitor with its own
+        // `current_exe()`, which is `makeWrapper`'s `.ah-wrapped`, and
+        // Claude Code's Bash tool evals it inside a snapshot-sourcing shell.
+        start(
+            &mut live,
+            9_006,
+            AGENT,
+            &[
+                "/nix/store/x-bash/bin/bash",
+                "-c",
+                "source /h/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true \
+                 && eval 'AH_SESSION_ID=s /nix/store/x-ah/bin/.ah-wrapped agent monitor \
+                 '\"'\"'--session=s'\"'\"'' < /dev/null && pwd -P >| /tmp/cwd",
+            ],
+        );
+        assert_eq!(monitored(&live), [9_003, 9_006]);
+        start(
+            &mut live,
+            9_007,
+            9_006,
+            &[
+                "/nix/store/x-ah/bin/.ah-wrapped",
+                "agent",
+                "monitor",
+                "--session=s",
+            ],
+        );
+        assert_eq!(
+            monitored(&live),
+            [9_003],
+            "the Nix-wrapped notification monitor waits by design too"
+        );
+
+        // The bootstrap now names the command `ah agent notifications`.
+        start(
+            &mut live,
+            9_008,
+            AGENT,
+            &[
+                "/bin/zsh",
+                "-c",
+                "AH_SESSION_ID=s ah agent notifications --session=s",
+            ],
+        );
+        assert_eq!(monitored(&live), [9_003, 9_008]);
+        start(
+            &mut live,
+            9_009,
+            9_008,
+            &["/usr/local/bin/ah", "agent", "notifications", "--session=s"],
+        );
+        assert_eq!(
+            monitored(&live),
+            [9_003],
+            "the notification channel waits by design under its new name"
         );
     }
 
@@ -6648,18 +7068,35 @@ mod tests {
         store: &ah_notification_routing::NotificationStore,
         mode: ah_command_trace_server::anti_halting::ProcessTimeoutMode,
     ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
+        monitor_recording_to(pid, takeover, interactive, store, mode, None).await
+    }
+
+    /// [`monitor_with_mode`] whose session events go to `session_events`, as
+    /// the recorder hands its sender in
+    /// ([`LiveAntiHaltingSetup::with_session_events`]).
+    #[cfg(unix)]
+    async fn monitor_recording_to(
+        pid: u32,
+        takeover: Option<Arc<dyn CommandTakeover>>,
+        interactive: InteractiveBackgroundSettings,
+        store: &ah_notification_routing::NotificationStore,
+        mode: ah_command_trace_server::anti_halting::ProcessTimeoutMode,
+        session_events: Option<mpsc::UnboundedSender<RecordedSessionEvent>>,
+    ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
         use ah_command_trace_server::anti_halting::{ManualClock, ProcessTimeoutSettings};
         use ah_hang_diag::engine::LevelFindings;
         use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
         use ah_notification_routing::{
             AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
-            register_anti_halting_producer,
+            register_anti_halting_producer, register_command_returned_producer,
         };
 
         const ORG: &str = "org-m11p2";
         const SESSION: &str = "ses_m11p2_inband";
         let mut allowlist = AdmissionAllowlist::new();
         register_anti_halting_producer(&mut allowlist);
+        // What the recorder's own allowlist arms beside it (ICH1 D5).
+        register_command_returned_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
         let channel = AntiHaltingChannel::new(
             AgentSessionProgress::new(queue.clone(), "recorder:m11p2"),
@@ -6699,6 +7136,9 @@ mod tests {
             .with_clock(Arc::new(ManualClock::new()));
         if let Some(takeover) = takeover {
             setup = setup.with_takeover(takeover);
+        }
+        if let Some(events) = session_events {
+            setup = setup.with_session_events(events);
         }
         // Keep the evidence dir alive for the monitor's lifetime.
         std::mem::forget(evidence);
@@ -7570,6 +8010,12 @@ mod tests {
             returned.contains("| Proceed? [y/N]"),
             "the block quotes what the command last printed: {log}"
         );
+        // A command on pipes cannot be handed to a person (`ask_user`
+        // refuses it), so the block does not offer it.
+        assert!(
+            !returned.contains("ASK THE USER") && !returned.contains("ah agent ask-user"),
+            "a pipe-backed command's block offers no hand-over: {log}"
+        );
 
         // The command keeps running, owned by the manager.
         assert!(
@@ -7578,6 +8024,18 @@ mod tests {
         );
         assert_eq!(live.background.taken_over_count(), 1, "{log}");
         let id = live.background.list().first().map(|entry| entry.id).expect("a managed entry");
+        // The manager keeps the classification the block printed, for the
+        // inbox item of a later `ah agent ask-user`.
+        let printed = returned
+            .lines()
+            .find_map(|line| line.strip_prefix("CLASSIFICATION: "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("the block prints a classification");
+        assert_eq!(
+            live.background.get(id).and_then(|entry| entry.classification.as_deref()),
+            Some(printed),
+            "{log}"
+        );
         let events = queue
             .read_from(
                 "org-m11p2",
@@ -7727,6 +8185,18 @@ mod tests {
             shown.contains("[AH-ANTI-HALT] Command detached - still running, not a failure"),
             "the block reaches the agent on its terminal too: {log}"
         );
+        // Taken over on a pseudo-terminal, it can be handed to a person, so
+        // the block offers `ask-user` for the id it printed.
+        let printed_id = shown
+            .lines()
+            .find_map(|line| line.strip_prefix("COMMAND ID: "))
+            .map(|id| id.trim_end_matches('\r').to_owned())
+            .expect("the block prints the command id");
+        assert!(
+            shown.contains("ASK THE USER (secrets, trust confirmations, the user's own choices):")
+                && shown.contains(&format!("ah agent ask-user {printed_id} --reason ")),
+            "a command on a terminal is offered to a person: {log}"
+        );
 
         // The takeover handed over a terminal, and its screen starts where the
         // agent's view of it ended.
@@ -7769,6 +8239,410 @@ mod tests {
         assert!(
             eventually_terminated(pid).await,
             "session end must terminate the taken-over command (pid {pid}): {log}"
+        );
+    }
+
+    /// A command on a terminal, taken over by the live monitor through the
+    /// production relay transport, with the monitor's session events going
+    /// to the returned receiver the way the recorder hands its sender in.
+    /// Everything the test must keep alive rides along.
+    #[cfg(unix)]
+    struct HandedOverFixture {
+        live: LiveCommands,
+        events: mpsc::UnboundedReceiver<RecordedSessionEvent>,
+        /// The session's notification queue the monitor publishes to.
+        queue: ah_notification_routing::AgentEventQueue,
+        pid: u32,
+        command_id: String,
+        log: TakeoverLog,
+        _tree: ah_test_process_tree::ProcessTree,
+        _transport: Arc<crate::command_trace_bridge::relay_takeover::RelayTakeover>,
+        _sockets: tempfile::TempDir,
+        _queue_dir: tempfile::TempDir,
+    }
+
+    /// Relay `script` on a terminal, conclude it as interactive and let the
+    /// monitor take it over ([`in_band_monitor`]'s configuration, plus a
+    /// session event sink).
+    #[cfg(unix)]
+    async fn taken_over_with_session_events(name: &str, script: &str) -> HandedOverFixture {
+        let mut log = TakeoverLog::new(name);
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_relay_terminal");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("takeover.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+        let (mut child, agent_terminal) =
+            spawn_relayed_on_a_terminal(&mut tree, &transport, &log, script);
+        // An agent reads its terminal as the command writes it.
+        let drain = {
+            let mut terminal = agent_terminal.try_clone().expect("the agent's terminal");
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buffer = [0u8; 4096];
+                while matches!(terminal.read(&mut buffer), Ok(read) if read > 0) {}
+            })
+        };
+        let pid = awaited_command(&transport, &mut log);
+        log.line(format!("the relayed command is pid {pid}"));
+
+        let queue_dir = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(queue_dir.path()).await;
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (mut live, queue) = monitor_recording_to(
+            pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+            ah_command_trace_server::anti_halting::ProcessTimeoutMode::AutoBackground,
+            Some(events_tx),
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read answer"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+        let status = released_within(&mut child, Duration::from_secs(30), &log).await;
+        log.line(format!("the agent's child ended: {status:?}"));
+        drop(agent_terminal);
+        let _ = drain.join();
+        let command_id = live
+            .background
+            .list()
+            .first()
+            .map(|entry| entry.command_id.clone())
+            .expect("the monitor took the command over");
+        log.line(format!("taken over as {command_id}"));
+        HandedOverFixture {
+            live,
+            events,
+            queue,
+            pid,
+            command_id,
+            log,
+            _tree: tree,
+            _transport: transport,
+            _sockets: sockets,
+            _queue_dir: queue_dir,
+        }
+    }
+
+    /// One control operation through the monitor task's own dispatch, as
+    /// `ah agent ask-user` / the inbox card's hand-back reach it over the
+    /// session's control endpoint.
+    #[cfg(unix)]
+    fn control(
+        live: &mut LiveCommands,
+        op: ah_background_proc::ControlOp,
+    ) -> ah_background_proc::ControlAnswer {
+        let (reply, answer) = std::sync::mpsc::channel();
+        live.handle(LiveInput::Control(op, reply));
+        answer.recv_timeout(Duration::from_secs(5)).expect("the monitor answers")
+    }
+
+    /// Every session event the monitor has sent so far.
+    #[cfg(unix)]
+    fn sent_events(
+        events: &mut mpsc::UnboundedReceiver<RecordedSessionEvent>,
+    ) -> Vec<RecordedSessionEvent> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    /// ICH1 D0: a command handed to a person through the recorder's monitor
+    /// is recorded with the session as `command_handed_to_person`, with the
+    /// agreed fields (`ts` the hand-over's millisecond, the inbox item's
+    /// `enteredAt`; `pty` the command's stream path); a hand-back as
+    /// `command_returned` `handed_back`; and the command exiting by itself
+    /// while with the person — the person answered its prompt — as
+    /// `command_returned` `exited`, noticed by the watchdog.
+    ///
+    /// Real processes: the command runs on a real pseudo-terminal under the
+    /// production relay transport (`ah-command-relay`), is detached and taken
+    /// over by the real monitor, and the hand-over and hand-back go through
+    /// the monitor task's control dispatch. The sink is the channel the
+    /// recorder hands in (`record.rs` records what arrives on it in the AHR
+    /// and sends it to the daemon). The only stand-in is the hang engine's
+    /// backend, as in every takeover test here: it classifies the blocked
+    /// command as interactive at once instead of sampling the kernel.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_hand_over_and_its_returns_are_recorded_as_session_events() {
+        use ah_background_proc::{ControlAnswer, ControlOp, KeySequence};
+        use ah_rest_api_contract::CommandReturnOutcome;
+
+        let HandedOverFixture {
+            mut live,
+            mut events,
+            queue,
+            pid,
+            command_id,
+            mut log,
+            // Bound, not `..`: dropping the process tree's guard would kill
+            // the command.
+            _tree,
+            _transport,
+            _sockets,
+            _queue_dir,
+        } = taken_over_with_session_events(
+            "hand_over_session_events",
+            "printf 'Password: '; IFS= read -r answer; echo \"accepted $answer\"; exit 0",
+        )
+        .await;
+        let session = live.session_id.clone();
+        assert!(
+            sent_events(&mut events).iter().all(|event| !matches!(
+                event,
+                RecordedSessionEvent::CommandHandedToPerson(_)
+                    | RecordedSessionEvent::CommandReturned(_)
+            )),
+            "nothing is with a person yet: {log}"
+        );
+
+        // The agent hands it to a person.
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: Some("needs the password".to_string()),
+            },
+        );
+        log.line(format!("ask-user: {answer:?}"));
+        let ControlAnswer::HandedToPerson { item, .. } = answer else {
+            panic!("the command is handed over: {log}");
+        };
+        let sent = sent_events(&mut events);
+        log.line(format!("sent: {sent:?}"));
+        let [RecordedSessionEvent::CommandHandedToPerson(over)] = sent.as_slice() else {
+            panic!("one command_handed_to_person: {log}");
+        };
+        assert_eq!(over.ts, item.handed_over_at_ms, "{log}");
+        // The answer names the hand-over by its session, command and
+        // millisecond; it quotes no inbox item id, which the inbox derives
+        // from the event and may give another millisecond than `ts`.
+        assert_eq!(item.session_id, session, "{log}");
+        assert_eq!(item.command_id, command_id, "{log}");
+        let wire = serde_json::to_value(&item).unwrap_or_default();
+        assert!(wire.get("item_id").is_none(), "{wire} {log}");
+        assert_eq!(over.command.id, command_id.as_bytes(), "{log}");
+        assert_eq!(
+            over.command.command_line,
+            item.command_line.as_bytes(),
+            "{log}"
+        );
+        assert_eq!(over.command.classification, b"interactive", "{log}");
+        assert_eq!(over.command.reason, b"needs the password", "{log}");
+        assert!(
+            over.command
+                .last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("Password:")),
+            "the event quotes the prompt: {log}"
+        );
+        assert_eq!(
+            over.command.pty,
+            format!("/api/v1/sessions/{session}/commands/{command_id}/pty").as_bytes(),
+            "{log}"
+        );
+
+        // The person hands it back.
+        let answer = control(
+            &mut live,
+            ControlOp::HandBack {
+                id: command_id.clone(),
+            },
+        );
+        log.line(format!("hand-back: {answer:?}"));
+        assert!(matches!(answer, ControlAnswer::HandedBack { .. }), "{log}");
+        let wire = serde_json::to_value(&answer).unwrap_or_default();
+        assert_eq!(wire["session_id"], session.as_str(), "{wire} {log}");
+        assert_eq!(wire["id"], command_id.as_str(), "{wire} {log}");
+        assert_eq!(wire["handed_over_at_ms"], over.ts, "{wire} {log}");
+        assert!(wire.get("item_id").is_none(), "{wire} {log}");
+        let sent = sent_events(&mut events);
+        log.line(format!("sent: {sent:?}"));
+        let [RecordedSessionEvent::CommandReturned(back)] = sent.as_slice() else {
+            panic!("one command_returned: {log}");
+        };
+        assert_eq!(back.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(back.outcome, CommandReturnOutcome::HandedBack, "{log}");
+        assert_eq!(back.exit_status, None, "{log}");
+        assert!(back.ts >= over.ts, "{log}");
+        assert!(
+            back.last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("Password:")),
+            "the screen at the hand-back: {log}"
+        );
+
+        // Handed over again; the person answers the prompt, and the command
+        // exits by itself.
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: None,
+            },
+        );
+        let ControlAnswer::HandedToPerson { item: again, .. } = answer else {
+            panic!("handed over again: {log}");
+        };
+        let sent = sent_events(&mut events);
+        let [RecordedSessionEvent::CommandHandedToPerson(over_again)] = sent.as_slice() else {
+            panic!("a second command_handed_to_person: {sent:?} {log}");
+        };
+        assert_eq!(over_again.ts, again.handed_over_at_ms, "{log}");
+        assert!(over_again.ts > over.ts, "a new wait, a new id: {log}");
+        let id = live.background.list().first().map(|entry| entry.id).expect("still managed");
+        live.background
+            .send_keys(id, &KeySequence::from_text("hunter2").enter())
+            .expect("the person types the answer");
+        let mut returned = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while returned.is_empty() && Instant::now() < deadline {
+            // The watchdog's tick, which notices the command has ended.
+            live.check();
+            returned = sent_events(&mut events);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        log.line(format!("sent after the answer: {returned:?}"));
+        let [RecordedSessionEvent::CommandReturned(exited)] = returned.as_slice() else {
+            panic!("one command_returned after the command exited: {log}");
+        };
+        assert_eq!(exited.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(exited.outcome, CommandReturnOutcome::Exited, "{log}");
+        // The status its keeper reaped (ICH1 D5), not "unknown".
+        assert_eq!(exited.exit_status, Some(0), "{log}");
+        assert!(
+            exited
+                .last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("accepted hunter2")),
+            "the last screen lines at the end: {log}"
+        );
+        assert!(pid_terminated(pid), "{log}");
+
+        live.finish().await;
+        assert!(
+            sent_events(&mut events).is_empty(),
+            "a closed item is closed once: {log}"
+        );
+
+        // ICH1 D5: the agent's queue got one `command.returned` line per
+        // return — the hand-back and the exit — and none for the hand-overs.
+        let returned = command_returned_lines(&queue).await;
+        log.line(format!("command.returned lines: {returned:?}"));
+        assert_eq!(returned.len(), 2, "{log}");
+        assert!(
+            returned[0].contains(&format!("command {command_id} was handed back")),
+            "{log}"
+        );
+        assert!(
+            returned[1].contains(&format!(
+                "command {command_id} ended while with a person: exit status 0;"
+            )) && returned[1].contains("accepted hunter2"),
+            "{log}"
+        );
+    }
+
+    /// The summaries of the `command.returned` lines on the fixture's queue,
+    /// in order.
+    #[cfg(unix)]
+    async fn command_returned_lines(
+        queue: &ah_notification_routing::AgentEventQueue,
+    ) -> Vec<String> {
+        queue
+            .read_from(
+                "org-m11p2",
+                "ses_m11p2_inband",
+                ah_notification_routing::NO_EVENT_SEEN,
+            )
+            .await
+            .expect("read the session's queue")
+            .into_iter()
+            .filter(|event| event.kind.as_str() == ah_notification_routing::COMMAND_RETURNED)
+            .map(|event| event.summary)
+            .collect()
+    }
+
+    /// ICH1 D0: a command still with a person when the session ends is
+    /// terminated by session-end teardown, and that is recorded as
+    /// `command_returned` `killed` — the event the recorder drains after the
+    /// monitor's shutdown. Same real boundaries as the test above.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_command_with_a_person_at_session_end_is_recorded_as_killed() {
+        use ah_background_proc::{ControlAnswer, ControlOp};
+        use ah_rest_api_contract::CommandReturnOutcome;
+
+        let HandedOverFixture {
+            mut live,
+            mut events,
+            queue,
+            pid,
+            command_id,
+            mut log,
+            // Bound, not `..`: dropping the process tree's guard would kill
+            // the command.
+            _tree,
+            _transport,
+            _sockets,
+            _queue_dir,
+        } = taken_over_with_session_events(
+            "hand_over_session_end",
+            "printf 'Password: '; IFS= read -r answer; exec sleep 100000",
+        )
+        .await;
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: None,
+            },
+        );
+        log.line(format!("ask-user: {answer:?}"));
+        assert!(
+            matches!(answer, ControlAnswer::HandedToPerson { .. }),
+            "{log}"
+        );
+        let sent = sent_events(&mut events);
+        let [RecordedSessionEvent::CommandHandedToPerson(over)] = sent.as_slice() else {
+            panic!("one command_handed_to_person: {sent:?} {log}");
+        };
+        assert_eq!(
+            over.command.reason, b"Password:",
+            "without --reason, the last output line: {log}"
+        );
+
+        live.finish().await;
+        let sent = sent_events(&mut events);
+        log.line(format!("sent at session end: {sent:?}"));
+        let [RecordedSessionEvent::CommandReturned(killed)] = sent.as_slice() else {
+            panic!("one command_returned at session end: {log}");
+        };
+        assert_eq!(killed.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(killed.outcome, CommandReturnOutcome::Killed, "{log}");
+        assert_eq!(killed.exit_status, None, "{log}");
+        assert!(killed.ts >= over.ts, "{log}");
+        assert!(eventually_terminated(pid).await, "{log}");
+        // ICH1 D5: and the agent's queue says so, once.
+        let returned = command_returned_lines(&queue).await;
+        log.line(format!("command.returned lines: {returned:?}"));
+        assert!(
+            matches!(returned.as_slice(), [line] if line.contains(&format!(
+                "command {command_id} was terminated by Agent Harbor while with a person"
+            ))),
+            "{log}"
         );
     }
 
@@ -7994,6 +8868,7 @@ mod tests {
             auto_terminate_in: Duration::from_secs(300),
             alternatives: Vec::new(),
             show_alternatives: false,
+            on_pseudo_terminal: false,
         };
 
         // (a) the reservation is refused: nothing may reach the agent.

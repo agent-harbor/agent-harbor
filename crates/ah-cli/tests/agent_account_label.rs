@@ -199,6 +199,9 @@ impl Fixture {
             &[
                 "agent",
                 "start",
+                // Not a sandbox test: unsandboxed, as `ah agent start` was by
+                // default before Sandbox Profiles SBP-M3.
+                "--no-sandbox",
                 "--non-interactive",
                 "--fs-snapshots",
                 "disable",

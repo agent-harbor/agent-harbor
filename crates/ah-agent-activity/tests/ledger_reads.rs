@@ -191,3 +191,119 @@ fn a_followed_transcript_with_nothing_written_is_known_and_empty() {
         assert_eq!(payload["counts"][class], 0, "{class}: {payload}");
     }
 }
+
+/// A watcher that stops following the main transcript after following it (it
+/// failed closed) withdraws the ledger's classes: each one returns to
+/// unobservable instead of keeping the ledger's last counts, and nothing
+/// makes it known again, neither a ledger line still on its way nor a later
+/// `ClassesObserved` (`specs/Session-Activity-States.md` T0; issue
+/// 2026-11-11, ledger-sourced sessions report no background work their
+/// screens show).
+#[test]
+fn a_withdrawn_ledger_is_unobservable_for_the_rest_of_the_session() {
+    let mut tracker = ActivityTracker::new(Observability::none());
+    let mut ledger = ClaudeTaskLedger::default();
+    tracker.apply(Signal::ClassesObserved(ClaudeTaskLedger::observability()));
+    for line in monitor_launch(T0) {
+        for signal in ledger.raw_line_signals(&line, T0) {
+            tracker.apply(signal);
+        }
+    }
+    tracker.apply(Signal::SubAgentStarted {
+        id: "agent-1".into(),
+    });
+    let mut publisher = StatePublisher::new(StateSource::ClaudeTaskLedger);
+    let payload = publisher.observe(&tracker, T0).payload.expect("published");
+    assert_eq!(payload["counts"]["watchers"], 1, "{payload}");
+    assert_eq!(payload["counts"]["sub_agents"], 1, "{payload}");
+
+    tracker.apply(Signal::ClassesWithdrawn(ClaudeTaskLedger::observability()));
+    let payload = publisher.observe(&tracker, T0 + 1_000).payload.expect("published");
+    assert_eq!(unobservable(&payload), sorted(&ALL_CLASSES), "{payload}");
+    assert_eq!(
+        tracker.next_deadline(),
+        None,
+        "no deadline outlives the items it would end"
+    );
+
+    // Nothing raises a withdrawn class again.
+    for signal in [
+        Signal::SubAgentFinished {
+            id: "agent-1".into(),
+        },
+        Signal::SubAgentStarted {
+            id: "agent-2".into(),
+        },
+        Signal::ToolStarted {
+            id: "toolu_2".into(),
+            command: "ls".into(),
+        },
+        Signal::WatcherEnded {
+            id: "bv45hgcl7".into(),
+        },
+        Signal::QueuedInput {
+            text: "next".into(),
+        },
+        Signal::ClassesObserved(ClaudeTaskLedger::observability()),
+    ] {
+        tracker.apply(signal);
+    }
+    tracker.apply(Signal::Tick { now_ms: T0 + 2_000 });
+    let payload = publisher.observe(&tracker, T0 + 2_000).payload;
+    let record = tracker.record();
+    for (class, observed) in [
+        ("tool_executions", &record.tool_executions),
+        ("sub_agents", &record.sub_agents),
+        ("watchers", &record.watchers),
+        ("background", &record.background),
+        ("schedules", &record.schedules),
+        ("queued_input", &record.queued_input),
+    ] {
+        assert_eq!(
+            *observed,
+            ah_agent_activity::Observed::Unobservable,
+            "{class}: {payload:?}"
+        );
+    }
+}
+
+/// Once the agent has exited, none of its tasks survives it (T6): a withdrawn
+/// ledger's classes are known and empty again, and a withdrawal that arrives
+/// after the exit (a watcher failing closed while it drains the session's
+/// end) leaves them so.
+#[test]
+fn a_withdrawn_ledger_is_known_and_empty_once_the_agent_exits() {
+    for withdraw_first in [true, false] {
+        let mut tracker = ActivityTracker::new(Observability::none());
+        tracker.apply(Signal::ClassesObserved(ClaudeTaskLedger::observability()));
+        tracker.apply(Signal::SubAgentStarted {
+            id: "agent-1".into(),
+        });
+        let signals = [
+            Signal::ClassesWithdrawn(ClaudeTaskLedger::observability()),
+            Signal::AgentExited,
+        ];
+        let order: Vec<Signal> = if withdraw_first {
+            signals.into_iter().collect()
+        } else {
+            signals.into_iter().rev().collect()
+        };
+        for signal in order {
+            tracker.apply(signal);
+        }
+        let payload = StatePublisher::new(StateSource::ClaudeTaskLedger)
+            .observe(&tracker, T0)
+            .payload
+            .expect("published");
+        assert!(
+            unobservable(&payload).is_empty(),
+            "withdraw_first={withdraw_first}: {payload}"
+        );
+        for class in ALL_CLASSES {
+            assert_eq!(
+                payload["counts"][class], 0,
+                "withdraw_first={withdraw_first} {class}: {payload}"
+            );
+        }
+    }
+}

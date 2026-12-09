@@ -1197,7 +1197,7 @@ enum Commands {
         #[arg(long = "collection-mode", value_name = "AGENT")]
         collection_mode: Option<String>,
 
-        /// The session's first-response `ah agent monitor` bootstrap (Agent
+        /// The session's first-response `ah agent notifications` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
         /// capability record. The session's first qualifying Anthropic Messages
@@ -1565,6 +1565,14 @@ enum Commands {
         /// Symbols for scenario rule evaluation (KEY=VAL). Repeatable.
         #[arg(long = "scenario-define", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         scenario_defines: Vec<String>,
+
+        /// A file holding one JSON object whose values `${var:NAME}`
+        /// placeholders read, each time a response that uses one is served
+        /// (Scenario-Format.md "Runtime Placeholders"). A test writes a value
+        /// it learns after the agent started; until then the turn that needs
+        /// it is answered with a retryable error.
+        #[arg(long = "scenario-vars", value_name = "FILE")]
+        scenario_vars: Option<PathBuf>,
 
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
@@ -1982,6 +1990,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             scenario_defines,
+            scenario_vars,
             notification_socket,
         } => {
             run_test_server(
@@ -1998,6 +2007,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 scenario_defines,
+                scenario_vars,
                 notification_socket,
             )
             .await?;
@@ -3365,7 +3375,7 @@ fn build_monitor_bootstrap(
             tracing::warn!(
                 component = "llm-api-proxy",
                 operation = "monitor_bootstrap",
-                "not bootstrapping ah agent monitor for this session: {error:#}"
+                "not bootstrapping ah agent notifications for this session: {error:#}"
             );
             None
         }
@@ -6221,6 +6231,7 @@ async fn run_test_server(
     log_responses: bool,
     minimize_logs: bool,
     scenario_defines: Vec<String>,
+    scenario_vars: Option<PathBuf>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6270,6 +6281,7 @@ async fn run_test_server(
     if !scenario_defines.is_empty() {
         config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
+    config.scenario.vars_file = scenario_vars;
 
     // Create the proxy
     tracing::info!(
@@ -9677,7 +9689,7 @@ async fn handle_prepare_session(
             }
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
             // Agent Notification Channel M9: the session's first-response
-            // `ah agent monitor` bootstrap, when the launcher resolved one. It
+            // `ah agent notifications` bootstrap, when the launcher resolved one. It
             // never fails the session: a session without its monitor still does
             // its work, so a refused bootstrap is reported and logged instead.
             let monitor_bootstrap = match body.get("monitor_bootstrap") {
@@ -9693,7 +9705,7 @@ async fn handle_prepare_session(
                                 tracing::warn!(
                                     component = "llm-api-proxy",
                                     operation = "monitor_bootstrap",
-                                    "not bootstrapping ah agent monitor for this session: {error:#}"
+                                    "not bootstrapping ah agent notifications for this session: {error:#}"
                                 );
                                 format!("disabled: {error:#}")
                             }
@@ -9916,6 +9928,7 @@ fn broadcast_rate_limit_absorbed(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos() as u64)
             .unwrap_or(0),
+        reason: llm_api_proxy::notification_socket::hold_reason_code(absorbed.reason),
     };
     if let Err(error) =
         llm_api_proxy::notification_socket::send_rate_limit_absorbed_event(tx, event)
@@ -14817,7 +14830,7 @@ timeline:
                      "description_field": "description", "persistent_field": "persistent",
                      "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
             "session_id": "ses-flag", "org_id": "org-flag", "database": null,
-            "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "command": "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "ledger": null
         })
         .to_string();
@@ -14864,7 +14877,7 @@ timeline:
             "a spec that names no organization is refused"
         );
         let blank_command = spec.replace(
-            "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());

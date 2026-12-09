@@ -1,0 +1,5 @@
+---
+trigger: glob
+globs: <workspace>/**/*.rs
+---
+RULE-PATHS: Rust files use anyhow for errors.

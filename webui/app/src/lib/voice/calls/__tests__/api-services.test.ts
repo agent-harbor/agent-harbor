@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApiCallsServices, type CallsApi } from '../api-services';
 import type { RingEvent } from '../rings';
+import { CALL_AUDIO } from '../media';
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -105,6 +106,88 @@ describe('the production calls services', () => {
     expect(seen).toHaveLength(2);
   });
 
+  const desktop = {
+    width: 1440,
+    secureContext: true,
+    hasGetUserMedia: true,
+    maxTouchPoints: 0,
+    finePointer: true,
+    standalone: false,
+    largeScreen: false,
+    hidden: false,
+  };
+
+  function declaringApi(refuse = false) {
+    const declared: [string, unknown][] = [];
+    const api = {
+      ...fakeApi(),
+      voiceRingEventsUrl: (surface?: string) =>
+        `/api/v1/voice/rings/events${surface ? `?surface=${surface}` : ''}`,
+      declareVoiceSurface: vi.fn(async (id: string, body: unknown) => {
+        declared.push([id, body]);
+        if (refuse) throw new Error('refused');
+        return undefined;
+      }),
+    };
+    return { api, declared };
+  }
+
+  it("vcp_m1i_declares_this_tab's_surface_then_follows_the_ring_stream_naming_it", async () => {
+    const { api, declared } = declaringApi();
+    const services = createApiCallsServices(api, {
+      EventSource: FakeEventSource as unknown as typeof EventSource,
+      storage: storage(),
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
+      deviceName: 'Kitchen laptop',
+      environment: desktop,
+    });
+    expect(services.surface.label).toBe('Kitchen laptop');
+    const unsubscribe = services.subscribeRings(() => {});
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    expect(declared).toEqual([
+      [
+        services.surface.id,
+        {
+          label: 'Kitchen laptop',
+          kind: 'browser',
+          mic: true,
+          speaker: true,
+          screen: 'desktop',
+          inputs: ['keyboard', 'pointer'],
+        },
+      ],
+    ]);
+    expect(FakeEventSource.instances[0]?.url).toBe(
+      `/api/v1/voice/rings/events?surface=${services.surface.id}`,
+    );
+    unsubscribe();
+  });
+
+  it('a refused declaration still follows the ring stream', async () => {
+    const { api } = declaringApi(true);
+    const services = createApiCallsServices(api, {
+      EventSource: FakeEventSource as unknown as typeof EventSource,
+      storage: storage(),
+      userAgent: '',
+      environment: desktop,
+    });
+    services.subscribeRings(() => {});
+    await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  });
+
+  it('unsubscribing before the declaration is answered opens no stream', async () => {
+    const { api } = declaringApi();
+    const services = createApiCallsServices(api, {
+      EventSource: FakeEventSource as unknown as typeof EventSource,
+      storage: storage(),
+      userAgent: '',
+      environment: desktop,
+    });
+    services.subscribeRings(() => {})();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
   it('follows nothing where there is no EventSource (server rendering)', () => {
     const services = createApiCallsServices(fakeApi(), { storage: storage(), userAgent: '' });
     expect(() => services.subscribeRings(() => undefined)()).not.toThrow();
@@ -154,17 +237,21 @@ describe('the production calls services', () => {
     expect(label('')).toBe('This browser');
   });
 
-  it('asks for the microphone, and releases every track it got', async () => {
+  it('asks for the microphone as the call uses it, keeps its stream, and releases every track it got', async () => {
     const stop = vi.fn();
-    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop }, { stop }] }));
+    const stream = { getTracks: () => [{ stop }, { stop }] };
+    const getUserMedia = vi.fn(async () => stream);
     const services = createApiCallsServices(fakeApi(), {
       storage: storage(),
       userAgent: '',
       mediaDevices: { getUserMedia } as unknown as MediaDevices,
     });
     const result = await services.requestMicrophone();
-    expect(getUserMedia).toHaveBeenCalledWith({ audio: true });
+    // The call's own constraints, so this stream is the call's capture and the
+    // microphone is opened once (WCALL-AREQ2).
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: CALL_AUDIO });
     expect(result.granted).toBe(true);
+    if (result.granted) expect(result.stream).toBe(stream);
     if (result.granted) result.release();
     expect(stop).toHaveBeenCalledTimes(2);
   });

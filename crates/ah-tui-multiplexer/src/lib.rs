@@ -8,12 +8,15 @@
 
 pub mod attach_placement;
 pub mod session_launcher;
+#[cfg(test)]
+mod split_model;
 pub mod task_manager_init;
 pub mod view_placement;
+pub mod workspace_tool_placement;
 
 pub use attach_placement::{
     ATTACH_SESSION_MARKER, AttachPlacement, AttachPlacementRequest, attach_window_title,
-    find_attach_placement, open_or_focus_attach,
+    find_attach_placement, find_marked_placement, open_or_focus_attach,
 };
 pub use session_launcher::{LaunchedSession, SessionLauncher};
 pub use task_manager_init::{
@@ -23,7 +26,15 @@ pub use task_manager_init::{
     create_task_manager_no_recording, determine_multiplexer_choice, resolve_user_multiplexer_type,
 };
 pub use view_placement::{
-    ViewPlacement, split_direction_for_split_mode, view_placement_for_split_mode,
+    SIDE_SPLIT_MARKER, SideSplitTarget, ViewPlacement, outer_multiplexer_can_split,
+    plan_side_split, split_beside_viewer, split_direction_for_split_mode,
+    view_placement_for_split_mode, viewer_anchor_pane,
+};
+pub use workspace_tool_placement::{
+    ToolOpeningMode, ToolPaneCommand, ToolPaneLayout, WORKSPACE_TOOL_MARKER,
+    WorkspaceToolPlacement, WorkspaceToolRequest, open_or_focus_workspace_tool,
+    tool_pane_command_line, tool_pane_script, workspace_tool_marker_value,
+    workspace_tool_window_title,
 };
 
 use ah_mux_core::{SplitMode, *};

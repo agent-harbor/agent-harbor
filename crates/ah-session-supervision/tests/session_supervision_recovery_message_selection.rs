@@ -40,16 +40,18 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_domain_types::session_supervision::{
-    AmbiguityKind, DesiredProgress, InstructionAttribution, OomEvidenceSource, ProcessTermination,
-    RecoveryCause, RecoveryEvidence, RecoveryEvidenceRecord, RecoveryInstruction,
-    RecoveryInstructionTemplate, RestartCaptureSummary, TerminalObservation,
-    TerminationObservation, WakeBehavior, classify_termination,
+    AmbiguityKind, DesiredProgress, DroppedRecoveryInstruction, InstructionAttribution,
+    InstructionDropReason, OomEvidenceSource, ProcessTermination, RecoveryCause, RecoveryEvidence,
+    RecoveryEvidenceRecord, RecoveryInstruction, RecoveryInstructionTemplate,
+    RestartCaptureSummary, TerminalObservation, TerminationObservation, WakeBehavior,
+    classify_termination,
 };
 use ah_domain_types::{AgentSoftware, BlockedRecoveryKind};
 use ah_recovery_capability::{
     Backend, PromptTransport, RecordedRemoteIdentity, RecoveryCapability, RemoteStateReport,
     registry,
 };
+use ah_session_supervision::recovery_decision::InstructionDeliveryPoint;
 use ah_session_supervision::{
     BlockReason, BootObservation, ContinuationInput, ExecutionLiveness, NoInstructionReason,
     ObligationSnapshot, RecoveryAction, RecoveryDecision, RecoveryDecisionInput,
@@ -235,6 +237,7 @@ fn expect_instruction(
     let ContinuationInput::SystemInstruction {
         instruction,
         transport: selected,
+        ..
     } = &decision.continuation
     else {
         log.check(false, format!("{case}: no system instruction selected"));
@@ -680,7 +683,9 @@ fn test_session_supervision_recovery_message_selection() {
         "attach-only never continues a job (SS-9)",
     );
 
-    // --- No prompt transport: explicit, never a silent drop -------------------
+    // --- No prompt transport: the drop is recorded, never silent ---------------
+    // (SS-10 "No prompt transport", operator decision 2026-12-05; the full
+    // rule is `test_session_supervision_recovery_instruction_dropped_without_prompt_transport`.)
     let mut silent = claude.clone();
     silent.prompt_transport = PromptTransport::Undeclared;
     let decision = decide(&silent, &crash, &observations, None);
@@ -689,32 +694,31 @@ fn test_session_supervision_recovery_message_selection() {
         "ResumeWithPrompt without a transport",
         &decision,
         &ContinuationInput::None {
-            reason: NoInstructionReason::NothingResumed,
+            reason: NoInstructionReason::NoPromptTransport,
         },
     );
     log.check(
-        decision.action
-            == RecoveryAction::Blocked {
-                reason: BlockReason::InstructionUndeliverable {
-                    template: RecoveryInstructionTemplate::AgentCrash,
-                },
-            },
-        "a required instruction without a transport blocks recovery",
+        decision.resumes()
+            && decision.dropped_instruction.as_ref().is_some_and(|dropped| {
+                dropped.instruction.template().template == RecoveryInstructionTemplate::AgentCrash
+            }),
+        "a required instruction without a transport is dropped, recorded, and the session resumed",
     );
     let mut silent_auto = auto.clone();
     silent_auto.prompt_transport = PromptTransport::Undeclared;
+    let decision = decide(&silent_auto, &crash, &observations, None);
     log.check(
-        decide(&silent_auto, &crash, &observations, None).resumes(),
-        "a capability that needs no instruction resumes without a transport",
+        decision.resumes() && decision.dropped_instruction.is_none(),
+        "a capability that needs no instruction resumes without a transport, dropping nothing",
     );
+    let decision = decide(&silent_auto, &crash, &observations, Some(&summary));
     log.check(
-        matches!(
-            decide(&silent_auto, &crash, &observations, Some(&summary)).action,
-            RecoveryAction::Blocked {
-                reason: BlockReason::InstructionUndeliverable { .. }
-            }
-        ),
-        "a capture it cannot deliver blocks recovery",
+        decision.resumes()
+            && decision
+                .dropped_instruction
+                .as_ref()
+                .is_some_and(|dropped| dropped.instruction.restart_capture() == Some(&summary)),
+        "a capture it cannot deliver is dropped with its summary recorded",
     );
     // Amp (real) declares no transport; as a remote strategy it acts on the
     // provider's state, and an active thread is reconnected without input.
@@ -949,6 +953,204 @@ fn test_session_supervision_recovery_message_selection() {
         log.check(
             selected.get(&template).copied().unwrap_or(0) > 0,
             format!("template {} was selected", template.id()),
+        );
+    }
+    log.finish();
+}
+
+/// The evidence of a real crash: a shell this test started that exited 3,
+/// classified by the production classifier.
+fn real_crash() -> RecoveryEvidence {
+    let exit_3 = terminated("sh", &["-c", "exit 3"]);
+    let evidence = classified(None, Some(exit_3), vec![]);
+    assert_eq!(evidence.recovery_cause(), Some(RecoveryCause::AgentCrash));
+    evidence
+}
+
+/// SS-10 "No prompt transport" (operator decision 2026-12-05): when the
+/// instruction is required (`ResumeWithPrompt`, or a non-empty capture under
+/// any wake behavior) but the capability declares no prompt transport, the
+/// session is resumed without the instruction, and the decision returns the
+/// drop for recording before the resume: the instruction that would have
+/// been selected (template, cause, capture summary) and the reason. The drop
+/// record survives a round trip. Locally and through a remote continuation
+/// alike; a capability with a transport drops nothing.
+#[test]
+fn test_session_supervision_recovery_instruction_dropped_without_prompt_transport() {
+    let mut log =
+        Log::new("test_session_supervision_recovery_instruction_dropped_without_prompt_transport");
+    let crash = real_crash();
+    let summary = capture();
+    let observations = observations();
+    let claude = entry(AgentSoftware::Claude, Backend::NativeCli);
+    let mut checks = 0usize;
+    for wake in [
+        WakeBehavior::ResumeWithPrompt,
+        WakeBehavior::NativeAutoContinue,
+        WakeBehavior::ResumeAwaitingInput,
+    ] {
+        for capture in [None, Some(&summary)] {
+            let required = wake == WakeBehavior::ResumeWithPrompt || capture.is_some();
+            for transport in [PromptTransport::Undeclared, PromptTransport::Argv] {
+                let mut capability = claude.clone();
+                capability.wake = wake;
+                capability.prompt_transport = transport;
+                let case = format!("{wake:?} capture={} {transport:?}", capture.is_some());
+                let decision = decide(&capability, &crash, &observations, capture);
+                log.line(format!("{case}: {decision:?}"));
+                log.check(
+                    decision.resumes(),
+                    format!("{case}: the session is resumed"),
+                );
+                let undeclared = transport == PromptTransport::Undeclared;
+                match &decision.dropped_instruction {
+                    Some(dropped) => {
+                        log.check(
+                            required && undeclared,
+                            format!("{case}: only a required, undeliverable instruction drops"),
+                        );
+                        log.check(
+                            dropped.reason == InstructionDropReason::NoPromptTransport
+                                && dropped.instruction.template().template
+                                    == RecoveryInstructionTemplate::AgentCrash
+                                && dropped.instruction.template().version == 1
+                                && dropped.instruction.cause() == RecoveryCause::AgentCrash
+                                && dropped.instruction.restart_capture() == capture
+                                && dropped.instruction.identity().instruction_id()
+                                    == format!("ah-recovery-instruction:{SESSION}:g{GENERATION}"),
+                            format!("{case}: the drop records the instruction and the reason"),
+                        );
+                        log.check(
+                            decision.instruction().is_none(),
+                            format!("{case}: nothing is sent"),
+                        );
+                        let expected = if wake == WakeBehavior::ResumeAwaitingInput {
+                            ContinuationInput::AwaitAuthorizedInput
+                        } else {
+                            ContinuationInput::None {
+                                reason: NoInstructionReason::NoPromptTransport,
+                            }
+                        };
+                        log.check(
+                            decision.continuation == expected,
+                            format!("{case}: input {:?}", decision.continuation),
+                        );
+                        let json = serde_json::to_string(dropped).expect("the drop serializes");
+                        log.check(
+                            serde_json::from_str::<DroppedRecoveryInstruction>(&json).ok()
+                                == Some(dropped.clone()),
+                            format!("{case}: the drop record reads back"),
+                        );
+                        checks += 5;
+                    }
+                    None => {
+                        log.check(
+                            !(required && undeclared),
+                            format!("{case}: a required instruction is never dropped silently"),
+                        );
+                        log.check(
+                            decision.instruction().is_some() == required,
+                            format!("{case}: a deliverable required instruction is sent"),
+                        );
+                        checks += 2;
+                    }
+                }
+            }
+        }
+    }
+    // A remote continuation (the Claude ACP entry, marked supported as the
+    // decision table does, with no transport) drops and records the same way.
+    let mut remote = entry(AgentSoftware::Claude, Backend::AcpAdapter).clone();
+    remote.disposition = ah_recovery_capability::TestDisposition::Supported {
+        evidence_test: "synthetic: no prompt transport".to_string(),
+    };
+    remote.wake = WakeBehavior::ResumeWithPrompt;
+    remote.prompt_transport = PromptTransport::Undeclared;
+    let idle = SupervisionObservations {
+        remote_state: Some(RemoteStateReport::AwaitingInput {
+            id: REMOTE_ID.to_string(),
+        }),
+        ..observations.clone()
+    };
+    let decision = decide(&remote, &crash, &idle, Some(&summary));
+    log.line(format!("remote: {decision:?}"));
+    log.check(
+        matches!(decision.action, RecoveryAction::ContinueRemote { .. })
+            && decision.instruction().is_none()
+            && decision
+                .dropped_instruction
+                .as_ref()
+                .is_some_and(|dropped| dropped.instruction.restart_capture() == Some(&summary)),
+        "a remote continuation without a transport resumes and records the drop",
+    );
+    checks += 1;
+    log.line(format!("{checks} checks"));
+    log.check(checks >= 24, format!("{checks} checks ran"));
+    log.finish();
+}
+
+/// SS-10 "Delivery while awaiting input" (operator decision 2026-12-05): an
+/// instruction a non-empty capture forces under `ResumeAwaitingInput` is
+/// delivered just before the next authorized input, never at once, so it
+/// never starts a turn by itself; every other instruction keeps its delivery
+/// with the resume. Without a capture, `ResumeAwaitingInput` selects nothing.
+#[test]
+fn test_session_supervision_capture_instruction_waits_for_next_input() {
+    let mut log = Log::new("test_session_supervision_capture_instruction_waits_for_next_input");
+    let crash = real_crash();
+    let summary = capture();
+    let observations = observations();
+    let claude = entry(AgentSoftware::Claude, Backend::NativeCli);
+    for (wake, capture, expected) in [
+        (
+            WakeBehavior::ResumeAwaitingInput,
+            Some(&summary),
+            Some(InstructionDeliveryPoint::BeforeNextAuthorizedInput),
+        ),
+        (WakeBehavior::ResumeAwaitingInput, None, None),
+        (
+            WakeBehavior::ResumeWithPrompt,
+            Some(&summary),
+            Some(InstructionDeliveryPoint::WithResume),
+        ),
+        (
+            WakeBehavior::ResumeWithPrompt,
+            None,
+            Some(InstructionDeliveryPoint::WithResume),
+        ),
+        (
+            WakeBehavior::NativeAutoContinue,
+            Some(&summary),
+            Some(InstructionDeliveryPoint::WithResume),
+        ),
+    ] {
+        let mut capability = claude.clone();
+        capability.wake = wake;
+        let case = format!("{wake:?} capture={}", capture.is_some());
+        let decision = decide(&capability, &crash, &observations, capture);
+        log.line(format!("{case}: {decision:?}"));
+        log.check(decision.resumes(), format!("{case}: resumed"));
+        let delivery = match &decision.continuation {
+            ContinuationInput::SystemInstruction {
+                instruction,
+                delivery,
+                ..
+            } => {
+                log.check(
+                    instruction.restart_capture() == capture,
+                    format!("{case}: the instruction carries the capture"),
+                );
+                Some(*delivery)
+            }
+            ContinuationInput::AwaitAuthorizedInput => None,
+            other => {
+                log.check(false, format!("{case}: unexpected input {other:?}"));
+                None
+            }
+        };
+        log.check(
+            delivery == expected,
+            format!("{case}: delivery {delivery:?}, expected {expected:?}"),
         );
     }
     log.finish();

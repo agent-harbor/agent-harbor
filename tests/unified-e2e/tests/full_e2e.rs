@@ -224,6 +224,7 @@ async fn create_task(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = rest_client
@@ -437,6 +438,7 @@ async fn create_task_with_parent(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = rest_client
@@ -1088,6 +1090,7 @@ async fn create_agent_harbor_task(
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     };
 
     let response = rest_client

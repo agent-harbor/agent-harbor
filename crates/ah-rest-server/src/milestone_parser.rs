@@ -132,11 +132,11 @@ pub fn parse_milestone_file(path: &str, content: &str) -> MilestoneFileProgress 
         if in_verification_section {
             if let Some(ref mut ms) = current_ms {
                 if let Some(status_val) = extract_yaml_value(trimmed, "status") {
-                    match status_val {
-                        "passing" => ms.verif_passing += 1,
-                        "failing" => ms.verif_failing += 1,
-                        "pending" => ms.verif_pending += 1,
-                        _ => {}
+                    match verification_outcome(status_val) {
+                        Some(VerificationOutcome::Passing) => ms.verif_passing += 1,
+                        Some(VerificationOutcome::Failing) => ms.verif_failing += 1,
+                        Some(VerificationOutcome::Pending) => ms.verif_pending += 1,
+                        None => {}
                     }
                 }
             }
@@ -207,6 +207,38 @@ impl MilestoneBuilder {
                 pending: self.verif_pending,
             },
         }
+    }
+}
+
+/// What a Verification entry's `status:` says of its test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    Passing,
+    Failing,
+    Pending,
+}
+
+/// The leading verb of a Verification `status:`, with what follows it (a
+/// date, a host, a commit, "N passed, M failed" counts) and a trailing `,`,
+/// `;` or `:` dropped.
+pub fn verification_status_token(raw: &str) -> &str {
+    raw.split_whitespace().next().unwrap_or("").trim_end_matches([',', ';', ':'])
+}
+
+/// How a Verification `status:` counts, by its leading token
+/// ([`verification_status_token`]): `passing`, `passed` and the aliases
+/// `completed` and `done` are passing; `failing` and `failed` are failing;
+/// `pending` is pending; anything else counts in none of them
+/// (`ah-lib/specs/Milestones-Files.md`). The one rule a served plan's counts
+/// and the CLI's milestone status gate share
+/// (`ah_cli::lint::status_gate::verification_is_passing`), so the two never
+/// differ.
+pub fn verification_outcome(raw: &str) -> Option<VerificationOutcome> {
+    match verification_status_token(raw) {
+        "passing" | "passed" | "completed" | "done" => Some(VerificationOutcome::Passing),
+        "failing" | "failed" => Some(VerificationOutcome::Failing),
+        "pending" => Some(VerificationOutcome::Pending),
+        _ => None,
     }
 }
 
@@ -506,6 +538,68 @@ mod tests {
         let m0 = &result.milestones[0];
         assert_eq!(m0.deliverables.done, 2);
         assert_eq!(m0.deliverables.total, 5);
+    }
+
+    /// Issue `issues/2026-11-28-the-servers-plan-parser-drops-annotated-verification-statuses-so-served-plans-undercount-passing-tests.org`:
+    /// a Verification entry's status counts by its leading token, as the
+    /// CLI's milestone status gate reads it, so an annotation (a date, a
+    /// host, a commit, counts) and the aliases `passed`, `completed`,
+    /// `done` and `failed` count. Control: an unknown verb counts in none of
+    /// the three, and a plain `pending` still counts as pending.
+    ///
+    /// @tag ah-rest-server milestones
+    /// @spec ah-lib/specs/Milestones-Files.md
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_annotated_and_aliased_verification_statuses_count() {
+        let content = r#"#+TITLE: Status Test
+
+* Milestones
+
+** M0: Annotated
+   :PROPERTIES:
+   :status: active
+   :END:
+
+*** Verification
+    - test: a
+      status: passing 2026-11-28 (high-mem-server, targeted nextest)
+    - test: b
+      status: passing 2026-11-04 at 9b81d02
+    - test: c
+      status: passed
+    - test: d
+      status: completed
+    - test: e
+      status: done, 3 passed
+    - test: f
+      status: failing 2026-11-28 (1 failed)
+    - test: g
+      status: failed
+    - test: h
+      status: pending
+    - test: i
+      status: pending until FES-M3
+    - test: j
+      status: unknown-verb
+"#;
+        let result = parse_milestone_file("test.milestones.org", content);
+        let counts = &result.milestones[0].verifications;
+        assert_eq!(
+            (counts.passing, counts.failing, counts.pending),
+            (5, 2, 2),
+            "passing, failing, pending"
+        );
+        for (raw, expected) in [
+            ("passing 2026-11-28 (x)", Some(VerificationOutcome::Passing)),
+            ("done, 3 passed", Some(VerificationOutcome::Passing)),
+            ("failed;", Some(VerificationOutcome::Failing)),
+            ("pending", Some(VerificationOutcome::Pending)),
+            ("delivered", None),
+            ("", None),
+        ] {
+            assert_eq!(verification_outcome(raw), expected, "{raw:?}");
+        }
     }
 
     #[test]

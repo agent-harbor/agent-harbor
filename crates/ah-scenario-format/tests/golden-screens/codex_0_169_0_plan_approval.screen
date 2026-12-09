@@ -1,0 +1,23 @@
+    + Show details
+
+• Proposed Plan
+
+
+  1. Add subtract(a, b) to calc.py, returning a - b and matching add’s style.
+
+  2. Verify positive, negative, equal, and reversed operands; confirm add still
+     works.
+
+
+  Worked for 11s • 10:50
+
+
+  Implement this plan?
+
+
+› 1. Yes, implement this plan          Switch to Default and start coding
+  2. Yes, clear context and implement  Start a fresh thread (current context: 1%
+                                       used)
+  3. No, stay in Plan mode             Continue planning with the model
+
+  enter select · esc back

@@ -358,6 +358,16 @@ setup = 'build-workspace-bin-ah'
 filter = 'package(=acp-client-runs-scenario) & binary(=screen_parity_matrix)'
 setup = 'build-workspace-bin-llm-api-proxy'
 
+# `ah-llm-oneshot`'s calls run the real `ah` and the installed agent against
+# `llm-api-proxy`'s scenario mock (specs/One-Shot-LLM-Calls.md § The library).
+[[profile.default.scripts]]
+filter = 'package(=ah-llm-oneshot) & binary(=harness_against_mock)'
+setup = 'build-workspace-bin-ah'
+
+[[profile.default.scripts]]
+filter = 'package(=ah-llm-oneshot) & binary(=harness_against_mock)'
+setup = 'build-workspace-bin-llm-api-proxy'
+
 [[profile.default.scripts]]
 # The same tests' takeover cells run the command relay from the target
 # directory (`ah_agents::find_relay_binary`), which `-p ah-cli` does not
@@ -733,6 +743,15 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=sds3_keying_end_to_end)'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
+# The isolated-server end-to-end test (REST-Service API.md § Answer a held
+# question) starts a real `ah server` and waits up to 60 s for it to serve,
+# up to 120 s for the scripted agent's held permission gate, and up to 120 s
+# for the turn to end once the gate is answered. Its own deadlines add up to
+# more than the default budget, so it gets a budget that covers them.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=isolated_server_drives_scripted_agent)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
 # idle for 5 minutes by design (the plan's verification counts the hub
 # requests over that window), after starting a hub and a workstation daemon:
@@ -795,6 +814,14 @@ slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
 [[profile.default.overrides]]
 filter = 'package(=ah-cli) & binary(=nsp10_plain_ami_fallback)'
 slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
+
+# AWP2's dead-man (`crates/ah-cloud-vm/tests/aws_awp2_dead_man.rs`,
+# `just test-awp2-dead-man`) boots two plain base VMs and waits for each to
+# power itself off at its deadline, about eight minutes. 600s x 2 bounds a
+# hang at twenty minutes.
+[[profile.default.overrides]]
+filter = 'package(=ah-cloud-vm) & binary(=aws_awp2_dead_man)'
+slow-timeout = { period = "600s", terminate-after = 2, grace-period = "30s" }
 
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
@@ -1791,6 +1818,17 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# FM25's Manager e2e runs a real hub and two daemons, and launches the
+# sessions of one of them with `ah claude --detach` on real pseudo-terminals,
+# so it shares the PTY pool. Each test waits up to 180 s for the session's
+# question to reach the hub, for the other daemon's Manager to answer it, and
+# for the answer to leave the hub's inbox, and the negative control then
+# watches three more of the scheduler's 15 s inbox reads.
+filter = 'package(ah-cli) & binary(fm25_fleet_manager_e2e)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The modified-migration launch reproductions run `ah` on a pseudo-terminal of
 # their own (`run_in_pty`, `openpty`), so they share the PTY pool.
 filter = 'package(ah-cli) & binary(modified_migration_launch)'
@@ -1823,10 +1861,25 @@ filter = 'package(ah-agent-activity) & binary(probe_tmux)'
 test-group = 'host-interactive-e2e'
 
 [[profile.default.overrides]]
+# FM20's fleet-mode seed e2e runs the real Claude Code four times through the
+# real fleet proxy (a seeded start, a fork, a failing seed and its refused
+# resume); one launch takes about 40 s on a loaded host.
+filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e) & test(=e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.default.overrides]]
 # Opens a `native_pty_system` pair AND launches `ah agent record
 # --passthrough` on it.
 filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e)'
 test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The T0 withdrawal reproductions follow a transcript, then wait out the
+# watcher's 5 s successor-proof grace before it fails closed: about 20 s of
+# deliberate waiting on top of the recorder's start, which the default 60 s
+# leaves too little room for on a loaded host.
+filter = 'package(ah-cli) & binary(runner_prepare_upgrade_lu_m6) & test(/ni_t0_/)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # LU-M6's prepare-upgrade reproductions launch `--passthrough` and open their
@@ -2307,6 +2360,15 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 40, grace-period = "20s" }
 
 [[profile.single.overrides]]
+# SAC-M8's real-agent matrix (`just test-agent-config-e2e`): each installed,
+# logged-in agent runs one turn through `ah <agent>` (bounded at 240s by the
+# harness) and the first matrix test runs them one after another; the second
+# reuses those runs. Twelve agents at the harness bound is 48 minutes, so the
+# ten-minute default of this profile would cut a full matrix short.
+filter = 'package(ah-cli) & binary(=agent_config_sac_m8)'
+slow-timeout = { period = "120s", terminate-after = 30, grace-period = "30s" }
+
+[[profile.single.overrides]]
 filter = 'package(agentharborfs) & test(/case_1_interpose/)'
 test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
@@ -2474,8 +2536,9 @@ package(ah-mux) & (
 | package(ah-recorder) & test(/^pty::tests::/)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test) | binary(tmux_oracle_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
+| package(ah-cli) & binary(split_routine_zellij)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor|workspace_tools_screen)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -2485,7 +2548,7 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
-  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e|workspace_tools_e2e)$/)
   | binary(credentials_secret_prompts)
   | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
@@ -3009,8 +3072,9 @@ package(ah-mux) & (
 | package(ah-recorder) & test(/^pty::tests::/)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test) | binary(tmux_oracle_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
+| package(ah-cli) & binary(split_routine_zellij)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor|workspace_tools_screen)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -3020,7 +3084,7 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
-  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e|workspace_tools_e2e)$/)
   | binary(credentials_secret_prompts)
   | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
@@ -3123,7 +3187,7 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "15s" }
 # runs (~5s measured), and the reviewer cell is a complete `ah review changes`
 # fan-out — private recording daemon, a copied `ah` executable, workspace
 # preparation, one reviewer launch and the report gate (~17s measured on an idle
-# host). Both then start a real `ah agent monitor` and wait for it to drain.
+# host). Both then start a real `ah agent notifications` and wait for it to drain.
 #
 # The 30s default would terminate the reviewer cell on any contended host while
 # it was still making progress, and the point of the cell is that the whole

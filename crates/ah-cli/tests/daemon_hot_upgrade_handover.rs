@@ -2085,3 +2085,218 @@ fn in_place_image_publishes_its_pid_file_without_waiting_for_ledger_reconciliati
     let _ = std::fs::remove_dir_all(&env.root);
     Ok(())
 }
+
+/// The hand-over record's phase, read as JSON from `<pid file>.handover`.
+#[cfg(not(target_os = "macos"))]
+fn handover_phase(env: &Env) -> Option<String> {
+    let raw = std::fs::read(env.pid_file.with_extension("pid.handover")).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    record.get("phase")?.as_str().map(str::to_string)
+}
+
+/// The per-user startup service never becomes a second candidate daemon in
+/// the middle of a hand-over (`specs/Auto-Daemonization.md` § Toggling
+/// afterwards, "A hand-over in progress"; amended 2026-12-08). A NixOS switch
+/// starts the service while its activation hands the running daemon over; on
+/// gpu-server-002 (2026-12-07) the service waited on the instance lock and
+/// took it the moment the failing successor let go.
+///
+/// Here the successor commits and then fails its start 4 s later
+/// (`AH_DAEMON_UPGRADE_FAULT=exit-after-commit`). The startup service
+/// (`ah server start --at-startup`, run at startup on) is started while the
+/// record names that live successor. It must exit with status 0 at once and
+/// say why, and start nothing: no daemon serves after the failed hand-over
+/// until something starts one.
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn the_startup_service_exits_rather_than_become_a_second_daemon_during_a_hand_over() -> Result<()> {
+    let mut s = start_scenario(
+        "the_startup_service_exits_rather_than_become_a_second_daemon_during_a_hand_over",
+        &[],
+    )?;
+    let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
+    std::fs::write(
+        s.env.root.join("ah-home").join("config.toml"),
+        "[daemon]\nautostart = true\n",
+    )?;
+
+    // The activation, in the background: its successor commits, then fails.
+    let mut activation = s.env.command();
+    activation
+        .args([
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "managed",
+            "--version-id",
+            version_np1.as_str(),
+            "--runtime-channel",
+            "test",
+            "--installed-version-dir",
+        ])
+        .arg(&root_np1)
+        .arg("--activation-store")
+        .arg(&s.env.activation_store)
+        .arg("--pid-file")
+        .arg(&s.env.pid_file)
+        .arg("--control-sock")
+        .arg(&s.env.control_sock)
+        .env("AH_DAEMON_UPGRADE_FAULT", "exit-after-commit")
+        .env("AH_DAEMON_TEST_EXIT_AFTER_COMMIT_MS", "4000")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let activation = std::thread::spawn(move || activation.reliable_output());
+
+    // Wait until the successor has committed.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if matches!(
+            handover_phase(&s.env).as_deref(),
+            Some("committed" | "draining" | "starting")
+        ) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!("the successor never committed; {}", s.env.hint());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.env.log(format!("committed: phase {:?}", handover_phase(&s.env)));
+
+    // The startup service, as the unit runs it, while the hand-over is under
+    // way. Its own environment: no fault.
+    let started = Instant::now();
+    let mut service = s.env.command();
+    service
+        .args(["server", "start", "--no-access-point-loop", "--at-startup"])
+        .stdout(std::fs::File::create(
+            s.env.root.join("startup-service.stdout.log"),
+        )?)
+        .stderr(std::fs::File::create(
+            s.env.root.join("startup-service.stderr.log"),
+        )?);
+    let mut service = Daemon {
+        child: service.spawn().context("spawn the startup service")?,
+        label: "startup-service".to_string(),
+    };
+    let service_pid = service.pid();
+    let exited = service.wait_exit(Duration::from_secs(15));
+    let took = started.elapsed();
+    let said =
+        std::fs::read_to_string(s.env.root.join("startup-service.stderr.log")).unwrap_or_default();
+    s.env.log(format!(
+        "startup service pid {service_pid}: exit {exited:?} after {took:?}; stderr: {}",
+        tail(&said, 2000)
+    ));
+
+    let output = activation.join().expect("join the activation")?;
+    s.env.log(format!(
+        "activation: {:?}; stderr: {}",
+        output.status,
+        tail(&String::from_utf8_lossy(&output.stderr), 2000)
+    ));
+
+    assert!(
+        exited.is_some_and(|status| status.success()),
+        "the startup service must exit with status 0 during a hand-over, not wait to become a \
+         daemon (exit {exited:?} after {took:?}); {}",
+        s.env.hint()
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "the startup service must not wait on the hand-over's lock (took {took:?}); {}",
+        s.env.hint()
+    );
+    assert!(
+        said.contains("hand-over"),
+        "the startup service must say that a hand-over is in progress: {said}; {}",
+        s.env.hint()
+    );
+    assert!(
+        !output.status.success(),
+        "the hand-over was made to fail after commit; {}",
+        s.env.hint()
+    );
+    assert_eq!(
+        handover_phase(&s.env).as_deref(),
+        Some("failed-after-commit"),
+        "{}",
+        s.env.hint()
+    );
+    let serving = read_pid_file_opt(&s.env.pid_file)?;
+    assert!(
+        serving.as_ref().is_none_or(|pf| pf.pid != service_pid),
+        "the startup service must not have become the daemon (PID file {serving:?}); {}",
+        s.env.hint()
+    );
+    Ok(())
+}
+
+/// The other order of the same race (seen in the NixOS VM test of the failed
+/// hand-over): the switch starts the startup service a moment before its
+/// activation hands the daemon over, so the service finds the serving
+/// daemon's instance lock held and no hand-over record yet. It must not wait
+/// on that lock: waiting, it took the lock from the predecessor draining for
+/// the hand-over, ahead of the successor, and the activation failed with the
+/// PID file "taken over by unexpected pid". It exits with status 0 at once
+/// (`specs/Auto-Daemonization.md` § Toggling afterwards, "A hand-over in
+/// progress"), and the hand-over proceeds without it.
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn the_startup_service_does_not_wait_on_a_serving_daemons_lock_while_a_hand_over_begins()
+-> Result<()> {
+    let mut s = start_scenario(
+        "the_startup_service_does_not_wait_on_a_serving_daemons_lock_while_a_hand_over_begins",
+        &[],
+    )?;
+    let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
+    std::fs::write(
+        s.env.root.join("ah-home").join("config.toml"),
+        "[daemon]\nautostart = true\n",
+    )?;
+
+    // The startup service first, beside the serving daemon N.
+    let started = Instant::now();
+    let mut service = s.env.command();
+    service
+        .args(["server", "start", "--no-access-point-loop", "--at-startup"])
+        .stdout(std::fs::File::create(
+            s.env.root.join("startup-service.stdout.log"),
+        )?)
+        .stderr(std::fs::File::create(
+            s.env.root.join("startup-service.stderr.log"),
+        )?);
+    let mut service = Daemon {
+        child: service.spawn().context("spawn the startup service")?,
+        label: "startup-service".to_string(),
+    };
+    let service_pid = service.pid();
+
+    // The activation right behind it; its successor serves.
+    let (output, _) = run_activation(&mut s.env, &root_np1, &version_np1, &[], "activation")?;
+    let exited = service.wait_exit(Duration::from_secs(15));
+    let took = started.elapsed();
+    let said =
+        std::fs::read_to_string(s.env.root.join("startup-service.stderr.log")).unwrap_or_default();
+    s.env.log(format!(
+        "startup service pid {service_pid}: exit {exited:?} after {took:?}; stderr: {}",
+        tail(&said, 2000)
+    ));
+
+    let successor = assert_handover_succeeded(&mut s, &output)?;
+    assert_ne!(
+        successor.pid,
+        service_pid,
+        "the startup service must not become the daemon; {}",
+        s.env.hint()
+    );
+    assert!(
+        exited.is_some_and(|status| status.success()),
+        "the startup service beside a serving daemon must exit with status 0 (exit {exited:?}); \
+         {}",
+        s.env.hint()
+    );
+    Ok(())
+}

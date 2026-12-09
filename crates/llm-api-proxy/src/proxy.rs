@@ -2477,7 +2477,7 @@ pub struct LlmApiProxy {
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
     /// Agent Notification Channel M9: each prepared session's first-response
-    /// `ah agent monitor` bootstrap, keyed by the session's API key. Kept
+    /// `ah agent notifications` bootstrap, keyed by the session's API key. Kept
     /// apart from [`SessionConfig`], which identical routing configurations
     /// share: the bootstrap's at-most-once latch belongs to one session.
     monitor_bootstraps:
@@ -2831,7 +2831,7 @@ impl LlmApiProxy {
         Ok(())
     }
 
-    /// Bootstrap `ah agent monitor` on the first qualifying request of the
+    /// Bootstrap `ah agent notifications` on the first qualifying request of the
     /// session whose API key is `api_key` (Agent Notification Channel M9,
     /// [`crate::monitor_bootstrap`]). The spec's ledger must be writable by
     /// this proxy; a bootstrap that cannot be audited is refused. The spec
@@ -3668,7 +3668,9 @@ impl LlmApiProxy {
             let mut player = player.write().await;
             let response = player.play_request(request).await?;
             let hold = player.request_post_response_hold_handle(request, &response);
-            let delay = player.response_delay_for_request(request);
+            // A role's `responseDelayMs` and the served response's own `hold`
+            // (Scenario-Format.md): the longer of the two applies.
+            let delay = player.response_delay_for_request(request).max(player.take_response_hold());
             (response, hold, delay)
         };
         if let Some(hold) = terminal_hold {
@@ -4019,7 +4021,11 @@ impl LlmApiProxy {
                                     retry_after_secs,
                                     "Overload after output; rewrote response.failed with a retry delay so the agent re-sends"
                                 );
-                                timing.add_rate_limit_absorb_attempt(0);
+                                // A Responses overload `response.failed`.
+                                timing.add_rate_limit_absorb_attempt(
+                                    0,
+                                    ah_rest_api_contract::ProxyHoldReason::Overload,
+                                );
                             }
                         }
                         response.sse_data = Some(sse);
@@ -4036,7 +4042,11 @@ impl LlmApiProxy {
                 "Provider overloaded (server_is_overloaded); holding the request and retrying"
             );
             timing.add_rate_limit_wait(wait);
-            timing.add_rate_limit_absorb_attempt(wait.as_millis() as u64);
+            // `server_is_overloaded`, as a `503` or a `response.failed`.
+            timing.add_rate_limit_absorb_attempt(
+                wait.as_millis() as u64,
+                ah_rest_api_contract::ProxyHoldReason::Overload,
+            );
             tokio::time::sleep(wait).await;
         }
     }
@@ -4349,7 +4359,12 @@ impl LlmApiProxy {
                 // Objective prevented-halt evidence: one absorbed-throttle
                 // attempt for this request. All attempts fold into one episode
                 // (Session-Analytics M1, dedup key = upstream_request_id).
-                timing.add_rate_limit_absorb_attempt(wait.as_millis() as u64);
+                // Whether the held answer was a rate limit or an overload is
+                // read from it (Session-Analytics M7 D2).
+                timing.add_rate_limit_absorb_attempt(
+                    wait.as_millis() as u64,
+                    crate::overload::hold_reason(status, &message),
+                );
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -5586,12 +5601,18 @@ pub struct CredentialRotation {
 }
 
 /// The absorbed 429/529 capacity-throttle episode for one request (objective).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitAbsorbed {
     /// Number of throttle attempts absorbed for this request.
     pub attempts: u32,
     /// Cumulative wall-clock the proxy held the request open, ms.
     pub cumulative_wait_ms: u64,
+    /// What the held answer that opened the episode was: a rate limit or an
+    /// overload ([`crate::overload::hold_reason`]). The prevented-halts
+    /// metric counts the episode as `proxy.rate_limit` or `proxy.overload`
+    /// by it (Session-Analytics M7 D2). The first held answer decides: it is
+    /// the one that made the proxy hold the request.
+    pub reason: ah_rest_api_contract::ProxyHoldReason,
 }
 
 impl RequestWaitTiming {
@@ -5621,14 +5642,20 @@ impl RequestWaitTiming {
         self.prevented_halts.rotations.push(rotation);
     }
 
-    /// Record one absorbed throttle attempt for this request. The first call
-    /// opens the episode; subsequent calls accumulate into the same episode so
-    /// all retries of one request fold into a single prevented-halt count.
-    pub fn add_rate_limit_absorb_attempt(&mut self, wait_ms: u64) {
-        let episode = self
-            .prevented_halts
-            .rate_limit_absorbed
-            .get_or_insert_with(RateLimitAbsorbed::default);
+    /// Record one absorbed throttle attempt for this request, whose held
+    /// answer was `reason`. The first call opens the episode (and its reason
+    /// is the episode's); subsequent calls accumulate into the same episode
+    /// so all retries of one request fold into a single prevented-halt count.
+    pub fn add_rate_limit_absorb_attempt(
+        &mut self,
+        wait_ms: u64,
+        reason: ah_rest_api_contract::ProxyHoldReason,
+    ) {
+        let episode = self.prevented_halts.rate_limit_absorbed.get_or_insert(RateLimitAbsorbed {
+            attempts: 0,
+            cumulative_wait_ms: 0,
+            reason,
+        });
         episode.attempts = episode.attempts.saturating_add(1);
         episode.cumulative_wait_ms = episode.cumulative_wait_ms.saturating_add(wait_ms);
     }
@@ -5662,11 +5689,14 @@ impl PreventedHaltEvidence {
             );
         }
         if let Some(absorbed) = &self.rate_limit_absorbed {
-            events.push(
-                ah_rest_api_contract::SessionEvent::proxy_rate_limit_absorbed(
+            // The hold, then the reason that refines it (Session-Analytics
+            // M7 D2).
+            events.extend(
+                ah_rest_api_contract::SessionEvent::proxy_rate_limit_absorbed_pair(
                     upstream_request_id,
                     absorbed.attempts,
                     absorbed.cumulative_wait_ms,
+                    absorbed.reason,
                     timestamp,
                 ),
             );
@@ -6510,6 +6540,34 @@ mod tests {
         );
     }
 
+    /// Session-Analytics M7 D2: what a held answer was. Capacity answers
+    /// (`529`, `503`, a body naming an overload, `server_is_overloaded`) are
+    /// overloads; a `429` naming none is a rate limit.
+    #[test]
+    fn hold_reason_tells_an_overload_from_a_rate_limit() {
+        use crate::overload::hold_reason;
+        use ah_rest_api_contract::ProxyHoldReason::{Overload, RateLimit};
+        assert_eq!(hold_reason(529, ""), Overload);
+        assert_eq!(hold_reason(503, "Service unavailable"), Overload);
+        assert_eq!(
+            hold_reason(503, r#"{"error":{"code":"server_is_overloaded"}}"#),
+            Overload
+        );
+        assert_eq!(
+            hold_reason(429, r#"{"error":{"type":"overloaded_error"}}"#),
+            Overload
+        );
+        assert_eq!(
+            hold_reason(429, "API Error: Server is temporarily limiting requests"),
+            Overload
+        );
+        assert_eq!(hold_reason(429, "Too many requests"), RateLimit);
+        assert_eq!(
+            hold_reason(429, r#"{"error":{"type":"rate_limit_error"}}"#),
+            RateLimit
+        );
+    }
+
     /// 429 with `Retry-After` is a fleet capacity throttle (per-account
     /// quotas typically respond with a JSON body that we detect separately).
     #[test]
@@ -7304,6 +7362,22 @@ mod tests {
     async fn spawn_overload_provider(
         retry_after_secs: u64,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        spawn_throttle_provider(
+            retry_after_secs,
+            serde_json::json!({
+                "error": {
+                    "message": "Server is temporarily limiting requests"
+                }
+            }),
+        )
+        .await
+    }
+
+    /// [`spawn_overload_provider`] whose `429` carries `body`.
+    async fn spawn_throttle_provider(
+        retry_after_secs: u64,
+        body: serde_json::Value,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::http::{HeaderMap, HeaderValue, StatusCode};
         use axum::response::IntoResponse;
         use axum::{Json, Router, routing::post};
@@ -7317,6 +7391,7 @@ mod tests {
             post(move |headers: HeaderMap| {
                 let handler_seen = handler_seen.clone();
                 let handler_call_count = handler_call_count.clone();
+                let body = body.clone();
                 async move {
                     let authorization = headers
                         .get("authorization")
@@ -7331,15 +7406,7 @@ mod tests {
                             "Retry-After",
                             HeaderValue::from_str(&retry_after_secs.to_string()).unwrap(),
                         );
-                        (
-                            StatusCode::TOO_MANY_REQUESTS,
-                            response_headers,
-                            Json(serde_json::json!({
-                                "error": {
-                                    "message": "Server is temporarily limiting requests"
-                                }
-                            })),
-                        )
+                        (StatusCode::TOO_MANY_REQUESTS, response_headers, Json(body))
                             .into_response()
                     } else {
                         (StatusCode::OK, Json(openai_success_payload())).into_response()
@@ -7556,6 +7623,71 @@ mod tests {
             let absorbed = response.rate_limit_absorbed.expect("absorbed episode");
             assert_eq!(absorbed.attempts, 2, "auto_switch={auto_switch}");
         }
+    }
+
+    /// Session-Analytics M7 D2: the absorbed episode records what the held
+    /// answer was, which the prevented-halts metric counts as
+    /// `proxy.overload` or `proxy.rate_limit`. A `529` (the credential
+    /// loop's capacity hold), a `503 server_is_overloaded` (the Responses
+    /// absorption, with and without credential switching) and a `429` whose
+    /// body names Anthropic's capacity throttle are overloads; a `429` that
+    /// names no overload is a rate limit.
+    #[tokio::test]
+    async fn absorbed_hold_records_whether_it_was_a_rate_limit_or_an_overload() {
+        use ah_rest_api_contract::ProxyHoldReason;
+        let ok = responses_sse(&[sse_created(), sse_delta(), sse_completed()]);
+        let capacity = r#"{"error":{"type":"overloaded_error","message":"capacity"}}"#;
+
+        let (base_url, _) = spawn_responses_provider(vec![
+            (529, "application/json", capacity.to_string()),
+            (200, "text/event-stream", ok.clone()),
+        ])
+        .await;
+        let (proxy, key) = proxy_for_responses(base_url, true, fast_overload_policy()).await;
+        let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| (episode.attempts, episode.reason)),
+            Some((1, ProxyHoldReason::Overload)),
+            "a 529 capacity hold"
+        );
+
+        for auto_switch in [false, true] {
+            let (base_url, _) = spawn_responses_provider(vec![
+                (503, "application/json", OVERLOAD_503_BODY.to_string()),
+                (200, "text/event-stream", ok.clone()),
+            ])
+            .await;
+            let (proxy, key) =
+                proxy_for_responses(base_url, auto_switch, fast_overload_policy()).await;
+            let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+            assert_eq!(
+                response.rate_limit_absorbed.map(|episode| episode.reason),
+                Some(ProxyHoldReason::Overload),
+                "a 503 server_is_overloaded, auto_switch={auto_switch}"
+            );
+        }
+
+        let (base_url, _) = spawn_throttle_provider(
+            1,
+            serde_json::json!({"error": {"type": "rate_limit_error", "message": "Too many requests"}}),
+        )
+        .await;
+        let (proxy, key) = proxy_with_switching_session(base_url).await;
+        let response = proxy.proxy_request(switch_test_request(&key)).await.unwrap();
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| (episode.attempts, episode.reason)),
+            Some((1, ProxyHoldReason::RateLimit)),
+            "a 429 that names no overload"
+        );
+
+        let (base_url, _) = spawn_overload_provider(1).await;
+        let (proxy, key) = proxy_with_switching_session(base_url).await;
+        let response = proxy.proxy_request(switch_test_request(&key)).await.unwrap();
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| episode.reason),
+            Some(ProxyHoldReason::Overload),
+            "a 429 naming Anthropic's capacity throttle"
+        );
     }
 
     /// The hold-back on the buffered path: an overload `response.failed`
@@ -8187,9 +8319,11 @@ mod tests {
         use ah_rest_api_contract::SessionEvent;
 
         let mut timing = RequestWaitTiming::default();
-        // Two absorbed throttle attempts of ONE request → one episode.
-        timing.add_rate_limit_absorb_attempt(1000);
-        timing.add_rate_limit_absorb_attempt(2000);
+        // Two absorbed throttle attempts of ONE request → one episode, whose
+        // reason is the first held answer's.
+        timing.add_rate_limit_absorb_attempt(1000, ah_rest_api_contract::ProxyHoldReason::Overload);
+        timing
+            .add_rate_limit_absorb_attempt(2000, ah_rest_api_contract::ProxyHoldReason::RateLimit);
         // One successful transparent rotation.
         timing.add_rotation(CredentialRotation {
             provider: "anthropic".to_string(),
@@ -8204,9 +8338,31 @@ mod tests {
             .expect("an absorbed-throttle episode was opened");
         assert_eq!(absorbed.attempts, 2);
         assert_eq!(absorbed.cumulative_wait_ms, 3000);
+        assert_eq!(
+            absorbed.reason,
+            ah_rest_api_contract::ProxyHoldReason::Overload
+        );
 
         let events = timing.prevented_halts.to_session_events("req-42", 500);
-        assert_eq!(events.len(), 2, "one rotation event + one rate-limit event");
+        assert_eq!(
+            events.len(),
+            3,
+            "one rotation event + one rate-limit event + its reason"
+        );
+        // The reason follows the hold it refines (Session-Analytics M7 D2).
+        match &events[1..] {
+            [
+                SessionEvent::ProxyRateLimitAbsorbed(_),
+                SessionEvent::ProxyRateLimitAbsorbedReason(reason),
+            ] => {
+                assert_eq!(reason.upstream_request_id, b"req-42");
+                assert_eq!(
+                    reason.reason,
+                    ah_rest_api_contract::ProxyHoldReason::Overload
+                );
+            }
+            other => panic!("expected the hold, then its reason: {other:?}"),
+        }
 
         let rotated = events
             .iter()

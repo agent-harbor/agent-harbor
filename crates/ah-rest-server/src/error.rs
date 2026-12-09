@@ -201,6 +201,18 @@ pub enum ServerError {
     #[error("usage item {index} is invalid: {reason}")]
     UsageItemInvalid { index: usize, reason: String },
 
+    /// A usage post the hub could not commit in time, or did not try because
+    /// its writers were saturated (`POST /api/v1/llm-proxy/usage`, "Stored
+    /// records"; LLM-Request-Capture.md LRC-AREQ7): `503`, or `429` when
+    /// `saturated`, with `Retry-After`. Both are transient to the proxy, which
+    /// keeps the items and posts them again; a busy hub never answers a final
+    /// `4xx`, which would make the proxy drop the batch.
+    #[error("the hub could not store the usage records now; retry after {retry_after_secs}s")]
+    UsageStoreBusy {
+        saturated: bool,
+        retry_after_secs: u64,
+    },
+
     #[error("Rate limited")]
     RateLimited,
 
@@ -767,6 +779,22 @@ impl ServerError {
                 detail: message.clone(),
                 errors: Default::default(),
             },
+            ServerError::UsageStoreBusy { saturated, .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/usage-store-busy".to_string(),
+                title: if *saturated {
+                    "Too Many Requests"
+                } else {
+                    "Service Unavailable"
+                }
+                .to_string(),
+                status: Some(if *saturated {
+                    StatusCode::TOO_MANY_REQUESTS.as_u16()
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16()
+                }),
+                detail: self.to_string(),
+                errors: Default::default(),
+            },
             ServerError::InspectionInProgress { .. } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/inspection-in-progress".to_string(),
                 title: "Inspection In Progress".to_string(),
@@ -1053,6 +1081,31 @@ impl IntoResponse for ServerError {
                 fields.insert("itemIndex".to_string(), (*index).into());
             }
             return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+        if let ServerError::UsageStoreBusy {
+            saturated,
+            retry_after_secs,
+        } = &self
+        {
+            let mut body =
+                serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(fields) = body.as_object_mut() {
+                fields.insert("retryAfterSeconds".to_string(), (*retry_after_secs).into());
+            }
+            let status = if *saturated {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return (
+                status,
+                [(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(*retry_after_secs),
+                )],
+                Json(body),
+            )
+                .into_response();
         }
         if let ServerError::InspectionInProgress { retry_after_secs } = &self {
             let mut body =

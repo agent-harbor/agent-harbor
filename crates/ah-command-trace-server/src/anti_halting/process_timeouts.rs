@@ -11,13 +11,13 @@
 //! the diagnosis). This table decides what happens once it has:
 //!
 //! * **the delivery mode** of each conclusion — `monitor` (a class-1 event on
-//!   the session's queue, streamed by `ah agent monitor`) or `auto_background`
+//!   the session's queue, streamed by `ah agent notifications`) or `auto_background`
 //!   (the hung foreground command is taken over and the `[AH-ANTI-HALT]` block
 //!   returned in its own tool result). [`ProcessTimeouts::resolve`] picks one
 //!   per command from the configured [`ProcessTimeoutMode`], whether the
 //!   command blocks a foreground tool call ([`CommandLaunch`]) and what the
 //!   recorded agent's version-pinned capability record says about reading
-//!   `ah agent monitor` output during one ([`ForegroundDeliveryCapability`]);
+//!   `ah agent notifications` output during one ([`ForegroundDeliveryCapability`]);
 //! * **the reminder schedule** — while a concluded command stays alive, a
 //!   reminder follows the previous notification of it after
 //!   `Δt_k = min(initial_timeout × backoff_multiplier^k, max_notification_interval)`
@@ -73,7 +73,7 @@ pub enum ProcessTimeoutMode {
     #[default]
     Auto,
     /// Publish class-1 process-timeout events to the session's queue
-    /// (`ah agent monitor`).
+    /// (`ah agent notifications`).
     Monitor,
     /// Take the hung foreground command over and return `[AH-ANTI-HALT]` in
     /// its tool result.
@@ -435,7 +435,7 @@ impl ReminderSchedule {
 ///
 /// A foreground tool call waits for the command; a command the agent launched
 /// in the background — or moved there — does not hold the agent's turn, so
-/// the agent can read `ah agent monitor` output whatever its harness. The
+/// the agent can read `ah agent notifications` output whatever its harness. The
 /// spec: processes "launched asynchronously or in the background (so no
 /// foreground tool call is blocked waiting on stdout EOF)" use `monitor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,7 +452,7 @@ pub enum CommandLaunch {
 }
 
 /// What the recorded agent's version-pinned capability record says about a
-/// foreground command: can the agent receive and act on `ah agent monitor`
+/// foreground command: can the agent receive and act on `ah agent notifications`
 /// output while one is in flight?
 ///
 /// The live monitor's owner derives it from the agent's
@@ -462,7 +462,7 @@ pub enum CommandLaunch {
 /// no verified stream tool is treated the same way" as Claude Code).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForegroundDeliveryCapability {
-    /// The agent receives and can act on `ah agent monitor` output while a
+    /// The agent receives and can act on `ah agent notifications` output while a
     /// foreground command runs.
     pub acts_during_foreground_command: bool,
     /// Why, for the log: the record's row and the reported version, or why
@@ -508,7 +508,7 @@ impl ProcessTimeouts {
     /// 3. `mode = "auto_background"` takes the foreground command over
     ///    (in-band);
     /// 4. `mode = "auto"` delivers on the queue when the agent acts on
-    ///    `ah agent monitor` output during a foreground command, and in-band
+    ///    `ah agent notifications` output during a foreground command, and in-band
     ///    when it cannot (Claude Code; every agent with no verified stream
     ///    tool, or an unverified version).
     #[must_use]
@@ -542,7 +542,7 @@ impl ProcessTimeouts {
                 if agent.acts_during_foreground_command =>
             {
                 monitor(format!(
-                    "mode = \"auto\": the agent acts on `ah agent monitor` output during a \
+                    "mode = \"auto\": the agent acts on `ah agent notifications` output during a \
                      foreground command ({})",
                     agent.basis
                 ))

@@ -433,10 +433,9 @@ fn aws_provisioner_static_key_rotates_by_age_at_mint_time() {
         let orch = AwsEc2Orchestrator::from_session_credentials(
             world.env(),
             AwsEc2Config {
-                endpoint_override: Some(ec2.url().to_string()),
                 credential: World::config(None),
                 session: Some(AwsSessionContext::new("run-awp1-0001", "sess-awp1-0001").unwrap()),
-                ..AwsEc2Config::default()
+                ..ec2.config()
             },
             Some(world.store.clone() as Arc<dyn ProvisionerStore>),
         )

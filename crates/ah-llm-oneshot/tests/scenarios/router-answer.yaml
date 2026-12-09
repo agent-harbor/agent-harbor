@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The provider's side of one router-style one-shot call. Claude Code given
+# `--json-schema` declares a `StructuredOutput` tool and asks again until the
+# model calls it (measured on 2.1.322: a text answer is followed by "You MUST
+# call the StructuredOutput tool"), so the model calls it, as a real one does.
+name: oneshot_router_answer
+initialPrompt: Route this message
+timeline:
+  - agentToolUse:
+      toolName: StructuredOutput
+      args:
+        kind: manager
+        reason: a code question
+      result: Structured output provided successfully
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: '{"kind":"manager","reason":"a code question"}'
+            relativeTime: 50

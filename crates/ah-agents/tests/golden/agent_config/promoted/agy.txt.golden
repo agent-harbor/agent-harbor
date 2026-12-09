@@ -1,0 +1,46 @@
+launch arguments:
+  --settings
+  {"altScreenMode":"never","editorMode":"vim","historySize":0,"showTips":false,"verbosity":"medium"}
+  --print-timeout
+  1200s
+  --add-dir
+  /opt/shared
+  --sandbox=true
+environment:
+files:
+managed-home settings merged key by key:
+report:
+  checkpointing | unsupported | `checkpointing` is an unknown setting
+  compaction.threshold | unsupported | Antigravity CLI has no compaction threshold
+  compaction.auto | unsupported | `autoCompact` is an unknown setting
+  context-window | unsupported | unverified: the `contextWindow` setting takes a string (`"200k"` is accepted), but what it means was not established
+  max-turns | unsupported | `maxTurns` is an unknown setting
+  headless-timeout | delivered | `--print-timeout 1200s`
+  session-retention-days | unsupported | `sessionRetention` and `cleanupPeriodDays` are unknown settings
+  prompt-history | delivered | `historySize` = 0 in the session's Antigravity settings (`--settings`)
+  session-titles | unsupported | Antigravity CLI has no session-title switch
+  ask-user | unsupported | Antigravity CLI has no ask-user switch
+  output-style | unsupported | `outputStyle` is an unknown setting
+  context.read-other-agents | unsupported | Antigravity CLI has no switch for other agents' files
+  disabled-tools web-fetch | unsupported | `disabledTools` is an unknown setting
+  subagent-delegation | unsupported | `subagents` is an unknown setting
+  web-search | unsupported | `webSearch` is an unknown setting
+  shell | unsupported | `shell` is an unknown setting
+  shell-timeout-secs | unsupported | Antigravity CLI has no shell timeout setting
+  tool-environment.inherit | unsupported | Antigravity CLI has no tool-environment policy
+  tool-environment.exclude | unsupported | Antigravity CLI has no tool-environment policy
+  additional-directories /opt/shared | delivered | `--add-dir /opt/shared`
+  dangerous-command-guard | unsupported | Antigravity CLI has no destructive-command confirmation
+  ui.vim-mode | delivered | `editorMode` = "vim" in the session's Antigravity settings (`--settings`)
+  ui.show-thinking | unsupported | Antigravity CLI has no thinking display setting
+  ui.show-costs | unsupported | Antigravity CLI has no cost display setting
+  ui.tips | delivered | `showTips` = false in the session's Antigravity settings (`--settings`)
+  ui.screen | delivered | `altScreenMode` = "never" in the session's Antigravity settings (`--settings`)
+  ui.transcript-detail | delivered | `verbosity` = "medium" in the session's Antigravity settings (`--settings`)
+  agent-sandbox.enabled | delivered | `--sandbox=true`
+  agent-sandbox.filesystem | unsupported | weakening: Antigravity's terminal sandbox has no filesystem mode
+  agent-sandbox.denied-paths | unsupported | weakening: Antigravity's terminal sandbox has no denied paths
+  agent-sandbox.network | unsupported | weakening: unverified: `read_url(…)` allow rules are accepted, but their text is checked only after login
+  agent-sandbox.allowed-domains | unsupported | unverified: `read_url(…)` allow rules are accepted, but their text is checked only after login (the agent stays stricter than asked)
+  lsp.enabled | unsupported | `lsp` is an unknown setting
+  lsp.servers.rust-analyzer | unsupported | `lsp` is an unknown setting

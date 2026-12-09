@@ -1,0 +1,45 @@
+#+TITLE: Open analytics in the halts popup reaches no analytics view in the recorder and the viewers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor =halt-leaves= @ =17a343e6b8= plus M7 D4 (code read and =crates/ah-tui/tests/halts_popup.rs=)
+  :area: =crates/ah-tui/src/switchable.rs= (=SwitchableSession=, the live recorder and the post-record viewer), =crates/ah-tui/src/viewer.rs= (=ReplayViewer=, the =.ahr= replay viewer), =crates/ah-tui/src/view_model/session_viewer_model.rs= (=activate_analytics_deeplink=, =take_pending_nav=), =crates/ah-tui/src/view_model/agents_selector_model.rs= (=ViewModel::activate_analytics_deeplink=)
+  :owner: [[file:../specs/Session-Viewer-Status-Bar.md][Session-Viewer-Status-Bar.md]] SVSB-AREQ19, § Halts popup
+  :related: [[file:../milestones/Session-Analytics.milestones.org][Session-Analytics.milestones.org]] M7 D4 (test =tui_halts_popup_lists_named_leaves=)
+  :severity: medium (the popup's last row does nothing visible in every TUI host that draws the halts indicator; the counts are right)
+  :END:
+
+* Observed
+
+  M7 D4 made a click on the halts indicator open the halts popup in the live
+  recorder's native and Agent Activity views, the post-record viewer and the
+  =.ahr= replay viewer. The popup's last row, =Open analytics= (and its
+  =Enter=), closes the popup and calls
+  =SessionViewerViewModel::activate_analytics_deeplink=, which sets
+  =pending_nav= to =SessionViewerNavIntent::OpenAnalyticsForSession=.
+
+  None of the three hosts reads =pending_nav=: no production code calls
+  =take_pending_nav=, so the intent is dropped and no analytics view opens.
+  The intent's only consumer is the dashboard's
+  =ViewModel::activate_analytics_deeplink= (=agents_selector_model.rs=),
+  which opens the Session Analytics screen from it; no production path calls
+  that either. The D4 tests show the hosts emit the intent and that the
+  dashboard method opens the analytics screen from it, but nothing joins the
+  two.
+
+  Before D4 these hosts drew the halts indicator with no click target, so a
+  click on it opened nothing. SVSB-AREQ19's _Observed_ line ("a click opened
+  the analytics view") does not describe these hosts.
+
+* Expected
+
+  [[file:../specs/Session-Viewer-Status-Bar.md][SVSB-AREQ19]]: "The popup's
+  last line opens the Session Analytics session view", and § Halts popup:
+  "The last row, =Open analytics=, opens the Session Analytics session view
+  (also on =Enter=)." In each host that draws the popup, =Open analytics=
+  should reach that view: by handing the intent to a host that has one (the
+  dashboard, when the viewer was opened from it), or by a destination the
+  standalone recorder and viewers can show themselves. Which one is a design
+  decision for the spec, not settled here.

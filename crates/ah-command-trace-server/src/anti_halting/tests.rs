@@ -2074,7 +2074,7 @@ async fn publish_pending(
 }
 
 /// A reader of the session's queue that keeps its position across reads —
-/// what `ah agent monitor` does with `read_from` and its cursor.
+/// what `ah agent notifications` does with `read_from` and its cursor.
 #[derive(Default)]
 struct LiveReader {
     cursor: ah_notification_routing::EventId,
@@ -2348,7 +2348,7 @@ async fn test_process_timeouts_resolve_the_delivery_and_monitor_publishes() {
 /// none a second early. Each is a fresh re-diagnosis appended as one
 /// `process.timeout` line that **replaces** the standing entry (`supersedes`
 /// the conclusion, then each previous reminder) with the updated elapsed
-/// time. A live reader (`ah agent monitor`'s cursor) gets each reminder once;
+/// time. A live reader (`ah agent notifications`'s cursor) gets each reminder once;
 /// a late reader — streaming from the start, or draining as a hook does —
 /// gets only the latest standing entry. When the command is killed, that
 /// entry is retracted.
@@ -2493,7 +2493,7 @@ async fn test_process_timeout_monitor_emits_exponential_backoff_notifications() 
     }
 
     // A reader attaching now is handed only the latest standing entry — by
-    // `ah agent monitor` from the start, and by a hook's first drain alike.
+    // `ah agent notifications` from the start, and by a hook's first drain alike.
     let late = queue.queue.read_from(PT_ORG, PT_SESSION, NO_EVENT_SEEN).await.expect("read");
     log.line(format!("late reader: {late:#?}"));
     assert_eq!(
@@ -2775,6 +2775,8 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         auto_terminate_in: Duration::from_secs(5 * 60),
         alternatives: vec!["Run non-interactively: add --yes".to_string()],
         show_alternatives: true,
+        // The tree above has no terminal (a bare `sh -c 'sleep …'`).
+        on_pseudo_terminal: false,
     };
     let rendered = block.render();
     log.line(&rendered);

@@ -657,6 +657,11 @@ test-user-daemon-module-nix:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# NixOS VM test: a switch whose hand-over fails is recovered through the
+# startup unit, or reported when no daemon serves, and never runs two daemons.
+test-nixos-failed-handover:
+    {{root-dir}}/tests/nix-nixos-system-switch/run-failed-handover-test.sh
+
 # Self-Hosted-Fleet M3: NixOS VM test of the fleet-hub module and declarative
 # executor enrollment, against the locally built `ah` (build it first).
 test-nixos-fleet-hub:
@@ -1299,6 +1304,24 @@ test-nsp10-plain-ami-fallback *args:
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cli -j 1 --test nsp10_plain_ami_fallback "${@:1}"' \
       "$env_file" "$@"
 
+# AWP2 (AWC-AREQ5 L2): the guest's own dead-man
+# (crates/ah-cloud-vm/tests/aws_awp2_dead_man.rs). A contract launch of the
+# plain base image against the recording EC2 endpoint; its user data, booted
+# unchanged on two local QEMU/KVM VMs of the pinned plain base image, powers
+# each off at its own deadline with no client present. About eight minutes.
+# Needs /dev/kvm, QEMU, cloud-localds and the cloud image, as
+# test-nsp10-plain-ami-fallback.
+[positional-arguments]
+test-awp2-dead-man *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cloud-vm --test aws_awp2_dead_man "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -1369,6 +1392,45 @@ test-rust-package-focused pkg *args: clean-ci-skipped-tests
 [positional-arguments]
 eval-semantic-index *args:
     cargo run -q -p ah-semantic-index --example evaluate -- --root "{{root-dir}}" "$@"
+
+[doc("Run M9i's end-to-end link test from the OS (xdg-mime, xdg-open, ah-url-handler, ah open) under Xvfb; builds ah-url-handler beside ah first")]
+[positional-arguments]
+test-url-handler-e2e *args: clean-ci-skipped-tests
+    cargo build -p ah-url-handler
+    "{{root-dir}}/scripts/xvfb-run-test.sh" "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single -E "binary(=url_handler_xdg_m9i)" '"$({{quote-args}})"
+
+# SAC-M8 (milestones/2026-12-04-Shared-Agent-Configuration.milestones.org):
+# every agent of the plan's list that is installed on this host and has a
+# test credential is launched through `ah <agent>` with one command, rule,
+# subagent, hook and deny rule, given `/review src/lib.rs`, and checked
+# against the model requests Agent Harbor's transparent capture recorded and
+# the hook's file. The two matrix tests are `#[ignore]`d in the ordinary suite
+# because they spend model tokens (one cheap turn per agent);
+# `--run-ignored all` runs them and the harness's own unit tests.
+#
+# Credentials: the operator's own agent logins, keyring and GitHub CLI are
+# never read. Each row reads one file of the development-credentials set
+# `agent-harbor-sac-e2e` (metacraft-dev-guidelines policies/dev-credentials.md),
+# in $AGENT_HARBOR_SAC_E2E_CREDENTIALS_DIR, else
+# ${XDG_CONFIG_HOME:-$HOME/.config}/metacraft/dev-credentials/agent-harbor-sac-e2e
+# (directory 0700, files 0600, one value per file): anthropic-api-key,
+# openai-api-key, gemini-api-key, copilot-github-token, cursor-api-key,
+# opencode-api-key, amp-api-key, xai-api-key, meta-api-key, minimax-api-key.
+# The header of crates/ah-cli/tests/agent_config_sac_m8.rs ("Test
+# credentials") says what each holds and how to create it. Each launch runs
+# with private HOME/TMPDIR, no XDG variables and its own session bus
+# (dbus-run-session, activating nothing, so no keyring is reachable).
+#
+# Agents not installed, without a credential file, or with no API-key route
+# (agy; zcode is never run) are reported not run by name with the reason (the
+# skip report below lists them); with AH_TEST_REQUIRE_REAL_AGENTS=1 a missing
+# agent fails, and an unsafe credentials directory always fails. The capture
+# wrapper is `llm-api-proxy` beside `ah`, built first.
+[doc("Run the SAC-M8 real-agent matrix: each installed agent with a test credential (dev-credentials set agent-harbor-sac-e2e) launched through ah with the shared configuration, checked against its captured model requests")]
+[positional-arguments]
+test-agent-config-e2e *args: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
@@ -1647,6 +1709,15 @@ test-platform-runner:
     #!/usr/bin/env bash
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
+
+# The clippy hook's dep-info workaround (scripts/hooks/clippy-lint-args.sh) and
+# its detector (scripts/hooks/check-clippy-depinfo-workaround.sh): the value
+# matches what the pinned toolchain records, the hook takes its arguments from
+# the helper, and the detector stays quiet with the workaround and warns for a
+# wrong value and for a dep-info that records CLIPPY_ARGS. Runs the real
+# toolchain on a two-crate probe workspace.
+test-clippy-depinfo-workaround:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_clippy_depinfo_workaround
 
 # Verify that every test recipe forwards its `*args` with the caller's quoting
 # intact (see `quote-args` at the top of this file).
@@ -2822,6 +2893,25 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
 
+# The WebUI's calls against a real hub and a real call engine
+# (webui/e2e-tests/voice-calls; VCP-M1d's vcp_1d_call_survives_navigation): the
+# voice prototypes' conductor as the engine on its local stubs, an `ah server
+# start` hub pointed at it, and a browser that answers a call and keeps it
+# across pages. Needs the conductor's Python environment
+# (PoC/voice-mode/conductor/run.sh once, or AH_VOICE_CONDUCTOR_PYTHON). The
+# browser's microphone is Chromium's fake device and its audio is muted.
+[positional-arguments]
+test-voice-calls-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=voice-calls/playwright.config.ts "$@"
+
 # The phone PWA's fast loop on a real phone (scripts/phone-dev-loop.sh): a dev
 # hub on this host serving the CSR build from disk, reached by a USB phone on
 # another host through one ssh session and `adb reverse`; Playwright drives
@@ -3758,14 +3848,15 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`; and nested
+# sandboxes (`--allow-nested-sandbox`, Local-Sandboxing-on-Linux §31). These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
-test-sandbox-isolation *args: build-sandbox-isolation-tests
+test-sandbox-isolation *args: build-sandbox-isolation-tests check-sandbox-musl
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_nested_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
@@ -4419,8 +4510,10 @@ webui-admin-build:
 # configuration, a repository's .mcp.json, the session home); a repository's
 # tracked .mcp.json is left byte-identical; a task naming a missing Extension is
 # refused. Runs a real `ah server` and `ah agent start` with the real Claude
-# Code and a scripted model (see the script's header). AH_BIN names the `ah`
-# binary; ROOT, when set, is the scratch root (never under /tmp).
+# Code and a scripted model, `llm-api-proxy test-server` playing a scenario
+# (see the script's header). AH_BIN names the `ah` binary; `llm-api-proxy` is
+# LLM_API_PROXY, else the one beside AH_BIN, else on PATH; ROOT, when set, is
+# the scratch root (never under /tmp).
 t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
     python3 tests/extension-mcp-session-config/t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent.py --ah "${AH_BIN:-}" ${ROOT:+--root "$ROOT"}
 
@@ -5115,6 +5208,12 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# The channel 3 upload of the Linux portable tarballs and their signed
+# SHA256SUMS (specs/Packaging.md § Linux portable tarball authentication),
+# with a fake rclone and a throwaway gpg key. No network.
+test-linux-portable-release-publishing:
+    @python3 -I "{{root-dir}}/tests/linux_portable_release_publishing_test.py"
+
 # The Windows updater's build and publication (BPP-M2u): the publication rule
 # of the channel 3 upload against a local rclone tree, the osslsigncode
 # signature check, the probe's Windows checks (--prefix), and the contracts of
@@ -5360,6 +5459,12 @@ test-verify-electron-linux-staging:
 test-release-cli-build-bins:
     @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
 
+# A commit hash is never a package version, even one made only of digits: nFPM
+# rewrites such a version but not the relations that cite it (release dry run
+# 46298029534: agent-harbor could not be installed).
+test-package-version-hash:
+    @python3 -I "{{root-dir}}/tests/package_version_hash_test.py"
+
 # ah-cli names no Unix-only ah-server module unguarded: that breaks the Windows
 # build only after hours of compiling (release dry run 45768959783).
 test-ah-cli-unix-only-server-modules:
@@ -5379,6 +5484,13 @@ test-electron-playwright-package *cases:
 # Build the actual custody crate for musl and run its real ancillary-message tests.
 test-key-custody-musl:
     nix build .#checks.{{arch()}}-linux.key-custody-musl --no-link --print-out-paths
+
+# Compile the sandbox crates (sandbox-fs, sandbox-cgroups, sandbox-core,
+# sbx-helper) for the static musl target the release builds, and run the
+# sandbox-fs and sandbox-cgroups unit tests against musl. A libc call that
+# exists for glibc only fails here instead of in the release build. Linux only.
+check-sandbox-musl:
+    nix build .#checks.{{arch()}}-linux.sandbox-crates-musl --no-link --print-out-paths
 
 # Run production daemon socket cleanup regressions with the pinned musl libc.
 test-server-socket-cleanup-musl:
@@ -9229,9 +9341,11 @@ pack-electron-linux-x64-app derivations output-dir:
 # Check the electron-linux-x64-app artifact in <artifact-dir> against this
 # checkout (archive digest, commit, version, a fresh evaluation of the
 # derivations: clean tree, before any WebUI embed), then unpack the app at
-# electron-app/release/<version>/linux-unpacked.
-unpack-electron-linux-x64-app artifact-dir:
-    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}"
+# electron-app/release/<version>/linux-unpacked, and copy its resources/cli/
+# binaries, checked against the manifest, to <cli-dir> (which must not exist)
+# for the nFPM packages' AH_CLI_PAYLOAD_DIR.
+unpack-electron-linux-x64-app artifact-dir cli-dir:
+    python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" unpack --artifact-dir "{{artifact-dir}}" --cli-dir "{{cli-dir}}"
 
 # Refuse a unified agent-harbor .deb, .rpm, .apk or Arch package in <dist> whose
 # Electron tree is not the app the manifest describes.

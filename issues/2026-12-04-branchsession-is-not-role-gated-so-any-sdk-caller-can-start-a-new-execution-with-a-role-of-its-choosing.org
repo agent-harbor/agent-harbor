@@ -1,0 +1,95 @@
+#+TITLE: branchSession is not role-gated, so any SDK caller can start a new execution with a role of its choosing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ ddb1c012c
+  :area: crates/ah-rest-server/src/handlers/sdk.rs (ROLE_GATED_CAPABILITIES), crates/ah-rest-server/src/handlers/sessions.rs (branch_session), specs/Task-Orchestration-SDK.md § branchSession, § Authentication and scope
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the long-horizon-and-task-orchestration cluster, batch x001), checked 2026-12-04
+  :END:
+
+* Observed
+
+  =POST /api/v1/sessions/{id}/branch= creates a new execution in the task
+  and takes an optional =role= ("defaults to the source session's role",
+  =specs/Task-Orchestration-SDK.md= § branchSession). The SDK's role gate
+  lists =spawnSession= and =putGraph= as fan-out a sub-session may not
+  perform, but not =branchSession=, so an implementer or reviewer session
+  can branch itself, or another session of its task, and ask for
+  =role: "supervisor"=.
+
+  The code matches the old list: =ROLE_GATED_CAPABILITIES= in
+  =handlers/sdk.rs= has no ="branchSession"=, and =branch_session= in
+  =handlers/sessions.rs= turns an SDK caller into
+  =BranchIntent::WorkInTask { task_id }= without looking at the caller's
+  role. Graph Workflows already treats branching like spawning for its
+  narrower execution token ("it cannot spawn or branch a session other than
+  through a `session` operation").
+
+  Today every session token is a =manager= token
+  ([[file:2026-12-04-no-production-path-mints-a-sub-session-its-own-sdk-token-so-the-role-gate-admits-every-sub-session-as-the-manager.org][the companion record]]),
+  so this adds no exposure until per-role tokens exist; it is the hole the
+  gate would still have once they do.
+
+* Expected
+
+  =specs/Task-Orchestration-SDK.md= § Authentication and scope, as amended
+  in this batch: "`branchSession` — a branch is a new execution in the task,
+  so it is gated exactly as `spawnSession` is, and the role the caller gives
+  the branch is checked as a spawned sub-session's role is"; § branchSession:
+  "an implementer or reviewer session cannot branch itself or another
+  session of its task."
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =ddb1c012c=; no program
+  was run.
+
+  #+begin_example
+  $ sed -n '/^const ROLE_GATED_CAPABILITIES/,/^];/p' crates/ah-rest-server/src/handlers/sdk.rs
+  const ROLE_GATED_CAPABILITIES: &[&str] = &[
+      "spawnSession",
+      "channels.notify",
+      "writeLoopState",
+      "putGraph",
+      "startOperation",
+      "cancelOperation",
+      "resumeOperation",
+      "reconcileOperation",
+      "deliverWaitEvent",
+      "startWorkflowRun",
+      "cancelWorkflowRun",
+  ];
+  $ grep -n '"branchSession"' crates/ah-rest-server/src/handlers/sdk.rs
+  56:    "branchSession",
+  #+end_example
+
+  Line 56 is in =SDK_CAPABILITIES=, the list every role is offered. The
+  =branch_session= handler (=handlers/sessions.rs=) has no role check
+  between the SDK extension and =create_session_branch_from_request=.
+
+  An independent reader upheld the finding (kind =gap=, severity
+  =medium=, latent while every token is a manager token). Searched
+  =issues/= (live and history) for =branchSession=: only
+  =2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org= and
+  =2026-10-16-a-hosted-branch-starts-without-its-parents-agent-conversation.org=,
+  both about placement, neither about authorization.
+
+* Related
+
+  - [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] § branchSession, § Authentication and scope.
+  - [[file:../specs/Graph-Workflows.md][Graph-Workflows.md]] § Workflow runs (the execution token's spawn-or-branch restriction).
+  - [[file:2026-12-04-no-production-path-mints-a-sub-session-its-own-sdk-token-so-the-role-gate-admits-every-sub-session-as-the-manager.org][2026-12-04-no-production-path-mints-...org]].
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence. The regression test the
+  fix owes, in =crates/ah-rest-server/tests/sdk_task_graph.rs= (which
+  already mints tokens per role): with an =implementation= token, =POST
+  /sessions/{id}/branch= on a session of the same task, with and without
+  ="role": "supervisor"=, returns =403 role_forbidden= and creates no
+  session; =GET /sdk= for that role does not list =branchSession=. Control:
+  the same calls with a =manager= token create the branch.
