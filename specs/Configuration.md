@@ -2576,21 +2576,29 @@ leader_suffix = ""      # optional word required after the name; default empty
 
 ### `[router]` Section
 
-Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
-timeout and the Manager fallback).
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the 2 s timeout;
+2026-12-08 for the call path, these keys and the draft kept on a failure).
 The conversation-kind router that sends a new
 conversation to the Manager or to web chat
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
 
 ```toml
 [router]
-model = ""          # empty: the cheapest model of the default agent's provider
-timeout = "2s"      # past this, the message goes to a Manager conversation
+llm-provider = ""   # empty: no direct endpoint; the call is a one-shot harness launch
+agent = ""          # empty: the user's default agent
+model = ""          # empty: that agent's fast tier
+timeout = "2s"      # past this, the message is kept as a draft and the user is notified
 ```
 
-- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
+  (its URL and key). Set: the routing call goes to that endpoint directly. Empty: it is a one-shot
+  launch of the agent below ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)).
+- `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
+  names it.
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model tier (`fast`) or a model name as `--model`
+  spells it.
 - `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
-- **Precedence**: the standard chain; the server reads both. A malformed value is
+- **Precedence**: the standard chain; the client or daemon that makes the call reads them. A malformed value is
   logged naming its layer and the default applies.
 
 ### `[areq-ledger]` Section
