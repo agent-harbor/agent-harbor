@@ -47,6 +47,11 @@
   The diff is unchanged: the same three commits, no new ones. The fix is
   still open and still owned by whoever made those commits.
 
+  Confirmed again on 2026-12-08 on =agents= at =d04576368916=
+  (nixos-ci-bare-002, nothing else changed, the test alone, two runs:
+  2 failed), in the gate of the built-in manifest parse cache, which does
+  not touch either file or the test's helper.
+
 * Expected
 
   The packaged practice's skill is the standalone skill with its links

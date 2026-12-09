@@ -16,7 +16,7 @@
 //! - **Who is noted.** Only a session the launcher handed a
 //!   [`ProxyNoteSpec`] — `proxy-inject`, or `native-stream` as the fallback
 //!   until its monitor attaches; never `native-hook` — and only while the
-//!   session's own `ah agent monitor` is not attached: the claim is refused
+//!   session's own `ah agent notifications` is not attached: the claim is refused
 //!   inside its write transaction while the monitor's presence is fresh
 //!   ([`AgentEventQueue::claim_unless_monitor_attached`]), the batch starts
 //!   after what the monitor wrote out, and the monitor starts after what the
@@ -899,7 +899,7 @@ impl NoteInjector {
                     component = "llm-api-proxy",
                     operation = OPERATION,
                     session_id = %self.spec.session_id,
-                    "the session's own ah agent monitor is attached and delivers its events; no note"
+                    "the session's own ah agent notifications is attached and delivers its events; no note"
                 );
                 Claim::NotClaimed
             }

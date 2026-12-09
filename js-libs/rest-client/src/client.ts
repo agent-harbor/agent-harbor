@@ -285,6 +285,7 @@ import type {
   ReclaimSessionFsSnapshotsResponse,
   AnalyticsQuery,
   AnalyticsRollup,
+  PreventedHaltLeafTable,
   PlatformAnalyticsPayload,
   PromptFeedPayload,
   SessionPromptResponse,
@@ -407,14 +408,18 @@ import {
 } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import {
+  readVoiceCallVerdict,
   readVoiceRingLost,
   readVoiceRingWon,
   readVoiceRings,
   voiceRingResponseRequest,
+  type VoiceCallVerdict,
+  type VoiceCallVerdictAction,
   type VoiceRing,
   type VoiceRingRespondResult,
   type VoiceRingResponse,
   type VoiceSurface,
+  type VoiceSurfaceDeclaration,
 } from './voice-rings.js';
 import type {
   LlmTrafficAvailability,
@@ -5090,10 +5095,28 @@ export class ApiClient {
   /**
    * The URL of the ring stream (`GET /api/v1/voice/rings/events`), for an
    * `EventSource`: first a `ring_started` for every ring still ringing, then
-   * every change. Read its frames with `parseVoiceRingEvent`.
+   * every change. Read its frames with `parseVoiceRingEvent`. With
+   * `surfaceId`, it names the subscribing surface, declared before with
+   * `declareVoiceSurface`, whose last-seen time the hub refreshes.
    */
-  voiceRingEventsUrl(): string {
-    return `${this.baseUrl}/voice/rings/events`;
+  voiceRingEventsUrl(surfaceId?: string): string {
+    const url = `${this.baseUrl}/voice/rings/events`;
+    return surfaceId ? `${url}?surface=${encodeURIComponent(surfaceId)}` : url;
+  }
+
+  /**
+   * Declares or corrects a surface (`PUT /api/v1/voice/surfaces/{surfaceId}`;
+   * specs/Voice-Channel.md § Surface capabilities): its label, and any of its
+   * capabilities; one left out keeps what was declared before.
+   */
+  async declareVoiceSurface(
+    surfaceId: string,
+    declaration: VoiceSurfaceDeclaration,
+  ): Promise<void> {
+    await this.request<unknown>(`/voice/surfaces/${encodeURIComponent(surfaceId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(declaration),
+    });
   }
 
   /**
@@ -5120,6 +5143,35 @@ export class ApiClient {
     await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
       method: 'POST',
     });
+  }
+
+  /**
+   * Confirms (with the verdict's text, or `text` edited) or discards verdict
+   * `n` of an answered call (`POST /api/v1/voice/calls/{callId}/verdicts/{n}`;
+   * specs/WebUI-PRD.md WCALL-AREQ5). Resolves to the verdict as the hub now
+   * keeps it; the same answer again is a no-op there. A verdict already
+   * decided the other way (`409`) or unknown (`404`) rejects.
+   */
+  async answerVoiceCallVerdict(
+    callId: string,
+    n: number,
+    action: VoiceCallVerdictAction,
+    text?: string,
+  ): Promise<VoiceCallVerdict> {
+    const body = await this.request<unknown>(
+      `/voice/calls/${encodeURIComponent(callId)}/verdicts/${n}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(text === undefined ? { action } : { action, text }),
+      },
+    );
+    const verdict = readVoiceCallVerdict(
+      typeof body === 'object' && body !== null
+        ? (body as Record<string, unknown>)['verdict']
+        : undefined,
+    );
+    if (!verdict) throw new Error('The hub answered without the verdict.');
+    return verdict;
   }
 
   /**
@@ -5292,6 +5344,19 @@ export class ApiClient {
       params.set('id', query.id);
     }
     return this.request(`/analytics?${params.toString()}`);
+  }
+
+  /**
+   * Fetches the prevented-halt leaves' names, their groups and the groups'
+   * notes, as the server generates them from the one table in code
+   * (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+   * A session's published level carries leaf keys and counts only; this table
+   * names them.
+   *
+   * Backs `GET /api/v1/analytics/prevented-halt-leaves` (Session-Analytics M7).
+   */
+  async getPreventedHaltLeaves(): Promise<PreventedHaltLeafTable> {
+    return this.request('/analytics/prevented-halt-leaves');
   }
 
   /**

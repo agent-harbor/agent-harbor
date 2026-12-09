@@ -475,9 +475,16 @@ fn activate_primary(args: ActivationRequest) -> Result<()> {
     };
 
     let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
-    let Some(existing) = read_pid_file_opt(&pid_file_path)
+    let existing = match read_pid_file_opt(&pid_file_path)
         .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?
-    else {
+    {
+        Some(existing) => Some(existing),
+        // No PID file is not yet "no daemon": one that holds the instance lock
+        // is running and has not published its PID file (it is starting, or
+        // an `ah` of another build started it on demand).
+        None => wait_for_starting_daemon(&pid_file_path)?,
+    };
+    let Some(existing) = existing else {
         publication.publish(&store)?;
         info!(
             installed_version_dir = %installed_version_dir.display(),
@@ -760,9 +767,55 @@ fn activate_in_place(activation: InPlaceActivation<'_>) -> Result<()> {
             activation.daemon_bin.display(),
             restore()
         ),
+        Ok(ah_server::exec_handover::InPlaceOutcome::NotTaken) => {
+            // A daemon of a build that predates the in-place hand-over ignored
+            // the request (`specs/Daemon-Hot-Upgrades.md` § In-place hand-over
+            // (macOS), step 2).
+            match ah_server::exec_handover::stop_daemon_that_ignored_the_request(
+                activation.pid_file_path,
+                activation.existing.pid,
+                &super::payload_version_for_executable(activation.daemon_bin),
+                PRE_HANDOVER_STOP_WAIT,
+            ) {
+                // The pointer already names the target build: started as a
+                // client starts a daemon, it is the one that runs.
+                Ok(()) => start_activated_daemon().with_context(|| {
+                    format!(
+                        "the daemon (pid {}) of an older build ignored the in-place hand-over \
+                         and was stopped, but the activated build did not start; the next `ah` \
+                         command starts it",
+                        activation.existing.pid
+                    )
+                }),
+                Err(error) => bail!("activation failed: {error:#}; {}", restore()),
+            }
+        }
         Err(error) => bail!("activation failed: {error:#}; {}", restore()),
     }
 }
+
+/// Start the daemon the activation pointer names, as a client does
+/// (`crate::rest_cli::ensure_local_daemon_started`), from the synchronous
+/// activation: on the caller's runtime when there is one.
+#[cfg(target_os = "macos")]
+fn start_activated_daemon() -> Result<()> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| {
+            handle.block_on(crate::rest_cli::ensure_local_daemon_started())
+        }),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("a runtime to start the activated daemon")?
+            .block_on(crate::rest_cli::ensure_local_daemon_started()),
+    }
+}
+
+/// How long an activation waits for a daemon of a build that predates the
+/// in-place hand-over to stop after `SIGTERM` (its own shutdown is bounded by
+/// a 15 s deadline).
+#[cfg(target_os = "macos")]
+const PRE_HANDOVER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn run_cleanup_installed_version(args: CleanupInstalledVersionArgs) -> Result<()> {
     let activation_store = absolutize(&args.activation_store);
@@ -879,6 +932,67 @@ fn storage_mode_name(mode: InstalledVersionStorageMode) -> &'static str {
 /// before the Home Manager module was enabled) records no live reference and
 /// no GC root, and is handed over, which repairs it. Where the environment
 /// cannot be read, the identity decides.
+/// The environment variable that bounds how long an activation waits for a
+/// daemon that holds the instance lock to publish its PID file
+/// ([`wait_for_starting_daemon`]), in seconds.
+const START_WAIT_ENV: &str = "AH_DAEMON_ACTIVATION_START_WAIT_SECS";
+
+/// The default of [`START_WAIT_ENV`]: five minutes. A daemon's start can hold
+/// its PID file that long: on arch (2026-12-08) one spent 247 s marking stale
+/// sessions interrupted before it published it.
+const DEFAULT_START_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The daemon of `pid_file` that holds the instance lock but has not
+/// published its PID file yet, once it has (so the activation hands it over
+/// as any running daemon), or `None` when no daemon holds the lock (nothing
+/// runs, and the pointer alone is published).
+///
+/// An activation used to take a missing PID file for "no daemon": it
+/// published the pointer and returned success with nothing printed, while a
+/// daemon an older client had just started kept running its own build
+/// (high-mem and arch, 2026-12-08; issue
+/// `2026-12-08-an-activation-that-hands-nothing-over-returns-0-while-a-daemon-without-a-pid-file-runs`).
+///
+/// # Errors
+/// The daemon still holds the lock without a PID file after the wait
+/// ([`START_WAIT_ENV`]): it was not handed over, so the activation fails and
+/// publishes nothing.
+fn wait_for_starting_daemon(pid_file: &Path) -> Result<Option<DaemonPidFile>> {
+    if !ah_server::pidfile::daemon_instance_running(pid_file) {
+        return Ok(None);
+    }
+    let wait = std::env::var(START_WAIT_ENV)
+        .ok()
+        .and_then(|secs| secs.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_START_WAIT, std::time::Duration::from_secs);
+    info!(
+        pid_file = %pid_file.display(),
+        wait_secs = wait.as_secs(),
+        "a daemon holds the instance lock but has published no PID file; waiting for it"
+    );
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(existing) = read_pid_file_opt(pid_file)
+            .with_context(|| format!("reading daemon PID file {}", pid_file.display()))?
+        {
+            return Ok(Some(existing));
+        }
+        if !ah_server::pidfile::daemon_instance_running(pid_file) {
+            return Ok(None);
+        }
+        if started.elapsed() >= wait {
+            bail!(
+                "a daemon holds the instance lock of {} but has published no PID file after \
+                 {wait:?}: it is still starting, or an `ah` of another build started it, and \
+                 it was not handed over. Nothing was activated; rerun the activation once it \
+                 has published its PID file ({START_WAIT_ENV} sets the wait in seconds)",
+                pid_file.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 fn daemon_runs_installed_version(
     existing: &DaemonPidFile,
     installed_version_dir: &Path,

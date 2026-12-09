@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Whether a session's **own** `ah agent monitor` is attached — the question
+//! Whether a session's **own** `ah agent notifications` is attached — the question
 //! the LLM API proxy asks before it bootstraps one
 //! (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 //! bootstrap", milestone M9).
@@ -11,11 +11,11 @@
 //! A monitor counts as attached to session *S* only when it delivers into
 //! *S*'s agent: it streams *S*'s queue **and runs inside *S*** (its
 //! `AH_SESSION_ID` names *S*). A supervisor watching a session it launched
-//! with `ah agent monitor --session <child>` reads the child's queue into the
+//! with `ah agent notifications --session <child>` reads the child's queue into the
 //! *supervisor*; if that counted, launching a child and watching it — the
 //! guide's own advice — would stop the child's agent from ever getting a
 //! monitor of its own. So only a session's own reader records presence, and
-//! that decision is the reader's (`ah agent monitor`), made before it calls
+//! that decision is the reader's (`ah agent notifications`), made before it calls
 //! [`MonitorPresence::heartbeat`].
 //!
 //! ## Where presence lives
@@ -72,7 +72,7 @@ pub async fn open_read_only_pool(database: &Path) -> Result<SqlitePool, sqlx::Er
         .await
 }
 
-/// The reader name a session's own `ah agent monitor` records its presence
+/// The reader name a session's own `ah agent notifications` records its presence
 /// under in `agent_session_reader_cursors`.
 pub const MONITOR_READER: &str = ah_domain_types::notification_readers::MONITOR_READER;
 

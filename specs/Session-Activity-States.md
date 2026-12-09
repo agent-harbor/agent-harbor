@@ -227,10 +227,18 @@ outcome would end the session and release its turn end's wait:
   own failure settles the row `failed` and exits non-zero, and the recorder
   that wraps it reads that exit as a crash (decision 2). A later status of
   any other kind still decides, as before.
-- A session whose recorder process (`ah agent record --session-id <id>`)
-  still runs reads `running` even when its row or recording says it ended,
-  because a row can be stale while its recorder records on. That does not
-  apply to a `failed` session, nor to an `interrupted` one whose recording
+- A session whose recorder process still runs reads `running` even when
+  its row or recording says it ended, because a row can be stale while its
+  recorder records on. The recorder is known by either of two facts: the
+  process the daemon attested when it registered the session's control link
+  (its record in the session's recording directory and the live-recorder
+  index beside the recordings, with the process's start time where the
+  system reports it, so a reused pid is not taken for it), or a command line
+  `ah agent record --session-id <id>`. The first is what names an
+  `ah <agent>` launch's recorder, which records in-process and whose command
+  line names no session (issue
+  `2026-12-08-the-session-view-never-sees-an-ah-lite-recorder-as-live-because-it-matches-only-agent-record-session-id-command-lines`).
+  That does not apply to a `failed` session, nor to an `interrupted` one whose recording
   holds its agent's exit since its latest start (the `[exit] status=N` or
   `[pty:exit] code=N` the daemon logs for the exit its recorder reported, or
   a published `ended` state): that recorder reported its own agent's end and
@@ -401,7 +409,7 @@ that publishes no state at all.
     the notification channel
     ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)): the
     server publishes it into the parent's queue in its notification store
-    (the queue the parent's `ah agent monitor` reads) with source
+    (the queue the parent's `ah agent notifications` reads) with source
     `agent_harbor:session_deletion`, under an allowlist that arms
     `session.finished` alone, and mirrors it into the parent's workspace
     feed. It is published once the session is deleted, and a failure to
@@ -775,13 +783,26 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   recording also needs the ledger rebuilt from it (T10) before its classes
   are known.
 
+  They stay known only while the watcher keeps following. A watcher that
+  fails closed after following the main transcript (a second launch-valid
+  session it cannot attribute, a source whose ownership changed, a lost
+  lease or root, a resumed transcript rewritten under it) stops reading it,
+  so the ledger's last counts would go stale: the classes return to
+  unobservable from then on, and are never reported at those counts. They
+  do not become known again while the agent runs: the lines the watcher no
+  longer reads could open or end any task. Once the agent has exited they
+  are known and empty, as T6 says, whichever came first.
+
+  _Approved 2026-12-05 by ZK (T0: counts unobservable after the watcher fails closed)._
+
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
   > counts zero and nothing unobservable, while their screens showed
   > Monitors, shells, sub-agents and a pending wakeup. They were resumed
   > launches (`ah claude -- --resume <id>`) on builds that left the resumed
   > transcript in the watcher's baseline, so no line reached the ledger
-  > ([issue](../issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org)).
+  > (issue 2026-11-11, ledger-sourced sessions report no background work
+  > their screens show; closed by 45ac9ee5b9).
   > c628f94e5b6 hands the resumed transcript to the watcher; this rule
   > closes the fail-open state wherever the watcher still follows none.
   > A live upgrade's resume is confirmed on this record unchanged
@@ -910,14 +931,14 @@ against (`crates/ah-agent-activity/tests/ledger_projection.rs`, and every
 session-state scenario). It is a JSON object
 with the line's `type`, `timestamp` and `isSidechain`, and:
 
-| Line                                  | Kept                                                                                                                                                                                                                                                                                                            |
-| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `assistant`                           | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
-| `user` with tool results              | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
-| `user` prompt                         | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
-| `queue-operation`                     | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
-| `system`                              | `subtype`                                                                                                                                                                                                                                                                                                       |
-| `attachment` of type `queued_command` | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
+| Line                                              | Kept                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assistant`                                       | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
+| `user` with tool results                          | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
+| `user` prompt                                     | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
+| `queue-operation`                                 | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
+| `system` (`scheduled_task_fire`, `turn_duration`) | `subtype`                                                                                                                                                                                                                                                                                                       |
+| `attachment` of type `queued_command`             | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
 
 A queue `content` or a queued command's `prompt` is reduced to one
 `<task-notification>` block per block that names a task, with only its
@@ -957,6 +978,16 @@ Turn ends without a `Stop`: an interrupt (`[Request interrupted by user`,
 as a prompt or inside a pending tool call's result) ends the turn and its
 pending tool executions, and a `<synthetic>` assistant message (an API
 error such as a rate limit, `isApiErrorMessage`) ends the turn.
+
+A main-transcript `system` line with subtype `turn_duration` ends the
+turn: Claude Code writes it once a turn is over and its `Stop` hooks have
+run. After an ordinary `Stop` it ends the turn again at its own, later
+time, and later evidence starts the next turn as usual. It is the only end of a
+turn whose `Stop` hook blocked it until Claude Code's block cap overrode
+the hook (the `/goal` feature's "Goal paused"): each block's `Stop hook
+feedback` line is written after the `Stop` hook reached the runner and
+continues the turn, and no `Stop` follows the last one. Without this
+rule the session stays `working` until the operator writes again.
 
 Every time is the line's own `timestamp`, never the time the runner read
 it, so a transcript read again after a restart gives the same deadlines.
@@ -1487,6 +1518,7 @@ The required scenarios:
 | `agent_exit_ends_its_tasks.yaml`               | the agent process exits with tasks in the ledger: they end and the session is `ended` (T6)                                      |
 | `unobservable_background_end.yaml`             | a background command that never notifies stops hiding the session after the NI-OD3 bound (T8)                                   |
 | `stop_hook_feedback_continues_the_turn.yaml`   | a `Stop` hook's feedback, and peer and auto-continuation messages, continue the turn: not a wait                                |
+| `stop_hook_block_cap_ends_the_turn.yaml`       | a turn whose `Stop` hook blocked it until Claude Code's cap overrode the hook ("Goal paused") ends at `turn_duration`           |
 | `late_transcript_line_after_stop.yaml`         | a line written before the `Stop` and read after it does not restart the turn                                                    |
 | `local_command_and_interrupt.yaml`             | a local command is not a turn; an interrupt ends the turn and its pending tool calls                                            |
 | `subagent_revived_by_send_message.yaml`        | a finished sub-agent messaged again runs again, and the session waits on it until it notifies again                             |

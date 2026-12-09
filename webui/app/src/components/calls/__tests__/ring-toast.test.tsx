@@ -99,6 +99,30 @@ describe('RingToast', { timeout: 20_000 }, () => {
     await waitFor(() => expect(document.activeElement?.textContent).toMatch(/^Answer/));
   });
 
+  it('wcall_areq10_a_key_pressed_as_the_ring_takes_the_focus_does_not_answer', async () => {
+    let t = 0;
+    const calls = createStandInCalls({ rings: [STORY_URGENT_RING] });
+    const vm = createRingsVM(calls.services);
+    t = 1000;
+    render(() => <RingToast vm={vm} platform="mac" now={() => t} />);
+    await waitFor(() => expect(document.activeElement?.textContent).toMatch(/^Answer/));
+    const answer = document.activeElement as HTMLElement;
+    // Enter pressed 200 ms after the ring took the focus: no answer.
+    t = 1200;
+    fireEvent.keyDown(answer, { key: 'Enter', code: 'Enter' });
+    fireEvent.click(answer);
+    await Promise.resolve();
+    expect(calls.log).toEqual([]);
+    fireEvent.keyUp(answer, { key: 'Enter', code: 'Enter' });
+    // A press that began well after the move answers.
+    t = 2000;
+    fireEvent.keyDown(answer, { key: 'Enter', code: 'Enter' });
+    fireEvent.click(answer);
+    await waitFor(() =>
+      expect(calls.log).toEqual(['microphone', `respond ${STORY_URGENT_RING.ringId} answer`]),
+    );
+  });
+
   it('the shortcuts answer and decline while a ring shows, and leave the keys alone otherwise', async () => {
     const { calls } = mount({ rings: [STORY_URGENT_RING] });
     const answer = new KeyboardEvent('keydown', {

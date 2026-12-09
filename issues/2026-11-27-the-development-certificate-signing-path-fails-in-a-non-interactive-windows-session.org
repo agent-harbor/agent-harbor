@@ -1,0 +1,30 @@
+#+TITLE: The development-certificate signing path fails in a non-interactive Windows session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: win-ci-bare-001 over ssh, while running tests/windows-msi-update-e2e (BPP-M2u), branch bpp-m2u-updater
+  :area: =scripts/sign-windows-local.sh= (=--sign-file=, the =WIN_CSC_LINK= path), called by =electron-app/build-resources/customSign.cjs=
+  :owner: BPP, [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]] (BPP-M2u row (c), signing inside electron-builder)
+  :related: [[file:../specs/Packaging.md][Packaging.md]] § "Code Signing" and § "Windows Updates" ("The end-to-end test signs with the development certificate")
+  :END:
+
+* Observed
+
+  The local signing mode loads the PFX with =Get-PfxCertificate= and signs
+  with =Set-AuthenticodeSignature=. In a session without an interactive
+  logon (ssh; a CI runner's service account may be the same), loading the
+  PFX into the user's key store fails with "Access denied", and
+  =New-SelfSignedCertificate= fails likewise (=NTE_PERM=). So an MSI build
+  with =WIN_CSC_LINK= cannot sign there, and the e2e test had to sign with
+  its own certificate loaded as
+  =X509Certificate2(pfx, password, EphemeralKeySet)=, which
+  =Set-AuthenticodeSignature= accepts.
+
+* Expected
+
+  Packaging.md says the end-to-end test signs with the development
+  certificate through the same path as local builds. The signer should load
+  the PFX with an ephemeral key set (or otherwise without the user key
+  store), so it works in any session.

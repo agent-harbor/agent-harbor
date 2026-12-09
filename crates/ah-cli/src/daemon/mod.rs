@@ -55,10 +55,13 @@ pub fn this_process_exits_after_the_daemon() {
 }
 pub mod footprint;
 pub mod handover;
+#[cfg(test)]
+mod host_config_tests;
 pub mod hub_database;
 pub mod idle;
 pub mod launchd_start;
 mod live_runners;
+pub(crate) mod manifest_reads_log;
 pub mod modes;
 pub(crate) mod nofile;
 pub mod queue_writer;

@@ -10,17 +10,18 @@
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
     FilterQuery, InboxClaim, InboxClaimRequest, InboxCursorMoveRequest, InboxCursorMoveResponse,
-    InboxResponse,
+    InboxManagerStopped, InboxResponse,
 };
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 
 use crate::ServerResult;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::inbox_cursors::Direction;
+use crate::manager_consent::ManagerCaller;
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
@@ -78,7 +79,8 @@ pub async fn get_inbox(
         .as_deref()
         .map(|name| cursor_key(&state, &tenant_ctx, principal.as_deref(), name))
         .transpose()?;
-    let mut inbox = read_caller_inbox(&state, &tenant_ctx, &team_ctx, scope).await?;
+    let mut inbox =
+        read_caller_inbox(&state, &tenant_ctx, &team_ctx, principal.as_deref(), scope).await?;
     if let Some(key) = key {
         let walk = crate::inbox_cursors::read_cursor(&state.db, &key).await.map_err(|error| {
             ServerError::Internal(format!("the inbox cursor could not be read: {error:#}"))
@@ -93,12 +95,14 @@ pub async fn get_inbox(
 }
 
 /// The caller's inbox, as `GET /api/v1/inbox` lists it: scoped like the
-/// session list and narrowed by `scope`, with a fleet's items on a daemon
-/// that has one. The cursor routes walk this same order.
+/// session list and narrowed by `scope`, with the caller's unreviewed notes
+/// (`crate::inbox::NoteReader`), and with a fleet's items on a daemon that
+/// has one. The cursor routes walk this same order.
 pub(crate) async fn read_caller_inbox(
     state: &AppState,
     tenant_ctx: &TenantContext,
     team_ctx: &ah_local_db::TeamContext,
+    principal: Option<&AuthenticatedTenantPrincipal>,
     scope: InboxQuery,
 ) -> ServerResult<InboxResponse> {
     // The same scoping as the session list: the tenant's sessions, the
@@ -115,9 +119,19 @@ pub(crate) async fn read_caller_inbox(
         project_id: scope.project_id,
         ..FilterQuery::default()
     };
-    let inbox = crate::inbox::inbox_for(state, &filters, &org_id, team, allow_unscoped)
-        .await
-        .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
+    let notes = crate::inbox::NoteReader {
+        user: crate::handlers::voice_notes::note_user(state, principal),
+    };
+    let inbox = crate::inbox::caller_inbox_for(
+        state,
+        &filters,
+        &org_id,
+        team,
+        allow_unscoped,
+        Some(&notes),
+    )
+    .await
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
     // A daemon with a fleet serves its servers' items too
     // (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
     // daemon"); a server without one serves its own unchanged.
@@ -254,7 +268,14 @@ async fn move_inbox_cursor(
             ServerError::BadRequest(format!("not an inbox cursor move: {error}"))
         })?
     };
-    let inbox = read_caller_inbox(state, &caller.tenant_ctx, &caller.team_ctx, scope).await?;
+    let inbox = read_caller_inbox(
+        state,
+        &caller.tenant_ctx,
+        &caller.team_ctx,
+        caller.principal.as_ref(),
+        scope,
+    )
+    .await?;
     let order = item_ids(&inbox);
     let outcome = crate::inbox_cursors::move_cursor(&state.db, &key, &order, dir, &request)
         .await
@@ -286,8 +307,103 @@ async fn move_inbox_cursor(
 #[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct InboxClaimReleaseQuery {
-    /// The session id of the Manager releasing its claim.
-    pub claimant: String,
+    /// The claimant whose claim is released. Every caller names it except a
+    /// Manager session releasing with its own token, whose claimant is its own
+    /// session id: for that caller it may be left out, and naming any other
+    /// claimant is refused `403`.
+    #[serde(default)]
+    pub claimant: Option<String>,
+}
+
+/// The claimant a claim or release is made under. For a Manager token
+/// (`manager` names its session) it is that session, from the token's signed
+/// claim: a named claimant that is absent, empty or that session is taken as
+/// it, and any other (an `evaluation-scheduler:` key, another session) is
+/// refused `403`, so a Manager session never claims, renews or releases as a
+/// scheduler or another session. Every other caller must name one: `400`
+/// without.
+fn claimant_for(manager: Option<&str>, named: Option<&str>, what: &str) -> ServerResult<String> {
+    let named = named.map(str::trim).filter(|named| !named.is_empty());
+    match (manager, named) {
+        (Some(manager), None) => Ok(manager.to_string()),
+        (Some(manager), Some(named)) if named == manager => Ok(manager.to_string()),
+        (Some(manager), Some(named)) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "manager_claim_refused",
+                manager_session = %manager,
+                claimant = %named,
+                "refused a Manager's claim under another claimant"
+            );
+            Err(ServerError::Forbidden(format!(
+                "a Manager token's {what} is made only under its own Manager session id \
+                 ({manager}), not as {named}"
+            )))
+        }
+        (None, Some(named)) => Ok(named.to_string()),
+        (None, None) => Err(ServerError::BadRequest(format!(
+            "a {what} names its claimant"
+        ))),
+    }
+}
+
+/// The Manager session a request's validated token names, if any.
+fn manager_of(manager: Option<&Extension<ManagerCaller>>) -> Option<&str> {
+    manager.and_then(|Extension(caller)| caller.0.as_deref())
+}
+
+/// For a Manager token's claim: the session of the waiting item `item_id`, as
+/// [`waiting_item_session`] answers, once the item session's consent to the
+/// item's act is enforced ([`crate::manager_consent::act_for_item`],
+/// [`crate::manager_consent::enforce_manager_consent`], which also checks
+/// that the token names a Manager session of the caller's tenant). The item's
+/// kind is read from the caller's whole inbox, which is the one-item read's
+/// own fallback ([`crate::inbox::item_waits`]), so the two agree on whether it
+/// waits. `Ok(None)` when it does not wait (`404`).
+async fn consented_item_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &ah_local_db::TeamContext,
+    manager: &ManagerCaller,
+    item_id: &str,
+) -> ServerResult<Option<String>> {
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let team = team_ctx.team().map(|team| team.as_str());
+    let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    let inbox = Box::pin(crate::inbox::inbox_for(
+        state,
+        &FilterQuery::default(),
+        &org_id,
+        team,
+        allow_unscoped,
+    ))
+    .await
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
+    let Some(item) = inbox.items.into_iter().find(|item| item.id == item_id) else {
+        return Ok(None);
+    };
+    let kind = crate::inbox::inbox_kind(item.kind);
+    let Some(act) = crate::manager_consent::act_for_item(kind, item.question.is_some()) else {
+        return Err(ServerError::Forbidden(format!(
+            "inbox item {item_id} is a {} item, which is a person's to decide: no session's \
+             consent lets a Manager claim it",
+            kind.as_str()
+        )));
+    };
+    // Every kind a Manager may claim is raised by a session; an item without
+    // one (an unreviewed note) was refused above as a person's.
+    let Some(session_id) = item.session.map(|session| session.id) else {
+        return Ok(None);
+    };
+    crate::manager_consent::enforce_manager_consent(
+        state,
+        tenant_ctx,
+        Some(manager),
+        &session_id,
+        act,
+    )
+    .await?;
+    Ok(Some(session_id))
 }
 
 /// The session of `item_id` when the item waits in this server's inbox, as
@@ -318,6 +434,30 @@ async fn waiting_item_session(
     Ok(crate::inbox_claims::item_session(item_id).filter(|_| waits).map(str::to_string))
 }
 
+/// Whether `item_id` is an item of the inbox of the caller's organization,
+/// whatever its team: what a feedback request's `reframes` must name
+/// (`specs/REST-Service/API.md` § Feedback, `reframes`; FM-AREQ55). The same
+/// one-item read a claim makes ([`waiting_item_session`]), at the
+/// organization's scope.
+pub(crate) async fn item_in_organization(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    item_id: &str,
+) -> ServerResult<bool> {
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    Box::pin(crate::inbox::item_waits(
+        state,
+        &FilterQuery::default(),
+        &org_id,
+        None,
+        allow_unscoped,
+        item_id,
+    ))
+    .await
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))
+}
+
 /// The contract form of a claim.
 pub(crate) fn claim_body(claim: &crate::inbox_claims::InboxClaim) -> InboxClaim {
     InboxClaim {
@@ -343,7 +483,8 @@ fn now_ms(state: &AppState) -> u64 {
     request_body = InboxClaimRequest,
     responses(
         (status = 200, description = "Claimed, or renewed by the same claimant", body = InboxClaim),
-        (status = 400, description = "No claimant named"),
+        (status = 400, description = "No claimant named, by a caller other than a Manager session (whose claimant is its own session id)"),
+        (status = 403, description = "A Manager token named a claimant other than its own Manager session, or the item's session has not consented to the item's act"),
         (status = 404, description = "The item is not waiting"),
         (status = 409, description = "Another Manager holds the item", body = InboxClaim),
         (status = 503, description = "A direct session's origin is unreachable or did not answer (origin_unreachable, origin_no_answer): no claim was taken")
@@ -356,20 +497,47 @@ fn now_ms(state: &AppState) -> u64 {
 /// stream (`claimItem`), and the origin's answer is relayed unchanged: this
 /// server keeps no claim of its own for it, so the origin's scheduler and
 /// every other one see one claim.
+///
+/// A Manager session claims with its own token (`specs/REST-Service/API.md`
+/// § Claim an inbox item, "A Manager session's own claim"): under its session
+/// id ([`claimant_for`]), and only on an item whose session consented to the
+/// item's act ([`consented_item_session`]). Its body may leave the claimant
+/// out, or be absent.
 pub async fn claim_inbox_item(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    manager: Option<Extension<ManagerCaller>>,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
-    Json(request): Json<InboxClaimRequest>,
+    body: Bytes,
 ) -> Response {
-    let claimant = request.claimant.trim();
-    if claimant.is_empty() {
-        return ServerError::BadRequest("a claim names its claimant".into()).into_response();
-    }
+    let request: InboxClaimRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        InboxClaimRequest { claimant: None }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(error) => {
+                return ServerError::BadRequest(format!("an unreadable claim: {error}"))
+                    .into_response();
+            }
+        }
+    };
+    let manager_session = manager_of(manager.as_ref());
+    let claimant = match claimant_for(manager_session, request.claimant.as_deref(), "claim") {
+        Ok(claimant) => claimant,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let claimant = claimant.as_str();
     // This server authorizes the caller itself (the item is in the inbox the
-    // caller sees) before it relays.
-    let session_id = match waiting_item_session(&state, &tenant_ctx, &team_ctx, &item_id).await {
+    // caller sees, and for a Manager the item's session consented) before it
+    // relays.
+    let waiting = match manager.as_ref() {
+        Some(Extension(caller)) if caller.0.is_some() => {
+            consented_item_session(&state, &tenant_ctx, &team_ctx, caller, &item_id).await
+        }
+        _ => waiting_item_session(&state, &tenant_ctx, &team_ctx, &item_id).await,
+    };
+    let session_id = match waiting {
         Ok(Some(session_id)) => session_id,
         Ok(None) => return not_waiting(&item_id),
         Err(error) => return error.into_response(),
@@ -398,6 +566,8 @@ pub async fn claim_inbox_item(
     params(("itemId" = String, Path, description = "The inbox item's id"), InboxClaimReleaseQuery),
     responses(
         (status = 204, description = "The caller holds no claim on the item now"),
+        (status = 400, description = "No claimant named, by a caller other than a Manager session (whose claimant is its own session id)"),
+        (status = 403, description = "A Manager token named a claimant other than its own Manager session"),
         (status = 503, description = "A direct session's origin is unreachable or did not answer (origin_unreachable, origin_no_answer): nothing was released")
     ),
     tag = "sessions"
@@ -405,14 +575,25 @@ pub async fn claim_inbox_item(
 /// Release the caller's claim on an item. Idempotent: releasing a claim the
 /// caller does not hold (it lapsed, was released, or is another Manager's)
 /// changes nothing and still answers `204`. A direct session's item is
-/// released at its origin (`releaseClaim`), as it was claimed there.
+/// released at its origin (`releaseClaim`), as it was claimed there. A
+/// Manager token releases only its own session's claim ([`claimant_for`]),
+/// with no consent check; its query may leave the claimant out.
 pub async fn release_inbox_item_claim(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    manager: Option<Extension<ManagerCaller>>,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     Query(query): Query<InboxClaimReleaseQuery>,
 ) -> Response {
+    let claimant = match claimant_for(
+        manager_of(manager.as_ref()),
+        query.claimant.as_deref(),
+        "release",
+    ) {
+        Ok(claimant) => claimant,
+        Err(refusal) => return refusal.into_response(),
+    };
     // Only an item in the caller's inbox is released, as only such an item
     // is claimed: a caller outside its scope cannot free another
     // organization's item for a second Manager.
@@ -421,7 +602,7 @@ pub async fn release_inbox_item_claim(
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
         Err(error) => return error.into_response(),
     };
-    let claimant = query.claimant.trim();
+    let claimant = claimant.as_str();
     match crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await {
         Ok(Some(direct)) => relayed(
             state
@@ -514,6 +695,155 @@ fn release_held_here(state: &AppState, item_id: &str, claimant: &str) -> Respons
         state.inbox.change_signal().notify_waiters();
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The user answers `session_id` now: the user's send wins over a composing
+/// Manager (`specs/Manager-Agent.md` § The evaluation scheduler, "The user's
+/// send wins"; B35, decided 2026-11-26 by operator, relayed by fm-mgr). The
+/// session's items are taken for the operator in this server's claims
+/// ([`crate::inbox_claims::InboxClaims::operator_answers`]): every Manager's
+/// claim on them ends, the evaluations of them running here are cancelled,
+/// and the inbox stream's readers see the claim change.
+pub(crate) fn the_user_answers(state: &AppState, session_id: &str) {
+    let ended = state.config.inbox_claims.operator_answers(session_id, now_ms(state));
+    if !ended.is_empty() {
+        tracing::info!(
+            session_id,
+            claimants = ?ended.iter().map(|claim| claim.claimant.as_str()).collect::<Vec<_>>(),
+            "the user's send ended the Manager's claim"
+        );
+    }
+    state.inbox.change_signal().notify_waiters();
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/items/{itemId}/stop-manager",
+    params(("itemId" = String, Path, description = "The inbox item's id")),
+    responses(
+        (status = 200, description = "The Manager's activity on the item is stopped; the item is the operator's until its wait ends", body = InboxManagerStopped),
+        (status = 403, description = "An agent's credential (session capability token, SDK token) or a Manager's: only the user stops the Manager"),
+        (status = 404, description = "The item is not waiting"),
+        (status = 503, description = "The server that holds the item's claims (a direct session's origin, a fleet session's server) is unreachable or did not answer: nothing was stopped there")
+    ),
+    tag = "sessions"
+)]
+/// Stop the Manager's activity on a waiting item (`specs/REST-Service/API.md`
+/// § Stop the Manager's activity on an item; B35): the Manager's claim on it
+/// ends, its evaluation is cancelled, and no Manager claims the item again
+/// until its wait ends. Answered where the item's claims are held: here, a
+/// direct session's origin (down its reverse stream, `stopManager`), or, on
+/// a daemon, the fleet server that owns the item; the evaluations of it
+/// running here are cancelled too.
+pub async fn stop_inbox_item_manager(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    manager: Option<Extension<crate::manager_consent::ManagerCaller>>,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    // The stop is the user's: an agent's credential, and a Manager's own
+    // token, are refused. A person's UI credential is the user's.
+    if !crate::manager_consent::guarded::users(
+        &headers,
+        manager.as_ref().map(|Extension(caller)| caller),
+    ) {
+        return ServerError::Forbidden(
+            "only the user stops a Manager's activity on an item; an agent's or a Manager's \
+             credential cannot"
+                .to_string(),
+        )
+        .into_response();
+    }
+    match waiting_item_session(&state, &tenant_ctx, &team_ctx, &item_id).await {
+        Ok(Some(session_id)) => {
+            match crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id)
+                .await
+            {
+                Ok(Some(direct)) => {
+                    let answer = state
+                        .daemon_channels
+                        .request_stop_manager(
+                            tenant_ctx.org_id().as_str(),
+                            &direct.origin_device_id,
+                            &session_id,
+                            &item_id,
+                        )
+                        .await;
+                    // This server's own scheduler claims the item at the
+                    // origin; its evaluation here ends too, once the origin
+                    // ended the claim (so its release finds nothing to free).
+                    state.config.inbox_claims.cancel_evaluations(&session_id);
+                    relayed(answer)
+                }
+                Ok(None) => stop_held_here(&state, &item_id),
+                Err(error) => error.into_response(),
+            }
+        }
+        Ok(None) => stop_on_fleet(&state, &item_id).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// [`stop_inbox_item_manager`] for an item this server does not list: on a
+/// daemon, an item of a session one of its fleet servers holds, stopped on
+/// that server, the evaluations of it running here cancelled; otherwise not
+/// waiting.
+async fn stop_on_fleet(state: &AppState, item_id: &str) -> Response {
+    let Some(session_id) = crate::inbox_claims::item_session(item_id) else {
+        return not_waiting(item_id);
+    };
+    let Some(upstream) = crate::handlers::fleet_sessions::upstream(state) else {
+        return not_waiting(item_id);
+    };
+    let Some(entry) =
+        crate::handlers::fleet_sessions::find_fleet_session(upstream.as_ref(), session_id)
+    else {
+        return not_waiting(item_id);
+    };
+    let stopped = upstream.stop_manager(&entry.server, item_id).await;
+    // This server's scheduler may be evaluating the item, its claim on that
+    // server: it ends once the server ended the claim.
+    state.config.inbox_claims.cancel_evaluations(session_id);
+    match stopped {
+        Ok(stopped) => (StatusCode::OK, Json(stopped)).into_response(),
+        Err(error) => ServerError::from(error).into_response(),
+    }
+}
+
+/// Stop the Manager on the item `item_id` of `session_id` on this server,
+/// never relaying it: what a daemon answers the `stopManager` request its
+/// reverse stream carries with, as its own route answers a local caller
+/// (`200`, or `404` for an item of that session that is not waiting here).
+pub async fn stop_inbox_item_manager_here(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &ah_local_db::TeamContext,
+    session_id: &str,
+    item_id: &str,
+) -> Response {
+    match waiting_item_session(state, tenant_ctx, team_ctx, item_id).await {
+        Ok(Some(waiting)) if waiting == session_id => stop_held_here(state, item_id),
+        Ok(_) => not_waiting(item_id),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Stop the Manager on `item_id` in this server's own claims
+/// ([`crate::inbox_claims::InboxClaims::stop_manager`]): `200` naming the
+/// claim it ended, if any; the inbox stream's readers see the change.
+fn stop_held_here(state: &AppState, item_id: &str) -> Response {
+    let ended = state.config.inbox_claims.stop_manager(item_id, now_ms(state));
+    state.inbox.change_signal().notify_waiters();
+    (
+        StatusCode::OK,
+        Json(InboxManagerStopped {
+            item_id: item_id.to_string(),
+            ended: ended.as_ref().map(claim_body),
+        }),
+    )
+        .into_response()
 }
 
 fn not_waiting(item_id: &str) -> Response {

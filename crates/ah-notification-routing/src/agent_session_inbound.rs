@@ -11,6 +11,7 @@
 //! | `feedback.responded`     | a feedback request this agent parked is answered                   | `ah feedback show <id> --task <task>`        |
 //! | `manager.corrected`      | the Manager Agent delivers a correction or redirection to it      | `ah session delivery <session> <operation>`  |
 //! | `notification.responded` | a human responds to a notification this agent raised               | `ah agent command reply <notification>`      |
+//! | `session.messaged`       | a message to it is delivered on its notification channel (AREQ7)   | `ah session delivery <session> <operation>`  |
 //!
 //! ## A pointer, never the words
 //!
@@ -31,17 +32,21 @@
 //! working attack.
 //!
 //! The source records handed to the composers below ([`AnsweredFeedback`],
-//! [`ManagerCorrection`], [`AnsweredNotification`]) deliberately **do** carry
+//! [`ManagerCorrection`], [`AnsweredNotification`], [`SessionMessage`]) deliberately **do** carry
 //! the words — the response, the comment, the correction text — because that
 //! is what the producing code path holds. The composers never read those
 //! fields, exactly as `finished_summary` never reads a worker's narrative;
 //! `tests/agent_session_inbound.rs` pins it with attacker-shaped text.
 //!
-//! ## Admitted unconditionally, within the three kinds
+//! ANC-AREQ7 lets a `session.messaged` from a sender the hub authenticated
+//! as a session carry its text inline, framed; nothing authenticates a sender
+//! as a session yet, so every `session.messaged` is a pointer.
+//!
+//! ## Admitted unconditionally, within the four kinds
 //!
 //! Class 3 is admitted without a threshold because the sender is waiting and
 //! a dropped correction is worse than a noisy one. It is still default-deny:
-//! [`register_inbound_message_producers`] admits these three kinds and no
+//! [`register_inbound_message_producers`] admits these four kinds and no
 //! neighbour of them.
 
 use crate::agent_admission::{AdmissionAllowlist, AdmissionClass};
@@ -58,7 +63,7 @@ use crate::store::NotificationStore;
 pub const INBOUND_MESSAGE_SOURCE: &str = "agent_harbor:inbound_messages";
 
 /// A publisher for the class-3 kinds over `store`'s database — the same file
-/// the recipient's `ah agent monitor` reads — with exactly those kinds armed.
+/// the recipient's `ah agent notifications` reads — with exactly those kinds armed.
 #[must_use]
 pub fn inbound_message_publisher(store: &NotificationStore) -> AgentSessionProgress {
     let mut allowlist = AdmissionAllowlist::new();
@@ -139,6 +144,10 @@ pub const MANAGER_CORRECTED: &str = "manager.corrected";
 /// raised.
 pub const NOTIFICATION_RESPONDED: &str = "notification.responded";
 
+/// `session.messaged` — a message addressed to this agent was delivered on its
+/// notification channel instead of being typed into its terminal (ANC-AREQ7).
+pub const SESSION_MESSAGED: &str = "session.messaged";
+
 /// The validated [`EventKind`] for [`FEEDBACK_RESPONDED`].
 ///
 /// # Panics
@@ -169,18 +178,29 @@ pub fn notification_responded_kind() -> EventKind {
     EventKind::new(NOTIFICATION_RESPONDED).expect("`notification.responded` is a valid event kind")
 }
 
-/// Register **exactly** the three class-3 kinds, in class 3.
+/// The validated [`EventKind`] for [`SESSION_MESSAGED`].
 ///
-/// One registrar for the three because they share one detector shape — a
-/// response recorded against a request Agent Harbor holds a record of — and
+/// # Panics
+///
+/// Never in practice; see [`feedback_responded_kind`].
+#[must_use]
+pub fn session_messaged_kind() -> EventKind {
+    EventKind::new(SESSION_MESSAGED).expect("`session.messaged` is a valid event kind")
+}
+
+/// Register **exactly** the four class-3 kinds, in class 3.
+///
+/// One registrar for the four because they share one detector shape — a
+/// message or response recorded against a record Agent Harbor holds — and
 /// the spec admits them as a set. Every process that hosts one of their
 /// producing paths (the REST server's feedback, delivery and notification
-/// endpoints) arms all three.
+/// endpoints) arms all four.
 pub fn register_inbound_message_producers(allowlist: &mut AdmissionAllowlist) {
     for kind in [
         feedback_responded_kind(),
         manager_corrected_kind(),
         notification_responded_kind(),
+        session_messaged_kind(),
     ] {
         allowlist.register(kind, AdmissionClass::MessagesAddressedToThisAgent);
     }
@@ -212,6 +232,50 @@ pub struct ManagerCorrection<'a> {
     pub operation_id: &'a str,
     /// The correction's text. **Never read by the composer.**
     pub message: &'a str,
+}
+
+/// Who sent a [`SessionMessage`], as the summary names them: a role. Only
+/// roles the hub vouches for are named: one the server itself recorded, or a
+/// privileged credential asserted (`authorize_prompt_from` refuses a non-owner
+/// sender kind to any other credential). None of them is an identity the hub
+/// authenticated, so the sender's words stay behind the retrieval command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageSender {
+    /// Another agent (a `peer_agent` or `agent` sender).
+    Agent,
+    /// Agent Harbor itself: an automation, a webhook, a system route.
+    Automation,
+    /// A sender whose recorded identity names no role Agent Harbor
+    /// recognises.
+    Unidentified,
+}
+
+impl MessageSender {
+    /// How a one-line summary names the sender.
+    #[must_use]
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::Agent => "another agent",
+            Self::Automation => "an Agent Harbor automation",
+            Self::Unidentified => "a sender Agent Harbor could not identify",
+        }
+    }
+}
+
+/// A message delivered to a session on its notification channel (ANC-AREQ7).
+#[derive(Debug, Clone)]
+pub struct SessionMessage<'a> {
+    /// The session the message was delivered to — the recipient.
+    pub session_id: &'a str,
+    /// The durable delivery operation that carried it; the id the retrieval
+    /// command resolves.
+    pub operation_id: &'a str,
+    /// The message's text. **Never read by the composer**: the sender was not
+    /// authenticated as a session, so its words stay behind the retrieval
+    /// command.
+    pub message: &'a str,
+    /// Who sent it.
+    pub sender: MessageSender,
 }
 
 /// A notification an agent raised that a human just responded to.
@@ -290,7 +354,36 @@ pub fn manager_corrected_event(
         ),
     )
     .with_follow_up(session_delivery_command(&session_id, &operation_id))
-    .with_correlation_id(format!("delivery:{operation_id}")))
+    .with_correlation_id(delivery_correlation_id(&operation_id)))
+}
+
+/// Compose the `session.messaged` event for `message`: a pointer naming the
+/// sender and the delivery, whose `follow_up` reads the text.
+///
+/// Reads the ids and the sender, and nothing else.
+pub fn session_messaged_event(
+    source: &str,
+    message: &SessionMessage<'_>,
+) -> Result<NewEvent, PointerIdError> {
+    let session_id = PointerId::new("session id", message.session_id)?;
+    let operation_id = PointerId::new("delivery operation id", message.operation_id)?;
+    Ok(NewEvent::substrate(
+        session_messaged_kind(),
+        EventSeverity::Info,
+        source,
+        format!(
+            "{} sent session {session_id} a message (delivery {operation_id})",
+            message.sender.describe()
+        ),
+    )
+    .with_follow_up(session_delivery_command(&session_id, &operation_id))
+    .with_correlation_id(delivery_correlation_id(&operation_id)))
+}
+
+/// The `correlation_id` of the pointer a delivery operation publishes, so a
+/// replay refreshes one entry and the entry can be found again.
+fn delivery_correlation_id(operation_id: &PointerId) -> String {
+    format!("delivery:{operation_id}")
 }
 
 /// Compose the `notification.responded` event for `answered`.
@@ -359,6 +452,67 @@ impl AgentSessionProgress {
         Ok(self.queue().append(org_id, correction.session_id, event).await?)
     }
 
+    /// Publish `session.messaged` into the recipient session's own queue.
+    pub async fn publish_session_messaged(
+        &self,
+        org_id: &str,
+        message: &SessionMessage<'_>,
+    ) -> Result<NotificationEvent, InboundPublishError> {
+        let event = session_messaged_event(self.source(), message)?;
+        Ok(self.queue().append(org_id, message.session_id, event).await?)
+    }
+
+    /// Whether the `session.messaged` pointer delivery `operation_id`
+    /// published reached `session_id`'s agent: one of the readers that write
+    /// events into the agent (the session's own monitor, the hook, the
+    /// Active Proxy note, TUI injection) has passed it. `None` when no such
+    /// pointer was published (or its id is not a plain identifier).
+    pub async fn session_message_reached_agent(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<bool>, QueueError> {
+        let Ok(operation_id) = PointerId::new("delivery operation id", operation_id) else {
+            return Ok(None);
+        };
+        let correlation_id = delivery_correlation_id(&operation_id);
+        let readers = crate::agent_session_channel::AGENT_DELIVERING_READERS;
+        // Either backend (a PostgreSQL hub keeps the queue in its database).
+        let (event_id, furthest): (Option<i64>, Option<i64>) =
+            crate::queue_pool::queue_dispatch!(self.queue().pool(), |p, d| {
+                // `(org_id, session_id, kind, correlation_id)` is the queue's
+                // unique coalescing index, so this is an index lookup.
+                let event_id: Option<i64> = sqlx::query_scalar(&d.sql(
+                    "SELECT id FROM agent_session_events \
+                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ?",
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(SESSION_MESSAGED)
+                .bind(correlation_id.as_str())
+                .fetch_optional(p)
+                .await?;
+                let furthest: Option<i64> = sqlx::query_scalar(&d.sql(
+                    "SELECT MAX(last_id) FROM agent_session_reader_cursors \
+                     WHERE org_id = ? AND session_id = ? AND reader IN (?, ?, ?, ?)",
+                ))
+                .bind(org_id)
+                .bind(session_id)
+                .bind(readers[0])
+                .bind(readers[1])
+                .bind(readers[2])
+                .bind(readers[3])
+                .fetch_one(p)
+                .await?;
+                Ok::<_, QueueError>((event_id, furthest))
+            })?;
+        let Some(event_id) = event_id else {
+            return Ok(None);
+        };
+        Ok(Some(furthest.is_some_and(|furthest| furthest >= event_id)))
+    }
+
     /// Publish `notification.responded` into the queue of the session that
     /// raised the notification.
     pub async fn publish_notification_responded(
@@ -384,10 +538,11 @@ mod tests {
             notification_responded_kind().as_str(),
             NOTIFICATION_RESPONDED
         );
+        assert_eq!(session_messaged_kind().as_str(), SESSION_MESSAGED);
     }
 
     #[test]
-    fn the_registrar_admits_the_three_kinds_in_class_three_only() {
+    fn the_registrar_admits_the_four_kinds_in_class_three_only() {
         let mut allowlist = AdmissionAllowlist::new();
         register_inbound_message_producers(&mut allowlist);
         assert_eq!(
@@ -396,9 +551,10 @@ mod tests {
                 feedback_responded_kind(),
                 manager_corrected_kind(),
                 notification_responded_kind(),
+                session_messaged_kind(),
             ]
         );
-        assert_eq!(allowlist.len(), 3);
+        assert_eq!(allowlist.len(), 4);
     }
 
     /// The spec's own example, verbatim apart from the `--task` the real

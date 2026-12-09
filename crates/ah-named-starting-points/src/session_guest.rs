@@ -120,21 +120,21 @@ pub enum SessionGuestError {
     },
     /// The copy on the machine, or the executor's file at copy time, is not
     /// the binary that was checked before the launch.
+    ///
+    /// Boxed (`clippy::result_large_err`): this is the enum's largest
+    /// variant, and `SessionGuestError` is the `Err` of many functions.
     #[error(
         "the `ah` copied to {target} does not match {path} as checked before the launch \
-         ({expected}): the copy on {target} is {remote}, the executor's file is now {local}"
+         ({expected}): the copy on {target} is {remote}, the executor's file is now {local}",
+        target = details.target,
+        path = details.path.display(),
+        expected = details.expected,
+        remote = details.remote,
+        local = details.local,
     )]
     ChecksumMismatch {
-        /// The target.
-        target: String,
-        /// The configured path.
-        path: PathBuf,
-        /// The digest checked before the launch.
-        expected: String,
-        /// The copy's digest on the machine.
-        remote: String,
-        /// The executor's file's digest after the copy.
-        local: String,
+        /// The mismatch details.
+        details: Box<ChecksumMismatchDetails>,
     },
     /// A step on the machine failed.
     #[error("{step} failed on {target} (exit {status}): {output}")]
@@ -151,6 +151,21 @@ pub enum SessionGuestError {
     /// The channel failed.
     #[error(transparent)]
     Channel(#[from] DeliveryError),
+}
+
+/// [`SessionGuestError::ChecksumMismatch`]'s fields, boxed out of the enum.
+#[derive(Debug)]
+pub struct ChecksumMismatchDetails {
+    /// The target.
+    pub target: String,
+    /// The configured path.
+    pub path: PathBuf,
+    /// The digest checked before the launch.
+    pub expected: String,
+    /// The copy's digest on the machine.
+    pub remote: String,
+    /// The executor's file's digest after the copy.
+    pub local: String,
 }
 
 /// The static Linux `ah` a plain instance is given, checked before anything
@@ -267,11 +282,13 @@ fn provision_in(
         .unwrap_or_else(|e| format!("unreadable ({e})"));
     if remote != binary.digest || local != binary.digest {
         return Err(SessionGuestError::ChecksumMismatch {
-            target: target.declaration().name.clone(),
-            path: binary.path.clone(),
-            expected: binary.digest.clone(),
-            remote,
-            local,
+            details: Box::new(ChecksumMismatchDetails {
+                target: target.declaration().name.clone(),
+                path: binary.path.clone(),
+                expected: binary.digest.clone(),
+                remote,
+                local,
+            }),
         });
     }
     let staging_q = shell_quote(staging);

@@ -1,0 +1,95 @@
+#+TITLE: An upload of the old generation can write into a recording that a failed re-import emptied
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ b82c7d4145
+  :area: crates/ah-rest-server/src/handlers/session_import.rs, crates/ah-rest-server/src/handlers/recording.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign batch k001 (2026-12-05), cluster session-import-search-archive
+  :END:
+
+* Observed
+
+  =complete_reimport= removes =events.ahr= inside the database transaction,
+  before its commit:
+
+  #+begin_example
+  $ git grep -n "remove_recording_events(\|tx.commit()" -- crates/ah-rest-server/src/handlers/session_import.rs
+  ...
+  crates/ah-rest-server/src/handlers/session_import.rs:864:    remove_recording_events(state, events_guard.as_ref(), session_id)
+  crates/ah-rest-server/src/handlers/session_import.rs:905:    tx.commit().await.map_err(|e| internal(e.into()))?;
+  #+end_example
+
+  A crash, or an error from any statement between the two lines
+  (=RecordingsIndexStore::truncate_on=, the recording summary, the wait
+  state, =session_index::delete_entry=, the commit itself), rolls the row
+  back to the placeholder hash with the old =recording_generation= and the
+  old =acknowledged_seq=, while the file stays removed.
+
+  The recording routes check only the generation, never the placeholder:
+
+  #+begin_example
+  $ git grep -n "REIMPORT_PENDING" -- crates
+  crates/ah-rest-server/src/handlers/session_import.rs:95:const REIMPORT_PENDING_SHA256: &str =
+  crates/ah-rest-server/src/handlers/session_import.rs:527:/// A lowercase hex SHA-256 other than [`REIMPORT_PENDING_SHA256`].
+  crates/ah-rest-server/src/handlers/session_import.rs:531:        && value != REIMPORT_PENDING_SHA256
+  crates/ah-rest-server/src/handlers/session_import.rs:747:                native_sha256: REIMPORT_PENDING_SHA256,
+  crates/ah-rest-server/src/handlers/session_import.rs:809:/// The second half of a re-import claimed with [`REIMPORT_PENDING_SHA256`]:
+  crates/ah-rest-server/src/handlers/session_import.rs:1129:        bad.native_sha256 = REIMPORT_PENDING_SHA256.to_string();
+  #+end_example
+
+  (=handlers/recording.rs= =require_current_generation= compares the
+  presented generation with the stored one and nothing else.) So an upload
+  of the old generation still in flight passes the check, appends its
+  frames past the old =acknowledged_seq= into a new, empty =events.ahr=,
+  and may finalize it: until a later registration of the same native file
+  re-imports, the server holds a finalized recording without its first
+  frames.
+
+* Expected
+
+  [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "Native-file check" (the =reimport=
+  bullet) and "Recording generation": while a session's stored hash is the
+  placeholder, its =recording/append= and =recording/finalize= are answered
+  =409= whatever generation they name, and change neither =events.ahr= nor
+  the index row.
+
+* Evidence
+
+  The searches above, run at =b82c7d4145= on 2026-12-05. The window was
+  not provoked: it needs a crash or a failed statement between the removal
+  and the commit while an earlier client's upload is still running.
+
+  The finding came from a reading of the spec (cluster
+  session-import-search-archive, 2026-11-29 snapshot =8b3c12e154=). The
+  independent checker corrected it: the placeholder already makes the next
+  /registration/ re-import, so registrations recover; the defect is the
+  upload of the old generation, and the sentence of the spec that said the
+  generation and the empty recording "commit or roll back together".
+
+* Suggested direction
+
+  In =require_current_generation= (or beside it, under the same events
+  lock), read the imported session's stored =native_sha256= and refuse a
+  placeholder with =409= (="re-import pending; register again"=).
+
+* Related
+
+  - [[file:2026-12-01-an-imported-session-that-grew-after-finalize-is-refused-its-second-finalize.org][2026-12-01-an-imported-session-that-grew-after-finalize-is-refused-its-second-finalize.org]] (another state the generation check alone does not explain; different path).
+
+* Confirmation
+
+  Demonstrated by the searches under * Observed. The regression test the
+  fix owes is an =ah-rest-server= =session_import_api= test: register and
+  upload an imported session at generation 1, then set its stored
+  =native_sha256= to the placeholder (the state a failed re-import leaves),
+  then =recording/append= with =X-AH-Recording-Generation: 1=. Today it is
+  accepted; after the fix it is =409= and =events.ahr= is unchanged. The
+  control is the same append after a completed registration, accepted at
+  the generation the registration returned. No expected-failure test was
+  added now: Rust's test harness has no strict expected-failure marker,
+  and a =provisional/= branch would put a whole-workspace pre-push lint
+  on this host for an assertion the searches already demonstrate.

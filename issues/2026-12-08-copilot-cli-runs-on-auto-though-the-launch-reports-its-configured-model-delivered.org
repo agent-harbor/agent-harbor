@@ -1,0 +1,79 @@
+#+TITLE: Copilot CLI runs on Auto though the launch reports its configured model delivered
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: arch (x86-64 Linux), agent-harbor =sac= with the SAC-M8 residuals, Copilot CLI 1.0.105, the GitHub CLI's login (individual plan)
+  :area: =crates/ah-scenario-format/src/agent_question/config_facet/session_settings.rs= (Copilot's =agents.copilot.model= record, =SessionForm::LauncherModel=), =crates/ah-agents/src/copilot.rs= (=--model=, =COPILOT_MODEL=)
+  :END:
+
+* Observed
+
+  A SAC-M8 matrix run with =[agent-config.agents.copilot] model =
+  "claude-haiku-4.5"= in the user layer, the command typed into Copilot
+  CLI's TUI (=AH_SAC_M8_AGENTS=copilot just test-agent-config-e2e=,
+  2026-12-08, =.result/sac-m8-residuals/matrix-copilot-3.log=, evidence
+  =$CARGO_TARGET_TMPDIR/sac-m8/bb46276a-8a64-4cb2-bcd3-54932b5f577b/copilot/=):
+
+  - the launch report lists =agent-config.agents.copilot.model= =delivered=
+    ("the agent is launched with =claude-haiku-4.5="), and the launcher passes
+    a configured default model to Copilot CLI as =--model= and
+    =COPILOT_MODEL= (=CopilotAgent=, the same path that made a headless
+    Copilot CLI exit with 'Model "gpt-4.1" from --model flag is not
+    available', =.result/sac-m8/copilot-run-3.log=);
+  - Copilot CLI did not exit or refuse. It asked its Auto router
+    (=POST /auto=, request =0006=, whose session token names
+    =selected_model: mai-code-2-flash=) and sent the command's turn and its
+    tool round to =mai-code-2-flash= (=0008=, =0009=, =/responses=);
+  - the login's =/models= catalog (=plaintext/0001.response.body= of evidence
+    =5fa6840b-8bfb-46aa-a10c-dff3fc2d2817=) lists =claude-haiku-4.5= with
+    =policy.state: enabled=, and every row of it with
+    =model_picker_enabled: false=.
+
+  The matrix's model check (=sac_m8_launch_report_matches_effect=) fails on
+  that line: "the command's requests name [mai-code-2-flash,
+  mai-code-2-flash], not claude-haiku-4.5".
+
+* Expected
+
+  =specs/Shared-Agent-Configuration/README.md= SAC-AREQ3: "a value reported
+  delivered is in effect in the agent". =Session-Settings.md= § "Model and
+  reasoning effort": =agent-config.agents.<agent>.model= is the "Default
+  model for that agent when the launch names none". Either Copilot CLI runs
+  the configured model, or the report does not list it delivered.
+
+* Notes
+
+  - Not yet known which side drops it: the run's argv was not recorded (the
+    scratch homes and Copilot CLI's session state are removed after a run),
+    so whether Copilot CLI 1.0.105's interactive session received =--model=
+    and fell back to Auto silently (its headless session refuses an
+    unavailable model and exits), or whether the interactive launch lost the
+    argument, needs one measured launch with the argv recorded. The most
+    likely reading is the first: on this login no model is picker-enabled,
+    and Copilot CLI refused every =--model= tried headless
+    (=gpt-5-mini=, =claude-haiku-5.5=, =gpt-4.1=).
+  - Real Copilot runs on the operator's login are stopped (operator ruling,
+    2026-12-08: no probe or test reads the operator's keyring or login). The
+    measurement waits for the Copilot row's test credential.
+  - Copilot's =agents.copilot.model= record is =LAUNCHER= (the launcher's
+    own option), not a measurement of Copilot CLI's interactive session.
+  - Agent Harbor's side, read from the code (2026-12-08, SAC-M8, no Copilot
+    run): the interactive launch carries the model. The record's
+    =LauncherModel= form sets the plan's default model
+    (=DeliveryPlan::model=); =apply_to_launch=
+    (=crates/ah-cli/src/agent_config_launch.rs=) copies it into
+    =AgentLaunchConfig::model= when the launch names none, in
+    =attach_agent_config=, which =run_launch= calls before every
+    adapter's =prepare_launch=; =CopilotAgent::prepare_launch=
+    (=crates/ah-agents/src/copilot.rs=) adds =--model <id>= and
+    =COPILOT_MODEL= in both modes. Test
+    =sac_m8_interactive_copilot_launch_carries_the_configured_model=
+    (=crates/ah-cli/tests/agent_config_sac_m2.rs=): a real interactive
+    =ah copilot= with =[agent-config.agents.copilot] model =
+    "claude-haiku-4.5"= and a recording stand-in for Copilot CLI is run with
+    =--interactive /review src/lib.rs … --model claude-haiku-4.5=; a launch
+    that names =--model gpt-5-mini= keeps it. So the first reading above
+    stands: what remains is how Copilot CLI 1.0.105's interactive session
+    treats the argument, to be measured with the row's test credential.

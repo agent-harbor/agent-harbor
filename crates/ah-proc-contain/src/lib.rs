@@ -225,7 +225,7 @@ pub use id::ContainerId;
 pub use reap_on_drop::ReapOnDrop;
 pub use tier::ContainmentTier;
 pub use timeout::{Deadline, join_within};
-pub use traits::{ContainedProcess, ProcessContainer};
+pub use traits::{ContainedProcess, PauseMechanism, ProcessContainer};
 
 #[cfg(test)]
 mod tests {
@@ -257,6 +257,8 @@ mod tests {
 pub mod command_supervisor;
 #[cfg(unix)]
 pub mod deferral;
+#[cfg(unix)]
+pub mod private_socket;
 #[cfg(unix)]
 pub mod retirement;
 #[cfg(unix)]

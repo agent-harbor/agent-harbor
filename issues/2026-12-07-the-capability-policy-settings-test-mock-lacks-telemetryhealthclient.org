@@ -1,0 +1,26 @@
+#+TITLE: The capability-policy settings test's API mock lacks telemetryHealthClient
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor spend-otel at b36b60f9f48 on gpu-server-002, =just webui-test-unit=, 2026-12-07 (round K of Spend Circuit-Breakers); the files involved are unchanged on agents da56c6be38b and 08521dae63b
+  :area: =webui/app/src/routes/settings/__tests__/CapabilityPolicy.test.tsx=, =webui/app/src/pages/settings/live-services.ts=
+  :owner: the WebUI Settings page ViewModel (ad0af43d591 put =telemetryHealthClient= into =createLiveSettingsServices=); the test is the capability-policy page's
+  :spec: Not specified; [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]] WTA-AREQ3 (proposed)
+  :END:
+
+* Observed
+
+  Three tests of =Capability policy settings page= fail with
+  =[vitest] No "telemetryHealthClient" export is defined on the "~/lib/api"
+  mock= at =createLiveSettingsServices src/pages/settings/live-services.ts:19=.
+  The settings services gained the telemetry health client and the test's
+  =vi.mock('~/lib/api')= does not provide it. The run's log is =~/ah/fixes/spend-otel-g2/scratch/k1/webui-unit-base.log= on gpu-server-002 (the clean base); the same failure is in =webui-unit.log= (the round K tree, whose change touches none of these files).
+
+* Expected
+
+  Not specified by a spec beyond the page's own tests. Proposed: the test
+  mocks every service the settings ViewModel takes (WebUI-Testing-Architecture
+  WTA-AREQ3: a page is a View over a ViewModel whose services the test
+  replaces), so a new settings service does not break an unrelated page's test.

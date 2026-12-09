@@ -133,7 +133,8 @@ impl RecentRecordings {
             return true;
         }
         lock(&self.inner).since_load = Some(Vec::new());
-        let pool = state.db.pool();
+        // The list's newest recordings, read on the read pool (HPA-AREQ5).
+        let pool = state.db.read_pool();
         let ids = match RecordingSummaries::listable_ids(pool, None, Some(RECENT_RECORDINGS_HELD))
             .await
         {
@@ -236,5 +237,68 @@ impl RecentRecordings {
             }
         }
         Some((held, missing))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HPA-AREQ5 (production 0.6.18 hff15): the newest recordings load on
+    /// the read pool, so a session list's candidates come while every
+    /// connection of the main pool is held (as production's saturated pool,
+    /// 10 of 10 in use with about 25 waiting, held them).
+    ///
+    /// Revert check: the load on the main pool again (`state.db.pool()`): it
+    /// waits for a connection past the bound ("the newest recordings waited
+    /// for a main-pool connection").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_newest_recordings_load_while_the_main_pool_is_held() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = crate::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+            database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let (state, aborts) = crate::dependencies::DefaultServerDependencies::new_read_only(config)
+            .await
+            .expect("server state")
+            .into_state_with_abort_handles();
+        // Vacuity guard: a file database has a read pool of its own (on an
+        // in-memory one it is the main pool and this would prove nothing).
+        assert!(
+            !std::ptr::eq(state.db.pool(), state.db.read_pool()),
+            "the file database has its own read pool"
+        );
+
+        let pool = state.db.pool();
+        let size = pool.options().get_max_connections();
+        let mut held = Vec::new();
+        for _ in 0..size {
+            held.push(
+                tokio::time::timeout(Duration::from_secs(10), pool.acquire())
+                    .await
+                    .expect("a main-pool connection within 10 s")
+                    .expect("a main-pool connection"),
+            );
+        }
+
+        let recent = RecentRecordings::default();
+        let loaded = tokio::time::timeout(
+            Duration::from_secs(5),
+            recent.listable_ids(&state, None, Some(50)),
+        )
+        .await;
+        assert!(
+            matches!(loaded, Ok(Some(_))) && recent.loads() == 1,
+            "the newest recordings waited for a main-pool connection (all {size} held): {:?}, \
+             {} loads",
+            loaded.map(|ids| ids.map(|ids| ids.len())),
+            recent.loads()
+        );
+        drop(held);
+        for abort in aborts {
+            abort.abort();
+        }
     }
 }

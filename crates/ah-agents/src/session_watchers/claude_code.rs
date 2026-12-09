@@ -114,6 +114,7 @@ pub const CLAUDE_RECORD_TYPES: &[&str] = &[
     "permission-mode",
     "pr-link",
     "queue-operation",
+    "session-owner",
     "tools-used",
 ];
 
@@ -144,6 +145,9 @@ const CLAUDE_IGNORED_RECORD_TYPES: &[(&str, IgnoredRecordReason)] = &[
     ("atis-latch", IgnoredRecordReason::SessionMetadata),
     ("bridge-session", IgnoredRecordReason::SessionMetadata),
     ("history-suppression", IgnoredRecordReason::SessionMetadata),
+    // The account and organization the session belongs to (ids only), which
+    // Claude Code 2.1.300 and later write (m4's audit, FSA8).
+    ("session-owner", IgnoredRecordReason::SessionMetadata),
     // `fork-context-ref` names the session a fork came from
     // (`parentSessionId`), `continued-in` the session this one was continued
     // in (`continuedInSessionId`; 2.1.280's `/resume` then hides this one).
@@ -2598,6 +2602,35 @@ mod tests {
         for record_type in ["custom-title", "tools-used"] {
             assert!(is_claude_record_type(record_type), "{record_type}");
         }
+    }
+
+    /// FSA8 (m4's audit, 2026-12-05): Claude Code 2.1.300 and later write a
+    /// `session-owner` record, the account and organization a session
+    /// belongs to (`accountUuid`, `organizationUuid`, `sessionId`; ids only,
+    /// "last wins" state). It is session metadata: still handed on with its
+    /// raw line, never converted, and a transcript of only such records is
+    /// a Claude Code transcript with nothing to convert, not another
+    /// format's file. Before, the type was unknown, so a metadata-only
+    /// transcript that held one was refused as unconvertible.
+    #[test]
+    fn session_owner_records_are_session_metadata() {
+        assert!(is_claude_record_type("session-owner"));
+        let line = r#"{"type":"session-owner","accountUuid":"acct-1","organizationUuid":"org-1","sessionId":"s-1"}"#;
+        let record: serde_json::Value = serde_json::from_str(line).expect("json");
+        assert_eq!(
+            ClaudeCodeSessionWatcher::ignored_reason(&record).map(IgnoredRecordReason::as_str),
+            Some("session-metadata")
+        );
+        let (events, _, _) = ClaudeCodeSessionWatcher::new(PathBuf::from("owner.jsonl"))
+            .parse_record(0, line)
+            .expect("a session-owner record parses");
+        assert!(
+            events.iter().all(
+                |event| matches!(event.entry_type, SessionEntryType::Unknown { .. })
+                    && event.raw_json.is_some()
+            ),
+            "handed on with its raw line, not converted: {events:?}"
+        );
     }
 }
 

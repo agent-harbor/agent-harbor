@@ -1,0 +1,45 @@
+launch arguments:
+environment:
+  GOOSE_AUTO_COMPACT_THRESHOLD=0.75
+  GOOSE_CONTEXT_LIMIT=200000
+  GOOSE_MAX_TURNS=8
+  GOOSE_SHELL=/bin/bash
+  GOOSE_CLI_SHOW_THINKING=true
+  GOOSE_CLI_SHOW_COST=true
+files:
+managed-home settings merged key by key:
+report:
+  disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: unverified: not measured: the agent is not installed on the measuring host
+  checkpointing | unsupported | Goose has no checkpoint switch
+  compaction.threshold | delivered | GOOSE_AUTO_COMPACT_THRESHOLD=0.75 in the agent's environment
+  compaction.auto | delivered | holds with no setting: the agent's default
+  context-window | delivered | GOOSE_CONTEXT_LIMIT=200000 in the agent's environment
+  max-turns | delivered | GOOSE_MAX_TURNS=8 in the agent's environment
+  headless-timeout | unsupported | Goose has no run time limit
+  session-retention-days | unsupported | Goose has no session retention setting
+  prompt-history | unsupported | Goose has no prompt-history switch
+  session-titles | unsupported | Goose 1.61.0's source reads no naming switch (`GOOSE_DISABLE_SESSION_NAMING` has no reader)
+  ask-user | unsupported | Goose has no ask-user switch
+  output-style | unsupported | Goose has no output style
+  context.read-other-agents | unsupported | Goose reads `.claude/` unconditionally
+  subagent-delegation | unsupported | Goose has no subagent switch
+  web-search | unsupported | Goose has no web search switch
+  shell | delivered | GOOSE_SHELL=/bin/bash in the agent's environment
+  shell-timeout-secs | unsupported | Goose has no shell timeout setting
+  tool-environment.inherit | unsupported | Goose has no tool-environment policy
+  tool-environment.exclude | unsupported | Goose has no tool-environment policy
+  additional-directories /opt/shared | unsupported | Goose has no additional-directory setting
+  dangerous-command-guard | unsupported | Goose's `SECURITY_PROMPT_ENABLED` is prompt-injection detection, not a destructive-command confirmation
+  ui.vim-mode | unsupported | Goose has no vim mode
+  ui.show-thinking | delivered | GOOSE_CLI_SHOW_THINKING=true in the agent's environment
+  ui.show-costs | delivered | GOOSE_CLI_SHOW_COST=true in the agent's environment
+  ui.tips | unsupported | Goose has no tips setting
+  ui.screen | unsupported | Goose has no screen setting
+  ui.transcript-detail | delivered | holds with no setting: the agent's default
+  agent-sandbox.enabled | unsupported | weakening: Goose has no sandbox of its own (only a Flatpak check)
+  agent-sandbox.filesystem | unsupported | weakening: Goose has no sandbox of its own (only a Flatpak check)
+  agent-sandbox.denied-paths | unsupported | weakening: Goose has no sandbox of its own (only a Flatpak check)
+  agent-sandbox.network | unsupported | weakening: Goose has no sandbox of its own (only a Flatpak check)
+  agent-sandbox.allowed-domains | unsupported | Goose has no sandbox of its own (only a Flatpak check)
+  lsp.enabled | unsupported | Goose has no language-server support
+  lsp.servers.rust-analyzer | unsupported | Goose has no language-server support

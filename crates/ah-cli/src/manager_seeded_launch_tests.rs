@@ -3,6 +3,7 @@
 
 use super::*;
 use ah_config_types::manager::ManagerSeedWatch;
+use ah_domain_types::manager_feed_launch::ManagerSandbox;
 use ah_domain_types::manager_seed::{SeedCall, SeedHandoff, SeedScript, SeedStep};
 
 const S: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
@@ -30,7 +31,7 @@ fn seed(watches: bool) -> SeedAssembly {
         watches: if watches {
             vec![ManagerSeedWatch {
                 name: "fleet-events".into(),
-                command: "ah agent monitor".into(),
+                command: "ah agent notifications".into(),
                 description: None,
             }]
         } else {
@@ -38,6 +39,8 @@ fn seed(watches: bool) -> SeedAssembly {
         },
         env: BTreeMap::from([("PATH".into(), "/tools/bin".into())]),
         operator_env: BTreeMap::from([("TMUX".into(), "/tmp/tmux-1/default,1,0".into())]),
+        sandbox: ManagerSandbox::LocalWithNetwork,
+        account: None,
     }
 }
 
@@ -137,7 +140,7 @@ fn watches_are_armed_through_the_forks_first_message() {
     )
     .unwrap();
     let message = watches_message(&seed(true)).unwrap();
-    assert!(message.contains("`ah agent monitor`") && message.contains("re-arm"));
+    assert!(message.contains("`ah agent notifications`") && message.contains("re-arm"));
     assert!(with.fork.args.contains(&message));
     let without = plan(
         &seed(false),
@@ -177,6 +180,102 @@ fn the_registration_carries_the_shared_launch_configuration() {
     assert!(ManagerLaunchConfig::from_value(config).is_ok());
 }
 
+/// S and the operator's fork state their sandbox before the agent's own
+/// arguments, and the registration carries it so the event forks match:
+/// the local sandbox with the network allowed by default, none when the
+/// launch turns it off (operator ruling 2026-12-04).
+#[test]
+fn every_process_states_the_sandbox() {
+    let launcher_part = |args: &[String]| -> Vec<String> {
+        args.iter().take_while(|a| *a != "--").cloned().collect()
+    };
+    let with = |sandbox: ManagerSandbox| {
+        let mut seed = seed(false);
+        seed.sandbox = sandbox;
+        plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap()
+    };
+    let local = with(ManagerSandbox::LocalWithNetwork);
+    for args in [&local.baseline.args, &local.fork.args] {
+        let ours = launcher_part(args);
+        let at = ours.iter().position(|a| a == "--allow-network").expect("network allowed");
+        assert_eq!(ours[at + 1], "true");
+        assert!(ours.windows(2).any(|w| w == ["--sandbox-profile", "local"]));
+        assert!(
+            !ours.contains(&"--sandbox-type".to_string()),
+            "the deprecated spelling"
+        );
+        assert!(!ours.contains(&"--no-sandbox".to_string()));
+    }
+    assert_eq!(
+        registration(&local, Path::new("/home/op/m/manager"))["launchConfig"]["sandbox"],
+        "local"
+    );
+    let off = with(ManagerSandbox::Disabled);
+    for args in [&off.baseline.args, &off.fork.args] {
+        let ours = launcher_part(args);
+        assert!(ours.contains(&"--no-sandbox".to_string()));
+        assert!(!ours.contains(&"--allow-network".to_string()));
+    }
+    assert_eq!(
+        registration(&off, Path::new("/home/op/m/manager"))["launchConfig"]["sandbox"],
+        "none"
+    );
+}
+
+/// S and the operator's fork run on the launch's one account (`--account`,
+/// before the agent's own arguments), and the registration pins the event
+/// forks to it: Claude Code's native fork works only on one account
+/// (Manager-Agent.md). Without one, no process names an account.
+#[test]
+fn every_process_runs_on_the_launchs_one_account() {
+    let launcher_part = |args: &[String]| -> Vec<String> {
+        args.iter().take_while(|a| *a != "--").cloned().collect()
+    };
+    let with = |account: Option<&str>| {
+        let mut seed = seed(false);
+        seed.account = account.map(String::from);
+        plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap()
+    };
+    let pinned = with(Some("work_a"));
+    for args in [&pinned.baseline.args, &pinned.fork.args] {
+        let ours = launcher_part(args);
+        assert!(
+            ours.windows(2).any(|w| w == ["--account", "work_a"]),
+            "{ours:?}"
+        );
+    }
+    assert_eq!(pinned.launch_config.account.as_deref(), Some("work_a"));
+    assert_eq!(
+        registration(&pinned, Path::new("/home/op/m/manager"))["launchConfig"]["account"],
+        "work_a"
+    );
+    let unpinned = with(None);
+    for args in [&unpinned.baseline.args, &unpinned.fork.args] {
+        assert!(!launcher_part(args).contains(&"--account".to_string()));
+    }
+    assert!(
+        registration(&unpinned, Path::new("/home/op/m/manager"))["launchConfig"]
+            .get("account")
+            .is_none()
+    );
+}
+
 /// The ledger decides: a hand-off for S, a failure with its reason, or
 /// neither; records of other conversations are ignored.
 #[test]
@@ -200,4 +299,81 @@ fn the_ledger_says_whether_the_seed_handed_off() {
         SeedOutcome::Unfinished
     );
     assert_eq!(seed_outcome("", S), SeedOutcome::Unfinished);
+}
+
+/// S and the operator's fork run this `ah` all the way down. A recorded launch
+/// re-runs itself as `$AH_BIN` when that is set, so an `AH_BIN` the
+/// launching shell inherited (on m4, a tmux global naming 0.6.17) made S's
+/// inner launch an older `ah` whose feed spec drops the seed script: S's
+/// first turn got the feed's fixed reply and S exited without a hand-off
+/// (smokes 4 and 5, 2026-12-05).
+#[test]
+fn every_process_runs_this_ah_whatever_ah_bin_says() {
+    let plan = plan(
+        &seed(false),
+        Path::new("/home/op/dotfiles"),
+        Path::new("/state"),
+        S,
+        F,
+        &resume,
+    )
+    .unwrap();
+    let ah = Path::new("/nix/store/new-ah/bin/ah");
+    for launch in [&plan.baseline, &plan.fork] {
+        let command = command(ah, launch);
+        let ah_bin = command
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new("AH_BIN"))
+            .and_then(|(_, value)| value);
+        assert_eq!(ah_bin, Some(ah.as_os_str()), "{:?}", launch.args.first());
+    }
+}
+
+/// Under a Nix package the running executable is `.ah-wrapped` and the
+/// package's `ah` is its wrapper: S and its fork run the wrapper. Without
+/// one, the running executable.
+#[test]
+fn this_build_ah_is_the_package_wrapper_when_there_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapped = dir.path().join(".ah-wrapped");
+    std::fs::write(&wrapped, b"").unwrap();
+    assert_eq!(this_build_ah(&wrapped), wrapped);
+    let wrapper = dir.path().join(if cfg!(windows) { "ah.exe" } else { "ah" });
+    std::fs::write(&wrapper, b"").unwrap();
+    assert_eq!(this_build_ah(&wrapped), wrapper);
+}
+
+/// `ah manager tui` takes the Manager's one account, or the strategy that
+/// chooses it, but not both.
+#[test]
+fn the_tui_takes_an_account_or_a_strategy() {
+    use clap::Parser as _;
+    #[derive(clap::Parser)]
+    struct Tui {
+        #[command(flatten)]
+        args: crate::manager::ManagerTuiArgs,
+    }
+    let tui = Tui::try_parse_from(["tui", "--workspace", "/w", "--account", "work_a"]).unwrap();
+    assert_eq!(tui.args.account.as_deref(), Some("work_a"));
+    let tui = Tui::try_parse_from([
+        "tui",
+        "--workspace",
+        "/w",
+        "--accounts-strategy",
+        "balanced",
+    ])
+    .unwrap();
+    assert!(tui.args.accounts_strategy.is_some());
+    assert!(
+        Tui::try_parse_from([
+            "tui",
+            "--workspace",
+            "/w",
+            "--account",
+            "a",
+            "--accounts-strategy",
+            "balanced",
+        ])
+        .is_err()
+    );
 }

@@ -1,0 +1,48 @@
+#+TITLE: The per-user daemon has no normal stop on Windows, so the Windows updater cannot stop an idle daemon before it installs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: code reading on origin/agents a185c64c64e while implementing BPP-M2u row (g); nothing was run on Windows
+  :area: the per-user daemon's stop path on Windows (=ah daemon=, =crates/ah-cli/src/daemon/=), and its caller =electron-app/src/main/windows-updater.ts=
+  :owner: the Daemon Hot Upgrades plan, [[file:../milestones/Daemon-Hot-Upgrades.milestones.org][Daemon-Hot-Upgrades.milestones.org]], which owns the per-user daemon's stop and restart paths
+  :related: [[file:../specs/Packaging.md][Packaging.md]] § "Windows Updates" and PKG-AREQ8 item 13; [[file:2026-11-25-the-per-user-daemon-has-no-atomic-stop-if-idle-so-a-session-started-between-the-check-and-the-stop-is-cut-off.org][issue: no atomic stop if idle]]; [[file:2026-10-22-component-architecture-names-a-nonexistent-ah-daemon-stop.org][issue: Component Architecture names a nonexistent ah daemon stop]]; [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP]] BPP-M2u
+  :END:
+
+* Observed
+
+  Packaging.md § "Windows Updates" (UPD3, approved by Zahary Karadjov,
+  2026-11-25) says that before the Windows activation store exists (IVA M5)
+  the app "asks the Background Process and, while runners still run from
+  the installation directory, an idle daemon to quit", with a normal stop
+  that is not a force-quit (PKG-AREQ8 item 13).
+
+  No such stop exists on Windows:
+  - =ah daemon= has no =stop= subcommand (=crates/ah-cli/src/enroll/mod.rs=
+    =DaemonCommands=: enable, disable, status, restart, set);
+  - the Windows daemon handles only console control events (the
+    =CTRL_BREAK_EVENT= handler in =crates/ah-cli/src/daemon/runtime.rs=),
+    whose only sender is the internal hot-upgrade handover in
+    =crates/ah-cli/src/daemon/upgrade.rs=, and a detached daemon has no
+    console to receive one.
+
+  So =windows-updater.ts= (BPP-M2u row (g)) wires its "stop an idle daemon"
+  step as absent and logs why. While the daemon runs from the installation
+  directory, the helper still finds =ah.exe= running after its 60 s wait,
+  installs nothing (status 12, "still running"), kills nothing and
+  relaunches the old version. The update then installs only once the daemon
+  has exited by itself (its idle-shutdown window) or the user stopped it.
+
+* Expected
+
+  A normal, non-force stop of an idle per-user daemon on Windows that the
+  updater can request: refused (or a no-op) while any session is live,
+  never a TerminateProcess. Ideally the atomic "stop if idle" of the related
+  issue, which closes the check-then-stop window too.
+
+* Impact
+
+  Before IVA M5, an update offered while the daemon runs cannot complete
+  until the daemon exits on its own. Nothing is force-closed and the old
+  version keeps working, so this delays updates; it does not break them.

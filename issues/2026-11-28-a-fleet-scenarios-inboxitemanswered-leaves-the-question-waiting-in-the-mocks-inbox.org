@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (branch fes-mock-answer)
   :recorded: 2026-11-28
   :observed_in: agent-harbor =fes-m13= =b066c9cbf4= (a merge of =origin/agents= =061ffb0a03=, which has FES-M1 =6aee95d270=), debug build, high-mem-server
   :area: =crates/ah-rest-server/src/mock_dependencies.rs= (=FleetEvent::InboxItemAnswered=), =specs/Scenario-Format.md= § Fleet scenarios
@@ -50,3 +50,22 @@
   is a fleet scenario whose =inboxItemAnswered= is followed by a
   =GET /api/v1/inbox= that no longer lists the item, plus a =left= frame on
   =GET /api/v1/inbox/events=.
+
+* Resolution
+
+  - =inboxItemAnswered= answers the question as a person's answer does: the
+    session gets the answer as its input (a =user_input= event) and runs on.
+    A mock session publishes no activity state, so the input releases the
+    wait (=inbox.rs=, the release rule).
+  - The mock's inbox follows the scenario's events: its scenario store
+    reports every event it plays to its observers
+    (=SessionStore::add_event_observer=), and the mock wires its inbox
+    tracker to the store (=InboxTracker::watch_store=), as a server does.
+    Before this, the mock's =GET /api/v1/inbox/events= sent only its opening
+    =resync=, so a client following the feed saw no question arrive or
+    leave.
+  - Test: =test_an_answered_fleet_question_leaves_the_mocks_inbox=
+    (=crates/ah-rest-server/tests/mock_fleet_scenario.rs=, scenario
+    =tests/scenarios/fleet/two_questions_one_answered.yaml=): the answered
+    item is named in a =left= frame of the feed and leaves the list, and
+    the unanswered one stays.

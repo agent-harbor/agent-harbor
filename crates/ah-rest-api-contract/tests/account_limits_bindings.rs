@@ -98,7 +98,8 @@ struct Parsed {
 /// Parses `body` as `T`, records it, and returns the value.
 fn parse<T: DeserializeOwned>(log: &mut TestLog, what: &str, body: &Value) -> T {
     log.record(what, body);
-    serde_json::from_value(body.clone()).unwrap_or_else(|error| panic!("{what} does not parse: {error}"))
+    serde_json::from_value(body.clone())
+        .unwrap_or_else(|error| panic!("{what} does not parse: {error}"))
 }
 
 /// Serializes `value` and parses it back; the two must be equal, and the
@@ -109,7 +110,10 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
     body: &Value,
 ) {
     let encoded = serde_json::to_value(value).expect("serialize");
-    assert_eq!(&encoded, body, "{what}: the re-encoded body differs from the one parsed");
+    assert_eq!(
+        &encoded, body,
+        "{what}: the re-encoded body differs from the one parsed"
+    );
     let again: T = serde_json::from_value(encoded).expect("parse the re-encoded body");
     assert_eq!(&again, value, "{what}: the value does not round-trip");
 }
@@ -134,8 +138,14 @@ fn test_binding_fields_round_trip_and_an_old_payload_parses() {
     // members are left out when empty, so an old client sees no change).
     let old_batch_body = pre_change_fixture("batch.json");
     let old_batch: AccountLimitObservationsBatch = parse(&mut log, "old batch", &old_batch_body);
-    assert!(!old_batch.observations.is_empty(), "the old batch fixture carries observations");
-    assert!(old_batch.bindings.is_empty(), "an old batch carries no bindings");
+    assert!(
+        !old_batch.observations.is_empty(),
+        "the old batch fixture carries observations"
+    );
+    assert!(
+        old_batch.bindings.is_empty(),
+        "an old batch carries no bindings"
+    );
     assert!(
         !old_batch.carried_members().contains(&"bindings"),
         "an old batch does not claim the bindings member"
@@ -145,7 +155,10 @@ fn test_binding_fields_round_trip_and_an_old_payload_parses() {
 
     let old_list_body = pre_change_fixture("account_limits_list.json");
     let old_list: AccountLimitsList = parse(&mut log, "old list", &old_list_body);
-    assert!(old_list.accounts.len() >= 2, "the old list fixture holds two accounts");
+    assert!(
+        old_list.accounts.len() >= 2,
+        "the old list fixture holds two accounts"
+    );
     assert!(
         old_list.accounts.iter().all(|account| account.latest_binding.is_none()),
         "an old answer carries no latest_binding"
@@ -155,8 +168,14 @@ fn test_binding_fields_round_trip_and_an_old_payload_parses() {
 
     let old_single_body = pre_change_fixture("account_limits_single.json");
     let old_single: AccountLimits = parse(&mut log, "old single-account answer", &old_single_body);
-    assert_eq!(old_single.latest_binding, None, "an old single answer carries no latest_binding");
-    assert!(old_single.five_hour_limit.is_some(), "the fixture is a full anthropic entry");
+    assert_eq!(
+        old_single.latest_binding, None,
+        "an old single answer carries no latest_binding"
+    );
+    assert!(
+        old_single.five_hour_limit.is_some(),
+        "the fixture is a full anthropic entry"
+    );
     round_trip("old single-account answer", &old_single, &old_single_body);
     singles.old.push("account_limits_single.json");
 
@@ -188,12 +207,18 @@ fn test_binding_fields_round_trip_and_an_old_payload_parses() {
             },
         ]
     );
-    assert_eq!(new_batch.observations, old_batch.observations, "the rest of the batch is intact");
+    assert_eq!(
+        new_batch.observations, old_batch.observations,
+        "the rest of the batch is intact"
+    );
     assert!(
         new_batch.carried_members().contains(&"bindings"),
         "a batch with bindings names the member, so the ack can acknowledge it"
     );
-    assert_eq!(new_batch.bindings[0].binding(), binding("policy", true, 1_800_000_000_500));
+    assert_eq!(
+        new_batch.bindings[0].binding(),
+        binding("policy", true, 1_800_000_000_500)
+    );
     round_trip("new batch", &new_batch, &new_batch_body);
     batches.new.push("new batch");
 
@@ -229,7 +254,11 @@ fn test_binding_fields_round_trip_and_an_old_payload_parses() {
     singles.new.push("new single-account answer");
 
     // Vacuity guard: one old-shape and one new-shape body of each type parsed.
-    for (what, parsed) in [("batch", &batches), ("list", &lists), ("single-account answer", &singles)] {
+    for (what, parsed) in [
+        ("batch", &batches),
+        ("list", &lists),
+        ("single-account answer", &singles),
+    ] {
         assert_eq!(
             (parsed.old.len(), parsed.new.len()),
             (1, 1),

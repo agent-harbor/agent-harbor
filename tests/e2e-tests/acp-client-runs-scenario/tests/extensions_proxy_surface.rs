@@ -207,9 +207,19 @@ async fn run_cell(
 ) -> Result<()> {
     let software = agent_software_for(agent);
     let caps = software.extra_translation_capability();
+    // The skill and MCP facets are the configuration facet's records
+    // (SAC-M10), read as the Extensions translator reads them.
+    let skills_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Skill,
+    );
+    let mcp_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Mcp,
+    );
     info!(
         "EX2b cell {:?}: facet skills={:?} mcp={:?} (verified {})",
-        agent, caps.skills, caps.mcp, caps.verified_version
+        agent, skills_facet, mcp_facet, caps.verified_version
     );
 
     let working = TempDir::new().context("cell working dir")?;
@@ -335,7 +345,7 @@ async fn run_cell(
                 "{:?} (mcp facet {:?}): expected the fixture MCP tool '{}' in the captured \
                  request `tools`, but it was absent. Observed tools: {:?}",
                 agent,
-                caps.mcp,
+                mcp_facet,
                 FIXTURE_MCP_TOOL_NAME,
                 observed_tools
             );
@@ -345,7 +355,7 @@ async fn run_cell(
                 "{:?} (mcp facet {:?}): expected honest absence of the fixture MCP tool, but it \
                  was advertised. Observed tools: {:?}",
                 agent,
-                caps.mcp,
+                mcp_facet,
                 observed_tools
             );
         }
@@ -356,7 +366,7 @@ async fn run_cell(
                 "{:?} (skill facet {:?}): expected the skill '{}' in the captured request \
                  `system`, but it was absent",
                 agent,
-                caps.skills,
+                skills_facet,
                 FIXTURE_SKILL_NAME
             );
         }
@@ -365,7 +375,7 @@ async fn run_cell(
                 "{:?} (skill facet {:?}): expected honest absence of the skill in `system`, but \
                  it was present",
                 agent,
-                caps.skills
+                skills_facet
             );
         }
     }
@@ -405,7 +415,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 /// - **Claude Code** (mcp Supported → `.mcp.json`, loaded from the session cwd):
 ///   asserts the fixture MCP tool surfaces in `tools` — the real Claude MCP
 ///   client spawns the hermetic stdio fixture and forwards `extensions_fixture_probe`.
-/// - **Codex** (skills Supported → `.codex/skills/<name>/SKILL.md`, loaded from
+/// - **Codex** (skills Supported → the launcher's `$CODEX_HOME/skills/<name>/SKILL.md`, loaded from
 ///   `CODEX_HOME`): asserts the skill name surfaces in `system`.
 /// - **OpenCode** (facet Unverified): asserts **honest absence** of both the
 ///   tool and the skill — the translator materializes nothing for an agent it
@@ -442,7 +452,7 @@ async fn e2e_extra_surfaced_in_agent_llm_requests_via_proxy() -> Result<()> {
                     tool: Some(true),
                     skill: None,
                 },
-                // Skill-capable (`.codex/skills/<name>/SKILL.md` loaded from
+                // Skill-capable (`$CODEX_HOME/skills/<name>/SKILL.md` loaded from
                 // CODEX_HOME): assert the skill name surfaces in `system`.
                 AgentType::Codex => CellExpectation {
                     tool: None,

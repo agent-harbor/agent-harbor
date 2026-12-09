@@ -5,7 +5,7 @@
 :current_milestone: HSS1
 :manager: @session-search-mgr
 :next_steps: HSS1 is the current milestone; see its entry below. (Added 2026-11-29 so the milestone lint passes; the manager may replace it.)
-:last_updated: 2026-12-02
+:last_updated: 2026-12-04
 :executive_summary: Operator request 2026-11-17: every agent session and chat from every device is indexed on the hub and searchable from any device: in the WebUI (search box in the storybook position of the dashboard and task-details pages) and in a CLI with sophisticated query operators for humans and agents. Scope decided: OSS hub (tenant zero, macbook-2012) first; commercial tenants later.
 :END:
 
@@ -95,12 +95,39 @@ to SDS30, and merge =origin/agents= before starting backend work.
   The route reaches the hub only with a hub build after hub-hff4, which is
   agent-upgrades' lane. Until then the hub refuses the lookup, so the
   count exits non-zero and reports nothing.
+- [x] Per-host limits on the two import routes, and the client's pacing
+  (agent-upgrades, 2026-12-03 and 2026-12-04; the operator may overrule):
+  =POST /api/v1/sessions/import/held= admits 12 requests a minute per host
+  and =POST /api/v1/sessions/import= 120. Past that the server answers =429=
+  with =Retry-After=, before it reads the body or the database. A
+  =session_import= token is counted under its executor. The owner's
+  credential, which every fleet host uses on the hub, is counted per device
+  named in the =X-AH-Device-Id= header, and also in a tenant-wide backstop
+  of 600 registrations and 60 lookups a minute. Without the header a
+  request shares one "unknown device" bucket as large as the backstop (600
+  and 60), so hosts on an older =ah= are not held to one device's limit; a
+  malformed header is =400=. A multi-tenant server refuses the owner's
+  credential with =403= before it reads the header or counts the request.
+  The header is trusted: it guards against one host's buggy loop, not a
+  hostile host. Tokens are not counted in the backstop. The upload and
+  =--count= send the header and wait out a =429= (1 to 60 s a wait, 20
+  retries a request, each wait logged) instead of failing, so a backfill is
+  paced. The append and finalize routes are not limited. Recorded in
+  [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3,
+  "Request limits of the import routes". Per-host enrollment tokens
+  (agent-upgrades' enrollment work) are to replace the device header. The
+  hub has these limits only once a hub build carries them (agent-upgrades'
+  lane).
 *** Verification
 - test_name: hub session count per host
   description: After every host's first import, =ah search --sessions --format json= lists sessions from each host and none of the uploads were refused.
   status: pending
 - test_name: the_count_sorts_every_session_into_its_category
   description: Against a real server and real imports, =ah session import --count= sorts each session into one category. One is held as it is now, one was appended to since its upload (held but older), one was left unfinished by a killed run, one was never uploaded, and one the server refused (missing, with its retry marker). The test checks the per-agent and total counts, the bounded missing sample, the JSON shape, the table, and the same answer in batches of two keys.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
+- test_name: a_grown_session_whose_finalize_waits_counts_as_growing
+  description: A session that grew after its upload, whose finalize the import deferred because its file changed within six hours (design choice: session-search-mgr, 2026-12-05; Fleet-Session-Archive.md §3 "Finalize of a grown session"), is counted as =growing= (finalize deferred), not as held or =upload_unfinished=, in the JSON and the table. A first upload a killed run left unfinished still counts as =upload_unfinished=.
   status: passing
   file: crates/ah-cli/tests/session_import_count.rs
 - test_name: an_unreachable_server_fails_the_count_without_a_report
@@ -123,6 +150,58 @@ to SDS30, and merge =origin/agents= before starting backend work.
   description: On SQLite with 3,000 imports, =EXPLAIN QUERY PLAN= of the statements the route runs shows only keyed searches: the unique key of =imported_sessions= and the primary keys, with no table scan.
   status: passing
   file: crates/ah-rest-server/tests/session_import_held_api.rs
+- test_name: held_lookup_admits_twelve_a_minute_per_token
+  description: At the default limits (asserted: 12 and 120 a minute per host, 60 and 600 per backstop), one =session_import= token's 13th held lookup in a minute is =429= with a =Retry-After= within the minute, and so is a new token of the same executor. Another executor's token and the owner's API key are admitted, and the registration counts in its own buckets.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: registration_admits_120_a_minute_per_credential
+  description: At the default limits, one token's 121st registration in a minute is =429=; the 120 before it reach the handler (malformed, =400=), and another token still registers.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: over_limit_requests_do_no_database_work_and_the_window_recovers
+  description: With lowered limits on a manual limiter clock, an over-limit registration with a malformed body is =429=, not =400=, and a valid over-limit one creates no session. Token registrations are not counted in the owner's backstop. Once the clock passes the window, both routes admit the token again.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: owner_devices_have_their_own_buckets_under_a_tenant_backstop
+  description: With the owner's key, each =X-AH-Device-Id= device has its own limit, and one device being limited does not limit another. The tenant backstop limits the sum across devices, refusing a device that still has room. Neither the body's =device_id= nor =X-User-Id= changes the bucket. Both routes are checked, and both recover past the window.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: the_unknown_device_has_the_backstops_size_under_the_same_backstop
+  description: Requests without the header share the unknown device's bucket whatever their body names. It admits past the per-device limit and is refused at the backstop's size; a named device is still held to the per-device limit, and the unknown device and the named devices together are capped by the backstop, on both routes.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_malformed_device_header_is_refused_and_counted_nowhere
+  description: On a single-user server a header that is not a device id is =400= on both routes and is counted in no bucket. A token's request does not read the header.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_multi_tenant_server_refuses_owner_credentials_before_the_header
+  description: On a multi-tenant server a user's JWT is =403= on both routes, not =400=, even with a malformed =X-AH-Device-Id=, and is counted in no bucket, so past every limit it is still =403=, never =429=.
+  status: passing
+  file: crates/ah-rest-server/tests/session_import_rate_limit.rs
+- test_name: a_request_in_two_buckets_needs_both
+  description: A request counting in a device bucket and the backstop is admitted only when both admit it and is then counted in both; a refusal by either counts in neither and waits the longer wait.
+  status: passing
+  file: crates/ah-rest-server/src/middleware/rate_limit.rs
+- test_name: two_devices_with_the_owner_key_are_counted_apart
+  description: Two devices uploading with the same owner key through the upload engine, against three registrations per device on a clock that never moves, both complete with no =429=. Afterwards each device's bucket is full, so the upload sent each device's id in =X-AH-Device-Id=, and a request without the header (the unknown device) is still admitted.
+  status: passing
+  file: crates/ah-cli/tests/session_import_upload.rs
+- test_name: sliding_window_memory_is_bounded_by_its_key_bound
+  description: The limiter keeps at most its bound of keys whatever number of distinct keys arrive (10,000 in one window against a bound of 100). Idle keys are dropped first, then the key whose latest request is the oldest.
+  status: passing
+  file: crates/ah-rest-server/src/middleware/rate_limit.rs
+- test_name: an_upload_over_the_registration_limit_is_paced_not_failed
+  description: Against a server that admits two registrations per 2-second window, =ah session import --upload= of five sessions waits out the =429= answers, uploads all five with none =failed=, and logs each wait.
+  status: passing
+  file: crates/ah-cli/tests/session_import_upload.rs
+- test_name: a_server_that_keeps_refusing_ends_the_session_failed_not_hung
+  description: A server that never admits the registration ends the session =failed= with the =429= after the bounded retries (lowered to two by the test hook), each wait and the giving up logged, and the run exits non-zero instead of hanging.
+  status: passing
+  file: crates/ah-cli/tests/session_import_upload.rs
+- test_name: the_count_paces_its_lookups_to_the_servers_limit
+  description: Against a server that admits two held lookups per 2-second window, =ah session import --count --batch-size 1= over five sessions makes its five lookups by waiting out the =429= answers, logs each wait, and reports all five held.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
 - test_name: held_lookup_plans_are_key_lookups_on_postgres
   description: On the ephemeral PostgreSQL cluster with 3,000 imports, analyzed, =EXPLAIN= of the same statements uses =imported_sessions_key= and =recordings_index_pkey=, with no sequential scan.
   status: passing
@@ -152,6 +231,14 @@ never by a driver.
    has finished. The hub's history writes succeed again, and no
    =database is locked= or pool-timeout errors are in its log. Record the
    baseline: the database size, the blob store size and the hub's memory.
+   It is recommended, not required, that the hosts get the =ah= that sends
+   =X-AH-Device-Id= and waits out a =429= before, or together with, the
+   hub build that carries the import routes' request limits. An older =ah=
+   sends no device header, so all such hosts share one "unknown device"
+   limit as large as the backstop, 600 registrations a minute, and only
+   past that fail sessions until their next hourly run; the new =ah= holds
+   each host to its own limit instead (Fleet-Session-Archive.md §3, "Hosts
+   on an older =ah=").
 2. *m4 first.* The manager's shell run of
    =ah session import --upload --server macbook-2012= on m4 retries the
    2,909 refused sessions. The m4 row closes when that run reports no
@@ -210,11 +297,23 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   (=session-search-query.ts=) is for completion only and is kept in step by
   the shared conformance fixtures
   (=crates/ah-search-query/tests/fixtures/session_query_conformance.json=,
-  140 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
+  162 cases, run by both the Rust test =conformance_fixtures_parse_as_expected=
   and the vitest suite =session-search-query.test.ts=); one key catalogue
   feeds the parser and the =?= menu so help and completion cannot drift.
   Approved by the operator on 2026-12-03 (no WebAssembly).
 - [X] Bad queries return an error naming the operator and position.
+- [X] =-term= is an exclusion, per session (operator decision 2026-12-05,
+  spec "Exclusion" under "Text operators"): the parser, its AST
+  (=TermKind::Exclusion=, =SessionQuery::excluded=), the WebUI's reading,
+  the conformance fixtures, =--help-query= and the agents' guide. The CLI
+  refuses it as =not_served= and the box leaves it out of =q= until the hub
+  evaluates it (the next deliverable).
+- [ ] Backend, after SDS30: the hub evaluates exclusions. An FTS5 =NOT=
+  within the query's column scope and a session-level anti-join
+  (=session_id NOT IN (SELECT session_id FROM <index> WHERE <index> MATCH
+  word)=), so a session that holds the term anywhere is dropped with all its
+  hits; paging by keyset cursors, so the exclusion stays correct across
+  pages. Then =HubCapabilities= serves it in the CLI and the box sends it.
 *** Implementation Notes
 - 2026-12-02 (parser and catalogue pass, no backend; the backend waits for
   SDS30). The deliverables ticked above are the language, the parser and the
@@ -280,7 +379,19 @@ grammar for CLI and WebUI; this milestone extends it, it does not fork it.
   and fragment, beside words, beside a filter, as a scope's term, and the near
   misses =https:=, =https:/x=, =https://=, =url:https://…=, =-https://…=).
   Run by the HSS3 review (below): the Rust tests and vitest pass.
+- 2026-12-05, operator decision (relayed by session-search-mgr): =-word= is
+  an exclusion, per session, evaluated on the hub (FTS5 =NOT= within a
+  column scope, a session-level anti-join, keyset cursors). Recorded in the
+  spec as approved, replacing the Proposed literal-word rule. The parser
+  part landed now; the design details it needed are marked as such in the
+  spec, and one is ☐ Proposed for the operator: a query of exclusions alone
+  is the error =exclusion_only=. =-https://…= is now the URL's exclusion
+  instead of the unknown key =-https:=. 22 fixture cases added (162 in
+  all). The hub's evaluation waits for SDS30 (deliverable above).
 *** Verification
+- test_name: exclusion drops whole sessions across pages
+  description: Against a seeded index, =flaky -draft= finds no session holding =draft= anywhere (title, handle or a turn other than the matching one), each paging through keyset cursors returns the same set as one page, and =-"phrase"=, =-prefix*= and =-URL= drop what the positive term would find.
+  status: pending
 - test_name: query operator matrix against a seeded index
   description: Each key, sigil and a representative combination finds exactly the seeded sessions it should; =?key:= and =key:= parse identically.
   status: pending
@@ -514,13 +625,48 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
 *** Deliverables
 - [ ] Investigate the old HMS chat store (key-storage failure through Secret
   Service): recover it, or record why it cannot be and re-import instead.
+  Operator decisions 2026-12-07: specs/Hub-Synced-Session-Search.md
+  HSS-AREQ3. Findings (2026-12-07), all read only:
+  - high-mem-server's own =daemon.sqlite= holds no chat rows. There is no
+    =history.sqlite= and no chat backup. The Secret Service keyring cannot
+    prompt, and there is no key file.
+  - The staging copy of the production hub (=~/ah-hub-staging-25.3=),
+    counted on a copy: 0 web chats. Its =history.sqlite= has 10,093 coding
+    sessions and its =daemon.sqlite= 7,648. All chat-account, sync and
+    =conversations= tables are empty. Nothing there is missing from the
+    hub or the bundles.
+  - Bundles on nixos-ci-bare-001 (=~/history-export=): hbr6 holds 1846
+    sessions (ChatGPT 1346, Claude 30, Gemini 66, Grok 404). hbr5 p1 holds
+    1507, the same chats minus about 339 Grok.
+  - The live hub was not counted: no light read-only path exists without
+    a data credential.
+  - Blocker: all three bundles are format version 1, and import refuses
+    version 1 (=unsupported-version=; Encrypted-Chat-History-Database.md
+    "Format version 2"). The re-import needs a new export after the source
+    store's account-key migration (Chat-History-Account-Key-Migration.md
+    §3 step 11). That is HBR8's outstanding operator step in
+    milestones/2026-10-18-History-Backfill-Robustness.milestones.org.
+- Governing spec sections (approved 2026-12-08 by session-search-mgr,
+  fsa-mgr may object; operator decisions HSS-AREQ10 and §10 question 13 of
+  Chat-History-Sync-State.md): specs/Hub-Synced-Session-Search.md HSS-AREQ10
+  and "On-demand chat sync and browser-automation chats (HSS6)": sync in
+  "=ah chat-history sync=" (and specs/CLI/chat-history.md "ah chat-history
+  sync"), the route in "The ingestion route"
+  (=crates/ah-rest-server/src/handlers/chat_history_import.rs=, never
+  =handlers/sessions.rs=), browser chats in "Browser-automation chats are
+  indexed when they are created" (with specs/Browser-Automation/README.md
+  "The =submitResearchBrief= result" and
+  specs/Encrypted-Chat-History-Database.md §5.2), and =source:= in "The
+  =source:= key on the hub" (with specs/Encrypted-Chat-History-Database.md
+  "A coding session's source on its index entry (HSS6)" and
+  specs/Federated-Session-Search.md §5).
 - [ ] =ah chat-history sync [--service chatgpt|...]=: an on-demand
   operation that imports exported or scraped chats into the hub index, safe
   to re-run (no duplicates).
 - [ ] Chats Agent Harbor creates through its own browser automation are
   indexed on the hub at creation.
 - [ ] Source labels so the search can restrict to =source:chat=.
-- [ ] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
+- [X] The sync works on a hub backed by PostgreSQL too (hub HA, FHA-M3, on
   nixos-ci-bare-003). Today =PgContentStore=
   (=crates/ah-local-db/src/history/pg_store.rs=) answers InvalidArgument to
   bundle import (=import_target=, =upsert_imported_session=,
@@ -528,13 +674,51 @@ Implements WHOME-AREQ9 for session search (operator 2026-11-18/19).
   =apply_envelope_page=, =store_sync_read=); add them there, with the same
   tests as the SQLite store. The hourly =ah session import --upload= is not
   affected: it goes through the session index, which PostgreSQL serves.
+  Governed by specs/Encrypted-Chat-History-Database.md, "A single-owner hub
+  on PostgreSQL serves them" (single-owner only; a multi-tenant server keeps
+  answering InvalidArgument). Landed 2026-12-07: =cc1b4f3bffa7= (merged as
+  =0a5285f8368b=); tests =backfill_sync_state_and_bundle_import_conform_on_both_backends=
+  and =a_multi_tenant_postgres_store_still_refuses_import_and_sync_state=.
 - [ ] Read issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org:
   the hits and their order agree across the two stores but the bm25 scores
   differ; the HSS3 JSON output must not promise a score that is comparable
   across hubs unless that issue is fixed.
 *** Verification
-- test_name: chat sync idempotence
-  description: Two runs of the sync over the same export produce one hub entry per chat; an automated browser chat is searchable without running the sync.
+- test_name: chat_sync_idempotence
+  description: Two syncs of the same store leave one hub entry per chat; the second sends nothing; =--all= sends everything, the hub answers =unchanged= for each and changes no row; a chat sent from two devices of the vault is one entry. On SQLite and on a single-owner PostgreSQL hub.
+  status: pending
+- test_name: chat_sync_batches_resume_after_a_failed_batch
+  description: A batch that fails leaves the earlier ones acknowledged, and the next run sends only the rest.
+  status: pending
+- test_name: chat_import_route_refuses_another_vaults_bundle
+  description: Another vault's bundle is refused =wrong-recipient= or =unknown-source= without unlocking the vault, and a bundle of the hub's vault while it is locked is refused =vault-locked=; nothing is written (HSS-AREQ10).
+  status: pending
+- test_name: chat_import_route_refuses_a_session_capability_token
+  description: A session capability token is refused 403 and nothing is written; the API key and a token with the =chat_history_import= scope are admitted.
+  status: pending
+- test_name: chat_import_route_is_scoped_to_the_tenant_and_member
+  description: The rows land under tenant zero's member on SQLite and under =single-user= on the single-owner PostgreSQL hub; a multi-tenant server answers 501 before it reads the body.
+  status: pending
+- test_name: browser_chat_is_searchable_without_sync
+  description: An =ah ask= through the fake automation host is found on the hub by =source:browser= and a phrase of its answer, with no sync run; a continued ask appends its turns to the same entry.
+  status: pending
+- test_name: browser_chat_without_account_id_is_not_indexed
+  description: Without a =providerAccountId= the ask succeeds and reports =account-id-unavailable=; nothing is written locally or on the hub.
+  status: pending
+- test_name: private_ask_is_not_indexed_as_a_chat
+  description: A =--private= ask writes no chat locally and sends nothing to the hub.
+  status: pending
+- test_name: browser_chat_send_failure_is_retried_by_the_next_ask
+  description: With the hub unreachable an ask reports =hub-unreachable=; the next ask's send carries both chats, and both are found on the hub.
+  status: pending
+- test_name: browser_chat_survives_a_later_backfill
+  description: A backfilled copy with a source capture replaces the body, keeps =agent_ask=, and stays one entry.
+  status: pending
+- test_name: source_filter_operator_matrix
+  description: A hub seeded with one item of each source returns exactly the matching items for each =source:= value, its negation and alternatives, through the route's parameters and through =q=; chat hits are ordered among coding hits by tier, then phrase, then recency, on both backends.
+  status: pending
+- test_name: coding_source_is_written_and_filled_on_both_backends
+  description: =ah-local-db=: an entry of a native and of an imported session carries =native= and =imported=; an entry with NULL is filled by the catch-up without a re-render; the CHECK refuses a value on a chat row; a filter by each value finds only its entries past the candidate cap.
   status: pending
 
 ** HSS7: Acceptance runbook on the hub

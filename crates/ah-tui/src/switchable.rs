@@ -60,7 +60,8 @@ use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
 };
 pub use crate::workspace_tools::{
-    ToolOpening, UnconfiguredWorkspaceTools, WorkspaceTool, WorkspaceToolError, WorkspaceTools,
+    HostedTool, ToolOpened, ToolOpening, UnconfiguredWorkspaceTools, WorkspaceTool,
+    WorkspaceToolError, WorkspaceTools,
 };
 use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
 
@@ -587,6 +588,13 @@ pub struct SwitchableSession {
     /// SVSB-AREQ11): the context breakdown, the cost popup, the version popup
     /// or a contributed widget's panel. While it is open it takes every key and every click.
     status_popup: Option<StatusPopup>,
+    /// The timing of the confirmation a popup link from the operating system
+    /// shows (M9i, `specs/Intents.md` § Deciding, "Asking"): the 500 ms
+    /// arming, the 60 s timeout and one confirmation at a time.
+    link_gate: ah_intents::confirm::OsConfirmationGate,
+    /// The instant the viewer reads instead of the clock, for tests of the
+    /// confirmation's timing ([`Self::pin_instant`]).
+    pinned_instant: Option<std::time::Instant>,
     /// The account picker the account popup's **Switch Account** button
     /// opened (SVSB-AREQ7), a dialog over the popup: while it is open it
     /// takes every key and click, and the popup stays open under it.
@@ -621,6 +629,13 @@ pub struct SwitchableSession {
     /// unconfigured until a launcher injects one
     /// ([`Self::set_workspace_tools`]).
     workspace_tools: Box<dyn WorkspaceTools>,
+    /// The workspace tools this viewer hosts itself (no external
+    /// multiplexer; [`ToolOpened::InViewer`]), by the compositor view id
+    /// each runs in, oldest first. The tool's key focuses the newest one
+    /// still hosted; a view leaves this list when its tool ends.
+    hosted_tools: Vec<(WorkspaceTool, String)>,
+    /// Monotonic counter so successive hosted tool views get distinct ids.
+    hosted_tool_seq: u32,
 
     // ── The hardware cursor (`specs/ah-agent-record.md` §6.0.6) ──
     /// The cursor the most recent [`Self::render`] decided.
@@ -671,6 +686,8 @@ struct StatusPopupSources<'a> {
     usage: &'a crate::view_model::context_breakdown::SessionUsage,
     widgets: &'a mut crate::status_widgets::StatusWidgetHost,
     versions: Option<&'a crate::view_model::version_popup::VersionPopupModel>,
+    /// The published prevented-halt leaves the halts popup lists.
+    halts_leaves: &'a [ah_domain_types::PreventedHaltLeafCount],
     /// The inbox list's rows while it is open.
     inbox: Option<&'a [crate::live_keys::InboxListItem]>,
 }
@@ -697,7 +714,10 @@ fn draw_status_popup(
                 anchor,
                 sources.usage,
                 sources.widgets,
-                sources.versions,
+                crate::view::status_popup::PopupModels {
+                    versions: sources.versions,
+                    halts_leaves: sources.halts_leaves,
+                },
                 theme,
             );
         }
@@ -835,6 +855,8 @@ impl SwitchableSession {
             palette: None,
             palette_rect: None,
             status_popup: None,
+            link_gate: ah_intents::confirm::OsConfirmationGate::new(),
+            pinned_instant: None,
             account_switch: None,
             account_switch_layout: None,
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
@@ -843,6 +865,8 @@ impl SwitchableSession {
             inbox: None,
             navigator: None,
             workspace_tools: Box::new(UnconfiguredWorkspaceTools),
+            hosted_tools: Vec::new(),
+            hosted_tool_seq: 0,
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
         };
@@ -931,6 +955,68 @@ impl SwitchableSession {
         self.status_popup.as_ref().is_some_and(|popup| popup.kind() == kind)
     }
 
+    /// The viewer's clock: the pinned instant in a test, else now.
+    fn now(&self) -> std::time::Instant {
+        self.pinned_instant.unwrap_or_else(std::time::Instant::now)
+    }
+
+    /// Read `at` instead of the clock (`None`: the clock again). For tests of
+    /// the link confirmation's timing.
+    #[doc(hidden)]
+    pub fn pin_instant(&mut self, at: Option<std::time::Instant>) {
+        self.pinned_instant = at;
+    }
+
+    /// Whether the confirmation of a popup link from the operating system is
+    /// open (M9i).
+    pub fn link_confirmation_open(&self) -> bool {
+        matches!(
+            self.status_popup.as_ref().map(StatusPopup::kind),
+            Some(StatusPopupKind::LinkConfirmation { .. })
+        )
+    }
+
+    /// The viewer's clock ticked: cancel a link confirmation left unanswered
+    /// for 60 s. Returns whether the screen changed.
+    pub fn tick_link_confirmation(&mut self) -> bool {
+        if !self.link_confirmation_open() {
+            return false;
+        }
+        let now = self.now();
+        if self.link_gate.timed_out(now) {
+            tracing::info!("link confirmation: not answered in 60 s, cancelled");
+            self.status_popup = None;
+            return true;
+        }
+        false
+    }
+
+    /// The link confirmation was answered: open its popup when `confirmed`
+    /// after the arming delay; cancel otherwise.
+    fn answer_link_confirmation(&mut self, confirmed: bool) {
+        use ah_intents::confirm::Answer;
+        let Some(StatusPopupKind::LinkConfirmation { popup }) =
+            self.status_popup.as_ref().map(|p| p.kind().clone())
+        else {
+            return;
+        };
+        let answer = if confirmed {
+            self.link_gate.confirm(self.now())
+        } else {
+            self.link_gate.cancel()
+        };
+        tracing::info!(?answer, ?popup, "link confirmation answered");
+        match answer {
+            // Too early: a key or a click meant for something else.
+            Answer::Ignored => {}
+            Answer::Confirmed => {
+                self.status_popup = None;
+                self.apply_viewer_intent(ah_core::dashboard_wire::ViewerIntent::Popup { popup });
+            }
+            Answer::Cancelled | Answer::TimedOut => self.status_popup = None,
+        }
+    }
+
     /// Whether the context breakdown popup is open
     /// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown).
     pub fn context_popup_open(&self) -> bool {
@@ -985,6 +1071,12 @@ impl SwitchableSession {
     /// (0: the cost, 1: the spending rate): the one that was clicked.
     fn open_cost_popup_at(&mut self, anchor_index: usize) {
         self.status_popup = Some(crate::view::cost_popup::cost_popup_at(anchor_index));
+        // The popup names the account and its limits (SVSB-AREQ17): read them
+        // once more as it opens, as the account popup does.
+        let usage = self.activity.session_usage();
+        if usage.account_popup_offered() {
+            usage.open_account();
+        }
     }
 
     /// Whether the version popup is open (`specs/Session-Viewer-Status-Bar.md`
@@ -1086,6 +1178,10 @@ impl SwitchableSession {
     /// Close the open status-row popup; the version popup's requests still
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
+        // Closing the link confirmation (`Esc`, an outside click) cancels it.
+        if self.link_confirmation_open() {
+            self.link_gate.cancel();
+        }
         self.status_popup = None;
         self.account_switch = None;
         self.account_switch_layout = None;
@@ -1102,7 +1198,33 @@ impl SwitchableSession {
                 self.close_status_popup();
                 self.go_to_inbox_item(index);
             }
+            // The cost popup's `Account` row: one status-row popup is open at
+            // a time (SVSB-AREQ11), so the account popup replaces it.
+            PopupAction::OpenAccountPopup => {
+                self.close_status_popup();
+                self.open_account_popup();
+            }
+            PopupAction::ConfirmLink => self.answer_link_confirmation(true),
+            PopupAction::CancelLink => self.answer_link_confirmation(false),
+            PopupAction::OpenAnalytics => {
+                self.close_status_popup();
+                self.native.activate_analytics_deeplink();
+            }
         }
+    }
+
+    /// Whether the halts popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Halts popup).
+    pub fn halts_popup_open(&self) -> bool {
+        self.status_popup_is(&StatusPopupKind::Halts)
+    }
+
+    /// Open the halts popup over either view (SVSB-AREQ19): a click on the
+    /// halts indicator. Its `Open analytics` row, and its `Enter`, close it
+    /// and emit the Session Analytics deep-link
+    /// ([`SessionViewerViewModel::activate_analytics_deeplink`]).
+    pub fn open_halts_popup(&mut self) {
+        self.status_popup = Some(crate::view::halts_popup::halts_popup());
     }
 
     /// Whether the inbox list is open (operator decision Q1 of 2026-11-21).
@@ -1294,7 +1416,29 @@ impl SwitchableSession {
     /// preselected.
     pub fn apply_viewer_intent(&mut self, intent: ah_core::dashboard_wire::ViewerIntent) {
         use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+        // While a link confirmation is open, a further delivered intent is
+        // refused, so a page cannot stack dialogs or replace the one asking
+        // (`specs/Intents.md` § Deciding, "Asking").
+        if self.link_confirmation_open() {
+            let now = self.now();
+            if self.link_gate.is_open(now) {
+                tracing::info!(?intent, "a link confirmation is open: intent refused");
+                return;
+            }
+            // Its 60 s have passed and no tick has closed it yet.
+            self.link_gate.timed_out(now);
+            self.status_popup = None;
+        }
         match intent {
+            ViewerIntent::AskFirst { popup } => {
+                // A confirmation the viewer no longer shows (another popup
+                // replaced it) does not hold the gate.
+                self.link_gate.cancel();
+                if self.link_gate.open(self.now()).is_ok() {
+                    self.status_popup =
+                        Some(crate::view::link_confirmation::link_confirmation(popup));
+                }
+            }
             ViewerIntent::Popup { popup } => match popup {
                 ViewerPopup::Cost => self.open_cost_popup(),
                 ViewerPopup::Context => self.open_context_popup(),
@@ -1508,6 +1652,19 @@ impl SwitchableSession {
         self.activity.set_fs_snapshot_mode(mode);
         // New conversation follows the snapshot mode too (SVSB-AREQ18).
         self.refresh_live_status();
+    }
+
+    /// Set the status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2,
+    /// [`crate::view::status_bar::agent_screen_facts`]). Only the native view,
+    /// which draws the agent's own screen above its row, leaves their widgets
+    /// out; the Agent Activity view keeps every widget
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16).
+    pub fn set_agent_screen_facts(
+        &mut self,
+        facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+    ) {
+        self.native.set_agent_screen_facts(facts);
     }
 
     /// Set the session's third-party agent, whose inset in the gutter table
@@ -1932,8 +2089,9 @@ impl SwitchableSession {
         // the Activity model adopted it above, and the native viewer — which
         // consumes no session events of its own, only PTY bytes and setters —
         // is told here. Neither counts anything (PHM-AREQ1).
-        if let ah_core::SessionEvent::PreventedHalts { count, .. } = event {
+        if let ah_core::SessionEvent::PreventedHalts { count, leaves, .. } = event {
             self.native.set_halts_prevented(*count as usize);
+            self.native.set_halts_leaves(leaves.clone());
         }
         // Keep the native footer's `N% ctx` in lockstep with the Activity
         // model's.
@@ -2141,6 +2299,14 @@ impl SwitchableSession {
         let account_switch_layout = &mut self.account_switch_layout;
         let usage = self.activity.session_usage();
         let versions = Some(&self.versions);
+        // The halts popup lists the published leaves the active view's
+        // halts indicator counts (both views hold the same publication,
+        // [`Self::feed_session_event`]); copied before the Native branch
+        // borrows that view mutably (at most one entry per leaf).
+        let halts_leaves = match active {
+            ActiveUi::Activity => self.activity.footer_indicators().halts_leaves,
+            ActiveUi::Native => self.native.halts_leaves.clone(),
+        };
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
         // the topmost thing that takes the keys owns it. Above the primary
         // view come the compositor's layer (a focused live pane shows its
@@ -2186,6 +2352,7 @@ impl SwitchableSession {
                                 usage,
                                 widgets: status_widgets,
                                 versions,
+                                halts_leaves: &halts_leaves,
                                 inbox: inbox_items.as_deref(),
                             },
                             theme,
@@ -2236,6 +2403,7 @@ impl SwitchableSession {
                                 usage,
                                 widgets: status_widgets,
                                 versions,
+                                halts_leaves: &halts_leaves,
                                 inbox: inbox_items.as_deref(),
                             },
                             theme,
@@ -2369,6 +2537,13 @@ impl SwitchableSession {
         let id = self.compositor.host_interactive_view(id, title.clone(), pane, split_mode);
         self.switcher.add_view(title, ViewRef::Hosted(id.clone()));
         id
+    }
+
+    /// Whether the viewer hosts any view of its own (an opened file, a
+    /// follower pane, a workspace tool): the live recorder pumps their panes
+    /// only while there is one.
+    pub fn has_hosted_views(&self) -> bool {
+        self.compositor.hosted_len() > 0
     }
 
     /// Whether a live interactive editor pane currently has focus — the gate the
@@ -2755,6 +2930,10 @@ impl SwitchableSession {
                         self.open_account_popup();
                         return Ok(SwitchMouseOutcome::Composited);
                     }
+                    if hit.action == AgentSessionMouseAction::OpenHaltsPopup {
+                        self.open_halts_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
                     if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
                         self.activate_contributed_widget(index);
                         return Ok(SwitchMouseOutcome::Composited);
@@ -2868,6 +3047,12 @@ impl SwitchableSession {
                             self.open_account_popup();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        // The halts indicator opens the halts popup
+                        // (SVSB-AREQ19).
+                        SessionViewerMouseAction::OpenHaltsPopup => {
+                            self.open_halts_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         // The leader-mode row's version item ends leader
                         // mode and opens the version popup (SVSB-AREQ12).
                         SessionViewerMouseAction::OpenVersionPopup => {
@@ -2950,23 +3135,103 @@ impl SwitchableSession {
     /// Open `tool` as `opening` asks through the workspace tools port. A
     /// tool with no command configured is not handed to the port: the status
     /// row says it is not configured and names the key to set (TWT-AREQ2);
-    /// so does a failure the port reports. Both are said in the notice's
-    /// place, in whichever view is shown, for the template notice's time.
+    /// so does a failure the port reports, and a tool that opened but whose
+    /// pane could not be marked, which cannot be refocused. Each is said in
+    /// the notice's place, in whichever view is shown, for the template
+    /// notice's time.
     ///
     /// The followers `t`, `g`, `e`, the palette and a click on a `tools`
     /// chip of the status row (SVSB-AREQ13) all come here.
+    ///
+    /// A tool this viewer hosts itself (no external multiplexer) is focused
+    /// by its key while its view is open, rather than opened again; the port
+    /// finds the ones it placed in a multiplexer by their markers.
     fn open_workspace_tool(&mut self, tool: WorkspaceTool, opening: ToolOpening) {
+        if opening == ToolOpening::OpenOrFocus {
+            if let Some(id) = self.hosted_tool_view(tool) {
+                self.show_hosted_view(&id);
+                return;
+            }
+        }
         let result = crate::workspace_tools::open_workspace_tool(
             self.workspace_tools.as_mut(),
             tool,
             opening,
         );
-        if let Err(error) = result {
-            let notice = error.to_string();
-            let now = std::time::Instant::now();
-            self.native.status_template().announce_widget(notice.clone(), now);
-            self.activity.status_template().announce_widget(notice, now);
+        match result {
+            Ok(ToolOpened::Placed) => {}
+            Ok(ToolOpened::PlacedUnmarked) => {
+                self.announce_notice(crate::workspace_tools::unmarked_tool_notice(tool));
+            }
+            Ok(ToolOpened::InViewer(hosted)) => {
+                if let Err(error) = self.host_workspace_tool(hosted) {
+                    self.announce_notice(error.to_string());
+                }
+            }
+            Err(error) => self.announce_notice(error.to_string()),
         }
+    }
+
+    /// Say `notice` in the status row's notice place, in both views.
+    fn announce_notice(&mut self, notice: String) {
+        let now = std::time::Instant::now();
+        self.native.status_template().announce_widget(notice.clone(), now);
+        self.activity.status_template().announce_widget(notice, now);
+    }
+
+    /// The view of the newest hosted instance of `tool` whose view is still
+    /// open, forgetting those whose views were closed.
+    fn hosted_tool_view(&mut self, tool: WorkspaceTool) -> Option<String> {
+        let compositor = &self.compositor;
+        self.hosted_tools.retain(|(_, id)| compositor.hosted_pane(id).is_some());
+        self.hosted_tools
+            .iter()
+            .rev()
+            .find(|(hosted, _)| *hosted == tool)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// Whether keys go to a hosted view's live pane in the live recorder:
+    /// one has the focus and the view switcher shows it (switching back to
+    /// the agent's terminal or the Agent Activity view gives them back).
+    fn hosted_view_takes_keys(&self) -> bool {
+        self.compositor.has_interactive_focus()
+            && matches!(self.switcher.current_view(), Some(ViewRef::Hosted(_)))
+    }
+
+    /// Bring the hosted view `id` to the front and give it the keys, and
+    /// select it in the view switcher.
+    fn show_hosted_view(&mut self, id: &str) {
+        self.compositor.raise_view(id);
+        self.switcher.select_view(&ViewRef::Hosted(id.to_string()));
+    }
+
+    /// Run a tool the port asked this viewer to host, in an interactive
+    /// `ah-mux-ah` pane of its own: full screen (reached through the view
+    /// switcher) or in the side split (TWT-AREQ2 "Where it opens"). The pane
+    /// runs the port's command, whose exit closes the view (the loop's pump
+    /// reaps it) or, on a failure, holds it until a key is pressed.
+    fn host_workspace_tool(&mut self, hosted: HostedTool) -> Result<String, WorkspaceToolError> {
+        self.hosted_tool_seq += 1;
+        let id = format!(
+            "tool:{}:{}",
+            self.hosted_tool_seq,
+            hosted.tool.marker_name()
+        );
+        let (cols, rows) = self.file_pane_dims();
+        let mut pane = AhPane::new(id.clone(), cols, rows);
+        let args = hosted.args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        pane.spawn_argv(std::ffi::OsStr::new(&hosted.program), &args, None, None)
+            .map_err(|error| WorkspaceToolError::Failed {
+                tool: hosted.tool,
+                message: format!("could not start its pane: {error}"),
+            })?;
+        let id = self.host_interactive_view(id, hosted.title, pane, hosted.split_mode);
+        self.hosted_tools.push((hosted.tool, id.clone()));
+        // The tool opened is the view shown, as a tool opened in a new
+        // multiplexer window is focused.
+        self.show_hosted_view(&id);
+        Ok(id)
     }
 
     /// Push the status row's shortcut additions onto both view models, which
@@ -3281,6 +3546,15 @@ impl SwitchableSession {
         if is_leader {
             self.leader_pending = true;
             return Ok(LiveKeyOutcome::Consumed);
+        }
+        // A workspace tool the viewer hosts, shown and focused, takes every
+        // key but the leader (whose followers still switch views and run
+        // commands); nothing reaches the agent meanwhile.
+        if self.hosted_view_takes_keys() {
+            if let Some(pane) = self.compositor.focused_interactive_pane_mut() {
+                let _ = pane.send_key(&key);
+                return Ok(LiveKeyOutcome::Consumed);
+            }
         }
         match self.active {
             ActiveUi::Native => {

@@ -41,7 +41,7 @@
 //! beside the session's.  Reading the two columns this resolver needs with
 //! sqlx keeps the dependency edge pointing the way the workspace already
 //! runs (`ah-local-db` does not depend on this crate, and this crate does
-//! not depend on `ah-local-db`); the higher-layer `ah agent monitor` tests
+//! not depend on `ah-local-db`); the higher-layer `ah agent notifications` tests
 //! exercise the resolver against a database migrated by the real
 //! `ah-local-db` schema, so a column rename cannot pass unnoticed.
 //!
@@ -63,7 +63,7 @@ use async_trait::async_trait;
 
 /// Whether a session can still produce events.
 ///
-/// This is what tells `ah agent monitor` that end-of-stream means
+/// This is what tells `ah agent notifications` that end-of-stream means
 /// *termination* rather than silence, so a supervising reader can
 /// distinguish "finished" from "quiet".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +161,7 @@ pub const STATUS_RECLAIMED: &str = "reclaimed";
 /// holding a workspace, and that is a decision rather than an oversight.
 /// Holding a resource produces no session events: the teardown that releases
 /// it is the *parent's* work and publishes in the parent's stream. Treating
-/// `finished` as [`SessionLifecycle::Live`] would strand `ah agent monitor` on
+/// `finished` as [`SessionLifecycle::Live`] would strand `ah agent notifications` on
 /// a child that has already exited — which is the defect
 /// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
 /// recorded in its other direction, where the child lied about `running`
@@ -258,7 +258,7 @@ mod tests {
 
     /// The columns of `ah-local-db`'s `sessions` table this resolver reads,
     /// plus the two it is keyed and ordered by.  The real schema is
-    /// exercised by the higher-layer `ah agent monitor` tests
+    /// exercised by the higher-layer `ah agent notifications` tests
     /// (`crates/ah-cli/tests/agent_monitor.rs`), which migrate a database
     /// with `ah-local-db` itself; this fixture keeps the unit tests in this
     /// crate free of that dependency edge.
@@ -350,7 +350,7 @@ mod tests {
     /// looks at one side.
     ///
     /// What it does is strand a reader. If `finished` were terminal for the
-    /// contract and `Live` here, `ah agent monitor` would poll a child that
+    /// contract and `Live` here, `ah agent notifications` would poll a child that
     /// exited twenty minutes ago until the process was killed; if it were
     /// terminal here and non-terminal for the contract, a fan-out parent's
     /// completion derivation would never count the child, and the run would

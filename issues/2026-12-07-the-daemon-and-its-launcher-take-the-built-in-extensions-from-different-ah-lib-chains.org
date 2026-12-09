@@ -1,0 +1,41 @@
+#+TITLE: The daemon and the launcher it starts take the built-in Extensions from different ah-lib chains, so their default enablement can differ for one task
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor branch =badges-launchers= at =0d5dd9fd38= with the CKS-M2 working tree
+  :area: =crates/ah-rest-server/src/executor.rs= (=extras_store_with_builtins=), =crates/ah-extensions/src/builtin.rs= (=InstalledWithBuiltins::with_default_ah_lib=), =crates/ah-cli/src/config.rs= (=builtin_defaults_layer=), =crates/ah-cli/src/extensions_resolve.rs= (=builtin_ah_lib=)
+  :END:
+
+* Observed
+
+  A task's Extensions are resolved twice: by the daemon's executor, which
+  materializes them before the launch, and by the launched =ah agent start=.
+  Since CKS-M2 both resolve the task's configuration from the same inputs
+  with one function (=ah_rest_server::task_config::resolve_task_configuration=).
+  The built-in Extensions' default-enablement layer (=Scope::BuiltIn=, EP1) is
+  added on top by each process, from different ah-lib chains:
+
+  - the executor uses =InstalledWithBuiltins::with_default_ah_lib=, which is
+    =AhLib::new_quiet(None, None)=: packaged discovery only;
+  - the launcher uses =extensions_resolve::builtin_ah_lib=, which is the chain
+    the resolution's trusted layers configure
+    (=ah_extensions::builtin::trusted_ah_lib=), or the command line's.
+
+  With an ah-lib base or overlay configured in a trusted layer (the user
+  file, say), the two processes see different built-in catalogs, so a
+  built-in's default enablement, and the set materialized for the task, can
+  differ between the daemon and the agent's own launcher. The CKS-M2 test
+  =the_daemon_and_the_launched_process_resolve_the_same_layers= compares the
+  layers without =built-in= for this reason.
+
+* Expected
+
+  =specs/Configuration.md= § "Per-task resolution": the daemon and the
+  launched process see the same layers for one task. =specs/Extensions.md=
+  § "Built-in Extensions": the built-ins resolve through the ah-lib chain
+  the resolution's trusted layers select. The executor should select the
+  chain from the task's resolution as the launcher does (for example by
+  calling =trusted_ah_lib= on the task's resolved configuration), so the
+  built-in layer is the same in both.

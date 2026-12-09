@@ -47,7 +47,7 @@
 //! scrubs `AH_SESSION_ID`, `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent.
 //! The session and its database are resolved as a **pair**, from the first
 //! source that names a session (`agent::monitor::locate_session`, shared with
-//! `ah agent monitor`):
+//! `ah agent notifications`):
 //!
 //!   1. `--session` (Codex, Cline): the database is `--database`, else the
 //!      default daemon database;
@@ -96,7 +96,7 @@
 //!
 //! ## Tenancy
 //!
-//! As for `ah agent monitor`: the session is resolved within the organization
+//! As for `ah agent notifications`: the session is resolved within the organization
 //! the session environment names (the Gemini-bound
 //! `GEMINI_CLI_AH_NOTIFICATION_TENANT` when the session came from that binding,
 //! else `AH_TENANT_ID`, default tenant otherwise; never a flag),

@@ -1003,9 +1003,12 @@ async fn launch_with(
             std::iter::once(binary.to_string_lossy().into_owned())
                 .chain(agent_args.iter().map(|arg| arg.to_string())),
         );
+        // Unsandboxed, as `ah agent start` was by default before Sandbox
+        // Profiles SBP-M3 made the `local` profile its default.
         command.args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "acp",
             "--acp-agent-cmd",
@@ -1029,7 +1032,7 @@ async fn launch_with(
             "host",
         ]);
     } else if agent_args.is_empty() {
-        command.args(["agent", "start", "--agent", agent]);
+        command.args(["agent", "start", "--no-sandbox", "--agent", agent]);
     } else {
         // Never `--home-isolation host`: that runs the agent in the real
         // home of the user running the tests, not in the device's `HOME`.

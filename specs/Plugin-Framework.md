@@ -1549,7 +1549,12 @@ Tests: [`plugin-options.test.ts`](../js-libs/plugin-host/tests/plugin-options.te
 Example, the promotion monitor (the motivating case): its refresh interval and
 its campaign map (which session works on which repositories, until sessions
 carry an owner and labels, [Fleet-Monitoring](Fleet-Monitoring.md)) are
-options, not constants in its code:
+options, not constants in its code. Since PMON-M6 a repository may be written
+as `owner/name` or as its forge URL; only the URL alternative is marked
+`format: repository-url`, so only repositories named by URL can have the
+[repository state fetcher's interest](#repositories-read) registered (the
+core finds no canonical form in `owner/name` and skips it, without refusing
+the option). The monitor treats both spellings as one repository:
 
 ```jsonc
 "options": [
@@ -1558,8 +1563,11 @@ options, not constants in its code:
   { "key": "campaigns", "type": "json", "label": "Campaign map",
     "description": "Session description -> the repositories it promotes.",
     "schema": { "type": "object",
-                "additionalProperties": { "type": "array", "items": { "type": "string",
-                  "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" } } } }
+                "additionalProperties": { "type": "array", "items": { "anyOf": [
+                  { "type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" },
+                  { "type": "string", "format": "repository-url",
+                    "pattern": "^https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/?$" }
+                ] } } } }
 ]
 ```
 
@@ -1568,7 +1576,7 @@ options, not constants in its code:
 refresh-interval = "10m"
 
 [extensions.promotion-monitor.options.campaigns]
-"promote-gui-assert@promotions" = ["metacraft-labs/GuiAssert", "metacraft-labs/TermAssert"]
+"promote-gui-assert@promotions" = ["https://github.com/metacraft-labs/GuiAssert", "metacraft-labs/TermAssert"]
 ```
 
 ## Shared and Tenant Tiers (EXPERIMENTAL)
@@ -1741,7 +1749,7 @@ from configuration declares `span` and `options` (✓, 2026-11-16 and
   },
   "options": [{ "key": "refresh-interval", "type": "duration", "default": "5m" }],
   "consumes": [{ "interface": "forge.provider", "version": "1.1", "cardinality": "one" }],
-  "capabilities": { "sessions": ["read"] },
+  "capabilities": { "sessions": ["read"], "repositories": ["read"] },
 }
 ```
 
@@ -1750,6 +1758,10 @@ The promotion monitor also reads its tenant's sessions, so it declares
 through `forge.provider@1.1`, which the server provides
 ([Core providers](#core-providers), ✓ 2026-11-22), so it declares no `network`
 and no `secrets`.
+It reads the Git-visible facts (branches, tips, comparisons with `dev`)
+through [`repositories.read`](#repositories-read), also declared explicitly,
+and the forge only for pull requests and their checks (✓, PMON-M6,
+2026-12-05).
 
 ## Plugin Protocol
 

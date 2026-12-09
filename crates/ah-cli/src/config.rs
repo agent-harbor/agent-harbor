@@ -420,19 +420,30 @@ pub struct ConfigResult {
     /// database, or the server sessions would run on) and what came of reading
     /// it. `None` when the workspace has no enrolled identity.
     pub db_workspace: Option<crate::workspace_db_layer::DbWorkspaceLayer>,
-    /// The built-in Extensions whose declared default enablement this
-    /// resolution merged at [`config_core::Scope::BuiltIn`], as
-    /// `(name, "ah-lib://extensions/<name> (<tier>)")` in name order. Empty
-    /// when no built-in declares a default (or every one is shadowed by an
-    /// installed Extension of its name). Reported by `ah config --explain`.
+    /// What this resolution merged at [`config_core::Scope::BuiltIn`]: the
+    /// built-in Extensions whose declared default enablement it holds, as
+    /// `(name, "ah-lib://extensions/<name> (<tier>)")` in name order, then
+    /// the shipped model tiers as ([`BUILTIN_MODEL_TIERS_DEFAULTS`],
+    /// `"ah-lib://agent-config/model-tiers.toml"`) when loaded. Empty when
+    /// neither contributes. Reported by `ah config --explain`.
     pub builtin_defaults: Vec<(String, String)>,
 }
 
-/// The default-enablement layer of the built-in Extensions for a resolution
-/// already made without it (`specs/Extensions.md` §"Built-in Extensions"):
-/// the built-ins resolve through the ah-lib chain that resolution's trusted
-/// layers select, and an Extension installed in the store under a built-in's
-/// name shadows it.
+/// The name [`ConfigResult::builtin_defaults`] gives the shipped model-tier
+/// defaults, beside the built-in Extensions' names.
+pub const BUILTIN_MODEL_TIERS_DEFAULTS: &str = "agent-config.model-tiers";
+
+/// The fragment label of the built-in defaults layer.
+const BUILTIN_DEFAULTS_FRAGMENT: &str = "built-in defaults (ah-lib)";
+
+/// The built-in defaults layer for a resolution already made without it
+/// (`specs/Configuration.md` § "Configuration Layers and Precedence", layer
+/// 14): the built-in Extensions' default enablement (`specs/Extensions.md`
+/// §"Built-in Extensions") and the `agent-config.model-tiers` defaults that
+/// ship in ah-lib (`specs/Shared-Agent-Configuration/Session-Settings.md`
+/// § Model and reasoning effort). Both come from the ah-lib chain that
+/// resolution's trusted layers select; an Extension installed in the store
+/// under a built-in's name shadows it.
 fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(String, String)>)> {
     let ah_lib = crate::extensions_resolve::builtin_ah_lib(&first.resolved_json, &first.provenance);
     let catalog = ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib);
@@ -447,25 +458,79 @@ fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(S
         Vec::new()
     };
     let installed = ah_extensions::store::DirExtensionStore::new(roots);
-    let layer = catalog.default_enablement_layer(&installed)?;
-    let contributed = layer
-        .json
-        .get("extensions")
-        .and_then(|e| e.as_object())
-        .map(|names| {
-            names
-                .keys()
-                .filter_map(|name| catalog.get(name))
-                .map(|entry| {
-                    (
-                        entry.name.clone(),
-                        format!("{} ({})", entry.reference(), entry.tier.label()),
-                    )
+    let mut document = serde_json::Map::new();
+    let mut contributed: Vec<(String, String)> = Vec::new();
+    if let Some(layer) = catalog.default_enablement_layer(&installed) {
+        contributed.extend(
+            layer
+                .json
+                .get("extensions")
+                .and_then(|e| e.as_object())
+                .map(|names| {
+                    names
+                        .keys()
+                        .filter_map(|name| catalog.get(name))
+                        .map(|entry| {
+                            (
+                                entry.name.clone(),
+                                format!("{} ({})", entry.reference(), entry.tier.label()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .unwrap_or_default(),
+        );
+        if let serde_json::Value::Object(extensions) = layer.json {
+            document.extend(extensions);
+        }
+    }
+    // The asset sets only `agent-config` (its check refuses anything else),
+    // which the Extension document never sets.
+    if let Some(serde_json::Value::Object(tiers)) = builtin_model_tiers(&ah_lib) {
+        document.extend(tiers);
+        contributed.push((
+            BUILTIN_MODEL_TIERS_DEFAULTS.to_string(),
+            format!(
+                "ah-lib://{}",
+                ah_config_types::agent_config::defaults::BUILTIN_MODEL_TIERS_ASSET
+            ),
+        ));
+    }
+    if document.is_empty() {
+        return None;
+    }
+    let layer = InjectedLayer::with_fragment(
+        config_core::Scope::BuiltIn,
+        serde_json::Value::Object(document),
+        BUILTIN_DEFAULTS_FRAGMENT,
+    );
     Some((layer, contributed))
+}
+
+/// The shipped model-tier defaults, as a layer document, from `ah_lib`'s
+/// overlay chain. A base that replaces the built-in ah-lib and lacks the asset
+/// ships none; an asset that fails its check is reported and ships none.
+fn builtin_model_tiers(ah_lib: &ah_lib_loader::AhLib) -> Option<serde_json::Value> {
+    use ah_config_types::agent_config::defaults::{
+        BUILTIN_MODEL_TIERS_ASSET, builtin_model_tiers_document,
+    };
+    let text = match ah_lib.load_path(BUILTIN_MODEL_TIERS_ASSET) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::debug!(target: "ah::config", "no shipped model tiers: {error}");
+            return None;
+        }
+    };
+    match builtin_model_tiers_document(&text) {
+        Ok(document) => Some(document),
+        Err(problem) => {
+            tracing::warn!(
+                target: "ah::config",
+                "ah-lib://{BUILTIN_MODEL_TIERS_ASSET} is not loaded: {problem}"
+            );
+            None
+        }
+    }
 }
 
 /// The workspace a configuration resolution ran in, and its selected
@@ -652,12 +717,26 @@ pub fn load_config(
 /// The workspace is detected from `repo_path` when one is given, otherwise from
 /// the process working directory, and its selected source's workspace file is
 /// merged at the workspace-file scope.
+///
+/// A process launched for a task (one the daemon named its task configuration
+/// inputs, [`launch_task_configuration`]) resolves from those inputs instead,
+/// whatever `repo_path` says: every configuration of the task is the one the
+/// daemon resolved (`specs/Configuration.md` § "Per-task resolution").
 pub fn load_config_with_injected(
     repo_path: Option<&str>,
     cli_config: Option<&str>,
     cli_overrides: Option<&serde_json::Value>,
     injected: &[InjectedLayer],
 ) -> Result<ConfigResult> {
+    if let Some(task) = launch_task_configuration() {
+        let inputs = task.as_ref().as_ref().map_err(|reason| {
+            anyhow::anyhow!(
+                "the task configuration this launch was handed ({}) cannot be read: {reason}",
+                ah_rest_server::task_config::TASK_CONFIG_ENV
+            )
+        })?;
+        return load_task_config(inputs, cli_config, cli_overrides, injected);
+    }
     let start = match repo_path {
         Some(path) => Some(PathBuf::from(path)),
         None => std::env::current_dir().ok(),
@@ -666,14 +745,105 @@ pub fn load_config_with_injected(
     load_config_in_workspace(repo_path, cli_config, cli_overrides, injected, workspace)
 }
 
-/// The configuration of the host's own layers — system, user, environment —
-/// with no workspace and no repository: what a process shared by every
-/// repository on the host (the daemon) reads its own settings from, so that
-/// the directory it happened to be started in decides nothing
-/// (`daemon.idle-timeout-secs`, the daemon's `[telemetry.otel]`).
+/// The configuration of the host's own layers — the built-in defaults, the
+/// system, managed and user files, and the process's environment — with no
+/// workspace, no repository and no database layer: what a process shared by
+/// every repository on the host (the daemon) reads its own settings from, so
+/// that the directory it happened to be started in decides nothing
+/// (`specs/Configuration.md` § "Key scopes"). Every daemon reader of a
+/// `host` key uses it. A `host` key's value from the environment is taken
+/// only where its declaration admits process input
+/// (`ah_config_types::key_scopes`); the loader removes the rest.
 /// [`load_config`] would detect a workspace from the working directory.
 pub fn load_host_config() -> Result<ConfigResult> {
     load_config_in_workspace(None, None, None, &[], None)
+}
+
+/// The task configuration inputs this process was launched with: the file the
+/// daemon named in [`ah_rest_server::task_config::TASK_CONFIG_ENV`], read once
+/// per named file and kept, so a running task keeps the resolution it
+/// launched with after the launch scrubs the variable
+/// (`agent::start::INTERNAL_ENV_VARS`). `None` when the process was named
+/// none; `Some(Err)` when the named file cannot be read, which no resolution
+/// of the task may then paper over by rediscovering its layers.
+pub(crate) fn launch_task_configuration() -> Option<
+    std::sync::Arc<std::result::Result<ah_rest_server::task_config::TaskConfigInputs, String>>,
+> {
+    type Launched = (
+        std::ffi::OsString,
+        std::sync::Arc<std::result::Result<ah_rest_server::task_config::TaskConfigInputs, String>>,
+    );
+    static LAUNCHED: std::sync::Mutex<Option<Launched>> = std::sync::Mutex::new(None);
+    let named = std::env::var_os(ah_rest_server::task_config::TASK_CONFIG_ENV);
+    let mut launched = match LAUNCHED.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match named {
+        Some(path) => {
+            if let Some((read, inputs)) = launched.as_ref() {
+                if *read == path {
+                    return Some(std::sync::Arc::clone(inputs));
+                }
+            }
+            let inputs = std::sync::Arc::new(
+                ah_rest_server::task_config::read_task_config_file(Path::new(&path))
+                    .map_err(|error| format!("{error:#}")),
+            );
+            *launched = Some((path, std::sync::Arc::clone(&inputs)));
+            Some(inputs)
+        }
+        None => launched.as_ref().map(|(_, inputs)| std::sync::Arc::clone(inputs)),
+    }
+}
+
+/// The configuration of the task whose inputs are `inputs`, resolved with
+/// the resolver the daemon uses
+/// ([`ah_rest_server::task_config::resolve_task_configuration`]), with this
+/// invocation's `--config` file and flags, `injected` layers, and the
+/// built-in Extensions' default-enablement layer this process's Extension
+/// resolution adds over it.
+pub fn load_task_config(
+    inputs: &ah_rest_server::task_config::TaskConfigInputs,
+    cli_config: Option<&str>,
+    cli_overrides: Option<&serde_json::Value>,
+    injected: &[InjectedLayer],
+) -> Result<ConfigResult> {
+    let first = resolve_task_layers(inputs, cli_config, cli_overrides, injected)?;
+    let Some((layer, contributed)) = builtin_defaults_layer(&first) else {
+        return Ok(first);
+    };
+    let mut layers = injected.to_vec();
+    layers.push(layer);
+    let second = resolve_task_layers(inputs, cli_config, cli_overrides, &layers)?;
+    Ok(ConfigResult {
+        builtin_defaults: contributed,
+        ..second
+    })
+}
+
+/// One resolution of a task's layers: [`load_task_config`] without the
+/// built-in layer.
+fn resolve_task_layers(
+    inputs: &ah_rest_server::task_config::TaskConfigInputs,
+    cli_config: Option<&str>,
+    cli_overrides: Option<&serde_json::Value>,
+    injected: &[InjectedLayer],
+) -> Result<ConfigResult> {
+    let task = ah_rest_server::task_config::resolve_task_configuration(
+        inputs,
+        cli_overrides,
+        cli_config.map(Path::new),
+        injected,
+    )?;
+    let workspace = match (task.workspace, task.source) {
+        (Some(workspace), Some(source)) => Some(WorkspaceResolution { workspace, source }),
+        _ => None,
+    };
+    if let Some(resolution) = &workspace {
+        warn_about_workspace_source(&resolution.source);
+    }
+    config_result_from_resolved(task.resolved, task.paths, workspace)
 }
 
 /// [`load_config_with_injected`] in an already-resolved workspace.
@@ -768,14 +938,25 @@ fn resolve_layers(
 
     // Load and merge all configuration layers, including the injected DB layers
     // and the workspace file.
-    let mut resolved = load_all_with_workspace_file(
+    let resolved = load_all_with_workspace_file(
         &paths,
         cli_overrides,
         injected,
         workspace_file,
         FileLayerPolicy::IgnoreInvalid,
     )?;
+    config_result_from_resolved(resolved, paths, workspace)
+}
 
+/// The typed configuration of a resolution: the knobs reconciled, the
+/// security floor's clamped values substituted, and the layers kept for the
+/// catalogs that merge across them. Shared by a resolution of discovered
+/// layers ([`resolve_layers`]) and of a task's ([`resolve_task_layers`]).
+fn config_result_from_resolved(
+    mut resolved: config_core::Resolved,
+    paths: paths::Paths,
+    workspace: Option<WorkspaceResolution>,
+) -> Result<ConfigResult> {
     // Reconcile the `auto-answer` knob's env/CLI surface with its config-file
     // surface. The env var is `AH_AUTO_ANSWER` (and the CLI overlay writes
     // `auto-answer`), which land as the *top-level* `auto-answer` key, whereas
@@ -1108,6 +1289,10 @@ impl Config {
 pub fn base_config_dir(paths: &config_core::paths::Paths) -> std::path::PathBuf {
     paths.user.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf()
 }
+
+#[cfg(test)]
+#[path = "task_config_tests.rs"]
+mod task_config_tests;
 
 #[cfg(test)]
 mod tests {

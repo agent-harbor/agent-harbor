@@ -29,7 +29,12 @@
 //! Where no session cgroup can be had (another platform, a unit without
 //! `Delegate=yes`, no systemd), the runner runs the agent as before and the
 //! manifest says why under `containment.reason`; nothing claims a
-//! containment that does not exist.
+//! containment that does not exist. On Linux it then records the agent's
+//! process tree under `containment.process_tree` once the agent started
+//! (`ProcessTreeRecord`: the root's PID, start time and process group, and
+//! the boot), through which the daemon pauses and resumes the session with
+//! signals (Agent Session Supervision §4, "Pausing and resuming a
+//! daemon-launched session", the process-tree mechanism).
 //!
 //! A runner that dies leaves the manifest with the baseline and the root's
 //! identity, which is what a supervisor that lost its memory needs to tell
@@ -113,6 +118,10 @@ pub(crate) struct RunnerContainment {
     exit: Option<(Option<u32>, bool)>,
     /// The execution epoch the launch gave this runner, if any.
     execution_epoch: Option<u64>,
+    /// Why this runner of a session has no session cgroup, once that is
+    /// known; the agent's process tree is recorded beside it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    unavailable: Option<String>,
     /// The runner's reports to its daemon, for a runner of a session.
     reporter: Option<RunnerReporter>,
 }
@@ -183,6 +192,7 @@ impl RunnerContainment {
             established: None,
             exit: None,
             execution_epoch,
+            unavailable: None,
             reporter: None,
         };
         let Some(session_id) = session_id else {
@@ -224,6 +234,7 @@ impl RunnerContainment {
                         "status": "unavailable",
                         "reason": reason,
                     }));
+                    containment.unavailable = Some(reason);
                 }
             }
         }
@@ -299,10 +310,12 @@ impl RunnerContainment {
                 Err(error) => {
                     warn!(%error, "the session cgroup cannot take the execution; the agent runs without it");
                     self.established = None;
+                    let reason = format!("the session cgroup cannot take the execution: {error}");
                     self.write(serde_json::json!({
                         "status": "unavailable",
-                        "reason": format!("the session cgroup cannot take the execution: {error}"),
+                        "reason": reason,
                     }));
+                    self.unavailable = Some(reason);
                     None
                 }
             }
@@ -316,6 +329,10 @@ impl RunnerContainment {
     pub(crate) fn adopt(&mut self, pid: Option<u32>) {
         #[cfg(target_os = "linux")]
         {
+            if self.established.is_none() {
+                self.record_process_tree(pid);
+                return;
+            }
             let manifest = self.manifest.clone();
             let epoch = self.execution_epoch;
             let Some(established) = self.established.as_mut() else {
@@ -372,6 +389,27 @@ impl RunnerContainment {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = pid;
+    }
+
+    /// Without a session cgroup: record the agent's process tree beside the
+    /// reason there is none, so the daemon can pause it with signals. The
+    /// root is read at once, while the PTY layer has not reaped it.
+    #[cfg(target_os = "linux")]
+    fn record_process_tree(&self, pid: Option<u32>) {
+        use ah_session_supervision::session_pause::{PROCESS_TREE_KEY, ProcessTreeRecord};
+        let (Some(reason), Some(pid)) = (self.unavailable.as_ref(), pid) else {
+            return;
+        };
+        let tree = ProcessTreeRecord::of_root(pid);
+        if let Err(error) = &tree {
+            warn!(%error, pid, "cannot record the agent's process tree");
+        }
+        self.write(serde_json::json!({
+            "status": "unavailable",
+            "reason": reason,
+            PROCESS_TREE_KEY: tree.as_ref().ok(),
+            "process_tree_unrecorded": tree.as_ref().err(),
+        }));
     }
 
     /// The agent's exit, as the PTY layer reported it. Cheap; the evidence

@@ -1,12 +1,12 @@
 ---
 title: Hub-Synced Session Search
 status: Draft
-last_updated: 2026-12-03
+last_updated: 2026-12-08
 ---
 
 # Hub-Synced Session Search
 
-Authoritative requirements (operator, 2026-11-17 to 2026-11-30) for searching
+Authoritative requirements (operator, 2026-11-17 to 2026-12-08) for searching
 every agent session and chat on the hub from any device. The design of the
 archive and its index is [Fleet-Session-Archive.md](Fleet-Session-Archive.md);
 the plan is [the milestones file](../milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org).
@@ -39,7 +39,21 @@ recover the HMS store, if not, we'll have to do the re-import again."
 - An on-demand operation brings ChatGPT-style chats into the hub index and is
   safe to re-run. The old HMS store is recovered if possible; otherwise the
   chats are re-imported.
-- _Observed by:_ the HSS6 idempotence test.
+- The old HMS store is both counted and re-imported:
+  - **Counted.** The copy of the production hub's state on high-mem-server
+    (`~/ah-hub-staging-25.3`) is read only, and only through a copy of it. Its
+    chat rows are counted and compared with the live hub and with the export
+    bundles. What neither the hub nor the bundles hold is reported.
+  - **Re-imported.** The export bundles are imported into the hub: the newest
+    (hbr6), plus hbr5 for any chat hbr6 lacks. The import is safe to re-run,
+    so chats the hub already holds are left unchanged.
+  - **Only into the hub on macbook-2012**, whose key store already works. No
+    headless host gets `key-storage = "file"` or a keyring change for this.
+  - **After the hub can take it.** The real import into the hub waits until
+    the hub's memory fix (hff17) is verified, and is coordinated with the
+    owner of hub deploys. Preparing it and a dry run do not wait.
+  - _Approved 2026-12-07 by ZK (how to recover the old HMS chat store)._
+- _Observed by:_ the HSS6 idempotence test; the HMS count report.
 
 ## HSS-AREQ4: Chats made by Agent Harbor's browser automation are indexed on creation
 
@@ -124,6 +138,34 @@ searching only session titles.
 - _Observed by:_ the HSS4 Playwright test: each combination focuses the box
   with the stated scope; neither fires while typing in another field.
 
+## HSS-AREQ10: The hub joins the history vault as a device
+
+Operator decision, 2026-12-08: the hub joins the history vault as a device. It
+opens sealed `AHH1` bundles of format version 2 with the vault's keys and
+indexes the chats in plaintext, as it indexes coding sessions.
+
+- The hub holds the vault's identity keys, so it can read every chat synced to
+  it. Its stores search plaintext (SDS-AREQ13), so a chat the hub could not
+  read could not be searched there.
+- At rest the synced chats are protected only by the hub's disk encryption
+  (LUKS2 under HA). On a SQLite hub `history.sqlite` is also page-encrypted,
+  under a history key the hub loads itself, so no key the hub lacks protects
+  them.
+- A bundle of another vault is refused, and so is any bundle while the hub's
+  vault is locked or the hub has none. Nothing is written.
+- The custody this gives the hub is recorded with the other key holders:
+  [Sensitive-Data-Sources.md → "Who holds the history vault's keys"](Sensitive-Data-Sources.md#who-holds-the-history-vaults-keys),
+  and Encrypted-Chat-History-Database.md, "Moving history between devices"
+  and "Who loads the daemon key". A database key needs an escrow outside its
+  directory before any at-rest conversion
+  ([SDS-AREQ15](Encrypted-Chat-History-Database.md#sds-areq15-a-database-key-is-escrowed-outside-its-databases-directory-before-a-conversion-runs)).
+- _Approved 2026-12-08 by ZK (does the hub join the history vault as a
+  device)._
+- _Observed by:_ the HSS6 tests `chat_sync_idempotence` (the hub opens the
+  bundles and indexes their chats) and
+  `chat_import_route_refuses_another_vaults_bundle` (another vault's bundle
+  and a locked vault are refused, and nothing is written).
+
 ## The search box (HSS4)
 
 ☐ Proposed by the HSS4 implementation (2026-12-03), for the operator's
@@ -185,6 +227,13 @@ does not change.
   query cancels the request of an older one.
 - The hub's parse is authoritative. Until the backend work after SDS30 lands,
   the hub reads `q` as free text.
+- _Design detail, 2026-12-05:_ until then an exclusion (`-draft`) is left
+  out of `q`, as a term with an error is. Today's hub reads `q` as plain
+  words, so `-draft` sent there would search for `draft`, the opposite of
+  what was asked; left out, the search finds more than was asked, never the
+  opposite. The term is not underlined, since it is valid. When the hub reads
+  the language, the box sends it like any other term
+  (`planSearch` in `webui/shared/src/lib/session-search-results.ts`).
 
 ### The hits
 
@@ -236,9 +285,12 @@ does not change.
 session-search-mgr): the
 rules this section records for what HSS-AREQ6 to HSS-AREQ8 and the plan left
 open are authoritative requirements, each marked "approved 2026-12-03 by the
-operator". One rule is not decided and stays ☐ Proposed: the free-text
-`-word` rule under "Text operators" (whether a leading `-` on a word can
-exclude, which waits on whether the hub can run exclusion efficiently). The
+operator". ✓ Approved 2026-12-05 by the operator (relayed by
+session-search-mgr): `-word` is an exclusion, per session ("Exclusion" under
+"Text operators"), replacing the rule left ☐ Proposed on 2026-12-03 that a
+leading `-` on a word was a literal word. The details that subsection settles
+under that rule are marked as design details; the one that needs an
+operator's choice (a query of exclusions alone) is marked ☐ Proposed. The
 section was proposed by the HSS2 implementation on 2026-12-02. Implemented:
 the parser and the key catalogue (`crates/ah-search-query`) and the WebUI's
 completion over the same catalogue
@@ -290,8 +342,9 @@ Everything else that differs:
 | Time bounds          | `after:`, `before:`, each at most once                                                | Also `since:`, the same lower bound as `after:`; `after:` with `since:` is `single_value_key`                                                                                                             |
 | Lower-cased values   | `provider:` and the enumerations                                                      | Also `agent:`, `host:`, `tool:` (the catalogue's `lowercase`)                                                                                                                                             |
 | Free text            | Passed to the store unchanged; no syntax of its own                                   | Words, `"phrases"` and `prefix*` (`prefix_too_short` under 3 letters or digits); a word with an inner quote or an empty phrase is an error                                                                |
+| `-` before free text | Part of the free text: `-draft` is the store's literal word `-draft`                  | An exclusion: `-draft`, `-"a phrase"`, `-prefix*`, `-https://…` drop every session the term matches anywhere ("Exclusion"); exclusions alone are `exclusion_only`                                         |
 | Regular expressions  | Free text                                                                             | `regex_unsupported`, and the keys `regex:`, `regexp:`, `re:` get it instead of `unknown_key`                                                                                                              |
-| URL-shaped terms     | `https://…` is the unknown key `https` (an error)                                     | Literal free text ("URLs are text")                                                                                                                                                                       |
+| URL-shaped terms     | `https://…` is the unknown key `https` (an error)                                     | Literal free text ("URLs are text"); `-https://…` is its exclusion                                                                                                                                        |
 | `pr:` values         | No such key                                                                           | Checked: `123`, `owner/repo#123` or a pull request URL, else `invalid_value`                                                                                                                              |
 | Error shape          | `code`, `message`, and the term's `start`/`end` in UTF-16                             | Also `operator` and its `position`; on the wire and in the CLI in characters (the WebUI keeps UTF-16)                                                                                                     |
 | Who parses           | The WebUI only; the history route takes structured parameters                         | The Rust crate for the hub and the CLI (authoritative); the WebUI for completion                                                                                                                          |
@@ -309,6 +362,9 @@ the query). Each term is one of:
   (`title:flaky`, `title:"flaky test"`).
 - **Filter.** An optional `-`, a key and `:`, and the key's value (`agent:codex`,
   `-host:home-pc`). A sigil stands for its key (below); `?key:` is `key:`.
+- **Exclusion.** `-` and a text term that is not a filter (`-draft`,
+  `-"wip commit"`, `-deploy*`, `-https://…`): see "Exclusion" under "Text
+  operators".
 - **Text.** Anything else: a word, a `"phrase"`, a `prefix*` or a URL.
 
 A term is a scope or a filter when it is an optional `-`, a key (an ASCII
@@ -328,9 +384,13 @@ canonical form is the term itself (`https://github.com/o/r/pull/1`,
 `https://example.com/a?b=1#c`). The same shape after a scope key is that
 scope's literal term (`content:https://…`). Near misses stay what they were:
 `https:` alone, `https:/x` and `https://` are the unknown key `https`;
-`-https://…` and `?https://…` are not URL-shaped (they start with `-` or
-`?`) and are the unknown key too; `url:https://…` is the `url:` filter with
-that value. `is_url_shaped` in `crates/ah-search-query` and `isUrlShaped` in
+`?https://…` is not URL-shaped (it starts with `?`) and is the unknown key
+too; `url:https://…` is the `url:` filter with that value. `-https://…` is
+the exclusion of that URL ("Exclusion" under "Text operators"; _design
+detail, 2026-12-05, amending the manager's 2026-12-03 decision above, which
+listed `-https://…` among the near misses_: until then it was the unknown
+key `-https:`, because a `-` on text had no meaning; an exclusion reads the term after its `-` as a
+positive term, and a positive URL is text). `is_url_shaped` in `crates/ah-search-query` and `isUrlShaped` in
 `session-search-query.ts` implement it, and the conformance fixtures hold the
 cases.
 
@@ -455,7 +515,9 @@ the shared language.
 ### Text operators
 
 The text operators are exactly those the FTS5 store runs
-([Encrypted-Chat-History-Database.md → "Query operators the FTS5 store supports"](Encrypted-Chat-History-Database.md#-dropping-the-blind-indices-sds30)):
+([Encrypted-Chat-History-Database.md → "Query operators the FTS5 store supports"](Encrypted-Chat-History-Database.md#-dropping-the-blind-indices-sds30)),
+and the exclusion, which the hub evaluates over the store ("Exclusion"
+below, approved 2026-12-05):
 
 | Written        | Means                                                                                                   |
 | -------------- | ------------------------------------------------------------------------------------------------------- |
@@ -463,18 +525,84 @@ The text operators are exactly those the FTS5 store runs
 | `"flaky test"` | A phrase; inside quotes `\"` and `\\` are escapes, and an unclosed quote runs to the end of the query   |
 | `flak*`        | A prefix of at least 3 letters or digits; a shorter one is a `prefix_too_short` error                   |
 | `archive`      | A term of 3 or more characters also matches inside words (identifiers, paths) through the trigram index |
+| `-draft`       | An exclusion: drops every session that `draft` matches anywhere ("Exclusion" below)                     |
 
-- ☐ Proposed (not decided 2026-12-03; the operator asked whether the hub
-  can run exclusion efficiently): **Not offered:** `OR`, `AND`, `NOT`, `NEAR`, parentheses and a leading `-`
-  on a word. The store does not run them (SDS30 decided this for the store,
-  and the plan follows it), so they are not operators of this language: they
-  are words, read literally, as the store reads them. `-draft` is the word
-  `draft`, not an exclusion. `-key:value` is a different thing: the shared
-  language's negated filter, which keeps its meaning.
+- **Not offered:** `OR`, `AND`, `NOT`, `NEAR` and parentheses. The store
+  does not run them (SDS30 decided this for the store, and the plan follows
+  it), so they are not operators of this language: they are words, read
+  literally, as the store reads them. `-key:value` is a different thing from
+  an exclusion: the shared language's negated filter, which keeps its
+  meaning.
 - A word with a `"` inside it (`foo"bar`), or text after a phrase's closing
   quote (`"foo"bar`), is an `invalid_value` error: quote a phrase as a whole.
 - An empty phrase (`""`) is a `missing_value` error.
 - Typo tolerance is a suggestion only, never a match (SDS30's table).
+
+#### Exclusion
+
+✓ Approved 2026-12-05 by the operator (relayed by session-search-mgr):
+**`-word` is an exclusion, per session.** A query with `-word` drops every
+session that contains the word anywhere, with all its hits. The hub
+evaluates it: an FTS5 `NOT` within the column scope the query searches, and
+a session-level anti-join (`session_id NOT IN (SELECT session_id FROM
+<index> WHERE <index> MATCH word)`), with keyset cursors for paging so the
+exclusion stays correct across pages. The parser and its AST implement it
+now; the hub's evaluation is backend work after SDS30 (the plan's HSS2
+deliverables).
+
+The rest of this subsection is _design detail, 2026-12-05_, written by the
+implementation under that rule; none of it is the operator's words.
+
+- **Which terms take `-`.** Every free-text term: a word (`-draft`), a
+  phrase (`-"wip commit"`), a prefix (`-deploy*`) and a URL
+  (`-https://github.com/o/r/pull/1`). The term after the `-` is read exactly
+  as the same term without it (the rules above and "Regular expressions are
+  rejected" apply to it), and it matches as it would: stemmed, as a phrase,
+  as a prefix, and, from 3 characters, inside words through the trigram
+  index. So `draft` and `-draft` split the sessions in two: a session the
+  query `draft` would find is one `-draft` drops.
+- **What is dropped.** A session that the excluded term matches anywhere in
+  it (title, handle, turns), with all its hits, whatever scope keys the
+  query names: a scope narrows where the positive text matches, not what an
+  exclusion looks at. An issue or a milestone is dropped when the term
+  matches anywhere in it. Excluded terms combine with OR: `-a -b` drops a
+  session holding either. A repeated exclusion is one.
+- **`-key:` is unchanged.** `-` before a key is the shared language's
+  negated filter (`-host:home-pc`), and a sigil keeps its meaning
+  (`-@codex` is `-agent:codex`). `-` before something that reads as a key
+  is still a key: `-colour:x` is `unknown_key`, `-title:x` is
+  `negation_unsupported` (scopes cannot be negated, approved 2026-12-03),
+  and `-regexp:x` is `regex_unsupported`. `-12:30` is not a key, so it is
+  the exclusion of `12:30`.
+- **A scope's term cannot be excluded.** `title:-draft` is
+  `negation_unsupported` with the operator `-` at its position: an exclusion
+  drops a session that holds the term anywhere, so it is written outside the
+  scope (`title: -draft` or `title:flaky -draft`).
+- **Edge cases.** A bare `-` is `missing_value` (operator `-`). `--force`
+  is `invalid_value` (operator `--`): one `-` excludes, and text that starts
+  with `-` is quoted to be searched for (`"--force"`). `-OR`, `-NOT` and the
+  other literal words are the exclusion of that word. A regex-shaped
+  excluded term is `regex_unsupported` at the construct (`-fix.*test`,
+  operator `.*`), as the term would be without the `-`; `-"a|b"` is the
+  exclusion of that phrase. `-ab*` is `prefix_too_short` at the `*`.
+- **In the AST.** An exclusion is its own term kind (`TermKind::Exclusion`
+  in the crate, `type: 'exclusion'` in the WebUI and the conformance
+  fixtures) holding the text term without the `-`, and the structured query
+  lists them in `excluded`, never in `text`. Its canonical form is the term
+  as typed (`-draft`), so it round-trips.
+- ☐ Proposed (the operator's decision does not settle it): **a query of
+  exclusions alone is an error.** An exclusion narrows what the rest of the
+  query selects; it selects nothing itself. A query whose only terms are
+  exclusions (pending `?` terms aside), such as `-draft`, is the error
+  `exclusion_only`, reported on each exclusion at its `-`. A query with an
+  exclusion and any positive text term, scope key or filter is valid:
+  `flaky -draft`, `agent:codex -draft`, `title: -draft`. Why: `-draft` alone
+  means "every session but those", a scan of the whole index whose answer is
+  rarely what was meant, and lifting the error later breaks no query, where
+  adding it later would. The other reading, which the operator may choose
+  instead: an exclusion alone lists the newest sessions without the term, as
+  a scope key alone lists the newest items of its scope (HSS8), paged by the
+  same keyset cursors.
 
 ### Regular expressions are rejected
 
@@ -514,29 +642,30 @@ constructs, checked left to right:
 Every error has one shape, in the hub's responses, the CLI's machine-readable
 output and the WebUI:
 
-| Field          | Meaning                                                                                                                                                              |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `code`         | One of the codes below                                                                                                                                               |
-| `operator`     | The construct at fault as typed: `foo:` for an unknown key, `-role:` for a negation, `.*` or `/…/` for a regular expression, `*` for a short prefix, `"` for a quote |
-| `position`     | Where the operator starts                                                                                                                                            |
-| `start`, `end` | The whole term, for underlining                                                                                                                                      |
-| `message`      | One line for people                                                                                                                                                  |
+| Field          | Meaning                                                                                                                                                                                    |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `code`         | One of the codes below                                                                                                                                                                     |
+| `operator`     | The construct at fault as typed: `foo:` for an unknown key, `-role:` for a negation, `.*` or `/…/` for a regular expression, `*` for a short prefix, `"` for a quote, `-` for an exclusion |
+| `position`     | Where the operator starts                                                                                                                                                                  |
+| `start`, `end` | The whole term, for underlining                                                                                                                                                            |
+| `message`      | One line for people                                                                                                                                                                        |
 
 Positions are zero-based offsets counted in Unicode scalar values (characters)
 on the wire and in the CLI; `end` is exclusive. The WebUI counts the same
 positions in UTF-16 code units, as the DOM does; the Rust API also exposes
 byte offsets.
 
-| Code                   | When                                                                   |
-| ---------------------- | ---------------------------------------------------------------------- |
-| `unknown_key`          | `key:` names no key of the catalogue                                   |
-| `invalid_value`        | A value its key does not accept; a stray or inner quote                |
-| `missing_value`        | `key:` with nothing after it (not a scope), an empty alternative, `""` |
-| `unterminated_quote`   | A filter value's quote is not closed                                   |
-| `negation_unsupported` | `-` before a key that cannot be negated                                |
-| `single_value_key`     | A second lower or upper time bound, or a comma list of dates           |
-| `regex_unsupported`    | A regular-expression construct (above)                                 |
-| `prefix_too_short`     | `ab*`: a prefix of fewer than 3 letters or digits                      |
+| Code                   | When                                                                               |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| `unknown_key`          | `key:` names no key of the catalogue                                               |
+| `invalid_value`        | A value its key does not accept; a stray or inner quote; `--word`                  |
+| `missing_value`        | `key:` with nothing after it (not a scope), an empty alternative, `""`, a bare `-` |
+| `unterminated_quote`   | A filter value's quote is not closed                                               |
+| `negation_unsupported` | `-` before a key that cannot be negated, or before a scope's term                  |
+| `single_value_key`     | A second lower or upper time bound, or a comma list of dates                       |
+| `regex_unsupported`    | A regular-expression construct (above)                                             |
+| `prefix_too_short`     | `ab*`: a prefix of fewer than 3 letters or digits                                  |
+| `exclusion_only`       | A query of exclusions alone (☐ Proposed, "Exclusion")                              |
 
 An error does not silently become free text. The WebUI box underlines the
 term and runs the search with the valid terms, as the history box does; the
@@ -577,8 +706,8 @@ to the build.
   request is needed to learn the keys.
 - **The crate's API.** `parse` returns every term with its span and any errors
   (for completion and highlighting); `SessionQuery::parse` returns the
-  structured query (scopes, scoped and free text terms, filters with negation,
-  the time bounds) or all the errors, which `QueryErrors::reports` gives in
+  structured query (scopes, scoped and free text terms, the excluded terms,
+  filters with negation, the time bounds) or all the errors, which `QueryErrors::reports` gives in
   the wire shape above. A date stays a calendar value (`2026-10-01` or `7d`)
   until the caller resolves it against its own today and time zone
   (`DateValue::day`). The crate depends on no store, so `ah-rest-server` and
@@ -633,7 +762,9 @@ The command's reference is [CLI/search.md](CLI/search.md).
 - _Decided 2026-12-03 by the manager:_ every other operator is refused by the CLI with the code
   `not_served`, naming the operator and its position, and the hub is not
   asked: a scope key, any other filter key, `-agent:`, two different
-  `agent:` values, a time key, `sort:`, a quoted phrase and a `prefix*`. Dropping such
+  `agent:` values, a time key, `sort:`, a quoted phrase, a `prefix*` and an
+  exclusion (`-draft`, operator `-` at its position; sent in `q` it would
+  search for the word it excludes). Dropping such
   an operator would search for something other than what was asked; sending
   it in `q` would too, because the hub reads `q` as plain words (a phrase
   becomes its words, `flak*` the word `flak`); and filtering the hub's hits
@@ -708,3 +839,532 @@ The CLI's codes, beside the parser's:
   positions, `--help-query`, flag ≡ operator, each output form's fields,
   `--count`, `--ids-only`, exit statuses, the resume command) against a real
   server. The HSS3 operator test end to end waits for the backend.
+
+## On-demand chat sync and browser-automation chats (HSS6)
+
+_Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object); the
+hub's custody is operator decision HSS-AREQ10._
+
+Serves: HSS-AREQ1, HSS-AREQ3, HSS-AREQ4, HSS-AREQ7, HSS-AREQ10. The plan is
+HSS6 in
+[the milestones file](../milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org).
+Four pieces: the device's `ah chat-history sync`, the hub's ingestion route it
+writes through, the indexing of chats that Agent Harbor's own browser
+automation creates, and the `source:` key on the hub. The choices the design
+made are listed under "Decisions" at the end, with who made them.
+
+### What the hub can and cannot see
+
+_Approved 2026-12-08 by ZK (does the hub join the history vault as a device);
+HSS-AREQ10._
+
+- A chat travels to the hub only as an `AHH1` bundle of format version 2
+  ([Encrypted-Chat-History-Database.md → "Moving history between devices"](Encrypted-Chat-History-Database.md#-moving-history-between-devices-ah-chat-history-export--import)):
+  its entries are sealed under a data key wrapped to the vault's identity
+  X25519 key and signed with the vault's identity Ed25519 key. The request
+  body holds nothing else, so a proxy, a TLS terminator or a request log sees
+  sealed bytes only. No route takes a chat in the clear.
+- The hub indexes only what it can read. The FTS5 store and the PostgreSQL
+  content store search plaintext (SDS-AREQ13; "The PostgreSQL content store"
+  in [Encrypted-Chat-History-Database.md → "Tenant-scoped history (FSA12)"](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12)),
+  and SDS30 drops the blind index, the only structure that matched text it
+  could not read. So the hub is a device of the same vault (HSS-AREQ10): it
+  opens each bundle with the vault's identity keys, as
+  `ah chat-history import` does on any device, and it can read every chat
+  synced to it.
+- A hub of another vault, or one whose vault is locked or absent, indexes
+  nothing: the route answers `wrong-recipient`, `unknown-source`,
+  `vault-locked` or `no-vault` and writes nothing. There is no weaker path.
+- At rest on the hub, a chat is what the store keeps of any chat, and it is
+  protected only by encryption the hub itself unlocks: on a single-owner
+  PostgreSQL hub a `conversations` row whose words are in the clear, under
+  the encrypted volume (LUKS2 under HA; Encrypted-Chat-History-Database.md,
+  "A single-owner hub on PostgreSQL serves them", "At rest"); on a SQLite hub a
+  row of the page-encrypted `history.sqlite`, under the history key the hub
+  loads, on the hub's encrypted disk.
+
+### `ah chat-history sync`
+
+_Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._
+
+Serves: HSS-AREQ3. The command's page is
+[CLI/chat-history.md → "ah chat-history sync"](CLI/chat-history.md#ah-chat-history-sync).
+The device pushes: it seals the bundles and posts them to the hub (Decision
+1).
+
+- **What it sends.** The chats of the device's chat-session store that
+  export selects (human chat sessions: backfilled or imported), and the
+  browser-automation chats below (`origin_kind = agent_ask` with a provider
+  conversation id), narrowed by `--service` and `--browser-profile` as export
+  narrows them. Coding sessions never travel this way; they reach the hub
+  through `ah session import --upload`
+  ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow)).
+- **Which hub.** `--server <name>`, else `[import] server`, else the default
+  enrollment's server: the resolution of `ah session import --upload`
+  (Fleet-Session-Archive.md §3, "Authentication"). With none, the command
+  fails `no-hub` and sends nothing. It presents the credential that command
+  presents (Decision 2).
+- **What has already been sent.** The device keeps, per hub, which chats the
+  hub has acknowledged and as of which local write:
+
+  | Column           | Meaning                                                                         |
+  | ---------------- | ------------------------------------------------------------------------------- |
+  | `hub_url`        | The hub's base URL, normalized                                                  |
+  | `org_id`         | The device store's tenant (tenant zero)                                         |
+  | `owner_user_id`  | The device store's member (`''`)                                                |
+  | `session_id`     | The chat's session id                                                           |
+  | `acked_write_at` | The chat's `last_synced_at` (its local write time) when the hub acknowledged it |
+  | `acked_decision` | The hub's decision: `inserted`, `updated` or a skip reason                      |
+
+  The table, `chat_hub_acks`, lives beside the sync-state tables in
+  `daemon.sqlite`, keyed `(hub_url, org_id, owner_user_id, session_id)`. A
+  chat is sent when it has no row for the hub or its `last_synced_at` is
+  later than `acked_write_at`. `--all` sends every selected chat. A row is
+  written only from a hub response, after the batch it belongs to returns;
+  an `account-conflict` skip is not acknowledged, so it is reported again on
+  every run until it is resolved.
+
+- **Batches.** The chats to send are sealed into bundles of at most 32 MiB
+  each (an entry larger than that goes alone; an entry is at most 64 MiB
+  uncompressed, the store's limit). Each bundle is one request to the
+  ingestion route, verified and imported on its own. A failed batch stops
+  the run; the batches before it are acknowledged, and the next run sends
+  the rest.
+- **Idempotence.** It holds at two levels. The acknowledgements make a second
+  run send nothing that the hub has. And the hub decides every entry by the
+  import rules (inserted, updated, or skipped as `unchanged`, `older`,
+  `kept-captured`, `account-conflict`), matching a stored chat by
+  `(provider, account_key, provider_conversation_id)`
+  ([Chat-History-Sync-State.md §4.1, §6.4](Chat-History-Sync-State.md#64-writes-that-cannot-create-duplicates)),
+  so a resent chat, a chat sent from two devices, or `--all` creates no
+  second entry and changes no stored row.
+- `--dry-run` sends each batch with `dry_run=true`, reports the hub's
+  decisions and records no acknowledgement.
+
+### The ingestion route
+
+_Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object). The
+`501` on a multi-tenant server and the per-org, per-owner store are accepted
+by fsa-mgr._
+
+Serves: HSS-AREQ1, HSS-AREQ3, HSS-AREQ4, HSS-AREQ10.
+
+```text
+POST /api/v1/chat-history/import[?dry_run=true]
+Content-Type: application/vnd.agent-harbor.ahh
+X-AH-Device-Id: <the sending device's id>
+Body: one AHH1 bundle, format version 2, at most 80 MiB
+```
+
+- **Where it lives.** The route has a handler module of its own,
+  `crates/ah-rest-server/src/handlers/chat_history_import.rs`, never
+  `handlers/sessions.rs`. It shares the bundle import with
+  `ah chat-history import` and nothing with the session-import handlers but
+  the request limiter.
+- **The credential** (Decision 2). On a single-user hub the route admits the
+  credential `ah session import --upload` presents: the API key the client
+  is configured with for that hub, or the enrollment's token
+  (Fleet-Session-Archive.md §3, "Authentication") carrying the
+  `chat_history_import` scope, which admits this route and no other. A
+  session capability token is refused `403`, whatever else it may read: an
+  agent session must not write into the owner's chat history. An `ah ask`
+  inside a session sends its chat with the daemon's credential, never the
+  session's.
+- **A hub without REST authentication** answers `401` to an `ApiKey` or
+  `Bearer` credential: with no REST authentication configured, such a
+  credential cannot be verified. Only the enrollment's token, whose signature
+  the hub checks, is admitted there. The session-import routes accept an
+  unauthenticated request on such a hub; this route never does, because it
+  unlocks the vault. _Decided (session-search-mgr, 2026-12-08)._
+- **The media type.** The body is sent as
+  `application/vnd.agent-harbor.ahh`. The route compares the media type's
+  essence, its type and subtype, without regard to ASCII case, which
+  [RFC 9110 §8.3.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.3.1)
+  makes insignificant, and ignores its parameters (`; charset=binary` is
+  accepted). A request without `Content-Type`, or with any other media type,
+  is refused `415` `unsupported-media-type` before its body is read.
+  _Decided (session-search-mgr, 2026-12-08)._
+- **The request limit.** 120 requests a minute per device or per
+  credential, with a backstop of 600 a minute, in the route's own buckets:
+  a host's session imports never use up its chat imports, nor the reverse.
+  The limiter is the session-import routes' (Fleet-Session-Archive.md §3,
+  "Request limits of the import routes"), so the buckets are counted as
+  theirs are. An enrollment token is counted per executor it was issued to.
+  The owner's credential is counted per device its `X-AH-Device-Id` header
+  names, and in the tenant's backstop; without the header, in the tenant's
+  unknown device, which is the backstop's size. _Decided (session-search-mgr,
+  2026-12-08)._
+- **Order of checks.** The route checks, and answers the first failure:
+  1. the deployment: a multi-tenant server answers `501` `not-served`
+     before it reads the body or the credential, as it refuses chat import
+     in the store ("The chat-session seam on PostgreSQL");
+  2. the credential (above), then the request limit (above);
+  3. the media type (`415` `unsupported-media-type`), then the size (`413`
+     `too-large`, from `Content-Length` before any byte is read, else as the
+     body grows past 80 MiB), then the bundle's structure;
+  4. the hub's vault: `503` `no-vault` when the hub has none. This comes
+     before the recipient and signer check because that check needs the
+     vault's public keys, which are read without an unlock;
+  5. the bundle's recipient, signer and signature, then the hub's vault
+     unlock, the data key and every entry: the import's checks, with the
+     same codes. The vault is unlocked only after the signature
+     verifies, and is locked again as soon as the data key is unwrapped,
+     before any entry is opened or written
+     (`ChatHistoryVault::unwrap_data_key`,
+     `crates/ah-rest-server/src/handlers/chat_history_import.rs`);
+  6. the store: `503` `history-key-missing` when a SQLite hub cannot load
+     its history master key, `503` `index-opening` while a SQLite hub's
+     history index is still opening (the first open after an upgrade
+     migrates the legacy history, which can take minutes or hours), and
+     `500` `store-error` when the store fails in any other way. A PostgreSQL
+     hub has neither `503`: it seals nothing under a master key and has no
+     history file to open. _Decided (session-search-mgr, 2026-12-08)._
+- **Scope.** The store is opened for the request's tenant and member, as
+  every chat-history route opens it (`open_session_store_for_tenant`): tenant
+  zero's one member on a SQLite hub, the owner principal `single-user` on a
+  single-owner PostgreSQL hub. Every statement names both (FSA12).
+- **Write.** The verified bundle is imported by the bundle import
+  (`import_bundle_into`): every entry decided before any write, then each
+  inserted or updated entry written through the upsert, which decides it
+  again in its own write transaction. Each write indexes the chat in the
+  store's FTS5 or `tsvector` index as any chat write does, so the chat is
+  searchable when the response returns. The index and its ranking are
+  SDS30's; the route adds none.
+- **Response `200`.** The import report, in the JSON form of
+  `ah chat-history import --json` without `file`: `dryRun`, `sourceDevice`,
+  `recipientDevice`, `createdAt`, `sessionCount`, `inserted`, `updated`,
+  `skipped` with its four reasons, and `sessions` with each session's
+  `action` and `reason`.
+- **Errors.** The route's own refusals have the body
+  `{"error": {"code", "message"}}`, with the codes of the import
+  ([CLI/chat-history.md → "Errors"](CLI/chat-history.md#errors)) and the
+  route's own. The `401`, `403` and `429` of the credential and the request
+  limit, and the limiter's `400` for an `X-AH-Device-Id` that is not a
+  device id, come from the authentication, tenant and rate-limit middleware
+  and keep the body of the layer that answers. The authentication and
+  rate-limit layers answer with a problem document (`ProblemDetails`,
+  `crates/ah-rest-server/src/error.rs`): no credential, a session, UI or SDK
+  token, an `ApiKey` or `Bearer` on a hub without REST authentication, and
+  the `429`. The tenant middleware answers a credential it validates and
+  refuses, such as an API key that does not authenticate or an enrollment
+  token that does not validate or lacks the scope, with its own
+  `{"error": "unauthorized" | "forbidden", "message"}`, as on every route.
+  _Decided (session-search-mgr, 2026-12-08)._
+
+  | Status | Codes                                                                                                            |
+  | ------ | ---------------------------------------------------------------------------------------------------------------- |
+  | `400`  | `not-a-bundle`, `unsupported-version`, `truncated`, `malformed`, `bad-entry`                                     |
+  | `401`  | no credential, one that does not authenticate, or an `ApiKey` or `Bearer` on a hub without REST authentication   |
+  | `403`  | `wrong-recipient`, `unknown-source`, `bad-signature`, `key-unwrap-failed`; a credential the route does not admit |
+  | `413`  | `too-large`                                                                                                      |
+  | `415`  | `unsupported-media-type`                                                                                         |
+  | `429`  | the request limit, with `Retry-After`                                                                            |
+  | `500`  | `write-failed` (adds `sessionId` and `writtenBeforeFailure`); `store-error`, a store that fails                  |
+  | `501`  | `not-served` (a multi-tenant server)                                                                             |
+  | `503`  | `vault-locked`, `no-vault`; `history-key-missing`, `index-opening` (a SQLite hub, above)                         |
+
+### How a device obtains the import token
+
+_Approved 2026-12-08 by session-search-mgr (design)._
+
+Serves: HSS-AREQ3, HSS-AREQ4. It completes Decision 2 for a device that has
+no API key for its hub: the enrollment's token with the
+`chat_history_import` scope. It mirrors the issuance of the
+`session_import` scope
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Authentication"; [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)), and
+differs from it only where a chat import differs: it unlocks the hub's
+vault, and a multi-tenant server does not serve it.
+
+- **The control message.** The executor asks for the token with a new
+  control message, `IssueChatHistoryImportToken` (no fields), on its
+  SVID-authenticated fleet connection. The gateway answers with the
+  existing `RecordingUploadTokenIssued` or `RecordingUploadTokenRefused`.
+- **What the gateway signs.** A recording-upload token
+  (`RecordingUploadClaims`, signed by the same key) with the scope
+  `chat_history_import`. The gateway takes the executor id and organization
+  from the SVID, as for `session_import`. The token names no session, and
+  it has the lifetime of a recording-upload token (at most an hour). The
+  gateway refuses it on a multi-tenant server (recognised as for
+  `session_import`, `authoritative_executor_tenant`), since the route
+  answers `501` there.
+- **Where it is accepted.** The tenant middleware accepts the scope only on
+  `POST /api/v1/chat-history/import`, and only on a single-user server;
+  every other route refuses it, and the recording handlers refuse it on
+  their routes. The tenant context is tenant zero, and the chats belong to
+  the store's one member (on PostgreSQL the owner principal
+  `single-user`), whatever owner the SVID names: a single-owner hub has one
+  owner.
+- **Why a scope of its own.** A `session_import` token admits the session
+  import and recording routes; a chat import unlocks the hub's vault. Each
+  credential admits the least it needs, so neither scope admits the other's
+  routes.
+- **The control socket.** `ah chat-history sync` and the creation-time send
+  of `ah ask` run as the user, not inside the enrollment daemon that holds
+  the fleet connection, so they ask the daemon over its owner-only control
+  socket (mode 0600):
+  - a new `ControlRequest` variant, `ChatImportToken`, on the wire
+    `{"verb": "chat-import-token", "name": <optional>}` (an explicit serde
+    rename), where `name` is the enrollment, the default one when absent;
+  - answered by a new `ControlResponse` variant, `ChatImportToken`, on the
+    wire with `kind` `chat-import-token` and the fields `enrollment`,
+    `remote_server`, `token` and `expires_in_secs`, or by `Error` when there
+    is no such enrollment, it is not connected, or the server refused. The
+    daemon asks over the enrollment's live connection, trying a transport
+    failure three times; a refusal is final. The token is never printed
+    (its `Debug` is redacted);
+  - the client asks again when the hub refuses an expired token, once per
+    request.
+- **Which credential the client presents.** As `ah session import --upload`
+  resolves it: the server's configured credential when it has one (the
+  session `ah login` stored for it, else its `[servers.<name>]` API key);
+  otherwise this token, from the enrollment whose `remote_server` is the
+  hub's URL. With no hub named, the hub is the default enrollment's, with
+  its token.
+- **The uploader is recorded.** The route records who uploaded each bundle,
+  so a bad bundle can be traced to its device: for this token, the
+  executor id it carries (the value the gateway took from the SVID); for a
+  configured API key or login session, that credential's own principal.
+  The uploader is in the import's log line and in the `200` body.
+- **Milestone.** HSS6 step 1 built the scope, its minting
+  (`RecordingUploadTokens`) and its acceptance; its tests mint tokens
+  directly. The control message, the gateway's answer and the control-socket
+  request are built before `ah chat-history sync` (HSS6 step 2), and tested
+  over a real hub and an enrolled executor; step 2 also records the
+  uploader and tests it for each kind of credential.
+
+### Browser-automation chats are indexed when they are created
+
+_Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._
+
+Serves: HSS-AREQ4.
+
+- **Which paths create a provider chat.** Every chat Agent Harbor creates at
+  a chat service goes through one function: `query_chat_service`
+  (`crates/ah-cli/src/cloud_coding.rs:3501`), which drives the Electron
+  automation host's `submitResearchBrief`
+  ([Browser-Automation/README.md → "The `submitResearchBrief` result"](Browser-Automation/README.md#the-submitresearchbrief-result)).
+  Its one caller is `query_parallel`
+  (`crates/ah-cli/src/parallel_query.rs:183`), called by `ah ask`
+  (`crates/ah-cli/src/ask.rs:484`; `ah research`'s legacy mode delegates to
+  it, `crates/ah-cli/src/research_cmd.rs:702`), by `POST /api/v1/ask`
+  (`crates/ah-cli/src/ask_engine.rs:303`, served by `ask`,
+  `crates/ah-rest-server/src/handlers/sdk.rs:3242`) and by `ah spec`'s review
+  (`crates/ah-cli/src/spec.rs:2257`). The recording step below sits in that
+  path, after a chat-service query returns, so it covers each caller in the
+  process that ran the query (the CLI, or the daemon for `/ask`). The other
+  Electron uses read and create no chat: the backfill host, `ah threads`,
+  login checks.
+- **Chats an agent drives through `ah browser` are not these** (Decision 7).
+  An `ah browser` instance (`crates/ah-cli/src/browser_host.rs`) runs an
+  agent's scripts on any page, and Agent Harbor does not know that a page is
+  a chat or which conversation it created. Such a chat is in the account's
+  history, and reaches the hub by backfill and sync, with source `chat`.
+- **The record.** A query that returns an answer and a provider conversation
+  id is written to the device's chat-session store as the chat of
+  `(provider, account_key, provider_conversation_id)`, with the session id
+  `<provider>:<account_key>:<id>` (Chat-History-Sync-State.md §6.4) and the
+  origin `agent_ask`, its `in_agent_shell`, `incognito` and
+  `ahr_session_id` set
+  ([Encrypted-Chat-History-Database.md §5.2](Encrypted-Chat-History-Database.md#52-coupling-with-in_agent_shell---private-and-ahr-recordings),
+  item 2). Its payload is the question and the answer as turns, appended to
+  the turns already stored for that conversation when the ask continued one
+  (`--session`, `--continue-session`). It has no source capture, so a later
+  backfill of the same conversation, which has one, replaces its body and
+  keeps its origin (import rule 4; `kept_identity`,
+  `crates/ah-local-db/src/chat_history.rs:3601`).
+- **Temporary chats are not indexed as chats** (Decision 3). A `--private`
+  ask (the default inside an agent shell, Encrypted-Chat-History-Database.md
+  §5.2) opens a temporary chat, which has no provider conversation id and so
+  no key to deduplicate by. It is not recorded as a chat and not sent. Inside
+  a recorded session the consultation is part of that session's recording,
+  which is indexed (HSS-AREQ2); outside one, the person asked for privacy.
+- **The account.** The key needs the provider's account id. The automation
+  host establishes it for `submitResearchBrief` by the provider's rule of
+  [Chat-History-Sync-State.md §4.1.2](Chat-History-Sync-State.md#412-account-ids-per-provider)
+  and returns `providerAccountId` and `accountEmail` with the answer, as it
+  does for the backfill's reads (§4.1.1). With no valid id the chat is not
+  recorded: there is no profile or email fallback (§4.1). The ask still
+  succeeds; it says `not indexed: account-id-unavailable` on stderr and in
+  its JSON (`indexed: false`, `reason`).
+- **To the hub at once.** Right after the local write, the same process
+  sends the chat to its hub (resolved as the sync resolves it) as a bundle
+  through the ingestion route, sealed to the vault, and records the
+  acknowledgement as the sync does. No sync step is needed. The send is
+  bounded (10 seconds) and never fails the ask; a failure is reported like a
+  missing account id (`reason: hub-unreachable` or the route's code), and the
+  chat stays unacknowledged. A device with no hub keeps the chat in its own
+  store, which is its index. An ask run on the hub itself sends a chat the
+  hub already holds, which the route answers `unchanged`.
+- **Retry** (Decision 4). The bundle a creation-time send posts carries,
+  beside the chat just created, every `agent_ask` chat of the device that
+  the hub has not acknowledged since its last local write, at most 100,
+  oldest write first. So browser chats whose send failed catch up on the next ask, and
+  the next `ah chat-history sync` sends whatever is left. Human chats wait
+  for a sync (HSS-AREQ3: on demand).
+- **Bundle entries of origin `agent_ask`.** Such an entry carries
+  `ahrSessionId` and never `ahrPath`, a path on the device that recorded it.
+  The bundle's entry rules accept it (the import's step 6,
+  Encrypted-Chat-History-Database.md, "Moving history between devices");
+  export selects human chats only.
+
+### The `source:` key on the hub
+
+_Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object). The
+stored source of a coding session is a schema change of
+Encrypted-Chat-History-Database.md, which SDS30 owns._
+
+Serves: HSS-AREQ7 (the catalogue's `source` key, "The key catalogue").
+
+- **Each item's source.** It is derived from what the item already is, never
+  from a label a client sends:
+
+  | Source     | Items                                                                                                           | Read from                                                                  |
+  | ---------- | --------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+  | `native`   | A coding session recorded by Agent Harbor (no `imported_sessions` row)                                          | `coding_source` of the session index entry                                 |
+  | `imported` | A coding session with an `imported_sessions` row (Fleet-Session-Archive.md §3); a native session found in place | The same; an `agent_native` hit is always `imported`                       |
+  | `chat`     | A chat of `origin_kind = human` (backfilled, imported or synced)                                                | `chat_sessions.origin_kind`, or the `conversations` record's `origin_kind` |
+  | `browser`  | A chat of `origin_kind = agent_ask` (the record above)                                                          | The same                                                                   |
+
+  The WebUI's source badge ("The hits") uses the same rule.
+
+- **A coding session's stored source** (Decision 5). The session index
+  writes `native` or `imported` into its entry's `coding_source` column when
+  it builds the entry, from whether the session has an `imported_sessions`
+  row. The column, its values and how existing entries get theirs are in
+  [Encrypted-Chat-History-Database.md → "A coding session's source on its index entry (HSS6)"](Encrypted-Chat-History-Database.md#a-coding-sessions-source-on-its-index-entry-hss6).
+- **The search covers chats.** `GET /api/v1/search/sessions` searches the
+  caller's chats too, through the chat-session seam's search
+  (`ChatSessionStore::search`, the member's own chats only, FSA12), beside
+  the session index. A chat hit is a hit of kind `chat` in the schema of
+  [Federated-Session-Search.md §5](Federated-Session-Search.md#5-hit-classification--data-schema):
+  `session_id`, `provider`, `account` (the label), `title`, `created_at`,
+  `updated_at`, `matched_snippet`, `score`, `tier` (`authored`: a chat's
+  text is all authored, SDS-AREQ17), `phrase`, and `source`. Every hit, of
+  every kind, carries `source`.
+- **The order of chat hits among coding hits** (Decision 6). The two
+  sources' hits are merged by the cross-source rule of
+  Federated-Session-Search.md §5, "Ordering across sources": by tier, then a
+  phrase before words, then the most recently updated. Each source keeps
+  SDS30's order within itself, and the merged order is the same on SQLite
+  and PostgreSQL. A hit's `score` orders hits of its own source only.
+- **Filtering.** `source` filters before ranking: on chats it is the
+  plaintext `origin_kind` filter the seam already applies before any record
+  is read (`ChatOriginFilter`, "One ranking for chat-history and
+  coding-session search", "Filters first"); on coding sessions it narrows the
+  session index's candidates by `coding_source`, before the candidate cap,
+  on both backends. A query whose sources leave out one store does not
+  search it. The route takes `source` and `not_source`, comma lists of the
+  four values (the chat-history route's `not_` form,
+  Encrypted-Chat-History-Database.md §7.1), and the hub's parse of a
+  `source:` or `-source:` term of `q` means the same. Another value is `400`
+  with the language's `invalid_value` error ("Errors").
+- **Who sees chat hits.** Chat hits are reads of the `llm-chat-history`
+  source: the principal must be admitted to it as for
+  `GET /api/v1/chat-history/sessions`, and they are charged, masked and
+  audited as those reads are. A principal that is not gets no chat hit, and
+  a query that names `source:chat` or `source:browser` is refused `403`
+  naming the source.
+- **The CLI.** `source` is one of the filter keys the hub serves
+  (`HubCapabilities`, `SEARCH_ENDPOINT` in
+  `crates/ah-cli/src/session_search_query.rs`), with its alternatives and
+  its negation; the rest of "The CLI (HSS3)" applies as it stands.
+
+### Tests
+
+_Approved 2026-12-08 by session-search-mgr (design; fsa-mgr may object)._
+
+Each runs the real `ah` binary against a real hub, on SQLite and on a
+single-owner PostgreSQL hub, with real test vaults and stores. The only
+stand-in is the Electron automation host's chat service, replaced by the
+fake host the `ah ask` tests already use: a test cannot sign in to a real
+chat service.
+
+- `chat_sync_idempotence` (the plan's "chat sync idempotence"): two syncs
+  of the same store leave one hub entry per chat; the second sends nothing;
+  `--all` sends everything and the hub answers `unchanged` for each and
+  changes no row; a chat sent from two devices of the vault is one entry.
+- `chat_sync_batches_resume_after_a_failed_batch`: a batch that fails leaves
+  the earlier ones acknowledged, and the next run sends only the rest.
+- `chat_import_route_refuses_another_vaults_bundle`: `wrong-recipient` and
+  `unknown-source`, with nothing written and the vault not unlocked; and
+  `vault-locked` for a bundle of the hub's vault while that vault is locked,
+  with nothing written.
+- `chat_import_route_refuses_a_session_capability_token`: a session
+  capability token is refused `403` and nothing is written; the API key and
+  a token with the `chat_history_import` scope are admitted.
+- `chat_import_route_refuses_a_rest_credential_without_rest_auth` (SQLite
+  only): a hub without REST authentication answers `401` to an `ApiKey`, a
+  `Bearer` and no credential, although it has a vault. These `401`s, the
+  credential refusals of the test above and the request limit's `429`
+  (`chat_import_route_limits_requests_per_credential`) carry their layer's
+  body (above, "Errors"), never the route's `{"error": {"code"}}`.
+- `chat_import_route_is_scoped_to_the_tenant_and_member`: the rows land
+  under tenant zero's member on SQLite and under `single-user` on the
+  single-owner PostgreSQL hub; a multi-tenant server answers `501` before it
+  reads the body.
+- `chat_import_route_refuses_another_media_type`: no `Content-Type`, or any
+  media type but `application/vnd.agent-harbor.ahh`, is `415`
+  `unsupported-media-type` before the body is read, with nothing written;
+  the media type in another case and with a parameter is accepted.
+- `chat_import_route_accepts_a_bundle_over_two_mib`: a valid bundle larger
+  than the HTTP framework's default 2 MiB body limit is imported.
+- `chat_import_route_answers_503_while_the_index_opens` and
+  `chat_import_route_answers_503_without_the_history_key` (SQLite only):
+  `503` `index-opening` while the history index's open is held, then the
+  same bundle imported once it finishes; `503` `history-key-missing` with
+  no history master key. `chat_import_route_keeps_500_for_a_store_failure`:
+  a store that fails is `500` `store-error`, on both backends.
+- `browser_chat_is_searchable_without_sync` (the plan's second clause): an
+  `ah ask` through the fake host is found on the hub by `source:browser`
+  and a phrase of its answer, with no sync run; a continued ask appends its
+  turns to the same entry.
+- `browser_chat_without_account_id_is_not_indexed`: the ask succeeds and
+  reports `account-id-unavailable`; nothing is written locally or on the
+  hub.
+- `private_ask_is_not_indexed_as_a_chat`: a `--private` ask writes no chat
+  locally and sends nothing to the hub.
+- `browser_chat_send_failure_is_retried_by_the_next_ask`: with the hub
+  unreachable, an ask reports `hub-unreachable`; the next ask's send carries
+  both chats, and both are found on the hub.
+- `browser_chat_survives_a_later_backfill`: a backfilled copy with a source
+  capture replaces the body, keeps `agent_ask`, and stays one entry.
+- `source_filter_operator_matrix`: a hub seeded with one item of each source
+  returns exactly the matching items for each `source:` value, its negation
+  and alternatives, through the route's parameters and through `q`; chat
+  hits are ordered among coding hits by tier, then phrase, then recency, on
+  both backends.
+
+### Decisions
+
+The design choices are session-search-mgr's (2026-12-08; fsa-mgr may object).
+Each is in the body where it applies.
+
+1. **The device pushes.** It seals the bundles and posts them to the
+   ingestion route; the hub needs no route to devices, which sit behind NAT
+   and sleep ("`ah chat-history sync`"). _Decided (session-search-mgr,
+   2026-12-08; fsa-mgr may object)._
+2. **The credential** is the one `ah session import --upload` presents, with
+   the `chat_history_import` scope on an enrollment token; a session
+   capability token is refused ("The ingestion route"). _Decided
+   (session-search-mgr, 2026-12-08; fsa-mgr may object)._
+3. **`--private` chats are not indexed as chats** ("Browser-automation chats
+   are indexed when they are created"). _Decided (session-search-mgr,
+   2026-12-08; fsa-mgr may object)._
+4. **Retry** is the next sync, and the next creation-time send carries up to
+   100 unacknowledged browser chats (the same section). _Decided
+   (session-search-mgr, 2026-12-08; fsa-mgr may object)._
+5. **A coding session's source is a stored column on its index entry**
+   (`coding_source`; "The `source:` key on the hub", and
+   Encrypted-Chat-History-Database.md). _Decided (session-search-mgr,
+   2026-12-08; fsa-mgr may object)._
+6. **Chat hits are ordered among coding hits by the cross-source rule** of
+   Federated-Session-Search.md §5: tier, then phrase, then recency (the same
+   section). _Decided (session-search-mgr, 2026-12-08; fsa-mgr may
+   object)._
+7. **Chats an agent creates by driving a chat site through `ah browser` are
+   out of scope**; they arrive through backfill and sync, with source `chat`
+   ("Browser-automation chats are indexed when they are created"). _Decided
+   (session-search-mgr, 2026-12-08; fsa-mgr may object)._
+
+The hub's custody of the vault keys is the operator's decision, HSS-AREQ10.

@@ -19,7 +19,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
-import type { JSX } from 'solid-js';
+import type { Accessor, JSX } from 'solid-js';
 
 import { TaskDetailsShell } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
@@ -32,7 +32,7 @@ import { createFakeWorkspaceSwitcher } from '../../../stand-ins/workspaces';
 import { createStandInExecutorSummary } from '../../../stand-ins/executors';
 import { createStandInCall, createStandInCalls, STORY_URGENT_RING } from '../../../stand-ins/calls';
 import type { AnsweredCallServices } from '~/lib/voice/calls/answered';
-import type { AnsweredCall, CallsServices } from '~/lib/voice/calls/rings';
+import type { AnsweredCall, CallsServices, Ring } from '~/lib/voice/calls/rings';
 
 vi.mock('@solidjs/router', () => ({
   A: (props: { href: string; children: JSX.Element }) => <a href={props.href}>{props.children}</a>,
@@ -55,6 +55,7 @@ function renderShell(options: {
   answeredCalls?: AnsweredCallServices;
   onCallAnswered?: (call: AnsweredCall) => void;
   page?: () => JSX.Element;
+  ringAlert?: (rings: Accessor<Ring[]>) => void;
 }) {
   return render(() => (
     <FakeInboxProvider>
@@ -68,6 +69,7 @@ function renderShell(options: {
         {...(options.calls ? { calls: options.calls } : {})}
         {...(options.onCallAnswered ? { onCallAnswered: options.onCallAnswered } : {})}
         {...(options.answeredCalls ? { answeredCalls: options.answeredCalls } : {})}
+        {...(options.ringAlert ? { ringAlert: options.ringAlert } : {})}
       >
         {options.page ? options.page() : <p data-testid="page">page</p>}
       </AppShellView>
@@ -117,6 +119,28 @@ describe('the ring in the app shell (WCALL-AREQ1)', { timeout: 20_000 }, () => {
     expect(answered[0]?.callId).toBe('call-42');
     expect(answered[0]?.ring.ringId).toBe(STORY_URGENT_RING.ringId);
     await waitFor(() => expect(screen.queryByTestId('call-ring-toast')).toBeNull());
+  });
+
+  it('wcall_areq2_the_ring_alert_follows_the_rings_that_still_ring', async () => {
+    let ringing: Accessor<Ring[]> | undefined;
+    const calls = createStandInCalls({
+      rings: [STORY_URGENT_RING],
+      respond: () => ({ won: true, outcome: 'answered', callId: 'call-42' }),
+    });
+    renderShell({ calls: calls.services, ringAlert: rings => (ringing = rings) });
+    expect(ringing?.().map(r => r.ringId)).toEqual([STORY_URGENT_RING.ringId]);
+    fireEvent.click(screen.getByRole('button', { name: /^Answer/ }));
+    await waitFor(() => expect(ringing?.()).toEqual([]));
+  });
+
+  it('wcall_areq3_a_blocked_microphone_links_to_the_browsers_help', async () => {
+    const calls = createStandInCalls({ rings: [STORY_URGENT_RING], microphone: 'denied' });
+    renderShell({ calls: calls.services });
+    fireEvent.click(screen.getByRole('button', { name: /^Answer/ }));
+    const notice = await screen.findByTestId('incoming-notice');
+    expect(notice.textContent).toContain('The microphone is blocked');
+    const help = screen.getByTestId('call-ring-toast').querySelector('a');
+    expect(help?.getAttribute('href')).toMatch(/^https:\/\//);
   });
 
   it('wcall_areq4_an_answered_call_opens_its_panel_in_the_shell', async () => {

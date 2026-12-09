@@ -83,6 +83,10 @@ fs2 = { workspace = true }
 # Hex encoding for publisher public keys + signatures in on-disk artifacts.
 hex = { workspace = true }
 
+# SHA-256 of a wrapped MCP server's `tools/list` answer (`tools_digest`, the
+# digest the spec names; blake3 above is the provenance idiom).
+sha2 = { workspace = true }
+
 # Manifests are TOML; serde + toml handle the round-trip. serde_json is used
 # for canonical debugging/round-trip helpers in tests.
 serde = { workspace = true, features = ["derive"] }

@@ -61,7 +61,8 @@ struct Report {
     front_end_id: String,
     visible: bool,
     focused: bool,
-    last_input_at: DateTime<Utc>,
+    /// `null` where the client cannot tell (ah-background under Wayland).
+    last_input_at: Option<DateTime<Utc>>,
     locked: Option<bool>,
     push_subscription_id: Option<String>,
     /// ah-background's OS login session, when the client is linked (A.12).
@@ -152,7 +153,7 @@ async fn report(
     let now = Utc::now();
     // A client clock running ahead must not keep a device "present" into the
     // future; input is never later than now.
-    let last_input_at = body.last_input_at.min(now);
+    let last_input_at = body.last_input_at.map(|at| at.min(now));
     let _ = (&body.device_label, &body.push_subscription_id, body.focused);
     // ah-background is never itself a screen; its lock and input apply to the
     // clients of its OS login session (A.12, `InMemoryScreens::present_at`).

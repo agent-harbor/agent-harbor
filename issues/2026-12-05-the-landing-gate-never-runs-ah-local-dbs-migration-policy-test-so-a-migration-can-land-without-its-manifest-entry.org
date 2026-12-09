@@ -1,0 +1,69 @@
+#+TITLE: The landing gate never runs ah-local-db's migration_policy test, so a migration can land without its manifest entry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor origin/agents after 55e9fda8c3 (M2g, status-bar-m2g-store)
+  :area: the landing gate (scripts/land_queue.py, the pre-push hooks), crates/ah-local-db/tests/migration_policy.rs, scripts/hooks/check-migrations-append-only.py
+  :END:
+
+* Observed
+
+  M2g's migration =20261204001000_llm_proxy_usage_records= (SQLite and
+  =postgres/=) landed on =agents= in =55e9fda8c3= with no line in
+  =crates/ah-local-db/tests/fixtures/migration_checksums.sha384=, and
+  =ah-local-db='s =tests/migration_policy.rs= failed on =agents= for everyone
+  from then on, until the pins landed with the fix of 2026-12-05.
+
+  Nothing on the way to =agents= checks that the manifest is complete:
+
+  - the commit hook =migrations-append-only= and the push hook
+    (=check-migrations-append-only.py=, =--pre-push=) check the freeze set
+    (=origin/dev='s migration files) and that frozen files change only in
+    their comments; a new migration with no manifest line passes both;
+  - the landing queue's gate runs the full pre-push gate (the hooks and the
+    whole-workspace clippy), never the test suite;
+  - the completeness rule lives only in =migration_policy.rs=
+    (=migration_files_are_pinned_immutable_and_forward_only=), which runs
+    only when someone runs =ah-local-db='s tests, and at promotion.
+
+* Expected
+
+  A migration cannot land on =agents= without its manifest lines and the
+  manifest digest (=MIGRATION_CHECKSUM_MANIFEST_SHA384=) moving with it.
+
+* Proposals
+
+  1. A hook beside =migrations-append-only=, on commit and push: for every
+     =.sql= file under a pinned migration root (=crates/ah-local-db/migrations=,
+     =crates/ah-notification-routing/migrations=), the manifest has its line
+     with the normalized checksum =check-migrations-append-only.py --checksum=
+     computes, in version order, and =migration_policy.rs='s
+     =MIGRATION_CHECKSUM_MANIFEST_SHA384= is the manifest's SHA-384. It reads
+     files only (no cargo), so it costs seconds, and it fails at the commit
+     that adds the migration, where the fix is one command away.
+  2. Or the landing gate runs
+     =cargo nextest run -p ah-local-db --test migration_policy= when the
+     merged tree changes a pinned migration root or the manifest. It needs a
+     build of =ah-local-db='s test binary on the gate host (minutes), and it
+     catches the gap only at landing.
+
+  The first is cheaper and earlier; both can coexist.
+
+* Evidence
+
+  - =git log origin/agents --diff-filter=A -- crates/ah-local-db/migrations/20261204001000_llm_proxy_usage_records.up.sql=:
+    =55e9fda8c3 2026-12-04 23:39 Merge status-bar-m2g-store (6625d68f01aa) into agents=.
+  - The fix, landed on =agents= in =5d444c624c03= (=status-bar-m16=): the
+    four pins, =MIGRATION_CHECKSUM_MANIFEST_SHA384=, the back-dating test
+    reading the reference's tree, and the repaired
+    =migration_back_dated_allowance= setup. It bounced twice on the digest
+    constant as other lanes added migrations meanwhile, which a commit-time
+    check would also have made a one-line fix.
+
+* Related
+
+  - =docs/Database-Migrations.md=, =specs/Database-Promotion-Gates.md=.
+  - The spend-ledger back-dating guard (=b963761df1e=, named in
+    =migration_policy.rs=), another migration rule that only a test holds.

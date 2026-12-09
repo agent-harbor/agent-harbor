@@ -29,7 +29,7 @@
 //! likely way to make the channel silently unobservable:
 //!
 //!   * the **recipient** — whose queue the event is appended to. That is the
-//!     *parent* agent's session: the one that ran `ah agent monitor`, and the
+//!     *parent* agent's session: the one that ran `ah agent notifications`, and the
 //!     one `AgentEventQueue` keys its monotonic ids by. Class 2 is "progress
 //!     from sessions **this agent spawned**", so the reader is the spawner.
 //!   * the **subject** — the unit of work the event is *about*, named in the
@@ -126,7 +126,7 @@ pub fn register_m3_producers(allowlist: &mut AdmissionAllowlist) {
 pub const OPERATOR_DELETION_SOURCE: &str = crate::agent_event_queue::SESSION_DELETION_SOURCE;
 
 /// A publisher of `session.finished`, and of nothing else, over `store`'s
-/// database — the queue the parent's `ah agent monitor` reads — for the
+/// database — the queue the parent's `ah agent notifications` reads — for the
 /// server's deletion of a sub-session (`specs/Session-Activity-States.md` §
 /// "Abandoning a session is deleting it"). Only that kind is armed: the
 /// deletion is this publisher's one detector, and `session.slow` has none
@@ -2237,7 +2237,7 @@ fn parse_threshold(source_name: &'static str, raw: &str) -> Result<Duration, Thr
 /// ```text
 /// review <run-id> started: 6 reviewers
 /// report when finished: ah session report <run-id>
-/// if `ah agent monitor` is running, you will be notified when this finishes
+/// if `ah agent notifications` is running, you will be notified when this finishes
 /// ```
 ///
 /// ## Why the third line is conditional
@@ -2263,7 +2263,8 @@ pub fn spawn_announcement(
     let mut lines = vec![
         format!("{unit} {subject_id} started: {scale}"),
         format!("report when finished: {}", report_command(subject_id)),
-        "if `ah agent monitor` is running, you will be notified when this finishes".to_string(),
+        "if `ah agent notifications` is running, you will be notified when this finishes"
+            .to_string(),
     ];
     if verbose && !artifacts.is_empty() {
         lines.push(String::new());
@@ -2345,7 +2346,7 @@ mod tests {
 
     /// Only a failure asks to be looked at. A deliberately stopped session
     /// must not stream with the same severity as a crashed one, or a reader
-    /// watching `ah agent monitor` cannot tell the two apart by severity.
+    /// watching `ah agent notifications` cannot tell the two apart by severity.
     #[test]
     fn only_a_failure_is_a_warning() {
         assert_eq!(TerminalOutcome::Succeeded.severity(), EventSeverity::Info);
@@ -2707,14 +2708,14 @@ mod tests {
             concise,
             "review run_x started: 6 reviewers\n\
              report when finished: ah session report run_x\n\
-             if `ah agent monitor` is running, you will be notified when this finishes"
+             if `ah agent notifications` is running, you will be notified when this finishes"
         );
         assert!(
             !concise.contains("parallel-reviewers.json"),
             "artifact paths are behind the verbosity flag: {concise}"
         );
         assert!(
-            concise.contains("if `ah agent monitor` is running"),
+            concise.contains("if `ah agent notifications` is running"),
             "the monitor line is a condition, not a promise: {concise}"
         );
 

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Schelling Point Labs Inc -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!--
+  An approval front-end's decision on Linux (APR-AREQ12, APR-AREQ14 and
+  APR-AREQ15 of specs/Interactive-Login-Requests.md; ah_key_custody::decision).
+
+  The key-custody broker signs a decision with the front-end's TPM-held key only
+  after polkit has authenticated the person for this action, with the front-end
+  process as the subject. Installed by the ah package into
+  share/polkit-1/actions, which the NixOS module puts on the system path.
+
+  auth_self, never auth_self_keep: every decision asks for the user's own
+  password again. A desktop session's polkit agent shows the dialog; a terminal
+  front-end gets polkit's text agent on its own terminal.
+-->
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Agent Harbor</vendor>
+  <action id="dev.agentharbor.approvals.decide">
+    <description>Decide an Agent Harbor approval request</description>
+    <message>Agent Harbor needs your password to confirm that you, not an agent, are deciding an approval request.</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

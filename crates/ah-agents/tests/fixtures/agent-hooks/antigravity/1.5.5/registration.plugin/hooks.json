@@ -1,0 +1,5 @@
+{"ahprobe": {"enabled": true,
+ "SessionStart":[{"type":"command","command":"<capture> SessionStart","timeout":10}],
+ "PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"<capture> PreToolUse","timeout":10}]}],
+ "PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"<capture> PostToolUse","timeout":10}]}],
+ "Stop":[{"type":"command","command":"<capture> Stop","timeout":10}]}}

@@ -78,7 +78,7 @@ describe('the simulated balance', () => {
       const pool = b.value.pools[0]!;
       expect(pool.state.split('+')).toContain(factor);
       expect(pool.throughput).toBe(
-        Math.min(pool.compute, pool.inference, pool.backlog, pool.operator ?? Infinity),
+        Math.min(pool.compute, pool.inference, pool.backlog ?? Infinity, pool.operator ?? Infinity),
       );
     }
   });

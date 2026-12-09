@@ -1,0 +1,81 @@
+#+TITLE: The inbox views show no "Manager composing" badge and no button to stop the Manager
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor =mgr-substrate= (FM25 S7, on =origin/agents= =7c3a36a600=), source read
+  :area: =webui/shared/src/viewmodel/inbox-vm.ts=, =webui/app/src/components/task-details/InboxItemStrip.tsx=, =webui/app/src/components/common/InboxNavigation.tsx=, =webui/shared/src/components/inbox/InboxChips.tsx=, =crates/ah-tui/src/view_model/dashboard_inbox.rs=
+  :owner: the inbox views' owner: =milestones/2026-10-14-Inbox-Prioritization.milestones.org= (WebUI M5 and TUI M7 built these views; the client work still planned is M17)
+  :END:
+
+* Observed
+
+  The server now tells a client that a Manager is composing an answer for
+  an inbox item, and lets the user stop it (FM25 S7 of
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=):
+
+  - =GET /api/v1/inbox= serves =managerComposing=
+    (={"claimant", "since", "expiresAt"}=) on an item a Manager holds.
+  - The inbox stream (=GET /api/v1/inbox/events=) lists the item under
+    =claims= when a Manager starts or stops composing it, and when the user
+    takes it.
+  - =POST /api/v1/inbox/items/{itemId}/stop-manager= stops the Manager. It
+    answers =200= ={"itemId", "ended"}=. It admits a person's UI
+    credential (=AhUiToken=, the WebUI's cookie) and refuses an agent's
+    credential with =403=.
+
+  No inbox view reads =managerComposing= or calls the stop route. Nothing in
+  =webui/= or =crates/ah-tui/= references either:
+  - the WebUI's inbox view model (=inbox-vm.ts=), the task page's item strip
+    (=InboxItemStrip.tsx=) and the status bar's inbox navigation
+    (=InboxNavigation.tsx=);
+  - the TUI dashboard's inbox cards (=dashboard_inbox.rs=).
+
+  So the user cannot see that a Manager is composing an answer, and cannot
+  stop it. The user's own send already wins on the server whatever the views
+  show.
+
+* Expected
+
+  Decided 2026-11-26 by operator, relayed by fm-mgr (B35):
+  - The user must see that the Manager is composing an answer for an item.
+  - Seeing it must not block the user from typing their own answer.
+  - There is a button that stops the Manager's activity.
+
+  The spec is =specs/Inbox-Prioritization.md= § Manager Composing. The
+  decision is recorded there; the details are ☐ Proposed, approval pending
+  (FM25, 2026-11-28). The wire contract is in =specs/REST-Service/API.md=:
+  § Inbox (=managerComposing=), § Claim an inbox item, "The user's send
+  wins", § Stop the Manager's activity on an item, and § The inbox stream.
+
+  What each view should do:
+  - The item's card shows a "Manager composing" badge while =managerComposing=
+    is present. This applies to the WebUI inbox list and item strip, the
+    status-bar inbox entry where it shows the item, and the TUI dashboard
+    card.
+  - The badge sits beside the explanation line and says how long the Manager
+    has been composing, counted from =since= (on the response's
+    =generatedAt= clock, like the other countdowns).
+  - The composer stays enabled. The badge never disables or delays typing or
+    sending. Sending ends the badge, because the server ends the claim.
+  - Beside the badge, a "Stop Manager" button calls
+    =POST /api/v1/inbox/items/{itemId}/stop-manager=. Afterwards the item
+    stays in the inbox, with the operator, and the badge goes. The TUI can
+    offer the same action as a key on the focused card.
+  - A view re-reads =GET /api/v1/inbox= on the stream's =claims= change, as it
+    already does on other changes. It does not poll for the badge.
+  - On a daemon's merged inbox, a fleet item carries its owning server's
+    value. A stop for that item goes to the daemon, which relays it to the
+    owning server.
+  - A WebUI change is designed in Storybook first (=InboxItemStrip.stories.tsx=,
+    =InboxChips.stories.tsx=).
+
+* Plan
+
+  The inbox views' owner builds the badge and the button against the routes
+  above. FM25 S7 does not touch =webui/= or =crates/ah-tui/=. One known
+  server limit applies: the hub's item for a direct session carries no
+  =managerComposing=, because that session's claims are held at its origin.
+  A view connected to the hub does not show the badge for such an item; the
+  origin daemon's own inbox does. The stop route works from either.

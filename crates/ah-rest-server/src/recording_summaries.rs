@@ -134,6 +134,40 @@ pub const USAGE_LEDGERS_KEPT: usize = 256;
 /// session's whole history.
 pub const USAGE_WINDOW: usize = 256;
 
+/// A usage fill of a recording at least this long says its start at INFO,
+/// a smaller one at DEBUG (S4): many fills are of short recordings, and
+/// every long one is in the INFO log from its start.
+const USAGE_FILL_START_INFO_BYTES: u64 = 64 * 1024 * 1024;
+
+/// [`USAGE_FILL_START_INFO_BYTES`], which a test sets smaller.
+#[cfg(test)]
+static USAGE_FILL_START_INFO_BYTES_FOR_TESTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(USAGE_FILL_START_INFO_BYTES);
+
+fn usage_fill_start_info_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        USAGE_FILL_START_INFO_BYTES_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        USAGE_FILL_START_INFO_BYTES
+    }
+}
+
+/// A recording's length in a log line: its bytes, or `unknown` when it could
+/// not be read.
+struct RecordingBytes(Option<u64>);
+
+impl std::fmt::Display for RecordingBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(bytes) => write!(f, "{bytes}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
 /// The pause between two background usage fills, each one recording folded
 /// from its start: the fill never takes more than one recording at a time.
 pub const USAGE_FILL_GAP: Duration = Duration::from_millis(250);
@@ -647,10 +681,11 @@ impl RecordingSummaryMaintainer {
             let Some(current) = maintainer.upgrade() else {
                 return;
             };
-            let next = {
+            let (next, queued) = {
                 let mut fill =
                     current.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
                 let next = fill.order.pop_front();
+                let queued = fill.order.len();
                 if let Some(session_id) = &next {
                     fill.queued.remove(session_id);
                     fill.began.insert(session_id.clone(), Instant::now());
@@ -662,7 +697,7 @@ impl RecordingSummaryMaintainer {
                         *fill.fills.entry(session_id.clone()).or_default() += 1;
                     }
                 }
-                next
+                (next, queued)
             };
             let Some(session_id) = next else {
                 // Waits without holding the maintainer, so that dropping it
@@ -682,6 +717,31 @@ impl RecordingSummaryMaintainer {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(session_id.clone());
+            // Said when it starts too: a fill of a long recording takes
+            // minutes, and its end line was the only one (S4, home-pc
+            // 2026-12-06). The level comes from the size, the only measure
+            // of its length known before it runs.
+            let recording_bytes = std::fs::metadata(ahr_events::events_ahr_path(
+                &current.recordings_dir,
+                &session_id,
+            ))
+            .ok()
+            .map(|metadata| metadata.len());
+            if recording_bytes.is_some_and(|bytes| bytes >= usage_fill_start_info_bytes()) {
+                tracing::info!(
+                    session_id = %session_id,
+                    recording_bytes = %RecordingBytes(recording_bytes),
+                    queued,
+                    "filling a session's usage fold from its recording"
+                );
+            } else {
+                debug!(
+                    session_id = %session_id,
+                    recording_bytes = %RecordingBytes(recording_bytes),
+                    queued,
+                    "filling a session's usage fold from its recording"
+                );
+            }
             let started = Instant::now();
             current.notify(&session_id);
             while current
@@ -702,12 +762,14 @@ impl RecordingSummaryMaintainer {
                 tracing::info!(
                     session_id = %session_id,
                     elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    recording_bytes = %RecordingBytes(recording_bytes),
                     "filled a session's usage fold from its recording"
                 );
             } else {
                 debug!(
                     session_id = %session_id,
                     elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    recording_bytes = %RecordingBytes(recording_bytes),
                     "filled a session's usage fold from its recording"
                 );
             }
@@ -928,6 +990,7 @@ impl RecordingSummaryMaintainer {
         let wait_base = WaitBase {
             version: wait_row.as_ref().map(|row| row.version),
             mark: wait_row.as_ref().map_or(0, |row| row.recording_seq),
+            record: wait_row,
         };
         let recordings_dir = self.recordings_dir.clone();
         let owned_id = session_id.to_string();
@@ -1293,7 +1356,14 @@ impl RecordingSummaryMaintainer {
             }
         }
         let source = crate::wait_state::HistorySource::Recordings(self.recordings_dir.clone());
-        let rebuilt = match crate::wait_state::rebuild_row(&self.pool, &source, session_id).await {
+        let rebuilt = match crate::wait_state::rebuild_row(
+            &self.pool,
+            &source,
+            session_id,
+            "recording_summaries",
+        )
+        .await
+        {
             Ok(Some(rebuilt)) => rebuilt,
             Ok(None) => return,
             Err(error) => {
@@ -1402,6 +1472,49 @@ impl RecordingSummaryMaintainer {
             self.fold_and_wait(&session_id).await;
             pace.rest_after(started.elapsed()).await;
             if (folded + 1) % BACKFILL_BATCH == 0 {
+                self.checkpoint_passive().await;
+            }
+        }
+        self.fill_latest_record_at(&pace).await
+    }
+
+    /// Give each row folded before `latest_record_at` existed its value: the
+    /// row's own `recording_modified_ms`, when its file was last written
+    /// (no file is read, nothing is folded again). A session that only waits
+    /// (on a question, say) appends nothing, so no fold would give it one, and
+    /// its `updatedAt` would stay its last status's. The roster's and the
+    /// recent recordings' copies of a filled row are told, as a fold's are, so
+    /// the list shows it at once.
+    async fn fill_latest_record_at(
+        self: &Arc<Self>,
+        pace: &crate::background_pace::Pace,
+    ) -> anyhow::Result<()> {
+        let missing =
+            RecordingSummaries::missing_latest_record_at(&self.pool, FILL_LATEST_RECORD_AT_MAX)
+                .await?;
+        debug!(
+            rows = missing.len(),
+            "filling when each folded recording last grew"
+        );
+        for (filled, (session_id, modified_ms)) in missing.into_iter().enumerate() {
+            if Arc::strong_count(self) <= 1 {
+                return Ok(());
+            }
+            let started = std::time::Instant::now();
+            let Some(at) = DateTime::<Utc>::from_timestamp_millis(modified_ms) else {
+                continue;
+            };
+            let row_writes = self.row_writes.lock().await;
+            if RecordingSummaries::fill_latest_record_at(&self.pool, &session_id, &time_text(at))
+                .await?
+            {
+                if let Some(row) = RecordingSummaries::get(&self.pool, &session_id).await? {
+                    crate::roster::recording_folded(self.roster.as_ref(), &session_id, Some(&row));
+                }
+            }
+            drop(row_writes);
+            pace.rest_after(started.elapsed()).await;
+            if (filled + 1) % BACKFILL_BATCH == 0 {
                 self.checkpoint_passive().await;
             }
         }
@@ -1589,12 +1702,15 @@ enum Folded {
 
 /// The session's wait-state row as [`RecordingSummaryMaintainer::read_fold`]
 /// found it before reading the recording.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct WaitBase {
     /// Its version; `None`: no row.
     version: Option<i64>,
     /// Its recording mark (0 without a row).
     mark: i64,
+    /// The row itself, which the fold folds the recording's wait-relevant
+    /// events into as it reads them ([`crate::wait_state::RecordingWaitFold`]).
+    record: Option<ah_local_db::SessionWaitStateRecord>,
 }
 
 /// A session with no wait-state row, for tests that fold a recording alone
@@ -1603,6 +1719,7 @@ struct WaitBase {
 const NO_WAIT_ROW: WaitBase = WaitBase {
     version: None,
     mark: 0,
+    record: None,
 };
 
 /// A recording's fold: the summary and the agent events of every kind in the
@@ -1764,7 +1881,16 @@ fn fold_recording_with_usage(
         restarted: false,
         untrusted: false,
         events: Vec::new(),
+        folded: None,
     };
+    // The wait-relevant events are folded as they are read, not kept: a fold
+    // from the start of a long recording held every one of them (decoded)
+    // until its write (hub and daemon memory climbs, 2026-12-06).
+    let mut wait_fold = crate::wait_state::RecordingWaitFold::new(
+        session_id,
+        wait_base.record.as_ref(),
+        from_start && wait_base.version.is_none(),
+    );
     let mut wait_mark = wait_base.mark;
     // Whether the tail had a place in the file when it restarted: a tail
     // that starts from the beginning reports a restart before its first
@@ -1779,7 +1905,7 @@ fn fold_recording_with_usage(
                 usage_state = Some(UsageFoldState::default());
                 window_changed = true;
             }
-            wait.events.clear();
+            wait_fold.restart(placed);
             wait.untrusted = false;
             if placed {
                 // Another file than the one folded: its events are numbered
@@ -1791,6 +1917,12 @@ fn fold_recording_with_usage(
         }
         TailBlock::Block(block_events) => {
             placed = true;
+            // When the recording last grew, from the record headers alone:
+            // the newest agent-event record time of the block.
+            if let Some(at) = newest_agent_record_at(&block_events) {
+                fold.summary.latest_record_at =
+                    Some(fold.summary.latest_record_at.map_or(at, |known| known.max(at)));
+            }
             #[cfg(test)]
             count_folded_block(&path);
             if let (Some(state), Some(table)) = (usage_state.as_mut(), table) {
@@ -1812,7 +1944,7 @@ fn fold_recording_with_usage(
                             // rebuilds the row (`RecordingBlocks::untrusted`).
                             wait.untrusted = true;
                         } else {
-                            wait.events.push((pos, event));
+                            wait_fold.apply(pos, &event);
                         }
                     }
                 },
@@ -1820,6 +1952,7 @@ fn fold_recording_with_usage(
         }
     });
     tail.release_file();
+    wait.folded = Some(Box::new(wait_fold.finish()));
     if let Err(error) = read {
         if !tail.is_stalled() {
             // Not the recording's contents (it could not be opened or read
@@ -1960,6 +2093,7 @@ fn row_of(
         status_at: summary.status_at.map(time_text),
         started_at: summary.started_at.map(time_text),
         latest_event_at: summary.latest_event_at.map(time_text),
+        latest_record_at: summary.latest_record_at.map(time_text),
         task_prompt: summary.task_prompt.clone(),
         first_prompt_title: summary.first_prompt_title.clone(),
         // A fold state always serializes; an empty one would only make the
@@ -1980,6 +2114,9 @@ fn fold_of(row: &RecordingSummaryRecord) -> Option<Fold> {
         event_count: state.event_count,
         started_at: parse_time(row.started_at.as_deref())?,
         latest_event_at: parse_time(row.latest_event_at.as_deref())?,
+        // A row folded before the column has none: the next block read, or
+        // the backfill's fill from the last block, gives it one.
+        latest_record_at: parse_time(row.latest_record_at.as_deref()).flatten(),
         status: match row.status.as_deref() {
             Some(status) => Some(parse_status(status)?),
             None => None,
@@ -2041,6 +2178,69 @@ fn status_text(status: &SessionStatus) -> Option<String> {
 
 fn parse_status(status: &str) -> Option<SessionStatus> {
     serde_json::from_value(serde_json::Value::String(status.to_string())).ok()
+}
+
+/// How many rows one backfill pass fills ([`RecordingSummaryMaintainer::fill_latest_record_at`]):
+/// a pass at the backfill's pace, the rest on the next pass.
+const FILL_LATEST_RECORD_AT_MAX: i64 = 100_000;
+
+impl LegacySessionEventSummary {
+    /// The session's latest activity: the later of its latest event's time
+    /// and when its recording last grew (`latest_record_at`, the newest
+    /// record header time the fold read, [`newest_agent_record_at`], without
+    /// decoding a record for it; `None` where no recording was folded). What
+    /// advances its `updatedAt` (Session-Analytics.md: "activity advances
+    /// `updatedAt`").
+    pub(crate) fn latest_activity_at(&self) -> Option<DateTime<Utc>> {
+        match (self.latest_event_at, self.latest_record_at) {
+            (Some(event), Some(record)) => Some(event.max(record)),
+            (event, record) => event.or(record),
+        }
+    }
+}
+
+/// Raise a shown session's `updatedAt` to when its recording last grew, as
+/// the list reads it from the same recording summary row, so the show and
+/// the list agree: that one column, on a server whose list reads the summary
+/// rows. A failed read leaves the events' time, logged.
+pub(crate) async fn raise_to_latest_record(
+    state: &AppState,
+    session: &mut ah_rest_api_contract::Session,
+) {
+    if !crate::handlers::sessions::lists_recordings(state) {
+        return;
+    }
+    match RecordingSummaries::latest_record_at_of(state.db.pool(), &session.id).await {
+        Ok(Some(at)) => {
+            if let Ok(at) = DateTime::parse_from_rfc3339(&at) {
+                session.updated_at = session.updated_at.max(at.with_timezone(&Utc));
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            debug!(session_id = %session.id, "reading when the recording last grew failed: {error:#}");
+        }
+    }
+}
+
+/// The newest agent-event record time of a block, from its record headers
+/// (the time each record was written, nanoseconds since the epoch): when the
+/// recording last grew. `None` for a block without an agent event or with
+/// only zero times.
+pub(crate) fn newest_agent_record_at(
+    block_events: &[ah_recorder::ahr_events::AhrEvent],
+) -> Option<DateTime<Utc>> {
+    block_events
+        .iter()
+        .filter_map(|event| match event {
+            ah_recorder::ahr_events::AhrEvent::AgentEvent { ts_ns, .. } if *ts_ns > 0 => {
+                Some(*ts_ns)
+            }
+            _ => None,
+        })
+        .max()
+        .and_then(|ts_ns| i64::try_from(ts_ns).ok())
+        .map(DateTime::<Utc>::from_timestamp_nanos)
 }
 
 fn time_text(time: DateTime<Utc>) -> String {
@@ -2569,6 +2769,124 @@ mod tests {
         (db, maintainer, registry)
     }
 
+    /// What a test's thread logged (S4), one line per event: its level, its
+    /// message and its fields as `name=value`.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+    impl CapturedLogs {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLogs {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0.push_str(&format!(" {value:?}"));
+                    } else {
+                        self.0.push_str(&format!(" {}={value:?}", field.name()));
+                    }
+                }
+            }
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line.0);
+        }
+    }
+
+    /// A usage fill says when it starts, with its recording's size, before its
+    /// end line: at INFO for a recording at least
+    /// [`USAGE_FILL_START_INFO_BYTES`] long, at DEBUG for a smaller one (S4).
+    #[tokio::test]
+    async fn a_usage_fill_says_its_start_with_its_recording_size() {
+        let logs = CapturedLogs::default();
+        let _guard = logs.install();
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db, maintainer, registry) = maintained(tmp.path()).await;
+        for (index, request) in (0_u32..).zip(["req_a", "req_b", "req_c"]) {
+            let event = usage(request, "local-proxy", 1_000, u64::from(index) + 1);
+            registry.write_event("long", &event, index).expect("write event");
+        }
+        registry
+            .write_event("short", &usage("req_a", "local-proxy", 1_000, 1), 0)
+            .expect("write event");
+        registry.flush_session("long");
+        registry.flush_session("short");
+        maintainer.settle().await;
+        let length = |session: &str| {
+            std::fs::metadata(ahr_events::events_ahr_path(tmp.path(), session))
+                .unwrap()
+                .len()
+        };
+        let (long, short) = (length("long"), length("short"));
+        assert!(short < long, "the short recording is shorter");
+        USAGE_FILL_START_INFO_BYTES_FOR_TESTS.store(long, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(RecordingSummaryMaintainer::fill_usage(
+            Arc::downgrade(&maintainer),
+            Arc::clone(&maintainer.dropped),
+        ));
+        maintainer.want_usage("long", true);
+        maintainer.want_usage("short", false);
+        let ended = |session: &str| {
+            logs.lines().iter().any(|line| {
+                line.contains("filled a session's usage fold from its recording")
+                    && line.contains(&format!("session_id={session}"))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(ended("long") && ended("short")) {
+            assert!(
+                Instant::now() < deadline,
+                "both fills end: {:#?}",
+                logs.lines()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let lines = logs.lines();
+        let position = |session: &str, message: &str| {
+            lines.iter().position(|line| {
+                line.contains(message) && line.contains(&format!("session_id={session}"))
+            })
+        };
+        const START: &str = "filling a session's usage fold from its recording";
+        const END: &str = "filled a session's usage fold from its recording";
+        let start = position("long", START)
+            .unwrap_or_else(|| panic!("no start line before the fill's end: {lines:#?}"));
+        assert!(
+            start < position("long", END).unwrap(),
+            "the start line comes first"
+        );
+        assert!(lines[start].starts_with("INFO"), "{}", lines[start]);
+        assert!(
+            lines[start].contains(&format!("recording_bytes={long}")),
+            "{}",
+            lines[start]
+        );
+        let short_start = position("short", START).expect("the short fill's start line");
+        assert!(
+            lines[short_start].starts_with("DEBUG"),
+            "{}",
+            lines[short_start]
+        );
+    }
+
     /// A usage record of `request_id`, from `source` (`local-proxy`,
     /// `transcript`), costing `input` input tokens (HHP-M2 L1).
     fn usage(
@@ -2916,6 +3234,67 @@ mod tests {
         let released = get().await;
         assert!(!released.needs_input, "the input released the park");
         assert_eq!(released.recording_seq, 6);
+    }
+
+    /// S2 (hub and daemon memory climbs, 2026-12-06): a fold of a long
+    /// recording from its start (no wait row: a new summary row, a usage
+    /// fill, a refold) holds none of its wait-relevant events until its
+    /// write: each is folded into the one row as it is read. It held every
+    /// one of them, decoded, before.
+    #[cfg(unix)]
+    #[test]
+    fn a_fold_from_the_start_holds_no_wait_event_until_its_write() {
+        use ah_rest_api_contract::{SessionAgentQuestionKind, SessionDeliverer, SessionEvent};
+        const RELEVANT: usize = 100_000;
+        const BATCH: usize = 1_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let event = |index: usize| {
+            let ts = 1_000_000 + u64::try_from(index).unwrap();
+            if index.is_multiple_of(2) {
+                SessionEvent::agent_question(
+                    "q-1",
+                    SessionAgentQuestionKind::FreeForm,
+                    "Which branch?",
+                    &[],
+                    ts,
+                )
+            } else {
+                SessionEvent::session_resumed(SessionDeliverer::Human, ts)
+            }
+        };
+        for first in (0..RELEVANT).step_by(BATCH) {
+            let batch: Vec<SessionEvent> = (first..first + BATCH).map(event).collect();
+            registry.append_events("sess", &batch).expect("append").expect("written");
+        }
+        registry.flush_session("sess");
+
+        let Folded::Row(_, blocks) = fold_recording(tmp.path(), "sess", None, NO_WAIT_ROW) else {
+            panic!("a row");
+        };
+        assert!(
+            blocks.events.len() <= 1,
+            "a from-start fold held {} wait events at once",
+            blocks.events.len()
+        );
+        let folded = blocks.folded.expect("the read folds the wait events");
+        assert_eq!(
+            folded.seen, RELEVANT,
+            "every wait-relevant event was folded"
+        );
+        let row = folded.row.expect("a row");
+        assert_eq!(
+            row.recording_seq,
+            i64::try_from(RELEVANT).unwrap(),
+            "the row is folded to the file's last event"
+        );
+        assert!(
+            !row.to_record().unwrap().needs_input,
+            "the last event resumed it"
+        );
     }
 
     /// 25.2 staging (2026-11-27): a new FOLD_VERSION made every recording of a
@@ -3635,6 +4014,107 @@ mod tests {
             RecordingSummaries::get(db.pool(), "sess").await.expect("get"),
             None,
             "the old recording's row is not left behind"
+        );
+    }
+
+    /// When a recording last grew is kept as the fold reads its blocks, from
+    /// their record headers, whatever the records are: here a status, then a
+    /// log the summary does not fold. A row folded before the column has
+    /// none; the backfill gives it when its file was last written, without
+    /// reading the file or folding anything again.
+    #[tokio::test]
+    async fn a_row_knows_when_its_recording_last_grew_and_an_old_row_learns_it_from_its_file_time()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let latest = || async {
+            RecordingSummaries::get(db.pool(), "sess")
+                .await
+                .expect("read")
+                .expect("row")
+                .latest_record_at
+        };
+        record(&registry, "sess", 2);
+        let before = Utc::now();
+        registry
+            .write_event(
+                "sess",
+                &ah_rest_api_contract::SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    "working".into(),
+                    None,
+                    5_000,
+                ),
+                2,
+            )
+            .expect("write log");
+        registry.flush_session("sess");
+        let after = Utc::now();
+        maintainer.settle().await;
+        let folded = latest().await.expect("the fold kept when the recording last grew");
+        let folded_at = DateTime::parse_from_rfc3339(&folded).expect("time").with_timezone(&Utc);
+        assert!(
+            folded_at >= before - chrono::Duration::milliseconds(1) && folded_at <= after,
+            "the log's record time {folded_at}, in {before}..={after}"
+        );
+
+        // A row folded before the column: none. The backfill fills it with
+        // when the file was last written, without reading the file.
+        sqlx::query("UPDATE recording_summaries SET latest_record_at = NULL")
+            .execute(db.pool())
+            .await
+            .expect("clear");
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+        let blocks_before = folded_blocks(&path);
+        let modified_ms = RecordingSummaries::get(db.pool(), "sess")
+            .await
+            .expect("read")
+            .expect("row")
+            .recording_modified_ms;
+        maintainer.catch_up().await.expect("backfill");
+        assert_eq!(
+            latest().await,
+            Some(time_text(
+                DateTime::<Utc>::from_timestamp_millis(modified_ms).expect("time")
+            )),
+            "filled with when the file was last written"
+        );
+        assert_eq!(
+            folded_blocks(&path),
+            blocks_before,
+            "nothing was folded again"
+        );
+        assert!(
+            RecordingSummaries::missing_latest_record_at(db.pool(), 10)
+                .await
+                .expect("missing")
+                .is_empty(),
+            "no row is left to fill"
+        );
+
+        // Folded normally afterwards: the next record's header time, newer
+        // than the file's last write, takes over.
+        let filled = latest().await.expect("filled");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        registry
+            .write_event(
+                "sess",
+                &ah_rest_api_contract::SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    "still working".into(),
+                    None,
+                    6_000,
+                ),
+                3,
+            )
+            .expect("write log");
+        registry.flush_session("sess");
+        maintainer.settle().await;
+        let refolded = latest().await.expect("folded");
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).expect("time");
+        assert!(
+            at(&refolded) > at(&filled),
+            "the fold's header time {refolded} takes over from the file time {filled}"
         );
     }
 }

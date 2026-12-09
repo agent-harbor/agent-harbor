@@ -380,12 +380,19 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                           data-testid="telemetry-badge-org"
                           data-org-id={row.orgId}
                           data-status={row.status}
+                          data-former-member={row.formerMember ? 'true' : 'false'}
                         >
                           <div class="min-w-0">
                             <p class="font-mono text-sm break-all text-primary">{row.orgId}</p>
                             <p class={note} data-testid="telemetry-badge-org-status">
                               {orgStatusLabel(row.status)}
                             </p>
+                            <Show when={row.formerMember}>
+                              <p class={note} data-testid="telemetry-badge-org-former-note">
+                                You are no longer a member of this organization. Your sessions there
+                                still count unless you hide it or it opts out.
+                              </p>
+                            </Show>
                             <Show when={!row.actionEnabled}>
                               <p class={note} data-testid="telemetry-badge-org-opted-out-note">
                                 This organization opted out of badges, so its sessions never count

@@ -1,0 +1,52 @@
+#+TITLE: The retained previous build of an in-place hand-over cannot load its =@loader_path= libraries, so every fallback crashes at load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: m4 (macOS), app bundle 0.6.17 → 0.6.20 in-place hand-over, 2026-12-04 20:30Z; crash reports ~/Library/Logs/DiagnosticReports/ah-132-1796416244921-2026-12-04-223046.000.ips and -223546.ips
+  :area: crates/ah-server/src/exec_handover.rs, crates/ah-cli/src/daemon/exec_in_place.rs (step 5, "Previous build"); specs/Daemon-Hot-Upgrades.md § "In-place hand-over (macOS)", steps 5 and 6
+  :END:
+
+* Observed
+
+  The 0.6.20 image failed its start, which is
+  =2026-12-04-an-in-place-hand-over-to-a-build-that-adds-a-session-column-falls-back.org=.
+  The daemon then exec'd its preserved previous build, and that image was
+  killed by dyld before =main=:
+
+  #+begin_example
+  EXC_CRASH (SIGABRT), termination: Library missing
+  Library not loaded: @loader_path/lib/libonnxruntime.1.24.4.dylib
+  Referenced from: .../agent-harbor/server.pid.exec-previous/ah-132-1796416244921
+  Reason: tried: '.../agent-harbor/server.pid.exec-previous/lib/libonnxruntime.1.24.4.dylib' (no such file)
+  #+end_example
+
+  launchd's restarts failed the same way (=OS_REASON_DYLD=, 3 runs, then
+  throttled). The user daemon was down until a fresh start of the new build.
+
+* Cause
+
+  Step 5 preserves only the running executable (an APFS clone into
+  =<pid file>.exec-previous/=). The app bundle's daemon binary
+  (=<App>/Contents/Resources/cli/ah=) links libraries relative to itself
+  (=@loader_path/lib/...=, here ONNX Runtime). The copy in
+  =exec-previous/= has no =lib/= beside it, so it cannot load. The design
+  assumes the executable alone is the previous build.
+
+* Expected
+
+  A fallback image starts and serves (step 6: "A new build that cannot become
+  ready is replaced by the previous one, once"), whatever libraries the
+  bundle's daemon binary loads relative to itself.
+
+* Next
+
+  Preserve what the executable loads relative to itself with it: at least
+  =lib/= beside =cli/ah=, or the whole =Contents/Resources/cli/= directory.
+  Alternatively, record and check the binary's =@loader_path= dependencies
+  before step 3 accepts. The fallback tests (=daemon_exec_in_place.rs=) copy
+  a build's =ah= alone, which links nothing relative to itself, so they cannot
+  see this. A test needs a bundle binary with an =@loader_path= dependency.
+  Until this is fixed, an in-place hand-over that fails on such a bundle
+  leaves the Mac without a daemon until the new build starts fresh.

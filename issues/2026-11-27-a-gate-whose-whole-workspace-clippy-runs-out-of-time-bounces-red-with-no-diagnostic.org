@@ -1,0 +1,42 @@
+#+TITLE: A gate whose whole-workspace clippy runs out of time bounces red with no diagnostic
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: landing queue on nixos-ci-bare-004, candidate =hub-perf-f10@26ab304ef048= gated alone on =37d587c00bd3=, 2026-11-27T10:30:28Z to 10:59:38Z; gate log =~/.local/state/agent-harbor-land-queue/logs/20261127T103028Z-03609ad7756c.log=
+  :area: =scripts/land_queue.py= (the gate run and its bounce reason), =scripts/hooks/clippy-push-gate.py= (the whole-workspace fallback)
+  :END:
+
+* Observed
+
+  - The candidate changed one package (=ah-rest-server=; 32 of 310 members
+    with its reverse dependencies). The gate's push hook still linted the
+    whole workspace: "no passing commit merges cleanly with the remote tip or
+    a parent into this tree -> whole workspace".
+  - =clippy (whole workspace)= ended with exit code 255 after 1733 s
+    (28.9 minutes), just under the 30 minutes the queue holds =agents= while
+    it gates. The log has no lint, no compile error and no
+    =could not compile= line: the last lines are packages being checked.
+  - The queue recorded the bounce as =red=, and its notice to the pushing
+    session failed (HTTP 404, the session handle unknown to the hub), so the
+    pusher learnt of it only through a manager.
+  - The gate host has 31 GB of RAM; its kernel ran the OOM killer at
+    12:35:47 and 13:01:40 local time on other processes (a CI runner's
+    =nix-eval-jobs=, another user's scope), not on the gate's clippy.
+  - The same commits passed =cargo clippy -p ah-rest-server --lib --tests
+    -- -D warnings= and their tests on nixos-ci-bare-002 the same morning.
+
+* Expected
+
+  - A gate that stops because it ran out of time (or was killed) is reported
+    as such, with the time limit or the signal, not as =red=, so the branch
+    owner does not look for a lint that is not there.
+  - A candidate that touches one package and its dependents is linted at
+    that scope when the tree merges cleanly with the gate's base, or the
+    fallback's reason is stated with the commit it looked for.
+
+* Notes
+
+  - Re-queued after merging =origin/agents= (=37d587c00bd3=) into the branch,
+    so the tree merges with the tip the gate tried; no code change.

@@ -498,6 +498,60 @@ fn m16_new_conversation_is_offered_only_where_it_can_act() {
     }
 }
 
+/// M16 (SVSB-AREQ16, ACM-AREQ2): a built-in indicator whose fact the
+/// session's agent already shows on its own screen is hidden from the native
+/// row, by the capability model's record. agy 1.3.5 shows its model, so its
+/// native live row has no model widget; the same session as Claude Code (the
+/// control) shows it; the agy session's Agent Activity view, which does not
+/// draw agy's screen, shows it; and an agy version no record covers shows it.
+#[test]
+fn m16_agy_hides_the_model_widget_claude_code_shows_it() {
+    use ah_tui::view::status_bar::agent_screen_facts;
+    let mut log = TestLog::new("m16_agy_hides_the_model_widget_claude_code_shows_it");
+    let mut row_of = |agent: AgentSoftware, version: Option<&str>, active: ActiveUi| {
+        let mut session = live_session(200, agent, FsSnapshotMode::Enabled);
+        session.set_agent_screen_facts(agent_screen_facts(Some(agent), version));
+        if active == ActiveUi::Activity {
+            session.set_active(ActiveUi::Activity, &mut NoSwitch).expect("activity");
+        }
+        let row = status_row(&mut session, 200);
+        log.line(format!("{agent:?} {version:?} {active:?}: {row:?}"));
+        row
+    };
+    let agy = row_of(AgentSoftware::AntiGravity, Some("1.3.5"), ActiveUi::Native);
+    assert!(
+        !agy.contains(MODEL),
+        "agy shows its model, so the row does not: {agy:?}"
+    );
+    // Vacuity guard: the other indicators are there, so the model is not
+    // missing for want of a usage source.
+    assert!(agy.contains(COST) && agy.contains(CONTEXT), "{agy:?}");
+    let claude = row_of(AgentSoftware::Claude, Some("2.1.312"), ActiveUi::Native);
+    assert!(
+        claude.contains(MODEL),
+        "Claude Code does not show its model: {claude:?}"
+    );
+    let activity = row_of(
+        AgentSoftware::AntiGravity,
+        Some("1.3.5"),
+        ActiveUi::Activity,
+    );
+    assert!(
+        activity.contains(MODEL),
+        "the Activity view keeps every widget: {activity:?}"
+    );
+    let unrecorded = row_of(AgentSoftware::AntiGravity, Some("1.2.0"), ActiveUi::Native);
+    assert!(
+        unrecorded.contains(MODEL),
+        "no record, nothing hidden: {unrecorded:?}"
+    );
+    // The agy row is the Claude Code row without the model and its separator.
+    assert_eq!(
+        words(&agy).replace(&format!("{MODEL} \u{2022} "), ""),
+        words(&claude).replace(&format!("{MODEL} \u{2022} "), "")
+    );
+}
+
 /// SVSB-AREQ5: in a Claude Code session the row's first glyph is in the third
 /// column (Claude Code's own inset, where its `⏵⏵ bypass permissions` line
 /// starts) and its last glyph two columns before the right edge; in a Codex
@@ -727,9 +781,9 @@ impl WorkspaceTools for RecordingTools {
         &mut self,
         tool: WorkspaceTool,
         opening: ToolOpening,
-    ) -> Result<(), WorkspaceToolError> {
+    ) -> Result<ah_tui::workspace_tools::ToolOpened, WorkspaceToolError> {
         self.calls.lock().unwrap().push((tool, opening));
-        Ok(())
+        Ok(ah_tui::workspace_tools::ToolOpened::Placed)
     }
 }
 

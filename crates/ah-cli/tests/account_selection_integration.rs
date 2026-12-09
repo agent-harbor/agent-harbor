@@ -130,7 +130,7 @@ fn ah_health_bin(home: &TempDir) -> Command {
 #[test]
 fn agent_start_help_contains_account_flag() {
     let mut cmd = ah_bin();
-    cmd.args(["agent", "start", "--help"]);
+    cmd.args(["agent", "start", "--no-sandbox", "--help"]);
     let output = cmd.assert().success().get_output().stdout.clone();
 
     let log_path = write_test_log("agent_start_help_account", &output);
@@ -217,6 +217,7 @@ fn agent_start_account_not_found_error() -> Result<(), Box<dyn std::error::Error
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "codex", // Use a real agent type
             "--account",
@@ -297,7 +298,8 @@ fn agent_start_selects_correct_account_by_name() -> Result<(), Box<dyn std::erro
     // Verify that the --account flag is parsed correctly and the account is found
     // We use --help to verify the flag is recognized without needing the agent binary
     let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path()).args(["agent", "start", "--help"]);
+    cmd.env("AH_HOME", home.path())
+        .args(["agent", "start", "--no-sandbox", "--help"]);
 
     let output = cmd.assert().success().get_output().clone();
     let help = String::from_utf8_lossy(&output.stdout);

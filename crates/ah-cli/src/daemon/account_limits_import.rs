@@ -57,9 +57,11 @@ pub fn spawn_legacy_import(
 
 /// The credentials configuration of the registry this daemon's configuration
 /// names: the registry the import reads, and the one the account limits REST
-/// API lists (milestone AL3).
+/// API lists (milestone AL3). The host's configuration
+/// ([`crate::config::load_host_config`]), never the directory the daemon was
+/// started in.
 pub fn daemon_credentials_config() -> Result<ah_credentials::CredentialsConfig> {
-    let config = crate::config::load_config(None, None, None)
+    let config = crate::config::load_host_config()
         .context("load configuration for the account limits registry")?;
     credentials_config_of(&config)
 }
@@ -74,7 +76,7 @@ pub fn daemon_device_id() -> Result<String> {
     if let Some(device_id) = ah_account_limits::sync_test_support::device_id_override() {
         return Ok(device_id);
     }
-    let config = crate::config::load_config(None, None, None)
+    let config = crate::config::load_host_config()
         .context("load configuration for the account limits device id")?;
     crate::servers_proxy::this_device_id(&config).context("resolve this device's identity")
 }
@@ -109,7 +111,7 @@ struct LegacyImportReport {
 async fn run_legacy_import(
     hub_database: &crate::daemon::hub_database::HubDatabase,
 ) -> Result<Option<LegacyImportReport>> {
-    let config = crate::config::load_config(None, None, None)
+    let config = crate::config::load_host_config()
         .context("load configuration for the account limits import")?;
     let credentials = credentials_config_of(&config)?;
     let registry = ah_credentials::storage::load_registry(&credentials)
