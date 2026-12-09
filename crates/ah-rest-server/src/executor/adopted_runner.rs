@@ -29,7 +29,9 @@
 //!   § Who starts the runner) is retired as the launch's owner retires it: the
 //!   user manager stops the unit, which retires every process in it,
 //!   including the agent's session cgroup the runner created inside it
-//!   (`Delegate=yes`), and the stop returns once the unit is inactive.
+//!   (`Delegate=yes`), and the stop returns once the unit is inactive; a
+//!   unit still active, or a runner still running, 10 s after the stop job
+//!   completed falls back to the pidfd path below.
 //! - **Any other runner** (the daemon's own child where no user manager
 //!   answers, which outlives a daemon killed outside a unit) is signalled
 //!   through a pidfd opened on the process whose start time is the adopted
@@ -38,7 +40,10 @@
 //! Either way the agent's execution the manifest records last (its session
 //! cgroup, root PID and start time) is then fenced and confirmed gone
 //! (`ExecutionContainmentRecord::fence`), so the owner returns only once the
-//! exact tree is gone or the fence says why it cannot be confirmed. On a
+//! exact tree is gone or the fence says why it cannot be confirmed. Both
+//! steps are the shared kill path of `ah_session_supervision::runner_stop`,
+//! which also stops a fenced recovery replacement before terminal state is
+//! published (Agent Session Supervision SS-14). On a
 //! natural end the outcome is the agent's termination as the runner's last
 //! report to the ledger records it (`latest_runner_report`): the runner sends
 //! its end record before its control link closes, and an adopted runner's
@@ -50,15 +55,17 @@ use super::*;
 #[cfg(target_os = "linux")]
 const ADOPTED_RUNNER_POLL: Duration = Duration::from_millis(500);
 
-/// How long a runner that is not its own unit has to end after `SIGTERM`
-/// before it is killed, as the daemon's own child is (`DetachedOwnerStop`).
+/// How an adopted runner is retired and its agent's execution confirmed
+/// gone: `SIGTERM` and 10 s before `SIGKILL` for a runner that is not its own
+/// unit, as the daemon's own child is (`DetachedOwnerStop`), and 10 s for the
+/// runner and then the agent's recorded execution to be confirmed gone.
 #[cfg(target_os = "linux")]
-const ADOPTED_RUNNER_TERM_GRACE: Duration = Duration::from_secs(10);
-
-/// How long the agent's recorded execution has to be confirmed gone once its
-/// runner is.
-#[cfg(target_os = "linux")]
-const ADOPTED_EXECUTION_FENCE_TIMEOUT: Duration = Duration::from_secs(10);
+const ADOPTED_RUNNER_STOP: ah_session_supervision::runner_stop::RunnerStopTimings =
+    ah_session_supervision::runner_stop::RunnerStopTimings {
+        term_grace: Duration::from_secs(10),
+        confirm_timeout: Duration::from_secs(10),
+        poll: ADOPTED_RUNNER_POLL,
+    };
 
 /// How long a natural end waits for the runner's unit to become inactive
 /// after its main process ended, so the outcome is not resolved over the
@@ -122,22 +129,8 @@ impl TaskExecutor {
     }
 }
 
-/// The start time of `pid` (`/proc/<pid>/stat` field 22), `None` once it is
-/// gone or a zombie.
 #[cfg(target_os = "linux")]
-fn live_start_ticks(pid: u32) -> Option<u64> {
-    let signed = i32::try_from(pid).ok()?;
-    match ah_proc_contain::walk::probe(signed) {
-        ah_proc_contain::walk::Probe::Live(stat) if !stat.zombie => Some(stat.start),
-        _ => None,
-    }
-}
-
-/// Whether the adopted runner (`pid` with start time `start`) still runs.
-#[cfg(target_os = "linux")]
-fn runner_runs(pid: u32, start: u64) -> bool {
-    live_start_ticks(pid) == Some(start)
-}
+use ah_session_supervision::runner_stop::runner_runs;
 
 /// The unit `pid` is the main process of, when it runs as the transient unit
 /// the daemon starts for `session_id`'s runners (`ah-runner-<session>-<n>`,
@@ -214,7 +207,8 @@ async fn own_adopted_runner(
         return match fenced {
             Ok(()) if runner_left => AgentProcessOutcome::failure(
                 None,
-                "the adopted runner could not be signalled and still runs",
+                "the adopted runner is not confirmed gone: it could not be signalled, or it \
+                 outlived SIGKILL",
             ),
             Ok(()) => {
                 AgentProcessOutcome::failure(None, "agent process cancelled after retirement")
@@ -233,79 +227,53 @@ async fn own_adopted_runner(
     }
 }
 
-/// Retire the adopted runner: stop its unit, or signal it through a pidfd;
-/// see the [module docs](self). Returns `true` once the runner is gone, and
-/// `false` only when it still runs and cannot be signalled (its pidfd cannot
-/// be opened).
+/// Retire the adopted runner through the shared kill path
+/// (`runner_stop::retire_recorded_runner`): stop its unit, or signal it
+/// through a pidfd; see the [module docs](self). Returns `true` once the
+/// runner is gone, and `false` when it is not confirmed gone (it still runs
+/// and cannot be signalled, or outlived `SIGKILL`).
 #[cfg(target_os = "linux")]
 async fn retire_adopted_runner(
     session_id: &str,
     runner: &crate::dependencies::AdoptedRunner,
     unit: Option<&str>,
 ) -> bool {
-    if let Some(unit) = unit {
-        info!(%session_id, unit, "stopping the adopted runner's unit");
-        // `systemctl stop` waits for the stop job: every process of the unit
-        // is signalled, and what is left is killed after `TimeoutStopSec`.
-        let stopped = tokio::process::Command::new("systemctl")
-            .args(["--user", "stop"])
-            .arg(format!("{unit}.service"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-        match stopped {
-            Ok(status) if status.success() => {
-                while unit_is_active(unit).await || runner_runs(runner.pid, runner.start_ticks) {
-                    sleep(ADOPTED_RUNNER_POLL).await;
-                }
-                return true;
-            }
-            // The stop job did not complete: the runner is not left to the
-            // unit, it is signalled below as a runner outside one is, and
-            // the fence that follows confirms its agent's tree gone.
-            Ok(status) => {
-                warn!(%session_id, unit, %status, "the adopted runner's unit did not stop; signalling the runner");
-            }
-            Err(error) => {
-                warn!(%session_id, unit, %error, "could not stop the adopted runner's unit; signalling the runner");
-            }
-        }
-    }
-    // The pidfd names the process that held the PID when it was opened; it is
-    // the runner only if that process has the adopted start time afterwards.
-    let pidfd = match ah_proc_contain::linux::PidFd::open(runner.pid) {
-        Ok(pidfd) if runner_runs(runner.pid, runner.start_ticks) => pidfd,
-        Ok(_) => return true,
-        Err(error) => {
-            if !runner_runs(runner.pid, runner.start_ticks) {
-                return true;
-            }
-            warn!(%session_id, runner_pid = runner.pid, %error, "cannot open a pidfd on the adopted runner; it is not signalled");
-            return false;
-        }
+    let recorded = ah_session_supervision::runner_stop::RecordedRunner {
+        pid: runner.pid,
+        start_ticks: runner.start_ticks,
+        // The adoption validated it against this boot.
+        boot_id: None,
     };
-    info!(%session_id, runner_pid = runner.pid, "signalling the adopted runner");
-    let _ = pidfd.send_signal(libc::SIGTERM);
-    let deadline = tokio::time::Instant::now() + ADOPTED_RUNNER_TERM_GRACE;
-    while runner_runs(runner.pid, runner.start_ticks) {
-        if tokio::time::Instant::now() >= deadline {
-            warn!(%session_id, runner_pid = runner.pid, "the adopted runner outlived its grace; killing it");
-            let _ = pidfd.send_signal(libc::SIGKILL);
-            break;
+    let unit = unit.map(str::to_string);
+    let retired = tokio::task::spawn_blocking(move || {
+        ah_session_supervision::runner_stop::retire_recorded_runner(
+            &recorded,
+            unit.as_deref(),
+            ADOPTED_RUNNER_STOP,
+        )
+    })
+    .await;
+    match retired {
+        Ok(Ok(retirement)) => {
+            debug!(%session_id, ?retirement, "the adopted runner is retired");
+            true
         }
-        sleep(ADOPTED_RUNNER_POLL).await;
+        Ok(Err(refusal)) => {
+            warn!(%session_id, runner_pid = runner.pid, %refusal, "the adopted runner is not confirmed gone");
+            false
+        }
+        Err(error) => {
+            warn!(%session_id, runner_pid = runner.pid, %error, "the adopted runner's retirement did not run");
+            false
+        }
     }
-    while runner_runs(runner.pid, runner.start_ticks) {
-        sleep(ADOPTED_RUNNER_POLL).await;
-    }
-    true
 }
 
 /// Fence the agent's execution the runner's manifest records last, and
-/// confirm it gone. `Ok` when the manifest records none (the agent never
-/// started) or the fence confirms it; otherwise why it is not confirmed.
+/// confirm it gone (`runner_stop::fence_runner_execution`). `Ok` when the
+/// manifest records none and the session cgroup it prepared holds nothing
+/// (the agent never started) or the fence confirms it; otherwise why it is
+/// not confirmed.
 #[cfg(target_os = "linux")]
 async fn fence_recorded_execution(
     session_id: &str,
@@ -314,25 +282,15 @@ async fn fence_recorded_execution(
     let manifest_path = runner.manifest_path.clone();
     let session = session_id.to_string();
     tokio::task::spawn_blocking(move || {
-        use ah_session_supervision::recorded_execution::FenceOutcome;
         let manifest =
             ah_session_supervision::runner_adoption::read_runner_manifest(&manifest_path)
                 .map_err(|error| format!("its manifest cannot be read: {error}"))?;
-        let Some(execution) = manifest
-            .containment
-            .as_ref()
-            .and_then(|containment| containment.get("execution"))
-            .filter(|execution| !execution.is_null())
-        else {
-            return Ok(());
-        };
-        let record = serde_json::from_value::<
-            ah_session_supervision::session_oom::ExecutionContainmentRecord,
-        >(execution.clone())
-        .map_err(|error| format!("its manifest's execution is malformed: {error}"))?;
-        match record.fence(ADOPTED_EXECUTION_FENCE_TIMEOUT) {
-            Ok(outcome @ (FenceOutcome::ConfirmedGone { .. } | FenceOutcome::OtherBoot)) => {
-                debug!(session_id = %session, ?outcome, "the adopted runner's execution is gone");
+        match ah_session_supervision::runner_stop::fence_runner_execution(
+            manifest.containment.as_ref(),
+            ADOPTED_RUNNER_STOP.confirm_timeout,
+        ) {
+            Ok(absence) => {
+                debug!(session_id = %session, ?absence, "the adopted runner's execution is gone");
                 Ok(())
             }
             Err(refusal) => Err(format!(
@@ -399,15 +357,10 @@ async fn ended_outcome(
 /// Whether the user manager reports `unit` active (or activating).
 #[cfg(target_os = "linux")]
 async fn unit_is_active(unit: &str) -> bool {
-    tokio::process::Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet"])
-        .arg(format!("{unit}.service"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+    let unit = unit.to_string();
+    tokio::task::spawn_blocking(move || ah_session_supervision::runner_stop::unit_is_active(&unit))
         .await
-        .is_ok_and(|status| status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(all(test, target_os = "linux"))]

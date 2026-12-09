@@ -26734,6 +26734,13 @@
             "type": "string",
             "description": "The stable operation id."
           },
+          "promptStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed`, as on the prompt response (`specs/REST-Service/API.md`,\n`promptStatus`). For a message delivered on the session's notification\nchannel (ANC-AREQ7), `delivered` means the agent's reader wrote the\npointer into it and `processed` that the session read the text here.\nAbsent from servers that predate it."
+          },
           "sender": {
             "type": "string",
             "description": "Who delivered it, from the operation's recorded identity: `manager`,\n`human`, `system` or `unknown`."
@@ -31112,12 +31119,12 @@
         "type": "object",
         "description": "Response payload for session prompt injection.",
         "required": [
-          "sessionId",
-          "accepted"
+          "sessionId"
         ],
         "properties": {
           "accepted": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Absent from a `202` relayed answer (`relayed`), which commits nothing:\nit reads as `false`, and `relayed` says why."
           },
           "currentChars": {
             "type": [
@@ -31164,6 +31171,10 @@
               "null"
             ],
             "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed` (`specs/REST-Service/API.md` § Send Prompt to Existing\nSession, `promptStatus`, a proposed amendment of 2026-12-08). Absent\nwhen the prompt was not accepted, and from servers that predate it."
+          },
+          "relayed": {
+            "type": "boolean",
+            "description": "`true` on a direct session's `202` answer: the hub handed the prompt\nto the session's machine, which has not answered yet. Neither a\ncommit nor a refusal; the machine's answer arrives on the session's\nevent stream as a [`PromptDeliveryEvent`] and answers a retry with\nthe same `operationId` (`specs/REST-Service/API.md` § Send Prompt to\nExisting Session, \"A direct session\"). Absent otherwise."
           },
           "remainingChars": {
             "type": [
@@ -35279,6 +35290,13 @@
             "type": "string",
             "description": "Session ID."
           },
+          "pauseMechanism": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mechanism that paused a supervised session the daemon launched or\nadopted, one of the containment controller's mechanism names:\n`cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its\nprocess tree was stopped with signals) or `job-suspend` (every\nprocess of its Job Object was suspended). Present only in the answer\nof a pause of such a session."
+          },
           "status": {
             "$ref": "#/components/schemas/SessionStatus",
             "description": "Session status after the operation."
@@ -35334,7 +35352,7 @@
             "items": {
               "$ref": "#/components/schemas/TaskControlFailedSession"
             },
-            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502."
+            "description": "Per-session failures. A non-empty list is returned with aggregate\n`status = \"partial\"` and HTTP 502, or HTTP 409 when no session was\naffected and every failure is a refusal that changed nothing (a pause\nor resume of a daemon-launched session that no mechanism can pause or\nresume)."
           },
           "id": {
             "type": "string",

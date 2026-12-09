@@ -77,8 +77,14 @@ pub struct HubMetrics {
     /// Prompts relayed to a direct session's origin, by how the origin
     /// answered (G1 f4): `answered` (accepted), `queued` (its answer budget
     /// ran out while it still delivers), `refused` (not accepted), `busy`
-    /// (its cap on in-flight relayed prompts), `error` (no answer).
+    /// (its cap on in-flight relayed prompts), `error` (no answer),
+    /// `relayed` (answered `202 relayed` after the short wait; the origin's
+    /// answer is published when it comes).
     pub direct_prompt_relays_total: Family<Counter>,
+    /// Daemon-channel answers that came after this server stopped waiting
+    /// for them, by request kind (`prompt`, `files`, `logs`, …): an origin
+    /// that answers, only too slowly (hub-perf-ingest, 2026-12-08).
+    pub daemon_channel_late_replies_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     /// Bounded reads of a session's history gap, and the events they read
     /// (HHP-M6: a topic's catch-up from a cursor).
@@ -111,6 +117,14 @@ pub struct HubMetrics {
     pub ended_cards_dropped_total: Family<Counter>,
     pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
+    // The cache-warmth tracker's size (0.6.18 HF-warmth2).
+    pub cache_warmth_tracked_sessions: Family<Gauge>,
+    pub cache_warmth_tracked_requests: Family<Gauge>,
+    pub cache_warmth_allocator_trims_total: Family<Counter>,
+    pub cache_warmth_install_queue_depth: Family<Gauge>,
+    pub cache_warmth_install_queue_events: Family<Gauge>,
+    pub allocator_trim_seconds: Family<Histogram>,
+    pub allocator_trims_skipped_total: Family<Counter>,
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
@@ -282,8 +296,14 @@ impl HubMetrics {
             ),
             direct_prompt_relays_total: Family::new(
                 "ah_hub_direct_prompt_relays_total",
-                "Prompts relayed to a direct session's origin, by its answer (answered, queued, refused, busy, error).",
+                "Prompts relayed to a direct session's origin, by its answer (answered, queued, refused, busy, error, relayed).",
                 &["outcome"],
+                Counter::default,
+            ),
+            daemon_channel_late_replies_total: Family::new(
+                "ah_hub_daemon_channel_late_replies_total",
+                "Daemon-channel answers that arrived after this server stopped waiting, by request kind.",
+                &["kind"],
                 Counter::default,
             ),
             history_loads_total: Family::new(
@@ -344,6 +364,54 @@ impl HubMetrics {
                 "Card-row reads asked of the ended-card cache, by result (hit: answered with no \
                  read; miss: read from the database).",
                 &["result"],
+                Counter::default,
+            ),
+            cache_warmth_tracked_sessions: Family::new(
+                "ah_hub_cache_warmth_tracked_sessions",
+                "Sessions the cache-warmth tracker holds (built, cold tombstones included), as of \
+                 its last sweep.",
+                &[],
+                Gauge::default,
+            ),
+            cache_warmth_tracked_requests: Family::new(
+                "ah_hub_cache_warmth_tracked_requests",
+                "Requests the cache-warmth tracker holds over all its sessions, as of its last \
+                 sweep.",
+                &[],
+                Gauge::default,
+            ),
+            cache_warmth_allocator_trims_total: Family::new(
+                "ah_hub_cache_warmth_allocator_trims_total",
+                "Times the cache-warmth tracker gave the allocator's free memory back to the \
+                 system after installing a large history (HF-hydrate-bound).",
+                &[],
+                Counter::default,
+            ),
+            cache_warmth_install_queue_depth: Family::new(
+                "ah_hub_cache_warmth_install_queue_depth",
+                "Cache-warmth installs waiting for the tracker's worker, each holding a whole \
+                 history read (HF-hydrate-bound).",
+                &[],
+                Gauge::default,
+            ),
+            cache_warmth_install_queue_events: Family::new(
+                "ah_hub_cache_warmth_install_queue_events",
+                "History events the waiting cache-warmth installs hold (HF-hydrate-bound).",
+                &[],
+                Gauge::default,
+            ),
+            allocator_trim_seconds: Family::new(
+                "ah_hub_allocator_trim_seconds",
+                "Duration of one malloc_trim(0) (HF-hydrate-bound): it walks every arena chunk \
+                 under the arena lock, stalling allocation meanwhile.",
+                &[],
+                || Histogram::new(JOB_BOUNDS),
+            ),
+            allocator_trims_skipped_total: Family::new(
+                "ah_hub_allocator_trims_skipped_total",
+                "Allocator trims the cache-warmth tracker was due but skipped, by reason (rss: the \
+                 process's resident memory under the safety valve's threshold; HF-hydrate-bound).",
+                &["reason"],
                 Counter::default,
             ),
             ended_cards_dropped_total: Family::new(
@@ -467,6 +535,7 @@ impl HubMetrics {
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
             &self.direct_prompt_relays_total,
+            &self.daemon_channel_late_replies_total,
             &self.history_loads_total,
             &self.history_load_events_total,
             &self.history_gap_reads_total,
@@ -486,6 +555,13 @@ impl HubMetrics {
             &self.wait_facts_watch_tick_seconds,
             &self.ended_cards_lookups_total,
             &self.ended_cards_dropped_total,
+            &self.cache_warmth_tracked_sessions,
+            &self.cache_warmth_tracked_requests,
+            &self.cache_warmth_allocator_trims_total,
+            &self.cache_warmth_install_queue_depth,
+            &self.cache_warmth_install_queue_events,
+            &self.allocator_trim_seconds,
+            &self.allocator_trims_skipped_total,
             &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,
@@ -562,9 +638,11 @@ impl HubMetrics {
         }
         self.wait_facts_watched.with(&[]);
         // G1 f4: every relay outcome, from 0.
-        for outcome in ["answered", "queued", "refused", "busy", "error"] {
+        for outcome in ["answered", "queued", "refused", "busy", "error", "relayed"] {
             self.direct_prompt_relays_total.with(&[outcome]);
         }
+        // A late reply of a prompt, the case the series was added for, from 0.
+        self.daemon_channel_late_replies_total.with(&["prompt"]);
         // HHP-M3: the ended-card cache.
         for result in ["hit", "miss"] {
             self.ended_cards_lookups_total.with(&[result]);

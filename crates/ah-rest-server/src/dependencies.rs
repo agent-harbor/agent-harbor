@@ -5722,7 +5722,7 @@ impl DefaultServerDependencies {
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's
-        // database — the one the recipient's `ah agent monitor` reads — so the
+        // database — the one the recipient's `ah agent notifications` reads — so the
         // publisher is built over that store, and only when there is one.
         let session_store = Arc::new(match notification_routes.as_ref() {
             Some(store) => session_store.with_inbound_message_publisher(
@@ -6327,7 +6327,12 @@ impl DefaultServerDependencies {
                             &db,
                         ))),
                         Some(Arc::clone(db.account_limit_changes())),
-                    );
+                    )
+                    // An open session idle for longer than an hour is
+                    // installed cold, no history read (HF-cold-open).
+                    .session_activity(Arc::new(crate::cache_warmth::DatabaseSessionActivity::new(
+                        Arc::clone(&db),
+                    )));
             }
             // An account's auth mode: this server's own credential registry
             // first, then the limit provider its account limits name, which
@@ -6404,6 +6409,17 @@ impl DefaultServerDependencies {
                     Arc::new(crate::payment_methods::VaultPaymentMethods::from_environment(dir))
                         as crate::payment_methods::SharedPaymentMethods,
                 )
+            });
+        }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
             });
         }
         // The facts the credential status reads (operator decision R): the

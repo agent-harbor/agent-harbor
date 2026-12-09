@@ -290,6 +290,18 @@ The **configuration facet** records, per `(agent, version-scope)`, which
 agent hosts and in which native form. Like the screen-facts facet it is a
 facet of the agent, not of a mode.
 
+The facet holds only facts that stem from the agent's own code: the keys a
+version accepts, their native forms, its model provider where its code fixes
+one, and the models its built-in catalog offers (read from the harness's own
+catalog where it ships one: Codex `models.json`, Antigravity CLI's catalog).
+Which model fills each model tier, and the upstream providers' current models
+and prices, change over time without an agent release; they are world data in
+`ah-lib`
+([ah-lib-overview.md → AHLIB-AREQ1](ah-lib/ah-lib-overview.md#ahlib-areq1)),
+and the tier resolver limits the world data's tier models to the ones this
+facet says the version can select
+([Session-Settings.md § Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+
 - **Shape.** One entry per concept key of that suite, shared (`commands`,
   `agent-sandbox`, `compaction.threshold`, …) or agent-specific
   (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
@@ -320,7 +332,9 @@ facet of the agent, not of a mode.
     commands);
   - `features`: for a concept with sub-features, each one's support (a command
     template's `arguments`, `positional`, `shell` and `file` placeholders, its
-    per-command `model` and its `subagent`, a subagent's `tools`, `model`, `effort`,
+    per-command `model` and its `subagent`, and `headless`: whether a
+    headless launch expands a command, a record listing it `unsupported`
+    delivering commands to interactive launches only; a subagent's `tools`, `model`, `effort`,
     `max-turns`, `skills` and `mcp-servers`, a rule's `apply` values, the
     instructions' fallbacks `system-prompt` and `first-turn`, a hook's events,
     a permission rule list's rule kinds (`bare-tool`, `shell-pattern`,
@@ -561,6 +575,10 @@ this version`. The proposed adaptation of step (c) updates the facet: the
   holds from and the support the observation suggests. ZCode entries are
   checked from its documentation and source only, since running `zcode`
   opens its desktop application.
+  The check also reads the release's built-in model catalog against the
+  world data: a tier whose provider catalog names models the release's
+  catalog does not offer gets a line (`codex 0.170.0: model tier fast,
+world data: gpt-6-luna, not in the release's catalog`).
 
 <a id="mode-events"></a>
 

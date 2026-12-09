@@ -746,6 +746,12 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The history vault the hub opens the chat bundles it is sent with
+    /// (HSS6, HSS-AREQ10: the hub is a device of the vault;
+    /// [`crate::handlers::chat_history_import`]). `None` uses the vault of
+    /// the daemon's credential registry (`credential_registry`), when it has
+    /// one; without either, the chat-history import answers `503 no-vault`.
+    pub chat_history_vault: Option<crate::handlers::chat_history_import::SharedChatHistoryVault>,
     /// Where the secret-free facts of the sealed service credentials are read
     /// for `GET /api/v1/extensions/{name}/credential-status`
     /// ([`crate::service_credential_status`], operator decision R). `None`
@@ -1769,6 +1775,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            chat_history_vault: None,
             service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,

@@ -405,11 +405,11 @@ Precedence order for **ordinary preferences** (highest to lowest):
 13. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
 14. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
     today the default enablement of each built-in Extension
-    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions))
-    and the model tiers that ship in ah-lib
-    (`agent-config.model-tiers`, from `ah-lib://agent-config/model-tiers.toml`,
-    which may set nothing else; [Session-Settings.md](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
-    Both are read through the ah-lib overlay chain the trusted layers select.
+    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)),
+    read through the ah-lib overlay chain the trusted layers select. The model
+    tiers are not a configuration layer: with no configured
+    `agent-config.model-tiers` value a tier comes from ah-lib's world data
+    ([Session-Settings.md](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
     Never a configuration file; every configured layer overrides it and may pin
     over it, and `ah config <key> --explain` reports it as the `built-in` layer.
 
@@ -3791,6 +3791,49 @@ Third-party agents differ in their CLI flags and protocol support for system ins
 | `lite`                     | Appends workspace operational rules, testing policies, and closure gates to the agent's built-in system prompt. Preserves the vendor's internal tool instructions and reasoning habits.      | `--append-system-prompt <file\|text>`                          | Requires `Capability::AppendSystemPrompt`. Falls back to `assembly` if absent.  |
 | `full`                     | Completely replaces the agent's system prompt with Agent Harbor's autonomous engineer instructions.                                                                                          | `--system-prompt <file\|text>` or `--instruction <file\|text>` | Requires `Capability::ReplaceSystemPrompt`. Falls back to `assembly` if absent. |
 | `assembly` (or `fallback`) | Bypasses dedicated system prompt flags entirely; prepends the instructions to the initial user turn in the agent conversation.                                                               | Standard prompt stdin / argument.                              | None (universal fallback).                                                      |
+
+##### The session preamble of an `assembly` launch
+
+> ☐ Pending approval (SAC-M8, 2026-12-08; operator decision relayed by
+> sac-mgr): the text below is not approved yet.
+
+What an `assembly` launch would put in front of the initial user turn is the
+**session preamble**: the system text and the task fragments of the session's
+prompt snapshot, the notification section of its delivery tier, and the
+other launch-time fragments that ride the first turn (the sub-session
+reporting fragment of a sub-session launch whose agent has no channel for it,
+the request broker's preambles when the broker is armed). When the agent reads a native
+user-level instruction file at a session-private location in this launch
+([Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery),
+step 1), the preamble travels at the head of that file instead, before the
+instructions the user configured there, and the initial user turn is exactly
+the prompt the launch was given. A prompt that is a command line
+(`/review src/lib.rs`) then reaches the agent as that line, so the agent
+expands the command with its arguments; behind a preamble, an agent that
+recognises a command only at the start of the turn would not.
+
+The preamble stays in front of the initial user turn when no such file is
+usable: the agent has no user-level instruction file (Cursor CLI, Muse,
+MiniMax Code), its configuration facet does not support the file for this
+version, the launch runs on the user's own home (`--home-isolation host`) or
+on a remote executor, or another session already holds the file in a shared
+managed home (`location-occupied`). The snapshot still records the `assembly`
+delivery; the file is where that text travels. When writing the file fails
+as the session starts (a read-only managed home, a full disk, any other I/O
+error) and the file held only the preamble, the launch does not fail: the
+preamble stays in front of the initial user turn and a warning is logged;
+when the file also carries instructions the user configured, their delivery
+fails the launch as it would without the preamble. An agent with a system-prompt
+channel (`lite`, `full`) is unchanged. A continuation is unchanged too: its
+first turn is in the restored transcript. A session started with no initial
+prompt is unchanged: it has no first turn, and its preamble rides its first
+follow-up, as before, so the preamble is delivered once.
+
+The file is removed when the session ends, with the rest of the session's
+Shared Agent Configuration delivery. A managed home is shared by the agent's
+concurrent Agent Harbor sessions, so while one session's file is in place, a
+second session of the same agent reads it as well as receiving its own
+preamble in its first turn.
 
 #### Why Delivery Mode Matters
 

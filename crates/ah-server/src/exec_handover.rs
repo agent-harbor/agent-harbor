@@ -2451,6 +2451,11 @@ pub enum InPlaceOutcome {
     Serving,
     /// The new build failed and the previous build serves again (`pid`).
     FellBack { reason: String, pid: u32 },
+    /// The daemon did not take the request within the budget: a daemon of a
+    /// build that predates the in-place hand-over ignores it (`SIGWINCH`'s
+    /// default disposition). The caller decides what to do with it
+    /// ([`stop_daemon_that_ignored_the_request`]).
+    NotTaken,
 }
 
 /// Budgets of [`hand_over_in_place`].
@@ -2537,12 +2542,7 @@ pub fn hand_over_in_place_with(
             Some(_) => {}
             None if started.elapsed() >= budgets.take => {
                 let _ = std::fs::remove_file(exec_request_path(pid_file));
-                bail!(
-                    "the daemon (pid {daemon_pid}) did not take the in-place hand-over request \
-                     within {:?}; a daemon of a build that predates the in-place hand-over \
-                     ignores it. Stop it (`ah server stop`) and rerun the activation",
-                    budgets.take
-                );
+                return Ok(InPlaceOutcome::NotTaken);
             }
             None => {}
         }
@@ -2554,6 +2554,103 @@ pub fn hand_over_in_place_with(
                 exec_record_path(pid_file).display(),
                 record.map(|r| r.stage)
             );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What an activation says when a daemon `daemon_pid` did not take the
+/// in-place hand-over request and is not stopped (`reason` says why): the
+/// operator action, a command that exists (`ah` has none to stop a daemon).
+pub fn not_taken_message(daemon_pid: u32, reason: &str) -> String {
+    format!(
+        "the daemon (pid {daemon_pid}) did not take the in-place hand-over request; a daemon of \
+         a build that predates the in-place hand-over ignores it. {reason}. Stop it with its \
+         clean stop, `kill -TERM {daemon_pid}` (it finishes its shutdown and its sessions' \
+         recorders reconnect to the next daemon), then rerun the activation"
+    )
+}
+
+/// Stop the daemon `daemon_pid` of `pid_file`, which did not take the
+/// in-place hand-over request, so the activation can start `target_version`
+/// in its place (`specs/Daemon-Hot-Upgrades.md` § In-place hand-over (macOS),
+/// step 2).
+///
+/// Only a daemon proven to be this user's Agent Harbor daemon of an older
+/// build is stopped (operator decision of 2026-12-09): `pid_file` is this
+/// user's and still names `daemon_pid`, a daemon holds its instance lock, the
+/// process is alive and this user's, and the version the PID file advertises
+/// is not `target_version`'s. It is sent `SIGTERM`, its clean stop, and given
+/// `wait` to exit and release the lock. Nothing is ever sent `SIGKILL`.
+///
+/// # Errors
+/// [`not_taken_message`], with why: what could not be proven, or a daemon
+/// still running after the wait. Nothing was stopped by force.
+pub fn stop_daemon_that_ignored_the_request(
+    pid_file: &Path,
+    daemon_pid: u32,
+    target_version: &str,
+    wait: Duration,
+) -> Result<()> {
+    let refuse = |why: String| anyhow::anyhow!("{}", not_taken_message(daemon_pid, &why));
+    let record = crate::pidfile::read_pid_file_opt(pid_file)
+        .ok()
+        .flatten()
+        .ok_or_else(|| refuse("Its PID file is gone, so it was not stopped".to_string()))?;
+    if record.pid != daemon_pid {
+        return Err(refuse(format!(
+            "Its PID file names pid {} now, so it was not stopped",
+            record.pid
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let owner = std::fs::metadata(pid_file).map(|meta| meta.uid()).ok();
+        if owner != Some(me) {
+            return Err(refuse(
+                "Its PID file is not this user's, so it was not stopped".to_string(),
+            ));
+        }
+    }
+    if !crate::pidfile::daemon_instance_running(pid_file) {
+        return Err(refuse(
+            "No daemon holds its instance lock, so it is not proven to be this PID file's \
+             daemon and was not stopped"
+                .to_string(),
+        ));
+    }
+    let build = |version: &str| version.split('|').next().unwrap_or(version).to_string();
+    if build(&record.version) == build(target_version) {
+        return Err(refuse(format!(
+            "It already advertises the target build ({}), so it was not stopped",
+            build(&record.version)
+        )));
+    }
+    // SAFETY: kill(2) with a pid and signal 0 probes; it sends nothing.
+    if unsafe { libc::kill(daemon_pid as libc::pid_t, 0) } != 0 {
+        return Err(refuse(
+            "The process is gone or not this user's, so it was not stopped".to_string(),
+        ));
+    }
+    // SAFETY: kill(2) with a pid and a signal number.
+    if unsafe { libc::kill(daemon_pid as libc::pid_t, libc::SIGTERM) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(refuse(format!("SIGTERM could not be sent ({error})")));
+    }
+    let started = std::time::Instant::now();
+    loop {
+        let running =
+            crate::pidfile::is_pid_alive(daemon_pid) && !crate::pidfile::is_zombie(daemon_pid);
+        if !running && !crate::pidfile::daemon_instance_running(pid_file) {
+            return Ok(());
+        }
+        if started.elapsed() >= wait {
+            return Err(refuse(format!(
+                "It was sent SIGTERM and was still running after {wait:?}"
+            )));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -3416,5 +3513,159 @@ mod tests {
             adopt_descriptor(a.as_raw_fd()).is_err(),
             "a connected socket"
         );
+    }
+
+    /// A daemon of a build that predates the in-place hand-over ignores the
+    /// request (`SIGWINCH`'s default disposition), and the coordinator says
+    /// what to do. That must be a command that exists: it named
+    /// `ah server stop`, which no `ah` has (issue
+    /// `2026-12-08-an-activation-names-ah-server-stop-which-does-not-exist`).
+    /// The daemon's own clean stop is `SIGTERM`, by its pid.
+    #[test]
+    fn a_daemon_that_ignores_the_request_is_named_with_a_stop_that_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = pid_file_in(dir.path());
+        // `sleep` ignores SIGWINCH, as a daemon that predates the hand-over does.
+        let mut old = std::process::Command::new("sleep").arg("30").spawn().expect("sleep");
+        let pid = old.id();
+        let target = std::path::Path::new("/bin/sh");
+        let outcome = hand_over_in_place_with(
+            &pid_file,
+            pid,
+            target,
+            &ExecRuntime::default(),
+            InPlaceBudgets {
+                take: Duration::from_millis(300),
+                total: Duration::from_secs(5),
+            },
+        );
+        let _ = old.kill();
+        let _ = old.wait();
+        assert!(
+            matches!(outcome, Ok(InPlaceOutcome::NotTaken)),
+            "an ignored request is reported as not taken: {outcome:?}"
+        );
+        let error = not_taken_message(pid, "It was not stopped");
+        assert!(
+            error.contains("did not take the in-place hand-over request"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("ah server stop"),
+            "the error names a command no `ah` has: {error}"
+        );
+        assert!(
+            error.contains(&format!("kill -TERM {pid}")),
+            "the error names the daemon's clean stop by its pid: {error}"
+        );
+    }
+
+    /// A stand-in for a daemon of a build that predates the in-place
+    /// hand-over: it holds `pid_file`'s instance lock (when `hold_lock`),
+    /// ignores `SIGWINCH`, and ends on `SIGTERM`; its PID file names it with
+    /// `version`.
+    fn pre_handover_daemon(pid_file: &Path, version: &str, hold_lock: bool) -> std::process::Child {
+        let lock = crate::pidfile::instance_lock_path(pid_file);
+        let script = if hold_lock {
+            r#"exec 9>"$1"; flock -x 9; exec sleep 60"#
+        } else {
+            r#"exec sleep 60"#
+        };
+        let child = std::process::Command::new("bash")
+            .args(["-c", script, "pre-handover-daemon"])
+            .arg(&lock)
+            .spawn()
+            .expect("the stand-in daemon");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while hold_lock && !crate::pidfile::daemon_instance_running(pid_file) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in took its lock"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let record = serde_json::json!({
+            "pid": child.id(),
+            "version": version,
+            "started_at": "2026-12-09T00:00:00Z",
+            "control_sock": pid_file.with_extension("sock"),
+        });
+        std::fs::write(pid_file, record.to_string()).expect("the PID file");
+        child
+    }
+
+    fn exited(child: &mut std::process::Child, within: Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Operator decision of 2026-12-09: a daemon proven by its PID file and
+    /// instance lock to be this user's Agent Harbor daemon of an older build,
+    /// which ignored the in-place request, is stopped by the activation
+    /// itself (`SIGTERM`, a bounded wait), not left for the operator.
+    #[test]
+    fn a_proven_pre_handover_daemon_that_ignored_the_request_is_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = pid_file_in(dir.path());
+        let mut old = pre_handover_daemon(&pid_file, "0.6.17-dev", true);
+        let pid = old.id();
+        let stopped = stop_daemon_that_ignored_the_request(
+            &pid_file,
+            pid,
+            "0.6.26-dev",
+            Duration::from_secs(10),
+        );
+        let gone = exited(&mut old, Duration::from_secs(5));
+        if !gone {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        stopped.expect("the proven daemon is stopped");
+        assert!(gone, "the daemon exited");
+        assert!(
+            !crate::pidfile::daemon_instance_running(&pid_file),
+            "its instance lock is released"
+        );
+    }
+
+    /// Negative controls: what the activation cannot prove it does not stop.
+    /// A process that holds no instance lock is not this PID file's daemon,
+    /// and a daemon that already advertises the target version is not an
+    /// older build; both are left running, and the error names the operator
+    /// action.
+    #[test]
+    fn an_unproven_daemon_is_never_stopped() {
+        for (hold_lock, version, why) in [
+            (false, "0.6.17-dev", "no instance lock"),
+            (true, "0.6.26-dev", "already the target version"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pid_file = pid_file_in(dir.path());
+            let mut process = pre_handover_daemon(&pid_file, version, hold_lock);
+            let pid = process.id();
+            let outcome = stop_daemon_that_ignored_the_request(
+                &pid_file,
+                pid,
+                "0.6.26-dev",
+                Duration::from_secs(2),
+            );
+            let still_running = !exited(&mut process, Duration::from_millis(500));
+            let _ = process.kill();
+            let _ = process.wait();
+            let error = format!("{:#}", outcome.expect_err(why));
+            assert!(still_running, "{why}: the process was left running");
+            assert!(
+                error.contains(&format!("kill -TERM {pid}")),
+                "{why}: {error}"
+            );
+        }
     }
 }

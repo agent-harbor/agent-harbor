@@ -3000,7 +3000,18 @@ pub struct SessionPromptRequest {
 pub struct SessionPromptResponse {
     #[serde(rename = "sessionId")]
     pub session_id: String,
+    /// Absent from a `202` relayed answer (`relayed`), which commits nothing:
+    /// it reads as `false`, and `relayed` says why.
+    #[serde(default)]
     pub accepted: bool,
+    /// `true` on a direct session's `202` answer: the hub handed the prompt
+    /// to the session's machine, which has not answered yet. Neither a
+    /// commit nor a refusal; the machine's answer arrives on the session's
+    /// event stream as a [`PromptDeliveryEvent`] and answers a retry with
+    /// the same `operationId` (`specs/REST-Service/API.md` § Send Prompt to
+    /// Existing Session, "A direct session"). Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
     /// Stable journal identity for an attempted delivery. Absent when no
     /// operation was created (for example, context-limit rejection).
     #[serde(
@@ -3121,6 +3132,30 @@ pub struct SessionDeliveryOperationResponse {
     pub sender: String,
     /// The delivered text, as the sender wrote it.
     pub message: String,
+    /// How far the message got into the agent: `accepted`, `delivered` or
+    /// `processed`, as on the prompt response (`specs/REST-Service/API.md`,
+    /// `promptStatus`). For a message delivered on the session's notification
+    /// channel (ANC-AREQ7), `delivered` means the agent's reader wrote the
+    /// pointer into it and `processed` that the session read the text here.
+    /// Absent from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_status: Option<String>,
+}
+
+/// Query of `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeliveryReadQuery {
+    /// The session reading the message, when it is the session the message
+    /// was addressed to: the read is recorded as that session's retrieval of
+    /// a message delivered on its notification channel, which makes it
+    /// `processed`. Best-effort, like a read receipt: the reader names itself
+    /// (`ah session delivery` run inside the session sends its
+    /// `AH_SESSION_ID`), and it is recorded only when it names the addressed
+    /// session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_by: Option<String>,
 }
 
 /// Task creation response
@@ -3642,6 +3677,35 @@ pub struct SessionCacheWarmthEvent {
 
 /// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
 pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
+
+/// What became of a prompt the server relayed to a direct session's machine
+/// and answered `202 relayed` for (`specs/REST-Service/API.md` § Send Prompt
+/// to Existing Session, "A direct session"), on the session's event stream
+/// as SSE event [`PROMPT_DELIVERY_SSE_EVENT`]. Like `cache_warmth` it is not
+/// a timeline event: never persisted or replayed, and a client that decodes
+/// only `session` frames skips it. Exactly one of `answer` and `code` is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDeliveryEvent {
+    pub session_id: String,
+    pub operation_id: String,
+    /// The HTTP status the machine answered with; `503` with `code`.
+    pub status: u16,
+    /// The machine's answer, as its own prompt route answers (a
+    /// [`SessionPromptResponse`] or a refusal), when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<serde_json::Value>,
+    /// `origin_no_answer` when the machine's stream dropped, or the wait
+    /// ended, before it answered: the prompt may or may not have been
+    /// delivered, and a retry with the same `operationId` is answered by the
+    /// machine's journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// The SSE event type of a [`PromptDeliveryEvent`] frame.
+pub const PROMPT_DELIVERY_SSE_EVENT: &str = "prompt_delivery";
 
 /// What an inbox item waits on (`specs/Inbox-Prioritization.md`
 /// § "Inbox Items"). The spelling of `ah inbox list --kind`.
@@ -4178,8 +4242,14 @@ pub const VIEWING_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration:
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InboxClaimRequest {
-    /// The session id of the deciding Manager.
-    pub claimant: String,
+    /// The session id of the deciding Manager, or a scheduler's
+    /// `evaluation-scheduler:` key. Every caller names it except a Manager
+    /// session claiming with its own token, whose claimant is its own session
+    /// id: for that caller it may be left out, and naming any other claimant
+    /// is refused `403` (`specs/REST-Service/API.md` § Claim an inbox item, "A
+    /// Manager session's own claim").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimant: Option<String>,
 }
 
 /// An inbox item's claim: who holds it and when it lapses. The answer to a
@@ -13406,6 +13476,18 @@ pub struct TaskControlAffectedSession {
     pub id: String,
     /// Session status after the operation.
     pub status: SessionStatus,
+    /// The mechanism that paused a supervised session the daemon launched or
+    /// adopted, one of the containment controller's mechanism names:
+    /// `cgroup-freeze` (its session cgroup was frozen), `signal-stop` (its
+    /// process tree was stopped with signals) or `job-suspend` (every
+    /// process of its Job Object was suspended). Present only in the answer
+    /// of a pause of such a session.
+    #[serde(
+        rename = "pauseMechanism",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pause_mechanism: Option<String>,
 }
 
 /// A session skipped during task-level lifecycle fan-out.
@@ -13449,7 +13531,10 @@ pub struct TaskControlResponse {
     #[serde(rename = "skippedSessions", default)]
     pub skipped_sessions: Vec<TaskControlSkippedSession>,
     /// Per-session failures. A non-empty list is returned with aggregate
-    /// `status = "partial"` and HTTP 502.
+    /// `status = "partial"` and HTTP 502, or HTTP 409 when no session was
+    /// affected and every failure is a refusal that changed nothing (a pause
+    /// or resume of a daemon-launched session that no mechanism can pause or
+    /// resume).
     #[serde(rename = "failedSessions", default)]
     pub failed_sessions: Vec<TaskControlFailedSession>,
     /// Human-readable message about the operation result

@@ -385,6 +385,12 @@ impl Server {
         // history into `history.sqlite` (SDS3), in the background and once:
         // no request waits for it, and none has to start it.
         crate::session_index::start_background_open(&state);
+        // The session view's table of running recorders reads the recorders
+        // the daemon attested for this server's recordings
+        // (`handlers::recorder_liveness`).
+        if let Some(recordings_dir) = state.config.recordings_dir.as_deref() {
+            crate::handlers::recorder_liveness::watch_recordings(recordings_dir);
+        }
         // A sudo or egress gate a person must decide is an inbox item: its
         // park and its decision wake the inbox's readers.
         state.sudo_approvals.wake_on_change(state.inbox.change_signal());
@@ -3495,6 +3501,24 @@ impl Server {
             .route(
                 "/chat-history/facets",
                 get(handlers::chat_history::get_facets),
+            )
+            // HSS6: the hub's chat-history ingestion route. Its deployment
+            // and credential checks are `data_auth`'s; it is limited per
+            // credential like the session-import routes, in buckets of its
+            // own; the handler reads the body itself, up to its own 80 MiB
+            // limit (`handlers::chat_history_import`).
+            .route(
+                "/chat-history/import",
+                post(handlers::chat_history_import::import_chat_history)
+                    .layer(DefaultBodyLimit::disable())
+                    .layer(axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::ChatImport,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    )),
             )
             // SDS8: the history conversation model, per source
             // (`ah history`, `ah mcp history`).

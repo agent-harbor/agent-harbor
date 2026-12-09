@@ -242,6 +242,11 @@ pub struct BackgroundProcessManager {
     #[cfg(unix)]
     last_handover_ms: Option<u64>,
 
+    /// Whether the owner reports each taken-over command's exit
+    /// ([`Self::with_exit_reports`], [`Self::record_exit`]).
+    #[cfg(unix)]
+    exit_reports: bool,
+
     /// The session this manager belongs to ([`Self::with_session_id`]), which
     /// an item the watchdog opens itself names (the fallback routing).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -401,6 +406,8 @@ impl BackgroundProcessManager {
             handover_observer: ObserverSlot::default(),
             #[cfg(unix)]
             last_handover_ms: None,
+            #[cfg(unix)]
+            exit_reports: false,
             session_id: String::new(),
             config,
         }
@@ -1086,6 +1093,51 @@ impl BackgroundProcessManager {
         self.handover_observer = ObserverSlot(Some(observer));
     }
 
+    /// The owner reports how each taken-over command's root ends
+    /// ([`Self::record_exit`]): the live recorder does, from the wait status
+    /// the command's keeper reaps (`ah-command-relay`).
+    ///
+    /// The watchdog then keeps a command **with a person** whose tree it
+    /// found gone open until that exit arrives, for at most
+    /// [`EXIT_REPORT_GRACE`](crate::EXIT_REPORT_GRACE) from the tick that
+    /// first found it gone, so its [`HandoverTransition::Ended`] carries the
+    /// real status (`specs/Agent-Anti-Halting.md` § "Handing a command to a
+    /// person").
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_exit_reports(mut self) -> Self {
+        self.exit_reports = true;
+        self
+    }
+
+    /// Record how the taken-over command whose root is `root_pid` ended.
+    /// Returns `false` when no taken-over tree has that root.
+    ///
+    /// It does not change the command's lifecycle while it is the agent's:
+    /// an exited command stays listed until its deadline, as before, and is
+    /// refused a hand-over as ended. A command **with a person** closes its
+    /// item on the next watchdog pass, with this exit.
+    #[cfg(unix)]
+    pub fn record_exit(&mut self, root_pid: u32, exit: crate::handover::CommandExit) -> bool {
+        let Some((key, entry)) = self
+            .taken_over
+            .iter_mut()
+            .find(|(_, entry)| entry.containment.root_pid() == root_pid)
+        else {
+            return false;
+        };
+        entry.exit = Some(exit);
+        tracing::debug!(
+            component = "ah-background-proc",
+            operation = "record_exit",
+            background_id = %key,
+            pid = root_pid,
+            ?exit,
+            "a taken-over command's root ended"
+        );
+        true
+    }
+
     /// [`Self::set_handover_observer`], builder style.
     #[cfg(unix)]
     #[must_use]
@@ -1161,8 +1213,8 @@ impl BackgroundProcessManager {
         let Some(entry) = self.taken_over.get(&key) else {
             return Err(HandoverError::NoTerminal(command_id));
         };
-        let exit_recorded =
-            self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
+        let exit_recorded = entry.exit.is_some()
+            || self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
         if exit_recorded || entry.has_ended() {
             return Err(HandoverError::Ended(command_id));
         }
@@ -1196,7 +1248,6 @@ impl BackgroundProcessManager {
         };
         if let Some(entry) = self.taken_over.get_mut(&key) {
             entry.with_person = Some(item.clone());
-            entry.been_with_person = true;
         }
         // A person answering a prompt is not an agent that forgot the
         // command: the watchdog leaves it alone until it is handed back.
@@ -1305,11 +1356,18 @@ impl BackgroundProcessManager {
             return;
         };
         let last_output = entry.last_output(LAST_OUTPUT_LINES);
-        let exit_code = self.processes.get(&key).and_then(|process| process.status.exit_code());
-        let terminated = !entry.has_ended();
+        let exit = entry.exit.or_else(|| {
+            self.processes
+                .get(&key)
+                .and_then(|process| process.status.exit_code())
+                .map(crate::handover::CommandExit::Code)
+        });
+        // A root whose exit was reported ended by itself, even if a member it
+        // left behind is still running (and is terminated with the tree).
+        let terminated = exit.is_none() && !entry.has_ended();
         self.notify(HandoverTransition::Ended {
             item,
-            exit_code,
+            exit,
             terminated,
             last_output,
             at_ms: crate::handover::now_ms(),
@@ -1326,18 +1384,27 @@ impl BackgroundProcessManager {
     /// up).
     #[cfg(unix)]
     fn close_ended_with_person(&mut self) {
+        let now = std::time::Instant::now();
+        let exit_reports = self.exit_reports;
+        let processes = &self.processes;
         let ended: Vec<Uuid> = self
             .taken_over
-            .iter()
-            .filter(|(key, entry)| {
-                entry.with_person.is_some()
-                    && (self
-                        .processes
-                        .get(*key)
-                        .is_some_and(|process| process.status.is_terminated())
-                        || entry.has_ended())
+            .iter_mut()
+            .filter_map(|(key, entry)| {
+                entry.with_person.as_ref()?;
+                if entry.exit.is_some()
+                    || processes.get(key).is_some_and(|process| process.status.is_terminated())
+                {
+                    return Some(*key);
+                }
+                if !entry.has_ended() {
+                    return None;
+                }
+                // The tree is gone. Its keeper reports the root's exit a
+                // moment later; wait for it, within the grace.
+                let waited = now.duration_since(*entry.gone_since.get_or_insert(now));
+                (!exit_reports || waited >= crate::handover::EXIT_REPORT_GRACE).then_some(*key)
             })
-            .map(|(key, _)| *key)
             .collect();
         if ended.is_empty() {
             return;
@@ -1369,7 +1436,10 @@ impl BackgroundProcessManager {
     ///   ([`crate::handover::secret_prompt_grace`]) or reached its deadline;
     ///   or
     /// - reached its **deadline** with no agent action in its current
-    ///   window, and has never been with a person. The window is the time
+    ///   window, unless the same prompt it was handed back with is still on
+    ///   its screen (its terminal wrote nothing since the latest hand-back,
+    ///   [`TakenOver::wrote_since_hand_back`]; since 2026-12-08). The window
+    ///   is the time
     ///   since the timer last started (the takeover, the agent's latest keys,
     ///   the latest hand-back). Every agent action restarts the timer (keys)
     ///   or suspends it (`ask-user`), so a deadline that arrives always ends a
@@ -1407,7 +1477,10 @@ impl BackgroundProcessManager {
             });
             // Expiry itself means no agent action in the window: any would
             // have restarted (keys) or suspended (`ask-user`) the timer.
-            let unattended = expired && !entry.been_with_person;
+            // After a hand-back, only a screen that changed since is routed
+            // again: the same prompt was the person's, and they gave it back
+            // (the bound on re-routing; it is terminated below).
+            let unattended = expired && entry.wrote_since_hand_back();
             if secret_prompt_due || unattended {
                 due.push((*key, secret_prompt_due));
             }
@@ -4972,6 +5045,178 @@ sleep 100000;
         manager.terminate_all();
     }
 
+    /// ICH1 D3 follow-up 2 (2026-12-08): after a hand-back the deadline
+    /// routes a command to a person **again** when the agent took no action
+    /// in the window, bounded by progress — unless the **same prompt** is
+    /// still on the screen, i.e. the command's terminal wrote nothing since
+    /// the hand-back (its byte counter at the hand-back). Both commands loop
+    /// on `Continue? [y/N]`; the agent hands both to a person and the person
+    /// hands both back. The agent answers `cmd-new` once, so it prints a new
+    /// `Continue? [y/N]` (the same text, new output), then leaves it idle for
+    /// a full window: at the deadline its keys restarted it is handed to a
+    /// person again, with the fallback reason and a new hand-over time, and
+    /// is alive. `cmd-same` gets nothing: the prompt the person handed back is
+    /// still the screen at its restarted deadline, so it is terminated there,
+    /// not routed, and its process is dead.
+    ///
+    /// Real processes on real pseudo-terminals, and the real watchdog
+    /// (`cleanup_expired`, the monitor's sampling tick) driven every 50 ms.
+    /// No mocks.
+    #[test]
+    fn after_a_hand_back_a_new_prompt_routes_again_and_the_same_prompt_is_terminated() {
+        const TIMEOUT: Duration = Duration::from_millis(2000);
+        const TICK: Duration = Duration::from_millis(50);
+        const REASON: &str = "The agent did not hand it over";
+        let mut log = TestLog::new(
+            "after_a_hand_back_a_new_prompt_routes_again_and_the_same_prompt_is_terminated",
+        );
+        let mut tree = ProcessTree::new("bgproc_reroute_after_hand_back");
+        let (manager, transitions) = observed_manager(TIMEOUT);
+        let mut manager = manager.with_session_id("ses_reroute");
+
+        let (new_pid, new_terminal) =
+            spawn_on_pty(&mut tree, &mut log, CONFIRM_LOOP_SCRIPT, "Continue? [y/N]");
+        let (same_pid, same_terminal) =
+            spawn_on_pty(&mut tree, &mut log, CONFIRM_LOOP_SCRIPT, "Continue? [y/N]");
+        let new = manager
+            .take_over_as(
+                new_pid,
+                "./confirm --new".to_string(),
+                "cmd-new",
+                Some(new_terminal),
+            )
+            .expect("take cmd-new over");
+        let same = manager
+            .take_over_as(
+                same_pid,
+                "./confirm --same".to_string(),
+                "cmd-same",
+                Some(same_terminal),
+            )
+            .expect("take cmd-same over");
+        let names = |key: Uuid| match key {
+            key if key == new => "cmd-new",
+            key if key == same => "cmd-same",
+            _ => "unknown",
+        };
+        let id_of = |transition: &HandoverTransition| match transition {
+            HandoverTransition::HandedOver { item } => format!("over:{}", item.command_id),
+            HandoverTransition::HandedBack { item, .. } => format!("back:{}", item.command_id),
+            other => format!("other:{other:?}"),
+        };
+
+        // The agent hands both to a person; the person hands both back, with
+        // `Continue? [y/N]` on each screen.
+        let new_first = manager
+            .ask_user("cmd-new", "ses_reroute", Some("Your call"))
+            .expect("hand cmd-new over");
+        manager
+            .ask_user("cmd-same", "ses_reroute", Some("Your call"))
+            .expect("hand cmd-same over");
+        manager.hand_back("cmd-new").expect("hand cmd-new back");
+        manager.hand_back("cmd-same").expect("hand cmd-same back");
+        let handed_back_at = Instant::now();
+        let mut seen: Vec<String> = Vec::new();
+        while let Ok(transition) = transitions.try_recv() {
+            seen.push(id_of(&transition));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                "over:cmd-new",
+                "over:cmd-same",
+                "back:cmd-new",
+                "back:cmd-same"
+            ],
+            "{log}"
+        );
+
+        // The agent answers cmd-new once: it asks `Continue? [y/N]` again.
+        manager
+            .send_keys(new, &KeySequence::from_text("n").enter())
+            .expect("the agent answers cmd-new");
+        let keys_sent_at = handed_back_at.elapsed();
+
+        // Three timeouts under the watchdog, the agent idle.
+        let mut removed_at: Vec<(&str, Duration)> = Vec::new();
+        let mut transitions_seen: Vec<String> = Vec::new();
+        let mut handed_over: Vec<(HandoverItem, Duration)> = Vec::new();
+        while handed_back_at.elapsed() < TIMEOUT * 3 {
+            for removed in manager.cleanup_expired() {
+                removed_at.push((names(removed.id), handed_back_at.elapsed()));
+            }
+            while let Ok(transition) = transitions.try_recv() {
+                transitions_seen.push(id_of(&transition));
+                if let HandoverTransition::HandedOver { item } = transition {
+                    handed_over.push((item, handed_back_at.elapsed()));
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+        log.line(format!(
+            "after the hand-back: removed {removed_at:?}; transitions {transitions_seen:?}; \
+             handed over at {:?}; cmd-new keys at {keys_sent_at:?}",
+            handed_over.iter().map(|(_, at)| *at).collect::<Vec<_>>(),
+        ));
+
+        // Anti-vacuity: exactly one transition, cmd-new back to a person.
+        assert_eq!(
+            transitions_seen,
+            vec!["over:cmd-new"],
+            "only cmd-new, which printed a new prompt after the hand-back, goes back to a \
+             person, once: {log}"
+        );
+        let (again, again_at) = handed_over[0].clone();
+        assert_eq!(again.reason, REASON, "{log}");
+        assert_eq!(again.session_id, "ses_reroute", "{log}");
+        assert_eq!(again.command_line, "./confirm --new", "{log}");
+        assert!(
+            again.last_output.iter().any(|line| line.contains("Continue? [y/N]")),
+            "the item quotes the prompt it waits on: {log}"
+        );
+        assert_quotes_no_item_id(&again, &log);
+        assert!(
+            again.handed_over_at_ms > new_first.handed_over_at_ms,
+            "a new hand-over, at a new time: {log}"
+        );
+        assert!(
+            again_at >= keys_sent_at + TIMEOUT && again_at <= keys_sent_at + TIMEOUT + TIMEOUT / 2,
+            "cmd-new reaches a person again at the deadline its keys restarted, not at \
+             {again_at:?}: {log}"
+        );
+        assert!(
+            !terminated(new_pid),
+            "cmd-new is alive past its deadline: {log}"
+        );
+        assert_eq!(
+            manager.with_person(new).map(|item| item.handed_over_at_ms),
+            Some(again.handed_over_at_ms),
+            "{log}"
+        );
+
+        // The bound: cmd-same, its screen unchanged since the hand-back, is
+        // terminated at its restarted deadline and not routed.
+        assert_eq!(
+            removed_at.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            vec!["cmd-same"],
+            "only cmd-same, the prompt the person handed back still on its screen, is \
+             terminated: {log}"
+        );
+        let same_at = removed_at[0].1;
+        assert!(
+            same_at >= TIMEOUT && same_at <= TIMEOUT + TIMEOUT / 2,
+            "cmd-same is terminated at its restarted deadline, not {same_at:?}: {log}"
+        );
+        assert!(
+            poll_until(Instant::now() + Duration::from_secs(5), || terminated(
+                same_pid
+            )),
+            "cmd-same's process is terminated: {log}"
+        );
+        assert!(manager.with_person(same).is_none(), "{log}");
+        manager.terminate_all();
+    }
+
     /// Every refusal of `ask-user` and `hand-back` is distinct, both from the
     /// manager and as the control endpoint answers it — the codes the CLI
     /// maps to exit statuses: an unknown id, an ambiguous one, an ended
@@ -5293,6 +5538,115 @@ sleep 100000;
                 "{end}: {log}"
             );
         }
+    }
+
+    /// ICH1 D5: the end of a command with a person carries the exit its owner
+    /// reported (`record_exit`, by the root's pid). An owner that reports
+    /// exits gets a grace for the report to arrive after the tree is gone:
+    /// the item stays open until the exit is recorded, and closes without one
+    /// only once [`EXIT_REPORT_GRACE`] has passed. Real processes on real
+    /// pseudo-terminals.
+    #[test]
+    fn a_reported_exit_closes_a_command_with_a_person_with_it() {
+        use crate::handover::{CommandExit, EXIT_REPORT_GRACE};
+        let mut log = TestLog::new("a_reported_exit_closes_a_command_with_a_person_with_it");
+        let mut tree = ProcessTree::new("bgproc_record_exit");
+        let (manager, transitions) = observed_manager(Duration::from_secs(300));
+        let mut manager = manager.with_exit_reports();
+
+        fn answered_command(
+            manager: &mut BackgroundProcessManager,
+            tree: &mut ProcessTree,
+            log: &mut TestLog,
+            id: &str,
+        ) -> u32 {
+            let (pid, terminal) = spawn_prompt_on_pty(tree, log);
+            let key = manager
+                .take_over_as(pid, "sudo true".to_string(), id, Some(terminal))
+                .expect("take over");
+            manager.ask_user(id, "ses_exit", None).expect("hand over");
+            manager
+                .send_keys(key, &KeySequence::from_text("hunter2").enter())
+                .expect("the person types");
+            assert!(
+                poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid)),
+                "{id} exits once answered: {log}"
+            );
+            pid
+        }
+
+        // Reported: the item waits for the exit, then closes with it.
+        let pid = answered_command(&mut manager, &mut tree, &mut log, "cmd-reported");
+        assert!(manager.cleanup_expired().is_empty());
+        let seen: Vec<HandoverTransition> = transitions.try_iter().collect();
+        assert!(
+            matches!(seen.as_slice(), [HandoverTransition::HandedOver { .. }]),
+            "the tree is gone but no exit is recorded yet: the item stays open: {seen:?} {log}"
+        );
+        assert!(
+            !manager.record_exit(pid + 1_000_000, CommandExit::Code(9)),
+            "{log}"
+        );
+        assert!(manager.record_exit(pid, CommandExit::Code(3)), "{log}");
+        assert!(manager.cleanup_expired().is_empty());
+        let seen: Vec<HandoverTransition> = transitions.try_iter().collect();
+        match seen.as_slice() {
+            [
+                HandoverTransition::Ended {
+                    exit, terminated, ..
+                },
+            ] => {
+                assert_eq!(*exit, Some(CommandExit::Code(3)), "{log}");
+                assert!(!terminated, "it ended by itself: {log}");
+            }
+            other => panic!("the end, with the reported exit: {other:?} {log}"),
+        }
+
+        // Never reported: closed without an exit once the grace has passed,
+        // and not before.
+        let _ = answered_command(&mut manager, &mut tree, &mut log, "cmd-unreported");
+        let gone = Instant::now();
+        let mut ended = Vec::new();
+        while ended.is_empty() && gone.elapsed() < EXIT_REPORT_GRACE * 3 {
+            assert!(manager.cleanup_expired().is_empty());
+            ended = transitions
+                .try_iter()
+                .filter(|transition| matches!(transition, HandoverTransition::Ended { .. }))
+                .collect();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let waited = gone.elapsed();
+        match ended.as_slice() {
+            [
+                HandoverTransition::Ended {
+                    exit, terminated, ..
+                },
+            ] => {
+                assert_eq!(*exit, None, "{log}");
+                assert!(!terminated, "{log}");
+                assert!(
+                    waited >= EXIT_REPORT_GRACE,
+                    "closed only after the grace ({waited:?}): {log}"
+                );
+            }
+            other => panic!("the unreported end after the grace: {other:?} {log}"),
+        }
+    }
+
+    /// A wait status reads as an exit code or a signal, never both.
+    #[test]
+    fn a_wait_status_is_an_exit_code_or_a_signal() {
+        use crate::handover::CommandExit;
+        assert_eq!(
+            CommandExit::from_wait_status(3 << 8),
+            Some(CommandExit::Code(3))
+        );
+        assert_eq!(CommandExit::from_wait_status(0), Some(CommandExit::Code(0)));
+        let killed = CommandExit::from_wait_status(libc::SIGTERM);
+        assert_eq!(killed, Some(CommandExit::Signal(libc::SIGTERM)));
+        assert_eq!(killed.and_then(CommandExit::signal_name), Some("SIGTERM"));
+        assert_eq!(killed.and_then(CommandExit::code), None);
+        assert_eq!(CommandExit::Code(3).signal_name(), None);
     }
 
     /// `ask-user` and `hand-back` over the real control socket, against a

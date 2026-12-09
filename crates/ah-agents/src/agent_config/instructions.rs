@@ -23,6 +23,18 @@
 //!
 //! Otherwise each value is `unsupported` with the reasons.
 //!
+//! # The session preamble
+//!
+//! A launch of an agent with no system-prompt channel hands the emitter
+//! Agent Harbor's session preamble ([`super::LaunchFacts::session_preamble`]).
+//! When the facet allows step 1 and the file has a session-private location,
+//! the preamble heads that file, before the user's instructions, and the
+//! plan records the file ([`super::delivery::DeliveryPlan::session_preamble_file`])
+//! so the launch leaves the preamble out of the first user turn, which is then
+//! exactly the prompt the user gave. Otherwise nothing is planned for it: it
+//! stays in front of the first user turn. It has no line in the launch report,
+//! because it is not an `agent-config` value.
+//!
 //! # `agents-md`
 //!
 //! Read from the facet's `instructions.agents-md` record: no form means the
@@ -543,6 +555,11 @@ fn strip_json_comments(text: &str) -> String {
 // Placing the instructions
 // ---------------------------------------------------------------------------
 
+/// The comment that heads Agent Harbor's session preamble in an instruction
+/// file ([`super::LaunchFacts::session_preamble`]).
+pub const SESSION_PREAMBLE_HEADER: &str =
+    "<!-- Agent Harbor: this session's instructions (the session preamble) -->";
+
 /// Where the instructions went.
 enum Carried {
     /// The native file.
@@ -593,15 +610,30 @@ fn place_instructions(
             import.agents_md.display()
         ));
     }
-    if text.is_empty() && file_only.is_empty() {
+    // Agent Harbor's own session preamble, for an agent with no
+    // system-prompt channel: it heads the file, as the system text heads an
+    // appended system prompt, and the user's instructions follow it. Only the
+    // file carries it here; without the file it stays in the first user turn,
+    // where the launch already put it.
+    let preamble = delivery
+        .launch()
+        .session_preamble
+        .as_deref()
+        .map(str::trim)
+        .filter(|preamble| !preamble.is_empty())
+        .map(|preamble| format!("{SESSION_PREAMBLE_HEADER}\n{preamble}"));
+    if text.is_empty() && file_only.is_empty() && preamble.is_none() {
         return;
     }
-    let mut file_text = text.clone();
-    for extra in &file_only {
+    let mut file_text = preamble.clone().unwrap_or_default();
+    for part in std::iter::once(&text).chain(&file_only) {
+        if part.is_empty() {
+            continue;
+        }
         if !file_text.is_empty() {
             file_text.push_str("\n\n");
         }
-        file_text.push_str(extra);
+        file_text.push_str(part);
     }
     file_text.push('\n');
 
@@ -621,7 +653,12 @@ fn place_instructions(
         match (facet.native_form, instruction_site(target.agent)) {
             (Some(NativeForm::Native { via: Via::File, .. }), Some((sites, name))) => {
                 match delivery.place(&sites, Path::new(name), file_text.into_bytes()) {
-                    Ok(placement) => carried = Some(Carried::File(placement)),
+                    Ok(placement) => {
+                        if preamble.is_some() {
+                            delivery.set_session_preamble_file(placement.path.clone());
+                        }
+                        carried = Some(Carried::File(placement));
+                    }
                     Err(not_placed) => why = Some(not_placed.reason()),
                 }
             }

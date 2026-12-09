@@ -1,0 +1,61 @@
+#+TITLE: Amp and Qwen Code launches share one managed home, $AH_HOME/agents/unknown
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-08
+  :resolved: 2026-12-08
+  :observed_in: arch (x86-64 Linux), =ah= built from the =sac= branch (agent-harbor 6b36e807faf0 plus SAC-M8), Amp 0.0.1794369644
+  :area: crates/ah-cli/src/agent/start.rs (=AgentStartArgs::managed_agent_home_path=)
+  :END:
+
+  =ah agent-config preview --agent amp --json= with a rule in the user
+  configuration reports the rule delivered to
+  =$AH_HOME/agents/unknown/.config/amp/AGENTS.md=. The managed home comes
+  from =AgentStartArgs::managed_agent_home_path=, whose name table has no arm
+  for =AgentSoftware::Amp= or =AgentSoftware::Qwen=; both fall through to
+  =_ => "unknown"=. =build_home_dir= uses the same function, so an isolated
+  =ah amp= launch and an isolated =ah qwen= launch both run with
+  =HOME=$AH_HOME/agents/unknown=.
+
+  Found while setting up the SAC-M8 matrix (the Amp row is skipped on this
+  host because Amp is not logged in, so no launch was made).
+
+* Expected
+
+  [[file:../specs/Shared-Agent-Configuration/README.md][Shared-Agent-Configuration/README.md]] § "Delivery: where translated
+  artifacts go", rule 2: "An Agent Harbor-managed home
+  (=$AH_HOME/agents/<agent>=) is shared by that agent's concurrent Agent
+  Harbor sessions". Each agent has a home of its own, named after the agent
+  (=agents/amp=, =agents/qwen=), so one agent's sessions never read another
+  agent's configuration, login or delivered files.
+
+* Why it matters
+
+  Amp's and Qwen Code's isolated sessions read and write each other's home:
+  delivered configuration lands in a directory named =unknown= that the
+  report shows the user, a file one agent delivered occupies the other's
+  rule-2 location (=location-occupied=), and the review-session cleanup that
+  shares this derivation cleans a home both agents use. A fix moves existing
+  Amp and Qwen state, so it needs a migration (or a fallback read of
+  =agents/unknown=).
+
+* Resolution (2026-12-08, SAC-M8)
+
+  =AgentStartArgs::managed_agent_home_name= (=crates/ah-cli/src/agent/start.rs=)
+  now names every =AgentSoftware= variant, with no catch-all arm:
+  - Amp: =agents/amp=; Qwen Code: =agents/qwen=;
+  - the Antigravity GUI and the cloud agents: =antigravity=, =cloud-codex=,
+    =cloud-copilot=, =cloud-cursor=, =cloud-jules=.
+
+  The existing names are unchanged, and a new variant fails to compile until
+  it is given a home. Regression test:
+  =agent::start::tests::every_agent_has_a_distinct_managed_home= (ah-cli lib).
+  It checks that every variant of =AgentSoftware::all()= has a home under
+  =agents/=, that none is =unknown=, and that no two share one.
+
+  Nothing is migrated. An existing =agents/unknown= is left as it is, and
+  Amp's and Qwen Code's next isolated launches start in their own homes. The
+  launcher projects their logins again at that launch, as it does at every
+  launch, so a stored login still works. Native session files left in
+  =agents/unknown= are not followed to the new home.

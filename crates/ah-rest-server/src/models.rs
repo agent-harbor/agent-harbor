@@ -1352,6 +1352,27 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     ) {
     }
 
+    /// Whether `session_id` has an active notification channel
+    /// (`specs/Agent-Notification-Channel.md` ANC-AREQ7,
+    /// `ah_notification_routing::session_has_active_channel`): a message
+    /// for it from another agent or Agent Harbor is then delivered on the
+    /// channel instead of typed. The default has no channel, for stores with
+    /// no notification queue; a store that cannot read its queue answers
+    /// `false` too, so the fallback still delivers.
+    async fn session_has_active_channel(&self, _org_id: &str, _session_id: &str) -> bool {
+        false
+    }
+
+    /// Whether the `session.messaged` pointer a channel delivery published
+    /// reached the agent (a reader that writes into it passed it). `None`
+    /// when this store has no queue or no such pointer.
+    async fn session_message_reached_agent(
+        &self,
+        _operation: &ah_local_db::SessionDeliveryOperation,
+    ) -> Option<bool> {
+        None
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
     /// Create sessions with an authoritative owning-team sub-scope.
     ///
@@ -3003,7 +3024,7 @@ pub struct DatabaseSessionStore {
     /// end nudges its repositories' remotes. Shared by this store's clones.
     repository_nudge: crate::repository_fetcher::SessionNudgeSlot,
     /// The agent notification channel's class-3 publisher, over the queue the
-    /// recipient's `ah agent monitor` reads, when this server has one
+    /// recipient's `ah agent notifications` reads, when this server has one
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
     /// events a finalized delivery would publish; nothing else changes.
     inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
@@ -3657,7 +3678,7 @@ impl DatabaseSessionStore {
     /// ([`SessionStore::publish_delivered_inbound_message`]).
     ///
     /// The publisher's queue must live in the database the recipients'
-    /// `ah agent monitor` reads — the server's own — which is what
+    /// `ah agent notifications` reads — the server's own — which is what
     /// `ah_notification_routing::inbound_message_publisher` over the server's
     /// notification store gives.
     pub fn with_inbound_message_publisher(
@@ -6079,6 +6100,52 @@ impl SessionStore for DatabaseSessionStore {
                 "could not publish the class-3 pointer for a finalized delivery: {error}"
             ),
         }
+    }
+
+    async fn session_has_active_channel(&self, org_id: &str, session_id: &str) -> bool {
+        let Some(publisher) = self.inbound_messages.as_ref() else {
+            return false;
+        };
+        match publisher
+            .session_has_active_channel(org_id, session_id, chrono::Utc::now())
+            .await
+        {
+            Ok(active) => active,
+            Err(error) => {
+                warn!(
+                    component = "ah-rest-server",
+                    operation = "inbound_messages",
+                    %session_id,
+                    "could not read whether the session's notification channel is attached; \
+                     delivering without it: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    async fn session_message_reached_agent(
+        &self,
+        operation: &ah_local_db::SessionDeliveryOperation,
+    ) -> Option<bool> {
+        let publisher = self.inbound_messages.as_ref()?;
+        publisher
+            .session_message_reached_agent(
+                &operation.org_id,
+                &operation.session_id,
+                &operation.operation_id,
+            )
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    component = "ah-rest-server",
+                    operation = "inbound_messages",
+                    delivery_operation_id = %operation.operation_id,
+                    "could not read whether the session.messaged pointer reached the agent: {error}"
+                );
+            })
+            .ok()
+            .flatten()
     }
 
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {

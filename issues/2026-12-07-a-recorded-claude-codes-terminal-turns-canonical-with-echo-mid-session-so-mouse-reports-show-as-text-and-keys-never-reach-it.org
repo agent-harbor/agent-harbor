@@ -2,10 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (cause not found)
+  :status: resolved (2026-12-09) by MACSB-AREQ5, in the commit that adds =crates/ah-macos-launcher/tests/terminal_modes.rs=; live with the next release
   :recorded: 2026-12-07
   :observed_in: ah 0.6.23 on macOS (m4), the Manager's operator fork launched by =ah manager tui=; Claude Code 2.1.322, fullscreen
-  :area: the live recorder's agent PTY (crates/ah-recorder/src/pty.rs, crates/ah-tui/src/record.rs) and every process that shares it
+  :area: the macOS Seatbelt profile of =--sandbox-profile local= (=crates/ah-sandbox-macos=, =crates/ah-macos-launcher=, =configure_macos_launcher= in =crates/ah-cli/src/sandbox.rs=)
   :END:
 
 * Observed
@@ -38,8 +38,10 @@
   So the agent's PTY was in canonical mode with echo (=icanon echo echoe
   echoctl=) while Claude Code's fullscreen UI was on it. Claude Code never
   read the reports. The echo first shows at 20:48:59, one second after the
-  operator's client resized the pane. The session had been idle since
-  20:33. The PTY may have turned canonical at any time after 20:03:09.
+  operator's client resized the pane, which is when the operator came back
+  to it; the session had been idle since 20:33.
+
+  The title's "mid-session" is wrong: the terminal was never raw (see Cause).
 
 * Expected
 
@@ -65,24 +67,50 @@
     (=specs/Agent-Notification-Channel.md= § "TUI injection"). It glues the
     held bytes into one write, but Claude Code handles glued reports (above).
 
-* Not established
+* Cause
 
-  What switched the PTY to canonical mode. Candidates are the processes
-  that share it and can call =tcsetattr= on it: the inner
-  =ah claude --no-record=, the =llm-api-proxy= launcher, the =ah= commands
-  Claude Code's Monitor tool ran (their controlling terminal is the agent's
-  PTY, so =/dev/tty= is it), and Claude Code's own children (=ssh=,
-  =security=, =caffeinate=, =zsh=). The session has ended and the m4 log
-  rotated past 20:48 (it writes about 10 MB a minute), so neither can be
-  inspected now. The idle hour, the expired OAuth token (Claude Code asked
-  for =/login= from 20:03:32), and the =--manager-feed= watches are what the
-  session had and an ordinary fleet session does not.
+  The Manager launches the operator's fork with =--sandbox-profile local=.
+  On macOS that runs the agent under a Seatbelt profile that starts with
+  =(deny default)=, which covers the =file-ioctl= operation, and nothing
+  allowed it. Every terminal mode change is an ioctl (=tcsetattr(3)= is
+  =TIOCSETA=), so Claude Code's switch to raw mode was refused and its
+  terminal kept the kernel's defaults: canonical mode with echo. Measured on
+  m4 (macOS, ah 0.6.23, 2026-12-08):
 
-* Next
+  - =ah claude --sandbox-profile local --allow-network true=, plain, with no
+    fork, resume or watches: the agent PTY is =icanon isig echo= from the
+    first sample, and typed text and SGR motion reports show as kernel echo.
+    The same launch with =--no-sandbox= stays =-icanon -isig -echo= through
+    idle, a resize, mouse motion and typing.
+  - The live Manager fork of 2026-12-08 (=ttys309=) was the only cooked PTY
+    among 77 live Claude Code sessions on m4; the other 76 run with
+    =--no-sandbox=. Its termios equalled a fresh PTY's exactly
+    (=iflag=2b02 lflag=5cb=).
+  - =sandbox-exec= with =(deny default)= and file reads, exec and fork
+    allowed: =stty raw -echo= fails with =TIOCGETD: Operation not
+    permitted=. With =(allow file-ioctl (literal "<the tty>"))= it
+    succeeds; a terminal opened as =/dev/tty= needs that name allowed too.
+  - Claude Code keeps raw mode through SIGTSTP, SIGSTOP and SIGCONT, a
+    group-wide SIGTSTP, and SIGTTOU and SIGTTIN (Linux, 2.1.322), so job
+    control is not involved.
 
-  - Reproduce with the fork's composition on macOS (=ah manager tui= in an
-    isolated workspace, its watches armed, left idle), sampling the agent
-    PTY's =stty -a= every few seconds to timestamp the switch, and, with the
-    recorder's log at =debug=, see what ran at that moment.
-  - Then fix the process that changes the agent's terminal, and add a test
-    that the agent PTY keeps =-icanon -echo= through it.
+  The stopped =/usr/bin/security=, =zsh=, =ssh= and watch shells in the
+  fork's process group follow from it rather than cause it: with =isig= on,
+  a Ctrl-Z typed into the pane stops every process of the group that does
+  not handle it. The 401 "OAuth access token has expired" both forks showed
+  is not explained here and was not investigated; the profile also denies
+  the user's Keychains (SDS-AREQ16), where Claude Code keeps its
+  credentials.
+
+* Resolution
+
+  MACSB-AREQ5 (=specs/Sandboxing/Local-Sandboxing-on-macOS.md=, proposed):
+  the profile allows the terminal-mode ioctls (=tcgetattr=, =tcsetattr=, the
+  window size and a few read-only queries, never =TIOCSTI=) on the terminal
+  the workload inherits, by exact path (the device behind each standard
+  stream that is a terminal, and =/dev/tty=), and on no other.
+  =crates/ah-macos-launcher/tests/terminal_modes.rs= runs =stty raw -echo=
+  under the real profile on a pseudo-terminal, and checks it is refused
+  without the rule, succeeds with it, and stays refused on a second terminal;
+  =TIOCEXCL= and =TIOCSTI= stay refused on the allowed one. The root daemon's approach-1
+  launch builds its own profile and does not carry the rule yet.
