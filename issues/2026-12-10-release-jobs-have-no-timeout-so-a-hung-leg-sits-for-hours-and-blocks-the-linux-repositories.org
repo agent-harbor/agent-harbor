@@ -58,6 +58,13 @@
     ([[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ3).
   - A long build shows that it is progressing, so silence is a reliable sign of
     a hang.
+  - Neither a person nor a hang detector reads log silence from =nix build= as
+    a hang. =nix build= without =-L= is silent for as long as one derivation
+    compiles, often over an hour on a loaded host. The hand-applied rule "cancel
+    after 60 minutes of silence" cancelled a healthy x64 leg and lost about
+    8 h of work. Until the builds print progress (option 3), a leg counts as
+    hung only when its processes stop using CPU: check the runner's process
+    tree (the =nix= or =rustc= process and its CPU time), not the log's age.
 
 * Options
 
@@ -69,7 +76,9 @@
      damage.
   3. Make the release's =nix build= calls print progress (=-L= or
      =--print-build-logs=, or a periodic heartbeat), so a silent log means a
-     hang and can be cut on silence.
+     hang and can be cut on silence. Any automatic hang detector waits for
+     this: until then, it must judge a leg by the CPU use of its process tree,
+     never by log silence.
   4. Have the Linux arm64 legs claim m3 before the Windows-ARM leg, or give
      them reserved capacity. Alternatively, add a release input that leaves
      the Windows and macOS legs out of a Linux-only release.
