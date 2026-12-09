@@ -1494,6 +1494,39 @@
       vacuity_guard: =url-handler.log= shows =delivered= with a viewer id, and the viewer's screen shows the popup, so the link reached that viewer and not a fallback.
       negative_control: With no viewer of the session the same link yields =no-viewer= and the fallback (AUL-AREQ4), not a popup.
 
+** M9k: A sandboxed peer's access to viewers and dashboards follows its sandbox profile, and Windows registers viewers (SBP-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9i M17
+   :executor: the M16 driver
+   :END:
+
+   The operator's decision of 2026-12-09, recorded as Sandbox-Profiles.md SBP-AREQ7 and cross-linked from Handling-AH-URL-Scheme.md § The primary dashboard and Intents.md § Open a session popup: whether a sandboxed process may register as a session viewer or a dashboard, and so receive popups and intents, is the =agent-harbor-ui= permission of its named sandbox profile, on every platform; unsandboxed peers of the user are allowed; the built-in profiles keep today's refusal. It also fixes =issues/2026-12-04-on-windows-the-daemon-refuses-every-dashboard-and-viewer-registration-so-no-link-or-intent-reaches-a-viewer.org=, which blocks M9j. Heavy builds and tests run on bare-003 (main-manager, 2026-12-09); the Windows checks run on eli-pc.
+
+*** Deliverables
+    - [ ] 1. =agent-harbor-ui= (=allowed= | =refused=, default =refused=) in the sandbox profile schema and resolution (Sandbox-Profile-Catalog.md), tightening =allowed= → =refused=, =refused= in every built-in and pinned by the policy floor in =third_party_native_minimal_v1=.
+    - [ ] 2. The launcher's claim: the process that starts a sandbox tells the daemon, on its attested connection, the session, the resolved profile's =agent-harbor-ui= and the sandbox's identity (Linux: the PID namespace; macOS: the root pid and its start time; Windows: the job object's name). The daemon keeps the claims in memory, per connection, dropped when the launcher's connection closes.
+    - [ ] 3. The registries (=ah-server/src/dashboards.rs=, the viewer lease) admit a peer that is unsandboxed, or whose sandbox a launcher claimed with =allowed=; they refuse every other sandboxed peer =not-authorized=, as today.
+    - [ ] 4. Windows: =OsProcessTable::start_time= reads the creation time (=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)=, =GetProcessTimes=); =PeerProcess= gets a Windows source for a named-pipe client (=GetNamedPipeClientProcessId=, the client token's user SID against the daemon's, its AppContainer, restricted and integrity marks, membership of a claimed =ah-sandbox-*= job, the interpose DLL), so an unsandboxed same-user peer is attested =Unsandboxed= and a sandboxed one is attributed to its launcher's claim. Unit tests are =cfg=-gated; the crate is checked for =x86_64-pc-windows-msvc= where the toolchain allows. Pushed to =status-bar-m9k= as READY-MOVE for the live check on eli-pc (M9j).
+
+*** Verification
+    - test_name: a profile decides whether its sandboxed viewer registers
+      file: crates/ah-server tests (Linux, a real sandbox via sandbox-core)
+      description: A session viewer started inside a sandbox whose profile has =agent-harbor-ui = "allowed"= registers and receives a delivered popup; the same viewer under a built-in profile is refused =not-authorized=; an unsandboxed viewer registers.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: ignoring the claim (today's rule) fails the allowed case.
+    - test_name: an unclaimed sandboxed peer is refused
+      file: crates/ah-server tests
+      description: A peer in a sandbox no launcher claimed is refused, whatever it says about itself.
+      status: pending
+      allowed_mocks: none
+    - test_name: Windows reads a process's start time and attests a same-user pipe peer
+      file: crates/ah-server and crates/ah-ipc, cfg(windows) tests
+      description: The creation time of this process and of a child is read and stays the same across reads; a child connecting to a named pipe is attested =Unsandboxed=, and one in a claimed =ah-sandbox-*= job is attributed to it. Run on eli-pc.
+      status: pending
+      allowed_mocks: none
+
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:
    :status: completed
