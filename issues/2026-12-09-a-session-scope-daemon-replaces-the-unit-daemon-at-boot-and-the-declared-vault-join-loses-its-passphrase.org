@@ -88,3 +88,9 @@
     instead of racing it. It takes effect at each host's next home switch.
     It narrows the boot race. It does not cover a later client replacement
     or the hand-over.
+  - The other way the unit loses its daemon is filed separately, in the
+    deployment repository (metacraft-labs/infra#2652). A system switch
+    re-run on an unchanged generation hands the unit-owned daemon over to
+    the same build (=ah server activate-installed-version=, wired by
+    =nix/nixos-modules/ah-user-daemon.nix=). The successor exits 1 after
+    commit (=failed-after-commit=), and no daemon is left running.

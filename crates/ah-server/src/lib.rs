@@ -25,6 +25,7 @@ pub mod fleet_tasks;
 pub mod launchd_start;
 pub mod lifecycle;
 pub mod lifecycle_sync;
+pub mod open_streams;
 pub mod paths;
 pub mod pidfile;
 pub mod port;

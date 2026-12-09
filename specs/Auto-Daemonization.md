@@ -1204,17 +1204,20 @@ window when the last of them ends:
   needs this hold of its own.
 - An active fleet enrollment (above).
 
-**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its two
+**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its
 requests with the header `X-AH-Client: tray`: the activity stream
-`GET /api/v1/metrics/tokens` and the feedback poll
-`GET /api/v1/feedback-deliveries?channel=tray`. The REST middleware that counts
-requests honours the tag only when **all** of these hold: the method is `GET`,
-the path is exactly one of those two (the poll only with `channel=tray`), the
-request is not a WebSocket upgrade, and the value is exactly `tray`. Anything
+`GET /api/v1/metrics/tokens`, the feedback poll
+`GET /api/v1/feedback-deliveries?channel=tray`, and the fleet popup's reads,
+`GET /api/v1/fleet/balance` and its stream `GET /api/v1/fleet/events`
+(_amended 2026-12-07 by agent-upgrades for FBAL-M3; the operator may
+overrule_). The REST middleware that counts requests honours the tag only when
+**all** of these hold: the method is `GET`, the path is exactly one of those
+four (the poll only with `channel=tray`), the request is not a WebSocket
+upgrade, and the value is exactly `tray`. Anything
 else carrying the header, a task creation, any other read, a `POST` to a feed
 path, a WebSocket, counts as an ordinary request. A header is a plain claim any
 local process can make, and the design accepts that: a process that spoofs it
-gets only the freedom to hold one of two read-only feeds open without keeping
+gets only the freedom to hold one of these read-only feeds open without keeping
 the daemon awake, which is the very privilege the tray has. It cannot hide a
 mutation, a session read, a launch, or a socket from the idle timer, so it
 cannot make the daemon exit under work. The tag is not authentication and
