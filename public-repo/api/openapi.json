@@ -26734,6 +26734,13 @@
             "type": "string",
             "description": "The stable operation id."
           },
+          "promptStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How far the message got into the agent: `accepted`, `delivered` or\n`processed`, as on the prompt response (`specs/REST-Service/API.md`,\n`promptStatus`). For a message delivered on the session's notification\nchannel (ANC-AREQ7), `delivered` means the agent's reader wrote the\npointer into it and `processed` that the session read the text here.\nAbsent from servers that predate it."
+          },
           "sender": {
             "type": "string",
             "description": "Who delivered it, from the operation's recorded identity: `manager`,\n`human`, `system` or `unknown`."

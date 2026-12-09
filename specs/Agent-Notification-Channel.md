@@ -1071,8 +1071,8 @@ The three kinds, each with a detector and a retrieval command (M7), and a
 fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
 edits through the WebUI of a file the agent owns, whose summary names only the
 targets and enumerated values Agent Harbor checked, never the operator's
-words), and a fifth proposed on 2026-12-08 (`session.messaged`, ANC-AREQ7, not
-built):
+words), and a fifth approved on 2026-12-08 (`session.messaged`, under ANC-AREQ7,
+the operator's decision q15):
 
 | Kind                     | Published when                                                                                                                                                                                                                                                                                                              | `follow_up`                                 |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |

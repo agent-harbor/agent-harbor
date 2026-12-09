@@ -12387,6 +12387,10 @@ async fn deliver_admitted_prompt(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?;
 
+    let prompt_status = match operation.as_ref() {
+        Some(operation) => Some(reported_prompt_status(state, operation).await),
+        None => None,
+    };
     match (delivery, operation) {
         (Ok(_), Some(operation)) => Ok(Json(session_prompt_delivery_response(
             session_id,
@@ -12394,7 +12398,7 @@ async fn deliver_admitted_prompt(
             operation.state,
             None,
             operation.last_error.clone(),
-            Some(operation.prompt_status()),
+            prompt_status,
         ))),
         (Err(error), Some(operation))
             if prompt_delivery_error_has_reportable_operation(&error, operation.state) =>
@@ -12409,7 +12413,7 @@ async fn deliver_admitted_prompt(
                 operation.state,
                 unavailable,
                 operation.last_error.clone().or_else(|| Some(error.to_string())),
-                Some(operation.prompt_status()),
+                prompt_status,
             )))
         }
         (Err(error), Some(_)) => Err(error),
@@ -12423,8 +12427,9 @@ async fn deliver_admitted_prompt(
 /// Read one durable delivery operation addressed to a session.
 ///
 /// The retrieval half of the agent notification channel's `manager.corrected`
-/// pointer (`specs/Agent-Notification-Channel.md` § "3. Messages addressed to
-/// this agent"): the event names the delivery operation's id, never its text,
+/// and `session.messaged` pointers (`specs/Agent-Notification-Channel.md`
+/// § "3. Messages addressed to this agent"): the event names the delivery
+/// operation's id, never its text,
 /// and this returns the text together with who sent it, so the agent reads
 /// the correction deliberately and attributes it correctly. Scoped to the
 /// caller's tenant and to the named session: an id that belongs to another
@@ -12434,7 +12439,8 @@ async fn deliver_admitted_prompt(
     path = "/api/v1/sessions/{session_id}/delivery-operations/{operation_id}",
     params(
         ("session_id" = String, Path, description = "Session the delivery was addressed to"),
-        ("operation_id" = String, Path, description = "Stable delivery operation identifier")
+        ("operation_id" = String, Path, description = "Stable delivery operation identifier"),
+        ah_rest_api_contract::SessionDeliveryReadQuery
     ),
     responses(
         (status = 200, description = "The delivery operation", body = SessionDeliveryOperationResponse),
@@ -12453,6 +12459,7 @@ pub async fn get_session_delivery(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path((session_id, operation_id)): Path<(String, String)>,
+    Query(read): Query<ah_rest_api_contract::SessionDeliveryReadQuery>,
 ) -> ServerResult<Json<SessionDeliveryOperationResponse>> {
     validate_delivery_operation_id(&operation_id)?;
     require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
@@ -12469,6 +12476,28 @@ pub async fn get_session_delivery(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::NotFound("session delivery operation not found".to_string()))?;
+    // The addressed session reading a message its notification channel
+    // carried: the agent retrieved it, so it is processed (ANC-AREQ7). Only
+    // the addressed session's own read counts; anyone else reads without a
+    // trace.
+    let operation = if read.retrieved_by.as_deref() == Some(session_id.as_str()) {
+        let recorded = store
+            .mark_retrieved(&session_id, &operation_id)
+            .await
+            .map_err(|error| ServerError::Internal(error.to_string()))?;
+        if recorded {
+            store
+                .get_for_session(&operation_id, &session_id, tenant_ctx.org_id().as_str())
+                .await
+                .map_err(|error| ServerError::Internal(error.to_string()))?
+                .unwrap_or(operation)
+        } else {
+            operation
+        }
+    } else {
+        operation
+    };
+    let prompt_status = reported_prompt_status(&state, &operation).await;
     Ok(Json(SessionDeliveryOperationResponse {
         session_id: operation.session_id.clone(),
         operation_id: operation.operation_id.clone(),
@@ -12476,7 +12505,28 @@ pub async fn get_session_delivery(
         source_kind: operation.source_kind.clone(),
         sender: crate::inbound_messages::delivery_sender(&operation).as_str().to_string(),
         message: operation.message,
+        prompt_status: Some(prompt_status.as_str().to_string()),
     }))
+}
+
+/// How far `operation`'s message got into the agent, as the API reports it
+/// (`promptStatus`). The durable row decides, except for a message delivered
+/// on the session's notification channel: that is `delivered` once a reader
+/// that writes into the agent passed its `session.messaged` pointer, which
+/// only the notification store knows (ANC-AREQ7).
+pub(crate) async fn reported_prompt_status(
+    state: &AppState,
+    operation: &ah_local_db::SessionDeliveryOperation,
+) -> ah_local_db::PromptStatus {
+    let status = operation.prompt_status();
+    if status == ah_local_db::PromptStatus::Accepted
+        && operation.state == ah_local_db::SessionDeliveryState::Delivered
+        && operation.delivery_evidence.as_deref() == Some(ah_local_db::DELIVERY_EVIDENCE_CHANNEL)
+        && state.session_store.session_message_reached_agent(operation).await == Some(true)
+    {
+        return ah_local_db::PromptStatus::Delivered;
+    }
+    status
 }
 
 /// Reconcile an ambiguous durable prompt operation from external evidence.

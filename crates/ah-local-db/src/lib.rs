@@ -551,7 +551,7 @@ pub use repository_fetcher::{
     backoff_secs,
 };
 pub use session_delivery_operations::{
-    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_STRUCTURED,
+    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_CHANNEL, DELIVERY_EVIDENCE_STRUCTURED,
     DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED, NewSessionDelivery, PromptStatus,
     SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,

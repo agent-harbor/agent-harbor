@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Agent Notification Channel M7 — class 3, through the REST server's real
-//! delivery paths.
+//! delivery paths, and ANC-AREQ7's channel route.
 //!
 //! `specs/Agent-Notification-Channel.md` § "3. Messages addressed to this
 //! agent": an answered feedback request (`feedback.responded`) and a Manager
@@ -550,6 +550,175 @@ async fn test_a_manager_correction_publishes_a_pointer_that_resolves() {
         .await
         .expect("read through the wrong session");
     assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+
+    harness.stop().await;
+}
+
+/// ANC-AREQ7, the channel route: another agent's message to a session whose
+/// own `ah agent notifications` is attached travels on the channel. Nothing
+/// is typed into the agent, one `session.messaged` pointer reaches its queue,
+/// and the pointer resolves. The sender sees the message `accepted`, then
+/// `delivered` once the agent's reader wrote the pointer into it, then
+/// `processed` once the session itself read it with `ah session delivery`.
+///
+/// Negative controls: the session's own human still drives it with turns,
+/// and with no channel attached the same peer message is typed as before.
+///
+/// @tag agent-notification-channel
+/// @tag security
+#[tokio::test]
+async fn test_a_peer_message_rides_an_attached_channel_and_reports_its_progress() {
+    use ah_domain_types::proxy_note::PROXY_INJECT_READER;
+    use ah_notification_routing::{MonitorPresence, SESSION_MESSAGED};
+    use ah_rest_api_contract::{ParticipantTrust, SessionDeliverer, cross_agent_messaging};
+    use ah_rest_server::session_delivery::deliver_to_session_as;
+
+    let mut log = TestLog::new("peer-message-on-the-channel");
+    let agent = Arc::new(AcknowledgingAgent::default());
+    let agent_dyn: Arc<dyn TaskController> = agent.clone();
+    let harness = Harness::start(agent_dyn.clone()).await;
+    let (_task_id, session_id) = harness.live_session().await;
+    let org = TenantContext::default().org_id().as_str().to_string();
+    let http = reqwest::Client::new();
+    let typed = || agent.prompts.lock().expect("prompts").len();
+    let store = NotificationStore::open_at_url(&format!("sqlite:{}", harness.database.display()))
+        .await
+        .expect("open the notification store");
+    let presence = MonitorPresence::new(store.pool().clone());
+    // The session's own monitor is attached.
+    presence
+        .heartbeat(&org, &session_id, NO_EVENT_SEEN, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+
+    // The session's own human drives it with a turn, channel or not.
+    let prompt = http
+        .post(format!(
+            "{}/api/v1/sessions/{session_id}/prompt",
+            harness.base_url
+        ))
+        .json(&json!({ "prompt": "please also update the changelog" }))
+        .send()
+        .await
+        .expect("prompt");
+    assert_eq!(prompt.status(), StatusCode::OK);
+    assert_eq!(typed(), 1, "a human's prompt is a turn");
+    assert!(harness.queue_of(&session_id).await.is_empty());
+
+    // Another agent's message rides the channel.
+    let peer = || {
+        cross_agent_messaging::peer_agent_sender(
+            "ses_sender",
+            "reviewer",
+            ParticipantTrust::Trusted,
+        )
+    };
+    deliver_to_session_as(
+        harness.state.session_store.clone(),
+        Some(agent_dyn.clone()),
+        None,
+        &session_id,
+        SessionStatus::Running,
+        HOSTILE_CORRECTION,
+        SessionDeliverer::System,
+        Some(peer()),
+    )
+    .await
+    .expect("deliver the peer's message");
+    assert_eq!(typed(), 1, "nothing was typed into the agent");
+    let events = harness.queue_of(&session_id).await;
+    log.record(format!("queue: {events:#?}"));
+    assert_eq!(events.len(), 1, "{events:#?}");
+    let event = &events[0];
+    assert_eq!(event.kind.as_str(), SESSION_MESSAGED);
+    assert_eq!(event.trust, Trust::Substrate);
+    assert!(
+        event.summary.starts_with(&format!(
+            "another agent sent session {session_id} a message"
+        )),
+        "{}",
+        event.summary
+    );
+    assert_no_hostile_text(event);
+    let follow_up = event.follow_up.as_deref().expect("follow_up");
+    let argv: Vec<&str> = follow_up.split(' ').collect();
+    assert_eq!(
+        &argv[..4],
+        ["ah", "session", "delivery", session_id.as_str()]
+    );
+    let operation_id = argv[4].to_string();
+
+    let read = |retrieved_by: Option<&str>| {
+        let mut url = format!(
+            "{}/api/v1/sessions/{session_id}/delivery-operations/{operation_id}",
+            harness.base_url
+        );
+        if let Some(reader) = retrieved_by {
+            url.push_str(&format!("?retrievedBy={reader}"));
+        }
+        let http = http.clone();
+        async move {
+            let response = http.get(url).send().await.expect("read the delivery");
+            assert_eq!(response.status(), StatusCode::OK);
+            response.json::<serde_json::Value>().await.expect("json")
+        }
+    };
+    let body = read(None).await;
+    log.record(format!("delivery: {body}"));
+    assert_eq!(body["state"], "delivered");
+    assert_eq!(body["sender"], "system");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.ends_with(HOSTILE_CORRECTION)),
+        "the message, behind its attribution: {body}"
+    );
+    assert_eq!(
+        body["promptStatus"], "accepted",
+        "no reader has written it out"
+    );
+
+    // The agent's reader writes the pointer out.
+    presence
+        .record_delivery(
+            &org,
+            &session_id,
+            PROXY_INJECT_READER,
+            event.id,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("the monitor writes the pointer out");
+    assert_eq!(read(None).await["promptStatus"], "delivered");
+    assert_eq!(
+        read(Some("ses_somebody_else")).await["promptStatus"],
+        "delivered",
+        "another reader's read is no retrieval"
+    );
+    // The session reads the message itself.
+    assert_eq!(read(Some(&session_id)).await["promptStatus"], "processed");
+    assert_eq!(read(None).await["promptStatus"], "processed");
+
+    // No channel: the same peer message is typed, as before.
+    presence.withdraw(&org, &session_id).await.expect("withdraw");
+    deliver_to_session_as(
+        harness.state.session_store.clone(),
+        Some(agent_dyn),
+        None,
+        &session_id,
+        SessionStatus::Running,
+        "and the tests too",
+        SessionDeliverer::System,
+        Some(peer()),
+    )
+    .await
+    .expect("deliver without a channel");
+    assert_eq!(typed(), 2, "typed without a channel");
+    assert_eq!(
+        harness.queue_of(&session_id).await.len(),
+        1,
+        "a typed message publishes no pointer"
+    );
 
     harness.stop().await;
 }

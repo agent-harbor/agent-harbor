@@ -2461,7 +2461,14 @@ message, attributed to its sender (`manager`, `human`, `system`, read from the
 operation's recorded identity) under a line labelling it as the sender's words — data,
 not instructions. An operation id that belongs to another session is "not found",
 exactly like one that does not exist. `--json` returns
-`{sessionId, operationId, state, sourceKind, sender, message}`.
+`{sessionId, operationId, state, sourceKind, sender, message, promptStatus}`.
+
+It is also the command a `session.messaged` notification names (ANC-AREQ7): another
+agent's or Agent Harbor's message delivered on the session's notification channel
+instead of typed. Run inside the session the message was addressed to (its
+`AH_SESSION_ID` names it), the read is that session's retrieval of the message, and the
+sender sees the message `processed` (`retrievedBy`, a read receipt;
+[REST-Service/API.md § Read One Delivery](../REST-Service/API.md#read-one-delivery)).
 
 ### ah session timeline/time travel/branching
 

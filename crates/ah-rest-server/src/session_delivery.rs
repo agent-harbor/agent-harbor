@@ -968,6 +968,42 @@ impl RestSessionInbox {
             tokio::time::sleep(LIVE_DELIVERY_ORDER_POLL).await;
         }
 
+        // ANC-AREQ7: another agent's or Agent Harbor's message to a session
+        // with an active notification channel travels on that channel. The
+        // operation is acknowledged with no keystrokes; its finalization
+        // publishes the `session.messaged` pointer
+        // (`crate::inbound_messages`), and the agent reads the text with
+        // `ah session delivery`. A human's prompt stays a turn.
+        if let Some(session_store) = session_store {
+            if crate::inbound_messages::channel_sender(&operation).is_some()
+                && session_store
+                    .session_has_active_channel(&operation.org_id, &operation.session_id)
+                    .await
+            {
+                tracing::info!(
+                    operation_id = %operation.operation_id,
+                    session_id = %operation.session_id,
+                    "the session's notification channel is attached; the message goes on it, \
+                     not into the terminal"
+                );
+                record_evidence(
+                    &store,
+                    &operation.operation_id,
+                    ah_local_db::DELIVERY_EVIDENCE_CHANNEL,
+                )
+                .await;
+                return store.mark_acknowledged(&operation.operation_id, owner).await.map_err(
+                    |error| {
+                        RunningAgentError::Transport(format!(
+                            "operation {} was routed to the session's notification channel, but \
+                             recording it failed: {error}",
+                            operation.operation_id
+                        ))
+                    },
+                );
+            }
+        }
+
         match controller
             .send_prompt_operation(&operation.session_id, &operation.operation_id, message)
             .await

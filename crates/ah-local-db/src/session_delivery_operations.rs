@@ -344,6 +344,14 @@ pub const DELIVERY_EVIDENCE_BOUNDARY: &str = "boundary";
 /// a recorder that predates boundary delivery; nothing confirms it reached
 /// the agent.
 pub const DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED: &str = "terminal_unverified";
+/// [`SessionDeliveryOperation::delivery_evidence`]: delivered on the
+/// session's notification channel as a `session.messaged` pointer, with no
+/// keystrokes (`specs/Agent-Notification-Channel.md` ANC-AREQ7). The row says
+/// only that the pointer was published: whether the agent's reader wrote it
+/// out is in the notification store, and the hub reads it there
+/// (`promptStatus`); the agent's retrieval of the text is
+/// [`SessionDeliveryOperation::processed_at`].
+pub const DELIVERY_EVIDENCE_CHANNEL: &str = "channel";
 
 /// How far a message got into the agent (`specs/REST-Service/API.md`,
 /// `promptStatus`, a proposed amendment).
@@ -380,7 +388,9 @@ impl SessionDeliveryOperation {
         ) || (self.state == SessionDeliveryState::Reconciled
             && self.reconciliation_outcome.as_deref() == Some("delivered"));
         let evidence_confirms = match self.delivery_evidence.as_deref() {
-            Some(DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED) => false,
+            // A channel pointer is delivered when the agent's reader wrote
+            // it out, which only the notification store knows.
+            Some(DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED | DELIVERY_EVIDENCE_CHANNEL) => false,
             // A row from before the evidence column, or a route that records
             // none, keeps what its state says.
             _ => true,
@@ -1565,6 +1575,38 @@ impl<'a> SessionDeliveryStore<'a> {
             .bind(operation_id)
             .bind(session_id)
             .bind(DELIVERY_EVIDENCE_BOUNDARY)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(affected == 1)
+    }
+
+    /// Record that `session_id`'s agent retrieved the message of
+    /// `operation_id`, delivered on its notification channel
+    /// ([`DELIVERY_EVIDENCE_CHANNEL`]), with `ah session delivery`: the
+    /// message is processed. Once, and only for an operation of that session
+    /// delivered on the channel. Returns whether it recorded.
+    pub async fn mark_retrieved(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+    ) -> SessionDeliveryStoreResult<bool> {
+        let mut tx = self.begin_operation().await?;
+        let now = db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE session_delivery_operations \
+             SET processed_at = ?, updated_at = ? \
+             WHERE operation_id = ? AND session_id = ? AND processed_at IS NULL \
+               AND delivery_evidence = ? AND state = 'delivered'",
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&now)
+            .bind(operation_id)
+            .bind(session_id)
+            .bind(DELIVERY_EVIDENCE_CHANNEL)
             .execute(tx.as_mut())
             .await?
             .rows_affected();

@@ -4291,7 +4291,7 @@ That failed in two ways. Its outcome was `accepted: false` with
 
 #### Read One Delivery
 
-- `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`
+- `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}[?retrievedBy=<session id>]`
 
 Returns one durable delivery addressed to the session, by its stable operation id:
 
@@ -4302,16 +4302,30 @@ Returns one durable delivery addressed to the session, by its stable operation i
   "state": "delivered",
   "sourceKind": "direct",
   "sender": "manager",
-  "message": "[from: Manager]\nStop the review and fix the failing migration first."
+  "message": "[from: Manager]\nStop the review and fix the failing migration first.",
+  "promptStatus": "delivered"
 }
 ```
 
 - `sender` is read from the operation's recorded identity: `manager`, `human`, `system`
   (Agent Harbor or a peer agent) or `unknown`. `message` is the sender's text, not Agent
   Harbor's, and a client presenting it to an agent labels it as such.
-- This is the read-back of the agent notification channel's `manager.corrected` pointer
+- This is the read-back of the agent notification channel's `manager.corrected` and
+  `session.messaged` pointers
   ([Agent-Notification-Channel.md § 3](../Agent-Notification-Channel.md#3-messages-addressed-to-this-agent)),
-  which names the operation id and never the correction; `ah session delivery` is the CLI.
+  which name the operation id and never the message; `ah session delivery` is the CLI.
+- `promptStatus` (**proposed amendment, 2026-12-08**) is how far the message got into
+  the agent, as on the prompt response. For a message delivered on the session's
+  notification channel (ANC-AREQ7) it is `accepted` until a reader that writes into the
+  agent (its own `ah agent notifications`, the hook, the Active Proxy note, TUI
+  injection) has passed the `session.messaged` pointer, then `delivered`, and
+  `processed` once the session read the message here.
+- `retrievedBy` (**proposed amendment, 2026-12-08**) names the session reading. When it
+  names the session the message was addressed to, the read is recorded as that session's
+  retrieval of a message its channel carried, which makes it `processed`. It is a read
+  receipt, best-effort and not an authority: the reader names itself (`ah session
+delivery` sends its `AH_SESSION_ID` when it runs inside the addressed session), and a
+  read that names any other session, or none, is recorded nowhere.
 - `404` when the session is not the caller's, or the operation does not belong to that
   session — the two are indistinguishable on purpose. `400` for a malformed operation id;
   `501` when the server has no durable inbox.

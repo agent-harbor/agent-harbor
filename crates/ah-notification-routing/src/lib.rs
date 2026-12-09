@@ -33,6 +33,7 @@ pub mod agent_event_pointer;
 pub mod agent_event_queue;
 pub mod agent_injection;
 pub mod agent_session_anti_halting;
+pub mod agent_session_channel;
 pub mod agent_session_completion;
 pub mod agent_session_duties;
 pub mod agent_session_inbound;
@@ -98,6 +99,7 @@ pub use agent_session_anti_halting::{
     register_anti_halting_producer, register_proxy_silence_producer, stall_concluded_event,
     stall_concluded_kind, stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
 };
+pub use agent_session_channel::{AGENT_DELIVERING_READERS, session_has_active_channel};
 pub use agent_session_completion::{
     COMPLETION_CRITERIA_SOURCE, COMPLETION_UNMET, completion_unmet_event, completion_unmet_kind,
     register_completion_unmet_producer,
@@ -111,12 +113,13 @@ pub use agent_session_duties::{
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,
-    InboundPublishError, MANAGER_CORRECTED, ManagerCorrection, NOTIFICATION_RESPONDED,
-    feedback_responded_event, feedback_responded_kind, feedback_show_command,
-    inbound_message_publisher, manager_corrected_event, manager_corrected_kind,
-    notification_reply_command, notification_responded_event, notification_responded_kind,
-    publish_response_to_raising_session, raising_session, register_inbound_message_producers,
-    session_delivery_command,
+    InboundPublishError, MANAGER_CORRECTED, ManagerCorrection, MessageSender,
+    NOTIFICATION_RESPONDED, SESSION_MESSAGED, SessionMessage, feedback_responded_event,
+    feedback_responded_kind, feedback_show_command, inbound_message_publisher,
+    manager_corrected_event, manager_corrected_kind, notification_reply_command,
+    notification_responded_event, notification_responded_kind, publish_response_to_raising_session,
+    raising_session, register_inbound_message_producers, session_delivery_command,
+    session_messaged_event, session_messaged_kind,
 };
 pub use agent_session_presence::{
     MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER,
