@@ -1330,7 +1330,7 @@ pub enum TimelineEvent {
     /// Cross-Agent and Human Messaging (M3): an agent sends a message to a
     /// recipient (the outbound `ah agent command message` path). When `as` names
     /// a peer/resource agent and `to` is the session under test, this simulates
-    /// an inbound cross-agent message delivered `[from: <sender> (agent)]`.
+    /// an inbound cross-agent message delivered the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`).
     AgentMessageSend {
         #[serde(rename = "agentMessageSend")]
         agent_message_send: AgentMessageSendData,
