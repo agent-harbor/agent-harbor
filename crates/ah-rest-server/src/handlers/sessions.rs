@@ -12060,6 +12060,11 @@ pub async fn prompt_session(
                 let Some((upstream, entry)) = fleet_session_of(&state, &session_id) else {
                     return Err(ServerError::SessionNotFound(missing));
                 };
+                let payload =
+                    match relayed_from_session(&state, sender.as_ref(), &session_id, payload) {
+                        Ok(payload) => payload,
+                        Err(refused) => return Ok(*refused),
+                    };
                 let answer =
                     upstream.prompt_session(&entry.server, &entry.session_id, &payload).await?;
                 return Ok(Json(answer).into_response());
@@ -12069,6 +12074,10 @@ pub async fn prompt_session(
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
+        let payload = match relayed_from_session(&state, sender.as_ref(), &session_id, payload) {
+            Ok(payload) => payload,
+            Err(refused) => return Ok(*refused),
+        };
         return Ok(relay_direct_session_prompt(
             &state,
             &tenant_ctx,
@@ -12079,14 +12088,8 @@ pub async fn prompt_session(
         .await);
     }
     if let Some(sender) = &sender {
-        if let Err(wait) = crate::session_sender::admit(
-            &sender.session_id,
-            &session_id,
-            state.config.rate_limit.session_messages_per_minute,
-            state.config.rate_limit.session_messages_per_target_per_minute,
-            std::time::Instant::now(),
-        ) {
-            return Ok(session_message_bound_reached(wait));
+        if let Err(refused) = admit_session_message(&state, sender, &session_id) {
+            return Ok(*refused);
         }
     }
     let participant = sender.as_ref().map(|sender| sender.participant()).or(participant);
@@ -12136,6 +12139,48 @@ async fn session_sender_of(
             )
         })?;
     Ok(crate::session_sender::SenderIdentity::of(&sender.session))
+}
+
+/// Take a message from `sender` to `target` within both bounds, or the `429`
+/// that refuses it. A taken message counts whether or not its delivery then
+/// succeeds, and a retry counts again (`specs/REST-Service/API.md`).
+fn admit_session_message(
+    state: &AppState,
+    sender: &crate::session_sender::SenderIdentity,
+    target: &str,
+) -> Result<(), Box<Response>> {
+    crate::session_sender::admit(
+        &sender.session_id,
+        target,
+        state.config.rate_limit.session_messages_per_minute,
+        state.config.rate_limit.session_messages_per_target_per_minute,
+        std::time::Instant::now(),
+    )
+    .map_err(|wait| Box::new(session_message_bound_reached(wait)))
+}
+
+/// `payload` as relayed to the server that holds `target` (a fleet session
+/// or a direct session's origin device). That server cannot authenticate
+/// `sender`, whose token is this daemon's, so a session's message is bounded
+/// here and opens with the client claim tag naming it from this daemon's
+/// record (ANC-AREQ7): otherwise it would arrive as an untagged operator
+/// turn. A person's prompt passes unchanged.
+fn relayed_from_session(
+    state: &AppState,
+    sender: Option<&crate::session_sender::SenderIdentity>,
+    target: &str,
+    mut payload: SessionPromptRequest,
+) -> Result<SessionPromptRequest, Box<Response>> {
+    let Some(sender) = sender else {
+        return Ok(payload);
+    };
+    admit_session_message(state, sender, target)?;
+    payload.prompt = format!(
+        "{}\n{}",
+        ah_rest_api_contract::agent_message_claim_tag(&sender.name, sender.host.as_deref()),
+        payload.prompt
+    );
+    Ok(payload)
 }
 
 /// `429` for a session message past its sender's or its target's bound, with

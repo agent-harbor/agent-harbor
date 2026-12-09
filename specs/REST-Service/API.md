@@ -4327,7 +4327,14 @@ Behavior:
     session and `rate_limit.session_messages_per_target_per_minute` (default 60) per target are
     taken (the server's settings). Beyond either the
     answer is `429` with `Retry-After`, and nothing is recorded: no operation exists, and a send
-    after the wait is a new one.
+    after the wait is a new one. "Nothing is recorded" covers the refused message only: each
+    authenticated message within the bounds takes a slot, including one whose delivery then fails
+    and a retry with the same `operationId`, so the bounds err toward the target;
+  - a message for a session this server relays (a fleet session, or a direct session through its
+    origin) leaves this server, and the server that delivers it cannot authenticate the sender. So
+    it is taken against the bounds here, and its text opens with the client claim tag naming the
+    sender from this server's record (`[agent message from <session name> (<host>), as the sending
+client says; not typed by the operator]`), never as an untagged operator turn.
   - A prompt presenting a credential that may not assert a sender kind is taken as the person it
     names, whatever its body or headers say, `x-ah-device-id` included. (A credential that may
     assert one, such as a channel bridge or the Manager's, keeps asserting it.) Its text may open
