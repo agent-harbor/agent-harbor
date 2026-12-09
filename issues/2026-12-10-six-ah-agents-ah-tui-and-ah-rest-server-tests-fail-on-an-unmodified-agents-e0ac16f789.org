@@ -1,0 +1,53 @@
+#+TITLE: Six =ah-agents=, =ah-tui= and =ah-rest-server= tests fail on an unmodified =origin/agents= e0ac16f789
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ e0ac16f789 (origin/agents), Linux x86_64 (NixOS, nixos-ci-bare-002); the same tests fail on wip/clk2 d57b9e900f (a merge of e0ac16f789)
+  :area: crates/ah-agents/src/muse.rs, crates/ah-tui/tests/{dashboard_view_render,status_row_popup}.rs, crates/ah-rest-server/tests/{gw_builder,account_limits_view,session_liveness_state}.rs
+  :END:
+
+* Observed
+
+  The Clickable Identifiers CLK2 gate run found these failing on the merged CLK2 tree and ran each
+  test binary alone on a clean worktree of =origin/agents= e0ac16f789, in the dev shell, through
+  =scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh -- scripts/rust-test-binary-env.sh
+  cargo nextest run -p <package> --lib|--test <binary>=, 2026-12-09:
+
+  #+begin_example
+  TIMEOUT [60.032s] ah-agents muse::tests::test_muse_snapshot_hook_fires_after_tool_use
+  FAIL    ah-tui::dashboard_view_render renders_footer_bar_settings_modal
+  FAIL    ah-tui::dashboard_view_render renders_settings_dialog_general_tab
+  FAIL    ah-tui::status_row_popup the_shared_popup_behaves_the_same_for_every_popup_in_every_view
+  FAIL    ah-rest-server::gw_builder e2e_gw_builder_validation_and_roundtrip
+  FAIL    ah-rest-server::account_limits_view a_warm_read_issues_no_statement
+  SIGABRT ah-rest-server::session_liveness_state test_session_state_persisted_and_exposed
+  #+end_example
+
+  - =muse= =test_muse_snapshot_hook_fires_after_tool_use=: runs past nextest's 60 s limit.
+  - =dashboard_view_render=: the insta snapshots =footer_bar_settings_modal= and
+    =settings_dialog_general_tab__default__80x24= no longer match the rendered screens.
+  - =status_row_popup=: "LiveNative: the contributed widget never showed" at the test's 45 s
+    deadline (=status_row_popup.rs:684=). On the CLK2 tree the same test runs past nextest's 60 s
+    limit instead; run with =cargo test= and no limit it passed there after 209 s, so the widget
+    does show, late.
+  - =gw_builder=: "the typescript builder program failed".
+  - =account_limits_view= =a_warm_read_issues_no_statement=: "the statement log is on"
+    (=account_limits_view.rs:116=).
+  - =session_liveness_state=: "fatal runtime error: stack overflow, aborting".
+
+  Also seen once on the CLK2 tree and not reproduced: the =ah-rest-server= lib test
+  =handlers::sessions::tests::test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=
+  failed in the full lib run (the =asked-then-interrupted= case was not awaiting), then passed 5 of
+  5 under =--stress-count 5= on both trees.
+
+* Expected
+
+  Each passes, as its own test states.
+
+* Notes
+
+  None of these touches code the CLK2 campaign changed. The other failures of that run are already
+  recorded under =issues/= (for example the model-default, verbosity-label, stack-overflow and
+  command-trace-shim issues); this file holds the ones no issue named.

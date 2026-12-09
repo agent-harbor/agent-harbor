@@ -169,28 +169,72 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
   nothing was regenerated.
 - [x] Keep the wire format and the replay property: spans live in the AHR as =RecAgentEvent=
   records and replay reproduces them.
-- [ ] Every previously passing file-path test still passes unchanged (the file kind's behavior
+- [x] Every previously passing file-path test still passes unchanged (the file kind's behavior
   is CLK-AREQ1 and does not change).
+  Evidence: the Agent Activity tool card shows the first line of the tool's output again, and the
+  first line of the command's own output when a Codex result header (=Chunk ID:= … =Output:=)
+  precedes it (=tool_output_first_line= in =crates/ah-tui/src/view_model/task_execution.rs=, the
+  header read by =ah_agents::codex_session::tool_output::split_exec_result=), so the unchanged
+  =tool_result_overwrites_log_message_when_no_log_received= and
+  =test_shell_execution_forwarded_as_tool_result_with_metrics= pass, and every =ah-tui= test
+  binary that fails on the merged tree fails the same way on a clean =origin/agents= e0ac16f789.
 
 *** Verification
 - test_name: test_registry_lookup_zero_one_many
   description: Known token returns its targets; unknown returns none; a token with two candidates returns both in ranked order; updates and removals from a source are visible to the next lookup.
-  status: passing 2026-11-30
+  status: passing 2026-12-09
   file: crates/ah-identifiers/tests/registry.rs
   negative_control: A token of identifier shape that is not registered is never returned as a target.
 - test_name: test_annotation_stage_marks_grid_rows_and_event_text_identically
   description: The same text delivered once as PTY output and once as a thought event yields the same kind, target and relative span.
-  status: passing 2026-12-02
+  status: passing 2026-12-09
   file: crates/ah-recorder/tests/annotation_stage.rs
 - test_name: test_no_identifier_detection_outside_the_annotation_stage
   description: A source scan (the review check of CLK-AREQ9) finds no second path or identifier recognizer in ah-serve, ah-tui or webui.
-  status: passing 2026-12-02
+  status: passing 2026-12-09
   file: crates/ah-recorder/tests/single_recognition_point.rs
   falsifying_mutation: Reintroducing a per-seam resolver in handle_recorder_connection makes it fail.
 - test_name: e2e_file_path_click_still_opens_on_every_surface
   description: The existing real-agent scenario in which a printed path is clicked, run on the native-TUI view, the Agent Activity view, the WebUI timeline and the WebUI terminal, passes on the new mechanism.
-  status: passing 2026-12-02
+  status: passing 2026-12-09
   file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
+
+
+Verification runs, 2026-12-09, on clk2 d57b9e900f (clk2 merged with =origin/agents= e0ac16f789),
+on nixos-ci-bare-002. Each step ran alone in the dev shell under =heavy-slot= through
+=scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh -- scripts/rust-test-binary-env.sh
+cargo nextest run -j 4 …=; a failure counts as pre-existing only where the same test binary run
+on a clean worktree of e0ac16f789 failed the same tests.
+- Whole-workspace clippy (the pre-push =clippy-workspace= hook, push of d57b9e900f): passed.
+- =ah-identifiers=: 29 passed. =ah-rest-api-contract=: 534 passed, 5 skipped. =ah-core=: 1006
+  passed, 3 skipped. =ah-acp-bridge=: 116 passed. =ah-config-types=: 470 passed.
+- =ah-recorder=: 559 run, 556 passed, 3 failed: =enforcement_self_test= (2) and
+  =claude_code_settings_sources= (1), the same three on e0ac16f789 ("3 tests run: 0 passed, 3
+  failed, 2 skipped" on both trees).
+- =ah-agents=: 2351 run, 2347 passed, 3 failed, 1 timed out; the four
+  (=spawn_injects_shim_and_redirect_env=, =test_muse_snapshot_hook_fires_after_tool_use=, two
+  =claude_local_credential_precedence=) fail the same way on e0ac16f789.
+- =ah-tui=, one step per target (131: the lib, 127 test binaries, 3 binaries without tests; none
+  not run): 113 pass. =dashboard_integration_tests= and =snapshot_indicator_integration= first
+  failed for want of the =mock-tui-dashboard= and =llm-api-proxy= binaries; with them built the
+  first passes (16) and the second fails as below. 13 fail, each with the same failures on
+  e0ac16f789: =agent_activity= (74
+  snapshots), =scenario_tests= (the 19 goldens), =snapshot_indicator_integration= (12 real-agent
+  captures), =native_question_answer_followups= (4), =arena_opponent_defaults_tests= (2),
+  =dashboard_view_render= (2), =model_viewmodel_tests= (2), =status_row_layout= (2 timeouts),
+  =dashboard_defaults_tests=, =event_loop_harness_tests=, =prd_input_tests=,
+  =status_row_template= (1 each) and =status_row_popup= (fails on e0ac16f789, times out at 60 s
+  here; run without that limit it passes here after 209 s).
+- =ah-rest-server=: lib 2694 run, 8 failed (7 the same on e0ac16f789; the eighth,
+  =test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=, passed 5 of 5 under
+  =--stress-count 5= on both trees); integration binaries a–m 1421 run, 15 failed or timed out,
+  n–z 1085 run, 13 failed; every failing binary fails the same tests on e0ac16f789.
+- WebUI: =just webui-type-check= and =just webui-lint= passed; vitest
+  =event-text-file-links.test.tsx= and =click-to-open-file.test.tsx= 8 passed,
+  =terminal-links.test.ts= 9 passed.
+- Click matrix (=clickable_identifiers_matrix=, all four surfaces): 1 passed.
+The pre-existing failures are recorded in =issues/= (the six no earlier issue named in
+=issues/2026-12-10-six-ah-agents-ah-tui-and-ah-rest-server-tests-fail-on-an-unmodified-agents-e0ac16f789.org=).
 
 *** Key Source Files
 - crates/ah-identifiers/ - new crate: registry and kind registration
