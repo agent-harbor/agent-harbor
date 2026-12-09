@@ -1437,6 +1437,28 @@ pub fn register_listener(role: ListenerRole, fd: BorrowedFd<'_>) -> io::Result<(
     Ok(())
 }
 
+/// Close this daemon's duplicates of its listening sockets
+/// ([`register_listener`]): it stops without an in-place exec, so nothing
+/// will pass them on.
+///
+/// The duplicates keep each socket listening after its server closed its own
+/// descriptor, up to the process's exit. A daemon that drains for a
+/// hand-over releases its PID file and instance lock before its runtime's
+/// teardown ends, and its successor binds the REST port at once: the
+/// duplicate made that bind fail with `EADDRINUSE`, and every hand-over of
+/// the 0.6.24 and 0.6.25 rollouts ended with the successor exiting 1 (issue
+/// `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`).
+/// So the shutdown releases them when its servers stop, before the PID file.
+pub fn release_listeners() {
+    let released = {
+        let mut st = state();
+        st.serving.clear();
+        std::mem::take(&mut st.registered)
+    };
+    // Closed outside the lock.
+    drop(released);
+}
+
 /// Stop accepting on every registered socket without closing it and without
 /// touching the connections already accepted: the descriptor each accept
 /// loop serves is replaced (`dup2(2)`) by an unconnected, unbound socket, on
@@ -3202,6 +3224,32 @@ mod tests {
         st.serving.clear();
         st.adopted.clear();
         guard
+    }
+
+    /// A daemon that stops without an in-place exec frees its REST port when
+    /// it stops serving it, not when the process exits: a hand-over's
+    /// successor binds that port as soon as the PID file and the instance
+    /// lock are released, and the duplicate kept for an exec held it
+    /// listening until the end of the runtime's teardown (issue
+    /// `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`).
+    #[test]
+    fn releasing_the_listeners_frees_a_port_whose_server_stopped() {
+        let _state = listener_state_for_test();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        register_listener(ListenerRole::Rest, listener.as_fd()).expect("register");
+        // The server stops: its own listener is closed.
+        drop(listener);
+        let held = std::net::TcpListener::bind(addr);
+        assert_eq!(
+            held.as_ref().err().map(io::Error::kind),
+            Some(io::ErrorKind::AddrInUse),
+            "the duplicate kept for an exec still listens: {held:?}"
+        );
+        release_listeners();
+        std::net::TcpListener::bind(addr)
+            .expect("the port is free once the duplicates are released");
+        assert!(state().registered.is_empty() && state().serving.is_empty());
     }
 
     /// The two task-manager sockets of an `AH_HOME` daemon

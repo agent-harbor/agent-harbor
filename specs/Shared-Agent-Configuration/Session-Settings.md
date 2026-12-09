@@ -47,8 +47,8 @@ no shared form, because their values are model names of one agent.
 **Model tiers.** A command's or a subagent's `model` that names a tier
 (`fast`, `balanced`, `strongest`) resolves through one resolver for both:
 
-1. `agent-config.model-tiers.<tier>.<agent>` (any `--agent` spelling of the
-   agent), when a configured layer sets it. It overrides the world data, and
+1. `agent-config.model-tiers.<tier>.<agent>` (the agent's
+   [configuration name](Agent-Specific.md#agent-names) or an alias of it), when a configured layer sets it. It overrides the world data, and
    the launch report says so.
 2. Otherwise the tier's models in the provider model catalog of ah-lib's
    world data
@@ -90,7 +90,7 @@ Qwen `fastModel` (documentation); `partial` Grok `[models] session_summary`
 Crush's `models.small` have no launcher. A per-agent value for another agent
 is `ignored` ("for <agent> only").
 
-`<agent>` is an `--agent` spelling. Native forms, measured 2026-12-04
+`<agent>` is a [configuration name](Agent-Specific.md#agent-names). Native forms, measured 2026-12-04
 ([Session-Settings-Measurements.md](../../docs/research/Agent-Configuration-Survey-2026-12/Session-Settings-Measurements.md#reasoning-effort));
 each level maps to the same name unless noted:
 
