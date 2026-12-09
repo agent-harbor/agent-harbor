@@ -1978,4 +1978,48 @@ mod postgres_hub_endpoint_tests {
             .collect();
         assert_eq!(files, vec![std::ffi::OsString::from("queue-location")]);
     }
+
+    /// A recorder's TUI injection on the hub (the claimer the recorder builds,
+    /// its database route plus the daemon forwarder) peeks and claims the
+    /// session's events through the daemon, and never opens or creates
+    /// `daemon.sqlite`, which holds no queue there.
+    #[tokio::test]
+    async fn a_tui_injection_on_a_postgres_hub_claims_through_the_daemon() {
+        use ah_notification_routing::{
+            InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute,
+        };
+        let (writer, _queue, _dir, daemon_db) = hub().await;
+        let claimer = InjectionClaimer::new(
+            InjectionReader {
+                reader: ah_domain_types::tui_inject::TUI_INJECT_READER,
+                floors: &ah_domain_types::notification_readers::TUI_INJECT_FLOORS,
+                batch: 10,
+            },
+            InjectionRoute::Database {
+                database: daemon_db.clone(),
+                org_id: ORG.to_string(),
+                session_id: SESSION.to_string(),
+            },
+        )
+        .with_forwarder(Arc::new(InProcess::of(writer, &daemon_db)));
+        let batch = claimer
+            .peek()
+            .await
+            .expect("the peek is answered")
+            .expect("the session's three events wait");
+        assert_eq!(
+            batch.notices.iter().map(|notice| notice.summary.as_str()).collect::<Vec<_>>(),
+            ["e0", "e1", "e2"]
+        );
+        assert_eq!(claimer.claim(&batch).await, InjectionClaim::Claimed);
+        assert_eq!(
+            claimer.peek().await.expect("the second peek is answered"),
+            None,
+            "the claim moved the reader past the batch, in the hub's queue"
+        );
+        assert!(
+            !daemon_db.exists(),
+            "the injection created daemon.sqlite on a PostgreSQL hub"
+        );
+    }
 }

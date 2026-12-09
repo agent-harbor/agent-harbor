@@ -77,6 +77,11 @@ pub enum SessionQueueError {
     /// The session record could not be read.
     #[error("could not resolve the session record: {0}")]
     Resolve(#[from] crate::agent_session_records::SessionRecordError),
+    /// On a hub whose queue is in PostgreSQL, the daemon did not resolve the
+    /// session (none answering, a refusal, a failure); the file holds no
+    /// queue there and is not read.
+    #[error("the daemon could not resolve the session: {0}")]
+    Daemon(#[from] crate::agent_event_queue::QueueError),
 }
 
 /// Open the store at `database` and resolve `session_id` within `org_id`: the
@@ -298,6 +303,28 @@ impl InjectionClaimer {
         let mut cache = self.cache.lock().await;
         if let Some(found) = cache.found.as_ref() {
             return Ok(Some(found.clone()));
+        }
+        // A hub whose queue is in PostgreSQL (by the queue-location marker,
+        // failing closed when it cannot be read): the daemon resolves the
+        // session and performs every phase; the file holds no queue there and
+        // is never opened (`specs/Agent-Notification-Channel.md` § "The
+        // queue-location marker").
+        if !crate::queue_location::holds_the_queue(database) {
+            let Some(forwarder) = self.forwarder.clone() else {
+                return Err(crate::agent_event_queue::no_direct_route().into());
+            };
+            let Some(target) = crate::queue_forward::resolve_through_daemon(
+                forwarder.as_ref(),
+                org_id,
+                session_id,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let queue = AgentEventQueue::forward_only(forwarder);
+            cache.found = Some((queue.clone(), target.clone()));
+            return Ok(Some((queue, target)));
         }
         let pool = match cache.pool.as_ref() {
             Some(pool) => pool.clone(),

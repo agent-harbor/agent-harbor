@@ -669,6 +669,13 @@ impl MonitorBootstrap {
     /// (logged once).
     async fn presence_reader(&self) -> Option<&MonitorPresence> {
         let database = self.spec.database.as_deref()?;
+        // A hub whose queue is in PostgreSQL: the file holds no presence
+        // there, and is not opened. The daemon serves no presence read yet,
+        // so the bootstrap takes its "not attached" answer, as for a database
+        // it cannot read.
+        if !ah_notification_routing::queue_location::holds_the_queue(database) {
+            return None;
+        }
         self.presence
             .get_or_init(|| async {
                 match crate::daemon_access::read_pool(database).await {

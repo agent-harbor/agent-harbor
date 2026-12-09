@@ -177,7 +177,7 @@ pub use queue_forward::{
     DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
     QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, READ_MAX_BYTES, READ_MAX_EVENTS,
     READ_MAX_WAIT, READ_MAX_WAITS_PER_PEER, ReadAnswer, ReadLifecycle, RefusalKind,
-    execute_queue_read, execute_queue_write, forward_peek, forward_read,
+    execute_queue_read, execute_queue_write, forward_peek, forward_read, resolve_through_daemon,
 };
 pub use queue_pool::QueuePool;
 pub use reach::{

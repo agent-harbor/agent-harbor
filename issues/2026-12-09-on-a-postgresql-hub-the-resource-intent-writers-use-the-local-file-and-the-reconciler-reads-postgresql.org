@@ -1,0 +1,59 @@
+#+TITLE: On a PostgreSQL hub the resource-intent writers use the local file and the reconciler reads PostgreSQL
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor @ 8ad48898b090d
+  :area: crates/ah-cli/src/daemon/runtime.rs (spawn_local_resource_reconciler), crates/ah-snapshot-service/src/lib.rs, crates/ah-rest-server/src/resume_machinery.rs, crates/ah-fs-snapshots/src/reestablish.rs
+  :found_by: hub-ha-state (FHA-M4, the daemon.sqlite audit of 2026-12-09)
+  :owner: round to be set by the operator (via hub-ha); reviewed by Task-Resource-Management's owner
+  :END:
+
+* Observed
+
+  The resource-intent ledger (=resource_intents=, with =resource_branches=,
+  =fs_snapshots=, =session_workspace_cleanups= and
+  =unknown_resource_quarantine=) records ZFS datasets, AgentHarborFS branches
+  and workspaces on the host's own disks. On a hub whose state is in
+  PostgreSQL (=AH_HUB_POSTGRES_URL= set), its writers and its reader use
+  different databases:
+
+  - Writers, on the host's =daemon.sqlite= (=Database::open_daemon_default=):
+    - =ah-snapshot-service= =lib.rs= (retained ZFS snapshot allocation and
+      deletion, about lines 283 and 335);
+    - the REST server's =resume_machinery.rs= (the ZFS resume intent ledger,
+      about line 974).
+  - Reader: the daemon's local resource reconciler
+    (=runtime.rs:1016=, =spawn_local_resource_reconciler=) opens
+    =HubDatabase::from_process_env=, which on such a hub is PostgreSQL, and
+    hands that pool to =ah_fs_snapshots::reestablish::spawn_local_reconciler=,
+    whose =ResourceIntentStore= reads it. Its cleanup-candidate publish gets
+    the same URL.
+
+* Consequences
+
+  - The reconciler never sees the intents written on the host. Startup
+    re-establishment and the periodic reaper skip them, so leaked retained
+    snapshots and abandoned workspaces are not reaped.
+  - With two hub replicas sharing the database, each replica's reconciler
+    would act on rows the other replica wrote, which name datasets on the
+    other host.
+
+* Expected
+
+  The ledger is per-host state: its rows name local datasets and mean
+  nothing on another machine (the operator's rule of 2026-12-09: on a
+  PostgreSQL hub a local SQLite file holds only what is truly local and
+  bound to the machine). The writers and the reconciler use the host's
+  =daemon.sqlite=. The cleanup-candidate inbox publish goes to wherever the
+  notification store is on that hub.
+
+* Fix options
+
+  - The reconciler opens the host's =daemon.sqlite= for the ledger in every
+    mode, and is given the notification store's location separately for the
+    cleanup publish.
+  - A test: on a PostgreSQL hub, an intent written by the snapshot service is
+    seen by the reconciler's startup pass, and no ledger row is written to
+    or read from PostgreSQL.

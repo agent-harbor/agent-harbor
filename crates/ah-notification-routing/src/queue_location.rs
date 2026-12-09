@@ -83,6 +83,25 @@ pub fn marker_path(database: &Path) -> PathBuf {
     database.with_file_name(QUEUE_LOCATION_FILE)
 }
 
+/// Whether `database` itself holds its daemon's queue, so a reader may open
+/// it: only when [`read`] finds cleanly no marker. A marker that says
+/// PostgreSQL, and one that cannot be read (said at warn), mean the daemon's
+/// route, never the file (fail closed).
+pub fn holds_the_queue(database: &Path) -> bool {
+    match read(database) {
+        Ok(QueueLocation::DaemonFile) => true,
+        Ok(QueueLocation::Postgres { .. }) => false,
+        Err(unreadable) => {
+            tracing::warn!(
+                component = "ah-notification-routing",
+                operation = "queue_location",
+                "{unreadable}"
+            );
+            false
+        }
+    }
+}
+
 /// Where the queue of the daemon whose database is `database` is, by its
 /// marker (module docs, "What a reader concludes").
 ///

@@ -139,6 +139,9 @@ pub struct NoteInjector {
     /// the model's turn ([`LedgerNotes::fold`]) and what a continued
     /// Responses request carries ([`Self::carry_into`]).
     notes: LedgerNotes,
+    /// The daemon that owns the spec's database: it performs the queue's
+    /// writes, and on a hub whose queue is in PostgreSQL its reads too.
+    daemon: Arc<dyn ah_notification_routing::QueueWriteForwarder>,
 }
 
 /// The `route` a note record names: how its events were claimed.
@@ -434,13 +437,27 @@ impl NoteInjector {
         let ledger = SynthesizedTurnLedger::open(&ledger_path)?;
         Ok(Self {
             org_id: spec.org_id.clone(),
-            spec,
             ledger,
             queue: tokio::sync::Mutex::new(None),
             claim: tokio::sync::Mutex::new(()),
             recorded_folds: Mutex::new(HashSet::new()),
             notes: LedgerNotes::read_only(ledger_path),
+            daemon: Arc::new(
+                ah_server::queue_forwarder::DaemonQueueForwarder::for_database(&spec.database),
+            ),
+            spec,
         })
+    }
+
+    /// The same injector, reaching `daemon` instead of the one its
+    /// environment names: a test's stand-in.
+    #[cfg(test)]
+    fn with_daemon(
+        mut self,
+        daemon: Arc<dyn ah_notification_routing::QueueWriteForwarder>,
+    ) -> Self {
+        self.daemon = daemon;
+        self
     }
 
     /// The notes the session's ledger records.
@@ -508,6 +525,37 @@ impl NoteInjector {
 
     async fn open_session_queue(&self) -> Result<Option<SessionQueue>> {
         let database = &self.spec.database;
+        // A hub whose queue is in PostgreSQL (by the queue-location marker,
+        // failing closed when it cannot be read): the daemon resolves the
+        // session, serves the peek and performs the claim and the cursor
+        // moves. The file holds no queue there; the proxy neither reads it
+        // nor falls back to writing it, which would create it
+        // (`specs/Agent-Notification-Channel.md` § "The queue-location
+        // marker").
+        if !ah_notification_routing::queue_location::holds_the_queue(database) {
+            let daemon = Arc::clone(&self.daemon);
+            let Some(target) = ah_notification_routing::resolve_through_daemon(
+                daemon.as_ref(),
+                &self.org_id,
+                &self.spec.session_id,
+            )
+            .await
+            .context("resolve the session through the daemon (the hub's queue is in PostgreSQL)")?
+            else {
+                tracing::debug!(
+                    component = "llm-api-proxy",
+                    operation = OPERATION,
+                    session_id = %self.spec.session_id,
+                    "no session of that id in this organization; no note this time"
+                );
+                return Ok(None);
+            };
+            return Ok(Some(SessionQueue {
+                queue: AgentEventQueue::forward_only(daemon),
+                org_id: target.org_id,
+                session_id: target.session_id,
+            }));
+        }
         if !database.exists() {
             tracing::debug!(
                 component = "llm-api-proxy",
@@ -552,9 +600,7 @@ impl NoteInjector {
             // § "The daemon is the single writer").
             queue: AgentEventQueue::new(read_pool, AdmissionAllowlist::new()).with_forwarder(
                 std::sync::Arc::new(crate::daemon_access::ProxyQueueForwarder::new(
-                    std::sync::Arc::new(
-                        ah_server::queue_forwarder::DaemonQueueForwarder::for_database(database),
-                    ),
+                    Arc::clone(&self.daemon),
                     database,
                 )),
             ),
@@ -1287,5 +1333,134 @@ mod wiring_tests {
             .expect("the queue opens")
             .expect("the session is recorded");
         assert!(found.queue.has_forwarder());
+    }
+
+    /// A daemon that is never reached.
+    #[derive(Debug)]
+    struct NoDaemon;
+
+    #[async_trait::async_trait]
+    impl ah_notification_routing::QueueWriteForwarder for NoDaemon {
+        async fn forward(
+            &self,
+            _write: ah_notification_routing::QueueWrite,
+        ) -> Result<
+            ah_notification_routing::QueueWriteReply,
+            ah_notification_routing::ForwardUnavailable,
+        > {
+            Err(ah_notification_routing::ForwardUnavailable(
+                "no daemon in this test".to_string(),
+            ))
+        }
+    }
+
+    /// On a hub whose queue is in PostgreSQL (the queue-location marker), a
+    /// `daemon.sqlite` on the host, here holding the session and a queued
+    /// event, is neither read nor written by the proxy: it asks the daemon,
+    /// and with none answering it has no queue, never the file's, and no
+    /// fallback write puts its cursor (or anything else) in the file.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    async fn on_a_postgres_hub_the_proxy_neither_reads_nor_writes_the_file() {
+        let root = tempfile::tempdir().expect("scratch directory");
+        let database = root.path().join("daemon.sqlite");
+        let url = format!("sqlite:{}", database.display());
+        drop(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("migrate the local database"),
+        );
+        let store = NotificationStore::open_at_url(&url).await.expect("migrate notifications");
+        sqlx::query("INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, ?, ?, ?)")
+            .bind("ses-hub")
+            .bind("running")
+            .bind("2026-12-09T00:00:00Z")
+            .bind("org-hub")
+            .execute(store.pool())
+            .await
+            .expect("record the session");
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            ah_notification_routing::session_finished_kind(),
+            ah_notification_routing::AdmissionClass::SpawnedSessionProgress,
+        );
+        AgentEventQueue::new(store.pool().clone(), allowlist)
+            .append(
+                "org-hub",
+                "ses-hub",
+                ah_notification_routing::NewEvent::substrate(
+                    ah_notification_routing::session_finished_kind(),
+                    ah_notification_routing::EventSeverity::Info,
+                    "executor:test",
+                    "a stale event in the host's file".to_string(),
+                ),
+            )
+            .await
+            .expect("queue an event in the file");
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("the hub's marker");
+        let injector = NoteInjector::new(ProxyNoteSpec {
+            agent: "goose".into(),
+            agent_version: None,
+            session_id: "ses-hub".into(),
+            org_id: "org-hub".into(),
+            database: database.clone(),
+            ledger: Some(root.path().join("synthesized-turns.jsonl")),
+            endpoint: None,
+        })
+        .expect("injector")
+        .with_daemon(Arc::new(NoDaemon));
+
+        let opened = injector.open_session_queue().await;
+        if let Ok(Some(found)) = &opened {
+            // What the proxy would do next with a queue it got from the file:
+            // peek and claim, the claim falling back to the file.
+            let peek = found
+                .queue
+                .peek_for_reader_above(
+                    &found.org_id,
+                    &found.session_id,
+                    PROXY_INJECT_READER,
+                    &PROXY_INJECT_FLOORS,
+                    MAX_EVENTS_PER_NOTE,
+                )
+                .await
+                .expect("peek");
+            if let Some(last) = peek.events.last() {
+                let _ = found
+                    .queue
+                    .claim_unless_delivered_elsewhere(
+                        &found.org_id,
+                        &found.session_id,
+                        PROXY_INJECT_READER,
+                        BatchClaim {
+                            expected: peek.cursor,
+                            start: peek.start,
+                            to: last.id,
+                        },
+                        &[],
+                        chrono::Utc::now(),
+                    )
+                    .await;
+            }
+        }
+        let cursors: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_session_reader_cursors WHERE reader = ?",
+        )
+        .bind(PROXY_INJECT_READER)
+        .fetch_one(store.pool())
+        .await
+        .expect("count the proxy's cursors in the file");
+        assert_eq!(
+            cursors, 0,
+            "the proxy wrote its cursor into the hub host's file"
+        );
+        assert!(
+            opened.is_err(),
+            "the proxy took its queue from the hub host's file: {:?}",
+            opened.as_ref().map(|found| found.is_some())
+        );
     }
 }

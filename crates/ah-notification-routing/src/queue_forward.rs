@@ -757,6 +757,47 @@ pub async fn forward_read(
     }
 }
 
+/// Resolve `session_id` within `org_id` through the daemon, for a reader on a
+/// hub whose queue is in PostgreSQL that keeps no connection to it: a
+/// [`QueueWrite::Read`] past every event, whose answer is the session's
+/// lifecycle and no page. `Ok(None)` is no such session in the organization.
+///
+/// # Errors
+///
+/// The daemon did not take the read ([`RefusalKind::Unavailable`]: the
+/// reader has no other route, and never falls back to the file), refused or
+/// failed it, or answered with the wrong shape.
+pub async fn resolve_through_daemon(
+    forwarder: &dyn QueueWriteForwarder,
+    org_id: &str,
+    session_id: &str,
+) -> Result<Option<crate::agent_session_records::ResolvedAgentSession>, QueueError> {
+    use crate::agent_session_records::{ResolvedAgentSession, SessionLifecycle};
+    let Some(answer) = forward_read(
+        forwarder,
+        org_id,
+        session_id,
+        EventId::MAX,
+        None,
+        std::time::Duration::ZERO,
+    )
+    .await?
+    else {
+        return Err(crate::agent_event_queue::no_direct_route());
+    };
+    let lifecycle = match answer.lifecycle {
+        ReadLifecycle::NoSuchSession => return Ok(None),
+        ReadLifecycle::Live => SessionLifecycle::Live,
+        ReadLifecycle::Ended => SessionLifecycle::Ended,
+    };
+    Ok(Some(ResolvedAgentSession {
+        session_id: session_id.to_string(),
+        org_id: org_id.to_string(),
+        status: String::new(),
+        lifecycle,
+    }))
+}
+
 /// The session's lifecycle, from its record in the queue's database.
 async fn session_lifecycle(
     queue: &AgentEventQueue,

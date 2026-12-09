@@ -87,6 +87,13 @@
 //! session's capability token; `ah_notification_routing::session_reader`),
 //! and with neither route it delivers nothing.
 //!
+//! On a hub whose queue is in PostgreSQL, the daemon database holds no queue,
+//! so outside a sandbox too the fallback is the daemon's session-queue route,
+//! never the file. The hook knows from the daemon's queue-location marker
+//! (`ah_notification_routing::queue_location`): only a clean "no marker"
+//! means the file, and a marker it cannot read fails closed to the daemon
+//! (`specs/Agent-Notification-Channel.md` § "The queue-location marker").
+//!
 //! ## Tenancy
 //!
 //! As for `ah agent monitor`: the session is resolved within the organization
@@ -242,6 +249,17 @@ impl HookEnvironment {
         self.daemon = daemon;
         self
     }
+
+    /// Whether the fallback after the endpoint is the daemon's session-queue
+    /// route rather than the database file (module docs, "Which route"):
+    /// inside a sandbox, and wherever the queue-location marker beside the
+    /// database does not cleanly say the file holds the queue.
+    pub fn drains_through_daemon(&self) -> bool {
+        self.sandboxed
+            || self.database.as_deref().is_some_and(|database| {
+                !ah_notification_routing::queue_location::holds_the_queue(database)
+            })
+    }
 }
 
 /// What one hook run did.
@@ -286,6 +304,10 @@ impl AgentNotificationHookArgs {
             environment = environment.in_sandbox(crate::notification_drain::daemon_queue_route(
                 DaemonQueueReader::Hook,
             ));
+        } else if environment.drains_through_daemon() {
+            // A hub whose queue is in PostgreSQL (module docs, "Which route").
+            environment.daemon =
+                crate::notification_drain::daemon_queue_route(DaemonQueueReader::Hook);
         }
         let outcome = deliver(self.format.into(), &payload, &environment).await;
         let mut stdout = std::io::stdout().lock();
@@ -411,9 +433,10 @@ async fn drain(
                 return Ok(HookOutcome::noop());
             }
             Err(error @ DrainClientError::Unreachable { .. }) => {
-                // Nothing was drained. Inside an agent's sandbox the daemon's
-                // route is tried next; outside one, the database route, which
-                // the agent's own privileges allow.
+                // Nothing was drained. Inside an agent's sandbox, or on a hub
+                // whose queue is in PostgreSQL, the daemon's route is tried
+                // next; otherwise the database route, which the agent's own
+                // privileges allow.
                 warn!(
                     component = "ah-cli",
                     operation = "agent_notification_hook",
@@ -424,7 +447,7 @@ async fn drain(
             }
         }
     }
-    if environment.sandboxed {
+    if environment.drains_through_daemon() {
         return Ok(drain_through_daemon(format, event, environment, session_id).await);
     }
     let Some(database) = environment.database.as_deref() else {
@@ -486,9 +509,10 @@ async fn drain_through_daemon(
             component = "ah-cli",
             operation = "agent_notification_hook",
             session_id,
-            "inside the agent's sandbox with no drain endpoint answering and no daemon session \
-             listener to reach; delivering nothing (a sandboxed hook never opens the daemon \
-             database)"
+            sandboxed = environment.sandboxed,
+            "no drain endpoint answering and no daemon session listener to reach; delivering \
+             nothing (inside a sandbox, or on a hub whose queue is in PostgreSQL, the hook never \
+             opens the daemon database)"
         );
         return HookOutcome::noop();
     };
@@ -853,6 +877,193 @@ mod tests {
             )
             .await,
             HookOutcome::noop()
+        );
+    }
+
+    /// A daemon session listener that answers one drain with `answer`, and
+    /// counts the requests it was sent.
+    async fn daemon_answering(
+        answer: DrainResponse,
+    ) -> (
+        DaemonQueueRoute,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}/", listener.local_addr().expect("address"));
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&requests);
+        let body = serde_json::to_vec(&answer).expect("the answer");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the head and the body its Content-Length names.
+                loop {
+                    let Ok(read) = stream.read(&mut chunk).await else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (
+            DaemonQueueRoute::new(base, "token", DaemonQueueReader::Hook),
+            requests,
+        )
+    }
+
+    fn notice(id: u64) -> HookNotice {
+        HookNotice {
+            id,
+            kind: "session.finished".to_string(),
+            severity: "info".to_string(),
+            source: "test".to_string(),
+            summary: "the child session finished".to_string(),
+            follow_up: None,
+            trust: ah_domain_types::notification_notice::NoticeTrust::Substrate,
+            retracted: false,
+            supersedes: None,
+            supersession: None,
+        }
+    }
+
+    /// Outside a sandbox, on a hub whose queue is in PostgreSQL (by the
+    /// queue-location marker), the hook drains through the daemon's
+    /// session-queue route and never opens or creates `daemon.sqlite`, which
+    /// holds no queue there.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_unsandboxed_hook_on_a_postgres_hub_drains_through_the_daemon() {
+        let state = tempfile::tempdir().expect("state directory");
+        let database = state.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("the hub's marker");
+        let (route, requests) = daemon_answering(DrainResponse::Drained {
+            session_id: "ses".to_string(),
+            notices: vec![notice(7)],
+            remaining: 0,
+        })
+        .await;
+        let environment = HookEnvironment {
+            session_id: Some("ses".to_string()),
+            org_id: "org".to_string(),
+            database: Some(database.clone()),
+            endpoint: None,
+            sandboxed: false,
+            daemon: Some(route),
+        };
+        let outcome = deliver(
+            HookFormat::Codex,
+            r#"{"hook_event_name":"PostToolUse"}"#,
+            &environment,
+        )
+        .await;
+        assert_eq!(
+            outcome.delivered,
+            vec![7],
+            "the daemon's batch is delivered"
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !database.exists(),
+            "the hook created daemon.sqlite on a PostgreSQL hub"
+        );
+    }
+
+    /// The same hub with no daemon listener to reach: the hook delivers
+    /// nothing and still never creates the file. With no marker (a SQLite
+    /// host) the route stays the file and the daemon is not asked.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_hooks_route_follows_the_queue_location_marker() {
+        let hub = tempfile::tempdir().expect("hub state directory");
+        let hub_database = hub.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&hub_database, "hub-test")
+            .expect("the hub's marker");
+        let on_hub = HookEnvironment {
+            session_id: Some("ses".to_string()),
+            org_id: "org".to_string(),
+            database: Some(hub_database.clone()),
+            endpoint: None,
+            sandboxed: false,
+            daemon: None,
+        };
+        assert!(on_hub.drains_through_daemon());
+        assert_eq!(
+            deliver(
+                HookFormat::Codex,
+                r#"{"hook_event_name":"PostToolUse"}"#,
+                &on_hub
+            )
+            .await,
+            HookOutcome::noop()
+        );
+        assert!(
+            !hub_database.exists(),
+            "the hook created daemon.sqlite on a PostgreSQL hub"
+        );
+
+        let host = tempfile::tempdir().expect("SQLite host state directory");
+        let (route, requests) = daemon_answering(DrainResponse::Drained {
+            session_id: "ses".to_string(),
+            notices: vec![notice(9)],
+            remaining: 0,
+        })
+        .await;
+        let on_sqlite_host = HookEnvironment {
+            session_id: Some("ses".to_string()),
+            org_id: "org".to_string(),
+            database: Some(host.path().join("daemon.sqlite")),
+            endpoint: None,
+            sandboxed: false,
+            daemon: Some(route),
+        };
+        assert!(!on_sqlite_host.drains_through_daemon());
+        assert_eq!(
+            deliver(
+                HookFormat::Codex,
+                r#"{"hook_event_name":"PostToolUse"}"#,
+                &on_sqlite_host
+            )
+            .await,
+            HookOutcome::noop(),
+            "no file, no queue: nothing to deliver"
+        );
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a SQLite host's unsandboxed hook does not ask the daemon"
         );
     }
 }
