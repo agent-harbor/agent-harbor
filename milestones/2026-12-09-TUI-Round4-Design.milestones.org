@@ -462,7 +462,10 @@ conservative answer):
 - [ ] Next selects the target in the sidebar and shows it (TWK-AREQ8); "Open
   in its own window" focuses or opens the session's pinned window.
 - [ ] Widths (TWK-AREQ6): both sidebars from 150 columns; one at a time
-  below, the sessions sidebar starting hidden; overlays below 80.
+  below, the sessions sidebar starting folded; overlays below 80.
+- [ ] The sessions rail (TWK-AREQ6): a hidden sessions sidebar folds to
+  4 columns of state marks; a label on hover and on keyboard focus; a click
+  selects.
 
 *** Verification
 - test_name: tui4_m9_manager_window_layout
@@ -474,6 +477,11 @@ conservative answer):
   description: resizing through 160, 120 and 70 columns shows both sidebars, then one at a time (opening one hides the other), then overlays; widening back restores the saved choice
   status: pending
   negative_control: the saved choice in the state directory is unchanged after the narrow phase
+- test_name: tui4_m9_sessions_rail
+  file: crates/ah-tui/tests/tui4_manager_window.rs
+  description: with the sessions sidebar hidden, at 120x40 and 160x48 the rail draws 4 columns with one state mark per session and the selected one on the hover surface; a mouse move onto a row draws its label beside the rail, and a move away clears it
+  status: pending
+  negative_control: a hidden right sidebar leaves no column of it
 - test_name: tui4_m9_next_switches_the_centre
   file: crates/ah-tui/tests/tui4_manager_window.rs
   description: Next selects the target's sidebar row and shows its column in the centre; the sidebars' tabs and scroll are unchanged

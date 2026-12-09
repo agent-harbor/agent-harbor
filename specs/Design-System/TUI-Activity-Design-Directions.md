@@ -1078,7 +1078,13 @@ LSB-56, TDP-11): `◧` for the left sidebar at the top bar's left end and
 `◨` for the right one at its right end, mirror images, three cells each.
 On (its sidebar shows): bold in the link colour on the hover surface; off:
 the meta ink on the bar; no colour: reverse video when on; ASCII: `[` and
-`]`. A hidden sidebar leaves no rail or strip: the centre takes its columns.
+`]`. A hidden right sidebar leaves no rail or strip, and the centre takes
+its columns. A hidden sessions sidebar folds to a rail 4 columns wide of its
+sessions' static state marks, with the selected one on the hover surface
+(TWK-AREQ6). When the pointer rests on a rail row, the session's name and
+state show beside it on the TUI menu's current-item surface (reverse video
+without colour). In the cast the pointer rests on `feat/parser-errors` (the
+mark `rail label`, the multiplexer at 120 columns).
 The multiplexer has both toggles; the nested version only the right one (its
 Context Sidebar), in its title bar after the clock. At 120 columns only one
 sidebar fits beside the centre: the left one starts hidden (the fold), and

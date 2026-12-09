@@ -229,21 +229,43 @@ TCT-AREQ3, TCT-AREQ4).
 The WebUI's widths (WUI-SH-12: both sidebars beside the centre from 808 px,
 one at a time below it, full-screen overlays below 584 px) in columns:
 
-| Columns | Manager window                                                                                                                                               | Pinned window                           |
-| :------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------- |
-| ≥ 150   | both sidebars beside the centre: the sessions sidebar 30 columns, the right sidebar 44                                                                       | the right sidebar takes 46 % when shown |
-| 80–149  | one sidebar at a time beside the centre (the right one 38 columns): the window starts with the sessions sidebar hidden, and showing either hides the other   | the same as at ≥ 150                    |
-| < 80    | a button opens its sidebar as a full-screen overlay under the top bar, named after it (`Sessions`, `Details`) with `Close Esc` at its right; `Esc` closes it | the same, under the title bar           |
+| Columns | Manager window                                                                                                                                                         | Pinned window                           |
+| :------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------- |
+| ≥ 150   | both sidebars beside the centre: the sessions sidebar 30 columns, the right sidebar 44                                                                                 | the right sidebar takes 46 % when shown |
+| 80–149  | one sidebar at a time beside the centre (the right one 38 columns): the window starts with the sessions sidebar folded to its rail, and showing either hides the other | the same as at ≥ 150                    |
+| < 80    | a button opens its sidebar as a full-screen overlay under the top bar, named after it (`Sessions`, `Details`) with `Close Esc` at its right; `Esc` closes it           | the same, under the title bar           |
 
 - The width never changes the user's saved choice (TWK-AREQ7): widening the
   terminal shows again the sidebars the user had shown.
+- **The sessions rail.** In the manager window at 80 columns or more, a
+  hidden sessions sidebar folds to a rail 4 columns wide instead of leaving
+  nothing (operator, 2026-12-09: "keep the sidebar with labels displayed on
+  mouse over"). The rail has one row per session, in the sidebar's order
+  (Conversations, then Active branches), with a blank row between them. Each
+  row is the session's static state mark (AAT-AREQ13), and the selected
+  session sits on the hover surface. When the rows do not fit, the last one is
+  `+N`.
+  - When the pointer rests on a rail row, its label shows on that row,
+    beside the rail and over the centre: the session's name and state on the
+    TUI menu's current-item surface (reverse video without colour). It shows
+    at once and goes when the pointer leaves (AAT-AREQ14). Keyboard focus on
+    a rail row (`Tab` into the rail, then the arrows) shows the same label.
+  - A click on a row selects that session (TWK-AREQ8), and `◧` shows the
+    sidebar.
+  - The right sidebar and the pinned window have no rail. Under 80 columns
+    the table's overlays apply.
 - As the room narrows, the status bar gives up widgets by priority
   (SVSB-AREQ15) and the column keeps its order; the smallest supported
   terminal is 80x24.
 - _Observed by:_ TestBackend tests that resize one scenario through 160, 120
   and 70 columns and assert each row of the table (at 120: opening the
   sessions sidebar hides the right one, and the right one again hides the
-  sessions sidebar), and that widening back restores the saved choice.
+  sessions sidebar), and that widening back restores the saved choice. A
+  TestBackend test at 120x40 and 160x48 with the sessions sidebar hidden
+  finds the rail: 4 columns, one mark per session, the selected row on the
+  hover surface. A mouse move onto a row draws its label, and a move away
+  clears it. As a negative control, hiding the right sidebar leaves no
+  column of it.
 
 <a id="twk-areq7"></a>
 
@@ -264,8 +286,10 @@ TWK-AREQ5:
   while its sidebar is hidden (the meta ink on the bar), on while it is
   shown (bold in the link colour on the hover surface), and on and reversed
   (the hover surface in the link colour) while it is maximized; AAT-AREQ15
-  gives the other rungs. A hidden sidebar leaves no rail, strip or border:
-  the centre takes its columns (LSB-34, RSB-47).
+  gives the other rungs. A hidden right sidebar leaves no rail, strip or
+  border, and the centre takes its columns (RSB-47). A hidden sessions
+  sidebar folds to its rail (TWK-AREQ6). This departs from LSB-34 by the
+  operator's choice.
 - **Gestures.** From hidden, a click shows it. From shown, a click hides it
   and a double click maximizes it. From maximized, a click restores it and a
   double click hides it. A double click acts once: its first click does not
