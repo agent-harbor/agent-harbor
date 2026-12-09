@@ -9987,6 +9987,62 @@ fn an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run() 
 /// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
 /// wrapper's connect was refused with `EPERM`.
 ///
+/// SDS7 (operator ruling 2026-12-07): a sandboxed host-home launch withholds
+/// the projection root from the agent. The rule was dropped once without a
+/// test noticing (7915bc0590 discarded `deny_read`'s result; fixed in
+/// 744f6f313a, issue
+/// `2026-12-08-the-macos-launch-drops-the-projection-roots-deny-rule-and-agents-does-not-compile-for-darwin`),
+/// so the generated Seatbelt profile itself is checked: it denies reading and
+/// writing the root by every form Seatbelt matches it by, the path it is
+/// reached through and its resolved form. The root is reached through a
+/// symbolic link, as `/var/folders/…` reaches `/private/var/folders/…`.
+///
+/// @tag sandbox
+/// @spec specs/Sensitive-Data-Sources.md
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_profile_denies_the_host_home_projection_root() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let real = scratch.path().join("real");
+    std::fs::create_dir_all(real.join("projections")).expect("real projection root");
+    let linked = scratch.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let root = linked.join("projections");
+    let home = root.join("codex-1234");
+    std::fs::create_dir_all(&home).expect("a projection home");
+    let exposure = host_home_projection::SandboxProjectionExposure {
+        hidden_root: root.clone(),
+        writable_homes: vec![home],
+    };
+
+    let config = exposure.deny_hidden_root(ah_macos_launcher::LauncherConfig::new(vec![
+        "/usr/bin/true".to_string(),
+    ]));
+    let profile = ah_macos_launcher::seatbelt_profile_text(&config);
+
+    let resolved = root.canonicalize().expect("canonical projection root");
+    assert_ne!(resolved, root, "precondition: the root resolves elsewhere");
+    for form in [&root, &resolved] {
+        for rule in ["file-read*", "file-write*"] {
+            let deny = format!("(deny {rule} (subpath \"{}\"))", form.display());
+            assert!(
+                profile.contains(&deny),
+                "the profile lacks `{deny}`:\n{profile}"
+            );
+        }
+    }
+    // Negative control: a profile built without the exposure denies neither.
+    let bare =
+        ah_macos_launcher::seatbelt_profile_text(&ah_macos_launcher::LauncherConfig::new(vec![
+            "/usr/bin/true".to_string(),
+        ]));
+    assert!(
+        !bare.contains(&resolved.display().to_string()),
+        "anti-vacuity: the bare profile names the root:\n{bare}"
+    );
+}
+
 /// Real directories and socket paths, no mocks: the helper's only input from
 /// the world is how each path resolves.
 ///

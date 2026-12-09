@@ -373,6 +373,14 @@ fn resolve_program(config: &LauncherConfig) -> Result<PathBuf> {
 
 /// The Seatbelt profile `config` describes, as [`launch_in_sandbox`] applies
 /// it and [`stand_in_command`] hands to `sandbox-exec`.
+/// The Seatbelt profile (SBPL text) [`launch_in_sandbox`] applies for
+/// `config`, for a caller that checks what its configuration denies or allows
+/// without launching anything.
+#[cfg(target_os = "macos")]
+pub fn seatbelt_profile_text(config: &LauncherConfig) -> String {
+    seatbelt_profile(config).build()
+}
+
 #[cfg(target_os = "macos")]
 fn seatbelt_profile(config: &LauncherConfig) -> SbplBuilder {
     let mut builder = SbplBuilder::new();

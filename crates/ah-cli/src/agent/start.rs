@@ -11614,10 +11614,7 @@ impl AgentStartArgs {
                 // launch's own home, a write allowance inside it, is re-opened
                 // (`ah_sandbox_macos::SbplBuilder`).
                 if let Some(exposure) = &projection_exposure {
-                    for form in crate::sandbox::seatbelt_path_forms(&exposure.hidden_root) {
-                        launcher_config =
-                            launcher_config.deny_read(form.to_string_lossy().into_owned());
-                    }
+                    launcher_config = exposure.deny_hidden_root(launcher_config);
                 }
                 for path in &self.directory_exposure.hidden {
                     launcher_config =
