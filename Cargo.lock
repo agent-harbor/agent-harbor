@@ -5787,6 +5787,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-world-data"
+version = "0.6.19"
+dependencies = [
+ "ah-lib-loader",
+ "serde",
+ "tempfile",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

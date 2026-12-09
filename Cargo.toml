@@ -448,6 +448,9 @@ members = [
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
   "crates/ah-workspace-template",
+  # SAC-M14 / AHLIB-AREQ1: the world-data loader (schema-versioned data files
+  # in ah-lib read through its overlay chain) and the provider model catalog.
+  "crates/ah-world-data",
   "crates/amp-poc-backend",
   "crates/browser-credentials-migration",
   # Testing tools
@@ -783,6 +786,7 @@ ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
 ah-workspace-template = { path = "./crates/ah-workspace-template" }
+ah-world-data = { path = "./crates/ah-world-data" }
 ahash = "0.8.12"
 amp-poc-backend = { path = "./crates/amp-poc-backend" }
 # The shared harness for the live-recorder anti-halting tests (the real

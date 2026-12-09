@@ -1525,7 +1525,7 @@ behaves differently per operating system is verified on that system.
 
 ** SAC-M14: World data in ah-lib, and model tiers from it
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M4 SAC-M10
 :END:
 
@@ -1548,7 +1548,7 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
 (VUC strategy 4 and fm-mgr's FM26 router run on the fast tier).
 
 *** Deliverables
-- [ ] Spec, operator's requirement: add to specs/ah-lib/ah-lib-overview.md an
+- [X] Spec, operator's requirement: add to specs/ah-lib/ah-lib-overview.md an
   "Authoritative Requirements" section (namespace AHLIB) with AHLIB-AREQ1,
   quoting the 2026-12-08 words above: ah-lib carries *world data*, data files
   describing the world outside Agent Harbor (upstream LLM providers' current
@@ -1559,13 +1559,13 @@ Source issue: issues/2026-12-07-the-shipped-model-tiers-leave-out-codex-whose-ow
   a provider's new model or price reaches a running Agent Harbor by updating
   ah-lib alone. Add the world-data directory and its contract to the ah-lib
   overview and the file inventory.
-- [ ] Spec, the split (operator, 2026-12-08): facts that stem from an agent's
+- [X] Spec, the split (operator, 2026-12-08): facts that stem from an agent's
   own code stay in the Agent Capability Model's static records (keys a
   version accepts, native forms, the models its built-in catalog offers);
   which model fills each tier, the providers' current models and prices are
   world data. Session-Settings.md § Model and reasoning effort and
   Agent-Capability-Model.md § Configuration Facet say so and point to it.
-- [ ] Code: a world-data loader in Agent Harbor (schema-versioned, read
+- [X] Code: a world-data loader in Agent Harbor (schema-versioned, read
   through the ah-lib overlay chain the trusted layers select, refusing unknown
   schema versions with a report line), and a provider model catalog in ah-lib
   world data: per provider, its current models with tier (=fast=, =balanced=,

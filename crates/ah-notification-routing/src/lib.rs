@@ -36,6 +36,7 @@ pub mod agent_session_anti_halting;
 pub mod agent_session_channel;
 pub mod agent_session_completion;
 pub mod agent_session_duties;
+pub mod agent_session_handover;
 pub mod agent_session_inbound;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
@@ -110,6 +111,11 @@ pub use agent_session_duties::{
     digest_correlation_id, digest_reference, register_responsibility_duty_producers,
     responsibility_duty_queue, standing_digest_follow_up, standing_digest_for,
     standing_digest_summary,
+};
+pub use agent_session_handover::{
+    COMMAND_RETURNED, CommandReturn, ReturnedHow, command_returned_correlation_id,
+    command_returned_event, command_returned_kind, command_returned_summary,
+    register_command_returned_producer,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,
