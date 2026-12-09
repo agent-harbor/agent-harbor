@@ -78,20 +78,31 @@ warm-args = [
 # without it the earlier turn was in the request).
 fresh-thread = "/clear"
 
+# Codex, Gemini CLI and agy are left out for now. Each one-shot run of theirs
+# carried the user's own home-level instruction file into the request
+# (~/.codex/AGENTS.md, ~/.gemini/GEMINI.md, measured 2026-12-09), and none has a
+# per-run switch that leaves it out while keeping the login, so a call through
+# them would break "nothing of the user's" (specs/One-Shot-LLM-Calls.md § The
+# launch). Until the launcher can start an agent with its login and none of the
+# user's customizations (agent-harbor issue 2026-12-09 "a one-shot call through
+# Codex, Gemini CLI or agy carries the user's own instruction files"), they
+# answer `no_one_shot_mode`. Their rows, measured through `ah`, are kept below,
+# commented, for when that lands.
+
 # Codex CLI 0.167.1: `exec` comes from `ah --non-interactive`; `--json` prints
 # one JSON event per line (the answer is the last `agent_message` item, the
 # usage is on `turn.completed`); `--output-schema FILE`; `--sandbox
 # read-only`; `--ephemeral` keeps no session; `--skip-git-repo-check`
 # because the scratch directory is not a repository.
-[[agent]]
-agent = "codex"
-min-version = "0.167.1"
-answer-args = ["--json"]
-schema-option = "--output-schema"
-schema-form = "file"
-tools-off-args = ["--sandbox", "read-only"]
-extra-args = ["--ephemeral", "--skip-git-repo-check"]
-output = "codex-jsonl"
+# [[agent]]
+# agent = "codex"
+# min-version = "0.167.1"
+# answer-args = ["--json"]
+# schema-option = "--output-schema"
+# schema-form = "file"
+# tools-off-args = ["--sandbox", "read-only"]
+# extra-args = ["--ephemeral", "--skip-git-repo-check"]
+# output = "codex-jsonl"
 
 # Gemini CLI 0.68.0: `--output-format json` prints one object (`response`,
 # `stats.models.<model>`); it has no schema option. The plan approval mode is
@@ -99,22 +110,22 @@ output = "codex-jsonl"
 # unless a mode is configured, and two modes are refused ("Invalid approval
 # mode: yolo,plan"). A headless run in an untrusted directory needs
 # GEMINI_CLI_TRUST_WORKSPACE.
-[[agent]]
-agent = "gemini"
-min-version = "0.68.0"
-answer-args = ["--output-format", "json"]
-approval-mode = "plan"
-env = { GEMINI_CLI_TRUST_WORKSPACE = "true" }
-output = "gemini-json"
+# [[agent]]
+# agent = "gemini"
+# min-version = "0.68.0"
+# answer-args = ["--output-format", "json"]
+# approval-mode = "plan"
+# env = { GEMINI_CLI_TRUST_WORKSPACE = "true" }
+# output = "gemini-json"
 
 # Antigravity (agy) 1.5.18: `--output-format json` prints one object
 # (`status`, `response`, `usage`); `--json-schema` takes the schema inline;
 # `--mode plan` is its read-only mode.
-[[agent]]
-agent = "agy"
-min-version = "1.5.18"
-answer-args = ["--output-format", "json"]
-schema-option = "--json-schema"
-schema-form = "inline"
-tools-off-args = ["--mode", "plan"]
-output = "agy-json"
+# [[agent]]
+# agent = "agy"
+# min-version = "1.5.18"
+# answer-args = ["--output-format", "json"]
+# schema-option = "--json-schema"
+# schema-form = "inline"
+# tools-off-args = ["--mode", "plan"]
+# output = "agy-json"
