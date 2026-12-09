@@ -1,0 +1,51 @@
+#+TITLE: macOS hang diagnosis reports an idle polling loop as a "CPU-bound infinite loop"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: =ah= 0.6.23 on m4 (macOS), Claude Code session =1c91a71e-b4bb-4707-9ad5-6755d8e83f28=; agent-harbor =agents= at =5c9d093315bb=
+  :area: crates/ah-hang-diag/src/macos/l1_fd.rs (=ActivityKind::Polling=), crates/ah-hang-diag/src/category.rs (=BlockedCategory::BusyLoop=)
+  :END:
+
+* Observed
+
+  A Claude Code session ran a watch loop in its Monitor tool:
+  =for i in …; do ssh host 'grep … log'; sleep 30; done=. The loop spends
+  nearly all its time in =sleep=. After 5 minutes the stall detector
+  published:
+
+  #+begin_example
+  stall.concluded (warning): command pid 23839 … is stalled: CPU-bound infinite loop, concluded at L2 (stack sampling) with degraded evidence after 5m3s
+  #+end_example
+
+  The evidence bundle
+  (=.ah/diagnostics/2026-12-09/f650606b-ce61-4bcb-a441-45fe0c7e6936.json=)
+  contradicts that headline:
+  - =classification.category= is =BusyLoop= at confidence 0.6;
+  - the evidence says "over the interval the process used 0% CPU and 297
+    system calls/s", and "idle yet waking up repeatedly: a polling loop that
+    sleeps between checks of a condition that does not change";
+  - both processes in =process_tree= are =Sleeping= at =cpu_percent= 0.0;
+  - =progress.cpu_time_ms= is 5.
+
+  The cause is in crates/ah-hang-diag/src/macos/l1_fd.rs:
+  =ActivityKind::Polling => Classification::new(BlockedCategory::BusyLoop, 0.6)=.
+  The category is documented as "CPU-bound loops; may need interruption"
+  (category.rs), and its description is "CPU-bound infinite loop".
+
+* Expected
+
+  An idle process that sleeps between checks is waiting, not spinning. It is
+  not reported as a CPU-bound infinite loop, which the event's reader would
+  take as a reason to interrupt it. The Polling reading should keep its own
+  wording (the evidence text already has it), or belong to a waiting category.
+  =BusyLoop= and its description stay for =ActivityKind::Spinning=, which is
+  CPU-bound.
+
+* Why it matters
+
+  A session that waits on something slow by polling (a build, a CI run, a
+  landing queue) gets told every few minutes that it is in a CPU-bound
+  infinite loop. An agent that believes the event may stop work that is
+  progressing normally.
