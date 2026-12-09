@@ -14,7 +14,7 @@ last_updated: 2026-12-08
 > mode. We cannot reliably impersonate the third-party harnesses as sometimes they build traps
 > designed to catch 3rd party tools impersonating them". VUC-T7b builds the design
 > test-first. The conversation-kind router
-> ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat))
+> ([External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat))
 > is its second caller. Its plan (FM26) amends CKR-AREQ1 to cite this spec. The router's keys and
 > what it does on a failure are in CKR-AREQ1, not here.
 >
@@ -143,6 +143,12 @@ The first rows, grounded in the installed `--help` of each agent on 2026-12-07:
 | Grok 1.0.77              | `-p`                | `-m`      | `--output-format json`, `--json-schema` | `--permission-mode plan` | `--cwd`                                                         |
 | Cursor CLI 2026.11.10    | `-p` with `--trust` | `--model` | `--output-format json`                  | `--mode plan`            | `--workspace`                                                   |
 
+Codex, Gemini CLI and agy are held out of the shipped table for now. Each of their one-shot
+runs carried the user's home-level instruction file (`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`),
+and none has a per-run switch that leaves it out while keeping the login (measured 2026-12-09). They
+return once the launcher can start an agent with its login and none of the user's customizations
+([the issue](../issues/2026-12-09-a-one-shot-call-through-codex-gemini-cli-or-agy-carries-the-users-own-instruction-files.org)).
+
 An agent with no row, or with no non-interactive mode, cannot serve one-shot calls. The call fails
 with `no_one_shot_mode`, and the caller treats that as it treats any failure. For strategy 4 the
 read-back goes on with strategies 1-3.
@@ -172,7 +178,7 @@ On failure, it returns one of these typed failures, each with a short message:
 
 The caller decides what a failure means. Strategy 4 logs the failure, and the read-back goes on
 without its corrections. The router's handling of a failure is in
-[CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat); this spec adds none. Nothing in an answer chooses an account, a model, a
+[CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat); this spec adds none. Nothing in an answer chooses an account, a model, a
 workspace, a profile or a permission: the library returns the answer and does nothing else with it.
 
 ## Where it runs
@@ -359,7 +365,7 @@ session's restart.
 
 - [Voice-Transcription.md → Correction Strategies](Voice-Transcription.md#correction-strategies):
   strategy 4, the first caller.
-- [External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-a-cheap-model-sends-a-new-conversation-to-the-manager-or-to-web-chat):
+- [External-Conversation-Routing.md → CKR-AREQ1](External-Conversation-Routing.md#ckr-areq1-one-routing-call-sends-a-new-conversation-to-the-manager-or-to-web-chat):
   the conversation-kind router, the second caller.
 - [CLI/direct-launchers.md](CLI/direct-launchers.md), [Model-Selection.md](Model-Selection.md),
   [Credentials-Management.md → Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),

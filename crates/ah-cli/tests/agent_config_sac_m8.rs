@@ -36,10 +36,13 @@
 //!   line as the launch's prompt): a headless row shares its run with the
 //!   tests above (its prompt is the line); a row driven through its TUI is
 //!   launched again with the line as the interactive launch's prompt and
-//!   nothing typed. Where the command is delivered, the expanded template
-//!   with its argument is sent: the session preamble of an agent with no
-//!   system-prompt channel travels in its instruction file, not in front of
-//!   the line.
+//!   nothing typed by the harness. Where the command is delivered, the
+//!   expanded template with its argument is sent. For a TUI row, whose agent
+//!   has no system-prompt channel, the first turn carries the session
+//!   preamble alone and Agent Harbor's recorder types the line as a turn of
+//!   its own once the agent has answered it (`specs/Configuration.md` § "The
+//!   launch prompt of an `assembly` launch"): the first request carrying the
+//!   preamble must not carry the line.
 //!
 //! Each row declares the report lines it expects ([`Case::expected_report_keys`]:
 //! one per setting of the fixture configuration, the row's command and its
@@ -186,6 +189,9 @@ const TYPED_ARGUMENT: &str = "src/lib.rs";
 /// argument: only an agent that substituted `$ARGUMENTS` sends this text.
 const COMMAND_MARKER: &str = "SACM8CMD7Q";
 const EXPANDED: &str = "SACM8CMD7Q: Review src/lib.rs";
+/// The first line of the `ah-lib` base prompt, which heads Agent Harbor's
+/// session preamble.
+const PREAMBLE_HEADING: &str = "# Agent Harbor Environment System Instructions";
 const RULE_MARKER: &str = "SACM8RULE4K";
 const SUBAGENT_MARKER: &str = "SACM8AGENT2M";
 const AGENTS_MD_MARKER: &str = "SACM8AGENTSMD3P";
@@ -259,12 +265,14 @@ enum Drive {
     Tui,
     /// The agent's TUI launched with the line as the interactive launch's
     /// prompt (`ah <agent> … "/<name> src/lib.rs"` without
-    /// `--non-interactive`), nothing typed: the launch-prompt test
-    /// ([`sac_m8_launch_prompt_command_expands_in_real_agent`]) of a row
-    /// driven through its TUI. Before SAC-M8 put the session preamble in the
-    /// agent's instruction file, `ah` put it in front of this prompt for an
-    /// agent with no system-prompt channel, and Copilot CLI then invoked the
-    /// skill with an empty `$ARGUMENTS` (2026-12-08,
+    /// `--non-interactive`), nothing typed by the harness: the launch-prompt
+    /// test ([`sac_m8_launch_prompt_command_expands_in_real_agent`]) of a row
+    /// driven through its TUI. The agent has no system-prompt channel, so its
+    /// first turn carries the session preamble, and `ah`'s recorder types the
+    /// line into the TUI as a turn of its own once that turn has ended. Before
+    /// that, `ah` put the preamble in front of this prompt in one turn, and
+    /// Copilot CLI then invoked the skill with an empty `$ARGUMENTS`
+    /// (2026-12-08,
     /// `issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`).
     TuiPrompt,
 }
@@ -1535,7 +1543,8 @@ fn run_tui(
         case.name,
         tmux.screen()
     ));
-    // A launch-prompt run ([`Drive::TuiPrompt`]) started its turn itself.
+    // A launch-prompt run ([`Drive::TuiPrompt`]): `ah`'s recorder types the
+    // line after the preamble's turn; the harness types nothing.
     if type_line {
         tmux.type_text(&case.typed());
         std::thread::sleep(Duration::from_millis(800));
@@ -1757,6 +1766,9 @@ struct Evidence {
     hook_files: Vec<PathBuf>,
     stdout: String,
     stderr: String,
+    /// How the run was driven ([`Outcome::Ran`]'s `drive`, `{:?}` of a
+    /// [`Drive`]); set by [`verdict_for`], empty until then.
+    drive: String,
 }
 
 impl Evidence {
@@ -1802,6 +1814,7 @@ impl Evidence {
             hook_files,
             stdout: read(root.join("ah.stdout")),
             stderr: read(root.join("ah.stderr")),
+            drive: String::new(),
         })
     }
 
@@ -2040,9 +2053,17 @@ fn verdict_for(
         Outcome::Refused { version, reason } => {
             Verdict::Failed(vec![format!("{} {version}: {reason}", case.name)])
         }
-        Outcome::Ran { root, version, .. } => {
+        Outcome::Ran {
+            root,
+            version,
+            drive,
+            ..
+        } => {
             let evidence = match Evidence::load(root, case) {
-                Ok(evidence) => evidence,
+                Ok(evidence) => Evidence {
+                    drive: drive.clone(),
+                    ..evidence
+                },
                 Err(error) => {
                     return Verdict::Failed(vec![format!("{} {version}: {error}", case.name)]);
                 }
@@ -2227,24 +2248,51 @@ fn command_check(evidence: &Evidence) -> Result<Vec<String>, Vec<String>> {
     }
 }
 
+/// [`command_check`], and for a run whose launch prompt `ah`'s recorder
+/// typed into the agent's TUI ([`Drive::TuiPrompt`]) that the line came in a
+/// user turn of its own, after the session preamble's: the first captured
+/// request that carries the preamble does not carry the line.
+fn launch_prompt_check(evidence: &Evidence) -> Result<Vec<String>, Vec<String>> {
+    let mut result = command_check(evidence);
+    if evidence.drive != format!("{:?}", Drive::TuiPrompt) {
+        return result;
+    }
+    let typed = evidence.typed();
+    let failure = match evidence.bodies.iter().find(|body| body.contains(PREAMBLE_HEADING)) {
+        None => Some("no captured request carries the session preamble".to_string()),
+        Some(first) if first.contains(&typed) || first.contains(COMMAND_MARKER) => Some(format!(
+            "the line {typed:?} reached the model in the session preamble's turn, not as a \
+             turn of its own"
+        )),
+        Some(_) => None,
+    };
+    match (&mut result, failure) {
+        (_, None) => {}
+        (Ok(_), Some(failure)) => result = Err(vec![failure]),
+        (Err(failures), Some(failure)) => failures.push(failure),
+    }
+    result
+}
+
 /// SAC-AREQ1 with the command line as the launch's prompt
 /// (`issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`;
-/// `specs/Configuration.md` § "The session preamble of an `assembly`
-/// launch"): each installed agent launched with `/<name> src/lib.rs` as its
-/// prompt (its headless prompt, the run the other tests share, or for a row
-/// driven through its TUI the interactive launch's prompt,
-/// [`Drive::TuiPrompt`]) sends the expanded template with its argument
+/// `specs/Configuration.md` § "The launch prompt of an `assembly` launch"):
+/// each installed agent launched with `/<name> src/lib.rs` as its prompt
+/// (its headless prompt, the run the other tests share, or for a row driven
+/// through its TUI the interactive launch's prompt, [`Drive::TuiPrompt`])
+/// sends the expanded template with its argument
 /// (`SACM8CMD7Q: Review src/lib.rs`) where the report lists the command
-/// delivered, and the line itself where it lists it unsupported. An agent
-/// with no system-prompt channel gets the session preamble in its
-/// instruction file, so the prompt reaches it as the line alone.
+/// delivered, and the line itself where it lists it unsupported. An
+/// interactive launch of an agent with no system-prompt channel starts with
+/// the session preamble alone, and `ah`'s recorder types the line as a user
+/// turn of its own after it ([`launch_prompt_check`]).
 #[test]
 #[ignore = "real agents and model calls: run with `just test-agent-config-e2e`"]
 fn sac_m8_launch_prompt_command_expands_in_real_agent() {
     run_matrix_of(
         "sac_m8_launch_prompt_command_expands_in_real_agent",
         launch_prompt_run,
-        command_check,
+        launch_prompt_check,
     );
 }
 
@@ -2300,6 +2348,7 @@ mod harness_tests {
             hook_files: (0..hooks).map(|n| PathBuf::from(format!("fired-{n}.json"))).collect(),
             stdout: String::new(),
             stderr: String::new(),
+            drive: String::new(),
         }
     }
 
@@ -2379,6 +2428,32 @@ mod harness_tests {
             0,
         );
         assert!(check_item(&present.items[0], &present).is_err());
+    }
+
+    /// A launch prompt `ah`'s recorder typed ([`Drive::TuiPrompt`]) must come
+    /// after the session preamble's turn: the first request carrying the
+    /// preamble must not carry the line. A headless run is not held to it:
+    /// its one turn is the preamble followed by the line.
+    #[test]
+    fn a_typed_launch_prompt_comes_after_the_preamble_turn() {
+        let typed_prompt = Drive::TuiPrompt;
+        let with_drive = |bodies: &[&str], drive: Drive| Evidence {
+            drive: format!("{drive:?}"),
+            ..evidence(bodies, &[("agent-config.commands.review", "delivered")], 0)
+        };
+        let preamble_turn = format!("{PREAMBLE_HEADING}\nwork in this repository");
+        let both = format!("{preamble_turn}\n\n{EXPANDED}");
+        let separate = with_drive(&[&preamble_turn, &both], typed_prompt);
+        assert!(launch_prompt_check(&separate).is_ok());
+        let one_turn = with_drive(&[&both], typed_prompt);
+        assert!(launch_prompt_check(&one_turn).is_err());
+        let typed_line = format!("{preamble_turn}\n\n{TYPED}");
+        assert!(launch_prompt_check(&with_drive(&[&typed_line, &both], typed_prompt)).is_err());
+        assert!(
+            launch_prompt_check(&with_drive(&[EXPANDED], typed_prompt)).is_err(),
+            "no request carried the preamble"
+        );
+        assert!(launch_prompt_check(&with_drive(&[&both], Drive::Headless)).is_ok());
     }
 
     #[test]

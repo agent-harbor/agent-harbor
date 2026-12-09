@@ -229,6 +229,12 @@ pub fn session_event_to_notification(
             evt.delta,
             bytes_to_string(&evt.approved_by)
         )),
+        ApiSessionEvent::BudgetConstraintExpired(evt) => agent_chunk(&format!(
+            "[budget hold cleared] {} {} {} no longer blocks",
+            bytes_to_string(&evt.scope),
+            bytes_to_string(&evt.window),
+            bytes_to_string(&evt.unit),
+        )),
         ApiSessionEvent::DispatcherRestarted(evt) => agent_chunk(&format!(
             "[dispatcher restarted] campaign {} seq {}",
             bytes_to_string(&evt.campaign_id),
@@ -1521,6 +1527,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "newLimit": evt.new_limit,
             "approvedBy": bytes_to_string(&evt.approved_by),
             "reason": bytes_to_string(&evt.reason),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::BudgetConstraintExpired(evt) => json!({
+            "type": "budget_constraint_expired",
+            "scope": bytes_to_string(&evt.scope),
+            "window": bytes_to_string(&evt.window),
+            "unit": bytes_to_string(&evt.unit),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::DispatcherRestarted(evt) => json!({
