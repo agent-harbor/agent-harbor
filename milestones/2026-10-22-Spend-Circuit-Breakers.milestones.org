@@ -1023,17 +1023,17 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Release when no cap blocks" (the paragraphs after the first, and the "☐ Not implemented" marker removed); the status line
       summary: (Round M, implementer decisions the section leaves open) Which caps are weighed: the session's turn gate's (its policy caps and its task's own ceiling, each raised by its window's top-ups), only a spent USD or token cap blocks, and a USD cap is weighed as for a turn billed per token (the next turn's account is unknown, so =quota_only= exempts nothing). When: at start and every 30 seconds (the budget-pause worker's pass, releasing before it retires), so a rollover or a policy change is acted on within 30 s; a policy change has no event of its own, since a layer can be edited in the workspace file, the database or the REST config routes. A plain resume, a =POST /sessions/{id}/prompt= message and a Manager decision weigh the caps on arrival: when none blocks, the session is released with its =pause_key= siblings and the message or decision is delivered after (a plain resume answers 200); the other delivery routes (feedback, sharing, the running-agent route, ACP) only refuse, naming the cap the session's pause stands on. The release's =BudgetConstraintExpired= and =SessionResumed= are stamped with the time the caps were weighed at.
-      commits: (round M, uncommitted)
+      commits: e102f418df4
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Authority Check and Audit Trail" (round B item 2, the effective ceiling's base)
       summary: (Round M) With the fallback to the trip's recorded ceiling removed, an approval's base on the task's =campaign= =per_campaign= window that the policy does not cap is the task's own ceiling, the cap the turn gate weighs there (M10); without it a task-ceiling pause could not be approved at all until M10-2 is decided. This changes no approval amount (the task's ceiling is what the trip recorded, as no route raises =budget.total=) and decides nothing of M10-2. An approval of a window no current cap caps releases the session and is answered =409 not_paused_by_budget= (=409 session_paused_by_budget= naming the cap, when another of its caps still blocks it); the section said only that the session is released.
-      commits: (round M, uncommitted)
+      commits: e102f418df4
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Release when no cap blocks" ("A session that one of its caps still blocks stays paused on that cap"; open question, no text changed)
       summary: (Round M) When the cap a session was paused on no longer blocks it but another of its caps does (its day rolled over, its week is spent), the session stays paused, and a refused resume or message names the cap that blocks now. Its pause is left as it was: its Smart Inbox item, its page and the ceiling an approval of it raises are still the first cap's (an approval of that pause raises a window that no longer blocks, and the 409 then names the other cap). The text can be read as "the pause moves to that cap". The operator decides between (a) leaving the pause as it is (built); (b) moving it: =BudgetConstraintExpired= for the first cap and a new =BudgetCircuitBreakerTripped= for the blocking one, written by the server, which gives the session a new item, page and approval target; (c) another rule.
-      commits: (round M, uncommitted)
+      commits: e102f418df4
       approval: pending
 *** Outstanding Tasks
     - [X] Operator approval of the four M5 round A Spec Changes entries (approved 2026-11-24, M5-3).
