@@ -5923,7 +5923,11 @@ pub fn configure_macos_launcher(
         .harden_process(true)
         .mmap_exec_policy(mmap_exec_policy)
         // Needed for AF_UNIX socket metadata access used by the interpose daemon handshake.
-        .allow_file_map();
+        .allow_file_map()
+        // MACSB-AREQ5: the workload inherits this process's standard
+        // streams, and with them its terminal; without this an interactive
+        // agent cannot set raw mode, and its terminal echoes what is typed.
+        .allow_inherited_terminal();
 
     if let Some(root) = root {
         let root_string = root.to_string_lossy().to_string();

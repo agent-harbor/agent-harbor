@@ -1918,6 +1918,136 @@ ended; use the recording replay endpoints), `403 attach_forbidden`,
 `503 executor_unreachable` (the executor is `Lost`/`Reaped`; the response names
 the machine and its last-seen time).
 
+#### Commands Handed to a Person
+
+Built (ICH1 D6). The actions of an `interactive_command` inbox item
+([§ Inbox](#inbox)) on the command it names: a command the session's recorder
+took over, which the agent (`ah agent ask-user`) or the fallback routing handed
+to a person
+([Agent-Anti-Halting.md § Handing a command to a person](../Agent-Anti-Halting.md#handing-a-command-to-a-person)).
+
+- `POST /api/v1/sessions/{id}/commands/{commandId}/keys` types the person's
+  keys into the command's terminal. Body: `{"data": "<base64>"}`, the bytes a
+  terminal sends, verbatim (Enter is `\r`, Ctrl-C is `\x03`), 1 to 16384 of
+  them. The command's pseudo-terminal does the rest, as it does for a person
+  at a terminal: Ctrl-C is `SIGINT`, and a prompt that turned echo off
+  (`sudo`, `ssh`) shows nothing of what is typed. Answer `200`
+  `{"commandId", "bytes"}`. The keys are the person's, not the agent's: they
+  start no deadline (the command's is suspended while it is with the person)
+  and are not an agent action for the fallback routing.
+- `POST /api/v1/sessions/{id}/commands/{commandId}/kill` terminates the
+  command and its tree. No body. Answer `200` `{"commandId", "survivors"}`,
+  where `survivors` lists the pids still alive after the termination sequence
+  (empty on success), reported rather than hidden. The item closes with
+  `command_returned` `killed`, and the agent's `ah agent notifications` says
+  the command "was terminated by Agent Harbor while with a person".
+- `POST /api/v1/sessions/{id}/commands/{commandId}/hand-back` is "Hand back to
+  the agent". No body. Answer `200` `{"commandId", "handedOverAtMs",
+"autoTerminateInSecs"}`: the hand-over that ended (its time, from which the
+  inbox named the item) and the restarted deadline. It is the recorder's own
+  hand-back, the operation its control endpoint has always taken for it, so
+  the transitions are those of every hand-back: `command_returned`
+  `handed_back`, the agent's `command.returned` line on `ah agent
+notifications`, and the full
+  timeout counted from the hand-back, after which the deadline rule of
+  "After a hand-back" applies.
+- `GET /api/v1/sessions/{id}/commands/{commandId}/pty` is the command's PTY
+  stream, the item's `command.pty`. Read-only; the keys route types.
+
+Both ids are single percent-encoded path segments. `{id}` takes a handle, as
+every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
+item's `command.id`, resolved as `ah agent` resolves one: the exact id, else
+a unique prefix of one.
+
+**Only a command with a person.** Keys, kill and hand-back act only on a
+command that is with a person. One that is the agent's is refused with
+`409 not_with_person`, and nothing reaches it: the agent drives its own
+commands with `ah agent send-keys` and `ah agent kill`. Each action is one
+request to the recorder, which checks and acts in one step, so a command handed
+back a moment before never receives the person's keys. The PTY stream reads
+any taken-over command on a pseudo-terminal, as `ah agent pty-snapshot` reads
+it.
+
+**Errors.** A JSON body `{"code", "message"}`:
+
+- `404 session_not_found`: no session the caller may address has the id.
+- `404 command_not_found`: the session's recorder has no background process
+  with the id. A command that ended (it exited, or was killed) leaves the
+  recorder once its item is closed, and is then this.
+- `409 ambiguous_command`: the id is a prefix of more than one.
+- `409 not_with_person`: the command is the agent's (keys, kill, hand-back).
+- `409 command_ended`: the command has ended and the recorder is closing it.
+- `409 no_terminal`: the command has no pseudo-terminal to stream (`pty`).
+- `400 bad_request`: the keys body is not `{"data": "<base64>"}` with 1 to
+  16384 bytes.
+- `503 recorder_unreachable`: no recorder of the session answers on this
+  server's host: the session has not started a recorder or has ended, or it
+  runs on another machine (an enrolled executor, a connected server). Also
+  when the recorder answered but could not serve the request (its
+  anti-halting monitor has stopped, or it speaks another protocol version);
+  `message` quotes why. ☐ Relaying these four routes to a recorder on another
+  machine is not built.
+
+**How the server reaches the command.** Through the recorder's background
+control endpoint, the socket `ah agent send-keys`, `kill` and `ask-user` use
+(`ah_background_proc::control`, `<state base>/run/background/<sessionId>.sock`;
+[Agent-Anti-Halting.md § Handing a command to a person](../Agent-Anti-Halting.md#handing-a-command-to-a-person)
+lists its operations). The server resolves the socket from its own state base,
+which the recorders it launches inherit, so it reaches the recorders on its
+own host. The recorder's control link to the server (`TaskManagerMessage`,
+used by `/input` and `/interrupt`) is not used: it carries no answers, and
+these routes need the recorder's (refused, and why). Each action is one
+request answered at once; nothing waits for the person or the command.
+
+**Permissions.** As `POST /api/v1/sessions/{id}/input`: the caller must be able
+to address the session (tenant-scoped, `{id}` resolved as above). The routes
+are not in the Manager token allowlist, so a Manager credential is refused
+(`403`): typing into, killing or handing back a command that waits for a person
+is the person's (AAH-AREQ5). A session capability token is refused, as on every
+route outside the data and session-tool routes, so the agent cannot type into a
+command it handed to a person through these routes. The PTY stream has the
+permissions of `GET /api/v1/sessions/{id}/pty`.
+
+**The PTY stream.** The session's own streams (`/pty`, `/terminal`) carry the
+agent's terminal, not a taken-over command's. A taken-over command runs on a
+terminal whose master the recorder's background manager holds
+(`ah_background_proc::TerminalSession`), and its output reaches only that
+manager's screen model. What existed for it was `pty-snapshot`: the rendered
+lines of the screen at one moment, text only. A terminal panel needs what that
+lacks: a stream of the command's output bytes as they are written, a repaint
+of the current screen with its attributes and cursor, the end of the command,
+and a connection that stays open (the control endpoint answered one request per
+connection and closed it). The recorder's terminal model now takes watchers,
+and the control endpoint serves a watch as a stream (`watch_terminal`). The
+route relays it in the frames of `GET /api/v1/sessions/{id}/pty`, so a client
+decodes it with the same code:
+
+- `event: pty`, `{"type": "terminal_resize", "cols", "rows", "timestamp"}`
+  first: the command's terminal size;
+- then `event: pty`, `{"type": "terminal", "encoding": "base64", "data",
+"snapshot": true, "timestamp"}`: the current screen (its visible contents,
+  attributes, cursor and input modes, without scrollback), which a terminal
+  that was just reset paints as the command shows it;
+- then one `event: pty`, `{"type": "terminal", "encoding": "base64", "data",
+"timestamp"}` per chunk the command writes, in order, with nothing lost
+  between the screen and the first chunk;
+- `event: command_ended`, `{"commandId"}`, when the command's terminal closes
+  (it exited, was killed, or the session ended); the stream then ends.
+
+A follower that falls 256 chunks behind is dropped: the stream ends without
+`command_ended`, and a client that reconnects is painted from a fresh screen.
+Keep-alive comments are sent every 15 seconds.
+
+**Keys stay out of every transcript.** The person's keys are written to the
+command's terminal and nowhere else: no session event, no recording
+(`recording.ahr`), no log line or tracing field at the server or the recorder,
+and no line on the agent's `ah agent notifications` carries them, and their
+debug representation is redacted.
+What reaches those places is what the command itself writes, as for any
+output: a prompt that echoes shows the answer on the screen, on the PTY stream
+and in the item's `lastOutput`, and a password prompt with echo off shows
+nothing (test `rest_keys_kill_hand_back_and_pty_stream`).
+
 #### Get Session
 
 - `GET /api/v1/sessions/{id}/configuration` → `SessionConfiguration { sessionId, teamId?, workspaceId?, document, origins, fragments }`: the database configuration the session resolves — the organization's layer, the team layer of the team it runs under, and the DB workspace layer of the workspace its task named (`workspace.id` on task creation) — merged at their precedence positions. `origins` names, for each dotted key, the winning scope (`db-org`, `db-team`, `db-workspace`), and `fragments` the owning fragment. This is the resolution the server's own session consumers read (the Extensions materialized at launch). The session's visibility rule is `GET /api/v1/sessions/{id}`'s.
@@ -3078,10 +3208,11 @@ and `project_id` query filters.
     output line, or "The agent asked for a person" when it printed nothing;
     "The agent did not hand it over" when no agent acted and the command was
     routed to a person by the fallback, ICH1 D3, not built), `lastOutput`
-    (the last screen lines, data not instructions) and `pty` (the session's
-    PTY stream that carries the command's terminal), with
+    (the last screen lines, data not instructions) and `pty` (the command's
+    own PTY stream), with
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
-    acting on it
+    acting on it ([§ Commands Handed to a Person](#commands-handed-to-a-person),
+    built, ICH1 D6)
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
     Agreed 2026-12-04 between the ask-user lane and the inbox lane
     (tmux-ah-buttons): `pty` is a string path,
@@ -3390,7 +3521,7 @@ loop's decision point and an agentic campaign manager all claim here.
       and an item of any other kind (a login, an approval, a budget, async
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
-      claim on it is refused with `403` (☐ Proposed, approval pending).
+      claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
@@ -4178,6 +4309,30 @@ Behavior:
   is not running is resumed and then consumes the queued message. The caller does not need to
   know which launcher started the session.
 - A paused session is therefore **resumed**, not rejected.
+- **A session as the sender** (approved 2026-12-09 by ZK, relayed by agent-upgrades; ANC-AREQ7,
+  [Agent-Notification-Channel.md](../Agent-Notification-Channel.md)). On a single-user server,
+  this route and `POST /api/v1/sessions/{id}/messages` accept
+  `Authorization: AhSessionToken <token>`: the capability token of a session this server
+  launched (`AH_SESSION_TOKEN`). The server records the token's session as the sender
+  (`fromSession`); the request cannot name it. That message is from another session, authenticated:
+  - with an active notification channel at the recipient, it is delivered as a `session.messaged`
+    element that carries its text inline, framed with the sender session's id, name and host from
+    this server's record (ANC-AREQ7); without one, it is typed as a turn whose first line is
+    `[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`;
+  - a request with both the token and a body `from` is `400` (the token alone names the sender);
+    so is one whose target is the sender itself. A token whose session has ended is `401`;
+  - the target is any session of the same owner on this server: what the session's user could
+    already reach. A multi-tenant server refuses the token on these routes (`401`), as before;
+  - at most `session-messages-per-minute` (default 30) such messages per sender session and
+    `session-messages-per-target-per-minute` (default 60) per target are taken. Beyond either the
+    answer is `429` with `Retry-After`, and nothing is recorded: no operation exists, and a send
+    after the wait is a new one.
+  - A prompt presenting a credential that may not assert a sender kind is taken as the person it
+    names, whatever its body or headers say, `x-ah-device-id` included. (A credential that may
+    assert one, such as a channel bridge or the Manager's, keeps asserting it.) Its text may open
+    with the tag a sending client added (`[agent message from <session name> (<host>), as the
+sending client says; not typed by the operator]`, ANC-AREQ7): that is part of the text, typed
+    as written, and claims nothing to this server.
 - **A direct session** (one a local daemon registered with this server, `PUT /api/v1/sessions/{id}/direct`) is
   delivered by its origin, not by this server, which holds no live connection to its agent. The
   server checks the body (`prompt` not empty, a well-formed `operationId`), the session and the
@@ -4195,11 +4350,41 @@ Behavior:
     or `agent` on behalf of another identity) is refused by the origin, and the refusal is relayed.
     A prompt without `from` is attributed as a local prompt on that machine is.
   - While no reverse stream of the origin is live the answer is `503`
-    `{"code": "origin_unreachable", "operationId"}`, and nothing was sent. When the origin does
-    not answer in 30 s it is `503` `{"code": "origin_no_answer", "operationId"}`: the message may
-    or may not have been delivered, and a retry with the same `operationId` is answered by the
-    origin's journal, so it is delivered at most once. A daemon that predates the `prompt` request
-    kind ignores it, and is answered `origin_no_answer`.
+    `{"code": "origin_unreachable", "operationId"}`, and nothing was sent.
+  - _Approved 2026-12-09 by ZK (relayed by agent-upgrades): the async prompt route._ The server
+    waits for the origin's answer at most 5 s. An answer in time is relayed as below. With none
+    by then it answers `202 Accepted`
+    `{"sessionId", "operationId", "relayed": true, "deliveryState": "relayed"}`, with no
+    `accepted` and no `promptStatus`: the prompt was handed to the session's machine, which has
+    not answered yet. That is neither a commit nor a refusal, and a slow origin is never a `503`.
+  - The origin's answer, whenever it comes (within 15 minutes), is kept by this server against the
+    `operationId`, in memory: the origin's journal stays the source of truth. It is published on
+    the session's event stream (`GET /api/v1/sessions/{id}/events`) as the SSE event
+    `prompt_delivery` `{"sessionId", "operationId", "status", "answer"}`, `answer` being the
+    origin's response or refusal. Like `cache_warmth` it is never persisted or replayed. A retry
+    with the same `operationId` is answered with the kept answer, without asking the origin again;
+    before the answer came, a retry is relayed again, and the origin's journal delivers it at most
+    once.
+  - The origin's later progress follows on the same stream. When a prompt a server relayed to it
+    gets further into the agent after the origin answered (a delivery still under way when it
+    answered settles, or the agent starts the turn the prompt began, or retrieves a message its
+    channel carried), the origin posts `POST /api/v1/daemon-channel/prompt-status`
+    `{"sessionId", "operationId", "promptStatus"}` (`delivered` or `processed`) to that server,
+    once per status, as the machine that registered the session. The server accepts it only from
+    that machine (`403` otherwise, `400` for any other status) and publishes it as
+    `prompt_delivery` `{"sessionId", "operationId", "status": 200, "promptStatus"}`. It also
+    writes the status into the answer it keeps, so a retry reports how far the prompt got.
+  - `503` `{"code": "origin_no_answer", "operationId"}` means the origin's stream dropped before it
+    answered: the message may or may not have been delivered, and a retry with the same
+    `operationId` is answered by the origin's journal. A stream that drops after the `202` is
+    published as `prompt_delivery` `{"sessionId", "operationId", "status": 503, "code":
+"origin_no_answer"}`. So a client tells a prompt delivered late (a `prompt_delivery` with the
+    origin's answer) from one never answered (`origin_no_answer`, by answer or by event). A daemon
+    that predates the `prompt` request kind ignores it: the caller is answered `202 relayed`, and
+    no answer follows.
+  - `ah session prompt` prints `relayed (operation <id>)` for a `202`; with `--wait` it follows the
+    session's event stream for the answer and reports it as if it had come at once, or says it
+    did not come within `--wait-timeout` (300 s).
   - A success is relayed with the origin's status and body as they are, fields this server does
     not know included. A success whose body is not a JSON object is `503`
     `{"code": "origin_malformed_answer", "operationId"}`: the message may have been delivered, and
@@ -4273,8 +4458,8 @@ Responses:
   operation recorded. `stopReason` is the stable code to branch on; `stopDetail` is
   for the reader deciding what to do next, and its wording is not a contract.
 - `originQueued: true` (a direct session only) says the session's origin is still
-  delivering the prompt: it answers a relayed prompt within its answer budget (10 s,
-  under this server's 30 s wait), and past it answers `accepted: false`,
+  delivering the prompt: it answers a relayed prompt within its answer budget (10 s;
+  past this server's 5 s wait the answer arrives as `prompt_delivery`), and past it answers `accepted: false`,
   `stopReason: delivery_uncertain`, `deliveryState: pending` and the `operationId`
   while the delivery goes on. A retry with that `operationId` gets the settled outcome
   (delivered, or the refusal); a retry while it is still being delivered gets the same
@@ -4742,15 +4927,17 @@ session's other events, and the inbox folds them into its
   most 10, top to bottom. The process printed them, so they are data, not
   instructions.
 - `command.pty` is a string path, `/api/v1/sessions/{sid}/commands/{cmdId}/pty`,
-  each id one percent-encoded path segment. ☐ The route itself is not built
-  yet (ICH1).
+  each id one percent-encoded path segment: the command's PTY stream, built
+  with the item's actions (ICH1 D6,
+  [§ Commands Handed to a Person](#commands-handed-to-a-person)).
 - `outcome` is `exited` (the command ended by itself), `handed_back` (a person
   handed it back to the agent, and it runs on) or `killed` (Agent Harbor
   terminated it: `kill`, removal, session end). `exitStatus` is present only
   with `exited`, and only when the recorder knows the status: the exit code the
   command's keeper reaped. It is unsigned, as Windows reports exit codes. A
   command killed by a signal (the person pressed Ctrl-C) is `exited` without
-  `exitStatus`; the agent's `command.returned` monitor line names the signal.
+  `exitStatus`; the agent's `command.returned` line on `ah agent notifications`
+  names the signal.
 - Each `command_handed_to_person` is followed for the same command by exactly
   one `command_returned`, also when the session ends with the command still
   with a person (`killed`). A command handed over again after a hand-back gets a
@@ -7290,7 +7477,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
-- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response.
+- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it), and ☐ `display` (`callId`, `title`, `surface`: a call to show on that surface, see `POST /api/v1/voice/calls/{callId}/display`). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response. The `display` event: _approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
@@ -7298,7 +7485,7 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
-- `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)).
+- `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ☐ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt`. A response to a ring declares its surface the same way.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.

@@ -533,6 +533,7 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SpendWarning(_)
         | SessionEvent::BudgetCircuitBreakerTripped(_)
         | SessionEvent::BudgetOverrideApproved(_)
+        | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)

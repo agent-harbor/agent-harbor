@@ -3000,7 +3000,18 @@ pub struct SessionPromptRequest {
 pub struct SessionPromptResponse {
     #[serde(rename = "sessionId")]
     pub session_id: String,
+    /// Absent from a `202` relayed answer (`relayed`), which commits nothing:
+    /// it reads as `false`, and `relayed` says why.
+    #[serde(default)]
     pub accepted: bool,
+    /// `true` on a direct session's `202` answer: the hub handed the prompt
+    /// to the session's machine, which has not answered yet. Neither a
+    /// commit nor a refusal; the machine's answer arrives on the session's
+    /// event stream as a [`PromptDeliveryEvent`] and answers a retry with
+    /// the same `operationId` (`specs/REST-Service/API.md` § Send Prompt to
+    /// Existing Session, "A direct session"). Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
     /// Stable journal identity for an attempted delivery. Absent when no
     /// operation was created (for example, context-limit rejection).
     #[serde(
@@ -3666,6 +3677,42 @@ pub struct SessionCacheWarmthEvent {
 
 /// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
 pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
+
+/// What became of a prompt the server relayed to a direct session's machine
+/// and answered `202 relayed` for (`specs/REST-Service/API.md` § Send Prompt
+/// to Existing Session, "A direct session"), on the session's event stream
+/// as SSE event [`PROMPT_DELIVERY_SSE_EVENT`]. Like `cache_warmth` it is not
+/// a timeline event: never persisted or replayed, and a client that decodes
+/// only `session` frames skips it. Exactly one of `answer`, `code` and
+/// `promptStatus` is set: the machine's answer, its silence, or a later
+/// status change of a prompt it answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDeliveryEvent {
+    pub session_id: String,
+    pub operation_id: String,
+    /// The HTTP status the machine answered with; `503` with `code`.
+    pub status: u16,
+    /// The machine's answer, as its own prompt route answers (a
+    /// [`SessionPromptResponse`] or a refusal), when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<serde_json::Value>,
+    /// `origin_no_answer` when the machine's stream dropped, or the wait
+    /// ended, before it answered: the prompt may or may not have been
+    /// delivered, and a retry with the same `operationId` is answered by the
+    /// machine's journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// A later change the machine reported for a prompt it already answered
+    /// (or is still delivering): `delivered` or `processed`, as
+    /// `promptStatus` on the prompt response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_status: Option<String>,
+}
+
+/// The SSE event type of a [`PromptDeliveryEvent`] frame.
+pub const PROMPT_DELIVERY_SSE_EVENT: &str = "prompt_delivery";
 
 /// What an inbox item waits on (`specs/Inbox-Prioritization.md`
 /// § "Inbox Items"). The spelling of `ah inbox list --kind`.
@@ -7445,6 +7492,57 @@ pub struct SessionBudgetOverrideApprovedEvent {
     pub timestamp: u64,
 }
 
+/// Spend circuit-breaker: no cap blocks a session paused by budget any more,
+/// so its budget hold is cleared without an approval
+/// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks"). The
+/// window it was paused by rolled over, or the policy no longer caps that
+/// window in the tripped unit. It names the ceiling that tripped; no
+/// `spend_budget_overrides` row stands behind it. It releases the session's
+/// budget pause as [`SessionBudgetOverrideApprovedEvent`] does, and the
+/// session's `SessionResumed` (deliverer `system`) follows it.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudgetConstraintExpiredEvent {
+    /// The scope of the ceiling that tripped, spelled as in
+    /// [`SessionBudgetCircuitBreakerTrippedEvent::scope`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window of the ceiling that tripped. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that tripped. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// When the hold was cleared: Unix timestamp in milliseconds, like the
+    /// other session-lifecycle events.
+    pub timestamp: u64,
+}
+
+impl SessionBudgetConstraintExpiredEvent {
+    /// The release of the ceiling `pause` stood on, at `timestamp`
+    /// (milliseconds since the Unix epoch).
+    #[must_use]
+    pub fn of_pause(pause: &BudgetPauseState, timestamp: u64) -> Self {
+        Self {
+            scope: pause.scope.as_bytes().to_vec(),
+            window: pause.window.as_bytes().to_vec(),
+            unit: pause.unit.as_bytes().to_vec(),
+            timestamp,
+        }
+    }
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -8939,6 +9037,12 @@ pub enum SessionEvent {
     /// the session store before it is published. Appended last so every
     /// earlier SSZ union index is unchanged.
     SessionSupervision(SessionSupervisionEvent),
+    /// Spend circuit-breaker: no cap blocks the budget-paused session any
+    /// more, and its hold is cleared without an approval
+    /// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it.
+    BudgetConstraintExpired(SessionBudgetConstraintExpiredEvent),
 }
 
 /// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
@@ -9589,6 +9693,7 @@ impl SessionEvent {
             SessionEvent::SessionResumedKind(event) => event.timestamp,
             // Unix milliseconds, like the other session-lifecycle events.
             SessionEvent::SessionSupervision(event) => event.timestamp,
+            SessionEvent::BudgetConstraintExpired(event) => event.timestamp,
         }
     }
 

@@ -887,7 +887,19 @@ Otherwise the phases are ordered around that step:
    (before anything slow, so a client that finds no PID file meanwhile sees a
    running daemon and does not start a second one), publishes the salvage-window extension (Phase 4b
    below), migrates the database, binds the advertised sockets, writes its PID
-   file (recording `serving`) and signals readiness. Only what accepting
+   file (recording `serving`) and signals readiness. A predecessor still
+   tearing its runtime down (step 3) may still hold its REST port. A
+   predecessor of this build does not: a daemon that stops without an
+   in-place exec closes every listening socket when its servers stop
+   (shutdown phase `rest-stop`), including the duplicates it keeps for an
+   exec, before it releases its PID file and instance lock. An older
+   predecessor kept those duplicates listening until its process exited. So
+   the successor retries that bind while it fails with "address in use" and the
+   predecessor's process still runs, for at most 30 s; a port in use with no
+   live predecessor is someone else's and fails the start at once. Binding
+   at once failed every hand-over of the 0.6.24 and 0.6.25 rollouts after
+   commit (issue
+   `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`). Only what accepting
    connections needs is awaited before the PID file; per-session and
    per-ledger-row work (the local resource reconciler's startup passes) runs in
    the background ([Auto-Daemonization.md](Auto-Daemonization.md) § _Startup:
@@ -1001,9 +1013,18 @@ it). The mechanism is `ah_server::exec_handover`; the daemon's side is
    request id, and the installed-version directory and store it publishes,
    step 4) and sends the daemon `SIGWINCH`, whose default disposition is to
    ignore it, so a daemon of an older build is not killed by it: the
-   coordinator reports that the request was not taken and names the operator action:
-   stop that daemon with its clean stop, `SIGTERM` by its pid (`kill -TERM <pid>`;
-   `ah` has no stop command), then rerun the activation.
+   coordinator then stops that daemon itself and continues (approved by the
+   operator on 2026-12-09, relayed by agent-upgrades), but only a daemon it
+   proves to be this user's Agent Harbor daemon of an older build: the PID file
+   is this user's and still names the pid, a daemon holds its instance lock,
+   the process is alive and this user's, and the version its PID file
+   advertises is not the target's. It sends that daemon `SIGTERM`, its clean
+   stop, waits up to 30 s for the process to exit and the instance lock to be
+   released, and then starts the target build as a client would (the pointer
+   already names it). What it cannot prove, or a daemon still running after
+   the wait, ends the activation with an error that names the operator action:
+   stop the daemon with `kill -TERM <pid>` (`ah` has no stop command), then
+   rerun the activation.
 3. **Check, then drain.** The daemon takes the request, runs the target
    (`--version` must succeed) and records `accepted` with the target's file
    identity (device, inode, size, modification time, mode and owner, the same

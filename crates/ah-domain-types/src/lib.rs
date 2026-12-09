@@ -13,6 +13,7 @@
 pub mod account_standing;
 pub mod active_proxy;
 pub mod agent;
+pub mod agent_config_names;
 pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod auto_answer_timing;

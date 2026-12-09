@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: resolved
   :recorded: 2026-12-08
-  :resolved: 2026-12-08
+  :resolved: 2026-12-09
   :observed_in: arch (x86-64 Linux), agent-harbor =agents= at =9586b5146069= plus the SAC-M8 residuals, Copilot CLI 1.0.105
   :area: =crates/ah-cli/src/agent/start.rs= (composing the first turn, =compose_first_turn_for=)
   :END:
@@ -37,41 +37,53 @@
   - Other agents without a system-prompt channel are likely affected the same
     way; only Copilot CLI was observed.
 
-* Resolution (2026-12-08, SAC-M8)
+* Resolution (2026-12-09, SAC-M8)
 
-  Operator decision (2026-12-08, relayed by sac-mgr): on an agent with no
-  system-prompt channel, the session preamble travels in the agent's native
-  instruction file at its session-private location (SAC-M3's instructions
-  channel), so the first user message is exactly what the user typed.
-  =AgentStartArgs::session_preamble_for_instruction_file=
-  (=crates/ah-cli/src/agent_config_launch.rs=) splits the composed first
-  turn into the preamble and the typed prompt (=SessionPreamble::split=) for
-  a fresh or seeded launch with a prompt, in a managed home, of an agent the
-  snapshot's system text has no channel on. The instructions emitter
-  (=crates/ah-agents/src/agent_config/instructions.rs=) puts the preamble at
-  the head of the instruction file, before the user's instructions, and
-  =apply_to_launch= gives the agent the typed line alone. Without a usable
-  file (no file form, host home, location occupied, remote executor) the
-  turn is unchanged. Claude Code, continuations and empty starts (preamble on
-  the first follow-up, delivered once) are unchanged.
+  Operator decision (2026-12-09, relayed by sac-mgr), replacing the first
+  fix (the preamble in the agent's instruction file, commit =e9d9671c8887=,
+  now reverted): the session preamble stays where it is (the system-prompt
+  channel, or the first turn), and the launch prompt is delivered as a
+  separate user message, typed into the running session once the agent is
+  ready, exactly as the user would type it.
 
-  Regression tests: =sac_m8_launch_prompt_reaches_the_agent_alone_and_the_preamble_rides_its_file=
-  (=crates/ah-cli/tests/agent_config_sac_m2.rs=; the real =ah= with a
-  recording stand-in for Codex, Gemini CLI, Qwen Code, Copilot CLI, OpenCode,
-  Goose, Grok, Amp and Antigravity CLI: the argument is exactly
-  =/review src/lib.rs=, the preamble heads the instruction file while the
-  agent runs, and the file is gone afterwards),
-  =sac_m8_preamble_and_instructions_share_the_file_in_order=,
-  =sac_m8_session_preamble_heads_the_instruction_file=
-  (=crates/ah-agents/tests/agent_config_sac_m3.rs=) and
-  =an_empty_start_keeps_its_preamble_for_the_first_follow_up=. The real-agent
-  case is =sac_m8_launch_prompt_command_expands_in_real_agent=
+  For an interactive launch of an agent with no system-prompt channel,
+  =AgentStartArgs::first_turn_before_typed_launch_prompt=
+  (=crates/ah-cli/src/agent/start.rs=) takes the prompt out of the composed
+  first turn (=first_turn_without_launch_prompt=), and =run_launch= hands it
+  to the recorder that owns the agent's terminal before the agent starts
+  (=hand_launch_prompt_to_recorder=, the recorder IPC request
+  =LaunchPrompt= in =crates/ah-recorder/src/ipc.rs=). The first turn then
+  carries the preamble alone. The recorder holds the prompt first in the
+  queue it types delivered messages from
+  (=TuiInjectionHost::enqueue_launch_prompt=,
+  =crates/ah-tui/src/notification_inject.rs=) and types it through the same
+  gate, paste and submit as a message delivered over the terminal
+  (=specs/Session-Lifecycle.md= § Unified Delivery), after the agent's first
+  turn has ended. It applies where the recorder can observe that boundary:
+  the agent's TUI-injection contract is verified for the version it reports
+  (=launch_prompt_turn_signal=), and the launch installs the agent's
+  turn-boundary hooks for it. Otherwise (no recorder, no verified contract, a
+  headless launch, a continuation, an empty start) the prompt follows the
+  preamble in the first turn, as before.
+
+  Regression tests: =sac_m8_launch_prompt_is_typed_as_its_own_turn_after_the_preamble=
+  (=crates/ah-cli/tests/agent_config_sac_m2.rs=; the real =ah= and recorder
+  with a stand-in TUI for Codex, Gemini CLI, Qwen Code, Copilot CLI,
+  OpenCode, Goose, Grok and Antigravity CLI: the first turn carries the
+  preamble and not the line, and the agent then reads exactly
+  =/review src/lib.rs= as a turn of its own; Amp, with no verified
+  contract, keeps the line behind the preamble),
+  =the_launch_prompt_is_typed_after_the_first_turn_once_and_first=
+  (=crates/ah-tui/src/notification_inject.rs=) and
+  =a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_end=
+  (=crates/ah-cli/src/agent/start_tests.rs=). The real-agent case is
+  =sac_m8_launch_prompt_command_expands_in_real_agent=
   (=crates/ah-cli/tests/agent_config_sac_m8.rs=), not yet run. Spec:
-  =specs/Configuration.md= § "The session preamble of an =assembly= launch"
-  and =specs/Shared-Agent-Configuration/Instructions-and-Rules.md= § Delivery,
-  pending approval.
+  =specs/Configuration.md= § "The launch prompt of an =assembly= launch" and
+  =specs/Shared-Agent-Configuration/Commands.md= ("A command as the launch
+  prompt"), pending approval.
 
-  ZCode is not in the deterministic test (operator rule: zcode is never run
-  here; its launcher is not exercised even with a stand-in). Cursor CLI, Muse
-  and MiniMax Code have no instruction file, so their preamble still rides
-  the first turn.
+  Copilot CLI's TUI-injection contract is verified for 1.0.40 only, so the
+  1.0.105 this issue was observed on keeps the line behind the preamble until
+  that row is re-verified for it. A headless launch is unchanged: it has no
+  running session to type into.
