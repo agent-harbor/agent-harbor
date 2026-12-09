@@ -13,6 +13,9 @@ use ah_domain_types::sandbox::HostView;
 use clap::Parser as _;
 use std::collections::BTreeMap;
 
+/// The launch path these tests admit for (`ah agent start`).
+const AGENT_START: LinuxLocalLaunchPath = LinuxLocalLaunchPath::AgentStart;
+
 #[derive(clap::Parser, Debug)]
 struct Cli {
     #[command(flatten)]
@@ -251,7 +254,8 @@ fn configured_limits_reach_the_spec() {
         resolved.spec.limits.memory_max().map(|s| s.bytes()),
         Some(333 * 1024 * 1024)
     );
-    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths()).expect("lowers");
+    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths(), AGENT_START)
+        .expect("lowers");
     let limits = lowered.limits.expect("limits");
     assert_eq!(limits.pids_max, Some(77));
     assert_eq!(limits.memory_max.as_deref(), Some("349175808"));
@@ -307,7 +311,8 @@ fn linux_local_admits_its_measured_fields_and_refuses_io_max() {
             &profile_config(profile.clone()),
         )
         .expect("resolves");
-        let admitted = admit_sandbox(&resolved.spec, &sensitive_data_paths()).expect("admitted");
+        let admitted =
+            admit_sandbox(&resolved.spec, &sensitive_data_paths(), AGENT_START).expect("admitted");
         assert_eq!(
             admitted.settings.allow_network,
             Some(false),
@@ -324,8 +329,8 @@ fn linux_local_admits_its_measured_fields_and_refuses_io_max() {
         &profile_config(serde_json::json!({"limits": {"io-max": "8:0 rbps=1000"}})),
     )
     .expect("resolves");
-    let refused =
-        admit_sandbox(&resolved.spec, &sensitive_data_paths()).expect_err("io.max is refused");
+    let refused = admit_sandbox(&resolved.spec, &sensitive_data_paths(), AGENT_START)
+        .expect_err("io.max is refused");
     assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
     assert!(refused.to_string().contains("limits.io_max"), "{refused}");
     // The negative control: an unrestricted network lowers to an open uplink.
@@ -335,8 +340,36 @@ fn linux_local_admits_its_measured_fields_and_refuses_io_max() {
         &profile_config(serde_json::json!({"network": "host"})),
     )
     .expect("resolves");
-    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths()).expect("lowers");
+    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths(), AGENT_START)
+        .expect("lowers");
     assert_eq!(lowered.allow_network, Some(true));
+}
+
+/// `tmpfs-size` defaults relative to the spec's own `memory-max`, so a
+/// launch that sets only `--memory-max` has not set it and `ah agent start`
+/// admits it; an explicit `--tmpfs-size`, which `ah agent start` does not
+/// apply, is refused there naming the field, and `ah sandbox`, which applies
+/// it, admits it (SBP-M4).
+#[cfg(target_os = "linux")]
+#[test]
+fn tmpfs_size_is_refused_only_where_unenforced_and_only_when_set() {
+    let memory_only = resolve(&["--memory-max", "1G"]).expect("resolves");
+    admit_sandbox(&memory_only.spec, &sensitive_data_paths(), AGENT_START)
+        .expect("an unset tmpfs-size is its default");
+    let sized = resolve(&["--tmpfs-size", "64m"]).expect("resolves");
+    let refused = admit_sandbox(&sized.spec, &sensitive_data_paths(), AGENT_START)
+        .expect_err("ah agent start does not apply it");
+    assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
+    assert!(
+        refused.to_string().contains("`filesystem.tmpfs_size`"),
+        "{refused}"
+    );
+    admit_sandbox(
+        &sized.spec,
+        &sensitive_data_paths(),
+        LinuxLocalLaunchPath::Sandbox,
+    )
+    .expect("ah sandbox applies it");
 }
 
 /// A devcontainer spec with an egress allowlist is refused naming `network`
@@ -365,7 +398,7 @@ fn a_devcontainer_refuses_each_unmeasured_field() {
             &profile_config(profile.clone()),
         )
         .expect("resolves");
-        let refused = admit_sandbox(&resolved.spec, &sensitive_data_paths())
+        let refused = admit_sandbox(&resolved.spec, &sensitive_data_paths(), AGENT_START)
             .expect_err("an unmeasured field is refused");
         assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID], "{profile}");
         assert!(refused.to_string().contains(field), "{profile}: {refused}");
@@ -376,7 +409,8 @@ fn a_devcontainer_refuses_each_unmeasured_field() {
         &profile_config(serde_json::json!({"kind": "devcontainer"})),
     )
     .expect("resolves");
-    let admitted = admit_sandbox(&resolved.spec, &sensitive_data_paths()).expect("admitted");
+    let admitted =
+        admit_sandbox(&resolved.spec, &sensitive_data_paths(), AGENT_START).expect("admitted");
     assert!(
         admitted.linux_local.is_none(),
         "a guest has no local lowering"
@@ -409,7 +443,7 @@ fn lowering_refuses_each_field_no_launch_path_enforces() {
             &profile_config(profile.clone()),
         )
         .expect("resolves");
-        let refused = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths())
+        let refused = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths(), AGENT_START)
             .expect_err("not enforced");
         assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID], "{profile}");
         assert!(refused.to_string().contains(field), "{refused}");
@@ -421,7 +455,8 @@ fn lowering_refuses_each_field_no_launch_path_enforces() {
         &profile_config(serde_json::json!({"network": "host"})),
     )
     .expect("resolves");
-    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths()).expect("lowers");
+    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths(), AGENT_START)
+        .expect("lowers");
     assert_eq!(lowered.allow_network, Some(true));
 }
 
@@ -433,7 +468,7 @@ fn the_sensitive_state_is_not_handed_over_as_a_user_blacklist() {
         !sensitive.is_empty(),
         "vacuity: the host has an Agent Harbor state set"
     );
-    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive).expect("lowers");
+    let lowered = lower_to_sandbox_config(&resolved.spec, &sensitive, AGENT_START).expect("lowers");
     assert_eq!(lowered.blacklist_paths, vec!["/mine".to_string()]);
 }
 
@@ -470,20 +505,26 @@ fn a_third_party_confinement_spec_is_never_lowered() {
         resolved.spec.confinement.is_some(),
         "the built-in carries its confinement"
     );
-    let refused = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths())
+    let refused = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths(), AGENT_START)
         .expect_err("a confinement spec is not lowered");
     assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
 
     let mut only_confinement = resolved.spec.clone();
     only_confinement.network = NetworkPolicy::None;
     only_confinement.filesystem.host_view = HostView::Full;
-    let refused = lower_to_sandbox_config(&only_confinement, &sensitive_data_paths())
+    // The profile also turns the nesting and `process` switches off, which
+    // Linux `local` refuses as not enforced yet (SBP-M4); the `local`
+    // defaults leave the confinement the only field to refuse.
+    let local = resolve(&[]).expect("local").spec;
+    only_confinement.nesting = local.nesting;
+    only_confinement.process = local.process.clone();
+    let refused = lower_to_sandbox_config(&only_confinement, &sensitive_data_paths(), AGENT_START)
         .expect_err("the confinement alone is refused");
     assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
     assert!(refused.to_string().contains("confinement"), "{refused}");
 
     // Negative control: the same spec without the confinement lowers.
     only_confinement.confinement = None;
-    lower_to_sandbox_config(&only_confinement, &sensitive_data_paths())
+    lower_to_sandbox_config(&only_confinement, &sensitive_data_paths(), AGENT_START)
         .expect("without the confinement it lowers");
 }

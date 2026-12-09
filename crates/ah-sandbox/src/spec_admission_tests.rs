@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use ah_domain_types::sandbox::SandboxSpec;
+use ah_domain_types::sandbox::{HostView, SandboxSpec};
 use serde_json::{Value, json};
 
 use super::*;
@@ -24,7 +24,9 @@ use crate::grant_router::{GrantRouterPolicy, HostFacts, ProfileSelection, gate_n
 const SENSITIVE: &str = "/home/u/.local/share/agent-harbor";
 
 /// The spec a `kind`'s built-in profile resolves to with nothing set: the
-/// catalog's defaults, host-relative limits, the sensitive state hidden.
+/// catalog's defaults (`debug`, `containers` and `vm` on, `allow-kvm` off,
+/// executable mappings allowed, the escape hatch allowed), host-relative
+/// limits, the sensitive state hidden.
 fn defaults_json(kind: &str) -> Value {
     let mut backend = json!({ "kind": kind });
     if kind == "vm" {
@@ -43,9 +45,9 @@ fn defaults_json(kind: &str) -> Value {
             "tmpfs_size": 268435456u64,
         },
         "network": { "mode": "none" },
-        "nesting": { "containers": false, "vms": false, "kvm": false },
-        "process": { "debug": false, "mmap_exec": { "policy": "allow", "allowlist": [] } },
-        "escape": "denied",
+        "nesting": { "containers": true, "vms": true, "kvm": false },
+        "process": { "debug": true, "mmap_exec": { "policy": "allow", "allowlist": [] } },
+        "escape": "allowed",
         "limits": { "pids_max": 4096, "memory_max": 8589934592u64, "io_max": [] },
     })
 }
@@ -62,9 +64,9 @@ fn with_row(kind: &str, row: MatrixRow) -> SandboxSpec {
         MatrixRow::HostView => doc["filesystem"]["host_view"] = json!("system"),
         MatrixRow::Mode => doc["filesystem"]["access"] = json!("static"),
         MatrixRow::TmpfsSize => doc["filesystem"]["tmpfs_size"] = json!(1073741824u64),
-        MatrixRow::Nesting => doc["nesting"]["containers"] = json!(true),
-        MatrixRow::Process => doc["process"]["debug"] = json!(true),
-        MatrixRow::Escape => doc["escape"] = json!("allowed"),
+        MatrixRow::Nesting => doc["nesting"]["containers"] = json!(false),
+        MatrixRow::Process => doc["process"]["debug"] = json!(false),
+        MatrixRow::Escape => doc["escape"] = json!("denied"),
         MatrixRow::NetworkAllowlist => {
             doc["network"] =
                 json!({ "mode": "allowlist", "hosts": ["example.com"], "cidrs": ["192.0.2.0/24"] });
@@ -81,13 +83,32 @@ fn with_row(kind: &str, row: MatrixRow) -> SandboxSpec {
     parse(&doc)
 }
 
+/// The admission of a `kind` spec, with its defaults and no launch path
+/// named (a Linux `local` spec is then refused what either path leaves
+/// unenforced).
 fn admission(kind: &str) -> LinuxHostAdmission<'static> {
     LinuxHostAdmission {
         sensitive_paths: vec![PathBuf::from(SENSITIVE)],
-        guest_defaults: (kind != "local").then(|| parse(&defaults_json(kind))),
+        defaults: Some(parse(&defaults_json(kind))),
+        launch_path: None,
         witness: None,
     }
 }
+
+/// [`admission`] of a `local` spec run by `path`.
+fn local_admission(path: Option<LinuxLocalLaunchPath>) -> LinuxHostAdmission<'static> {
+    LinuxHostAdmission {
+        launch_path: path,
+        ..admission("local")
+    }
+}
+
+/// The two Linux `local` launch paths and the unnamed one.
+const LAUNCH_PATHS: [Option<LinuxLocalLaunchPath>; 3] = [
+    None,
+    Some(LinuxLocalLaunchPath::Sandbox),
+    Some(LinuxLocalLaunchPath::AgentStart),
+];
 
 fn expected_field(row: MatrixRow) -> &'static str {
     match row {
@@ -106,10 +127,14 @@ fn expected_field(row: MatrixRow) -> &'static str {
 }
 
 /// Every cell of every Linux-host backend: an admitted cell (measured, or
-/// unmeasured but still admitted on Linux `local`) admits the field, a
-/// refused or gated (without a witness) cell refuses it naming the field,
-/// and nothing else is refused. Negative control per backend: its
-/// defaults are admitted, so a refusal is the row's field.
+/// Linux `local`'s still unmeasured `escape`) admits the field, a refused
+/// or gated (without a witness) cell refuses it naming the field, and
+/// nothing else is refused. [`with_row`]'s value of an until-enforced row
+/// (`tmpfs_size` 1 GiB, `containers = false`, `debug = false`) is one no
+/// launch path enforces but `ah sandbox`'s `tmpfs_size`, so it is refused
+/// on Linux `local` unless the launch path is `ah sandbox` and the row
+/// `tmpfs_size`. Negative control per backend and launch path: its defaults
+/// are admitted, so a refusal is the row's field.
 #[test]
 fn every_linux_host_cell_admits_or_refuses_its_field() {
     let mut cells = 0;
@@ -118,40 +143,56 @@ fn every_linux_host_cell_admits_or_refuses_its_field() {
         ("devcontainer", LinuxHostBackend::Devcontainer),
         ("vm", LinuxHostBackend::Vm),
     ] {
-        let admission = admission(kind);
-        admit_on_linux_host(&parse(&defaults_json(kind)), &admission)
-            .unwrap_or_else(|refusal| panic!("{kind} defaults must be admitted: {refusal}"));
-        for row in MatrixRow::ALL {
-            cells += 1;
-            let outcome = admit_on_linux_host(&with_row(kind, row), &admission);
-            match linux_host_cell(backend, row) {
-                Cell::Admitted | Cell::AdmittedUnmeasured => {
-                    outcome.unwrap_or_else(|r| panic!("{kind} {row:?} must be admitted: {r}"));
-                }
-                Cell::Refused | Cell::Gated => {
-                    let refusal = outcome.expect_err(&format!("{kind} {row:?} must refuse"));
+        for path in LAUNCH_PATHS {
+            let admission = LinuxHostAdmission {
+                launch_path: path,
+                ..admission(kind)
+            };
+            admit_on_linux_host(&parse(&defaults_json(kind)), &admission).unwrap_or_else(
+                |refusal| panic!("{kind} {path:?} defaults must be admitted: {refusal}"),
+            );
+            for row in MatrixRow::ALL {
+                cells += 1;
+                let outcome = admit_on_linux_host(&with_row(kind, row), &admission);
+                let admitted = match linux_host_cell(backend, row) {
+                    Cell::Admitted | Cell::AdmittedUnmeasured => true,
+                    Cell::Refused | Cell::Gated => false,
+                    Cell::UntilEnforced => {
+                        row == MatrixRow::TmpfsSize && path == Some(LinuxLocalLaunchPath::Sandbox)
+                    }
+                };
+                if admitted {
+                    outcome.unwrap_or_else(|r| {
+                        panic!("{kind} {path:?} {row:?} must be admitted: {r}")
+                    });
+                } else {
+                    let refusal =
+                        outcome.expect_err(&format!("{kind} {path:?} {row:?} must refuse"));
                     assert_eq!(refusal.field, expected_field(row), "{kind} {row:?}");
                     assert_eq!(refusal.backend.as_str(), kind);
                 }
             }
         }
     }
-    assert_eq!(cells, 36, "three backends by twelve rows");
+    assert_eq!(
+        cells, 108,
+        "three backends by three launch paths by twelve rows"
+    );
 }
 
 /// The matrix itself, as the spec's table states it for a Linux host.
 #[test]
 fn the_linux_host_matrix_matches_the_spec_table() {
-    use Cell::{Admitted, AdmittedUnmeasured, Gated, Refused};
+    use Cell::{Admitted, AdmittedUnmeasured, Gated, Refused, UntilEnforced};
     let expected = [
         (MatrixRow::PathClasses, [Admitted, Refused, Refused]),
         (MatrixRow::HostView, [Admitted, Refused, Refused]),
         (MatrixRow::Mode, [Admitted, Refused, Refused]),
-        (MatrixRow::TmpfsSize, [AdmittedUnmeasured, Refused, Refused]),
+        (MatrixRow::TmpfsSize, [UntilEnforced, Refused, Refused]),
         (MatrixRow::NetworkAllowlist, [Admitted, Refused, Refused]),
         (MatrixRow::NetworkBrokered, [Admitted, Refused, Refused]),
-        (MatrixRow::Nesting, [AdmittedUnmeasured, Refused, Refused]),
-        (MatrixRow::Process, [AdmittedUnmeasured, Refused, Refused]),
+        (MatrixRow::Nesting, [UntilEnforced, Refused, Refused]),
+        (MatrixRow::Process, [UntilEnforced, Refused, Refused]),
         (MatrixRow::Escape, [AdmittedUnmeasured, Refused, Refused]),
         (MatrixRow::Limits, [Admitted, Refused, Refused]),
         (MatrixRow::IoMax, [Refused, Refused, Refused]),
@@ -212,7 +253,7 @@ fn a_guest_refuses_each_field_of_a_row() {
                 json!({ "quota_us": 50000, "period_us": 100000 }),
                 "limits.cpu_max",
             ),
-            ("/nesting/vms", json!(true), "nesting.vms"),
+            ("/nesting/vms", json!(false), "nesting.vms"),
             ("/nesting/kvm", json!(true), "nesting.kvm"),
             (
                 "/process/mmap_exec",
@@ -240,7 +281,7 @@ fn a_guest_refuses_each_field_of_a_row() {
         let mut static_defaults = defaults_json(kind);
         static_defaults["filesystem"]["access"] = json!("static");
         let static_admission = LinuxHostAdmission {
-            guest_defaults: Some(parse(&static_defaults)),
+            defaults: Some(parse(&static_defaults)),
             ..self::admission(kind)
         };
         let refusal = admit_on_linux_host(&parse(&defaults_json(kind)), &static_admission)
@@ -254,67 +295,193 @@ fn a_guest_refuses_each_field_of_a_row() {
     }
 }
 
-/// Linux `local`'s unmeasured cells stay admitted, whichever value each of
-/// their fields takes (both values of every switch), pending the operator's
-/// decision on refusing them; the lowering carries each value through.
+/// `defaults_json(kind)` with the value at `pointer` (`/escape`,
+/// `/nesting/kvm`, …) replaced by `value`.
+fn with_value(kind: &str, pointer: &str, value: &Value) -> Value {
+    let mut doc = defaults_json(kind);
+    let (parent, key) = pointer.rsplit_once('/').expect("a parent");
+    let parent = if parent.is_empty() {
+        doc.as_object_mut()
+    } else {
+        doc.pointer_mut(parent).and_then(Value::as_object_mut)
+    };
+    parent.expect(pointer).insert(key.to_string(), value.clone());
+    doc
+}
+
+/// Linux `local` refuses each value of its until-enforced fields that the
+/// launch path does not enforce, naming the field and the value and saying
+/// it is not enforced yet, and admits the default and each value the path
+/// enforces, carrying it into the lowering (SBP-M4, measured through `ah
+/// sandbox` and `ah agent start`). `vms` and the `mmap_exec` policy are read
+/// by no launcher; `containers = false` and `debug = false` deny nothing;
+/// `ah agent start` applies neither `tmpfs_size` nor `containers = true`;
+/// `kvm = true` exposes `/dev/kvm`, as asked. `escape` is still admitted
+/// either way (its refusal waits on the REST substrate's specification).
 #[test]
-fn linux_local_admits_each_value_of_its_unmeasured_fields() {
-    let admission = admission("local");
-    for (pointer, value) in [
-        ("/filesystem/tmpfs_size", json!(0u64)),
-        ("/filesystem/tmpfs_size", json!(1073741824u64)),
-        ("/nesting/containers", json!(true)),
-        ("/nesting/vms", json!(true)),
-        ("/nesting/kvm", json!(true)),
-        ("/process/debug", json!(true)),
+fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
+    use LinuxLocalLaunchPath::{AgentStart, Sandbox};
+    // (pointer, value, launch paths that admit it, the refused field).
+    let cases: [(&str, Value, &[LinuxLocalLaunchPath], &str); 12] = [
+        (
+            "/filesystem/tmpfs_size",
+            json!(0u64),
+            &[Sandbox],
+            "filesystem.tmpfs_size",
+        ),
+        (
+            "/filesystem/tmpfs_size",
+            json!(1073741824u64),
+            &[Sandbox],
+            "filesystem.tmpfs_size",
+        ),
+        (
+            "/nesting/containers",
+            json!(false),
+            &[],
+            "nesting.containers",
+        ),
+        ("/nesting/vms", json!(false), &[], "nesting.vms"),
+        ("/nesting/kvm", json!(true), &[Sandbox, AgentStart], ""),
+        ("/process/debug", json!(false), &[], "process.debug"),
+        (
+            "/process/mmap_exec",
+            json!({ "policy": "deny", "allowlist": [] }),
+            &[],
+            "process.mmap_exec.policy",
+        ),
         (
             "/process/mmap_exec",
             json!({ "policy": "deny-with-allowlist", "allowlist": ["/usr/bin/node"] }),
+            &[],
+            "process.mmap_exec.policy",
         ),
-        ("/escape", json!("allowed")),
-        ("/escape", json!("denied")),
-    ] {
-        let mut doc = defaults_json("local");
-        let (parent, key) = pointer.rsplit_once('/').expect("a parent");
-        let parent = if parent.is_empty() {
-            doc.as_object_mut()
-        } else {
-            doc.pointer_mut(parent).and_then(Value::as_object_mut)
-        };
-        parent.expect(pointer).insert(key.to_string(), value.clone());
-        let spec = parse(&doc);
-        let Ok(Admitted::LinuxLocal(lowering)) = admit_on_linux_host(&spec, &admission) else {
-            panic!("local {pointer} = {value} must be admitted");
-        };
-        assert_eq!(
-            lowering.tmpfs_size_bytes,
-            spec.filesystem.tmpfs_size.bytes()
-        );
-        assert_eq!(
-            (lowering.containers, lowering.vms, lowering.kvm),
-            (spec.nesting.containers, spec.nesting.vms, spec.nesting.kvm),
-            "{pointer}"
-        );
-        assert_eq!(lowering.debug, spec.process.debug, "{pointer}");
-        assert_eq!(lowering.mmap_exec_policy, spec.process.mmap_exec.policy);
-        assert_eq!(
-            lowering.allow_escape,
-            spec.escape == ah_domain_types::sandbox::EscapePolicy::Allowed,
-            "{pointer}"
-        );
+        (
+            "/process/mmap_exec",
+            json!({ "policy": "allow", "allowlist": ["/usr/bin/node"] }),
+            &[],
+            "process.mmap_exec.allowlist",
+        ),
+        ("/escape", json!("denied"), &[Sandbox, AgentStart], ""),
+        ("/escape", json!("allowed"), &[Sandbox, AgentStart], ""),
+        ("/nesting/kvm", json!(false), &[Sandbox, AgentStart], ""),
+    ];
+    for (pointer, value, admitted_on, field) in cases {
+        let spec = parse(&with_value("local", pointer, &value));
+        for path in LAUNCH_PATHS {
+            // An unnamed path is admitted only what both paths enforce.
+            let admitted = match path {
+                Some(path) => admitted_on.contains(&path),
+                None => [Sandbox, AgentStart].iter().all(|p| admitted_on.contains(p)),
+            };
+            match admit_on_linux_host(&spec, &local_admission(path)) {
+                Ok(Admitted::LinuxLocal(lowering)) if admitted => {
+                    assert_eq!(
+                        lowering.tmpfs_size_bytes,
+                        spec.filesystem.tmpfs_size.bytes()
+                    );
+                    assert_eq!(
+                        (lowering.containers, lowering.vms, lowering.kvm),
+                        (spec.nesting.containers, spec.nesting.vms, spec.nesting.kvm),
+                        "{pointer}"
+                    );
+                    assert_eq!(lowering.debug, spec.process.debug, "{pointer}");
+                    assert_eq!(
+                        lowering.allow_escape,
+                        spec.escape == ah_domain_types::sandbox::EscapePolicy::Allowed,
+                        "{pointer}"
+                    );
+                }
+                Err(refusal) if !admitted => {
+                    assert_eq!(refusal.field, field, "{pointer} = {value} on {path:?}");
+                    assert_eq!(refusal.backend.as_str(), "local");
+                    let text = refusal.to_string();
+                    assert!(
+                        text.contains(&format!("`{field}`"))
+                            && text.contains("not enforced on this backend yet"),
+                        "{text}"
+                    );
+                }
+                other => panic!(
+                    "local {pointer} = {value} on {path:?}: expected admitted = {admitted}, got \
+                     {other:?}"
+                ),
+            }
+        }
     }
+    // The refusal names the value and the default.
+    let refusal = admit_on_linux_host(
+        &parse(&with_value("local", "/process/debug", &json!(false))),
+        &local_admission(Some(Sandbox)),
+    )
+    .expect_err("debug = false");
+    assert!(
+        refusal.reason.contains("process.debug = false")
+            && refusal.reason.contains("only the default, true,"),
+        "{refusal}"
+    );
 }
 
-/// A guest spec needs its kind's defaults; without them, or with another
-/// kind's, it is refused naming `backend` rather than admitted blind.
+/// The comparison is with the defaults the launch names, not with fixed
+/// values: against defaults with `containers`, `kvm` and `debug` off and
+/// executable mappings denied, turning each on (or allowing mappings) is a
+/// value the path enforces where measured so, and `containers = true` is
+/// still refused on `ah agent start`, which hides `/dev/fuse` whatever it
+/// says.
 #[test]
-fn a_guest_without_its_defaults_is_refused_naming_backend() {
-    let spec = parse(&defaults_json("devcontainer"));
-    let refusal =
-        admit_on_linux_host(&spec, &LinuxHostAdmission::default()).expect_err("no defaults");
-    assert_eq!(refusal.field, "backend");
-    let refusal = admit_on_linux_host(&spec, &admission("vm")).expect_err("vm defaults");
-    assert_eq!(refusal.field, "backend");
+fn linux_local_compares_with_the_defaults_it_is_given() {
+    use LinuxLocalLaunchPath::{AgentStart, Sandbox};
+    let mut tight = defaults_json("local");
+    tight["nesting"] = json!({ "containers": false, "vms": true, "kvm": false });
+    tight["process"] =
+        json!({ "debug": false, "mmap_exec": { "policy": "deny", "allowlist": [] } });
+    let defaults = parse(&tight);
+    let given = |path| LinuxHostAdmission {
+        defaults: Some(defaults.clone()),
+        launch_path: Some(path),
+        ..admission("local")
+    };
+    for path in [Sandbox, AgentStart] {
+        admit_on_linux_host(&defaults, &given(path)).expect("the defaults");
+        for (pointer, value) in [
+            ("/process/debug", json!(true)),
+            (
+                "/process/mmap_exec",
+                json!({ "policy": "allow", "allowlist": [] }),
+            ),
+            ("/nesting/kvm", json!(true)),
+        ] {
+            let mut doc = tight.clone();
+            let (parent, key) = pointer.rsplit_once('/').expect("a parent");
+            doc.pointer_mut(parent)
+                .and_then(Value::as_object_mut)
+                .expect(pointer)
+                .insert(key.to_string(), value.clone());
+            admit_on_linux_host(&parse(&doc), &given(path))
+                .unwrap_or_else(|r| panic!("{pointer} = {value} on {path:?}: {r}"));
+        }
+    }
+    let mut doc = tight.clone();
+    doc["nesting"]["containers"] = json!(true);
+    admit_on_linux_host(&parse(&doc), &given(Sandbox)).expect("ah sandbox exposes /dev/fuse");
+    let refusal = admit_on_linux_host(&parse(&doc), &given(AgentStart))
+        .expect_err("ah agent start hides /dev/fuse");
+    assert_eq!(refusal.field, "nesting.containers");
+}
+
+/// A spec needs its kind's defaults, a `local` one as a guest does; without
+/// them, or with another kind's, it is refused naming `backend` rather than
+/// admitted blind.
+#[test]
+fn a_spec_without_its_kinds_defaults_is_refused_naming_backend() {
+    for (kind, other) in [("devcontainer", "vm"), ("local", "devcontainer")] {
+        let spec = parse(&defaults_json(kind));
+        let refusal =
+            admit_on_linux_host(&spec, &LinuxHostAdmission::default()).expect_err("no defaults");
+        assert_eq!(refusal.field, "backend", "{kind}");
+        let refusal = admit_on_linux_host(&spec, &admission(other)).expect_err("other defaults");
+        assert_eq!(refusal.field, "backend", "{kind}");
+    }
 }
 
 /// `disabled` enforces nothing and admits every spec.

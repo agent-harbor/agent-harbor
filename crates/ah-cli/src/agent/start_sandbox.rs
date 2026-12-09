@@ -156,6 +156,7 @@ impl AgentStartArgs {
             self.sandbox_settings = crate::sandbox_selection::lower_to_sandbox_config(
                 &resolved.spec,
                 &crate::sandbox_selection::sensitive_data_paths(),
+                crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart,
             )?;
         }
         Ok(())
@@ -212,6 +213,7 @@ impl AgentStartArgs {
             Some(resolved) => Ok(crate::sandbox_selection::admit_sandbox(
                 &resolved.spec,
                 &crate::sandbox_selection::sensitive_data_paths(),
+                crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart,
             )?
             .linux_local),
             None => Ok(None),

@@ -1573,6 +1573,7 @@ impl SandboxRunArgs {
         crate::sandbox_selection::admit_sandbox(
             &resolved.spec,
             &crate::sandbox_selection::sensitive_data_paths(),
+            crate::sandbox_selection::LinuxLocalLaunchPath::Sandbox,
         )
     }
 

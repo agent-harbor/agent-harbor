@@ -188,20 +188,22 @@ and names the field. It never ignores the field. This is what makes "the same
 spec behaves the same on every command" hold across backends of differing
 capability.
 
-| Field                                        | Linux `local`   | macOS `local` | Windows `local` | `devcontainer` | `vm`    |
-| -------------------------------------------- | --------------- | ------------- | --------------- | -------------- | ------- |
-| `filesystem` path classes                    | ✓               | ✓             | ✓               | refused        | refused |
-| `filesystem.host_view`                       | ✓               | ☐ measure     | ☐ measure       | refused        | refused |
-| `filesystem.access` (`mode`)                 | ✓               | ☐ measure     | ☐ measure       | refused        | refused |
-| `filesystem.tmpfs_size`                      | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
-| `network: Allowlist`                         | ✓ dns+nft       | ☐ measure     | ☐ measure       | refused        | refused |
-| `network: Brokered`                          | ✓ egress broker | ☐ measure     | ☐ measure       | refused        | refused |
-| `nesting` (`containers`, `vms`, `kvm`)       | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
-| `process` (`debug`, `mmap_exec`)             | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
-| `escape`                                     | ☐ measure       | ☐ measure     | ☐ measure       | refused        | refused |
-| `limits` (`pids_max`, `memory_*`, `cpu_max`) | ✓ cgroups v2    | ☐ measure     | ✓ Job Objects   | refused        | refused |
-| `limits.io_max`                              | refused         | ☐ measure     | ☐ measure       | refused        | refused |
-| `confinement`                                | ✓ (gated)       | refused       | refused         | refused        | refused |
+| Field                                        | Linux `local`                                       | macOS `local` | Windows `local` | `devcontainer` | `vm`    |
+| -------------------------------------------- | --------------------------------------------------- | ------------- | --------------- | -------------- | ------- |
+| `filesystem` path classes                    | ✓                                                   | ✓             | ✓               | refused        | refused |
+| `filesystem.host_view`                       | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.access` (`mode`)                 | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.tmpfs_size`                      | ✓ `ah sandbox`; refused on `ah agent start` ¹       | ☐ measure     | ☐ measure       | refused        | refused |
+| `network: Allowlist`                         | ✓ dns+nft                                           | ☐ measure     | ☐ measure       | refused        | refused |
+| `network: Brokered`                          | ✓ egress broker                                     | ☐ measure     | ☐ measure       | refused        | refused |
+| `nesting` (`containers`, `vms`, `kvm`)       | refused: `containers` or `vms` off ¹                | ☐ measure     | ☐ measure       | refused        | refused |
+| `process` (`debug`, `mmap_exec`)             | refused: `debug` off, any `mmap_exec` restriction ¹ | ☐ measure     | ☐ measure       | refused        | refused |
+| `escape`                                     | admitted, either value ¹                            | ☐ measure     | ☐ measure       | refused        | refused |
+| `limits` (`pids_max`, `memory_*`, `cpu_max`) | ✓ cgroups v2                                        | ☐ measure     | ✓ Job Objects   | refused        | refused |
+| `limits.io_max`                              | refused                                             | ☐ measure     | ☐ measure       | refused        | refused |
+| `confinement`                                | ✓ (gated)                                           | refused       | refused         | refused        | refused |
+
+¹ The Linux `local` launch paths, below.
 
 A ✓ cell is backed by an end-to-end test that observes the enforcement from
 inside the sandbox against an unconfined control. A "refused" or
@@ -209,15 +211,46 @@ inside the sandbox against an unconfined control. A "refused" or
 spec that sets the field to any other value, naming the field. A backend's
 default for a field is the value the built-in profile of its kind
 (`local`, `devcontainer`, `vm`) resolves to on the launching host with
-nothing set; for `local` that is `host_view = full`, no allowlist, no
-broker, no `io_max` and no confinement. A field outside the table is not
-decided by admission. `disabled` runs on the host and admits every spec.
-Linux `local`'s "☐ measure" cells (`tmpfs_size`, nesting, `process`,
-`escape`) are the exception to that rule: Linux `local` admits every value of
-those fields, although no test has observed them inside it. On
-macOS and Windows a "☐ measure" cell of the `host_view`, `network` and
-`io_max` rows admits only `network = none | host`, `host_view = full` and no
+nothing set. For `local` that is `host_view = full`, no allowlist, no
+broker, no `io_max`, no confinement, `containers`, `vms` and `debug` on,
+`kvm` off, executable mappings allowed with no allowlist, the escape hatch
+allowed, and the `tmpfs_size` that the spec's own `memory_max` gives
+([host-relative resource defaults](../Configuration.md#host-relative-resource-defaults)),
+so a spec that sets only a memory limit has not set `tmpfs_size`.
+Admission never refuses a default. A field outside the table is not decided
+by admission. `disabled` runs on the host and admits every spec. On macOS
+and Windows a "☐ measure" cell of the `host_view`, `network` and `io_max`
+rows admits only `network = none | host`, `host_view = full` and no
 `io_max`, as their launch paths enforce.
+
+Linux `local` has two launch paths, which apply different fields of a spec:
+`ah sandbox` (with the REST `local-sandbox` substrate, which runs it) and
+`ah agent start` (with the direct launchers and `ah task create`, which run
+it). Each refuses, before anything is launched, a value other than the
+default of a field it does not enforce, `escape` excepted (below), with
+`sandbox_field_not_enforced`: the refusal names the field and the value,
+says that the value is not enforced on this backend yet, and names the
+default it would admit. It never ignores the value. A value a path enforces
+is admitted on that path.
+
+| Field                   | `ah sandbox`                                       | `ah agent start`                   |
+| ----------------------- | -------------------------------------------------- | ---------------------------------- |
+| `filesystem.tmpfs_size` | ✓ every value                                      | refused: any value but the default |
+| `nesting.containers`    | refused: `false`                                   | refused: `false`                   |
+| `nesting.vms`           | refused: `false`                                   | refused: `false`                   |
+| `nesting.kvm`           | `true` admitted                                    | `true` admitted                    |
+| `process.debug`         | refused: `false`                                   | refused: `false`                   |
+| `process.mmap_exec`     | refused: a policy other than `allow`, an allowlist | the same                           |
+| `escape`                | both values admitted; no launcher reads it         | the same                           |
+
+`ah sandbox`'s `tmpfs_size` is the size of its private `/tmp`: a write
+beyond it fails, and the same write succeeds at the default.
+
+`escape` is the one field Linux `local` admits whatever its value, although
+no launcher reads it. Neither launch path has an escape hatch, so `allowed`
+grants nothing and `denied` holds. The REST `local-sandbox` substrate runs
+every job with `--no-escape`
+([Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md)).
 
 The Linux `local` column is realized by sandbox-core
 ([Local-Sandboxing-on-Linux](Local-Sandboxing-on-Linux.md)):
@@ -347,7 +380,9 @@ Windows admission is SBP-M5 and SBP-M6.
 - [`crates/ah-sandbox/src/spec_admission.rs`](../../crates/ah-sandbox/src/spec_admission.rs):
   the Linux-host matrix (`linux_host_cell`) and `admit_on_linux_host`, which
   returns `Admitted::LinuxLocal` (the lowering), `Admitted::Guest` or
-  `Admitted::Host`, or a `Refusal` naming the field.
+  `Admitted::Host`, or a `Refusal` naming the field. Which values each Linux
+  `local` launch path (`LinuxLocalLaunchPath`) does not enforce is one table
+  there (`linux_local_unenforced`), the one check every launch path reaches.
 - [`crates/ah-sandbox/src/linux_local.rs`](../../crates/ah-sandbox/src/linux_local.rs):
   the Linux `local` lowering (`LinuxLocalLowering`) and the sandbox-core
   configuration it renders: the host view's hidden entries
@@ -359,10 +394,12 @@ Windows admission is SBP-M5 and SBP-M6.
   the shared selection and override clap groups every launching command
   flattens, the `AH_SANDBOX_*` mapping, `--print-sandbox-spec`, reading and
   writing `--resolved-sandbox-spec`, and `admit_sandbox`, which has the
-  spec's backend admit it (on a Linux host through `admit_on_linux_host`,
-  with the guest kinds' defaults resolved from their built-ins) and returns
-  the `[sandbox]` settings the launch paths read with the Linux lowering. A
-  refusal is `sandbox_field_not_enforced`, naming the field.
+  spec's backend admit it for the launch path that will run it (on a Linux
+  host through `admit_on_linux_host`, with the kind's defaults resolved from
+  its built-in, `kind_defaults`) and returns the `[sandbox]` settings the
+  launch paths read with the Linux lowering. A refusal is
+  `sandbox_field_not_enforced`, naming the field. `ah sandbox` admits for
+  its own path, `ah agent start` for its own.
 - `ah sandbox` (`crates/ah-cli/src/sandbox.rs`) and `ah agent start`
   (`crates/ah-cli/src/agent/start_sandbox.rs`) apply the Linux lowering's
   host view and egress settings; `ah sandbox` takes its cgroup limits from
@@ -405,10 +442,22 @@ Windows admission is SBP-M5 and SBP-M6.
   ([`sandbox_isolation_linux.rs`](../../crates/ah-cli/tests/sandbox_isolation_linux.rs)):
   the `mode` cell of Linux `local`, through `ah sandbox --mode`.
 - `every_linux_host_cell_admits_or_refuses_its_field`,
-  `a_guest_refuses_each_field_of_a_row` and
+  `a_guest_refuses_each_field_of_a_row`,
+  `linux_local_refuses_each_value_its_launch_path_does_not_enforce` and
   `confinement_is_admitted_only_with_a_matching_witness`
   ([`spec_admission_tests.rs`](../../crates/ah-sandbox/src/spec_admission_tests.rs)):
-  every cell of the three Linux-host backends.
+  every cell of the three Linux-host backends, and each value of a Linux
+  `local` launch path's table.
+- `ah_sandbox_refuses_each_unenforced_value_before_launching`,
+  `ah_agent_start_refuses_each_unenforced_value_before_launching` and
+  `ah_sandbox_enforces_tmpfs_size`
+  ([`sandbox_unenforced_refusals_linux.rs`](../../crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs)):
+  through the real `ah` binary, each refused value, from a flag, an
+  `AH_SANDBOX_*` variable or the configuration, exits `2` with
+  `sandbox_field_not_enforced` and the field, and the command it was given
+  never runs, while the same launch without it does; `ah sandbox`'s private
+  `/tmp` refuses a write beyond `--tmpfs-size` that it takes at the
+  default.
 
 ## Workspace write boundary
 

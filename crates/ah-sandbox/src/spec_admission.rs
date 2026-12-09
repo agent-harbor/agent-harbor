@@ -16,14 +16,20 @@
 //!   `crates/ah-cli/tests/sandbox_path_classes.rs`, `mode` by
 //!   `crates/ah-cli/tests/sandbox_isolation_linux.rs`); admission returns
 //!   its lowering ([`LinuxLocalLowering`]), which every Linux `local` launch
-//!   path consumes. Its `tmpfs_size`, nesting, `process` and `escape` cells
-//!   are unmeasured but still admitted ([`Cell::AdmittedUnmeasured`]).
+//!   path consumes. Its `tmpfs_size`, nesting and `process` cells are
+//!   [`Cell::UntilEnforced`]: a value other than the field's default is
+//!   admitted only where its launch path ([`LinuxLocalLaunchPath`]) was
+//!   measured to enforce it, and refused otherwise. Its `escape` cell is
+//!   still admitted unenforced ([`Cell::AdmittedUnmeasured`]).
 //! - `devcontainer` and `vm`: guests whose launchers no test has measured
 //!   any matrix field in. Each such cell is [`Cell::Refused`]: the backend
 //!   admits a spec only when every matrix field holds the value the kind's
-//!   built-in profile resolves to on this host (its *defaults*, which the
-//!   caller resolves, since this crate has no configuration), and refuses one
-//!   that sets a field to anything else.
+//!   built-in profile resolves to on this host, and refuses one that sets a
+//!   field to anything else.
+//!
+//! A backend's *defaults* are the spec its kind's built-in profile resolves
+//! to on the launching host with nothing set; the caller resolves them
+//! ([`LinuxHostAdmission::defaults`]), since this crate has no configuration.
 //!
 //! `confinement` is [`Cell::Gated`] on Linux `local`: admitted only with a
 //! [`NativeRoutingWitness`] from the grant router for exactly the spec's
@@ -36,7 +42,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use ah_domain_types::sandbox::{
-    ConfinementProfile, HostView, NetworkPolicy, SandboxKind, SandboxSpec,
+    ConfinementProfile, HostPath, MmapExecPolicy, NetworkPolicy, SandboxKind, SandboxSpec,
 };
 
 use crate::conformance::ThirdPartyProfile;
@@ -98,14 +104,19 @@ pub enum Cell {
     Admitted,
     /// Admitted only with a [`NativeRoutingWitness`] for the spec's profile.
     Gated,
-    /// "☐ measure" in the spec's table (no end-to-end test has observed the
-    /// field inside this backend), yet admitted whatever its value. The
-    /// spec's rule makes such a cell admit only the default; Linux `local`
-    /// admitted these fields before backend admission existed, and refusing
-    /// their non-default values (`--no-escape`, `--allow-kvm`, `--debug`, a
-    /// `tmpfs-size`, …) awaits an operator decision, recorded as open under
-    /// SBP-M4 in `milestones/2026-09-29-Sandbox-Profiles.milestones.org`.
+    /// Linux `local`'s `escape`: no end-to-end test observes it inside the
+    /// sandbox (no Linux `local` launcher reads it), yet both values are
+    /// admitted. Refusing `denied` (`--no-escape`) waits on the REST
+    /// `local-sandbox` substrate, whose specification
+    /// (`specs/REST-Service/Direct-Sandbox-Launch.md`) has every job pass it;
+    /// see SBP-M4 in `milestones/2026-09-29-Sandbox-Profiles.milestones.org`.
     AdmittedUnmeasured,
+    /// Linux `local`'s `tmpfs_size`, nesting and `process`: the field's
+    /// default is admitted, and so is each other value the launch path was
+    /// measured to enforce; any other value is refused, naming the field and
+    /// the value (`sandbox_field_not_enforced`), never ignored. What each
+    /// launch path enforces is [`linux_local_unenforced`]'s table.
+    UntilEnforced,
     /// The backend refuses a spec that sets the field to a value other than
     /// its default.
     Refused,
@@ -144,6 +155,19 @@ impl LinuxHostBackend {
     }
 }
 
+/// A Linux `local` launch path: a command that builds the native sandbox
+/// from an admitted spec. The paths apply different fields of the spec, so
+/// a [`Cell::UntilEnforced`] cell admits a value on one and refuses it on the
+/// other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinuxLocalLaunchPath {
+    /// `ah sandbox`, and the REST `local-sandbox` substrate, which runs it.
+    Sandbox,
+    /// `ah agent start`, and what launches through it (the direct launchers,
+    /// `ah task create`).
+    AgentStart,
+}
+
 /// The matrix's Linux-host cells (`specs/Sandboxing/Sandbox-Spec.md` §
 /// "Backend admission"); changing a cell here must follow the spec's table,
 /// and an [`Cell::Admitted`] cell must have an end-to-end test that observes
@@ -163,12 +187,13 @@ pub const fn linux_host_cell(backend: LinuxHostBackend, row: MatrixRow) -> Cell 
             | MatrixRow::Limits,
         ) => Cell::Admitted,
         (LinuxHostBackend::Local, MatrixRow::Confinement) => Cell::Gated,
-        // No end-to-end test observes these inside the Linux local sandbox
-        // from a spec; see [`Cell::AdmittedUnmeasured`].
+        // The values each launch path does not enforce are refused; see
+        // [`linux_local_unenforced`].
         (
             LinuxHostBackend::Local,
-            MatrixRow::TmpfsSize | MatrixRow::Nesting | MatrixRow::Process | MatrixRow::Escape,
-        ) => Cell::AdmittedUnmeasured,
+            MatrixRow::TmpfsSize | MatrixRow::Nesting | MatrixRow::Process,
+        ) => Cell::UntilEnforced,
+        (LinuxHostBackend::Local, MatrixRow::Escape) => Cell::AdmittedUnmeasured,
         // io.max needs the `io` controller in the delegated cgroup and a
         // device to throttle; no Linux launch path enforces it.
         (LinuxHostBackend::Local, MatrixRow::IoMax) => Cell::Refused,
@@ -233,10 +258,18 @@ pub struct LinuxHostAdmission<'w> {
     /// `local` lowering hands it to the sandbox's own always-hidden set
     /// rather than to the user's hidden paths.
     pub sensitive_paths: Vec<PathBuf>,
-    /// The spec the guest kind's built-in profile resolves to on this host,
-    /// with nothing set: the default of every unmeasured cell. Required for a
-    /// `devcontainer` or `vm` spec.
-    pub guest_defaults: Option<SandboxSpec>,
+    /// The spec the kind's built-in profile resolves to on this host with
+    /// nothing set: the default of every cell that admits only it (and of
+    /// the defaults a [`Cell::UntilEnforced`] cell always admits). Its
+    /// `tmpfs_size` is the default for the spec's own `limits.memory_max`,
+    /// since `tmpfs-size` defaults relative to it. Required for every kind
+    /// but `disabled`; without it, or with another kind's, the spec is
+    /// refused naming `backend`.
+    pub defaults: Option<SandboxSpec>,
+    /// The Linux `local` launch path that will run the spec. `None` when the
+    /// caller cannot say: a value either path leaves unenforced is then
+    /// refused.
+    pub launch_path: Option<LinuxLocalLaunchPath>,
     /// The grant router's witness for the spec's confinement profile, when
     /// the launch went through the gate.
     pub witness: Option<&'w NativeRoutingWitness>,
@@ -256,25 +289,19 @@ pub fn admit_on_linux_host(
     let Some(backend) = LinuxHostBackend::for_kind(spec.backend.kind()) else {
         return Ok(Admitted::Host);
     };
-    let defaults = match backend {
-        LinuxHostBackend::Local => None,
-        LinuxHostBackend::Devcontainer | LinuxHostBackend::Vm => {
-            let defaults = admission
-                .guest_defaults
-                .as_ref()
-                .filter(|defaults| defaults.backend.kind() == backend.kind())
-                .ok_or_else(|| {
-                    Refusal::new(
-                        backend.kind(),
-                        "backend",
-                        "the launch named no defaults for this kind's unmeasured fields",
-                    )
-                })?;
-            Some(defaults)
-        }
-    };
+    let defaults = admission
+        .defaults
+        .as_ref()
+        .filter(|defaults| defaults.backend.kind() == backend.kind())
+        .ok_or_else(|| {
+            Refusal::new(
+                backend.kind(),
+                "backend",
+                "the launch named no defaults for this kind's matrix fields",
+            )
+        })?;
     for row in MatrixRow::ALL {
-        check_row(spec, backend, row, defaults, admission.witness)?;
+        check_row(spec, backend, row, defaults, admission)?;
     }
     Ok(match backend {
         LinuxHostBackend::Local => Admitted::LinuxLocal(Box::new(LinuxLocalLowering::lower(
@@ -291,16 +318,23 @@ fn check_row(
     spec: &SandboxSpec,
     backend: LinuxHostBackend,
     row: MatrixRow,
-    defaults: Option<&SandboxSpec>,
-    witness: Option<&NativeRoutingWitness>,
+    defaults: &SandboxSpec,
+    admission: &LinuxHostAdmission<'_>,
 ) -> Result<(), Refusal> {
+    let kind = backend.kind();
+    let cell = linux_host_cell(backend, row);
+    if cell == Cell::UntilEnforced {
+        return match linux_local_unenforced(spec, row, defaults, admission.launch_path) {
+            Some(unenforced) => Err(Refusal::new(kind, unenforced.field, unenforced.reason())),
+            None => Ok(()),
+        };
+    }
     let Some(field) = non_default_field(spec, row, defaults) else {
         return Ok(());
     };
-    let kind = backend.kind();
-    match linux_host_cell(backend, row) {
-        Cell::Admitted | Cell::AdmittedUnmeasured => Ok(()),
-        Cell::Gated => match (&spec.confinement, witness) {
+    match cell {
+        Cell::Admitted | Cell::AdmittedUnmeasured | Cell::UntilEnforced => Ok(()),
+        Cell::Gated => match (&spec.confinement, admission.witness) {
             (Some(ConfinementProfile::ThirdPartyNativeMinimal { version }), Some(witness))
                 if witness.profile() == ThirdPartyProfile::MinimalV1
                     && witness.profile_version() == version.as_str() =>
@@ -338,24 +372,162 @@ fn refused_reason(backend: LinuxHostBackend, row: MatrixRow) -> &'static str {
     }
 }
 
-/// The spec field `row` covers, when the spec sets it to a value that needs
-/// enforcing: a value other than `defaults`' (a guest's), or, without
-/// defaults (`local`), a value other than the one the backend gives
-/// with nothing set (`host_view = full`, no allowlist, no broker, no io.max,
-/// no confinement). `local` admits path classes, `mode`, `tmpfs_size`,
-/// nesting, `process`, `escape` and limits whatever their value, so they need
-/// no default there: the `local` cell of those rows is never consulted, and
-/// turning a [`Cell::AdmittedUnmeasured`] cell into [`Cell::Refused`] also
-/// needs that row's `local` default here.
+/// A value of a [`Cell::UntilEnforced`] field that a Linux `local` launch
+/// path does not enforce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unenforced {
+    /// The spec field, as its dotted JSON path.
+    field: &'static str,
+    /// The value the spec sets, as the spec's JSON form spells it.
+    value: String,
+    /// The field's default, spelled the same way.
+    default: String,
+    /// What the launch path does instead, for the operator.
+    why: &'static str,
+}
+
+impl Unenforced {
+    fn new(field: &'static str, value: String, default: String, why: &'static str) -> Self {
+        Self {
+            field,
+            value,
+            default,
+            why,
+        }
+    }
+
+    fn reason(&self) -> String {
+        format!(
+            "{} = {} is not enforced on this backend yet ({}), so it is refused rather than \
+             ignored; only the default, {}, is admitted",
+            self.field, self.value, self.why, self.default
+        )
+    }
+}
+
+/// The first field of `row` that `spec` sets to a value other than its
+/// default which the Linux `local` launch path `path` does not enforce
+/// (`None`: neither path's enforcement may be assumed, so a value either
+/// leaves unenforced). Measured through the real `ah` binary from inside
+/// the sandbox against an unconfined control
+/// (SBP-M4, `milestones/2026-09-29-Sandbox-Profiles.milestones.org`):
+///
+/// | Field                  | Not enforced by `ah sandbox` | Not enforced by `ah agent start` |
+/// | ---------------------- | ---------------------------- | -------------------------------- |
+/// | `filesystem.tmpfs_size`| (enforced)                   | every value                      |
+/// | `nesting.containers`   | `false`                      | every value                      |
+/// | `nesting.vms`          | every value                  | every value                      |
+/// | `nesting.kvm`          | `false`                      | `false`                          |
+/// | `process.debug`        | `false`                      | `false`                          |
+/// | `process.mmap_exec`    | a policy other than `allow`, any allowlist | the same           |
+///
+/// A default that is itself in the table (`kvm = false`, `vms = true`,
+/// `containers = true` under `ah agent start`, `ah agent start`'s default
+/// `tmpfs_size`) cannot be refused: it is what a spec that sets nothing
+/// holds.
+fn linux_local_unenforced(
+    spec: &SandboxSpec,
+    row: MatrixRow,
+    defaults: &SandboxSpec,
+    path: Option<LinuxLocalLaunchPath>,
+) -> Option<Unenforced> {
+    let agent_start = path != Some(LinuxLocalLaunchPath::Sandbox);
+    match row {
+        MatrixRow::TmpfsSize => {
+            let (size, default) = (spec.filesystem.tmpfs_size, defaults.filesystem.tmpfs_size);
+            (size != default && agent_start).then(|| {
+                Unenforced::new(
+                    "filesystem.tmpfs_size",
+                    size.bytes().to_string(),
+                    default.bytes().to_string(),
+                    "ah agent start mounts its private /tmp at a fixed size",
+                )
+            })
+        }
+        MatrixRow::Nesting => {
+            let (nesting, default) = (&spec.nesting, &defaults.nesting);
+            if nesting.containers != default.containers && (!nesting.containers || agent_start) {
+                Some(Unenforced::new(
+                    "nesting.containers",
+                    nesting.containers.to_string(),
+                    default.containers.to_string(),
+                    if nesting.containers {
+                        "ah agent start hides /dev/fuse whatever it says"
+                    } else {
+                        "the sandbox still creates nested user namespaces"
+                    },
+                ))
+            } else if nesting.vms != default.vms {
+                Some(Unenforced::new(
+                    "nesting.vms",
+                    nesting.vms.to_string(),
+                    default.vms.to_string(),
+                    "no Linux local launcher reads it",
+                ))
+            } else if nesting.kvm != default.kvm && !nesting.kvm {
+                Some(Unenforced::new(
+                    "nesting.kvm",
+                    nesting.kvm.to_string(),
+                    default.kvm.to_string(),
+                    "the host's /dev/kvm stays reachable",
+                ))
+            } else {
+                None
+            }
+        }
+        MatrixRow::Process => {
+            let (process, default) = (&spec.process, &defaults.process);
+            let (policy, default_policy) = (process.mmap_exec.policy, default.mmap_exec.policy);
+            if process.debug != default.debug && !process.debug {
+                Some(Unenforced::new(
+                    "process.debug",
+                    process.debug.to_string(),
+                    default.debug.to_string(),
+                    "no seccomp filter denies ptrace in the Linux local launch paths",
+                ))
+            } else if policy != default_policy && policy != MmapExecPolicy::Allow {
+                Some(Unenforced::new(
+                    "process.mmap_exec.policy",
+                    policy.as_str().to_string(),
+                    default_policy.as_str().to_string(),
+                    "no Linux local launcher reads it",
+                ))
+            } else if process.mmap_exec.allowlist != default.mmap_exec.allowlist {
+                let paths = |list: &[HostPath]| {
+                    format!(
+                        "[{}]",
+                        list.iter().map(HostPath::as_str).collect::<Vec<_>>().join(", ")
+                    )
+                };
+                Some(Unenforced::new(
+                    "process.mmap_exec.allowlist",
+                    paths(&process.mmap_exec.allowlist),
+                    paths(&default.mmap_exec.allowlist),
+                    "no Linux local launcher reads it",
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The spec field `row` covers, when the spec sets it to a value other than
+/// the backend's default (`defaults`). Linux `local`'s defaults have
+/// `host_view = full`, no allowlist, no broker, no io.max and no
+/// confinement, so those rows name their field only when the spec restricts
+/// it; its path classes, `mode` and limits are admitted whatever their value,
+/// and its [`Cell::UntilEnforced`] rows are decided by
+/// [`linux_local_unenforced`] instead.
 fn non_default_field(
     spec: &SandboxSpec,
     row: MatrixRow,
-    defaults: Option<&SandboxSpec>,
+    defaults: &SandboxSpec,
 ) -> Option<&'static str> {
     let fs = &spec.filesystem;
     match row {
         MatrixRow::PathClasses => {
-            let defaults = defaults?;
             if fs.rw_paths != defaults.filesystem.rw_paths {
                 Some("filesystem.rw_paths")
             } else if fs.overlay_paths != defaults.filesystem.overlay_paths {
@@ -367,19 +539,14 @@ fn non_default_field(
             }
         }
         MatrixRow::HostView => {
-            let default = defaults.map_or(HostView::Full, |d| d.filesystem.host_view);
-            (fs.host_view != default).then_some("filesystem.host_view")
+            (fs.host_view != defaults.filesystem.host_view).then_some("filesystem.host_view")
         }
-        MatrixRow::Mode => {
-            let defaults = defaults?;
-            (fs.access != defaults.filesystem.access).then_some("filesystem.access")
-        }
+        MatrixRow::Mode => (fs.access != defaults.filesystem.access).then_some("filesystem.access"),
         MatrixRow::TmpfsSize => {
-            let defaults = defaults?;
             (fs.tmpfs_size != defaults.filesystem.tmpfs_size).then_some("filesystem.tmpfs_size")
         }
         MatrixRow::Nesting => {
-            let (nesting, default) = (&spec.nesting, &defaults?.nesting);
+            let (nesting, default) = (&spec.nesting, &defaults.nesting);
             if nesting.containers != default.containers {
                 Some("nesting.containers")
             } else if nesting.vms != default.vms {
@@ -391,7 +558,7 @@ fn non_default_field(
             }
         }
         MatrixRow::Process => {
-            let (process, default) = (&spec.process, &defaults?.process);
+            let (process, default) = (&spec.process, &defaults.process);
             if process.debug != default.debug {
                 Some("process.debug")
             } else if process.mmap_exec.policy != default.mmap_exec.policy {
@@ -402,15 +569,14 @@ fn non_default_field(
                 None
             }
         }
-        MatrixRow::Escape => (spec.escape != defaults?.escape).then_some("escape"),
+        MatrixRow::Escape => (spec.escape != defaults.escape).then_some("escape"),
         MatrixRow::NetworkAllowlist => (matches!(spec.network, NetworkPolicy::Allowlist(_))
-            && defaults.is_none_or(|d| d.network != spec.network))
-        .then_some("network"),
+            && defaults.network != spec.network)
+            .then_some("network"),
         MatrixRow::NetworkBrokered => (spec.network == NetworkPolicy::Brokered
-            && defaults.is_none_or(|d| d.network != spec.network))
-        .then_some("network"),
+            && defaults.network != spec.network)
+            .then_some("network"),
         MatrixRow::Limits => {
-            let defaults = defaults?;
             let (limits, default) = (&spec.limits, &defaults.limits);
             if limits.pids_max() != default.pids_max() {
                 Some("limits.pids_max")
@@ -425,14 +591,11 @@ fn non_default_field(
             }
         }
         MatrixRow::IoMax => {
-            let default = defaults.map_or(&[][..], |d| d.limits.io_max());
-            (spec.limits.io_max() != default).then_some("limits.io_max")
+            (spec.limits.io_max() != defaults.limits.io_max()).then_some("limits.io_max")
         }
-        MatrixRow::Confinement => {
-            let default = defaults.and_then(|d| d.confinement.as_ref());
-            (spec.confinement.is_some() && spec.confinement.as_ref() != default)
-                .then_some("confinement")
-        }
+        MatrixRow::Confinement => (spec.confinement.is_some()
+            && spec.confinement != defaults.confinement)
+            .then_some("confinement"),
     }
 }
 

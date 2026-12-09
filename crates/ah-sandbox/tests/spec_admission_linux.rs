@@ -129,9 +129,16 @@ fn local_spec(edit: impl FnOnce(&mut Value)) -> SandboxSpec {
     SandboxSpec::from_json_value(&doc).unwrap_or_else(|e| panic!("{e}: {doc}"))
 }
 
-/// The Linux `local` backend's admission of `spec`, and its lowering.
+/// The Linux `local` backend's admission of `spec`, and its lowering. The
+/// defaults admission compares with are [`local_spec`] unedited: every test
+/// here edits only fields whose cell is ✓ (`network`, `host_view`, `limits`),
+/// which are admitted whatever their default.
 fn lower(spec: &SandboxSpec) -> LinuxLocalLowering {
-    match admit_on_linux_host(spec, &LinuxHostAdmission::default()) {
+    let admission = LinuxHostAdmission {
+        defaults: Some(local_spec(|_| {})),
+        ..LinuxHostAdmission::default()
+    };
+    match admit_on_linux_host(spec, &admission) {
         Ok(Admitted::LinuxLocal(lowering)) => *lowering,
         other => panic!("the local backend must admit and lower the spec: {other:?}"),
     }
@@ -910,7 +917,7 @@ fn e2e_backend_refuses_unmeasured_field() {
     // The devcontainer kind's defaults on this host: what its unmeasured
     // cells admit.
     let admission = LinuxHostAdmission {
-        guest_defaults: Some(devcontainer(json!({ "mode": "none" }))),
+        defaults: Some(devcontainer(json!({ "mode": "none" }))),
         ..LinuxHostAdmission::default()
     };
     let spec = devcontainer(json!({ "mode": "allowlist", "hosts": ["example.com"], "cidrs": [] }));

@@ -41,6 +41,11 @@ use ah_domain_types::sandbox::{
 };
 use serde_json::Value;
 
+/// The Linux `local` launch path a spec is admitted for
+/// ([`admit_sandbox`]): `ah sandbox` and `ah agent start` apply different
+/// fields of a spec.
+pub use ah_sandbox::spec_admission::LinuxLocalLaunchPath;
+
 use crate::sandbox::{MmapExecPolicyArg, SandboxModeArg};
 
 /// The built-in profile `--no-sandbox` selects.
@@ -926,12 +931,15 @@ pub struct AdmittedSandbox {
 /// paths.
 ///
 /// On a Linux host the backend decides through
-/// `ah_sandbox::spec_admission::admit_on_linux_host`: `local` admits what its
-/// end-to-end test measured and lowers the spec (`ah_sandbox::linux_local`);
-/// `devcontainer` and `vm` admit only their kind's defaults in every matrix
-/// row. macOS and Windows have no admission yet (SBP-M5, SBP-M6): there the
-/// launch paths enforce `network = none | host`, `host-view = full` and no
-/// `io-max` or confinement, and refuse the rest.
+/// `ah_sandbox::spec_admission::admit_on_linux_host`, against the defaults of
+/// the spec's kind ([`kind_defaults`]): `local` admits what its end-to-end
+/// tests measured, refuses each value of `tmpfs-size`, nesting and `process`
+/// that `launch_path` was measured not to enforce, and lowers the spec
+/// (`ah_sandbox::linux_local`); `devcontainer` and `vm` admit only their
+/// kind's defaults in every matrix row. macOS and Windows have no admission
+/// yet (SBP-M5, SBP-M6): there the launch paths enforce
+/// `network = none | host`, `host-view = full` and no `io-max` or
+/// confinement, and refuse the rest; `launch_path` is not consulted.
 ///
 /// `sensitive` is the Agent Harbor state the resolver appended to
 /// `filesystem.hidden_paths` (the request's `sensitive_data_paths`): the
@@ -945,8 +953,9 @@ pub struct AdmittedSandbox {
 pub fn admit_sandbox(
     spec: &SandboxSpec,
     sensitive: &[PathBuf],
+    launch_path: LinuxLocalLaunchPath,
 ) -> Result<AdmittedSandbox, SandboxSelectionRefused> {
-    let linux_local = admit_on_this_host(spec, sensitive)?;
+    let linux_local = admit_on_this_host(spec, sensitive, launch_path)?;
     Ok(AdmittedSandbox {
         settings: sandbox_settings(spec, sensitive),
         linux_local,
@@ -962,8 +971,9 @@ pub fn admit_sandbox(
 pub fn lower_to_sandbox_config(
     spec: &SandboxSpec,
     sensitive: &[PathBuf],
+    launch_path: LinuxLocalLaunchPath,
 ) -> Result<SandboxConfig, SandboxSelectionRefused> {
-    admit_sandbox(spec, sensitive).map(|admitted| admitted.settings)
+    admit_sandbox(spec, sensitive, launch_path).map(|admitted| admitted.settings)
 }
 
 /// A backend's refusal as the command's exit-2 error.
@@ -983,16 +993,19 @@ fn not_enforced(spec: &SandboxSpec, field: &str, why: String) -> SandboxSelectio
 fn admit_on_this_host(
     spec: &SandboxSpec,
     sensitive: &[PathBuf],
+    launch_path: LinuxLocalLaunchPath,
 ) -> Result<Option<ah_sandbox::linux_local::LinuxLocalLowering>, SandboxSelectionRefused> {
     use ah_sandbox::spec_admission::{Admitted, LinuxHostAdmission, admit_on_linux_host};
-    let kind = spec.backend.kind();
-    let guest_defaults = match kind {
-        SandboxKind::Devcontainer | SandboxKind::Vm => Some(guest_defaults(kind)?),
-        SandboxKind::Disabled | SandboxKind::Local => None,
+    let defaults = match spec.backend.kind() {
+        SandboxKind::Disabled => None,
+        SandboxKind::Local | SandboxKind::Devcontainer | SandboxKind::Vm => {
+            Some(kind_defaults(spec)?)
+        }
     };
     let admission = LinuxHostAdmission {
         sensitive_paths: sensitive.to_vec(),
-        guest_defaults,
+        defaults,
+        launch_path: Some(launch_path),
         // No launch path goes through the grant router yet (SBP-M10), so a
         // confinement spec is refused here.
         witness: None,
@@ -1011,25 +1024,49 @@ fn admit_on_this_host(
     }
 }
 
-/// The spec a guest kind's built-in profile resolves to on this host with
-/// nothing set: what its unmeasured matrix cells admit.
+/// The defaults backend admission compares `spec` with: the spec the
+/// built-in profile of its kind resolves to on this host with nothing set
+/// (`Sandbox-Spec.md` § Backend admission). Its `tmpfs_size` is the default
+/// for `spec`'s own memory limits, since an unset `tmpfs-size` resolves to
+/// half of the resolved `memory-max` (`Configuration.md` § Host-relative
+/// resource defaults): a launch that sets only `--memory-max` has not set
+/// `tmpfs-size`.
 #[cfg(target_os = "linux")]
-fn guest_defaults(kind: SandboxKind) -> Result<SandboxSpec, SandboxSelectionRefused> {
+fn kind_defaults(spec: &SandboxSpec) -> Result<SandboxSpec, SandboxSelectionRefused> {
+    use ah_config_types::sandbox_defaults::{ConfiguredResources, resolve_host_resources};
     let config = EffectiveConfig::default();
+    let host = SandboxHostCapacity::detect();
     let request = SandboxRequest {
         profile: Some(FlagValue {
-            value: kind.as_str().to_string(),
+            value: spec.backend.kind().as_str().to_string(),
             flag: "--sandbox-profile".into(),
         }),
-        host: SandboxHostCapacity::detect(),
+        host,
         ..SandboxRequest::default()
     };
-    resolve_sandbox_spec(
+    let mut defaults = resolve_sandbox_spec(
         &request,
         &config,
         &SandboxProfileCatalog::from_config(&config),
     )
-    .map_err(|errors| SandboxSelectionRefused { errors })
+    .map_err(|errors| SandboxSelectionRefused { errors })?;
+    let resources = resolve_host_resources(
+        ConfiguredResources {
+            memory_max: spec.limits.memory_max().map(|size| size.bytes()),
+            memory_high: spec.limits.memory_high().map(|size| size.bytes()),
+            ..ConfiguredResources::default()
+        },
+        &host,
+    );
+    defaults.filesystem.tmpfs_size =
+        ah_domain_types::sandbox::ByteSize::from_bytes(resources.tmpfs_size).map_err(|error| {
+            not_enforced(
+                spec,
+                "filesystem.tmpfs_size",
+                format!("its default cannot be computed: {error}"),
+            )
+        })?;
+    Ok(defaults)
 }
 
 /// macOS and Windows: no backend admission yet (SBP-M5, SBP-M6). Their
@@ -1039,6 +1076,7 @@ fn guest_defaults(kind: SandboxKind) -> Result<SandboxSpec, SandboxSelectionRefu
 fn admit_on_this_host(
     spec: &SandboxSpec,
     _sensitive: &[PathBuf],
+    _launch_path: LinuxLocalLaunchPath,
 ) -> Result<Option<ah_sandbox::linux_local::LinuxLocalLowering>, SandboxSelectionRefused> {
     let pending = "(Sandbox-Spec § Backend admission; this platform's admission is SBP-M5/M6)";
     match &spec.network {

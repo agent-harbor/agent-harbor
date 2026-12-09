@@ -441,6 +441,13 @@ fails with `EROFS`, and passes after.
   - Host `yama` setting respected (e.g., `ptrace_scope=1`); `PR_SET_PTRACER` used as needed.
 
   - Option to disable debugging globally (`--no-debug`) or per session.
+    No Linux launch path denies `ptrace`, so `debug = false`
+    (`--debug no`) is refused before launch with exit code `2`
+    (`sandbox_field_not_enforced`), naming `process.debug`, rather than
+    accepted and ignored
+    ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
+    So is a `mmap-exec` policy other than `allow`, or an allowlist, which no
+    Linux launcher reads (`process.mmap_exec`).
 
 - Prevent tracing/inspection of the supervisor/helper (they run outside and are non‑dumpable).
 
@@ -486,6 +493,15 @@ fails with `EROFS`, and passes after.
 - **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
+
+- **Disabling them is refused.** `containers = false`
+  (`--allow-containers no`) hides `/dev/fuse` under `ah sandbox` but does not
+  stop the workload from creating user namespaces, and `vms = false`
+  (`--allow-vms no`) is read by no launcher, so on both `ah sandbox` and
+  `ah agent start` each is refused before launch with exit code `2`
+  (`sandbox_field_not_enforced`), naming `nesting.containers` or
+  `nesting.vms` ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
+  `--allow-kvm yes` is admitted.
 
 - `[status:approved]` **A static‑mode sandbox delegates no cgroup subtree to
   its container runtime.** (A nested `ah sandbox` is served by the opt‑in
@@ -573,6 +589,17 @@ fails with `EROFS`, and passes after.
   - Containers/VMs = **enabled**.
 
 - **Toggles:** `--no-debug`, `--allow-network`, `--allow-containers <yes|no>`, `--allow-kvm <yes|no>`, `--allow-nested-sandbox <yes|no>` (default `no`, §31), `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--ro-bind <src> <dest>`, `--tmpfs-size <SIZE>`, `--memory-max <SIZE>`, `--memory-high <SIZE>`.
+
+- **Refused toggles.** A value no Linux launch path enforces is refused
+  before launch with exit code `2` (`sandbox_field_not_enforced`), naming the
+  field and the value, never ignored: `--debug no`, `--allow-containers no`,
+  `--allow-vms no`, a `--mmap-exec-policy` other than `allow` and
+  `--mmap-exec-allow` on every launch path, and `--tmpfs-size` (other than
+  its default) on `ah agent start`, whose `/tmp` keeps a fixed size;
+  `ah sandbox` applies `--tmpfs-size`. The same values are refused from
+  `AH_SANDBOX_*` variables, configuration keys and profiles
+  ([CLI/sandbox.md](../CLI/sandbox.md),
+  [Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
 
 - Config files: user‑level, project‑level (checked into repo as needed), org‑level baseline.
 
