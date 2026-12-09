@@ -20134,8 +20134,13 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
         launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), true),
         Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot))
     );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.105"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot)),
+        "the highest verified version (measured in SAC-M8 against the stand-in)"
+    );
     assert!(
-        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.105"), true).is_err(),
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.106"), true).is_err(),
         "a version outside the verified range"
     );
     assert!(
@@ -20154,6 +20159,18 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
     assert!(
         launch_prompt_turn_signal(AgentSoftware::Amp, Some("0.0.1794369644"), true).is_err(),
         "no contract for Amp"
+    );
+    // Grok Build's turn signal is its installed hooks, verified up to 1.0.52.
+    // The installed 1.0.77, whose first turn end the recorder did not see
+    // when measured in SAC-M8, must keep the prompt behind the preamble: a
+    // prompt handed to a recorder that never sees the turn end is not typed.
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.52"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Grok))
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.77"), true).is_err(),
+        "Grok Build 1.0.77 is outside its verified range"
     );
 
     // Only a turn that ends with the prompt, on a line of its own, behind
