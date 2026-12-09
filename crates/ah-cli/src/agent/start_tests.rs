@@ -19920,3 +19920,56 @@ fn every_agent_has_a_distinct_managed_home() {
     }
     assert!(seen.len() >= 20, "every variant is covered: {}", seen.len());
 }
+
+/// The seeded Manager launch's up-front choice skips an account the operator
+/// disabled (`ah credentials disable`, MAS-AREQ8), whichever of two Claude
+/// accounts it is; with only a disabled account it pins none (step-0 smoke
+/// 7, 2026-12-08: the launch chose a disabled account twice).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_seeded_launch_never_chooses_a_disabled_account() {
+    use crate::agent::launch_credentials::{SeededLaunchAccount, choose_seeded_launch_account};
+    use ah_credentials::standing::{StandingChange, StandingSource, StandingState, set_standing};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _log = create_test_log("seeded-launch-disabled-account");
+    let claude: Vec<_> = hl5_accounts()
+        .into_iter()
+        .filter(|(_, agent, _)| *agent == AgentSoftware::Claude)
+        .collect();
+    let disable = |name: &'static str| async move {
+        set_standing(
+            &ah_credentials::CredentialsConfig::default(),
+            name,
+            AgentSoftware::Claude,
+            StandingChange {
+                state: StandingState::Disabled,
+                detail: "organization refuses subscription access".into(),
+                source: StandingSource::Operator,
+                actor: "test/operator".into(),
+            },
+            1_765_152_000_000,
+        )
+        .await
+        .expect("disable the account");
+    };
+    for (disabled, other) in [
+        ("hl5-claude-setup", "hl5-claude-oauth"),
+        ("hl5-claude-oauth", "hl5-claude-setup"),
+    ] {
+        let fixture = Hl5Fixture::with_accounts(claude.clone(), &[]).await;
+        disable(disabled).await;
+        assert_eq!(
+            choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+            SeededLaunchAccount::Chosen(other.into()),
+            "with {disabled} disabled"
+        );
+    }
+    let only: Vec<_> =
+        claude.iter().filter(|(n, _, _)| *n == "hl5-claude-setup").cloned().collect();
+    let fixture = Hl5Fixture::with_accounts(only, &[]).await;
+    disable("hl5-claude-setup").await;
+    assert_eq!(
+        choose_seeded_launch_account(fixture.work.path(), None).await.expect("chooses"),
+        SeededLaunchAccount::NoStoredAccount
+    );
+}
