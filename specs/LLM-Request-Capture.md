@@ -221,6 +221,14 @@ The production-grade path is transparent capture:
    bytes, read to tell a `CONNECT` request from a redirected TLS connection:
    the 10 seconds run from accepting the connection, so one that sends
    nothing, or stops inside its first bytes, is closed when they pass.
+   A WebSocket upgrade is relayed as an upgrade (☐ pending approval, SAC-M8,
+   2026-12-09): the MITM opens the upstream socket first, and its own
+   `101 Switching Protocols` to the agent carries the `Sec-WebSocket-Protocol`
+   the upstream selected when it is one the agent offered, because a client
+   that offered subprotocols fails the handshake when the answer names none
+   ([RFC 6455 § 4.1](https://www.rfc-editor.org/rfc/rfc6455#section-4.1)). A
+   subprotocol the agent did not offer is not passed on
+   ([§ 4.2.2](https://www.rfc-editor.org/rfc/rfc6455#section-4.2.2)).
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream

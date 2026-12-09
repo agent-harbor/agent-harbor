@@ -1191,6 +1191,23 @@ with (the bearer token of `authorization`, else the `api-key` header, else
 provider compares that digest with the digest of the key it expects, and need
 not keep or print the key itself.
 
+#### Model catalog
+
+The test server's model catalog (`GET /models`, `GET /v1/models`) lists one
+model by default: the agent's provider default (`grok`: the xAI default).
+`llm-api-proxy test-server --catalog-model ID` (repeatable) lists `ID` after
+it, for a client that runs only a model its catalog offers: Copilot CLI 1.0.105
+given `--model` for a model its catalog did not list ran another one
+(measured 2026-12-09). Each entry has the fields Codex reads; for
+`--agent-type copilot` it also has those of a GitHub Copilot catalog entry
+(`name`, `vendor`, `version`, `capabilities` of type `chat` with `limits` and
+`supports`, `policy.state: enabled`, `model_picker_enabled`,
+`supported_endpoints`).
+
+The server also answers MiniMax's Anthropic-compatible Messages path,
+`POST /anthropic/v1/messages`, as `POST /v1/messages`, so MiniMax Code on a
+Token Plan key reaches it through the capture's redirect of the MiniMax hosts.
+
 #### Tool Execution Details (`toolExecution`)
 
 A new event type that provides detailed, timed tool execution output for
