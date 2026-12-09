@@ -250,6 +250,72 @@ pub enum SessionOp {
     ReconcileParentTask {
         session_id: String,
     },
+    /// A named operation on the session registry, performed by the daemon on
+    /// its own store: the hub's database on a PostgreSQL hub
+    /// (`specs/Auto-Daemonization.md` § "Work that runs once per host", the
+    /// registry's other readers and writers). Answered with
+    /// [`SessionWriteReply::Registry`]; an older daemon cannot decode it and
+    /// declines it.
+    Registry(RegistryOp),
+}
+
+/// A named operation on the session registry ([`SessionOp::Registry`]): what
+/// the processes on a hub's host other than the daemon read and write there.
+/// Each names what the registry does, never SQL, and the daemon performs it
+/// with the same code a SQLite host runs on its file
+/// ([`crate::daemon::session_writer::execute_registry`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "registry", rename_all = "snake_case")]
+pub enum RegistryOp {
+    /// The session's row: `Option<SessionRecord>`.
+    Get { session_id: String },
+    /// The session's persisted account affinity:
+    /// `Option<SessionAccountAffinity>`.
+    AccountAffinity { session_id: String },
+    /// The live sessions per account: a map of counts.
+    LiveAccountSessionCounts,
+    /// The latest values of every account-limit window: `Vec<WindowValues>`.
+    LatestLimitWindows,
+    /// Re-bind a resumed session's account, moving it from dormant to
+    /// resuming, with the launcher's own choice: `ResumedAccountBinding`.
+    ResumeAccountAffinity {
+        session_id: String,
+        candidates: Vec<ah_local_db::ResumeAccountCandidate>,
+        choice: Option<String>,
+        at_ms: u64,
+    },
+    /// Complete resuming to live: `bool`, whether it was resuming.
+    MarkResumedLive { session_id: String },
+    /// Record the session's account affinity: `bool`, whether it was recorded.
+    RecordAccountAffinity {
+        session_id: String,
+        affinity: ah_domain_types::SessionAccountAffinity,
+    },
+    /// Record the launch's workspace facts: `bool`, whether the row exists.
+    RecordWorkspaceFacts {
+        session_id: String,
+        facts: ah_domain_types::WorkspaceFacts,
+    },
+    /// Append a `log` event to the session's events (a launch's account
+    /// notice): nothing.
+    RecordAccountNotice { session_id: String, payload: String },
+}
+
+impl RegistryOp {
+    /// Whether, on a hub with no daemon answering, this operation fails at
+    /// once instead of queueing behind the handle's earlier writes. Every
+    /// read does, and so do the two state transitions: a re-bind replayed
+    /// later could re-bind a session another launch has resumed meanwhile,
+    /// and completing resuming to live follows only a re-bind the daemon
+    /// performed. Only the records that read nothing queue.
+    pub fn fails_fast(&self) -> bool {
+        !matches!(
+            self,
+            Self::RecordAccountAffinity { .. }
+                | Self::RecordWorkspaceFacts { .. }
+                | Self::RecordAccountNotice { .. }
+        )
+    }
 }
 
 impl SessionOp {
@@ -319,6 +385,15 @@ pub enum SessionWriteReply {
     },
     /// The operation returns an error (`anyhow`), whose text this is.
     Failed { message: String },
+    /// The answer to a [`SessionOp::Registry`] operation, as JSON of the type
+    /// that operation names.
+    Registry { value: serde_json::Value },
+    /// A registry write the session's governing data sources refuse
+    /// (`ah_local_db::Error::DataSourcePolicy`, SDS7): carried as itself, so
+    /// the launcher refuses to launch exactly as it does over its own file.
+    DataSourcePolicyRefused {
+        refusal: ah_domain_types::DisjointDataSourcePolicy,
+    },
     /// The daemon will not perform this: another database, another protocol
     /// version. The wrapper writes the registry itself.
     Unsupported { message: String },
@@ -348,6 +423,10 @@ pub struct SessionWriteRoute {
     /// tests); the wire path has real-socket tests of its own.
     #[cfg(test)]
     stub: Option<StubRoute>,
+    /// Tests only: a daemon's session writer in this process, handed each
+    /// request exactly as the control socket would carry it.
+    #[cfg(test)]
+    in_process: Option<std::sync::Arc<crate::daemon::session_writer::DaemonSessionWriter>>,
 }
 
 /// Tests only: how a [`StubRoute`] answers one request.
@@ -384,6 +463,8 @@ impl SessionWriteRoute {
             pid_file,
             #[cfg(test)]
             stub: None,
+            #[cfg(test)]
+            in_process: None,
         }
     }
 
@@ -393,6 +474,19 @@ impl SessionWriteRoute {
         Self {
             stub: Some(stub),
             ..Self::new(database, PathBuf::from("/nonexistent/stubbed.pid"))
+        }
+    }
+
+    /// Tests only: a route to `writer` in this process, which performs each
+    /// request as its daemon would.
+    #[cfg(test)]
+    pub(crate) fn in_process(
+        database: &Path,
+        writer: std::sync::Arc<crate::daemon::session_writer::DaemonSessionWriter>,
+    ) -> Self {
+        Self {
+            in_process: Some(writer),
+            ..Self::new(database, PathBuf::from("/nonexistent/in-process.pid"))
         }
     }
 
@@ -483,6 +577,10 @@ impl SessionWriteRoute {
             op,
         })
         .map_err(|error| Unavailable(format!("encode the session write: {error}")))?;
+        #[cfg(test)]
+        if let Some(writer) = &self.in_process {
+            return Ok(writer.perform_registry(&payload).await);
+        }
         let value = match self.exchange(payload, deadline).await {
             Ok(value) => value,
             Err(Exchange::Unavailable(unavailable)) => return Err(unavailable),

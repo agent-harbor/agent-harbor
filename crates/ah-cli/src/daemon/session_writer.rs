@@ -77,6 +77,15 @@ pub struct DaemonSessionWriter {
     hub: bool,
 }
 
+impl std::fmt::Debug for DaemonSessionWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonSessionWriter")
+            .field("database", &self.database)
+            .field("hub", &self.hub)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DaemonSessionWriter {
     /// A writer for the daemon whose database is `database`.
     #[must_use]
@@ -252,39 +261,15 @@ impl DaemonSessionWriter {
 
     /// Perform the write `payload` carries.
     pub async fn perform(&self, payload: &[u8]) -> SessionWriteReply {
-        let unsupported = |message: String| match self.declined("session write", message) {
-            Ok(message) => SessionWriteReply::Unsupported { message },
-            Err(message) => SessionWriteReply::Failed { message },
+        let (request, manager) = match self.admit(payload).await {
+            Ok(admitted) => admitted,
+            Err(reply) => return reply,
         };
-        let request: SessionWriteRequest = match serde_json::from_slice(payload) {
-            Ok(request) => request,
-            Err(error) => {
-                return unsupported(format!(
-                    "this daemon cannot decode the session write: {error}"
-                ));
-            }
-        };
-        if request.version != SESSION_WRITE_PROTOCOL_VERSION {
-            return unsupported(format!(
-                "this daemon speaks session-write protocol {SESSION_WRITE_PROTOCOL_VERSION}, the \
-                 request is version {}",
-                request.version
-            ));
+        // A registry operation is the session's, not a run's: it is performed
+        // on the store directly, with no run state.
+        if let SessionOp::Registry(op) = &request.op {
+            return execute_registry(manager.database(), op.clone()).await;
         }
-        if !same_file(&request.database, &self.database) {
-            return unsupported(format!(
-                "this daemon owns {}, not {}",
-                self.database.display(),
-                request.database.display()
-            ));
-        }
-        if matches!(request.op, SessionOp::Hello) {
-            return SessionWriteReply::Done;
-        }
-        let manager = match self.manager().await {
-            Ok(manager) => manager,
-            Err(message) => return unsupported(message),
-        };
         let ends_run = request.op.ends_run();
         let run_id = request.run_id.clone();
         let entry = self.entry_for(&manager, &request).await;
@@ -297,6 +282,60 @@ impl DaemonSessionWriter {
             self.forget_if_finished(&run_id).await;
         }
         reply
+    }
+
+    /// Decode and gate one request: its version, the database it names, and
+    /// a `Hello` (answered here). `Err` is the answer.
+    async fn admit(
+        &self,
+        payload: &[u8],
+    ) -> Result<(SessionWriteRequest, DatabaseManager), SessionWriteReply> {
+        let unsupported = |message: String| match self.declined("session write", message) {
+            Ok(message) => SessionWriteReply::Unsupported { message },
+            Err(message) => SessionWriteReply::Failed { message },
+        };
+        let request: SessionWriteRequest = serde_json::from_slice(payload).map_err(|error| {
+            unsupported(format!(
+                "this daemon cannot decode the session write: {error}"
+            ))
+        })?;
+        if request.version != SESSION_WRITE_PROTOCOL_VERSION {
+            return Err(unsupported(format!(
+                "this daemon speaks session-write protocol {SESSION_WRITE_PROTOCOL_VERSION}, the \
+                 request is version {}",
+                request.version
+            )));
+        }
+        if !same_file(&request.database, &self.database) {
+            return Err(unsupported(format!(
+                "this daemon owns {}, not {}",
+                self.database.display(),
+                request.database.display()
+            )));
+        }
+        if matches!(request.op, SessionOp::Hello) {
+            return Err(SessionWriteReply::Done);
+        }
+        let manager = self.manager().await.map_err(unsupported)?;
+        Ok((request, manager))
+    }
+
+    /// [`Self::perform`] for a `Hello` and the registry operations only (a
+    /// test's in-process route: `crate::session_write::SessionWriteRoute::in_process`).
+    /// Kept apart from the run operations, whose handles route back through
+    /// the session-write route.
+    #[cfg(test)]
+    pub(crate) async fn perform_registry(&self, payload: &[u8]) -> SessionWriteReply {
+        let (request, manager) = match self.admit(payload).await {
+            Ok(admitted) => admitted,
+            Err(reply) => return reply,
+        };
+        match request.op {
+            SessionOp::Registry(op) => execute_registry(manager.database(), op).await,
+            other => SessionWriteReply::Unsupported {
+                message: format!("the in-process route serves registry operations, not {other:?}"),
+            },
+        }
     }
 
     /// The daemon's pool, opened on first use.
@@ -409,6 +448,95 @@ impl DaemonSessionWriter {
     }
 }
 
+/// Perform one session-registry operation ([`crate::session_write::RegistryOp`])
+/// on `db`'s store and describe the outcome: the daemon's for a request it was
+/// sent (the hub's database on a PostgreSQL hub), and the file's for a
+/// launcher on a SQLite host, so both run the same code
+/// (`specs/Auto-Daemonization.md` § "Work that runs once per host").
+pub(crate) async fn execute_registry(
+    db: &ah_local_db::Database,
+    op: crate::session_write::RegistryOp,
+) -> SessionWriteReply {
+    use crate::session_write::RegistryOp;
+    use ah_local_db::{SessionEventStore, SessionStore, TenantContext};
+    let tenant = TenantContext::default();
+    let store = SessionStore::for_database(db, &tenant);
+    let value: anyhow::Result<serde_json::Value> = async {
+        Ok(match op {
+            RegistryOp::Get { session_id } => serde_json::to_value(store.get(&session_id).await?)?,
+            RegistryOp::AccountAffinity { session_id } => {
+                serde_json::to_value(store.account_affinity(&session_id).await?)?
+            }
+            RegistryOp::LiveAccountSessionCounts => {
+                serde_json::to_value(store.live_account_session_counts().await?)?
+            }
+            RegistryOp::LatestLimitWindows => {
+                let rows = ah_local_db::AccountLimitStore::new(db.pool())
+                    .latest_windows(ah_local_db::DEFAULT_TENANT_ID, None)
+                    .await?;
+                serde_json::to_value(rows.into_iter().map(|row| row.values).collect::<Vec<_>>())?
+            }
+            RegistryOp::ResumeAccountAffinity {
+                session_id,
+                candidates,
+                choice,
+                at_ms,
+            } => {
+                let events = SessionEventStore::new(db.pool());
+                let binding = ah_local_db::resume_session_account_affinity(
+                    &store,
+                    &events,
+                    ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
+                    &session_id,
+                    &candidates,
+                    |_permitted: &[ah_local_db::ResumeAccountCandidate]| choice,
+                    at_ms,
+                )
+                .await?;
+                serde_json::to_value(binding)?
+            }
+            RegistryOp::MarkResumedLive { session_id } => serde_json::to_value(
+                ah_local_db::mark_resumed_session_live(&store, &session_id).await?,
+            )?,
+            RegistryOp::RecordAccountAffinity {
+                session_id,
+                affinity,
+            } => {
+                serde_json::to_value(store.record_account_affinity(&session_id, &affinity).await?)?
+            }
+            RegistryOp::RecordWorkspaceFacts { session_id, facts } => {
+                serde_json::to_value(store.record_workspace_facts(&session_id, &facts).await?)?
+            }
+            RegistryOp::RecordAccountNotice {
+                session_id,
+                payload,
+            } => {
+                SessionEventStore::new(db.pool())
+                    .append(&session_id, "log", Some(&payload))
+                    .await?;
+                serde_json::Value::Null
+            }
+        })
+    }
+    .await;
+    match value {
+        Ok(value) => SessionWriteReply::Registry { value },
+        Err(error) => {
+            match error
+                .chain()
+                .find_map(|cause| match cause.downcast_ref::<ah_local_db::Error>() {
+                    Some(ah_local_db::Error::DataSourcePolicy(refusal)) => Some(refusal.clone()),
+                    _ => None,
+                }) {
+                Some(refusal) => SessionWriteReply::DataSourcePolicyRefused { refusal },
+                None => SessionWriteReply::Failed {
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+    }
+}
+
 /// Run one operation on the run's copy and describe the outcome.
 async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
     match op {
@@ -516,6 +644,10 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             runs.reconcile_parent_task(&session_id).await;
             SessionWriteReply::Done
         }
+        // `perform` answers these on the store itself, with no run state.
+        SessionOp::Registry(_) => SessionWriteReply::Failed {
+            message: "a registry operation is not a run's".to_string(),
+        },
     }
 }
 

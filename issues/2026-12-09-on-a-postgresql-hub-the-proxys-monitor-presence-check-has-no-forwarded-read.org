@@ -1,0 +1,30 @@
+#+TITLE: On a PostgreSQL hub the proxy's monitor-presence check has no forwarded read
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :area: crates/llm-api-proxy/src/monitor_bootstrap.rs (presence_reader), crates/ah-notification-routing/src/queue_forward.rs
+  :found_by: hub-ha-state (FHA-M4, fixes (a)-(c) of the daemon.sqlite table, fe4e6874049c)
+  :owner: FHA-M4 follow-up (hub-ha, 2026-12-09)
+  :END:
+
+* Observed
+
+  The proxy's monitor bootstrap asks whether the session's own monitor is
+  attached before it synthesizes the bootstrap turn. On a hub whose queue is
+  in PostgreSQL the presence row is in the hub's database. Since
+  fe4e6874049c the check no longer opens =daemon.sqlite= there, and the
+  daemon serves no presence read. So it answers "not attached", as it does
+  for a database it cannot read.
+
+* Consequence
+
+  A session whose monitor is already attached can get one extra monitor
+  bootstrap turn (the bootstrap is at most once per session).
+
+* Expected
+
+  A forwarded presence read on the daemon's control socket, behind the same
+  peer gate as the forwarded =read= and =peek=. On a hub, the bootstrap asks
+  the daemon whether the monitor is attached.

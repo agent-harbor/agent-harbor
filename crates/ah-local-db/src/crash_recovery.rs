@@ -88,7 +88,7 @@ pub const LIVE_SESSION_STATUS: &str = "running";
 const LAUNCHABLE_SESSION_STATUSES: &[&str] = &["queued", "provisioning", "running", "resuming"];
 
 /// One account the credential registry can bind at resume time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResumeAccountCandidate {
     /// The account label.
     pub account: String,
@@ -105,7 +105,7 @@ pub struct ResumeAccountCandidate {
 /// credential switching after the restore stays inside
 /// $\text{EffectiveAccounts}(S)$ over the session's cumulative
 /// $\text{GovernedRepos}(S)$ instead of whatever a fresh launch would resolve.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DynamicCredentialSeed {
     /// The account the proxy serves first.
     pub primary_account_name: String,
@@ -115,7 +115,7 @@ pub struct DynamicCredentialSeed {
 }
 
 /// The account a restored session is bound to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResumedAccountBinding {
     /// The bound account.
     pub account: String,

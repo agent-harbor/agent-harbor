@@ -49,17 +49,27 @@ use ah_credentials::{
 use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
 use ah_local_db::{
     Database, LIVE_ACCOUNT_SESSION_STATUSES, ResumeAccountCandidate, ResumedAccountBinding,
-    SessionEventStore, SessionRecord, SessionStore, TenantContext,
+    SessionRecord,
 };
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
 /// The daemon session registry as one launch sees it.
+///
+/// On a SQLite host the launch reads and writes the daemon database itself
+/// (`db`). On a hub whose state is in PostgreSQL the file holds no registry:
+/// every operation goes to the daemon as a named registry operation (`hub`),
+/// a read fails at once when none answers, and only the blind records queue
+/// (`specs/Auto-Daemonization.md` § "Work that runs once per host").
 pub struct LaunchAccountAffinity {
     db: Option<Database>,
-    tenant: TenantContext,
+    hub: Option<crate::run_sessions::RunSessions>,
     session_id: Option<String>,
 }
+
+/// The run id a launch's registry handle is opened under: its operations
+/// name their session themselves.
+const AFFINITY_RUN_ID: &str = "launch-affinity";
 
 impl LaunchAccountAffinity {
     /// A launch with no session registry (no daemon database, or no known
@@ -67,15 +77,99 @@ impl LaunchAccountAffinity {
     pub fn detached() -> Self {
         Self {
             db: None,
-            tenant: TenantContext::default(),
+            hub: None,
             session_id: None,
         }
+    }
+
+    /// The registry through the daemon, on a hub (`hub`, from
+    /// [`crate::run_sessions::RunSessions::registry_handle`]).
+    fn through_daemon(hub: crate::run_sessions::RunSessions, session_id: Option<&str>) -> Self {
+        Self {
+            db: None,
+            hub: Some(hub),
+            session_id: session_id.map(str::to_owned),
+        }
+    }
+
+    /// [`Self::open`] on a hub, through `route` in place of the daemon the
+    /// environment names (tests).
+    #[cfg(test)]
+    pub(crate) fn on_hub_through(
+        db_path: &Path,
+        session_id: Option<&str>,
+        route: crate::session_write::SessionWriteRoute,
+    ) -> Self {
+        match crate::run_sessions::RunSessions::registry_handle_with(
+            db_path,
+            session_id.unwrap_or(AFFINITY_RUN_ID),
+            route,
+        ) {
+            Some(hub) => Self::through_daemon(hub, session_id),
+            None => Self::detached(),
+        }
+    }
+
+    /// Perform a registry operation where this launch's registry is: the
+    /// daemon on a hub, the file on a SQLite host. `None` when the launch has
+    /// no registry.
+    async fn registry(
+        &self,
+        op: crate::session_write::RegistryOp,
+    ) -> Option<crate::run_sessions::RegistryAnswer> {
+        use crate::run_sessions::RegistryAnswer;
+        if let Some(hub) = &self.hub {
+            return Some(hub.registry(op).await);
+        }
+        let db = self.db.as_ref()?;
+        Some(RegistryAnswer::of_reply(
+            crate::daemon::session_writer::execute_registry(db, op).await,
+        ))
+    }
+
+    /// A registry read decoded as `T`: `Err` with why when it was not
+    /// performed or did not decode, `Ok(None)` when the launch has no
+    /// registry.
+    async fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        op: crate::session_write::RegistryOp,
+    ) -> Result<Option<T>> {
+        use crate::run_sessions::RegistryAnswer;
+        match self.registry(op).await {
+            None => Ok(None),
+            Some(RegistryAnswer::Value(value)) => serde_json::from_value(value)
+                .map(Some)
+                .context("the registry's answer did not decode"),
+            Some(RegistryAnswer::Queued) => Err(anyhow::anyhow!("a read cannot be queued")),
+            Some(answer) => Err(answer.error().unwrap_or_else(|| anyhow::anyhow!("{answer:?}"))),
+        }
+    }
+
+    /// The latest values of every account-limit window in the registry's
+    /// database.
+    async fn latest_limit_windows(&self) -> Result<Option<Vec<ah_account_limits::WindowValues>>> {
+        self.read(crate::session_write::RegistryOp::LatestLimitWindows).await
+    }
+
+    /// Whether the launch has a registry at all.
+    fn has_registry(&self) -> bool {
+        self.db.is_some() || self.hub.is_some()
     }
 
     /// Open the daemon session registry at `db_path` when it exists. A missing
     /// or unreadable database yields a detached view (logged), never a launch
     /// failure: affinity is preserved where a registry records it.
     pub async fn open(db_path: Option<&Path>, session_id: Option<&str>) -> Self {
+        // A hub whose state is in PostgreSQL: the daemon's registry, never the
+        // file (which holds none of it there, and may not exist).
+        if let Some(hub) = db_path.and_then(|path| {
+            crate::run_sessions::RunSessions::registry_handle(
+                path,
+                session_id.unwrap_or(AFFINITY_RUN_ID),
+            )
+        }) {
+            return Self::through_daemon(hub, session_id);
+        }
         let Some(path) = db_path.filter(|path| path.is_file()) else {
             return Self::detached();
         };
@@ -98,8 +192,8 @@ impl LaunchAccountAffinity {
         {
             Ok(db) => Self {
                 db: Some(db),
-                tenant: TenantContext::default(),
-                session_id: session_id.map(str::to_owned),
+                hub: None,
+                    session_id: session_id.map(str::to_owned),
             },
             Err(error) => {
                 warn!(
@@ -119,15 +213,16 @@ impl LaunchAccountAffinity {
         Database::default_daemon_path().ok()
     }
 
-    fn store(&self) -> Option<SessionStore> {
-        self.db.as_ref().map(|db| SessionStore::for_database(db, &self.tenant))
-    }
-
     /// The session's persisted row, when the registry records it.
     pub async fn record(&self) -> Option<SessionRecord> {
-        let (store, session_id) = (self.store()?, self.session_id.as_deref()?);
-        match store.get(session_id).await {
-            Ok(record) => record,
+        let session_id = self.session_id.as_deref()?;
+        match self
+            .read::<Option<SessionRecord>>(crate::session_write::RegistryOp::Get {
+                session_id: session_id.to_string(),
+            })
+            .await
+        {
+            Ok(record) => record.flatten(),
             Err(error) => {
                 warn!(
                     session_id,
@@ -141,11 +236,12 @@ impl LaunchAccountAffinity {
     /// Live sessions per account, excluding this session's own slot (a
     /// continuation must not count against the account it is re-binding).
     pub async fn live_session_counts(&self, own: Option<&SessionRecord>) -> LiveSessionCounts {
-        let Some(store) = self.store() else {
-            return LiveSessionCounts::new();
-        };
-        let mut counts = match store.live_account_session_counts().await {
-            Ok(counts) => counts,
+        let mut counts = match self
+            .read::<LiveSessionCounts>(crate::session_write::RegistryOp::LiveAccountSessionCounts)
+            .await
+        {
+            Ok(Some(counts)) => counts,
+            Ok(None) => return LiveSessionCounts::new(),
             Err(error) => {
                 warn!("Could not read live per-account session counts: {error}");
                 return LiveSessionCounts::new();
@@ -180,12 +276,9 @@ impl LaunchAccountAffinity {
         counts: &mut LiveSessionCounts,
         agent: AgentSoftware,
     ) {
-        let Some(db) = self.db.as_ref() else {
-            return;
-        };
-        let store = ah_local_db::AccountLimitStore::new(db.pool());
-        let rows = match store.latest_windows(ah_local_db::DEFAULT_TENANT_ID, None).await {
-            Ok(rows) => rows,
+        let rows = match self.latest_limit_windows().await {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return,
             Err(error) => {
                 warn!("Could not read other devices' load for account selection: {error}");
                 return;
@@ -196,12 +289,12 @@ impl LaunchAccountAffinity {
             .iter()
             .filter_map(|row| {
                 ah_account_limits::LoadReport::of_row(
-                    &row.values.account_id,
-                    row.values.window_kind.as_str(),
-                    &row.values.scope,
-                    row.values.used,
-                    row.values.observed_at_ms,
-                    &row.values.device_id,
+                    &row.account_id,
+                    row.window_kind.as_str(),
+                    &row.scope,
+                    row.used,
+                    row.observed_at_ms,
+                    &row.device_id,
                 )
             })
             .collect();
@@ -228,12 +321,9 @@ impl LaunchAccountAffinity {
     /// database, or when the read fails (logged): selection then works as it
     /// does with no telemetry, never fails the launch.
     pub async fn limit_snapshots(&self) -> StoreLimitSnapshots {
-        let Some(db) = self.db.as_ref() else {
-            return StoreLimitSnapshots::default();
-        };
-        let store = ah_local_db::AccountLimitStore::new(db.pool());
-        match StoreLimitSnapshots::load(&store, ah_local_db::DEFAULT_TENANT_ID).await {
-            Ok(snapshots) => snapshots,
+        match self.latest_limit_windows().await {
+            Ok(Some(windows)) => StoreLimitSnapshots::from_windows(windows),
+            Ok(None) => StoreLimitSnapshots::default(),
             Err(error) => {
                 warn!("Could not read the account limits store for account selection: {error}");
                 StoreLimitSnapshots::default()
@@ -270,9 +360,9 @@ impl LaunchAccountAffinity {
         if record.associated_account.is_none() {
             return Ok(None);
         }
-        let (Some(store), Some(db)) = (self.store(), self.db.as_ref()) else {
+        if !self.has_registry() {
             return Ok(None);
-        };
+        }
         let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
         let accounts: Vec<Account> = match registry.load().await {
             Ok(()) => registry.accounts_for_agent(agent).await,
@@ -394,23 +484,27 @@ impl LaunchAccountAffinity {
                 },
             })
             .collect();
-        let events = SessionEventStore::new(db.pool());
-        let binding = ah_local_db::resume_session_account_affinity(
-            &store,
-            &events,
-            ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
-            &record.id,
-            &candidates,
-            |_permitted: &[ResumeAccountCandidate]| choice,
-            now_ms(),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "Cannot re-bind session {} to its persisted LLM account",
-                record.id
+        // One transaction where the registry is (the daemon's store on a hub):
+        // it re-reads the row, keeps the persisted account when usable and
+        // binds the launcher's choice otherwise. It is never queued
+        // (`RegistryOp::fails_fast`).
+        let binding: ResumedAccountBinding = self
+            .read::<ResumedAccountBinding>(
+                crate::session_write::RegistryOp::ResumeAccountAffinity {
+                    session_id: record.id.clone(),
+                    candidates,
+                    choice,
+                    at_ms: now_ms(),
+                },
             )
-        })?;
+            .await
+            .and_then(|binding| binding.context("the launch has no session registry"))
+            .with_context(|| {
+                format!(
+                    "Cannot re-bind session {} to its persisted LLM account",
+                    record.id
+                )
+            })?;
         match &binding.switched_from {
             Some(previous) => warn!(
                 session_id = %record.id,
@@ -439,14 +533,28 @@ impl LaunchAccountAffinity {
         policy: Option<&EffectiveRepoLlmPolicy>,
         governing: &[ah_domain_types::DataSourceGovernance],
     ) -> Result<()> {
-        let Some(store) = self.store() else {
+        if !self.has_registry() {
             return Ok(());
-        };
-        let current = store
-            .account_affinity(&record.id)
+        }
+        // The current affinity, else the one on the row the launch read. A
+        // hub's daemon that no longer answers fails the read at once, and the
+        // binding is then computed over the row read moments ago and queued.
+        let current = match self
+            .read::<Option<SessionAccountAffinity>>(
+                crate::session_write::RegistryOp::AccountAffinity {
+                    session_id: record.id.clone(),
+                },
+            )
             .await
-            .context("reading the session's account affinity")?
-            .unwrap_or_else(|| record.account_affinity());
+        {
+            Ok(current) => current.flatten(),
+            Err(why) if self.hub.is_some() => {
+                debug!(session_id = %record.id, "binding over the row read at launch: {why}");
+                None
+            }
+            Err(why) => return Err(why).context("reading the session's account affinity"),
+        }
+        .unwrap_or_else(|| record.account_affinity());
         let mut updated = launch_affinity(current, account, provider_of(account), policy, now_ms());
         // SDS7: the directories granted at launch join the governing set; the
         // store refuses the binding if one of them does not allow it.
@@ -455,11 +563,19 @@ impl LaunchAccountAffinity {
                 updated.governing_data_sources.push(governance.clone());
             }
         }
-        store
-            .record_account_affinity(&record.id, &updated)
+        match self
+            .registry(crate::session_write::RegistryOp::RecordAccountAffinity {
+                session_id: record.id.clone(),
+                affinity: updated,
+            })
             .await
-            .context("recording the session's account binding")?;
-        Ok(())
+        {
+            Some(answer) => match answer.error() {
+                Some(error) => Err(error).context("recording the session's account binding"),
+                None => Ok(()),
+            },
+            None => Ok(()),
+        }
     }
 
     /// Record the workspace facts of this launch (`facts`: the repositories
@@ -478,20 +594,29 @@ impl LaunchAccountAffinity {
         record: &SessionRecord,
         facts: &ah_domain_types::WorkspaceFacts,
     ) {
-        let Some(store) = self.store() else {
-            return;
-        };
-        match store.record_workspace_facts(&record.id, facts).await {
-            Ok(true) => {
-                debug!(session_id = %record.id, ?facts, "Recorded the launch's workspace facts")
-            }
-            Ok(false) => warn!(
+        use crate::run_sessions::RegistryAnswer;
+        let answer = self
+            .registry(crate::session_write::RegistryOp::RecordWorkspaceFacts {
+                session_id: record.id.clone(),
+                facts: facts.clone(),
+            })
+            .await;
+        match answer {
+            None => {}
+            Some(RegistryAnswer::Value(serde_json::Value::Bool(false))) => warn!(
                 session_id = %record.id,
                 "The session has no row to record the launch's workspace facts on"
             ),
-            Err(error) => warn!(
+            Some(RegistryAnswer::Value(_)) => {
+                debug!(session_id = %record.id, ?facts, "Recorded the launch's workspace facts")
+            }
+            Some(RegistryAnswer::Queued) => debug!(
                 session_id = %record.id,
-                "Could not record the launch's workspace facts: {error}"
+                "The launch's workspace facts wait for the daemon"
+            ),
+            Some(answer) => warn!(
+                session_id = %record.id,
+                "Could not record the launch's workspace facts: {answer:?}"
             ),
         }
     }
@@ -507,9 +632,9 @@ impl LaunchAccountAffinity {
         record: &SessionRecord,
         notice: &crate::agent::account_resolution::AccountNotice,
     ) {
-        let Some(db) = self.db.as_ref() else {
+        if !self.has_registry() {
             return;
-        };
+        }
         let event =
             ah_rest_api_contract::SessionEvent::Log(ah_rest_api_contract::types::SessionLogEvent {
                 // A warning when the session starts on an account at its
@@ -530,11 +655,15 @@ impl LaunchAccountAffinity {
                 return;
             }
         };
-        if let Err(error) = SessionEventStore::new(db.pool())
-            .append(&record.id, "log", Some(&payload))
+        if let Some(error) = self
+            .registry(crate::session_write::RegistryOp::RecordAccountNotice {
+                session_id: record.id.clone(),
+                payload,
+            })
             .await
+            .and_then(|answer| answer.error())
         {
-            warn!(session_id = %record.id, "Could not record the account notice: {error}");
+            warn!(session_id = %record.id, "Could not record the account notice: {error:#}");
         }
     }
 
@@ -559,12 +688,15 @@ impl LaunchAccountAffinity {
 
     /// Complete `Resuming` → `Live` for a continuation this launch resumed.
     pub async fn mark_live(&self, session_id: &str) {
-        let Some(store) = self.store() else {
-            return;
-        };
-        match ah_local_db::mark_resumed_session_live(&store, session_id).await {
-            Ok(true) => info!(session_id, "Resumed session is Live"),
-            Ok(false) => debug!(session_id, "Session was not Resuming; status left as is"),
+        match self
+            .read::<bool>(crate::session_write::RegistryOp::MarkResumedLive {
+                session_id: session_id.to_string(),
+            })
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(true)) => info!(session_id, "Resumed session is Live"),
+            Ok(Some(false)) => debug!(session_id, "Session was not Resuming; status left as is"),
             Err(error) => warn!(
                 session_id,
                 "Could not mark the resumed session Live: {error}"
@@ -701,6 +833,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_local_db::{SessionStore, TenantContext};
 
     /// SDS7 on the remote LLM proxy launch path: the proxy host's account is
     /// recorded through `record_remote_launch`, and the directories granted
@@ -1404,5 +1537,232 @@ mod tests {
         assert_eq!(binding.account, "lone");
         assert_eq!(binding.switched_from, None);
         assert_logged_override(&logged, "cap_override", "lone");
+    }
+
+    /// A PostgreSQL hub with `session_id` recorded as `status`, its daemon's
+    /// session writer in this process (the route a launch reaches it by), and
+    /// the hub's queue-location marker beside a `daemon.sqlite` path that
+    /// nothing may create.
+    async fn postgres_hub(
+        session_id: &str,
+        status: &str,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        Database,
+        crate::session_write::SessionWriteRoute,
+    ) {
+        let url = crate::daemon::queue_writer::test_support::postgres_hub_with_session(
+            session_id, status,
+        )
+        .await;
+        let hub = Database::open_single_owner_postgres(&url, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("the hub's database");
+        let dir = tempfile::tempdir().expect("state directory");
+        let daemon_db = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&daemon_db, "hub-test")
+            .expect("the hub's marker");
+        let writer =
+            crate::daemon::session_writer::DaemonSessionWriter::for_hub(&daemon_db, hub.clone());
+        let route = crate::session_write::SessionWriteRoute::in_process(&daemon_db, writer);
+        (dir, daemon_db, hub, route)
+    }
+
+    /// On a PostgreSQL hub a launch reads its session's row and the live
+    /// per-account counts from the hub's database through the daemon, and
+    /// records its binding and workspace facts there. `daemon.sqlite`, which
+    /// holds no registry on a hub, is never created (`specs/Auto-Daemonization.md`
+    /// § "Work that runs once per host", R1 of the registry's other readers).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_launch_on_a_postgres_hub_reads_and_binds_through_the_daemon() {
+        let id = "ses-r1-bind";
+        let (_dir, daemon_db, hub, route) = postgres_hub(id, "running").await;
+        let launch = LaunchAccountAffinity::on_hub_through(&daemon_db, Some(id), route);
+        let record = launch.record().await.expect("the hub's row, through the daemon");
+        assert_eq!(record.id, id);
+        let account = Account::new("hub-account".to_string(), AgentSoftware::Claude);
+        launch.record_launch(&record, &account, None, &[]).await.expect("the binding");
+        let facts = ah_domain_types::WorkspaceFacts::default();
+        launch.record_workspace_facts(&record, &facts).await;
+
+        let store = SessionStore::for_database(&hub, &TenantContext::default());
+        let bound = store.account_affinity(id).await.expect("read").expect("the row");
+        assert_eq!(bound.associated_account.as_deref(), Some("hub-account"));
+        let counts = launch.live_session_counts(None).await;
+        assert_eq!(counts.get("hub-account"), Some(&1), "{counts:?}");
+        assert!(
+            !daemon_db.exists(),
+            "the launch created daemon.sqlite on a hub"
+        );
+    }
+
+    /// A resumed (dormant) session on a PostgreSQL hub keeps its persisted
+    /// account: the re-bind runs as one transaction on the hub's database
+    /// through the daemon, moving the row to resuming there, and completing
+    /// the launch moves it to live.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resumed_session_on_a_postgres_hub_is_rebound_in_postgres() {
+        let id = "ses-r1-resume";
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The credentials of the fixture; its own SQLite registry is unused.
+        let (config, _unused) =
+            continuation_fixture(dir.path(), &["persisted", "spare"], "persisted", &[]).await;
+        let (_state, daemon_db, hub, route) = postgres_hub(id, "paused").await;
+        let store = SessionStore::for_database(&hub, &TenantContext::default());
+        let bound = launch_affinity(
+            SessionAccountAffinity::default(),
+            &Account::new("persisted".to_string(), AgentSoftware::Claude),
+            Some("anthropic".to_string()),
+            None,
+            10,
+        );
+        store.record_account_affinity(id, &bound).await.expect("bind the hub's row");
+
+        let launch = LaunchAccountAffinity::on_hub_through(&daemon_db, Some(id), route);
+        let record = launch.record().await.expect("the hub's row");
+        let none = ah_credentials::InMemoryLimitSnapshots::new();
+        let live: LiveSessionCounts = [("persisted".to_string(), 1)].into_iter().collect();
+        let binding = launch
+            .rebind_continuation(&record, &config, &AgentSoftware::Claude, &live, &none)
+            .await
+            .expect("the re-bind")
+            .expect("a persisted binding");
+        assert_eq!(binding.account, "persisted");
+        let status = |row: Option<SessionRecord>| row.expect("the row").status;
+        assert_eq!(status(store.get(id).await.expect("read")), "resuming");
+        launch.mark_live(id).await;
+        assert_eq!(status(store.get(id).await.expect("read")), "running");
+        assert!(
+            !daemon_db.exists(),
+            "the launch created daemon.sqlite on a hub"
+        );
+    }
+
+    /// On a hub with no daemon answering, the reads and the two state changes
+    /// fail at once and are never performed later, while a blind record
+    /// queues and is performed once the daemon answers again. The re-bind is
+    /// the case that matters: replayed later, it could re-bind a session
+    /// another launch had resumed meanwhile.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn with_no_daemon_on_a_hub_only_the_blind_records_queue() {
+        use crate::session_write::{SessionOp, SessionWriteReply, StubRoute, Unavailable};
+        use std::sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering};
+        let dir = tempfile::tempdir().expect("state directory");
+        let daemon_db = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&daemon_db, "hub-test")
+            .expect("the hub's marker");
+        let present = Arc::new(AtomicBool::new(false));
+        let performed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let route = {
+            let (present, performed) = (Arc::clone(&present), Arc::clone(&performed));
+            crate::session_write::SessionWriteRoute::stubbed(
+                &daemon_db,
+                StubRoute(Arc::new(move |op: &SessionOp| {
+                    if !present.load(Ordering::SeqCst) {
+                        return Err(Unavailable("no daemon in this test".to_string()));
+                    }
+                    let SessionOp::Registry(op) = op else {
+                        return Ok(SessionWriteReply::Done);
+                    };
+                    let name = serde_json::to_value(op).expect("encode")["registry"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_string();
+                    performed.lock().expect("lock").push(name);
+                    Ok(SessionWriteReply::Registry {
+                        value: serde_json::Value::Bool(true),
+                    })
+                })),
+            )
+        };
+        let id = "ses-r1-absent";
+        let launch = LaunchAccountAffinity::on_hub_through(&daemon_db, Some(id), route);
+        let started = std::time::Instant::now();
+        assert!(launch.record().await.is_none(), "no daemon: no row");
+        let record = SessionRecord::new(id, "paused", "2026-12-09T00:00:00Z");
+        let dir_credentials = tempfile::tempdir().expect("credentials");
+        let (config, _unused) =
+            continuation_fixture(dir_credentials.path(), &["persisted"], "persisted", &[]).await;
+        let mut resumed = record.clone();
+        resumed.associated_account = Some("persisted".to_string());
+        let none = ah_credentials::InMemoryLimitSnapshots::new();
+        let rebind = launch
+            .rebind_continuation(
+                &resumed,
+                &config,
+                &AgentSoftware::Claude,
+                &LiveSessionCounts::new(),
+                &none,
+            )
+            .await;
+        assert!(rebind.is_err(), "the re-bind fails at once: {rebind:?}");
+        launch.mark_live(id).await;
+        launch
+            .record_workspace_facts(&record, &ah_domain_types::WorkspaceFacts::default())
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "nothing waited for the daemon: {:?}",
+            started.elapsed()
+        );
+        // The daemon comes back: only the queued record is performed.
+        present.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while performed.lock().expect("lock").is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let performed = performed.lock().expect("lock").clone();
+        assert_eq!(performed, vec!["record_workspace_facts".to_string()]);
+        assert!(
+            !daemon_db.exists(),
+            "the launch created daemon.sqlite on a hub"
+        );
+    }
+
+    /// SDS7 on a PostgreSQL hub: a binding the session's governing data
+    /// sources refuse comes back from the daemon as that refusal, so the
+    /// launch is refused exactly as over its own file (`start.rs` refuses a
+    /// launch whose binding error is `ah_local_db::Error::DataSourcePolicy`),
+    /// and the hub's row is left unbound.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_binding_the_data_sources_refuse_on_a_postgres_hub_refuses_the_launch() {
+        let id = "ses-r1-refused";
+        let (_dir, daemon_db, hub, route) = postgres_hub(id, "running").await;
+        let launch = LaunchAccountAffinity::on_hub_through(&daemon_db, Some(id), route);
+        let record = launch.record().await.expect("the hub's row");
+        let excluding = vec![ah_domain_types::DataSourceGovernance {
+            source: "directory:fixture-notes".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec!["claude:fixture-home-account".to_string()]),
+        }];
+        let refused = launch
+            .record_remote_launch(
+                &record,
+                "fixture-proxy-account",
+                AgentSoftware::Claude,
+                &excluding,
+            )
+            .await
+            .expect_err("the hub's store refuses the binding");
+        assert!(
+            refused.chain().any(|cause| matches!(
+                cause.downcast_ref::<ah_local_db::Error>(),
+                Some(ah_local_db::Error::DataSourcePolicy(_))
+            )),
+            "the refusal must reach the launch as itself: {refused:#}"
+        );
+        let store = SessionStore::for_database(&hub, &TenantContext::default());
+        let row = store.get(id).await.expect("read").expect("the row");
+        assert_eq!(row.associated_account, None, "no binding is left behind");
+        assert!(
+            !daemon_db.exists(),
+            "the launch created daemon.sqlite on a hub"
+        );
     }
 }

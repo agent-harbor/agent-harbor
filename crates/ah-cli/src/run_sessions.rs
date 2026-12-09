@@ -183,7 +183,52 @@ fn is_query(op: &SessionOp) -> bool {
             | SessionOp::RunPriority
             | SessionOp::SpawnedBy
             | SessionOp::RefuseAHeldName { .. }
-    )
+    ) || matches!(op, SessionOp::Registry(registry) if registry.fails_fast())
+}
+
+/// What a session-registry operation sent through a hub handle
+/// ([`RunSessions::registry`]) came to.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RegistryAnswer {
+    /// The daemon performed it; its answer.
+    Value(serde_json::Value),
+    /// No daemon answered, and the write is queued behind the handle's
+    /// earlier writes.
+    Queued,
+    /// It was not performed: why.
+    Failed(String),
+    /// The session's governing data sources refused it (SDS7).
+    PolicyRefused(ah_domain_types::DisjointDataSourcePolicy),
+}
+
+impl RegistryAnswer {
+    /// The answer a daemon's (or the file's) reply to a registry operation
+    /// gives.
+    pub(crate) fn of_reply(reply: SessionWriteReply) -> Self {
+        match reply {
+            SessionWriteReply::Registry { value } => Self::Value(value),
+            SessionWriteReply::DataSourcePolicyRefused { refusal } => Self::PolicyRefused(refusal),
+            // A hub handle answers a write it queued as done.
+            SessionWriteReply::Done => Self::Queued,
+            SessionWriteReply::Failed { message } | SessionWriteReply::Unsupported { message } => {
+                Self::Failed(message)
+            }
+            other => Self::Failed(format!("the daemon answered {other:?}")),
+        }
+    }
+
+    /// Why it was not performed, as an error the launch can tell a policy
+    /// refusal by (`ah_local_db::Error::DataSourcePolicy`); `None` when it
+    /// was performed or queued.
+    pub(crate) fn error(&self) -> Option<anyhow::Error> {
+        match self {
+            Self::Value(_) | Self::Queued => None,
+            Self::Failed(why) => Some(anyhow::anyhow!(why.clone())),
+            Self::PolicyRefused(refusal) => Some(anyhow::Error::new(
+                ah_local_db::Error::DataSourcePolicy(refusal.clone()),
+            )),
+        }
+    }
 }
 
 /// The status a run's session row carries while it is going.
@@ -3056,6 +3101,41 @@ impl RunSessions {
             on_hub: None,
             hub_queue: std::sync::Arc::default(),
             daemon_only: false,
+        }
+    }
+
+    /// A handle for one session's registry operations
+    /// ([`crate::session_write::RegistryOp`]) where the file holds no registry:
+    /// a hub whose state is in PostgreSQL, or where the queue-location marker
+    /// cannot be used ([`hub_reason`]). Every operation goes to the daemon; one
+    /// that fails fast fails at once when none answers, and a blind record
+    /// queues ([`Self::queue_on_hub`]). `None` on a SQLite host, whose callers
+    /// read and write the file as before (`specs/Auto-Daemonization.md` §
+    /// "Work that runs once per host").
+    pub(crate) fn registry_handle(database: &Path, session_id: &str) -> Option<Self> {
+        Self::registry_handle_with(
+            database,
+            session_id,
+            SessionWriteRoute::for_database(database),
+        )
+    }
+
+    /// [`Self::registry_handle`] through `route`.
+    pub(crate) fn registry_handle_with(
+        database: &Path,
+        session_id: &str,
+        route: SessionWriteRoute,
+    ) -> Option<Self> {
+        let why = hub_reason(database)?;
+        Some(Self::with_parts(None, database, session_id, Some(route)).on_hub(why))
+    }
+
+    /// Have the daemon perform a registry operation (a handle from
+    /// [`Self::registry_handle`]).
+    pub(crate) async fn registry(&self, op: crate::session_write::RegistryOp) -> RegistryAnswer {
+        match self.routed(SessionOp::Registry(op)).await {
+            Some(reply) => RegistryAnswer::of_reply(reply),
+            None => RegistryAnswer::Failed("no daemon answered".to_string()),
         }
     }
 
