@@ -45,6 +45,10 @@ fn claude_installed() -> bool {
     false
 }
 
+/// The text of the user instruction file planted in the launch's home.
+const USER_INSTRUCTIONS_MARKER: &str =
+    "ONESHOT-TEST: the user's own instructions must not reach a one-shot call.";
+
 /// The model Claude Code 2.1.322's `haiku` alias names.
 const HAIKU_MODEL: &str = "claude-haiku-5-5";
 
@@ -101,6 +105,15 @@ impl World {
         let root = tmp.path().to_path_buf();
         let ah_home = root.join(".test-ah-home");
         std::fs::create_dir_all(root.join("home")).expect("home");
+        // A user instruction file in the launch's home: a one-shot call must
+        // not carry it (specs/One-Shot-LLM-Calls.md § The launch, "nothing of
+        // the user's").
+        std::fs::create_dir_all(root.join("home/.claude")).expect("home/.claude");
+        std::fs::write(
+            root.join("home/.claude/CLAUDE.md"),
+            USER_INSTRUCTIONS_MARKER,
+        )
+        .expect("CLAUDE.md");
         std::fs::create_dir_all(&ah_home).expect("ah home");
         // The mock this workspace built (the nextest setup script exports it);
         // `ProxyHandle` takes it from LLM_API_PROXY_BIN. Every test here is
@@ -226,6 +239,9 @@ async fn a_call_returns_the_validated_answer() {
         answer.model
     );
     assert_eq!(answer.account, None, "ah does not report the account yet");
+    let request = latest_archived_request(world.proxy.agent_requests_dir())
+        .expect("the mock archived the call's request");
+    assert_carries_nothing_of_the_users(&request);
     let after = leftover_call_dirs();
     assert!(
         after.iter().all(|dir| before.contains(dir)),
@@ -341,5 +357,75 @@ async fn a_warm_session_serves_turns_and_is_replaced() {
     assert!(
         latencies[1] < latencies[0],
         "the second turn skips the launch's set-up: {latencies:?}"
+    );
+}
+
+/// The latest request body the mock archived (`request.json`, rewritten on
+/// every request, under the requests directory `ProxyHandle` points it at).
+fn latest_archived_request(dir: &Path) -> Option<serde_json::Value> {
+    fn find(dir: &Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|name| name == "request.json") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let file = find(dir)?;
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// A warm session's second question starts a fresh thread (Claude Code's
+/// `/clear`): its request carries no earlier turn, so calls stay
+/// independent of each other.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_warm_question_sees_no_earlier_turn() {
+    if !claude_installed() {
+        return;
+    }
+    let world = World::new("warm-three.yaml").await;
+    let one_shot = world.one_shot().with_warm_sessions(ah_llm_oneshot::WarmSettings::default());
+    for expected_turn in [1, 2] {
+        let answer = one_shot
+            .call(&request(Duration::from_secs(60)))
+            .await
+            .expect("a warm turn answers");
+        assert_eq!(answer.warm_turn, Some(expected_turn));
+    }
+    one_shot.shutdown().await;
+    let request = latest_archived_request(world.proxy.agent_requests_dir())
+        .expect("the mock archived the second question's request");
+    // The second question's request comes after the session's `/clear`,
+    // which Claude Code records as a local command, and holds nothing of the
+    // first question's answer (its `StructuredOutput` call, reason "first").
+    let messages = request["messages"].to_string();
+    assert!(
+        messages.contains("<command-name>/clear</command-name>"),
+        "the archived request is the second question's: {messages}"
+    );
+    assert!(
+        !messages.contains("\"first\""),
+        "the second question's request carries the first turn: {messages}"
+    );
+    assert_carries_nothing_of_the_users(&request);
+}
+
+/// A one-shot request holds none of the user's instruction files: neither the
+/// planted marker nor any `CLAUDE.md` of the host.
+fn assert_carries_nothing_of_the_users(request: &serde_json::Value) {
+    let text = request.to_string();
+    assert!(
+        !text.contains("ONESHOT-TEST"),
+        "the request carries the planted CLAUDE.md"
+    );
+    assert!(
+        !text.contains("CLAUDE.md"),
+        "the request carries a CLAUDE.md"
     );
 }

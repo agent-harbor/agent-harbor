@@ -2576,21 +2576,31 @@ leader_suffix = ""      # optional word required after the name; default empty
 
 ### `[router]` Section
 
-Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
-timeout and the Manager fallback).
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the 2 s timeout;
+2026-12-08 for the call path, these keys and the draft kept on a failure;
+2026-12-09 for the configured provider as the proxy's upstream).
 The conversation-kind router that sends a new
 conversation to the Manager or to web chat
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
 
 ```toml
 [router]
-model = ""          # empty: the cheapest model of the default agent's provider
-timeout = "2s"      # past this, the message goes to a Manager conversation
+llm-provider = ""   # empty: the agent's own provider
+agent = ""          # empty: the user's default agent
+model = ""          # empty: that agent's fast tier
+timeout = "2s"      # past this, the message is kept as a draft and the user is notified
 ```
 
-- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
+  (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
+  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  Empty: the agent uses its own provider.
+- `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
+  names it.
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model tier (`fast`) or a model name as `--model`
+  spells it.
 - `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
-- **Precedence**: the standard chain; the server reads both. A malformed value is
+- **Precedence**: the standard chain; the client or daemon that makes the call reads them. A malformed value is
   logged naming its layer and the default applies.
 
 ### `[areq-ledger]` Section
@@ -3792,48 +3802,81 @@ Third-party agents differ in their CLI flags and protocol support for system ins
 | `full`                     | Completely replaces the agent's system prompt with Agent Harbor's autonomous engineer instructions.                                                                                          | `--system-prompt <file\|text>` or `--instruction <file\|text>` | Requires `Capability::ReplaceSystemPrompt`. Falls back to `assembly` if absent. |
 | `assembly` (or `fallback`) | Bypasses dedicated system prompt flags entirely; prepends the instructions to the initial user turn in the agent conversation.                                                               | Standard prompt stdin / argument.                              | None (universal fallback).                                                      |
 
-##### The session preamble of an `assembly` launch
+##### The launch prompt of an `assembly` launch
 
-> ☐ Pending approval (SAC-M8, 2026-12-08; operator decision relayed by
-> sac-mgr): the text below is not approved yet.
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the text below is not approved yet.
 
-What an `assembly` launch would put in front of the initial user turn is the
-**session preamble**: the system text and the task fragments of the session's
-prompt snapshot, the notification section of its delivery tier, and the
-other launch-time fragments that ride the first turn (the sub-session
-reporting fragment of a sub-session launch whose agent has no channel for it,
-the request broker's preambles when the broker is armed). When the agent reads a native
-user-level instruction file at a session-private location in this launch
-([Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery),
-step 1), the preamble travels at the head of that file instead, before the
-instructions the user configured there, and the initial user turn is exactly
-the prompt the launch was given. A prompt that is a command line
-(`/review src/lib.rs`) then reaches the agent as that line, so the agent
-expands the command with its arguments; behind a preamble, an agent that
-recognises a command only at the start of the turn would not.
+What an `assembly` launch puts in front of the initial user turn is the
+**session preamble**: the system text and the task fragments of the
+session's prompt snapshot, the notification section of its delivery tier,
+and the other launch-time text that rides the first turn (the sub-session
+reporting fragment of a sub-session launch whose agent has no channel for
+it, the request broker's preambles when the broker is armed, and
+instructions that Shared Agent Configuration delivers in the first turn,
+[Instructions-and-Rules.md § Delivery](Shared-Agent-Configuration/Instructions-and-Rules.md#delivery)
+step 3). The preamble stays there.
 
-The preamble stays in front of the initial user turn when no such file is
-usable: the agent has no user-level instruction file (Cursor CLI, Muse,
-MiniMax Code), its configuration facet does not support the file for this
-version, the launch runs on the user's own home (`--home-isolation host`) or
-on a remote executor, or another session already holds the file in a shared
-managed home (`location-occupied`). The snapshot still records the `assembly`
-delivery; the file is where that text travels. When writing the file fails
-as the session starts (a read-only managed home, a full disk, any other I/O
-error) and the file held only the preamble, the launch does not fail: the
-preamble stays in front of the initial user turn and a warning is logged;
-when the file also carries instructions the user configured, their delivery
-fails the launch as it would without the preamble. An agent with a system-prompt
-channel (`lite`, `full`) is unchanged. A continuation is unchanged too: its
-first turn is in the restored transcript. A session started with no initial
-prompt is unchanged: it has no first turn, and its preamble rides its first
-follow-up, as before, so the preamble is delivered once.
+The **launch prompt** (the prompt the user gave the launch, such as
+`/review src/lib.rs`) of an interactive launch is delivered as a separate
+user message instead of following the preamble in the same turn: the
+initial user turn carries the preamble alone, and once the agent has
+answered it and waits at its prompt, the launch prompt is typed into the
+running session exactly as the user would type it. A launch prompt that is a
+command line then starts its own turn, so an agent that recognises a command
+only at the start of a turn expands it with its arguments.
 
-The file is removed when the session ends, with the rest of the session's
-Shared Agent Configuration delivery. A managed home is shared by the agent's
-concurrent Agent Harbor sessions, so while one session's file is in place, a
-second session of the same agent reads it as well as receiving its own
-preamble in its first turn.
+The recorder that owns the agent's terminal types it. `ah agent start`
+hands it to the recorder before the agent starts (the recorder's
+`LaunchPrompt` request; a recording takes one). The request carries a token
+the recorder gives only the launch it records, in that launch's environment
+(`AH_RECORDER_LAUNCH_PROMPT_TOKEN`), which `ah agent start` removes before
+the agent starts: the agent, and a launch the agent makes of its own, which
+inherit the recorder's IPC socket, cannot have the recorder type into the
+agent. `ah agent start` takes the token out of its environment as soon as it
+reads it, so nothing it starts before the agent (the agent's `--version`
+probe) inherits it either. The recorder compares the token in constant time,
+and a request without it is refused without using up the recording's one
+launch prompt. The recorder holds it
+first in the queue of messages it types at the agent's prompt boundary, then
+types, submits and confirms it by the rules for a message delivered over the
+terminal
+([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)):
+only when the agent's turn has ended, its composer holds nothing unsent, the
+person at the terminal has stopped typing, bracketed paste is on and no
+question is on its screen; as one paste-safe bracketed paste followed by the
+carriage return. The launch prompt is not an operation of the server's: the
+recorder logs its outcome. A prompt the gate kept closed for the whole hold
+bound (two minutes from the hand-over) is not typed, and the recorder logs a
+warning; the user types it again. A message delivered to the session meanwhile
+waits behind it.
+
+The launch prompt is typed only when all of these hold; otherwise it follows
+the preamble in the initial user turn, as before:
+
+- the launch is interactive. A headless (one-shot) launch has no running
+  session to type into: its one turn is the preamble followed by the prompt.
+  A command that an agent expands only in its interactive session is
+  reported `unsupported` in a headless launch
+  ([Shared-Agent-Configuration/Commands.md](Shared-Agent-Configuration/Commands.md#template-language));
+- the launch composes an initial user turn from a prompt the user gave: a
+  fresh or seeded launch. A continuation's first turn is in its restored
+  session. A session started with no prompt has no first turn: its preamble
+  rides its first follow-up, as before;
+- the agent has no system-prompt channel for the session's system text (the
+  snapshot records `assembly`), and the preamble is not empty. With a channel
+  (`lite`, `full`) the initial user turn already is the prompt alone;
+- a recorder owns the agent's terminal and takes the prompt: not a
+  `--no-record` launch, and not the passthrough recorder;
+- the recorder can observe the agent's turn boundary in this launch: the
+  agent's TUI-injection contract
+  ([Agent-Notification-Channel.md § TUI injection](Agent-Notification-Channel.md#tui-injection-inject-next-turn-inject-mid-turn))
+  is verified for the version the agent reports, and an agent whose
+  turn-boundary hooks Agent Harbor installs runs in an Agent Harbor-managed
+  home. The launch installs those hooks for the launch prompt even when the
+  session's notifications are not delivered by TUI injection. An agent with
+  no verified contract (Amp, Muse, MiniMax Code, ZCode), or one reporting a
+  version outside its verified range, keeps the prompt behind the preamble.
 
 #### Why Delivery Mode Matters
 
@@ -4858,7 +4901,7 @@ enroll = true
 
 `ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). The migration runs when a command loads the user's server catalog (`ah servers add|remove|list`, and every command that resolves `--server <name>`): the key file is written first, then the configuration is rewritten atomically through the writer above, with one notice on stderr; a configuration Agent Harbor may not write (a link into the Nix store, a read-only file) is left untouched and a warning says what to change in its source, and a `keys/<name>.apikey` that already holds a different key is never overwritten (RMODE-AREQ1 lists the full semantics). `ah servers list` never prints key material.
 
-The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
+The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`, `open_streams`; unknown optional fields are omitted). `open_streams` maps a kind of long-lived stream to how many of them the daemon holds open on that server's connection (`specs/Remote-Mode.md` §3.1, "Open streams"), and is omitted when none is open.
 
 Flags and mapping:
 

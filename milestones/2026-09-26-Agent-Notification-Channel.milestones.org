@@ -3998,44 +3998,99 @@
 ** M17: A message from another session carries its text inline
    :PROPERTIES:
    :status: planned
-   :depends_on: M16
+   :depends_on: M7
    :complexity: medium
    :executor: ra-cli-start
    :END:
 
 *** Goal
-    A message whose sender the hub authenticated as a session by its session
-    credential arrives with its text inline, inside a frame that names the
-    sending session's id, name and host
-    (=specs/Agent-Notification-Channel.md= ANC-AREQ7, "A message from another
-    session carries its text inline", approved 2026-12-08 by ZK, and "The
-    channel is the primary route for messages between agents").
+    A message from a session, sent to the daemon that launched it on a
+    single-user server, is authenticated by that session's own capability
+    token. With an active channel it arrives as one =session.messaged= event
+    carrying its text inline, inside a frame naming the sending session's
+    id, name and host. Without a channel it is typed as a turn whose first
+    line is the agent tag. A message from an agent on another machine is not
+    authenticated as a session. Its client tags it as a claim, and it stays a
+    turn or a pointer.
+
+    Governing text, landed in 1b7c33f3914 (approved 2026-12-09 by ZK,
+    relayed by agent-upgrades):
+    - =specs/Agent-Notification-Channel.md= ANC-AREQ7: "A message from
+      another session carries its text inline" and "The fallback mimics the
+      fleet tooling";
+    - =specs/REST-Service/API.md= § Send Prompt to Existing Session, "A
+      session as the sender";
+    - =specs/Multi-Participant-Sessions.md= § Trust and Framing Summary.
 
     Today =authorize_prompt_from= refuses a sender kind the credential may
-    not assert, and the prompt route does not recognise a caller as a
-    session by that session's own credential. So the hub cannot yet
-    authenticate a sender as a session, and every channel message is a
-    pointer.
+    not assert, and neither the prompt route nor the messages route accepts
+    =AhSessionToken=. So no sender is authenticated as a session, and every
+    channel message is a pointer.
 
 *** Deliverables
-    - [ ] The session-credential authentication of a sender on the prompt
-      route. This is an authentication change: agent-upgrades reviews it
-      before any code lands.
-    - [ ] The inline frame: the sender's id, name and host as authenticated;
-      the text quoted as data (every line prefixed, control characters other
-      than newline and tab replaced, at most 4000 characters, then a note
-      naming the =follow_up= command); =trust: external=.
+    Lands in two parts, as agreed with agent-upgrades: the prompt route,
+    then the messages route.
+    - [ ] Part 1: =POST /api/v1/sessions/{id}/prompt= accepts
+      =Authorization: AhSessionToken= on a single-user server. The server
+      records the token's session as =fromSession=. It refuses with 400 a
+      body =from= beside the token, and a message to the sender itself. It
+      refuses an ended session's token with 401. A multi-tenant server
+      keeps refusing the token.
+    - [ ] Part 2: the same for =POST /api/v1/sessions/{id}/messages=.
+    - [ ] =ah session prompt= and =ah agent command message= present the
+      token when they run inside a session and send to the daemon that
+      launched it.
+    - [ ] Rate bounds, from the server's configuration: per sender session
+      (default 30 a minute) and per target (default 60 a minute). Beyond
+      either, 429 with =Retry-After=, and no operation is recorded.
+    - [ ] With an active channel: the inline frame. Its id, name and host
+      come from the server's record of the session. The text is quoted as
+      data: every line prefixed, control characters other than newline and
+      tab replaced, at most 4000 characters, then a note naming the
+      =follow_up= command. The event is =trust: external=.
+    - [ ] Without a channel: the typed turn's first line is
+      =[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]=.
+      A peer agent asserted by a privileged credential is tagged the same
+      way, with =(host not reported)= unless the server records it. This
+      replaces the =[from: <session name> (agent)]= header. Names and hosts
+      are reduced to letters, digits, =.=, =_=, =-= and space.
+    - [ ] Across machines (=AH_SESSION_ID= set, a server other than the
+      launching daemon): the client opens the message with
+      =[agent message from <session name> (<host>), as the sending client says; not typed by the operator]=.
     - [ ] Every other sender keeps the pointer, its summary naming the
-      authenticated identity or the role its credential vouched for.
+      authenticated identity or the role its credential vouched for. A
+      credential that may not assert a sender kind is taken as the person
+      it names, =x-ah-device-id= and a body =fromSession= notwithstanding.
+    - [ ] Spec gap, before part 1 lands: when the multi-participant preamble
+      opens a peer agent's first message, the implementation puts the tag
+      both above the preamble and above the words. No spec states this yet.
+      State it in =specs/Multi-Participant-Sessions.md= § 1 (or say
+      otherwise).
 
 *** Verification
     - test_name: a_message_from_an_authenticated_session_arrives_inline_in_its_frame
       file: crates/ah-rest-server/tests/
-      description: A session sends a message with its own session credential; the receiver's =ah agent notifications= stream carries one =session.messaged= event whose frame names the sender's id, name and host and quotes the text. A text containing a forged header or end marker stays inside the frame, prefixed. A text longer than 4000 characters is cut and ends with the =follow_up= note.
+      description: A session sends a message with its own session token to its launching daemon. The receiver's =ah agent notifications= stream carries one =session.messaged= event whose frame names the sender's id, name and host from the server's record and quotes the text. A text containing a forged header or end marker stays inside the frame, prefixed. A text longer than 4000 characters is cut and ends with the =follow_up= note.
+      status: pending
+    - test_name: a_session_message_without_a_channel_is_typed_under_the_agent_tag
+      file: crates/ah-rest-server/tests/
+      description: The same message to a session with no active channel is typed as a turn whose first line is the agent tag. A sender name holding =]=, a newline or a control character comes out as =_= in the tag, and the tag stays one line. A human's prompt to the same session has no tag.
+      status: pending
+    - test_name: a_session_token_cannot_send_as_another_session
+      file: crates/ah-rest-server/tests/
+      description: A request with session A's token is recorded as from A, whatever it names. A body =from= beside the token gives 400, a message to itself gives 400, and an ended session's token gives 401. On a multi-tenant server the token is refused.
       status: pending
     - test_name: a_user_credential_sender_is_a_person_and_its_prompt_is_typed
       file: crates/ah-rest-server/tests/
-      description: =ah session prompt= run inside a session with its user's credential is taken as that person. Its prompt is typed as a turn, and no event carries its text.
+      description: =ah session prompt= with a plain user credential, carrying =x-ah-device-id= and a body =fromSession=, is taken as that person. Its prompt is typed as a turn, and no event carries its text.
+      status: pending
+    - test_name: a_cross_machine_agent_prompt_carries_the_client_tag
+      file: crates/ah-cli/tests/
+      description: =ah session prompt= run inside a session against a server other than its launching daemon opens the text with the client tag, and the server types it as written.
+      status: pending
+    - test_name: session_messages_past_either_rate_bound_get_429_and_record_nothing
+      file: crates/ah-rest-server/tests/
+      description: Past the per-sender bound, and separately past the per-target bound across several senders, the answer is 429 with =Retry-After= and no operation exists.
       status: pending
     - test_name: a_webhook_message_arrives_as_a_pointer
       file: crates/ah-rest-server/tests/

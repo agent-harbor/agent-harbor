@@ -1144,6 +1144,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
         SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
+        SessionEvent::BudgetConstraintExpired(_) => "budget_constraint_expired",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -11729,11 +11730,19 @@ fn boundary_prompts_recording_to(
                 marked = store.mark_processed(&processed.session_id, &processed.operation_id).await;
             }
             match marked {
-                Ok(true) => info!(
-                    session_id = %processed.session_id,
-                    operation_id = %processed.operation_id,
-                    "the agent started the turn a delivered prompt submitted"
-                ),
+                Ok(true) => {
+                    info!(
+                        session_id = %processed.session_id,
+                        operation_id = %processed.operation_id,
+                        "the agent started the turn a delivered prompt submitted"
+                    );
+                    session_store.notify_prompt_status(crate::models::PromptStatusChange {
+                        org_id: processed.org_id.clone(),
+                        session_id: processed.session_id.clone(),
+                        operation_id: processed.operation_id.clone(),
+                        prompt_status: ah_local_db::PromptStatus::Processed,
+                    });
+                }
                 Ok(false) => debug!(
                     session_id = %processed.session_id,
                     operation_id = %processed.operation_id,

@@ -2257,10 +2257,13 @@ EXIT STATUS
 
 ### ah agent ask-user
 
-Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Not built yet:
-the inbox item side — the `interactive_command` card, its terminal and "Hand back to the
-agent" — and `ah agent notifications`'s report of the command coming back, so the requirement
-stays ☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Built since:
+`ah agent notifications`'s report of the command coming back (ICH1 D5), and the REST routes
+the inbox card types, kills and hands back through, with the command's PTY stream (ICH1 D6,
+[REST-Service/API.md § Commands Handed to a Person](../REST-Service/API.md#commands-handed-to-a-person)),
+which reach the recorder through the same control endpoint as this command. The WebUI's
+`interactive_command` card over those routes is not on this branch, so the requirement stays
+☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
 
 ```text
 ah agent ask-user <COMMAND_ID> [OPTIONS]

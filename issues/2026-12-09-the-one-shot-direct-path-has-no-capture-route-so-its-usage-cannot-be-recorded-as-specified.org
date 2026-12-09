@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-09
   :recorded: 2026-12-09
   :observed_in: agent-harbor =agents= at =bcaddb5b5a1b=
   :area: specs/One-Shot-LLM-Calls.md § A direct path for a configured provider; crates/llm-api-proxy (raw-tls-mitm-launch, remote/capture.rs); crates/ah-llm-usage; crates/ah-rest-server/src/handlers/llm_proxy.rs (POST /api/v1/llm-proxy/usage)
@@ -78,3 +79,24 @@
 
   Until then the direct path cannot be built as specified. It is the only
   part of One-Shot-LLM-Calls.md that VUC-T7b holds for this.
+
+* Resolution (2026-12-09, the operator's decision)
+
+  The operator, 2026-12-09 (relayed by voice-mgr): "When the user wants a
+  specific provider URL to be used, it must also name the provider type
+  (OpenAI or Anthropic). We pass this information to the proxy, so the proxy
+  can reach this provider. The 3rd-party agent is told to use the proxy."
+
+  There is no direct path: Agent Harbor never sends the request itself. A
+  configured provider is the LLM API proxy's upstream for an ordinary
+  one-shot launch, so the agent's requests pass through the proxy and are
+  captured and counted as any launch's are. The capture gap this issue
+  describes does not arise. The question of a shared client module
+  (=anthropic-ai-sdk=, =async-openai=) is moot.
+
+  A rewrite of [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] § A direct path as § A configured provider
+  as the proxy's upstream is proposed to the operator (VUC-T7b, branch
+  =vuc-oneshot-direct-upstream=). One gap remains, and has its own
+  issue: a launch pinned to an =[[llm-provider]]= does not pass the
+  provider's type to the proxy, which therefore cannot convert for it
+  (2026-12-09 "a launch pinned to an llm-provider drops its api-style").
