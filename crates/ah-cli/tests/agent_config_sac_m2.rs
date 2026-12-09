@@ -199,7 +199,13 @@ exit 0
         script
     }
 
-    /// Run `ah <launcher> … <prompt>` with the fake agent, in place, unsandboxed.
+    /// Run `ah <launcher> … <prompt>` with the fake agent, in place,
+    /// unsandboxed, without transparent request capture (`--no-monitoring`):
+    /// what these launches check is what `ah` delivers around the agent, which
+    /// capture does not change, and a captured launch with no recorder waits
+    /// up to 15 s for a notification subscriber whenever the test inherits an
+    /// agent session's command-trace socket (`AH_CMDTRACE_SOCKET`, see
+    /// [`Self::launch_recording`]).
     fn launch(
         &self,
         launcher: &str,
@@ -208,10 +214,25 @@ exit 0
         extra: &[&str],
         log: &mut FailureLog,
     ) -> (Output, String) {
-        self.launch_with_env(launcher, binary_env, version, extra, &[], log)
+        self.launch_with_env(launcher, binary_env, version, extra, &[], false, log)
     }
 
-    /// [`Self::launch`] with extra environment variables for `ah`.
+    /// [`Self::launch`] with transparent request capture left on, for a test
+    /// that checks the capture wrapper's route.
+    fn launch_captured(
+        &self,
+        launcher: &str,
+        binary_env: &str,
+        version: &str,
+        extra: &[&str],
+        log: &mut FailureLog,
+    ) -> (Output, String) {
+        self.launch_with_env(launcher, binary_env, version, extra, &[], true, log)
+    }
+
+    /// [`Self::launch`] with extra environment variables for `ah`, and with
+    /// transparent request capture left on when `capture`.
+    #[allow(clippy::too_many_arguments)]
     fn launch_with_env(
         &self,
         launcher: &str,
@@ -219,6 +240,7 @@ exit 0
         version: &str,
         extra: &[&str],
         env: &[(&str, &str)],
+        capture: bool,
         log: &mut FailureLog,
     ) -> (Output, String) {
         let observed = self.base.join(format!("observed-{launcher}-{}.txt", extra.len()));
@@ -228,8 +250,11 @@ exit 0
         for name in AMBIENT {
             command.env_remove(name);
         }
+        command.arg(launcher);
+        if !capture {
+            command.arg("--no-monitoring");
+        }
         command
-            .arg(launcher)
             .args([
                 "--no-record",
                 "--non-interactive",
@@ -288,8 +313,11 @@ fn sac_m2_delivery_never_touches_tracked_files() {
     let fixture = Fixture::new(TWO_COMMANDS);
     let before = fixture.snapshot();
 
-    // Rule 1: Claude Code reads the session directory it is named.
-    let (out, seen) = fixture.launch(
+    // Rule 1: Claude Code reads the session directory it is named. This
+    // launch keeps request capture on, so delivery and teardown are covered
+    // through the capture wrapper too (the other route is
+    // `sac_m2_unwrapped_launch_tears_down_its_delivery`).
+    let (out, seen) = fixture.launch_captured(
         "claude",
         "AH_CLAUDE_BINARY",
         "2.1.322 (Claude Code)",
@@ -416,6 +444,9 @@ fn sac_m2_unwrapped_launch_tears_down_its_delivery() {
         "2.1.322 (Claude Code)",
         &[],
         &[("ANTHROPIC_BASE_URL", endpoint)],
+        // Capture stays on: the endpoint override is what takes this launch
+        // off the capture wrapper.
+        true,
         &mut log,
     );
     assert!(
@@ -439,6 +470,7 @@ fn sac_m2_unwrapped_launch_tears_down_its_delivery() {
         "0.68.0",
         &["--home-isolation", "host"],
         &[("GOOGLE_GEMINI_BASE_URL", endpoint)],
+        true,
         &mut log,
     );
     assert!(
@@ -595,4 +627,520 @@ deny = ["shell(git push*)"]
             "preview writes nothing ({written} exists)"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// SAC-M8: the session preamble rides the agent's instruction file
+// ---------------------------------------------------------------------------
+
+/// The line a launch is given as its prompt: a command and its arguments.
+const COMMAND_LINE: &str = "/review src/lib.rs";
+
+/// The first line of the `ah-lib` base prompt every launch receives
+/// (ANC-AREQ4), which heads the session preamble.
+const PREAMBLE_HEADING: &str = "# Agent Harbor Environment System Instructions";
+
+/// The comment that heads the preamble in the instruction file
+/// (`ah_agents::agent_config::instructions::SESSION_PREAMBLE_HEADER`).
+const PREAMBLE_FILE_HEADER: &str =
+    "<!-- Agent Harbor: this session's instructions (the session preamble) -->";
+
+/// One agent without a system-prompt channel whose configuration facet
+/// delivers its native user-level instruction file.
+struct PreambleRow {
+    /// `ah <launcher>`, or `ah agent start --agent <agent>` when `None`.
+    launcher: Option<&'static str>,
+    /// The `--agent` spelling.
+    agent: &'static str,
+    binary_env: &'static str,
+    /// What the stand-in answers to `--version`: a release the agent's
+    /// facet records cover.
+    version: &'static str,
+    /// The managed home's directory name (`$AH_HOME/agents/<home>`).
+    home: &'static str,
+    /// The instruction file, relative to the managed home
+    /// (`ah_agents::agent_config::instructions::instruction_site`).
+    file: &'static str,
+}
+
+const PREAMBLE_ROWS: &[PreambleRow] = &[
+    PreambleRow {
+        launcher: Some("codex"),
+        agent: "codex",
+        binary_env: "AH_CODEX_BINARY",
+        version: "codex-cli 0.167.1",
+        home: "codex",
+        file: ".codex/AGENTS.md",
+    },
+    PreambleRow {
+        launcher: Some("gemini"),
+        agent: "gemini",
+        binary_env: "AH_GEMINI_BINARY",
+        version: "0.68.0",
+        home: "gemini",
+        file: ".gemini/GEMINI.md",
+    },
+    PreambleRow {
+        launcher: None,
+        agent: "qwen",
+        binary_env: "AH_QWEN_BINARY",
+        version: "0.23.4",
+        home: "qwen",
+        file: ".qwen/QWEN.md",
+    },
+    PreambleRow {
+        launcher: Some("copilot"),
+        agent: "copilot",
+        binary_env: "AH_COPILOT_BINARY",
+        version: "1.0.105",
+        home: "copilot",
+        file: ".copilot/copilot-instructions.md",
+    },
+    PreambleRow {
+        launcher: Some("opencode"),
+        agent: "opencode",
+        binary_env: "AH_OPENCODE_BINARY",
+        version: "1.19.5",
+        home: "opencode",
+        file: ".config/opencode/AGENTS.md",
+    },
+    PreambleRow {
+        launcher: Some("goose"),
+        agent: "goose",
+        binary_env: "AH_GOOSE_BINARY",
+        version: "1.61.1",
+        home: "goose",
+        file: ".config/goose/.goosehints",
+    },
+    PreambleRow {
+        launcher: Some("grok"),
+        agent: "grok",
+        binary_env: "AH_GROK_BINARY",
+        version: "1.0.77",
+        home: "grok",
+        file: ".grok/rules/agent-config-instructions.md",
+    },
+    PreambleRow {
+        launcher: Some("amp"),
+        agent: "amp",
+        binary_env: "AH_AMP_BINARY",
+        version: "0.0.1794369644",
+        home: "amp",
+        file: ".config/amp/AGENTS.md",
+    },
+    PreambleRow {
+        launcher: Some("agy"),
+        agent: "agy",
+        binary_env: "AH_ANTIGRAVITY_BINARY",
+        version: "1.5.5",
+        home: "agy",
+        file: ".gemini/AGENTS.md",
+    },
+];
+
+/// What one invocation of the stand-in saw: its arguments, its standard
+/// input (Codex's `exec -` and Gemini CLI's headless mode read the prompt
+/// there; read for at most 5 s, in case `ah` keeps the pipe open), and the
+/// instruction file's content while it ran (`None`: no file).
+#[derive(Debug)]
+struct Invocation {
+    args: Vec<String>,
+    stdin: Option<String>,
+    instructions: Option<String>,
+}
+
+impl Invocation {
+    /// Every text the invocation was handed a prompt in: its arguments, then
+    /// its standard input (without the line end a pipe adds).
+    fn prompt_texts(&self) -> Vec<&str> {
+        let mut texts: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        texts.extend(
+            self.stdin
+                .as_deref()
+                .map(|text| text.trim_end_matches('\n'))
+                .filter(|text| !text.is_empty()),
+        );
+        texts
+    }
+}
+
+impl Fixture {
+    /// A stand-in agent that answers `--version` with `version` and, on every
+    /// other invocation, records its arguments (NUL-separated) and a copy of
+    /// `instructions` (when present) and its standard input in a directory of
+    /// its own under `observed`.
+    fn recording_agent(
+        &self,
+        name: &str,
+        version: &str,
+        observed: &Path,
+        instructions: &Path,
+    ) -> PathBuf {
+        let script = self.base.join(name);
+        ah_test_process_tree::write_executable(
+            &script,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ] || [ "$1" = "version" ]; then echo '{version}'; exit 0; fi
+dir="{observed}/$(date +%s%N)-$$"
+mkdir -p "$dir"
+printf '%s\0' "$@" > "$dir/args"
+if [ ! -t 0 ]; then timeout 5 cat > "$dir/stdin"; fi
+if [ -f "{instructions}" ]; then cp "{instructions}" "$dir/instructions"; fi
+exit 0
+"#,
+                observed = observed.display(),
+                instructions = instructions.display(),
+            ),
+        )
+        .expect("write the recording agent");
+        script
+    }
+
+    /// Launch `row`'s agent, unsandboxed and in place, with `prompt` (none:
+    /// an empty start) and `extra` launch arguments, through the recording
+    /// stand-in, headless unless `interactive`; return `ah`'s output and
+    /// every invocation of the agent.
+    fn launch_recording(
+        &self,
+        row: &PreambleRow,
+        prompt: Option<&str>,
+        extra: &[&str],
+        interactive: bool,
+        log: &mut FailureLog,
+    ) -> (Output, Vec<Invocation>) {
+        let observed = self.base.join(format!("observed-{}-{}", row.agent, uuid_like()));
+        std::fs::create_dir_all(&observed).expect("the observation directory");
+        let agent = self.recording_agent(
+            &format!("recording-{}", row.agent),
+            row.version,
+            &observed,
+            &self.instruction_file(row),
+        );
+        let mut command = Command::new(ah_bin());
+        for name in AMBIENT {
+            command.env_remove(name);
+        }
+        match row.launcher {
+            Some(launcher) => command.arg(launcher),
+            None => command.args(["agent", "start", "--agent", row.agent]),
+        };
+        command.arg("--no-record");
+        // No transparent request capture: what is under test is what `ah`
+        // hands the agent (argv and instruction file), which capture does not
+        // change, and a captured launch with no recorder waits up to 15 s for
+        // a notification subscriber whenever the test inherits an agent
+        // session's command-trace socket (`AH_CMDTRACE_SOCKET`, which that
+        // session's preload puts back into every process it starts, so the
+        // test cannot remove it; `llm-api-proxy`'s
+        // `raw_mitm_notification_subscriber_timeout`): about 150 s of this
+        // binary's run.
+        command.arg("--no-monitoring");
+        if !interactive {
+            command.arg("--non-interactive");
+        }
+        command
+            .args([
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--fs-snapshots",
+                "disable",
+            ])
+            .args(extra)
+            .arg("--cwd")
+            .arg(&self.repo);
+        if let Some(prompt) = prompt {
+            match row.launcher {
+                Some(_) => command.arg(prompt),
+                None => command.args(["--prompt", prompt]),
+            };
+        }
+        command
+            .current_dir(&self.repo)
+            .env("HOME", &self.developer_home)
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_CACHE_HOME", self.ah_home.join("cache"))
+            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.db"))
+            .env(row.binary_env, &agent)
+            .env("AH_LOG_LEVEL", "error");
+        let out = command.reliable_output().expect("run ah");
+        log.output(&format!("ah {} {prompt:?} {extra:?}", row.agent), &out);
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&observed)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        dirs.sort();
+        let invocations: Vec<Invocation> = dirs
+            .iter()
+            .map(|dir| Invocation {
+                args: std::fs::read(dir.join("args"))
+                    .unwrap_or_default()
+                    .split(|byte| *byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect(),
+                stdin: std::fs::read_to_string(dir.join("stdin")).ok(),
+                instructions: std::fs::read_to_string(dir.join("instructions")).ok(),
+            })
+            .collect();
+        log.note(&format!(
+            "{}: the agent's invocations: {invocations:#?}",
+            row.agent
+        ));
+        (out, invocations)
+    }
+
+    /// `row`'s instruction file in its managed home.
+    fn instruction_file(&self, row: &PreambleRow) -> PathBuf {
+        self.ah_home.join("agents").join(row.home).join(row.file)
+    }
+}
+
+/// A short unique suffix for a scratch name.
+fn uuid_like() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The invocation that ran the session: the one whose arguments carry the
+/// prompt or the preamble (others are the launcher's own probes).
+fn session_invocation<'a>(row: &PreambleRow, invocations: &'a [Invocation]) -> &'a Invocation {
+    invocations
+        .iter()
+        .find(|invocation| {
+            invocation
+                .prompt_texts()
+                .iter()
+                .any(|text| text.contains(COMMAND_LINE) || text.contains(PREAMBLE_HEADING))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: no invocation of the agent carried the prompt: {invocations:#?}",
+                row.agent
+            )
+        })
+}
+
+/// SAC-M8 (`issues/2026-12-08-a-launch-prompt-that-is-a-command-loses-its-arguments-behind-the-session-preamble.org`;
+/// `specs/Configuration.md` § "The session preamble of an `assembly`
+/// launch"): for every agent without a system-prompt channel whose
+/// instruction file has a session-private location, a launch given
+/// `/review src/lib.rs` hands the agent exactly that line as its prompt, and
+/// the session preamble is in the agent's instruction file while it runs,
+/// headed by Agent Harbor's comment. Nothing is configured under
+/// `[agent-config]`, so the preamble alone causes the file. The file is
+/// removed when the session ends.
+///
+/// The agent is the recording stand-in: what is under test is what Agent
+/// Harbor hands the agent (its argv and its instruction file), not what a
+/// model makes of it; the real agents expanding the command are
+/// `agent_config_sac_m8.rs`'s matrix.
+#[test]
+fn sac_m8_launch_prompt_reaches_the_agent_alone_and_the_preamble_rides_its_file() {
+    let mut log = FailureLog::new(SUITE, "launch-prompt-alone-preamble-in-file");
+    let fixture = Fixture::new("");
+    for row in PREAMBLE_ROWS {
+        let (out, invocations) =
+            fixture.launch_recording(row, Some(COMMAND_LINE), &[], false, &mut log);
+        assert!(
+            out.status.success(),
+            "ah {} failed:\n{}",
+            row.agent,
+            stderr_of(&out)
+        );
+        let session = session_invocation(row, &invocations);
+        assert!(
+            session.prompt_texts().contains(&COMMAND_LINE),
+            "{}: the prompt is the typed line alone: {session:?}",
+            row.agent,
+        );
+        assert!(
+            !session.prompt_texts().iter().any(|text| text.contains(PREAMBLE_HEADING)),
+            "{}: no prompt text carries the session preamble: {session:?}",
+            row.agent,
+        );
+        let instructions = session.instructions.as_deref().unwrap_or_else(|| {
+            panic!(
+                "{}: no instruction file at {} while the agent ran",
+                row.agent,
+                fixture.instruction_file(row).display()
+            )
+        });
+        assert!(
+            instructions.starts_with(&format!("{PREAMBLE_FILE_HEADER}\n{PREAMBLE_HEADING}")),
+            "{}: the preamble heads the instruction file:\n{instructions}",
+            row.agent
+        );
+        assert!(
+            !fixture.instruction_file(row).exists(),
+            "{}: the instruction file is removed when the session ends",
+            row.agent
+        );
+    }
+}
+
+/// The preamble and the user's configured instructions share the file in a
+/// fixed order: Agent Harbor's preamble, then the user's instructions (as in
+/// an appended system prompt). A launch on the user's own home
+/// (`--home-isolation host`) has no session-private file, so the preamble
+/// stays in front of the first turn, as before. (An empty start, whose
+/// preamble rides its first follow-up, is
+/// `agent::start::tests::an_empty_start_keeps_its_preamble_for_the_first_follow_up`.)
+#[test]
+fn sac_m8_preamble_and_instructions_share_the_file_in_order() {
+    let mut log = FailureLog::new(SUITE, "preamble-and-instructions-in-order");
+    let fixture = Fixture::new(
+        "[agent-config.instructions]\ntext = \"SACM8USERINSTR: prefer small diffs.\"\n",
+    );
+    let copilot = PREAMBLE_ROWS.iter().find(|row| row.agent == "copilot").unwrap();
+    let codex = PREAMBLE_ROWS.iter().find(|row| row.agent == "codex").unwrap();
+    for row in [copilot, codex] {
+        let (out, invocations) =
+            fixture.launch_recording(row, Some(COMMAND_LINE), &[], false, &mut log);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        let session = session_invocation(row, &invocations);
+        assert!(
+            session.prompt_texts().contains(&COMMAND_LINE),
+            "{}: {session:?}",
+            row.agent,
+        );
+        let instructions = session.instructions.as_deref().expect("the instruction file");
+        let preamble = instructions.find(PREAMBLE_HEADING).expect("the preamble in the file");
+        let user = instructions.find("SACM8USERINSTR").expect("the user's instructions");
+        assert!(
+            instructions.starts_with(PREAMBLE_FILE_HEADER) && preamble < user,
+            "{}: the preamble first, then the user's instructions:\n{instructions}",
+            row.agent
+        );
+    }
+
+    // The user's own home: the preamble stays in the first turn, in front of
+    // the typed line, and no instruction file is written there.
+    let (out, invocations) = fixture.launch_recording(
+        copilot,
+        Some(COMMAND_LINE),
+        &["--home-isolation", "host"],
+        false,
+        &mut log,
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let session = session_invocation(copilot, &invocations);
+    let turn = session
+        .prompt_texts()
+        .into_iter()
+        .find(|text| text.ends_with(COMMAND_LINE))
+        .expect("the first turn");
+    assert!(
+        turn.contains(PREAMBLE_HEADING) && turn != COMMAND_LINE,
+        "a host-home launch keeps the preamble in front of the prompt: {turn}"
+    );
+    assert!(
+        !fixture.developer_home.join(".copilot/copilot-instructions.md").exists(),
+        "nothing is written in the user's own home"
+    );
+}
+
+/// A preamble file that cannot be written never costs the launch
+/// (`specs/Configuration.md` § "The session preamble of an `assembly`
+/// launch"): with the instruction file's directory in the managed home
+/// read-only and nothing configured under `[agent-config]`, the file existed
+/// only for the preamble, so the launch succeeds with the preamble in front
+/// of the typed line, as before SAC-M8, and no file is left behind.
+#[test]
+fn sac_m8_an_unwritable_preamble_file_falls_back_to_the_first_turn() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut log = FailureLog::new(SUITE, "unwritable-preamble-file-falls-back");
+    // Permissions do not bind the superuser, so the write cannot fail there.
+    if nix::unistd::Uid::effective().is_root() {
+        log.note("skipped: running as root, a read-only directory stays writable");
+        return;
+    }
+    let fixture = Fixture::new("");
+    let grok = PREAMBLE_ROWS.iter().find(|row| row.agent == "grok").unwrap();
+    let file = fixture.instruction_file(grok);
+    let dir = file.parent().expect("the instruction file's directory").to_path_buf();
+    std::fs::create_dir_all(&dir).expect("the instruction file's directory");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+        .expect("make the directory read-only");
+    let (out, invocations) =
+        fixture.launch_recording(grok, Some(COMMAND_LINE), &[], false, &mut log);
+    // Writable again, so the fixture's directory can be removed.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+        .expect("make the directory writable again");
+    assert!(
+        out.status.success(),
+        "an unwritable preamble file must not fail the launch:\n{}",
+        stderr_of(&out)
+    );
+    let session = session_invocation(grok, &invocations);
+    let turn = session
+        .prompt_texts()
+        .into_iter()
+        .find(|text| text.ends_with(COMMAND_LINE))
+        .expect("the first turn");
+    assert!(
+        turn.contains(PREAMBLE_HEADING) && turn != COMMAND_LINE,
+        "the preamble stays in front of the prompt: {turn}"
+    );
+    assert_eq!(
+        session.instructions, None,
+        "no instruction file was written"
+    );
+    assert!(!file.exists(), "no instruction file is left behind");
+}
+
+/// `issues/2026-12-08-copilot-cli-runs-on-auto-though-the-launch-reports-its-configured-model-delivered.org`:
+/// an interactive `ah copilot` launch that names no model hands Copilot CLI
+/// the configured `agent-config.agents.copilot.model` as `--model <id>` (the
+/// value the launch report lists delivered), through the whole path: the
+/// facet's launcher-model form, the plan's default model, the launch
+/// configuration and the Copilot adapter's argv. A launch that names its own
+/// model keeps it.
+#[test]
+fn sac_m8_interactive_copilot_launch_carries_the_configured_model() {
+    let mut log = FailureLog::new(SUITE, "interactive-copilot-configured-model");
+    let fixture = Fixture::new("[agent-config.agents.copilot]\nmodel = \"claude-haiku-4.5\"\n");
+    let copilot = PREAMBLE_ROWS.iter().find(|row| row.agent == "copilot").unwrap();
+    let model_args = |invocation: &Invocation| -> Vec<String> {
+        invocation
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "--model")
+            .map(|pair| pair[1].clone())
+            .collect()
+    };
+    let (out, invocations) =
+        fixture.launch_recording(copilot, Some(COMMAND_LINE), &[], true, &mut log);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let session = session_invocation(copilot, &invocations);
+    assert!(
+        session.args.iter().any(|arg| arg == "--interactive"),
+        "an interactive launch: {:?}",
+        session.args
+    );
+    assert_eq!(
+        model_args(session),
+        ["claude-haiku-4.5"],
+        "the configured model on the interactive launch: {:?}",
+        session.args
+    );
+
+    let (out, invocations) = fixture.launch_recording(
+        copilot,
+        Some(COMMAND_LINE),
+        &["--model", "gpt-5-mini"],
+        true,
+        &mut log,
+    );
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(
+        model_args(session_invocation(copilot, &invocations)),
+        ["gpt-5-mini"],
+        "the launch's own model wins"
+    );
 }

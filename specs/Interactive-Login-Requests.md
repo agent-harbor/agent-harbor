@@ -1134,9 +1134,49 @@ _Proposed 2026-12-06 by the FES-M2 driver (Note 1044): the command line._
   the verdict and the request.
 - A refused enrolment removes the key it created. A revoked front-end's key
   is removed from the machine once the server has revoked it.
-- **Not yet:** the platforms' key stores. Until each one lands, enrolling and
-  deciding on that platform are refused with a reason that names the missing
-  store; the command never holds a decision key in software.
+- **Not yet:** the macOS and Windows key stores. Until each one lands,
+  enrolling and deciding on that platform are refused with a reason that names
+  the missing store; the command never holds a decision key in software. On
+  Linux the key store is the key-custody broker (APR-AREQ14): `ah approvals`
+  asks it over its socket, and `ah server key-custody --decision-keys` runs it
+  (2026-12-08).
+
+<!-- cspell:ignore toid (Security.framework's token object id attribute) -->
+
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1219),
+pending the operator's confirmation; proposed by the FES-M2 driver: where
+the macOS decision key lives._
+
+- A permanent Secure Enclave key in the keychain needs a binary signed with a
+  `keychain-access-groups` entitlement. The Nix-built `ah` is ad-hoc signed,
+  and macOS refuses it one (`errSecMissingEntitlement`, `-34018`; measured on
+  macOS 26.5 on 2026-12-08).
+- So the key is created in the Secure Enclave but is not a keychain item.
+  `ah` keeps the enclave's wrapped key blob (the key's token object id, the
+  same blob CryptoKit's enclave keys are built on) in a `0600` file under
+  `~/Library/Application Support/agent-harbor/decision-keys/`. Only this
+  Mac's enclave can use the blob, and only under the key's access control
+  (`PrivateKeyUsage | UserPresence`, `WhenUnlockedThisDeviceOnly`): every
+  signature asks for Touch ID or the login password, and the private half is
+  never exported.
+- **Limit 1, the prompt can mislead.** Unlike Linux's broker, which runs as
+  its own uid (APR-AREQ14), any process of the same user that can read the
+  blob can ask the enclave for a signature over a message of its own, with
+  a prompt of its own wording. The person cannot be bypassed, since the
+  enclave asks them every time, but can be misled about what they approve.
+  `ah approvals decide` therefore names the verdict, the request, its
+  session and the front-end in the prompt, so a spoof at least reads
+  differently from the real thing.
+- **Limit 2, an undocumented attribute.** The token object id (`toid`) is not
+  a documented Security.framework attribute.
+- The store sits behind `ah approvals`' decision key interface, so the
+  hardening below replaces only its backend.
+
+> **Open question for the operator:** keep this, or harden it with an `ah`
+> signed with a `keychain-access-groups` entitlement? The signed build would
+> keep the key as a keychain item that only `ah` can use, which removes both
+> limits. It needs a signing identity and a provisioning decision for the
+> macOS build.
 
 ### APR-AREQ13: The person's user reaches the TPM through the `tss` group, with no privileged helper `[status:approved]`
 
@@ -1156,8 +1196,9 @@ safely, so a privileged helper would add attack surface and buy nothing.
 with mode `0660`, and the person's user is in `tss`. On a host without that
 access, enrolment is refused with `no TPM access`, naming the `tss` group.
 
-_Proposed 2026-12-08 by the FES-M2 driver (Note 1206 restated the decision
-as written):_ APR-AREQ14 puts the signing inside `ah-key-custody`'s broker,
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1215),
+pending the operator's confirmation; proposed by the FES-M2 driver (Note
+1206 restated the decision as written):_ APR-AREQ14 puts the signing inside `ah-key-custody`'s broker,
 which runs as its own system uid (`ah-key-custody`,
 `specs/Sensitive-Store-Key-Custody.md` § Tier 1), so the broker is what opens
 `/dev/tpmrm0`. The NixOS module therefore puts both the person's user, as
@@ -1188,7 +1229,9 @@ Linux reach the decision keys only through the broker's socket. A request from
 another user, or a signature without polkit's authentication, is refused and
 nothing is signed. No separate decision-helper binary is installed.
 
-_Proposed 2026-12-08 by the FES-M2 driver (Note 1206): the broker's wire._
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1215),
+pending the operator's confirmation; proposed by the FES-M2 driver (Note
+1206): the broker's wire._
 The broker's line protocol gains `DECISION-CREATE <name>`,
 `DECISION-SIGN <name> <message> <prompt>` and `DECISION-DELETE <name>` (hex
 fields). Their answers are `DECISION-KEY` (the public half, uncompressed

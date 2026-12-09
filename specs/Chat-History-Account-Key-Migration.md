@@ -283,12 +283,12 @@ the email from what that page offers, and kills the browser instance
 records the values themselves, because the map needs them, and it reads
 only the fields this procedure uses.
 
-| Provider | Page loaded                       | Requests sent                                                              | Account id                                                                                     | Email                                                                                |
-| -------- | --------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| ChatGPT  | `https://chatgpt.com/`            | `GET /api/auth/session`, again after 2.5 s if no answer, at most six times | `user.id`, `user-` and 24 letters or digits; given even when the session JSON reports an error | `user.email`                                                                         |
-| Claude   | `https://claude.ai/api/bootstrap` | none: the JSON document is the page                                        | `account.uuid`, a UUID                                                                         | `account.email_address`                                                              |
-| Gemini   | `https://gemini.google.com/app`   | none: it reads `window.WIZ_global_data` after 4 s                          | `S06Grb`, 16 to 25 digits, equal to every one of `W3Yyqf` and `qDCSke` present (at least one)  | `oPEP7c`, else the account control's label; the two must agree when both are present |
-| Grok     | `https://grok.com/`               | `GET /api/auth/session`, after 5 s                                         | `session.userId`, a UUID, equal to the `x-userid` cookie when the page can read it             | `session.email`                                                                      |
+| Provider | Page loaded                            | Requests sent                                     | Account id                                                                                     | Email                                                                                |
+| -------- | -------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| ChatGPT  | `https://chatgpt.com/api/auth/session` | none: the JSON document is the page               | `user.id`, `user-` and 24 letters or digits; given even when the session JSON reports an error | `user.email`                                                                         |
+| Claude   | `https://claude.ai/api/bootstrap`      | none: the JSON document is the page               | `account.uuid`, a UUID                                                                         | `account.email_address`                                                              |
+| Gemini   | `https://gemini.google.com/app`        | none: it reads `window.WIZ_global_data` after 4 s | `S06Grb`, 16 to 25 digits, equal to every one of `W3Yyqf` and `qDCSke` present (at least one)  | `oPEP7c`, else the account control's label; the two must agree when both are present |
+| Grok     | `https://grok.com/`                    | `GET /api/auth/session`, after 5 s                | `session.userId`, a UUID, equal to the `x-userid` cookie when the page can read it             | `session.email`                                                                      |
 
 - **What is never read as the id.** ChatGPT: the workspace id
   (`account.id`, `chatgpt_account_id`), the token's `sub` and the
@@ -304,11 +304,13 @@ only the fields this procedure uses.
   a request or the page load itself answered it (the page's Navigation
   Timing `responseStatus`). Every request is a GET the web app itself
   sends on load.
-- **No sign-out.** Claude is read from the bootstrap JSON document, so the
-  app's JavaScript never starts. In the 2026-10-22 check, claude.ai's app
+- **No sign-out.** ChatGPT and Claude are read from a JSON document, so
+  their apps' JavaScript never starts. In the 2026-10-22 check, claude.ai's app
   signed a profile out after a 403
   (`issues/2026-10-22-loading-a-provider-page-with-a-rejected-session-lets-the-web-app-log-the-profile-out.org`).
-  The other providers' apps do load, as they do for every backfill.
+  Gemini's and Grok's apps do load, as they do for every backfill.
+  Reading ChatGPT from its session document is a design choice of
+  session-search-mgr (2026-12-08), made for the same reason as Claude's.
 - **A profile in use** (its Chromium `SingletonLock` is present) is
   skipped and reported `in-use`.
 - **Multi-login (Gemini).** The probe reads `/app`, which is the account
@@ -409,8 +411,10 @@ sessions. The first case that matches decides:
   an email change from a different account signed in later. D5 can, for
   ChatGPT and Grok. Otherwise the operator decides each case, and the
   milestone records the decision by class only. The two Grok profiles of
-  the 2026-10-25 evidence and the `.dev` attribution are such cases, still
-  open (Chat-History-Sync-State.md §10 question 14).
+  the 2026-10-25 evidence and the `.dev` attribution are such cases. The
+  operator decided them on 2026-12-08 (Chat-History-Sync-State.md §10
+  question 14): P3 `repair` to the account it reports now, P5 no rule, and
+  `.dev` signed in and probed again.
 - **Two stored emails, one account.** Map both to the same `id:`. The
   sessions of a conversation held under both are then copies under one
   key, and the next open merges them (§6.3).
@@ -789,15 +793,10 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
   const mail = v => typeof v === "string" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) ? v.toLowerCase() : null;'
   js_for() { # js_for <command> <provider>
     case $1:$2 in
-    probe:chatgpt) printf '%s\n' "async () => { $PRE try {
-        for (let i = 0; i < 6; i++) {
-          const s = await get('/api/auth/session');
-          if (s) { const id = s.user && s.user.id;
-            if (!id) return { state: 'signed-out' };
-            return /^user-[A-Za-z0-9]{24}\$/.test(id) ? { state: 'ok', id, email: mail(s.user.email) } : { state: 'invalid' }; }
-          await sleep(2500);
-        }
-        return { state: 'no-answer' }; } catch (e) { return { state: e === 'throttled' ? e : 'error' }; } }" ;;
+    probe:chatgpt) printf '%s\n' "async () => { $PRE
+        let s; try { s = JSON.parse(document.body.innerText); } catch { return { state: 'no-answer' }; }
+        const id = s && s.user && s.user.id; if (!id) return { state: 'signed-out' };
+        return /^user-[A-Za-z0-9]{24}\$/.test(id) ? { state: 'ok', id, email: mail(s.user.email) } : { state: 'invalid' }; }" ;;
     probe:claude) printf '%s\n' "async () => { $PRE
         let b; try { b = JSON.parse(document.body.innerText); } catch { return { state: 'no-answer' }; }
         const a = b && b.account; if (!a) return { state: 'signed-out' };
@@ -849,7 +848,7 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
     *) die "$1 is not available for $2" ;;
     esac
   }
-  url_for() { case $1 in chatgpt) echo https://chatgpt.com/ ;; claude) echo https://claude.ai/api/bootstrap ;;
+  url_for() { case $1 in chatgpt) echo https://chatgpt.com/api/auth/session ;; claude) echo https://claude.ai/api/bootstrap ;;
                          gemini) echo https://gemini.google.com/app ;; grok) echo https://grok.com/ ;; esac; }
   (umask 077; [ -e "$OUT" ] || : > "$OUT")
   for prov in $(printf '%s' "$PROVIDER" | tr ',' ' '); do

@@ -3121,6 +3121,30 @@ pub struct SessionDeliveryOperationResponse {
     pub sender: String,
     /// The delivered text, as the sender wrote it.
     pub message: String,
+    /// How far the message got into the agent: `accepted`, `delivered` or
+    /// `processed`, as on the prompt response (`specs/REST-Service/API.md`,
+    /// `promptStatus`). For a message delivered on the session's notification
+    /// channel (ANC-AREQ7), `delivered` means the agent's reader wrote the
+    /// pointer into it and `processed` that the session read the text here.
+    /// Absent from servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_status: Option<String>,
+}
+
+/// Query of `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeliveryReadQuery {
+    /// The session reading the message, when it is the session the message
+    /// was addressed to: the read is recorded as that session's retrieval of
+    /// a message delivered on its notification channel, which makes it
+    /// `processed`. Best-effort, like a read receipt: the reader names itself
+    /// (`ah session delivery` run inside the session sends its
+    /// `AH_SESSION_ID`), and it is recorded only when it names the addressed
+    /// session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_by: Option<String>,
 }
 
 /// Task creation response
@@ -4178,8 +4202,14 @@ pub const VIEWING_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration:
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct InboxClaimRequest {
-    /// The session id of the deciding Manager.
-    pub claimant: String,
+    /// The session id of the deciding Manager, or a scheduler's
+    /// `evaluation-scheduler:` key. Every caller names it except a Manager
+    /// session claiming with its own token, whose claimant is its own session
+    /// id: for that caller it may be left out, and naming any other claimant
+    /// is refused `403` (`specs/REST-Service/API.md` § Claim an inbox item, "A
+    /// Manager session's own claim").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimant: Option<String>,
 }
 
 /// An inbox item's claim: who holds it and when it lapses. The answer to a

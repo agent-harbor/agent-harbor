@@ -1,0 +1,50 @@
+#+TITLE: The capture reads no zstd-coded request body: Copilot CLI's interactive requests are recorded empty and scanned compressed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: arch (x86-64 Linux), agent-harbor =agents= at =9586b5146069= plus the SAC-M8 residuals, Copilot CLI 1.0.105
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=BodyCodec=, =shield_outbound_request_body=, =tee_request_record=, the semantic events)
+  :END:
+
+* Observed
+
+  A SAC-M8 matrix run that typed into Copilot CLI's TUI
+  (=AH_SAC_M8_AGENTS=copilot just test-agent-config-e2e=, 2026-12-08,
+  =.result/sac-m8-residuals/matrix-copilot-1.log=) captured each model
+  request of Copilot CLI's interactive session as a zstd frame
+  (=plaintext/0007..0009.request.body= start with =28 B5 2F FD=;
+  =zstd -dc= reads the JSON with the rule, the subagent and the expanded
+  command). The headless session (=--prompt=) sends its requests uncoded,
+  so the earlier matrix runs saw plain JSON.
+
+  The proxy has no reader for that coding:
+  - =requests.jsonl= records each of those requests with =body: null= and
+    no tools (=tee_request_record= parses the coded bytes as JSON);
+  - the semantic events and the account cache read the same coded bytes;
+  - =BodyCodec= round-trips only =gzip= and =deflate=, so outbound secret
+    shielding scans the zstd body as it is: known values and patterns inside
+    it are not tokenized before the body leaves for the provider.
+
+* Expected
+
+  =specs/LLM-Request-Capture.md= (Transparent interpose/MITM path, step 4):
+  the MITM "observes plaintext HTTP/1.1 or HTTP/2 traffic, and classifies
+  each request"; a body it cannot read is not observed.
+  =specs/Outbound-Secret-Shielding.md= round-trips only =gzip=/=deflate=
+  and leaves "custom codecs" to the backstop, but =zstd= is a registered
+  HTTP content coding (RFC 8878 § 7.2) that a supported agent now sends for
+  every interactive model request, and the =zstd= crate is already a
+  dependency of =llm-api-proxy=.
+
+* Notes
+
+  - Fixing it means decoding the request body for the recorder and the
+    events, and either a zstd round-trip in =BodyCodec= or forwarding the
+    decoded body. Either changes =specs/Outbound-Secret-Shielding.md=, so it
+    needs that spec's owner to decide; SAC-M8 did not change the proxy.
+  - The SAC-M8 matrix reads the captured body files itself and decodes a
+    zstd frame (=body_text= in =crates/ah-cli/tests/agent_config_sac_m8.rs=).
+    The capture keeps the message body as sent, so that is reading the
+    evidence, not a fix of this defect.

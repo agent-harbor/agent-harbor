@@ -376,6 +376,9 @@ impl TimelineBuilder {
             // emits nothing into the playback timeline, which is a view of what
             // the user and the agent see.
             ResponseElement::Usage { .. } => {}
+            // A directive to the mocked PROVIDER about when to deliver the
+            // response; like `usage`, it shows nothing in the timeline.
+            ResponseElement::Hold { .. } => {}
         }
         Ok(())
     }

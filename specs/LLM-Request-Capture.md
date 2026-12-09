@@ -217,7 +217,10 @@ The production-grade path is transparent capture:
    with the host's own certificate. Collection mode refuses it instead. The
    SNI is read without consuming the ClientHello, and a connection that has
    not sent its whole ClientHello record within 10 seconds is closed, neither
-   intercepted nor relayed.
+   intercepted nor relayed. The same bound covers the connection's first
+   bytes, read to tell a `CONNECT` request from a redirected TLS connection:
+   the 10 seconds run from accepting the connection, so one that sends
+   nothing, or stops inside its first bytes, is closed when they pass.
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream

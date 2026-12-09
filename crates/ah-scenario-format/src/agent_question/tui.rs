@@ -200,6 +200,11 @@ pub fn keystrokes_to_bytes(keystrokes: &[Keystroke]) -> Vec<u8> {
 pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQuestion> {
     let lines = screen_lines(screen);
     match agent {
+        // Codex's sign-in menu is a numbered list under a `>` cursor, not a
+        // `request_user_input` menu; it is read from the screen's own rows.
+        QuestionAgent::Codex if recognize_codex_sign_in(&lines).is_some() => {
+            recognize_codex_sign_in(&lines)
+        }
         QuestionAgent::Codex => {
             // Reassemble terminal soft wraps before parsing, retaining physical
             // rows for cursor driving. Explicit description rows are handled
@@ -247,7 +252,11 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         QuestionAgent::Claude => recognize_claude_folder_trust(&lines)
             .or_else(|| recognize_claude_permission_prompt(&lines, usize::from(screen.size().1)))
             .or_else(|| recognize_claude(&lines)),
-        QuestionAgent::Gemini => recognize_gemini(&lines),
+        // Gemini's authentication dialog draws numbered options under `●`; the
+        // `ask_user` recognizer would read each as a bare radio row.
+        QuestionAgent::Gemini => {
+            recognize_gemini_dialog(&lines).or_else(|| recognize_gemini(&lines))
+        }
         // Qwen Code is a fork of Gemini CLI, but its genuine question tool is
         // `ask_user_question`, which renders a BOXED, NUMBERED variant of Claude's
         // `AskUserQuestion` picker (verified from a real qwen-code 0.14.5 capture:
@@ -1723,20 +1732,7 @@ fn recognize_claude_folder_trust(lines: &[String]) -> Option<RecognizedQuestion>
     let rows: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
     let heading = rows.iter().rposition(|row| *row == CLAUDE_FOLDER_TRUST_HEADING)?;
 
-    // The paragraphs below the heading, each a run of non-empty rows.
-    let mut paragraphs: Vec<(usize, usize)> = Vec::new();
-    let mut row = heading + 1;
-    while row < rows.len() {
-        if rows[row].is_empty() {
-            row += 1;
-            continue;
-        }
-        let start = row;
-        while row < rows.len() && !rows[row].is_empty() {
-            row += 1;
-        }
-        paragraphs.push((start, row));
-    }
+    let paragraphs = paragraph_ranges(&rows, heading + 1, rows.len());
 
     let question = paragraphs
         .iter()
@@ -3006,6 +3002,154 @@ fn is_wrapped_rule_tail(above: &str, line: &str) -> bool {
     (is_horizontal_rule(above) || is_claude_dashed_rule(above))
         && !line.is_empty()
         && line.chars().all(|c| c == rule_char)
+}
+
+/// The paragraphs of `rows[from..to]`: each run of non-empty rows, as the
+/// half-open range of its rows.
+fn paragraph_ranges(rows: &[&str], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut paragraphs = Vec::new();
+    let mut row = from;
+    while row < to {
+        if rows[row].is_empty() {
+            row += 1;
+            continue;
+        }
+        let start = row;
+        while row < to && !rows[row].is_empty() {
+            row += 1;
+        }
+        paragraphs.push((start, row));
+    }
+    paragraphs
+}
+
+/// A paragraph's text: its rows, which the agent wrapped to the terminal's
+/// width, rejoined with spaces.
+fn paragraph_text(rows: &[&str], (start, end): (usize, usize)) -> String {
+    rows[start..end].join(" ")
+}
+
+/// The hint Codex CLI draws under its sign-in menu
+/// (`AuthModeWidget::render_pick_mode` in Codex's
+/// `codex-rs/tui/src/onboarding/auth.rs`,
+/// <https://github.com/openai/codex/blob/main/codex-rs/tui/src/onboarding/auth.rs>).
+const CODEX_SIGN_IN_HINT: &str = "Press enter to continue";
+
+/// Recognize Codex CLI's sign-in menu, which it shows before anything else
+/// when it has no credentials: a heading paragraph, then numbered ways to sign
+/// in, each a `>`-focusable row with a description row below it, then the
+/// `Press enter to continue` hint.
+///
+/// It is a dialog, not a permission gate, and it is read whole (AQA-AREQ4):
+/// the paragraph above the options is the prompt, the one above that (Codex's
+/// welcome line) the title, and each option keeps Codex's wording, order and
+/// description. Anything short of that layout, including a menu with no
+/// single focused row, is not this dialog.
+fn recognize_codex_sign_in(lines: &[String]) -> Option<RecognizedQuestion> {
+    let rows: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+    let hint = rows.iter().rposition(|row| *row == CODEX_SIGN_IN_HINT)?;
+    let paragraphs = paragraph_ranges(&rows, 0, hint);
+    let is_option =
+        |&(start, _): &(usize, usize)| parse_numbered_option(rows[start], '>').is_some();
+    let first_option =
+        paragraphs.len() - paragraphs.iter().rev().take_while(|p| is_option(p)).count();
+    let mut options = Vec::new();
+    for &(start, end) in &paragraphs[first_option..] {
+        let (focused, label) = parse_numbered_option(rows[start], '>')?;
+        options.push(RecognizedOption {
+            row: start,
+            label,
+            focused,
+            selected: focused,
+            description: (start + 1 < end).then(|| paragraph_text(&rows, (start + 1, end))),
+            free_text: false,
+            key: None,
+        });
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+    let prompt = paragraph_text(&rows, *paragraphs.get(first_option.checked_sub(1)?)?);
+    let title = first_option
+        .checked_sub(2)
+        .map(|index| paragraph_text(&rows, paragraphs[index]));
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Codex,
+        prompt,
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: false,
+        review_step: false,
+        context: PromptContext {
+            title,
+            ..PromptContext::default()
+        },
+    })
+}
+
+/// The hint Gemini CLI draws under its authentication dialog's options
+/// (`AuthDialog` in gemini-cli's `packages/cli/src/ui/auth/AuthDialog.tsx`,
+/// <https://github.com/google-gemini/gemini-cli/blob/main/packages/cli/src/ui/auth/AuthDialog.tsx>).
+/// Its `ask_user` questions draw a different hint.
+const GEMINI_DIALOG_SELECT_HINT: &str = "(Use Enter to select)";
+
+/// Recognize Gemini CLI's authentication dialog: inside its box, a `? `-marked
+/// heading, the question, the numbered ways to authenticate with the focused
+/// one under `●`, any message Gemini shows about the last attempt, and the
+/// `(Use Enter to select)` hint.
+///
+/// It is a dialog, not a permission gate, and it is read whole (AQA-AREQ4):
+/// the heading is the title, the paragraph below it the prompt, the paragraphs
+/// between the options and the hint (the failed sign-in's message) the
+/// detail, and each option keeps Gemini's wording and order.
+fn recognize_gemini_dialog(lines: &[String]) -> Option<RecognizedQuestion> {
+    let rows: Vec<&str> = lines.iter().map(|line| line.trim().trim_matches('│').trim()).collect();
+    let hint = rows.iter().rposition(|row| *row == GEMINI_DIALOG_SELECT_HINT)?;
+    let heading = rows[..hint].iter().rposition(|row| row.starts_with("? "))?;
+    let title = rows[heading]["? ".len()..].trim().to_string();
+    let paragraphs = paragraph_ranges(&rows, heading + 1, hint);
+    let (prompt_range, rest) = paragraphs.split_first()?;
+    let (&(options_start, options_end), after) = rest.split_first()?;
+    let mut options = Vec::new();
+    for (row, text) in rows.iter().enumerate().take(options_end).skip(options_start) {
+        let (focused, label) = parse_numbered_option(text, '●')?;
+        options.push(RecognizedOption {
+            row,
+            label,
+            focused,
+            selected: focused,
+            description: None,
+            free_text: false,
+            key: None,
+        });
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+    let detail = (!after.is_empty()).then(|| {
+        after
+            .iter()
+            .map(|&range| paragraph_text(&rows, range))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Gemini,
+        prompt: paragraph_text(&rows, *prompt_range),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: false,
+        review_step: false,
+        context: PromptContext {
+            title: (!title.is_empty()).then_some(title),
+            detail,
+            ..PromptContext::default()
+        },
+    })
 }
 
 /// The non-empty `rows`, one per line, or `None` when there are none.

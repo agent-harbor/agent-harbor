@@ -896,7 +896,11 @@ the entry's session or API key, including the attach WebSocket.
 - **Session renewal.** A stored session whose access token is past its expiry
   (the recorded expiry, else the token's own `exp` claim) is renewed before the
   first request; one the server refuses with `401` is renewed and the request
-  retried once. The endpoint follows how the session was obtained, which the
+  retried once. A client that lives longer than its token (the daemon's
+  connection to a hub) checks again before every request: a bearer token whose
+  `exp` is past, or within 30 s, is renewed before it is presented, so no
+  request (a reply on the daemon channel among them, whose streamed body cannot
+  be sent again after a `401`) goes out with a token that expires on the way. The endpoint follows how the session was obtained, which the
   session store records (`kind`): an OSS API-key session uses the
   `refresh_token` grant at `POST /api/v1/auth/token` (§3.1), a hosted platform
   session `POST /api/v1/auth/refresh`; a session stored before `kind` existed

@@ -495,6 +495,11 @@ pub enum PermissionRuleFile {
     /// Grok Build: `--allow <rule>` and `--deny <rule>` launch arguments in
     /// Claude Code's rule syntax (`Bash(<glob>)`).
     GrokFlags,
+    /// Copilot CLI: `--deny-tool <kind>(<argument>)` launch arguments
+    /// (`copilot help permissions`: `shell(…)`, `write(…)`, `read(…)`,
+    /// `<mcp-server>(…)`, `url(…)`); a deny holds even under
+    /// `--allow-all-tools`.
+    CopilotFlags,
 }
 
 /// What a record rests on.
@@ -549,6 +554,117 @@ pub(super) const NO_PATHS: &[&str] = &[];
 /// Where the SAC-M2 measurements are recorded.
 const SAC_M2_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M2 Implementation \
      Details: Measurements (nixos-ci-bare-004, 2026-12-04)";
+
+/// Where the SAC-M8 measurements of Copilot CLI's command, subagent and
+/// permission forms are recorded.
+const SAC_M8_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M8 Implementation \
+     Details: Copilot CLI measurements (arch, 2026-12-08)";
+
+const fn measured_sac_m8(version: &'static str) -> Basis {
+    Basis::Measured {
+        version,
+        record: SAC_M8_MEASUREMENTS,
+    }
+}
+
+/// The `commands` feature that says whether a headless launch expands a
+/// command. A record that lists it `unsupported` delivers commands to an
+/// interactive launch only: a headless launch reports them `unsupported`
+/// with the reason, and a launch whose mode is unknown (`ah agent-config
+/// preview`) `partial`. A record that does not list it expands commands in
+/// both modes.
+pub const COMMAND_HEADLESS: &str = "headless";
+
+/// Copilot CLI 1.0.105's own slash commands (`copilot help commands`,
+/// 2026-12-08). A skill with one of these names is shadowed: the built-in
+/// runs instead (measured with `/review`, which started Copilot CLI's
+/// code-review agent and never the skill), so a command of that name is not
+/// delivered to Copilot CLI.
+pub const COPILOT_BUILT_IN_COMMANDS: &[&str] = &[
+    "add-dir",
+    "agent",
+    "allow-all",
+    "app",
+    "ask",
+    "autopilot",
+    "changelog",
+    "chronicle",
+    "clear",
+    "collect-debug-logs",
+    "compact",
+    "computer",
+    "context",
+    "copy",
+    "cwd",
+    "delegate",
+    "diagnose",
+    "diff",
+    "env",
+    "exit",
+    "experimental",
+    "feedback",
+    "fleet",
+    "footer",
+    "fork",
+    "help",
+    "ide",
+    "init",
+    "instructions",
+    "keep-alive",
+    "limits",
+    "list-dirs",
+    "login",
+    "logout",
+    "lsp",
+    "mcp",
+    "memory",
+    "model",
+    "move",
+    "new",
+    "permissions",
+    "plan",
+    "plugin",
+    "pr",
+    "refine",
+    "remote",
+    "rename",
+    "research",
+    "reset-allowed-tools",
+    "restart",
+    "resume",
+    "review",
+    "rewind",
+    "rubber-duck",
+    "sandbox",
+    "search",
+    "security-review",
+    "session",
+    "settings",
+    "share",
+    "skills",
+    "statusline",
+    "subagents",
+    "tasks",
+    "terminal-setup",
+    "theme",
+    "update",
+    "usage",
+    "user",
+    "version",
+    "vim",
+    "voice",
+    "worktree",
+];
+
+/// The agent's own slash command of `native_name` (without its `/`), if a
+/// command delivered under that name would be shadowed by it. Only Copilot
+/// CLI's list is recorded ([`COPILOT_BUILT_IN_COMMANDS`]).
+pub fn shadowing_built_in_command(agent: AgentSoftware, native_name: &str) -> bool {
+    match agent {
+        AgentSoftware::Copilot => COPILOT_BUILT_IN_COMMANDS.contains(&native_name),
+        _ => false,
+    }
+}
 
 /// The native-forms table of the commands page, for rows with no measurement.
 const COMMANDS_TABLE: Basis = Basis::Documented {
@@ -756,13 +872,57 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
         known_paths: NO_PATHS,
         basis: COMMANDS_TABLE,
     },
+    // SAC-M8 measurement (Copilot CLI 1.0.105, arch, 2026-12-08): a skill
+    // `$COPILOT_HOME/skills/<name>/SKILL.md` with `disable-model-invocation:
+    // true` is listed by `copilot skill list`; given as the interactive
+    // launch's prompt (`--interactive "/<name> src/lib.rs"`) it is invoked
+    // (`skill.invoked`, `trigger: user-invoked`) and the user turn carries
+    // the template with `$ARGUMENTS` replaced. The same line as the headless
+    // prompt (`--prompt`) is sent to the model as typed. A skill named like
+    // one of Copilot CLI's own slash commands never runs: `/review` started
+    // the built-in code-review agent in both modes
+    // ([`COPILOT_BUILT_IN_COMMANDS`]). Supported in the interactive session
+    // only ([`COMMAND_HEADLESS`]).
+    ConfigFacetEntry {
+        agent: AgentSoftware::Copilot,
+        versions: VersionScope::From("1.0.105"),
+        key: COMMANDS,
+        support: ConfigSupport::Supported,
+        native_form: command(
+            CommandFile::Skill { manual_only: true },
+            TemplateDialect::ArgumentsOnly,
+        ),
+        features: &[
+            (
+                COMMAND_HEADLESS,
+                ConfigSupport::Unsupported(
+                    "Copilot CLI 1.0.105 expands a skill only in its interactive session; a \
+                     headless launch (`--prompt`) sends the typed line to the model unexpanded",
+                ),
+            ),
+            ("arguments", ConfigSupport::Supported),
+            (
+                "positional",
+                ConfigSupport::Unsupported("Copilot CLI has no positional placeholder"),
+            ),
+            (
+                "shell",
+                ConfigSupport::Unverified("not measured on Copilot CLI 1.0.105"),
+            ),
+            (
+                "file",
+                ConfigSupport::Unverified("not measured on Copilot CLI 1.0.105"),
+            ),
+            ("model", NO_COMMAND_MODEL),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_sac_m8("1.0.105"),
+    },
     ConfigFacetEntry {
         agent: AgentSoftware::Copilot,
         versions: VersionScope::Any,
         key: COMMANDS,
-        support: ConfigSupport::Unverified(
-            "GitHub Copilot CLI is not installed on the measuring host",
-        ),
+        support: ConfigSupport::Unverified("Copilot CLI releases before 1.0.105 were not measured"),
         native_form: command(
             CommandFile::Skill { manual_only: true },
             TemplateDialect::ArgumentsOnly,
@@ -923,6 +1083,17 @@ const CURSOR_SUBAGENT_FIELD_ABSENT: ConfigSupport = ConfigSupport::Unsupported(
      `description`, `model`, `force-default-model`, `readonly`, `background` and `tools`)",
 );
 
+/// Copilot CLI agent-file fields the SAC-M8 measurement did not exercise.
+const COPILOT_SUBAGENT_FIELD_UNMEASURED: ConfigSupport =
+    ConfigSupport::Unverified("documented by Copilot CLI, not measured on 1.0.105");
+
+/// Subagent fields Copilot CLI documents no agent-file field for (its
+/// documented fields are `name`, `description`, `tools`, `model`,
+/// `reasoningEffort` and `mcp-servers`); not measured either.
+const COPILOT_SUBAGENT_FIELD_UNDOCUMENTED: ConfigSupport = ConfigSupport::Unverified(
+    "Copilot CLI documents no agent-file field for it; not measured on 1.0.105",
+);
+
 const fn subagent(file: SubagentFile, tools: ToolRestriction) -> Option<NativeForm> {
     Some(NativeForm::Subagent { file, tools })
 }
@@ -1052,13 +1223,38 @@ pub const SUBAGENT_RECORDS: &[ConfigFacetEntry] = &[
         known_paths: NO_PATHS,
         basis: SUBAGENTS_TABLE,
     },
+    // SAC-M8 measurement (Copilot CLI 1.0.105, arch, 2026-12-08):
+    // `$COPILOT_HOME/agents/<name>.agent.md` (`name`, `description`, `tools:
+    // [view, grep]`) was offered to the model, which called `task` with
+    // `agent_type: <name>`; the subagent ran with exactly the listed tools
+    // (`subagent.selected`: `["view", "grep"]`) and its description
+    // (`subagent.started`). `model`, `reasoningEffort` and `mcp-servers`
+    // were not measured.
+    ConfigFacetEntry {
+        agent: AgentSoftware::Copilot,
+        versions: VersionScope::From("1.0.105"),
+        key: SUBAGENTS,
+        support: ConfigSupport::Supported,
+        native_form: subagent(
+            SubagentFile::CopilotAgentMarkdown,
+            ToolRestriction::AllowList,
+        ),
+        features: &[
+            ("tools", ConfigSupport::Supported),
+            ("model", COPILOT_SUBAGENT_FIELD_UNMEASURED),
+            ("effort", COPILOT_SUBAGENT_FIELD_UNMEASURED),
+            ("max-turns", COPILOT_SUBAGENT_FIELD_UNDOCUMENTED),
+            ("skills", COPILOT_SUBAGENT_FIELD_UNDOCUMENTED),
+            ("mcp-servers", COPILOT_SUBAGENT_FIELD_UNMEASURED),
+        ],
+        known_paths: NO_PATHS,
+        basis: measured_sac_m8("1.0.105"),
+    },
     ConfigFacetEntry {
         agent: AgentSoftware::Copilot,
         versions: VersionScope::Any,
         key: SUBAGENTS,
-        support: ConfigSupport::Unverified(
-            "GitHub Copilot CLI is not installed on the measuring host",
-        ),
+        support: ConfigSupport::Unverified("Copilot CLI releases before 1.0.105 were not measured"),
         native_form: subagent(
             SubagentFile::CopilotAgentMarkdown,
             ToolRestriction::AllowList,
@@ -1446,6 +1642,26 @@ const GROK_DENY_FEATURES: &[(&str, ConfigSupport)] = &[
     (RULE_WEB_FETCH_DOMAIN, NOT_MEASURED),
     (RULE_UNDER_UNATTENDED, ConfigSupport::Supported),
 ];
+
+// Copilot CLI 1.0.105, `--deny-tool 'read(**/secret.txt)'` beside
+// `--allow-all-tools` and `COPILOT_ALLOW_ALL=true`: the model's `view` of
+// `notes/secret.txt` failed with "Permission to run this tool was denied due
+// to the following rules: `read(**/secret.txt)`" and the file's content
+// reached no request. Only that rule shape was measured; the translator
+// refuses the others ([`PermissionRuleFile::CopilotFlags`]).
+const COPILOT_DENY_FEATURES: &[(&str, ConfigSupport)] = &[
+    (RULE_SHELL_PATTERN, NOT_MEASURED),
+    (RULE_BARE_TOOL, NOT_MEASURED),
+    (RULE_PATH_PATTERN, ConfigSupport::Supported),
+    (RULE_MCP, NOT_MEASURED),
+    (RULE_WEB_FETCH_DOMAIN, NOT_MEASURED),
+    (RULE_UNDER_UNATTENDED, ConfigSupport::Supported),
+];
+
+/// The Copilot CLI release the SAC-M8 permission measurements cover.
+const COPILOT_MEASURED: VersionScope = VersionScope::From("1.0.105");
+const COPILOT_UNMEASURED: &str =
+    "not measured: Copilot CLI releases before 1.0.105 were not measured";
 
 const NOT_INSTALLED: &str = "not measured: the agent is not installed on the measuring host";
 const CURSOR_CLI_NOT_MEASURED: &str = "not measured: the Cursor CLI's agent stream is protobuf and no \
@@ -1836,13 +2052,65 @@ pub const PERMISSION_RECORDS: &[ConfigFacetEntry] = &[
         NOT_INSTALLED,
     ),
     strict_record(AgentSoftware::Qwen, VersionScope::Any),
-    unverified(AgentSoftware::Copilot, PERMISSIONS_ALLOW, NOT_INSTALLED),
-    unverified(AgentSoftware::Copilot, PERMISSIONS_ASK, NOT_INSTALLED),
-    unverified(AgentSoftware::Copilot, PERMISSIONS_DENY, NOT_INSTALLED),
+    // Copilot CLI 1.0.105 (SAC-M8 measurements, arch, 2026-12-08).
+    permission(
+        AgentSoftware::Copilot,
+        COPILOT_MEASURED,
+        PERMISSIONS_ALLOW,
+        ConfigSupport::Unverified(
+            "not measured: every Copilot CLI launch passes `--allow-all-tools`, under which an \
+             allow rule (`--allow-tool`) changes nothing observable",
+        ),
+        None,
+        NO_FEATURES,
+        measured_sac_m8("1.0.105"),
+    ),
+    permission(
+        AgentSoftware::Copilot,
+        COPILOT_MEASURED,
+        PERMISSIONS_ASK,
+        ConfigSupport::Unsupported(
+            "Copilot CLI 1.0.105 takes allow and deny rules (`--allow-tool`, `--deny-tool`) and \
+             no ask rule (`copilot help permissions`)",
+        ),
+        None,
+        NO_FEATURES,
+        measured_sac_m8("1.0.105"),
+    ),
+    permission(
+        AgentSoftware::Copilot,
+        COPILOT_MEASURED,
+        PERMISSIONS_DENY,
+        ConfigSupport::Supported,
+        rules(PermissionRuleFile::CopilotFlags),
+        COPILOT_DENY_FEATURES,
+        measured_sac_m8("1.0.105"),
+    ),
+    permission(
+        AgentSoftware::Copilot,
+        COPILOT_MEASURED,
+        PERMISSIONS_APPROVAL_MODE,
+        ConfigSupport::Unverified(
+            "not measured: Copilot CLI 1.0.105 has the modes `interactive`, `plan` and \
+             `autopilot` (`--mode`) and the permission policies of `/permissions`, none of \
+             which was measured",
+        ),
+        None,
+        NO_FEATURES,
+        measured_sac_m8("1.0.105"),
+    ),
+    strict_record(AgentSoftware::Copilot, COPILOT_MEASURED),
+    unverified(
+        AgentSoftware::Copilot,
+        PERMISSIONS_ALLOW,
+        COPILOT_UNMEASURED,
+    ),
+    unverified(AgentSoftware::Copilot, PERMISSIONS_ASK, COPILOT_UNMEASURED),
+    unverified(AgentSoftware::Copilot, PERMISSIONS_DENY, COPILOT_UNMEASURED),
     unverified(
         AgentSoftware::Copilot,
         PERMISSIONS_APPROVAL_MODE,
-        NOT_INSTALLED,
+        COPILOT_UNMEASURED,
     ),
     strict_record(AgentSoftware::Copilot, VersionScope::Any),
     unverified(
@@ -2668,7 +2936,14 @@ mod tests {
         supported.sort_unstable();
         assert_eq!(
             supported,
-            ["claude", "cursor-cli", "gemini", "grok", "opencode"]
+            [
+                "claude",
+                "copilot",
+                "cursor-cli",
+                "gemini",
+                "grok",
+                "opencode"
+            ]
         );
     }
 
@@ -2816,7 +3091,14 @@ mod tests {
         delivering.sort_unstable();
         assert_eq!(
             delivering,
-            ["claude", "codex", "cursor-cli", "gemini", "opencode"]
+            [
+                "claude",
+                "codex",
+                "copilot",
+                "cursor-cli",
+                "gemini",
+                "opencode"
+            ]
         );
         for agent in [
             AgentSoftware::Amp,

@@ -94,7 +94,9 @@ It is made the way `ah <agent> --non-interactive` makes one, with the following 
   ([Model-Selection.md](Model-Selection.md)).
 - **No tools, nothing of the user's.** The agent runs with its tools off, or in its read-only or plan
   mode where it cannot turn them off. Its working directory is a fresh, empty scratch directory,
-  never the user's repository, and the directory is deleted after the call. It keeps no session
+  never the user's repository, and the directory is deleted after the call. It holds nothing but
+  the answer schema's file for an agent that takes its schema as a file, because a sandboxed agent
+  sees only that directory. It keeps no session
   history where the agent offers that, for example Claude Code's `--no-session-persistence` and
   Codex's `--ephemeral`.
 - **Standard input is closed** (`/dev/null`): the prompt goes in the agent's own argument. An agent
@@ -252,6 +254,9 @@ still the harness, so it is not impersonation. The same timing showed Claude Cod
   one. Otherwise it restarts after `warm_max_turns` questions (default 20, initial value). T7b
   measures which harnesses offer a fresh thread, and whether an answer drifts with the earlier
   turns, for example a router answer after a run of web-chat answers.
+- A warm session is launched with `ah <agent> --no-record`, with the harness's multi-turn mode
+  after `--`: a recorded launch gives the agent no input from a pipe, and `--non-interactive` needs
+  the question at launch.
 - A harness with no multi-turn non-interactive input has only cold calls.
 
 _Approved 2026-12-08 by ZK (one-shot calls through the harness, warm sessions, client-side router)._
@@ -333,8 +338,9 @@ conversation also appears there as an auxiliary request. _The Auxiliary calls li
 
 The library is a Rust crate, `ah-llm-oneshot` (name proposed). It has one async entry point that
 takes the inputs above and returns the result or a typed failure, and it optionally keeps warm
-sessions. It launches through `ah-agents`' one-shot launch (`crates/ah-agents/src/one_shot.rs`),
-with its account selection and capture. The local daemon and the desktop voice pipeline link it.
+sessions. It runs `ah <agent> --non-interactive` as a process, so the account selection and the
+capture are the launch's own (`crates/ah-agents/src/one_shot.rs` recognises one-shot launches; it
+does not launch them). The local daemon and the desktop voice pipeline link it.
 
 Its tests launch the real installed harnesses against the LLM API proxy's scenario mock. That mock
 stands in for the provider and is the only mock. The tests cover the account selection and the

@@ -39,7 +39,7 @@ async function serveChanges(page: Page): Promise<void> {
   });
 }
 
-const PROPOSED = 'proposal:sidebar-follows-page-scope';
+const PROPOSED = 'agent-harbor:FM-AREQ902@areq/add-fm-areq902';
 
 test.describe('changes sidebar: AREQs', () => {
   test('a proposed AREQ shows on a page unrelated to its conversation, rewords, then approves with one click', async ({

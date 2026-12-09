@@ -323,6 +323,10 @@ name = "milestone_lint_deployed_version_activation_docs"
 path = "tests/milestone_lint_installed_version_activation_docs.rs"
 
 [features]
+# APR-AREQ14: `ah server key-custody --decision-keys` holds approval
+# front-ends' decision keys in the TPM (ah-key-custody's `tpm` feature, which
+# links the tpm2-tss system libraries; Linux only). The Linux package enables it.
+key-custody-tpm = ["ah-key-custody/tpm"]
 # The attached viewer's `Ctrl+^ F4` program seam (AH_ATTACH_TUI_COMMAND), for
 # the test suite only: a production build ignores the variable.
 attach-tui-seam = []
@@ -638,6 +642,9 @@ ah-sudo-broker = { workspace = true }
 ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
 ah-unix-image = { workspace = true }
+# APR-AREQ14: `ah server key-custody` asks polkit about the front-end process
+# (`PolkitPresence::confirm_process`).
+ah-user-presence = { workspace = true }
 # M2 `ah logout` locks the local vault via ah-vault's session lock; `ah login`
 # checks vault presence to decide whether there is anything to lock.
 ah-vault = { workspace = true }
@@ -1016,6 +1023,10 @@ tui-testing = { workspace = true }
 # documented shapes on loopback for the daemon's real adapters.
 wiremock = "0.6"
 x509-parser = "0.16"
+# SAC-M8 (`tests/agent_config_sac_m8.rs`): Copilot CLI's interactive session
+# sends its model requests `Content-Encoding: zstd`, and the capture keeps the
+# body as sent, so the matrix decodes it to read what the agent sent.
+zstd = { workspace = true }
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
 # `FsSnapshotsType::AgentHarborFsFuse` that only matters for downstream re-export
