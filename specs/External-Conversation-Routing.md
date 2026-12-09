@@ -1571,13 +1571,15 @@ message and a fixed list of the workspace's repository and active branch names, 
 answers `{destination: manager | web_chat, reason}` within `[router] timeout` (2 seconds). The
 destination and its reason are recorded on the new conversation and shown with it.
 
-**How the call is made.** When the user has configured an LLM endpoint for the router
-(`[router] llm-provider`, naming an `[[llm-provider]]` entry with its URL and key), the call goes
-to that endpoint directly. Otherwise it is a one-shot launch of the user's agent harness
-(`[router] agent`, default the user's default agent) on the routing model (`[router] model`,
-default that agent's `fast` tier), as [One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md) describes
-(operator, 2026-12-08). It runs on the client that sends the message or its local daemon; the
-server that holds the conversation makes no call and records the destination only.
+**How the call is made.** The routing call is always a one-shot launch of the user's agent
+harness (`[router] agent`, default the user's default agent) on the routing model
+(`[router] model`, default that agent's `fast` tier), as [One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)
+describes (operator, 2026-12-08). When `[router] llm-provider` names an `[[llm-provider]]` entry
+(its URL, its type, `openai` or `anthropic`, as `api-style`, and its key reference), that entry is
+passed to the LLM API proxy as the launch's upstream, and the agent is told to use the proxy, which
+reaches the provider. Agent Harbor never calls the endpoint itself (operator, 2026-12-09). The
+launch runs on the client that sends the message or its local daemon; the server that holds the
+conversation makes no call and records the destination only.
 
 **When the call fails.** A timeout, an answer that does not match the schema, or any failure of
 the call leaves the message as a **draft conversation**: nothing is sent to the Manager or to web
