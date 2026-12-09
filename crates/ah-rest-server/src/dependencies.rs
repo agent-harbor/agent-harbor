@@ -440,6 +440,11 @@ async fn open_notification_routing_store(
     hub_database_url: &str,
 ) -> Result<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>
 {
+    // Its pools' page-cache readings, as the hub's own pools'
+    // (`ah_local_db::db_status`); installed once, before its pools open.
+    ah_notification_routing::store::install_sqlite_pool_observer(
+        ah_local_db::db_status::observe_named_sqlite_pool,
+    );
     let opened = ah_notification_routing::NotificationStore::open_at_url(url).await;
     if !single_owner_postgres {
         return Ok(opened);

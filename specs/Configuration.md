@@ -2576,21 +2576,31 @@ leader_suffix = ""      # optional word required after the name; default empty
 
 ### `[router]` Section
 
-Decided (operator, 2026-11-18 for the router; 2026-11-19 for the keys, the 2 s
-timeout and the Manager fallback).
+Decided (operator, 2026-11-18 for the router; 2026-11-19 for the 2 s timeout;
+2026-12-08 for the call path, these keys and the draft kept on a failure;
+2026-12-09 for the configured provider as the proxy's upstream).
 The conversation-kind router that sends a new
 conversation to the Manager or to web chat
 ([External-Conversation-Routing.md → The conversation-kind router](External-Conversation-Routing.md#the-conversation-kind-router)):
 
 ```toml
 [router]
-model = ""          # empty: the cheapest model of the default agent's provider
-timeout = "2s"      # past this, the message goes to a Manager conversation
+llm-provider = ""   # empty: the agent's own provider
+agent = ""          # empty: the user's default agent
+model = ""          # empty: that agent's fast tier
+timeout = "2s"      # past this, the message is kept as a draft and the user is notified
 ```
 
-- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model name as `--model` spells it.
+- `router.llm-provider`: **ENV** `AH_ROUTER_LLM_PROVIDER`. The name of an `[[llm-provider]]` entry
+  (URL, `api-style` and key reference). Set: the LLM API proxy uses it as the upstream for the
+  router's one-shot launch ([One-Shot-LLM-Calls.md](One-Shot-LLM-Calls.md)); the agent still runs.
+  Empty: the agent uses its own provider.
+- `router.agent`: **ENV** `AH_ROUTER_AGENT`. The agent whose harness makes the call, as `--agent`
+  names it.
+- `router.model`: **ENV** `AH_ROUTER_MODEL`. A model tier (`fast`) or a model name as `--model`
+  spells it.
 - `router.timeout`: **ENV** `AH_ROUTER_TIMEOUT`. A duration above zero.
-- **Precedence**: the standard chain; the server reads both. A malformed value is
+- **Precedence**: the standard chain; the client or daemon that makes the call reads them. A malformed value is
   logged naming its layer and the default applies.
 
 ### `[areq-ledger]` Section
@@ -4771,7 +4781,9 @@ views' gutter measured from the third-party agent's own screen,
 `template-activity` (strings of widget names in braces; unset: each view's
 default template) and `tui.status-bar.drop-order` (an array of widget names),
 [SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
-unknown widget, naming `{spacer}` twice or with text outside braces, and a
+unknown widget, naming `{spacer}` more than twice or with text that has no widget
+before it (text between entries belongs to the entry before it,
+[SVSB-AREQ20](Session-Viewer-Status-Bar.md#svsb-areq20)), and a
 `drop-order` entry naming no widget, are faults of their layer, reported with
 the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
 The viewer reads them from the user file only.
@@ -4891,7 +4903,7 @@ enroll = true
 
 `ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` always stores the key in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target, when the user config is a dotfiles-managed symlink) and references it via `api_key_file`; it never writes the key inline into `config.toml`, and an inline key already there is migrated into that file ([Remote-Mode.md](Remote-Mode.md) RMODE-AREQ1, operator decision of 2026-11-17). The migration runs when a command loads the user's server catalog (`ah servers add|remove|list`, and every command that resolves `--server <name>`): the key file is written first, then the configuration is rewritten atomically through the writer above, with one notice on stderr; a configuration Agent Harbor may not write (a link into the Nix store, a read-only file) is left untouched and a warning says what to change in its source, and a `keys/<name>.apikey` that already holds a different key is never overwritten (RMODE-AREQ1 lists the full semantics). `ah servers list` never prints key material.
 
-The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
+The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`, `open_streams`; unknown optional fields are omitted). `open_streams` maps a kind of long-lived stream to how many of them the daemon holds open on that server's connection (`specs/Remote-Mode.md` §3.1, "Open streams"), and is omitted when none is open.
 
 Flags and mapping:
 

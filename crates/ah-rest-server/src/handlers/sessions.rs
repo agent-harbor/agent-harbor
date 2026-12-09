@@ -1710,6 +1710,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::BudgetCircuitBreakerTripped(_) => "budget_circuit_breaker_tripped",
         SessionEvent::BudgetOverrideApproved(_) => "budget_override_approved",
+        SessionEvent::BudgetConstraintExpired(_) => "budget_constraint_expired",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1869,6 +1870,12 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.window),
             event.delta,
             event.new_limit
+        ),
+        SessionEvent::BudgetConstraintExpired(event) => format!(
+            "Budget hold cleared: {} {} {} no longer blocks",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            String::from_utf8_lossy(&event.unit)
         ),
         SessionEvent::DispatcherRestarted(event) => {
             format!("Dispatcher restarted (seq {})", event.restart_seq)
@@ -2915,17 +2922,34 @@ fn legacy_internal_session_from_events_with_workspace(
 }
 
 fn reconcile_internal_session_with_events(
-    mut internal: InternalSession,
+    internal: InternalSession,
     events: Vec<SessionEvent>,
     agent_config_authority: AgentConfigAuthority,
 ) -> InternalSession {
     if events.is_empty() {
+        return reconcile_internal_session_with_summary(internal, None, agent_config_authority);
+    }
+    let summary = legacy_session_summary_from_events(&events);
+    let mut internal =
+        reconcile_internal_session_with_summary(internal, Some(&summary), agent_config_authority);
+    internal.events = events;
+    internal
+}
+
+/// Reconcile a stored session with what its history says, given as the
+/// history's summary: from its events ([`reconcile_internal_session_with_events`])
+/// or from its recording's folded summary
+/// ([`require_tenant_session_without_history`]); `None` when it has none.
+fn reconcile_internal_session_with_summary(
+    mut internal: InternalSession,
+    summary: Option<&LegacySessionEventSummary>,
+    agent_config_authority: AgentConfigAuthority,
+) -> InternalSession {
+    let Some(summary) = summary else {
         reconcile_session_with_live_recorder_process(&mut internal.session, false);
         return internal;
-    }
-
-    let summary = legacy_session_summary_from_events(&events);
-    reconcile_session_with_event_summary(&mut internal.session, &summary, agent_config_authority);
+    };
+    reconcile_session_with_event_summary(&mut internal.session, summary, agent_config_authority);
     reconcile_session_with_live_recorder_process(
         &mut internal.session,
         summary.recorder_ended_its_execution(),
@@ -2936,8 +2960,48 @@ fn reconcile_internal_session_with_events(
     if let Some(at) = summary.latest_activity_at() {
         internal.touch_at_least(at);
     }
-    internal.events = events;
     internal
+}
+
+/// [`require_tenant_session`] for a view that shows the session but not its
+/// history ([`SessionDetail::Registration`]): the stored session reconciled
+/// with its recording's folded summary (`recording_summaries`), as the
+/// session list reconciles its rows, never with its decoded history.
+///
+/// A registration view is what a daemon sends a server for every session it
+/// owes it, on every upload pass and after every reconnect. Reading the
+/// whole history there decoded a 6 GB recording into memory on each
+/// reconnect, until the memory guard stopped the daemon (gpu-server-002 and
+/// arch, 2026-12-09; `specs/Auto-Daemonization.md` § AHR streaming upstream).
+/// A session whose recording has no summary yet is shown as stored. A session
+/// with no stored row (a recording-only or legacy session) is looked up as
+/// [`require_tenant_session`] does.
+async fn require_tenant_session_without_history(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<InternalSession> {
+    let Some(session) = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+    else {
+        return require_tenant_session(state, tenant_ctx, session_id).await;
+    };
+    let summary = crate::recording_summaries::listed_summaries(state, &[session_id.to_string()])
+        .await
+        .remove(session_id);
+    let agent_config_authority =
+        persisted_agent_config_authority(state, tenant_ctx, session_id).await?;
+    Ok(reconcile_internal_session_with_summary(
+        session,
+        summary.as_ref(),
+        agent_config_authority,
+    ))
 }
 
 /// Whether `prompt` is a placeholder rather than the task's words: empty, the
@@ -6519,8 +6583,13 @@ pub async fn session_view(
     let state = state.clone();
     let tenant_ctx = tenant_ctx.clone();
     let session_id = session_id.to_string();
-    let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
-    {
+    let found = match detail {
+        SessionDetail::Registration => {
+            require_tenant_session_without_history(&state, &tenant_ctx, &session_id).await
+        }
+        _ => require_tenant_session(&state, &tenant_ctx, &session_id).await,
+    };
+    let mut internal_session = match found {
         Ok(session) => session,
         // Self-Hosted-Fleet M15: a session of one of the daemon's connected
         // servers, as that server reports it, with its origin.
@@ -11865,6 +11934,19 @@ pub async fn resume_session(
 ) -> ServerResult<()> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // A budget pause: refused naming the cap that blocks it, or, when none
+    // does, released, which resumes and wakes the session
+    // (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+    if Box::pin(crate::budget_release::admit_continuation(
+        &state,
+        &internal_session.session,
+    ))
+    .await?
+    .is_some()
+    {
+        return Ok(());
+    }
+
     let resumed = crate::session_delivery::resume_session_continuation(
         state.session_store.clone(),
         state.task_controller.clone(),
@@ -12016,10 +12098,20 @@ fn prompt_delivery_error_has_reportable_operation(
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<crate::middleware::tenant::RequestPrincipal>,
+    data_principal: Option<Extension<crate::data_auth::DataPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
 ) -> ServerResult<Response> {
+    // A session sending as itself, by its own capability token (ANC-AREQ7):
+    // the token alone names the sender, from the server's record.
+    let sender = match data_principal {
+        Some(Extension(crate::data_auth::DataPrincipal::AgentSession {
+            session_id: sender_id,
+            ..
+        })) => Some(session_sender_of(&state, &sender_id, &session_id, &payload).await?),
+        _ => None,
+    };
     // The body is checked first, so an invalid one is refused here for a
     // fleet session too; a session this server does not hold is looked up
     // in its fleet, as for a priority change.
@@ -12030,6 +12122,11 @@ pub async fn prompt_session(
                 let Some((upstream, entry)) = fleet_session_of(&state, &session_id) else {
                     return Err(ServerError::SessionNotFound(missing));
                 };
+                let payload =
+                    match relayed_from_session(&state, sender.as_ref(), &session_id, payload) {
+                        Ok(payload) => payload,
+                        Err(refused) => return Ok(*refused),
+                    };
                 let answer =
                     upstream.prompt_session(&entry.server, &entry.session_id, &payload).await?;
                 return Ok(Json(answer).into_response());
@@ -12039,6 +12136,10 @@ pub async fn prompt_session(
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
+        let payload = match relayed_from_session(&state, sender.as_ref(), &session_id, payload) {
+            Ok(payload) => payload,
+            Err(refused) => return Ok(*refused),
+        };
         return Ok(relay_direct_session_prompt(
             &state,
             &tenant_ctx,
@@ -12048,6 +12149,12 @@ pub async fn prompt_session(
         )
         .await);
     }
+    if let Some(sender) = &sender {
+        if let Err(refused) = admit_session_message(&state, sender, &session_id) {
+            return Ok(*refused);
+        }
+    }
+    let participant = sender.as_ref().map(|sender| sender.participant()).or(participant);
     deliver_admitted_prompt(
         &state,
         &tenant_ctx,
@@ -12055,9 +12162,106 @@ pub async fn prompt_session(
         session,
         participant,
         payload,
+        sender.as_ref(),
     )
     .await
     .map(IntoResponse::into_response)
+}
+
+/// The sending session a session capability token names, for a message to
+/// `target`: from the server's record of it. A body `from` beside the token,
+/// or a message to itself, is `400` (`specs/REST-Service/API.md` § Send
+/// Prompt to Existing Session, "A session as the sender").
+async fn session_sender_of(
+    state: &AppState,
+    sender_id: &str,
+    target: &str,
+    payload: &SessionPromptRequest,
+) -> ServerResult<crate::session_sender::SenderIdentity> {
+    if payload.from.is_some() {
+        return Err(ServerError::BadRequest(
+            "a session's capability token names the sender; a request carrying one takes no \
+             `from`"
+                .to_string(),
+        ));
+    }
+    if sender_id == target {
+        return Err(ServerError::BadRequest(
+            "a session cannot send a message to itself".to_string(),
+        ));
+    }
+    let sender = state
+        .session_store
+        .get_session(sender_id)
+        .await
+        .map_err(|error| ServerError::Internal(format!("look up the sending session: {error}")))?
+        .ok_or_else(|| {
+            ServerError::DataAuthRequired(
+                "the session capability token's session does not exist".to_string(),
+            )
+        })?;
+    Ok(crate::session_sender::SenderIdentity::of(&sender.session))
+}
+
+/// Take a message from `sender` to `target` within both bounds, or the `429`
+/// that refuses it. A taken message counts whether or not its delivery then
+/// succeeds, and a retry counts again (`specs/REST-Service/API.md`).
+fn admit_session_message(
+    state: &AppState,
+    sender: &crate::session_sender::SenderIdentity,
+    target: &str,
+) -> Result<(), Box<Response>> {
+    crate::session_sender::admit(
+        &sender.session_id,
+        target,
+        state.config.rate_limit.session_messages_per_minute,
+        state.config.rate_limit.session_messages_per_target_per_minute,
+        std::time::Instant::now(),
+    )
+    .map_err(|wait| Box::new(session_message_bound_reached(wait)))
+}
+
+/// `payload` as relayed to the server that holds `target` (a fleet session
+/// or a direct session's origin device). That server cannot authenticate
+/// `sender`, whose token is this daemon's, so a session's message is bounded
+/// here and opens with the client claim tag naming it from this daemon's
+/// record (ANC-AREQ7): otherwise it would arrive as an untagged operator
+/// turn. A person's prompt passes unchanged.
+fn relayed_from_session(
+    state: &AppState,
+    sender: Option<&crate::session_sender::SenderIdentity>,
+    target: &str,
+    mut payload: SessionPromptRequest,
+) -> Result<SessionPromptRequest, Box<Response>> {
+    let Some(sender) = sender else {
+        return Ok(payload);
+    };
+    admit_session_message(state, sender, target)?;
+    payload.prompt = format!(
+        "{}\n{}",
+        ah_rest_api_contract::agent_message_claim_tag(&sender.name, sender.host.as_deref()),
+        payload.prompt
+    );
+    Ok(payload)
+}
+
+/// `429` for a session message past its sender's or its target's bound, with
+/// when to try again. Nothing was recorded.
+fn session_message_bound_reached(wait: std::time::Duration) -> Response {
+    let mut response = (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "code": "session_message_bound",
+            "message": "too many messages from this session, or to that one, in the last \
+                        minute; nothing was sent",
+            "retryAfterSeconds": wait.as_secs(),
+        })),
+    )
+        .into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&wait.as_secs().to_string()) {
+        response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 /// Deliver a prompt to a session this server runs, never relaying it: what a
@@ -12087,6 +12291,7 @@ pub async fn prompt_session_here(
         session,
         participant,
         payload,
+        None,
     )
     .await;
     if delivered.is_err() {
@@ -12266,10 +12471,23 @@ async fn deliver_admitted_prompt(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: String,
-    session: InternalSession,
+    mut session: InternalSession,
     participant: Option<ah_rest_api_contract::Participant>,
     payload: SessionPromptRequest,
+    sender: Option<&crate::session_sender::SenderIdentity>,
 ) -> ServerResult<Json<SessionPromptResponse>> {
+    // A budget pause: refused naming the cap that blocks it, or, when none
+    // does, released, and the prompt is delivered to the session as the
+    // release left it (`specs/Spend-Circuit-Breakers.md` § "Release when no
+    // cap blocks").
+    if let Some(status) = Box::pin(crate::budget_release::admit_continuation(
+        state,
+        &session.session,
+    ))
+    .await?
+    {
+        session.session.status = status;
+    }
     let message = payload.prompt.trim();
 
     // Session-Lifecycle M1/M2 is the single prompt-delivery boundary. It
@@ -12277,12 +12495,18 @@ async fn deliver_admitted_prompt(
     // resume recipe, and records history only after that route succeeds.
     let operation_id =
         payload.operation_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let idempotency_key = serde_json::to_string(&serde_json::json!({
+    let mut identity = serde_json::json!({
         "version": 1,
         "prompt": &payload.prompt,
         "from": &payload.from,
-    }))
-    .map_err(|error| ServerError::Internal(format!("serialize prompt identity: {error}")))?;
+    });
+    // The sending session, as the server recorded it from its token: what
+    // the channel route reads to frame the text inline (ANC-AREQ7).
+    if let Some(sender) = sender {
+        identity["fromSession"] = sender.recorded();
+    }
+    let idempotency_key = serde_json::to_string(&identity)
+        .map_err(|error| ServerError::Internal(format!("serialize prompt identity: {error}")))?;
     let delivery_store = state
         .session_store
         .session_delivery_store(tenant_ctx.org_id().as_str())
@@ -12363,7 +12587,11 @@ async fn deliver_admitted_prompt(
             session_id: &session_id,
             liveness_status: session.session.status,
             message,
-            deliverer: ah_rest_api_contract::SessionDeliverer::Human,
+            deliverer: if sender.is_some() {
+                ah_rest_api_contract::SessionDeliverer::System
+            } else {
+                ah_rest_api_contract::SessionDeliverer::Human
+            },
             from: participant,
             operation_id: operation_id.clone(),
             idempotency_key,

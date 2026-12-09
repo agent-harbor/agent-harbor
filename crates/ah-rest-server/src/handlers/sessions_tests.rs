@@ -7061,3 +7061,67 @@ fn redact_rendered_export_scrubs_conversation_message_under_secrets_only() {
     let owner = redact_rendered_export(rendered.clone(), RedactionPolicy::None);
     assert_eq!(owner, rendered, "None must leave the export unchanged");
 }
+
+/// A registration view (the daemon's upload `describe`, every pass and after
+/// every reconnect) reads no session history: it takes the session's row and
+/// its recording's folded summary, as the session list does, and agrees with
+/// the full view on what it shows. Decoding the whole recording there grew a
+/// daemon by gigabytes for a session of a 6 GB recording (gpu-server-002 and
+/// arch, 2026-12-09).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_registration_view_reads_no_history_and_agrees_with_the_full_view() {
+    let temp = tempfile::TempDir::new().expect("recordings tempdir");
+    let recordings_dir = temp.path().join("recordings");
+    let state = recordings_state(&recordings_dir).await;
+    let id = "registered-from-summary".to_string();
+    let started = DateTime::from_timestamp(1_786_000_000, 0).expect("a time");
+    let internal = InternalSession {
+        created_from_request: false,
+        extensions_request: None,
+        manager_request: None,
+        provisioned_workspace_cleanup: None,
+        session: test_session(&id, SessionStatus::Running, started),
+        logs: Vec::new(),
+        events: Vec::new(),
+        observed_timeline: None,
+        output: None,
+        fleet_assignment: None,
+        completion_criteria: None,
+    };
+    state
+        .session_store
+        .insert_session(internal, None, None)
+        .await
+        .expect("the session row");
+    // Its recording says it completed.
+    record_status(&state_registry(&state), &id, SessionStatus::Running, 0);
+    record_status(&state_registry(&state), &id, SessionStatus::Completed, 1);
+    summary_maintainer(&state).settle().await;
+
+    let tenant = TenantContext::default();
+    let before = history_loads_of(&id);
+    let registration = session_view(&state, &tenant, &id, SessionDetail::Registration)
+        .await
+        .expect("the registration view");
+    assert_eq!(
+        history_loads_of(&id),
+        before,
+        "a registration view reads no history"
+    );
+    let full = session_view(&state, &tenant, &id, SessionDetail::Full)
+        .await
+        .expect("the full view");
+    assert!(
+        history_loads_of(&id) > before,
+        "control: the full view still reads the session's history"
+    );
+    assert_eq!(
+        registration.session.status,
+        SessionStatus::Completed,
+        "from the recording"
+    );
+    assert_eq!(registration.session.status, full.session.status);
+    assert_eq!(registration.session.ended_at, full.session.ended_at);
+    assert_eq!(registration.session.started_at, full.session.started_at);
+}

@@ -179,6 +179,14 @@ prefer the session owner and the Manager, and ask for clarification rather than
 guessing.
 ```
 
+When the participant whose first appearance brings the preamble is another agent (a trusted
+`PeerAgent`), its tag line opens the delivered text: the tag
+(`[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]`,
+ANC-AREQ7), then the preamble and the join announcement, then the tag again and the message. The
+turn's first line therefore always names the agent, and the message still follows its own header
+line, where a reader of the message's words finds them (approved with ANC-AREQ7's fallback on
+2026-12-09 by ZK, relayed by agent-upgrades).
+
 ### 2. Join and leave announcements
 
 When a participant joins or leaves, a **system-authored** note is delivered into
