@@ -17,8 +17,8 @@
 //! configures each timed pool to report at its own level ([`pool_of_acquire`]):
 //! the main pool at TRACE, the SQLite read pool at DEBUG. Acquisitions slower
 //! than the pool's slow threshold are reported at WARN instead, with the
-//! threshold, which tells the two apart: 1 s for the read pool, 2 s (sqlx's
-//! default) for the main pool.
+//! threshold, and each pool has its own threshold, which names it
+//! ([`pool_of_slow_threshold`]; `ah_local_db::db_status::Pool::slow_acquire_threshold`).
 
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,11 +150,31 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for PerfStderr {
 /// The pool an acquisition event came from (see the module documentation).
 pub fn pool_of_acquire(level: &Level, slow_threshold_secs: Option<f64>) -> &'static str {
     match slow_threshold_secs {
-        Some(threshold) if (threshold - READ_POOL_SLOW_ACQUIRE_SECS).abs() < 1e-9 => "read",
-        Some(_) => "main",
+        Some(threshold) => pool_of_slow_threshold(threshold),
         None if *level == Level::TRACE => "main",
         None if *level == Level::DEBUG => "read",
         None => "other",
+    }
+}
+
+/// The pool a slow acquisition's threshold names, in whole milliseconds: the
+/// read pool's 1 s ([`READ_POOL_SLOW_ACQUIRE_SECS`]), the main pool's 2 s
+/// (`sqlx`'s default, so any other threshold is the main pool's too), and
+/// 2 s plus 1 to 5 ms for `side`, `notification`, `notification_poll`,
+/// `history` and `backup`, as `ah_local_db::db_status::Pool::slow_acquire_threshold`
+/// sets them.
+pub fn pool_of_slow_threshold(threshold_secs: f64) -> &'static str {
+    let millis = (threshold_secs * 1000.0).round();
+    if millis == (READ_POOL_SLOW_ACQUIRE_SECS * 1000.0).round() {
+        return "read";
+    }
+    match millis as i64 {
+        2001 => "side",
+        2002 => "notification",
+        2003 => "notification_poll",
+        2004 => "history",
+        2005 => "backup",
+        _ => "main",
     }
 }
 

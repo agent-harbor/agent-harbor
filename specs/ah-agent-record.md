@@ -870,7 +870,9 @@ search field. While the palette is open:
 #### LRK-AREQ5: The status bar names the leader
 
 The native view's status bar always names the resolved leader in its
-leftmost item (operator, 2026-12-02), `Ctrl+6 then key` (compact `Ctrl+6 …`),
+leftmost item (operator, 2026-12-02), `Ctrl+6 then` (compact `Ctrl+6 …`: the
+`{leader}` widget and the template's text after it, Session-Viewer-Status-Bar.md
+SVSB-AREQ20),
 the post-leader keys following it, and clicking that
 caption enters leader mode. Each command in the row shows only its
 post-leader key before its label (`n New conversation`, `? All shortcuts`,
