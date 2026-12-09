@@ -458,6 +458,28 @@ Two more groups join the registry later:
   the commercial platform wait for it, and no import path is built into
   today's shared tables.
 
+### ☐ Planned: call records
+
+`voice_call_records`, the hub's call records
+([Voice-Channel.md → Records](Voice-Channel.md#records)), is a request-signed
+tenant relation (class R): forced row-level security keyed by `org_id`, SELECT,
+INSERT and UPDATE for the request login, and nothing for either worker, since
+only request traffic records a call and reads the history.
+
+- It joins `REQUEST_SIGNED_TENANT_TABLES`, so a `full-current` migration
+  converges its floor and grant;
+- it joins `REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`, so a hosted server whose
+  posture for it drifts refuses to start;
+- `platform`'s cross-tenant test reads and writes it as another organization and
+  finds nothing.
+
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 2: request-signed)._
+
+**Proposed 2026-12-09, for ZK's review:** each row also names the user the call
+rang (`user_id`), and an owner policy, as the history's `ah_history_owner`, shows
+each member of an organization only their own calls. A call's brief and
+transcript are that user's, as their chats are.
+
 ## SECURITY DEFINER resolvers
 
 A cross-org read that a hosted request legitimately needs goes through a
