@@ -190,18 +190,7 @@ async fn restarting_one_replica_leaves_the_others_sessions_running() -> Result<(
     )?;
     let tmp = tempfile::Builder::new().prefix("ah-hubha-").tempdir_in("/tmp")?;
     let root = canonical_root(&tmp)?;
-    // The sessions run a stand-in agent that only sleeps, so each stays
-    // running for as long as its runner lives; a real agent would need a
-    // model and end on its own. The launcher takes the agent named by
-    // `AH_CLAUDE_BINARY` over any installed one, and refuses a
-    // non-interactive Claude session without a credential, which the
-    // stand-in never presents to anyone.
-    let agent = root.join("stand-in-claude");
-    ah_test_process_tree::write_executable(&agent, "#!/bin/sh\nexec sleep 300\n")?;
-    let cluster = HubCluster::create(&root, &log, NODE_LEASE_TTL)
-        .await?
-        .with_env("AH_CLAUDE_BINARY", agent.into_os_string())
-        .with_env("ANTHROPIC_API_KEY", "sk-ant-hub-ha-stand-in-agent");
+    let cluster = cluster_with_stand_in_agent(&root, &log).await?;
     let outcome = async {
         let pool = cluster.pool().await?;
         // A starts alone and creates two sessions, so its executor claims
@@ -243,6 +232,13 @@ async fn restarting_one_replica_leaves_the_others_sessions_running() -> Result<(
             all_running,
             "every session runs: {:?}; {}",
             statuses(&pool, &created).await?,
+            log.context()
+        );
+        // A `running` row may still be launching; the restarts below are of
+        // replicas whose sessions run.
+        ensure!(
+            wait_for_stand_in_agents(&log, &created).await?,
+            "every session's agent runs; {}",
             log.context()
         );
         let mut on_a = Vec::new();
@@ -494,11 +490,85 @@ async fn each_singleton_runs_once_across_two_replicas() -> Result<()> {
     outcome
 }
 
+/// The sessions whose stand-in agent `agent` runs now: each running copy of
+/// the stand-in script (its command line names `agent`) and the session its
+/// environment names (`AH_SESSION_ID`, which every session's agent is given).
+/// Read from `/proc`, so it holds wherever the runner was placed and whatever
+/// sandbox the agent runs in.
+fn sessions_whose_stand_in_runs(agent: &std::path::Path) -> std::collections::HashSet<String> {
+    let agent = agent.to_string_lossy().into_owned();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Default::default();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|entry| {
+            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let cmdline = String::from_utf8_lossy(&cmdline);
+            if !cmdline.split('\0').any(|arg| arg == agent) {
+                return None;
+            }
+            let environ = std::fs::read(entry.path().join("environ")).ok()?;
+            String::from_utf8_lossy(&environ)
+                .split('\0')
+                .find_map(|var| var.strip_prefix("AH_SESSION_ID=").map(str::to_string))
+        })
+        .collect()
+}
+
+/// Wait until the stand-in agent of every session in `ids` runs. A session's
+/// row is `running` before its launch has probed its agent and started its
+/// runner and agent, and a replica stopped in between stops a launch in
+/// flight, not a running session; this suite restarts replicas whose
+/// sessions run.
+async fn wait_for_stand_in_agents(log: &TestLog, ids: &[String]) -> Result<bool> {
+    let agent = stand_in_agent_path(log)?;
+    eventually(Duration::from_secs(120), || {
+        let running = sessions_whose_stand_in_runs(&agent);
+        let ids = ids.to_vec();
+        async move { Ok(ids.iter().all(|id| running.contains(id))) }
+    })
+    .await
+}
+
+/// Where the test's stand-in agent lives: next to its log, outside `/tmp`
+/// ([`cluster_with_stand_in_agent`]).
+fn stand_in_agent_path(log: &TestLog) -> Result<std::path::PathBuf> {
+    let log_dir =
+        std::fs::canonicalize(log.path.parent().context("the test log is in a directory")?)
+            .context("resolve the test log directory")?;
+    let stem = log.path.file_stem().and_then(|s| s.to_str()).unwrap_or("hub");
+    Ok(log_dir.join(format!("{stem}.stand-in-claude")))
+}
+
 /// A cluster whose sessions run the sleep-only stand-in agent (see the
-/// header and `restarting_one_replica_leaves_the_others_sessions_running`).
+/// header).
+///
+/// The stand-in sleeps, so each session stays running for as long as its
+/// agent lives; a real agent would need a model and end on its own. The
+/// launcher takes the agent named by `AH_CLAUDE_BINARY` over any installed
+/// one, and refuses a non-interactive Claude session without a credential,
+/// which the stand-in never presents to anyone.
+///
+/// It runs as the session's agent, inside the sandbox `ah claude` starts it
+/// in, so it lives outside `/tmp`, next to the test's log: that sandbox does
+/// not see the test's `/tmp` root. It answers `--version` at once, by
+/// failing: `ah claude` and the launch's recovery-capability probe
+/// (`managed_launch::probe_admission_capability`) both ask for it first. A
+/// stand-in that slept through that question held each launch until the
+/// question timed out, so what ran in the session was `ah claude` waiting,
+/// and the session failed when it gave up (about 95 s in). A failed probe
+/// refuses the capability selection at once, so supervision is not
+/// promised.
 async fn cluster_with_stand_in_agent(root: &std::path::Path, log: &TestLog) -> Result<HubCluster> {
-    let agent = root.join("stand-in-claude");
-    ah_test_process_tree::write_executable(&agent, "#!/bin/sh\nexec sleep 300\n")?;
+    let agent = stand_in_agent_path(log)?;
+    // Not `exec`: the script stays the process whose command line names it,
+    // which is how [`sessions_whose_stand_in_runs`] finds it.
+    ah_test_process_tree::write_executable(
+        &agent,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 1; fi\nsleep 300\n",
+    )?;
     Ok(HubCluster::create(root, log, NODE_LEASE_TTL)
         .await?
         .with_env("AH_CLAUDE_BINARY", agent.into_os_string())

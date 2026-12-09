@@ -569,14 +569,6 @@ impl RecordingAggregator {
         self
     }
 
-    /// Judge at startup only `candidates`, the recordings the daemon's start
-    /// found before it served anything
-    /// ([`capture_startup_reconciliation_candidates`]), instead of those
-    /// present when this aggregator was built: the daemon's REST API answers
-    /// before it builds its aggregator, and a session launched in between is
-    /// not left over from a previous run (`specs/Auto-Daemonization.md`, the
-    /// start's recovery of sessions awaiting a recorder). Call it before the
-    /// aggregator is cloned; on a shared one it changes nothing.
     /// Wait at least `minimum` before the startup reconciliation judges its
     /// candidates ([`Self::spawn_startup_stale_recording_reconciliation`]).
     /// A hub replica that restarts within its node lease promises its own
@@ -598,6 +590,14 @@ impl RecordingAggregator {
         self
     }
 
+    /// Judge at startup only `candidates`, the recordings the daemon's start
+    /// found before it served anything
+    /// ([`capture_startup_reconciliation_candidates`]), instead of those
+    /// present when this aggregator was built: the daemon's REST API answers
+    /// before it builds its aggregator, and a session launched in between is
+    /// not left over from a previous run (`specs/Auto-Daemonization.md`, the
+    /// start's recovery of sessions awaiting a recorder). Call it before the
+    /// aggregator is cloned; on a shared one it changes nothing.
     #[must_use]
     pub fn with_startup_reconciliation_candidates(mut self, candidates: BTreeSet<String>) -> Self {
         match Arc::get_mut(&mut self.inner) {
