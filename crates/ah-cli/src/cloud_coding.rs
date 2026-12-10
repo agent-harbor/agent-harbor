@@ -4736,13 +4736,22 @@ fn validate_repo_name(repo: &str) -> Result<()> {
 
 /// Execute the CLI wrapper script and parse JSON response
 ///
-/// This function invokes the TypeScript CLI wrapper using npx tsx and parses
-/// the JSON output. It handles errors from both the process execution and
-/// the application logic.
+/// This function invokes the TypeScript CLI wrapper of the workspace this
+/// process runs in (see [`run_cli_wrapper_in`]).
 async fn execute_cli_wrapper<T: for<'de> Deserialize<'de>>(args: &[String]) -> Result<T> {
-    // Find the script path relative to the workspace root
-    // The CLI wrapper is located at: scripts/cloud-agents/cli-wrapper.ts
     let workspace_root = find_workspace_root()?;
+    run_cli_wrapper_in(&workspace_root, args)
+}
+
+/// Runs the TypeScript CLI wrapper of the workspace at `workspace_root`
+/// (`scripts/cloud-agents/cli-wrapper.ts`) with `args` and parses its JSON
+/// response. It handles errors from both the process execution and the
+/// application logic.
+pub fn run_cli_wrapper_in<T: for<'de> Deserialize<'de>>(
+    workspace_root: &std::path::Path,
+    args: &[String],
+) -> Result<T> {
+    // The CLI wrapper is located at: scripts/cloud-agents/cli-wrapper.ts
     let script_path = workspace_root.join("scripts/cloud-agents/cli-wrapper.ts");
 
     if !script_path.exists() {

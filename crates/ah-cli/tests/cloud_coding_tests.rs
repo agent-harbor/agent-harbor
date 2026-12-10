@@ -100,3 +100,102 @@ fn validate_repo_name_test(repo: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// WBG-M5 (IMPLEMENTATION_SUMMARY.md § External Dependencies: tsx is a pinned
+/// root devDependency): the cloud-coding wrapper runs the workspace's
+/// installed tsx and never lets `npx` fetch a package. A workspace root with
+/// `scripts/cloud-agents` and no `node_modules`, under an `npx` stand-in first
+/// on `PATH` that logs its arguments: the wrapper must not run `npx` without
+/// `--no-install` (here it names the local binary, so `npx` never runs), and
+/// it fails with the install hint. Control: with the dependencies installed
+/// (a `tsx` stand-in in `node_modules/.bin`) the wrapper runs and its JSON
+/// answer is parsed.
+///
+/// One test, because it sets the process's `PATH`.
+#[cfg(unix)]
+#[test]
+fn the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(path: &std::path::Path, body: &str) {
+        std::fs::write(path, body).expect("write stand-in");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stand-in");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("test.log");
+    let root = dir.path().join("workspace");
+    std::fs::create_dir_all(root.join("scripts/cloud-agents")).expect("scripts dir");
+    std::fs::write(
+        root.join("scripts/cloud-agents/cli-wrapper.ts"),
+        "// stand-in\n",
+    )
+    .expect("wrapper");
+
+    // The npx stand-in logs each call's arguments and answers as a fetched
+    // tsx would (success), so only the log tells a fetch apart.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    let npx_log = dir.path().join("npx-calls.log");
+    executable(
+        &bin.join("npx"),
+        &format!(
+            "#!/bin/sh\necho \"npx $*\" >> '{}'\necho '{{\"success\":true,\"data\":{{\"ran\":\"npx\"}}}}'\n",
+            npx_log.display()
+        ),
+    );
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin.clone()];
+    paths.extend(std::env::split_paths(&old_path));
+    std::env::set_var("PATH", std::env::join_paths(paths).expect("PATH"));
+
+    let args = vec!["status".to_string(), "task-1".to_string()];
+    let missing = ah_cli::cloud_coding::run_cli_wrapper_in::<serde_json::Value>(&root, &args);
+    let npx_calls = std::fs::read_to_string(&npx_log).unwrap_or_default();
+    std::fs::write(
+        &log,
+        format!("missing deps: {missing:?}\nnpx calls:\n{npx_calls}\n"),
+    )
+    .expect("log");
+    let fail = |what: &str| -> ! {
+        panic!(
+            "{what} (log: {}, {} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        )
+    };
+    for call in npx_calls.lines() {
+        if !call.contains("--no-install") {
+            fail(&format!("npx ran without --no-install: {call}"));
+        }
+    }
+    match &missing {
+        Ok(_) => fail("the wrapper ran with no dependencies installed"),
+        Err(error) => {
+            let message = format!("{error:#}");
+            if !(message.contains("yarn install") && message.contains(&root.display().to_string()))
+            {
+                fail(&format!("no install hint naming the workspace: {message}"));
+            }
+        }
+    }
+
+    // Control: the dependencies installed, the workspace's own tsx runs.
+    std::fs::create_dir_all(root.join("node_modules/.bin")).expect(".bin");
+    executable(
+        &root.join("node_modules/.bin/tsx"),
+        "#!/bin/sh\necho '{\"success\":true,\"data\":{\"ran\":\"local tsx\"}}'\n",
+    );
+    let installed = ah_cli::cloud_coding::run_cli_wrapper_in::<serde_json::Value>(&root, &args);
+    std::env::set_var("PATH", old_path);
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).expect("log");
+        writeln!(file, "installed deps: {installed:?}").expect("log");
+    }
+    match installed {
+        Ok(value) if value["ran"] == "local tsx" => {}
+        other => fail(&format!("the installed tsx did not run: {other:?}")),
+    }
+}
