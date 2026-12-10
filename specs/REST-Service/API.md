@@ -3548,6 +3548,24 @@ loop's decision point and an agentic campaign manager all claim here.
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
       claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
+      ☐ Proposed (ah-manager-questions q7; amends the 2026-12-09 ruling above; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
+      `async_feedback` item's claim needs its session's consent to `feedback`
+      (or `all`), since the Manager answering the agent's request is that
+      category's act ([Agent-Question-Automation.md → the categories](../Agent-Question-Automation.md));
+      otherwise it is refused with `403`, naming consent, as above. A request
+      that names no session (its item id is `feedback:<requestId>`) has no
+      session's consent; it is opted in by the **default auto-answer set** of
+      the user who created its task (`manager_default_auto_answer`, § User
+      Preferences; the operator chose this 2026-12-10). A Manager's claim on it
+      needs `feedback` (or `all`) in that set, and is otherwise refused with
+      `403`, naming consent. When the set covers it, it is claimed, released
+      and stopped as any item is, and the Manager answers it through
+      `POST /api/v1/tasks/{id}/feedback/{fid}/respond`, which applies the same
+      check. When it does not, a claim, its release and `stop-manager` by any
+      other caller answer `404`, as for an `unreviewed_note`. A request that
+      names a session is decided by that session's consent alone: the user's
+      default neither widens nor narrows it, so a session launched with no
+      set, or `none`, still gets no Manager act.
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
@@ -6872,6 +6890,25 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
+  - ☐ Proposed (ah-manager-questions q7; amends the 2026-12-09 ruling above; the operator, 2026-12-10: "Yes, when opted in", option (b)): `manager_default_auto_answer`
+    (array of auto-answer category strings, the values of
+    [Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values))
+    is the user's **default auto-answer set**. When it is unset, the set is
+    `questions`, `permissions`, `feedback` and `continue`: `all` without
+    `product-decisions`, so a Manager starts with broad rights that the user
+    narrows or widens by setting it (the operator, 2026-12-10).
+    `safety-prompts` keeps its own on-by-default rule. The set decides
+    which of the user's requests that name no session a Manager may answer: a
+    feedback request with no session (a human-response wait's) is answered by
+    a Manager only when the set holds `feedback` or `all`
+    (§ A Manager session's own claim). It never applies to a request that
+    names a session; that session's own consent decides it. Only the user sets
+    it: the route keeps its rule that a `PUT` writes the caller's own document,
+    a Manager's credential is refused (`403`, the route is not on the Manager
+    token allowlist) and an SDK token is refused. A `PUT` with a value that is
+    not a category is `400`, naming it. A local server reads and writes
+    `[manager] default-auto-answer` in the user's configuration file instead
+    ([Configuration.md → `[manager]`](../Configuration.md#manager-section)).
   - ☐ `ui_activity` (operator, 2026-11-23) is, on a multi-user server,
     the user's copy of their personal `[ui.activity]` configuration table
     (the saved GUI style, the style rules, each style's overrides and the

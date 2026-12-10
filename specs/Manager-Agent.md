@@ -1349,7 +1349,8 @@ These are the same actions the operator has in the inbox, and the consent bounda
 (`--auto-answer`, [the consent boundary](#the-consent-boundary-and-the---auto-answer-knob))
 still decides what a Manager may answer without the operator: both routes are on the Manager
 token's allowlist and enforce the target session's consent on a Manager's token (`questions` for
-`answer`, `permissions` for `approve`; a session without auto-answer takes no Manager act at all). The
+`answer`, `permissions` for `approve`; a session without auto-answer takes no Manager act at all). ☐ Proposed (ah-manager-questions q7; amends the 2026-12-09 ruling above; the operator, 2026-12-10: "Yes, when opted in"):
+`answer` on an `async_feedback` item needs `feedback`. The
 question-answer route asks for `permissions` whenever the request is a held permission gate, so
 answering a gate "Allow once" needs it too.
 
@@ -4420,7 +4421,15 @@ These points the decisions above leave to the implementation:
     `questions`, a permission gate (and a pending question no question event
     explains) by `permissions`, and an ended turn by any category of the
     boundary, under which it may take any action the boundary allows,
-    `continue` among them. An item no permitted category covers is not
+    `continue` among them. ☐ Proposed (ah-manager-questions q7; amends the 2026-12-09 ruling above; the operator, 2026-12-10: "Yes, when opted in"): an async
+    feedback request is covered by `feedback`, and the Manager answers it
+    through the respond route the operator uses, under FM-AREQ55's
+    auto-answer row. A request that names no session is read against its
+    task creator's default auto-answer set instead
+    ([REST-Service/API.md → User Preferences](REST-Service/API.md#user-preferences),
+    `manager_default_auto_answer`), at the default `--auto-answer-timing`;
+    a request that names a session is read against that session's consent
+    only. An item no permitted category covers is not
     evaluated: nothing claims it, the Manager is not asked, and it is left
     to the operator. Its point on the schedule is used up as a deferral's
     (the item is planned at its next point, not retried a minute later), and
