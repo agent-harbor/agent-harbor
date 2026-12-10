@@ -203,6 +203,14 @@ pub struct InboundEmail {
     pub body: String,
     /// When the message was received on the inbound surface.
     pub received_at: DateTime<Utc>,
+    /// The lowercase addresses of its `To:` field, **only** when the DKIM
+    /// signature that authenticated [`Self::authenticated_domain`] covers
+    /// `To:` (its `h=` tag); empty otherwise, so a request scoped to a
+    /// recipient ([`PendingLinkRequest::recipient`]) never trusts an
+    /// unsigned, forgeable `To:`
+    /// ([`crate::email_imap_source::parse_inbound_email`]).
+    #[serde(default)]
+    pub recipients: Vec<String>,
 }
 
 impl Drop for InboundEmail {
@@ -212,6 +220,9 @@ impl Drop for InboundEmail {
         self.body.zeroize();
         self.subject.zeroize();
         self.from.zeroize();
+        for recipient in &mut self.recipients {
+            recipient.zeroize();
+        }
     }
 }
 
@@ -278,6 +289,13 @@ pub struct PendingLinkRequest {
     pub allowed_sender_domains: Vec<String>,
     /// A substring the subject must contain (non-secret shape hint), if any.
     pub subject_contains: Option<String>,
+    /// The address the login mail must be addressed to (`To:`, covered by
+    /// the authenticating DKIM signature), lowercase. A reader of a mailbox
+    /// that receives several accounts' mail (the IMAP read, Apple Mail) sets
+    /// it to the account's own address, so one account's login never takes
+    /// another's mail. `None` where the inbound address already identifies
+    /// the account (the login mailboxes).
+    pub recipient: Option<String>,
     /// When the request was opened.
     pub issued_at: DateTime<Utc>,
     /// The instant after which the request (and any link for it) is stale.
@@ -288,6 +306,14 @@ impl PendingLinkRequest {
     fn domain_allowed(&self, domain: &str) -> bool {
         let d = domain.to_ascii_lowercase();
         self.allowed_sender_domains.iter().any(|a| a.to_ascii_lowercase() == d)
+    }
+
+    /// Whether `email` is addressed to this request's recipient (always, when
+    /// it names none).
+    fn addressed_by(&self, email: &InboundEmail) -> bool {
+        self.recipient.as_deref().is_none_or(|recipient| {
+            email.recipients.iter().any(|address| address.eq_ignore_ascii_case(recipient))
+        })
     }
 }
 
@@ -311,6 +337,11 @@ pub enum EmailLinkError {
     /// No one-time link/code could be extracted from the message body.
     #[error("no one-time login link or code found in the message")]
     NoLink,
+    /// The message is from an allowed sender but not addressed (by a signed
+    /// `To:`) to the account the login is for: another account's login mail
+    /// in a shared mailbox.
+    #[error("the login mail is addressed to another account")]
+    WrongRecipient,
 }
 
 impl EmailLinkError {
@@ -322,6 +353,7 @@ impl EmailLinkError {
             Self::Uncorrelated => "uncorrelated",
             Self::Expired => "expired",
             Self::NoLink => "no_link",
+            Self::WrongRecipient => "wrong_recipient",
         }
     }
 }
@@ -395,6 +427,7 @@ impl PendingLinkStore {
                 account: account.into(),
                 allowed_sender_domains,
                 subject_contains,
+                recipient: None,
                 issued_at: now,
                 expires_at: now + ttl,
             },
@@ -503,13 +536,29 @@ impl PendingLinkStore {
 
 /// The one-time material of `email`, which consumed the request `nonce` and
 /// was authenticated for `domain`, or [`EmailLinkError::NoLink`].
+///
+/// A sender whose mail shape is known
+/// ([`crate::login_sender_profiles::link_shape_for_sender_domain`], keyed by
+/// the authenticated domain) yields only its link: exactly one distinct URL
+/// with the shape's path, never another URL of the mail and never a code
+/// beside it. When such a mail holds no link of the shape, a code is taken
+/// from its visible text only. Any other sender's mail yields its first link
+/// and the code of its visible text.
 pub(crate) fn extract_resolved(
     nonce: Uuid,
     domain: &str,
     email: &InboundEmail,
 ) -> std::result::Result<ResolvedLink, EmailLinkError> {
-    let url = extract_link(&email.body);
-    let code = extract_code(&email.body);
+    let (url, code) = match crate::login_sender_profiles::link_shape_for_sender_domain(domain) {
+        Some(shape) => match extract_shaped_link(&email.body, shape) {
+            ShapedLink::One(url) => (Some(url), None),
+            // Two different sign-in links: which one this login's is
+            // cannot be told, so neither is used.
+            ShapedLink::Ambiguous => return Err(EmailLinkError::NoLink),
+            ShapedLink::None => (None, extract_code(&email.body)),
+        },
+        None => (extract_link(&email.body), extract_code(&email.body)),
+    };
     if url.is_none() && code.is_none() {
         return Err(EmailLinkError::NoLink);
     }
@@ -547,7 +596,13 @@ pub(crate) fn correlate<'r>(
         // Requests are open, but none permits this sender domain.
         return Err(EmailLinkError::SenderNotAllowed);
     }
-    allowed
+    let addressed: Vec<&PendingLinkRequest> =
+        allowed.into_iter().filter(|req| req.addressed_by(email)).collect();
+    if addressed.is_empty() {
+        // An allowed sender's login mail, for another account.
+        return Err(EmailLinkError::WrongRecipient);
+    }
+    addressed
         .into_iter()
         .filter(|req| match &req.subject_contains {
             Some(s) => email.subject.contains(s.as_str()),
@@ -674,17 +729,87 @@ impl<S: InboundEmailSource> LoginLinkInbox for PolledLinkInbox<'_, S> {
     }
 }
 
-/// Extract the first `http(s)` URL from an email body (the one-time login link).
-fn extract_link(body: &str) -> Option<String> {
-    let re = regex::Regex::new(r"https?://[^\s\)\]\}<>\x22']+").expect("valid regex");
-    re.find(body).map(|m| m.as_str().trim_end_matches(['.', ',']).to_string())
+/// Every `http(s)` URL of an email body, in order, with the trailing
+/// punctuation of prose and HTML's `&amp;` undone.
+fn body_urls(body: &str) -> impl Iterator<Item = String> + '_ {
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"https?://[^\s\)\]\}<>\x22']+").expect("valid regex")
+    });
+    URL.find_iter(body).map(|m| {
+        m.as_str()
+            .trim_end_matches(['.', ','])
+            .replace("&amp;", "&")
+            .replace("&#38;", "&")
+            .replace("&#x26;", "&")
+    })
 }
 
-/// Extract a 6-8 digit one-time code (the Anthropic cross-device shape), when the
-/// body carries a code rather than a link.
+/// Extract the first `http(s)` URL from an email body (the one-time login
+/// link of a sender whose shape is not known).
+fn extract_link(body: &str) -> Option<String> {
+    body_urls(body).next()
+}
+
+/// What [`extract_shaped_link`] found.
+enum ShapedLink {
+    One(String),
+    Ambiguous,
+    None,
+}
+
+/// The one distinct URL of `body` whose path is `shape`'s and that carries
+/// no userinfo. The others found are wiped.
+fn extract_shaped_link(
+    body: &str,
+    shape: crate::login_sender_profiles::LoginLinkShape,
+) -> ShapedLink {
+    let mut found: Vec<zeroize::Zeroizing<String>> = Vec::new();
+    for candidate in body_urls(body) {
+        let candidate = zeroize::Zeroizing::new(candidate);
+        let Ok(url) = url::Url::parse(&candidate) else {
+            continue;
+        };
+        let matches = url.path() == shape.path
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host().is_some();
+        if matches && !found.iter().any(|f| f.as_str() == candidate.as_str()) {
+            found.push(candidate);
+        }
+    }
+    match found.len() {
+        0 => ShapedLink::None,
+        1 => ShapedLink::One(found.pop().map(|f| f.to_string()).unwrap_or_default()),
+        _ => ShapedLink::Ambiguous,
+    }
+}
+
+/// The text a reader sees: an HTML body without its `<style>`, `<script>`
+/// and `<head>` content and without tags (attribute values such as colours
+/// and sizes are markup, not text); a plain-text body unchanged.
+fn visible_text(body: &str) -> std::borrow::Cow<'_, str> {
+    static HIDDEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<(style|script|head)\b.*?</(style|script|head)\s*>")
+            .expect("valid regex")
+    });
+    static TAG: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<[^>]*>").expect("valid regex"));
+    if !body.contains('<') {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let without_hidden = HIDDEN.replace_all(body, " ");
+    std::borrow::Cow::Owned(TAG.replace_all(&without_hidden, " ").into_owned())
+}
+
+/// Extract a 6-8 digit one-time code from the visible text of a body that
+/// carries a code rather than a link. A run of digits inside markup (a CSS
+/// colour such as `#141414`, a size) or glued to a `#` is not a code.
 fn extract_code(body: &str) -> Option<String> {
-    let re = regex::Regex::new(r"\b(\d{6,8})\b").expect("valid regex");
-    re.captures(body).map(|c| c[1].to_string())
+    static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(^|[^#\w])(\d{6,8})\b").expect("valid regex")
+    });
+    let text = visible_text(body);
+    CODE.captures(&text).map(|c| c[2].to_string())
 }
 
 /// A structurally-secret-free audit row for a consumed login link. There is no
@@ -896,6 +1021,7 @@ mod tests {
             subject: "Sign in to Claude".into(),
             body: "Open https://claude.ai/magic-link#abc to sign in.".into(),
             received_at: now,
+            recipients: Vec::new(),
         };
         assert_eq!(
             store.peek_matching("alice", &mail(), now),
@@ -937,6 +1063,7 @@ mod tests {
             account: "alice".into(),
             allowed_sender_domains: vec!["mail.anthropic.com".into()],
             subject_contains: None,
+            recipient: None,
             issued_at: now,
             expires_at: now + Duration::minutes(10),
         };
@@ -946,6 +1073,7 @@ mod tests {
             subject: "Sign in".into(),
             body: "Open https://claude.example.test/magic-link#x".into(),
             received_at,
+            recipients: Vec::new(),
         };
         let accepted = accept_for_request(&request, &mail(Some("mail.anthropic.com"), now), now)
             .expect("accepted");

@@ -263,6 +263,7 @@ async fn world(variant: CustomVariant, step_up: CustomStepUp) -> World {
                 subject: mail.subject.clone(),
                 body: mail.body.clone(),
                 received_at: Utc::now(),
+                recipients: Vec::new(),
             };
             let _ = relay_mailboxes.deliver(&parsed, email, Utc::now()).await;
         }
