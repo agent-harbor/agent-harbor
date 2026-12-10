@@ -1521,13 +1521,19 @@ impl SessionManager {
             account_binding: None,
         };
 
-        // Calculate hash for deduplication. Credential switching mutates
-        // session state, so those sessions must not share a cached config.
-        let config_hash = if auto_switch_enabled {
-            self.calculate_stateful_session_config_hash(&session_config, &session_id)
-        } else {
-            self.calculate_config_hash(&session_config)
-        };
+        // Every session gets a configuration of its own, keyed by its
+        // session id. A configuration is never shared between sessions:
+        // - it carries the session's upstream credential in its provider
+        //   headers, which `calculate_config_hash` deliberately leaves out, so
+        //   two sessions of one base URL with different credentials would
+        //   otherwise both present the first session's credential;
+        // - `configure_rate_limit_handling` installs the session's account
+        //   binding into it after this call, so even sessions with identical
+        //   credentials would overwrite each other's binding
+        //   (`specs/Account-Limits-Dashboard.md` § Rank 1: every observation
+        //   names the account the proxy actually injected);
+        // - credential switching mutates it per session.
+        let config_hash = self.calculate_stateful_session_config_hash(&session_config, &session_id);
 
         // Store or update config in cache
         let mut config_cache = self.config_cache.write().await;
@@ -2033,7 +2039,12 @@ impl SessionManager {
         expired_count
     }
 
-    /// Calculate hash for config deduplication
+    /// Hash of a configuration's routing shape (default provider, model
+    /// mappings, provider names and base URLs). It leaves out the provider
+    /// headers, which carry the credential, so it must never key a
+    /// configuration on its own: two sessions of different accounts would
+    /// share one. [`Self::calculate_stateful_session_config_hash`] adds the
+    /// session id.
     fn calculate_config_hash(&self, config: &SessionConfig) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -2054,6 +2065,9 @@ impl SessionManager {
         hasher.finish()
     }
 
+    /// The `config_cache` key of one session's configuration: unique per
+    /// session, so no two sessions share a credential, a binding or
+    /// switching state.
     fn calculate_stateful_session_config_hash(
         &self,
         config: &SessionConfig,
