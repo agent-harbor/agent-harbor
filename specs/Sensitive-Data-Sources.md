@@ -2411,6 +2411,9 @@ directory source a session is not granted, whatever the session is granted.
   (IMAP asks for a page's `RFC822.SIZE`s before any message's bytes and
   fetches one body per command, a message above `MAX_MESSAGE_BYTES` only up
   to that bound, with a note opening its body that it was read in part.)
+- **A lying IMAP server** that reports a small size and then announces a
+  larger literal still makes the IMAP client reserve up to 512 MiB for it
+  ([issue](../issues/2026-12-10-a-lying-imap-server-can-still-make-the-imap-client-reserve-512-mib-for-one-literal.org)).
 - **Platform terms**: the Slack user-token and Gmail/Graph reads use the
   platforms' documented APIs under the user's own credential; Discord is
   read only from the data package because its terms forbid automating a user

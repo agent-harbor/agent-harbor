@@ -1,0 +1,77 @@
+#+TITLE: A lying IMAP server can still make the IMAP client reserve 512 MiB for one literal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor, branch =claude/imap-size-before-body= (the size-first fetch); code reading of async-imap 0.11.2 and imap-proto 0.16.7 from the Cargo registry; not reproduced by a test
+  :area: crates/ah-history-adapters/src/email/imap.rs (=RealImapApi=), the =async-imap= dependency
+  :END:
+
+* Observed
+
+  The IMAP adapter now fetches a page's =RFC822.SIZE= first and asks for a
+  body whole (=BODY.PEEK[]=) only within =MAX_MESSAGE_BYTES= (25 MiB), and
+  for its first 25 MiB (=BODY.PEEK[]<0.N>=) above it, one message per
+  command. That bounds what an honest server sends. It does not bound what
+  the client buffers when the server lies: a server that reports a small
+  =RFC822.SIZE= and then answers =BODY.PEEK[]= with a larger literal, or
+  ignores the partial range, still has its literal read whole.
+  =parse_mail= then skips the message, but only after it is in memory.
+
+  The cost is set by async-imap, not by the adapter. In async-imap 0.11.2
+  (=src/imap_stream.rs=), =ImapStream::decode= hands the buffer to
+  imap-proto's parser. imap-proto 0.16.7's =literal= parser
+  (=src/parser/core.rs=) reads the announced count ={N}= and calls
+  =take(N)=, which on partial input returns =Incomplete(Needed::Size(missing))=.
+  async-imap stores that as =decode_needs=, and the next =poll_next= calls
+  =Buffer::ensure_capacity(decode_needs)=, which grows the buffer with
+  =BytesMut::resize(new_size, 0)=: the announced size is reserved and
+  zero-filled *before* the literal's bytes arrive. The only limit is
+  =Buffer::MAX_CAPACITY= (512 MiB), above which the read fails with
+  "incoming data too large". So one announcement of ={536000000}= commits
+  about 512 MiB in the daemon, whatever the server then sends, and a
+  wrapper that counts the bytes read cannot prevent it, because the
+  reservation precedes the reads.
+
+* Expected
+
+  The SDS9 bound rule ("unbounded memory or time ... all need explicit
+  bounds", =specs/Sensitive-Data-Sources.md= § "History adapters as
+  implemented (SDS9)"): no response from a mail server makes the daemon
+  hold more than the message bound, plus framing.
+
+* Suggested direction
+
+  Either of:
+
+  1. *Check literal announcements before async-imap sees them.* Wrap the
+     session's transport (=Transport= in =imap.rs=) in a reader that
+     follows the response framing, finds each literal header ={N}\r\n=
+     (outside quoted strings) and fails the read when =N= exceeds the bound
+     plus a margin, so the session is dropped before the buffer grows. It
+     needs enough of the RFC 9051 § 4.3 string grammar to skip quoted
+     strings and the literal bodies themselves, and it must stay disarmed
+     for responses that are not message bodies.
+  2. *Make async-imap's cap configurable.* Patch async-imap (a =[patch]=
+     entry or an upstream change) so a session takes a maximum response
+     size in place of the fixed 512 MiB =MAX_CAPACITY=, and set it to
+     =MAX_MESSAGE_BYTES= plus a margin for the body fetches. Better still,
+     grow the buffer as bytes arrive rather than to the announced size.
+
+  Test it against the scripted loopback IMAP server in
+  =crates/ah-history-adapters/tests/email_adapters.rs= (=scripted_imap=),
+  with a server that reports a small =RFC822.SIZE= and then announces a
+  literal above the bound; the peak allocation can be measured with a
+  counting global allocator in a test binary of its own.
+
+* Notes
+
+  - A message read in part is now marked by a note that opens its stored
+    body (=email::imap::partial_note=), because =HistoryMessage= has no
+    field for it. A structured flag (a =truncated= or =bytes_read= field
+    on the stored message) needs a schema change in =ah-domain-types= and
+    the history store, so it is not done here.
+  - imap-proto parses =RFC822.SIZE= as a =u32= (=number=), while RFC 9051
+    § 7.5.2 allows a =number64=. A message of 4 GiB or more fails the size
+    command and with it the page, so the account's sync stops at it.
