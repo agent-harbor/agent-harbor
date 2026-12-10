@@ -1952,7 +1952,11 @@ notifications`, and the full
   timeout counted from the hand-back, after which the deadline rule of
   "After a hand-back" applies.
 - `GET /api/v1/sessions/{id}/commands/{commandId}/pty` is the command's PTY
-  stream, the item's `command.pty`. Read-only; the keys route types.
+  stream, the item's `command.pty`. Read-only; the keys route types. Watching
+  never blocks typing: the recorder serves at most 16 streams per session and
+  counts them apart from the other routes, so open streams never take the
+  capacity the keys, kill and hand-back routes use (`503 too_many_watchers`
+  below).
 
 Both ids are single percent-encoded path segments. `{id}` takes a handle, as
 every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
@@ -1980,6 +1984,13 @@ it.
 - `409 no_terminal`: the command has no pseudo-terminal to stream (`pty`).
 - `400 bad_request`: the keys body is not `{"data": "<base64>"}` with 1 to
   16384 bytes.
+- `503 too_many_watchers` (`pty`): the recorder already streams 16 terminals
+  of the session's commands, the limit it keeps for streams; `message` says
+  so. The stream is refused at once rather than queued. It opens again once
+  another stream of the session ends: its client goes away (the recorder
+  notices within a keep-alive, 5 seconds) or its command's terminal closes.
+  Streams are counted apart from every other request, so open streams never
+  make keys, kill or hand-back fail.
 - `503 recorder_unreachable`: no recorder of the session answers on this
   server's host: the session has not started a recorder or has ended, or it
   runs on another machine (an enrolled executor, a connected server). Also

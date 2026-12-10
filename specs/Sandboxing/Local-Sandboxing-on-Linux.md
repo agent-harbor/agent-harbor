@@ -117,6 +117,8 @@
 
 - Optionally use **overlayfs** to make select paths appear writable while persisting to a per‑session upperdir.
 
+- **Host view.** The sandbox spec's `host_view` ([Sandbox-Spec.md](Sandbox-Spec.md) § The type, § Backend admission) narrows what of the host tree is visible, in every posture: `system` keeps the system runtime read view (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`), `none` keeps only the program runtime (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, the Nix store and the system profile link). Every other host entry on the way is covered (`sandbox_core::hidden_outside_readable`), except the workspace, the writable, overlay and read-only paths, the endpoint directories the launch carries in, and the sandbox's own `/proc`, `/dev` and `/tmp`. `full` hides nothing beyond §5.2.
+
 ### 5.2 Secrets & sensitive paths
 
 - Default‑deny access to known sensitive locations (e.g., `$HOME/.ssh`, `$HOME/.gnupg`, cloud credential directories, password/keyring stores). Access only via explicit approval.
@@ -439,6 +441,13 @@ fails with `EROFS`, and passes after.
   - Host `yama` setting respected (e.g., `ptrace_scope=1`); `PR_SET_PTRACER` used as needed.
 
   - Option to disable debugging globally (`--no-debug`) or per session.
+    No Linux launch path denies `ptrace`, so `debug = false`
+    (`--debug no`) is refused before launch with exit code `2`
+    (`sandbox_field_not_enforced`), naming `process.debug`, rather than
+    accepted and ignored
+    ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
+    So is a `mmap-exec` policy other than `allow`, or an allowlist, which no
+    Linux launcher reads (`process.mmap_exec`).
 
 - Prevent tracing/inspection of the supervisor/helper (they run outside and are non‑dumpable).
 
@@ -467,6 +476,8 @@ fails with `EROFS`, and passes after.
 
 - Policy must allow per‑session enabling/disabling and optional egress filtering (domain/IP allow‑lists).
 
+- **The spec's network.** The sandbox spec's `network` ([Sandbox-Spec.md](Sandbox-Spec.md) § Backend admission) lowers onto these mechanisms: `none` is loopback only, plus the necessary services above; `host` is the unrestricted slirp4netns uplink; `allowlist` is the uplink behind the deny-by-default egress chain, its host patterns admitted through the in-netns filtering resolver (EX8b) and its CIDRs admitted whole (`Sandbox::with_egress_allowlist_networks`, in both the static and the dynamic chain); `brokered` has no direct egress: every launch of a brokered spec runs the egress broker ([Egress-Broker.md](Egress-Broker.md)), and a host becomes reachable only by a grant of that broker over the resolver control channel; its domain requests go to the session's approval queue, or to the terminal of a standalone `ah sandbox`, and a launch with neither is refused, naming `network`. An `allowlist` launch whose third-party Extensions restrict egress too keeps only the Extension hosts an allowlist pattern covers.
+
 ---
 
 ## 8) Nix & package manager integration
@@ -482,6 +493,15 @@ fails with `EROFS`, and passes after.
 - **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
+
+- **Disabling them is refused.** `containers = false`
+  (`--allow-containers no`) hides `/dev/fuse` under `ah sandbox` but does not
+  stop the workload from creating user namespaces, and `vms = false`
+  (`--allow-vms no`) is read by no launcher, so on both `ah sandbox` and
+  `ah agent start` each is refused before launch with exit code `2`
+  (`sandbox_field_not_enforced`), naming `nesting.containers` or
+  `nesting.vms` ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
+  `--allow-kvm yes` is admitted.
 
 - `[status:approved]` **A static‑mode sandbox delegates no cgroup subtree to
   its container runtime.** (A nested `ah sandbox` is served by the opt‑in
@@ -569,6 +589,17 @@ fails with `EROFS`, and passes after.
   - Containers/VMs = **enabled**.
 
 - **Toggles:** `--no-debug`, `--allow-network`, `--allow-containers <yes|no>`, `--allow-kvm <yes|no>`, `--allow-nested-sandbox <yes|no>` (default `no`, §31), `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--ro-bind <src> <dest>`, `--tmpfs-size <SIZE>`, `--memory-max <SIZE>`, `--memory-high <SIZE>`.
+
+- **Refused toggles.** A value no Linux launch path enforces is refused
+  before launch with exit code `2` (`sandbox_field_not_enforced`), naming the
+  field and the value, never ignored: `--debug no`, `--allow-containers no`,
+  `--allow-vms no`, a `--mmap-exec-policy` other than `allow` and
+  `--mmap-exec-allow` on every launch path, and `--tmpfs-size` (other than
+  its default) on `ah agent start`, whose `/tmp` keeps a fixed size;
+  `ah sandbox` applies `--tmpfs-size`. The same values are refused from
+  `AH_SANDBOX_*` variables, configuration keys and profiles
+  ([CLI/sandbox.md](../CLI/sandbox.md),
+  [Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
 
 - Config files: user‑level, project‑level (checked into repo as needed), org‑level baseline.
 

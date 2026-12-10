@@ -1,14 +1,18 @@
 ---
 title: Configurable Egress Broker
 status: draft
-last_updated: 2026-07-15
+last_updated: 2026-12-06
 ---
 
 # Configurable Egress Broker
 
 ## Implementation Status
 
-- Status: Implemented (`✓`)
+- Status: Partial (`⚠`): implemented (`✓`) but for who arms the broker for a
+  `brokered` sandbox spec (§ Who arms the broker), which is planned (`☐`):
+  SBP-M4 deliverables Q5 (a)–(c) in
+  [2026-09-29-Sandbox-Profiles.milestones.org](../../milestones/2026-09-29-Sandbox-Profiles.milestones.org)
+- Arming for a `brokered` sandbox spec (§ Who arms the broker): `☐`
 - Core Egress Broker engine: `✓` ([`crates/ah-egress-broker`](../../crates/ah-egress-broker))
 - Session supervision & approval integration: `✓` ([`crates/ah-session-supervision`](../../crates/ah-session-supervision))
 
@@ -31,7 +35,8 @@ One launch flag turns the broker on:
   at runtime via `ah agent request-domain`; each request blocks until a human
   approves or denies it.
 
-The flag (or the equivalent config key / env var) **arms the broker**. When
+The flag (or the equivalent config key / env var) **arms the broker**, and so
+does a sandbox spec with `network = brokered` (§ Who arms the broker). When
 armed, the agent's environment is set up so it can reach the broker, and the
 agent's prompt is augmented to tell it how to request domains it does not yet
 have.
@@ -148,7 +153,8 @@ sudo policy engine, raises a `DomainApprovalRequest` on a
 `EgressGrantSink`. There is **no** separate `AH_NET_REQUEST_SOCKET` and no
 separate egress broker process — `ah-egress-broker` is now only the thin
 sandbox-aware bridge (the `ControlSocketGrantSink` + the `request-domain`
-client). The broker is armed when the sudo vertical **or** the domain knob is on;
+client). The broker is armed when the sudo vertical **or** the domain knob is on,
+or the launch's sandbox spec is `brokered` (§ Who arms the broker);
 a domain-only session binds the socket, serves only domain requests (sudo is
 denied by the empty policy), and never takes a sudo credential.
 
@@ -178,8 +184,28 @@ allow-dynamic-domains = false           # AH_NET_ALLOW_DYNAMIC_DOMAINS
 | `--allow-dynamic-domains` | `network.allow-dynamic-domains` | `AH_NET_ALLOW_DYNAMIC_DOMAINS` | Permit runtime `request-domain`; arms the broker. |
 
 Supplying nothing (the default) leaves the dynamic-domain request path
-unavailable — no env / prompt change and no behavior difference from a session
-that never heard of the egress broker.
+unavailable to a launch whose sandbox spec is not `brokered` — no env / prompt
+change and no behavior difference from a session that never heard of the
+egress broker.
+
+### Who arms the broker
+
+Every launch whose resolved sandbox spec has `network = brokered`
+([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)) runs
+the egress broker, whichever command launches the sandbox; so does a session
+launched with `network.allow-dynamic-domains`. A brokered spec has no direct
+egress, so the broker is its only route out.
+
+- **Under a session** (`ah agent start`, and a task's workflow operations,
+  which `ah sandbox` launches for the task's session): the launch arms the
+  session's broker without `--allow-dynamic-domains`, and its domain requests
+  go to that session's approval queue: the TUI dialog, the WebUI inbox and the
+  session's REST endpoints (§ UI routing).
+- **Standalone `ah sandbox`**: the launch arms a broker of its own and asks
+  for each domain request in its own terminal.
+- **Nobody to approve**: a brokered launch with no session and no terminal
+  (no TTY, as in CI) is refused before it starts with
+  `sandbox_field_not_enforced`, naming `network`.
 
 ### Security-critical: the monotonic policy floor
 
@@ -196,8 +222,8 @@ stricter than the sudo broker.
 
 ## Session modification
 
-When the broker is armed (the domain knob is on, via the unified
-`ArmedBroker::arm`), the agent launch path:
+When the broker is armed (the domain knob is on or the sandbox spec is
+`brokered`, via the unified `ArmedBroker::arm`), the agent launch path:
 
 - **Env**: exports the ONE request socket `AH_SUDO_SOCKET` (shared with the sudo
   broker; `ah agent request-domain` resolves it from there) and
