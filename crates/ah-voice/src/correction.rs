@@ -4,7 +4,8 @@
 //! Domain error correction for ASR transcripts.
 //!
 //! Uses project vocabulary from the Semantic Index to fix common ASR mistakes
-//! on domain-specific terms. See `specs/Voice-Channel.md`.
+//! on domain-specific terms. See `specs/Voice-Transcription.md`
+//! § Stage 2: Domain Error Correction.
 
 use std::collections::HashMap;
 

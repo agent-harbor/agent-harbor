@@ -4,7 +4,8 @@
 //! Voice processing for Agent Harbor.
 //!
 //! Provides audio recording, transcription, and domain error correction.
-//! See `specs/Voice-Channel.md` for the full specification.
+//! The crate serves every voice surface; `specs/Voice-Backend-System.md`
+//! § Crate Architecture (`ah-voice`) describes it.
 
 pub mod artifacts;
 pub mod backend;
