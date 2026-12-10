@@ -554,7 +554,9 @@ def check_nixos(tree: Tree) -> None:
     module = nix_code(text)
     if "../../" + SCRIPT not in module:
         report.fail("installed", f"{NIXOS_MODULE} does not run the repository's {SCRIPT}")
-    if re.search(r"\b(?:Condition|Assert)\w*\s*=", module) or re.search(r"\bunitConfig\b", module):
+    # Any Condition*=/Assert*= (unitConfig.ConditionX, or a key of a unitConfig
+    # block); other unitConfig keys, DefaultDependencies among them, are fine.
+    if re.search(r"\b(?:Condition|Assert)\w*\s*=", module):
         report.fail("lookup", f"{NIXOS_MODULE} gives the firewall unit a condition: a failed one skips it silently")
     for line in module.splitlines():
         if FIXED_TOOL_PATH.search(line):
