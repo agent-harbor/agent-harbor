@@ -312,7 +312,9 @@
       the changed packages (all targets) is clean, and prek passes on every
       changed file.
     - Found on the way and filed: issues/2026-10-16-interactive-claude-launch-puts-mcp-config-after-the-prompt-separator.org
-      and issues/2026-10-16-executor-passes-agent-flags-to-direct-launchers-that-reject-it.org.
+      and the executor passing =--agent-flags= to direct launchers that reject
+      it (since fixed: "fix(ah-core): pass task environment to launchers in
+      the child env").
 
 *** Key Source Files
     - crates/ah-agents/src/passthrough_args.rs - Placement helper, option recogniser, model detection.
