@@ -13,10 +13,10 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import { createRoot } from 'solid-js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createArenaPageVM } from '../arena/arena-page-vm';
-import type { ArenaServices } from '../arena/services';
+import type { ArenaBattleAnswers, ArenaServices } from '../arena/services';
 import { createLeaderboardPageVM } from '../leaderboard/leaderboard-page-vm';
 import {
   CHAT_RATINGS,
@@ -75,6 +75,146 @@ describe('createArenaPageVM', () => {
       answer({ responseA: 'late', responseB: 'late' });
       await settle();
       expect(vm.battle.phase).toBe('idle');
+      dispose();
+    });
+  });
+});
+
+describe('a battle that does not complete (ArenaMode.md § When an answer does not complete)', () => {
+  /** Services whose start the test settles: `answer` resolves it, `fail` rejects it. */
+  function heldServices() {
+    const held = {
+      starts: 0,
+      answer: (_a: ArenaBattleAnswers) => {},
+      fail: (_e: Error) => {},
+      votes: 0,
+    };
+    const services: ArenaServices = {
+      startBattle: () => {
+        held.starts += 1;
+        return new Promise((resolve, reject) => {
+          held.answer = resolve;
+          held.fail = reject;
+        });
+      },
+      vote: async result => {
+        held.votes += 1;
+        return createStandInArenaServices().vote(result);
+      },
+    };
+    return { held, services };
+  }
+
+  it('a_battle_whose_start_fails_offers_retry_and_no_vote', async () => {
+    const lines = ['services=startBattle rejects with "The provider answered 503"; then Retry'];
+    await createRoot(async dispose => {
+      const { held, services } = heldServices();
+      const vm = createArenaPageVM(services, { prompt: 'Which is faster?' });
+      vm.onBattle();
+      held.fail(new Error('The provider answered 503'));
+      await settle();
+      lines.push(`battle=${JSON.stringify(vm.battle)}`);
+      const log = writeTestLog('arena-start-fails', lines);
+      expect(vm.battle.phase, log).toBe('ended');
+      expect(vm.battle.endA, log).toEqual({ end: 'failed', reason: 'The provider answered 503' });
+      expect(vm.battle.endB, log).toEqual({ end: 'failed', reason: 'The provider answered 503' });
+      // No vote: the vote does nothing, nothing is revealed.
+      vm.onVote('model_a');
+      await settle();
+      expect(vm.battle.phase, log).toBe('ended');
+      expect(held.votes, log).toBe(0);
+      expect(vm.battle.revealedModelA, log).toBeUndefined();
+      // Retry asks again with the same prompt.
+      vm.onRetry();
+      expect(vm.battle.phase, log).toBe('streaming');
+      expect(vm.battle.prompt, log).toBe('Which is faster?');
+      expect(held.starts, log).toBe(2);
+      // New battle returns to idle.
+      vm.onNewBattle();
+      expect(vm.battle.phase, log).toBe('idle');
+      dispose();
+    });
+  });
+
+  it('services that resolve both answers reach voting (control)', async () => {
+    await createRoot(async dispose => {
+      const { held, services } = heldServices();
+      const vm = createArenaPageVM(services, { prompt: 'Which is faster?' });
+      vm.onBattle();
+      held.answer({ responseA: 'A', responseB: 'B' });
+      await settle();
+      const log = writeTestLog('arena-start-control', [`battle=${JSON.stringify(vm.battle)}`]);
+      expect(vm.battle.phase, log).toBe('voting');
+      expect(vm.battle.endA, log).toBeUndefined();
+      dispose();
+    });
+  });
+
+  it('a side that fails ends the battle with its reason; the other keeps its answer', async () => {
+    await createRoot(async dispose => {
+      const { held, services } = heldServices();
+      const vm = createArenaPageVM(services, { prompt: 'Which is faster?' });
+      vm.onBattle();
+      held.answer({
+        responseA: 'TCP is reliable.',
+        responseB: '',
+        failureB: { end: 'failed', reason: 'The session ended before the answer' },
+      });
+      await settle();
+      const log = writeTestLog('arena-side-fails', [`battle=${JSON.stringify(vm.battle)}`]);
+      expect(vm.battle.phase, log).toBe('ended');
+      expect(vm.battle.responseA, log).toBe('TCP is reliable.');
+      expect(vm.battle.endA, log).toBeUndefined();
+      expect(vm.battle.endB, log).toEqual({
+        end: 'failed',
+        reason: 'The session ended before the answer',
+      });
+      dispose();
+    });
+  });
+
+  it('a start that answers after the time-out ends the battle timed out and drops the late answers', async () => {
+    vi.useFakeTimers();
+    try {
+      await createRoot(async dispose => {
+        const { held, services } = heldServices();
+        const vm = createArenaPageVM(services, { prompt: 'Which is faster?', timeoutMs: 1000 });
+        vm.onBattle();
+        await vi.advanceTimersByTimeAsync(1000);
+        const lines = [`after the time-out: ${JSON.stringify(vm.battle)}`];
+        held.answer({ responseA: 'late', responseB: 'late' });
+        await vi.advanceTimersByTimeAsync(0);
+        lines.push(`after a late answer: ${JSON.stringify(vm.battle)}`);
+        const log = writeTestLog('arena-timed-out', lines);
+        expect(vm.battle.phase, log).toBe('ended');
+        expect(vm.battle.endA?.end, log).toBe('timed-out');
+        expect(vm.battle.endB?.end, log).toBe('timed-out');
+        expect(vm.battle.responseA, log).toBe('');
+        // Retry is offered for a time-out.
+        vm.onRetry();
+        expect(vm.battle.phase, log).toBe('streaming');
+        dispose();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a cancelled battle ends without a vote and offers no Retry', async () => {
+    await createRoot(async dispose => {
+      const { held, services } = heldServices();
+      const vm = createArenaPageVM(services, { prompt: 'Which is faster?' });
+      vm.onBattle();
+      vm.onCancel();
+      held.answer({ responseA: 'late', responseB: 'late' });
+      await settle();
+      const log = writeTestLog('arena-cancelled', [`battle=${JSON.stringify(vm.battle)}`]);
+      expect(vm.battle.phase, log).toBe('ended');
+      expect(vm.battle.endA?.end, log).toBe('cancelled');
+      expect(vm.battle.responseA, log).toBe('');
+      vm.onRetry();
+      expect(vm.battle.phase, log).toBe('ended');
+      expect(held.starts, log).toBe(1);
       dispose();
     });
   });

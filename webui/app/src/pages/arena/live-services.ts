@@ -4,10 +4,10 @@
  *
  * The arena page's live services. The REST server serves no arena routes yet
  * (`apiClient.startArenaBattle` / `voteArenaBattle` have no handler in
- * crates/ah-rest-server), so these keep the page's behaviour as it was: a
- * started battle waits (no answers arrive) and a vote reveals placeholder
- * names with a ±16 rating change. Wiring them to the client is this module's
- * change alone once the routes exist.
+ * crates/ah-rest-server), so a started battle gets no answers (the page ends
+ * it timed out, `BATTLE_TIMEOUT_MS`) and a vote reveals placeholder names with
+ * a ±16 rating change. Wiring them to the client is this module's change
+ * alone once the routes exist.
  */
 
 import type { ArenaServices } from './services';

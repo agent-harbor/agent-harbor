@@ -25,7 +25,13 @@ import {
   getThinkingLevelLabel,
 } from '@agent-harbor/webui-shared/viewmodel/arena-vm';
 
-export type BattlePhase = 'idle' | 'streaming' | 'voting' | 'revealed';
+import type { ArenaSideEnd } from './services';
+
+/**
+ * `ended`: a side did not complete (failed, timed out) or the battle was
+ * cancelled; there is no vote (ArenaMode.md § When an answer does not complete).
+ */
+export type BattlePhase = 'idle' | 'streaming' | 'voting' | 'revealed' | 'ended';
 
 export interface BattleState {
   phase: BattlePhase;
@@ -37,6 +43,10 @@ export interface BattleState {
   revealedModelB?: string;
   eloChangeA?: number;
   eloChangeB?: number;
+  /** How side A ended when it did not complete (`ended` only). */
+  endA?: ArenaSideEnd;
+  /** How side B ended when it did not complete (`ended` only). */
+  endB?: ArenaSideEnd;
 }
 
 export interface ArenaPageViewProps {
@@ -51,6 +61,10 @@ export interface ArenaPageViewProps {
   onPromptInput: (prompt: string) => void;
   onBattle: () => void;
   onVote: (result: ArenaBattleResult) => void;
+  /** Ends a running battle with no vote. */
+  onCancel: () => void;
+  /** Asks again with the same prompt, after a failure or a time-out. */
+  onRetry: () => void;
   onNewBattle: () => void;
 }
 
@@ -90,6 +104,8 @@ function AnswerPane(props: {
   eloChange?: number | undefined;
   revealed: boolean;
   winner: boolean;
+  /** The side did not complete: its reason in place of its answer (ARENA-7). */
+  end?: ArenaSideEnd | undefined;
 }): JSX.Element {
   return (
     <section
@@ -108,14 +124,25 @@ function AnswerPane(props: {
             <EloDelta value={props.eloChange ?? 0} />
           </Show>
         </Show>
-        <Show when={!props.response}>
+        <Show when={!props.response && !props.end}>
           <span class="ml-auto text-xs text-secondary" role="status">
             Writing…
           </span>
         </Show>
       </div>
+      <Show when={props.end}>
+        {end => (
+          <p
+            class="text-sm text-status-error-text"
+            data-testid="arena-side-end"
+            data-end={end().end}
+          >
+            {end().reason}
+          </p>
+        )}
+      </Show>
       <Show
-        when={props.response}
+        when={!props.end && props.response}
         fallback={
           <div class="space-y-2" aria-hidden="true">
             <div class="h-4 w-3/4 animate-pulse rounded bg-surface-skeleton" />
@@ -133,6 +160,9 @@ function AnswerPane(props: {
 export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
   const canSubmit = () => props.prompt.trim().length > 0 && props.battle.phase === 'idle';
   const revealed = () => props.battle.phase === 'revealed';
+  const ended = () => props.battle.phase === 'ended';
+  const cancelled = () =>
+    props.battle.endA?.end === 'cancelled' || props.battle.endB?.end === 'cancelled';
   return (
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
@@ -213,7 +243,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
               title={
                 props.battle.phase === 'idle'
                   ? undefined
-                  : revealed()
+                  : revealed() || ended()
                     ? 'Start a new battle below'
                     : 'Vote on this battle first'
               }
@@ -240,6 +270,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 eloChange={props.battle.eloChangeA}
                 revealed={revealed()}
                 winner={revealed() && props.battle.result === 'model_a'}
+                end={props.battle.endA}
               />
               <AnswerPane
                 label="Model B"
@@ -248,6 +279,7 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                 eloChange={props.battle.eloChangeB}
                 revealed={revealed()}
                 winner={revealed() && props.battle.result === 'model_b'}
+                end={props.battle.endB}
               />
             </div>
 
@@ -258,12 +290,47 @@ export function ArenaPageView(props: ArenaPageViewProps): JSX.Element {
                     <button
                       onClick={() => props.onVote(option.result)}
                       disabled={props.battle.phase === 'streaming'}
+                      title={
+                        props.battle.phase === 'streaming' ? 'Waiting for both answers' : undefined
+                      }
                       class="btn btn-secondary px-4"
                     >
                       {option.label}
                     </button>
                   )}
                 </For>
+                {/* While the answers run, the battle can be ended with no vote. */}
+                <Show when={props.battle.phase === 'streaming'}>
+                  <button
+                    onClick={() => props.onCancel()}
+                    class="btn btn-ghost px-4"
+                    data-testid="arena-cancel"
+                  >
+                    Cancel battle
+                  </button>
+                </Show>
+              </div>
+            </Show>
+
+            {/* A side did not complete: no vote; a new battle and, unless the
+                battle was cancelled, the same prompt again (ARENA-7). */}
+            <Show when={ended()}>
+              <div class="mt-4 flex items-center justify-center gap-3" data-testid="arena-ended">
+                <span class="text-sm text-secondary">
+                  {cancelled() ? 'Battle cancelled. No vote.' : 'This battle ended. No vote.'}
+                </span>
+                <Show when={!cancelled()}>
+                  <button
+                    onClick={() => props.onRetry()}
+                    class="btn btn-secondary px-4"
+                    data-testid="arena-retry"
+                  >
+                    Retry
+                  </button>
+                </Show>
+                <button onClick={() => props.onNewBattle()} class="btn btn-primary px-4">
+                  New battle
+                </button>
               </div>
             </Show>
 

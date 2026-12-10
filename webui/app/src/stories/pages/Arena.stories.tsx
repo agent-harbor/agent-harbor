@@ -114,6 +114,41 @@ export const DeepThinkingMode: Story = {
     }),
 };
 
+/** A side failed: its reason in its pane, New battle and Retry in place of the vote row (ARENA-7). */
+export const SideFailed: Story = {
+  render: () =>
+    page({
+      category: 'chat',
+      thinkingLevel: 'think',
+      mode: 'balanced',
+      battle: {
+        phase: 'ended',
+        prompt: TCP_UDP_PROMPT,
+        responseA: TCP_UDP_ANSWER_A,
+        responseB: '',
+        endB: { end: 'failed', reason: 'The provider answered 503 Service Unavailable.' },
+      },
+    }),
+};
+
+/** A battle cancelled while both answers ran: New battle only. */
+export const Cancelled: Story = {
+  render: () =>
+    page({
+      category: 'chat',
+      thinkingLevel: 'think',
+      mode: 'balanced',
+      battle: {
+        phase: 'ended',
+        prompt: TCP_UDP_PROMPT,
+        responseA: '',
+        responseB: '',
+        endA: { end: 'cancelled', reason: 'Cancelled before it answered.' },
+        endB: { end: 'cancelled', reason: 'Cancelled before it answered.' },
+      },
+    }),
+};
+
 /** A battle streaming: one answer done, the other still being written. */
 export const StreamingPartial: Story = {
   render: () =>
