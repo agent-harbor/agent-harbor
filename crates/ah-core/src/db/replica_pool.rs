@@ -459,28 +459,92 @@ mod tests {
         assert!(!config.failover_to_primary);
     }
 
+    /// Table-driven check of `sanitize_url`: each row is an input, the exact
+    /// expected output, and the secret fragments that must not survive.
+    /// Rows cover URI userinfo (including passwords containing `:` or `@`),
+    /// `password=` query parameters, libpq keyword/value DSNs (plain and
+    /// single-quoted values) and inputs that do not parse, which must be
+    /// masked whole.
     #[test]
     #[serial_test::parallel(env)]
     fn test_sanitize_url() {
-        // Test password removal
-        let sanitized = ReplicaAwarePool::sanitize_url("postgres://user:password@host/db");
-        assert!(
-            sanitized.contains("***"),
-            "Password should be replaced with ***"
-        );
-        assert!(
-            !sanitized.contains("password"),
-            "Password should not be visible"
-        );
+        let cases: &[(&str, &str, &[&str])] = &[
+            // Controls: nothing secret to mask, output unchanged.
+            ("postgres://host/db", "postgres://host/db", &[]),
+            ("postgres://user@host/db", "postgres://user@host/db", &[]),
+            (
+                "postgres://user@host:5432/db?sslmode=require",
+                "postgres://user@host:5432/db?sslmode=require",
+                &[],
+            ),
+            // Password in userinfo.
+            (
+                "postgres://user:password@host/db",
+                "postgres://user:***@host/db",
+                &["password"],
+            ),
+            // Password containing `@`: the last `@` ends the userinfo.
+            (
+                "postgres://user:p@ss@host/db",
+                "postgres://user:***@host/db",
+                &["p@ss", "ss@"],
+            ),
+            // Password containing `:`: the first `:` ends the user name.
+            (
+                "postgres://user:pa:ss@host/db",
+                "postgres://user:***@host/db",
+                &["pa:", ":ss", "pa%3A"],
+            ),
+            // Percent-encoded password.
+            (
+                "postgres://user:s%40cret@host/db",
+                "postgres://user:***@host/db",
+                &["s%40cret", "cret"],
+            ),
+            // Password in the query string.
+            (
+                "postgres://host/db?user=u&password=secret",
+                "postgres://host/db?user=u&password=***",
+                &["secret"],
+            ),
+            (
+                "postgresql://u@host:5432/db?sslmode=require&password=secret&application_name=x",
+                "postgresql://u@host:5432/db?sslmode=require&password=***&application_name=x",
+                &["secret"],
+            ),
+            // Both places at once.
+            (
+                "postgres://user:one@host/db?password=two",
+                "postgres://user:***@host/db?password=***",
+                &["one", "two"],
+            ),
+            // libpq keyword/value DSNs.
+            (
+                "host=h user=u password=secret dbname=d",
+                "host=h user=u password=*** dbname=d",
+                &["secret"],
+            ),
+            (
+                "host=h password = 'se cr\\'et' dbname=d",
+                "host=h password = *** dbname=d",
+                &["se cr", "et'"],
+            ),
+            ("password=secret", "password=***", &["secret"]),
+            // Inputs that do not parse are masked whole.
+            ("postgres://user:secret@host:notaport/db", "***", &["secret"]),
+            ("host=h password='secret", "***", &["secret"]),
+            ("host=h secret", "***", &["secret"]),
+        ];
 
-        // Test URL without password
-        assert_eq!(
-            ReplicaAwarePool::sanitize_url("postgres://host/db"),
-            "postgres://host/db"
-        );
-
-        // Test URL with user but no password - no change expected
-        let url_no_pass = "postgres://user@host/db";
-        assert_eq!(ReplicaAwarePool::sanitize_url(url_no_pass), url_no_pass);
+        for (input, expected, secrets) in cases {
+            let sanitized = ReplicaAwarePool::sanitize_url(input);
+            assert_eq!(&sanitized, expected, "sanitize_url({input:?})");
+            for secret in *secrets {
+                assert!(
+                    !sanitized.contains(secret),
+                    "sanitize_url({input:?}) = {sanitized:?} leaks {secret:?}"
+                );
+            }
+        }
     }
 }
