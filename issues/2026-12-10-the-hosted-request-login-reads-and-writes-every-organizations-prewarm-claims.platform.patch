@@ -1,0 +1,62 @@
+From 3790a21c91af06f131cf1543094f491c3bbb99e1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 15:11:37 +0000
+Subject: [PATCH] test(ah-migrate-hosted): cover prewarm_claims among the
+ unserved tenant tables
+
+agent-harbor's ah-migrate converges prewarm_claims (migration
+20261210100200_singleton_and_inventory_leases, FHA-M8) as a class U
+relation: the forced tenant floor on org_id, no serving authority, and
+maintenance's gated SELECT. List it in UNSERVED_TENANT_TABLES, so that
+migrator_forces_tenant_isolation_on_unserved_tenant_tables probes it
+through the real request login with the platform's org-context MAC.
+
+This needs an agent-harbor whose ah-migrate lists prewarm_claims in its
+UNSERVED_TENANT_TABLES. Without that change the test fails: the request
+login, signed for one organization, reads, updates, deletes and locks
+both organizations' claims, and unsigned it reads both.
+
+Security: prewarm_claims tenant isolation
+---
+ crates/ah-migrate-hosted/tests/migration_pg.rs | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/crates/ah-migrate-hosted/tests/migration_pg.rs b/crates/ah-migrate-hosted/tests/migration_pg.rs
+index 88c5004..f053ef7 100644
+--- a/crates/ah-migrate-hosted/tests/migration_pg.rs
++++ b/crates/ah-migrate-hosted/tests/migration_pg.rs
+@@ -10141,10 +10141,11 @@ impl UnservedTenantTable {
+ 
+ /// The tenant tables no hosted path touches (`UNSERVED_TENANT_TABLES` in
+ /// `crates/ah-migrate/src/lib.rs`): the base-local `agents` and `runtimes`
+-/// (UUID `org_id`, serial `id`), the durable-HA control plane and the
+-/// workspace event feed's checkpoints (TEXT `org_id`, no sequence). The
+-/// commit sweep's repository baselines and branch tips are the background
+-/// login's (`migrator_grants_the_workspace_feed_sweep_its_tables`).
++/// (UUID `org_id`, serial `id`), the durable-HA control plane, the
++/// workspace event feed's checkpoints and the hub pre-warmer's warm-key
++/// claims (TEXT `org_id`, no sequence). The commit sweep's repository
++/// baselines and branch tips are the background login's
++/// (`migrator_grants_the_workspace_feed_sweep_its_tables`).
+ const UNSERVED_TENANT_TABLES: &[UnservedTenantTable] = &[
+     UnservedTenantTable {
+         name: "agents",
+@@ -10207,6 +10208,13 @@ const UNSERVED_TENANT_TABLES: &[UnservedTenantTable] = &[
+                    acked_seq, updated_at) \
+                  VALUES ('ws-' || $1, 'subscriber-' || $1, $1, 0, '0')",
+     },
++    UnservedTenantTable {
++        name: "prewarm_claims",
++        label: "warm_key",
++        label_prefix: "warm-",
++        insert: "INSERT INTO prewarm_claims (warm_key, org_id, claimed_at) \
++                 VALUES ('warm-' || $1, $1, '0')",
++    },
+ ];
+ 
+ /// The [`UNSERVED_TENANT_TABLES`] whose `id` comes from an owned sequence.
+
+base-commit: 863cec96bb20846a939436a0b5968305581435d1
+-- 
+2.43.0
+

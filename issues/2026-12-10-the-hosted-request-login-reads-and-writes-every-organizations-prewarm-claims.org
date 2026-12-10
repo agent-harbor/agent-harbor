@@ -94,19 +94,39 @@
     organization A to A's own claims (it still reads, inserts, updates and
     deletes them: the control) and refuses B's; unsigned, it sees and inserts
     nothing. Maintenance reads only inside its gated context. Red at
-    e7c6710207, green with the fix.
+    e7c6710207, green with the fix (072fa4f439).
+  - Falsifying mutation, run once at 072fa4f439: the convergence dropped
+    =ah_tenant_isolation= on =prewarm_claims= after creating it. The test
+    turned red: the posture listed only =ah_maintenance_read=, and the
+    control broke (signed for A, the floor phase read =[]=, its own insert
+    was refused by row-level security, and its own update and delete
+    touched 0 rows). Reverted, it was green again.
 
   Still open:
 
   - The boot check. =REAL_HOSTED_UNSERVED_TENANT_TABLES= in
     =crates/ah-rest-server/src/dependencies.rs= does not name
     =prewarm_claims=, so a hosted server boots with a drifted
-    =prewarm_claims= posture. The task that fixed the convergence was not
-    allowed to build =ah-rest-server=.
+    =prewarm_claims= posture. The change is
+    [[file:2026-12-10-the-hosted-request-login-reads-and-writes-every-organizations-prewarm-claims.boot-check.patch][=…prewarm-claims.boot-check.patch=]]
+    (=git am=, base 072fa4f439). It adds =prewarm_claims= to the list, a
+    hosted boot test =hosted_prewarm_claims_is_unserved= modelled on
+    =hosted_github_channel_tables_are_unserved=, and drops the boot-check
+    exception from the spec and the ah-migrate docs. *It was not built or
+    run*: the task that fixed the convergence was not allowed to build
+    =ah-rest-server=. Run it with =just test-hosted-serving-split-pg= (or
+    =hosted_rls_boot= under =scripts/with-ephemeral-postgres.sh=) before
+    landing it.
   - The real cross-tenant negative test. =UNSERVED_TENANT_TABLES= of
     =platform/crates/ah-migrate-hosted/tests/migration_pg.rs= does not list
-    =prewarm_claims=; with it added and the fix, that file's 34 tests passed
-    (platform 863cec96bb).
+    =prewarm_claims=. The change is
+    [[file:2026-12-10-the-hosted-request-login-reads-and-writes-every-organizations-prewarm-claims.platform.patch][=…prewarm-claims.platform.patch=]]
+    (for the =platform= repository, base 863cec96bb). With it, against the
+    fix at 072fa4f439, that file's 34 tests passed (=--test-threads=1=, 98 s,
+    PostgreSQL 16.15);
+    without the fix, =migrator_forces_tenant_isolation_on_unserved_tenant_tables=
+    fails as described under Confirmation. Once it lands, bump the
+    =platform= pointer and drop the spec's Enforcement gap that names it.
   - The two other relations of the same migration, =singleton_leases= and
     =inventory_leases=, have no tenant column, so the guardrail does not see
     them. Only the hub's daemon uses them, yet the platform's schema-wide
