@@ -9,7 +9,13 @@
  * No framework dependencies — all functions are pure and synchronous.
  */
 
-import type { ArenaBattleResult, ArenaCategory } from '@agent-harbor/rest-client';
+import type {
+  ArenaBattleResult,
+  ArenaCategory,
+  LeaderboardQuestionComplexity,
+  LeaderboardResearchType,
+  LeaderboardTaskType,
+} from '@agent-harbor/rest-client';
 
 // =============================================================================
 // Constants
@@ -41,12 +47,75 @@ export const CODING_LANGUAGES = [
 
 /**
  * Task types for the coding leaderboard filter (ArenaMode.md § Coding
- * Sub-Categories): `all`, then the kinds of coding task a battle is filed under.
+ * Sub-Categories; WebUI-PRD.md "Coding Leaderboard"): `all`, then the kinds
+ * of coding task a battle is filed under.
  */
-export const CODING_TASK_TYPES = ['all', 'bug-fix', 'feature', 'refactor', 'test-writing'] as const;
+export const CODING_TASK_TYPES = [
+  'all',
+  'bug-fix',
+  'feature',
+  'refactor',
+  'test-writing',
+] as const satisfies readonly LeaderboardTaskType[];
 
 /** A coding leaderboard task type, `all` for every one. */
 export type CodingTaskType = (typeof CODING_TASK_TYPES)[number];
+
+/**
+ * Question complexities for the chat leaderboard filter (WebUI-PRD.md
+ * "Chat Leaderboard"): `all`, then how demanding a battle's question is.
+ */
+export const CHAT_QUESTION_COMPLEXITIES = [
+  'all',
+  'simple-qa',
+  'analysis',
+  'creative',
+] as const satisfies readonly LeaderboardQuestionComplexity[];
+
+/** A chat leaderboard question complexity, `all` for every one. */
+export type ChatQuestionComplexity = (typeof CHAT_QUESTION_COMPLEXITIES)[number];
+
+/** A question complexity's label in the filter. */
+export function getQuestionComplexityLabel(complexity: ChatQuestionComplexity): string {
+  switch (complexity) {
+    case 'all':
+      return 'All complexities';
+    case 'simple-qa':
+      return 'Simple Q&A';
+    case 'analysis':
+      return 'Analysis';
+    case 'creative':
+      return 'Creative';
+  }
+}
+
+/**
+ * Research types for the research leaderboard filter (WebUI-PRD.md
+ * "Research Leaderboard"): `all`, then the kind of research a battle asks for.
+ */
+export const RESEARCH_TYPES = [
+  'all',
+  'literature-review',
+  'technical-analysis',
+  'competitive-analysis',
+] as const satisfies readonly LeaderboardResearchType[];
+
+/** A research leaderboard research type, `all` for every one. */
+export type ResearchType = (typeof RESEARCH_TYPES)[number];
+
+/** A research type's label in the filter. */
+export function getResearchTypeLabel(type: ResearchType): string {
+  switch (type) {
+    case 'all':
+      return 'All research types';
+    case 'literature-review':
+      return 'Literature review';
+    case 'technical-analysis':
+      return 'Technical analysis';
+    case 'competitive-analysis':
+      return 'Competitive analysis';
+  }
+}
 
 /** A task type's label in the filter. */
 export function getTaskTypeLabel(taskType: CodingTaskType): string {

@@ -4,8 +4,9 @@
  *
  * The Leaderboard page View: ranked model performance per arena category
  * (Coding, Chat, Research, Deep Thinking) with ELO, battles, win rate and
- * trend, filtered by language, task type and time range and sorted by any
- * column (ARENA-20 to ARENA-22). It tells a read that runs (skeleton rows), a
+ * trend, filtered by the category's own filters (coding's language and task
+ * type, chat's question complexity, research's research type) and the time
+ * range, and sorted by any column (ARENA-20 to ARENA-22). It tells a read that runs (skeleton rows), a
  * read that failed (an error banner with Retry, an earlier read's rows kept
  * and marked stale) and a read that returned nothing (the empty state) apart
  * (ARENA-28, ARENA-29). A pure View: the route owns the state; the story
@@ -16,15 +17,21 @@ import { For, Match, Show, Switch, type JSX } from 'solid-js';
 import type { ArenaCategory } from '@agent-harbor/rest-client';
 import { getCategoryLabel } from '@agent-harbor/webui-shared/viewmodel/arena-vm';
 import {
+  CHAT_QUESTION_COMPLEXITIES,
   CODING_LANGUAGES,
   CODING_TASK_TYPES,
   formatElo,
   formatTrend,
   formatWinRate,
+  getQuestionComplexityLabel,
+  getResearchTypeLabel,
   getTaskTypeLabel,
   getTrendColor,
   LEADERBOARD_CATEGORIES,
+  RESEARCH_TYPES,
+  type ChatQuestionComplexity,
   type CodingTaskType,
+  type ResearchType,
 } from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
 
 import type { LeaderboardRow, LeaderboardSort, LeaderboardSortColumn } from './leaderboard-rows';
@@ -38,6 +45,8 @@ export interface LeaderboardPageViewProps {
   category: ArenaCategory;
   language: string;
   taskType: CodingTaskType;
+  questionComplexity: ChatQuestionComplexity;
+  researchType: ResearchType;
   timeRange: LeaderboardTimeRange;
   status: LeaderboardStatus;
   /** The rows shown are an earlier read's; the latest read failed. */
@@ -52,6 +61,8 @@ export interface LeaderboardPageViewProps {
   onCategoryChange: (category: ArenaCategory) => void;
   onLanguageChange: (language: string) => void;
   onTaskTypeChange: (taskType: CodingTaskType) => void;
+  onQuestionComplexityChange: (complexity: ChatQuestionComplexity) => void;
+  onResearchTypeChange: (researchType: ResearchType) => void;
   onTimeRangeChange: (range: LeaderboardTimeRange) => void;
   onSort: (column: LeaderboardSortColumn) => void;
   onRetry: () => void;
@@ -87,6 +98,33 @@ function languageLabel(lang: string): string {
   if (lang === 'all') return 'All languages';
   if (lang === 'c-cpp') return 'C/C++';
   return lang.charAt(0).toUpperCase() + lang.slice(1);
+}
+
+/**
+ * One labelled filter select. Every filter is the same control with its own
+ * option list, so each category's filters read and behave alike (ARENA-21).
+ */
+function FilterSelect<T extends string>(props: {
+  label: string;
+  value: T;
+  options: readonly T[];
+  optionLabel: (option: T) => string;
+  onChange: (value: T) => void;
+}): JSX.Element {
+  return (
+    <label class="flex items-center gap-2 text-xs font-medium text-secondary">
+      {props.label}
+      <select
+        value={props.value}
+        // The options are exactly `props.options`, so the value is one of them.
+        onChange={e => props.onChange(e.currentTarget.value as T)}
+      >
+        <For each={props.options}>
+          {option => <option value={option}>{props.optionLabel(option)}</option>}
+        </For>
+      </select>
+    </label>
+  );
 }
 
 /** The rank as a digit; the podium (1-3) in a tinted 20 px circle (a fill, no ring), no emoji (ARENA-23). */
@@ -215,28 +253,38 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
           them (one boundary per separation, Design-System.md "Borders"). */}
       <div class="flex items-center gap-4 px-gutter-page pt-3">
         <Show when={props.category === 'coding'}>
-          <label class="flex items-center gap-2 text-xs font-medium text-secondary">
-            Language
-            <select
-              value={props.language}
-              onChange={e => props.onLanguageChange(e.currentTarget.value)}
-            >
-              <For each={[...CODING_LANGUAGES]}>
-                {lang => <option value={lang}>{languageLabel(lang)}</option>}
-              </For>
-            </select>
-          </label>
-          <label class="flex items-center gap-2 text-xs font-medium text-secondary">
-            Task type
-            <select
-              value={props.taskType}
-              onChange={e => props.onTaskTypeChange(e.currentTarget.value as CodingTaskType)}
-            >
-              <For each={[...CODING_TASK_TYPES]}>
-                {type => <option value={type}>{getTaskTypeLabel(type)}</option>}
-              </For>
-            </select>
-          </label>
+          <FilterSelect<string>
+            label="Language"
+            value={props.language}
+            options={CODING_LANGUAGES}
+            optionLabel={languageLabel}
+            onChange={language => props.onLanguageChange(language)}
+          />
+          <FilterSelect
+            label="Task type"
+            value={props.taskType}
+            options={CODING_TASK_TYPES}
+            optionLabel={getTaskTypeLabel}
+            onChange={taskType => props.onTaskTypeChange(taskType)}
+          />
+        </Show>
+        <Show when={props.category === 'chat'}>
+          <FilterSelect
+            label="Question complexity"
+            value={props.questionComplexity}
+            options={CHAT_QUESTION_COMPLEXITIES}
+            optionLabel={getQuestionComplexityLabel}
+            onChange={complexity => props.onQuestionComplexityChange(complexity)}
+          />
+        </Show>
+        <Show when={props.category === 'research'}>
+          <FilterSelect
+            label="Research type"
+            value={props.researchType}
+            options={RESEARCH_TYPES}
+            optionLabel={getResearchTypeLabel}
+            onChange={researchType => props.onResearchTypeChange(researchType)}
+          />
         </Show>
         <label class="flex items-center gap-2 text-xs font-medium text-secondary">
           Period

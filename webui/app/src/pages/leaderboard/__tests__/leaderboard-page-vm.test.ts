@@ -315,6 +315,8 @@ describe('createLeaderboardPageVM task-type filter (ARENA-21)', () => {
         category: 'coding',
         language: 'rust',
         taskType: 'bug-fix',
+        questionComplexity: 'all',
+        researchType: 'all',
         timeRange: 'all',
       });
       vm.onCategoryChange('research');
@@ -326,8 +328,73 @@ describe('createLeaderboardPageVM task-type filter (ARENA-21)', () => {
         category: 'research',
         language: 'all',
         taskType: 'all',
+        questionComplexity: 'all',
+        researchType: 'all',
         timeRange: 'all',
       });
+      dispose();
+    });
+  });
+});
+
+describe('createLeaderboardPageVM chat and research filters (ARENA-21)', () => {
+  it('reads the chosen question complexity and research type; a new category resets both', async () => {
+    await createRoot(async dispose => {
+      const { services, reads } = scripted([CODING, CODING, CODING, CODING, CODING]);
+      const vm = createLeaderboardPageVM(services, { category: 'chat' });
+      await settle();
+      expect(vm.questionComplexity).toBe('all');
+      vm.onQuestionComplexityChange('analysis');
+      await settle();
+      expect(reads[1]).toMatchObject({ category: 'chat', questionComplexity: 'analysis' });
+
+      vm.onCategoryChange('research');
+      await settle();
+      expect(vm.questionComplexity).toBe('all');
+      expect(vm.researchType).toBe('all');
+      expect(reads).toHaveLength(3);
+      expect(reads[2]).toMatchObject({ category: 'research', questionComplexity: 'all' });
+
+      vm.onResearchTypeChange('competitive-analysis');
+      await settle();
+      expect(reads[3]).toEqual({
+        category: 'research',
+        language: 'all',
+        taskType: 'all',
+        questionComplexity: 'all',
+        researchType: 'competitive-analysis',
+        timeRange: 'all',
+      });
+
+      vm.onCategoryChange('chat');
+      await settle();
+      expect(vm.researchType).toBe('all');
+      expect(reads).toHaveLength(5);
+      expect(reads[4]).toMatchObject({ category: 'chat', researchType: 'all' });
+      dispose();
+    });
+  });
+
+  it("keeps each research type's rows apart: a new type's first read shows skeleton rows", async () => {
+    await createRoot(async dispose => {
+      let release: (data: LeaderboardData) => void = () => {};
+      const services: LeaderboardServices = {
+        readLeaderboard: filters =>
+          filters.researchType === 'all'
+            ? Promise.resolve(CODING)
+            : new Promise<LeaderboardData>(resolve => {
+                release = resolve;
+              }),
+      };
+      const vm = createLeaderboardPageVM(services, { category: 'research' });
+      await settle();
+      expect(vm.status).toBe('ready');
+      vm.onResearchTypeChange('literature-review');
+      expect(vm.status).toBe('loading');
+      expect(vm.rows).toEqual([]);
+      release({ ...CODING, ratings: [] });
+      await settle();
+      expect(vm.status).toBe('empty');
       dispose();
     });
   });

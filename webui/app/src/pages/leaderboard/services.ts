@@ -4,12 +4,17 @@
  *
  * What the leaderboard page's ViewModel may reach
  * (specs/WebUI-Testing-Architecture.md, WTA-AREQ3 and WTA-AREQ10): the
- * ratings of one category, language, task type and time range. The route supplies the
- * live services, a story the stand-in (`stand-ins/arena.ts`).
+ * ratings of one category under the filters it offers (ARENA-21) and a time
+ * range. The route supplies the live services, a story the stand-in
+ * (`stand-ins/arena.ts`).
  */
 
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
-import type { CodingTaskType } from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
+import type {
+  ChatQuestionComplexity,
+  CodingTaskType,
+  ResearchType,
+} from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
 
 import type { LeaderboardTimeRange } from './LeaderboardPageView';
 
@@ -19,6 +24,10 @@ export interface LeaderboardFilters {
   language: string;
   /** The coding task type, `all` for every one (coding only). */
   taskType: CodingTaskType;
+  /** The chat question complexity, `all` for every one (chat only). */
+  questionComplexity: ChatQuestionComplexity;
+  /** The research type, `all` for every one (research only). */
+  researchType: ResearchType;
   timeRange: LeaderboardTimeRange;
 }
 

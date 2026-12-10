@@ -2,10 +2,12 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The leaderboard page's ViewModel (WTA-AREQ3): the chosen category,
- * language, task type and time range, the ratings its services read for
- * them, and the table's sort. Choosing a category resets the language and the
- * task type, as both belong to the coding category's ratings.
+ * The leaderboard page's ViewModel (WTA-AREQ3): the chosen category, the
+ * filters that category offers (ARENA-21: coding's language and task type,
+ * chat's question complexity, research's research type) and the time range,
+ * the ratings its services read for them, and the table's sort. Choosing a
+ * category resets every category's own filters, as each belongs to its
+ * category's ratings.
  *
  * A read is in one of four states (arena-leaderboard.md ARENA-28, ARENA-29):
  * `loading` while the first read of a filter runs, `error` when a read fails
@@ -15,7 +17,11 @@
  */
 
 import type { ArenaCategory } from '@agent-harbor/rest-client';
-import type { CodingTaskType } from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
+import type {
+  ChatQuestionComplexity,
+  CodingTaskType,
+  ResearchType,
+} from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
 import { batch, createComputed, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 
 import type {
@@ -36,6 +42,8 @@ export interface LeaderboardPageOptions {
   category?: ArenaCategory;
   language?: string;
   taskType?: CodingTaskType;
+  questionComplexity?: ChatQuestionComplexity;
+  researchType?: ResearchType;
   timeRange?: LeaderboardTimeRange;
   sort?: LeaderboardSort;
 }
@@ -54,7 +62,14 @@ const LOADING: ReadView = { status: 'loading', data: undefined, stale: false, er
 
 /** One filter set's cache key. */
 function filtersKey(filters: LeaderboardFilters): string {
-  return JSON.stringify([filters.category, filters.language, filters.taskType, filters.timeRange]);
+  return JSON.stringify([
+    filters.category,
+    filters.language,
+    filters.taskType,
+    filters.questionComplexity,
+    filters.researchType,
+    filters.timeRange,
+  ]);
 }
 
 function errorMessage(error: unknown): string {
@@ -92,6 +107,10 @@ export function createLeaderboardPageVM(
   const [category, setCategory] = createSignal<ArenaCategory>(options.category ?? 'coding');
   const [language, setLanguage] = createSignal(options.language ?? 'all');
   const [taskType, setTaskType] = createSignal<CodingTaskType>(options.taskType ?? 'all');
+  const [questionComplexity, setQuestionComplexity] = createSignal<ChatQuestionComplexity>(
+    options.questionComplexity ?? 'all',
+  );
+  const [researchType, setResearchType] = createSignal<ResearchType>(options.researchType ?? 'all');
   const [timeRange, setTimeRange] = createSignal<LeaderboardTimeRange>(options.timeRange ?? 'all');
   const [sort, setSort] = createSignal<LeaderboardSort>(options.sort ?? DEFAULT_LEADERBOARD_SORT);
   const [view, setView] = createSignal<ReadView>(LOADING);
@@ -140,6 +159,8 @@ export function createLeaderboardPageVM(
     category: category(),
     language: language(),
     taskType: taskType(),
+    questionComplexity: questionComplexity(),
+    researchType: researchType(),
     timeRange: timeRange(),
   });
   // Read whenever a filter changes (and once now).
@@ -160,6 +181,12 @@ export function createLeaderboardPageVM(
     },
     get taskType() {
       return taskType();
+    },
+    get questionComplexity() {
+      return questionComplexity();
+    },
+    get researchType() {
+      return researchType();
     },
     get timeRange() {
       return timeRange();
@@ -191,9 +218,13 @@ export function createLeaderboardPageVM(
         setCategory(next);
         setLanguage('all');
         setTaskType('all');
+        setQuestionComplexity('all');
+        setResearchType('all');
       }),
     onLanguageChange: setLanguage,
     onTaskTypeChange: setTaskType,
+    onQuestionComplexityChange: setQuestionComplexity,
+    onResearchTypeChange: setResearchType,
     onTimeRangeChange: setTimeRange,
     onSort: column => setSort(current => nextSort(current, column)),
     onRetry: () => read(untrack(filters)),

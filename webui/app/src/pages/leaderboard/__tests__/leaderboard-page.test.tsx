@@ -57,6 +57,8 @@ describe('LeaderboardPageView states', () => {
       category: 'coding',
       language: 'all',
       taskType: 'all',
+      questionComplexity: 'all',
+      researchType: 'all',
       timeRange: 'all',
     });
     let fail = false;
@@ -130,6 +132,41 @@ describe('LeaderboardPageView sort and filters', () => {
     ]);
     fireEvent.click(screen.getByRole('tab', { name: 'Chat' }));
     await waitFor(() => expect(screen.queryByLabelText('Task type')).toBeNull());
+  });
+
+  it("offers each category its own filter: chat's question complexity, research's type", async () => {
+    renderPage(standIn(), { category: 'chat' });
+    const optionsOf = (label: string) =>
+      [...(screen.getByLabelText(label) as HTMLSelectElement).options].map(o => o.textContent);
+    expect(optionsOf('Question complexity')).toEqual([
+      'All complexities',
+      'Simple Q&A',
+      'Analysis',
+      'Creative',
+    ]);
+    expect(screen.queryByLabelText('Research type')).toBeNull();
+    expect(screen.queryByLabelText('Language')).toBeNull();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Research' }));
+    await waitFor(() => expect(screen.queryByLabelText('Research type')).not.toBeNull());
+    expect(optionsOf('Research type')).toEqual([
+      'All research types',
+      'Literature review',
+      'Technical analysis',
+      'Competitive analysis',
+    ]);
+    expect(screen.queryByLabelText('Question complexity')).toBeNull();
+    fireEvent.change(screen.getByLabelText('Research type'), {
+      target: { value: 'technical-analysis' },
+    });
+    expect((screen.getByLabelText('Research type') as HTMLSelectElement).value).toBe(
+      'technical-analysis',
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Coding' }));
+    await waitFor(() => expect(screen.queryByLabelText('Research type')).toBeNull());
+    expect(screen.queryByLabelText('Question complexity')).toBeNull();
+    expect(screen.getByLabelText('Task type')).not.toBeNull();
   });
 
   it("shows the Research category's ratings under its tab", async () => {
