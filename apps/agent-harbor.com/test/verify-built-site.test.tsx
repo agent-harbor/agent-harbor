@@ -2,8 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Tests of the built-site check (`yarn verify:site`, the milestone's
- * `public_website_build_verification`). The check reads the static export in
+ * Tests of the built-site check (`yarn verify:site`). The check reads the static export in
  * `out/` and reports every internal link that names no exported file and every
  * legacy term or unbacked claim in the exported pages. These tests build small
  * export trees in a temporary directory, so they exercise the real check on

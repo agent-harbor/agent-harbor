@@ -304,7 +304,8 @@ test('public pages never point at internal specs, plans or repositories', () => 
       /github\.com\/agent-harbor\/(agent-harbor|agent-harbor-pm|platform)\b/,
       log,
     );
-    assert.doesNotMatch(markup, /\bAREQ\d|\bSBP-M\d/, log);
+    // Requirement and plan identifiers (`XYZ-AREQ1`, `XYZ-M3`) are internal.
+    assert.doesNotMatch(markup, /\b[A-Z]{2,6}-(?:AREQ|M)\d+\b/, log);
   }
 });
 

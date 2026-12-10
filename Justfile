@@ -4406,6 +4406,16 @@ website-dev:
 website-lint:
     yarn workspace @agent-harbor/agent-harbor.com run lint
 
+# Verify the public website as published: build the static export, check it
+# for broken internal links and anchors and for legacy terminology or unbacked
+# claims (apps/agent-harbor.com/scripts/verify-built-site.ts), then check every
+# exported page's internal links with lychee, offline (a path without an
+# extension is the exported `<path>.html`, as the static host serves it).
+public_website_build_verification:
+    yarn workspace @agent-harbor/agent-harbor.com run build
+    yarn workspace @agent-harbor/agent-harbor.com run verify:site
+    cd apps/agent-harbor.com && lychee --offline --no-progress --root-dir "$PWD/out" --remap '(.*/out/[^.]*[^/])$ $1.html' 'out/**/*.html'
+
 # WebUI Development Targets
 # ========================
 
