@@ -1,0 +1,52 @@
+#+TITLE: The third-party-agents media draft names two media staging paths, and the ACP server milestone a third
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/README.md= (§ 2 "ACP Background" list, § 3 "Staging & lifecycle design"); =milestones/ACP.server.status.md= (media staging deliverable)
+  :END:
+
+* Observed
+
+  Where Agent Harbor stages ACP media attachments is stated three ways:
+
+  1. =specs/3rd-Party-Agents/README.md= § 2: "Store/stage them inside the
+     sandbox (e.g., under =/tmp/ah-media/<session>/<uuid>.<ext>=)."
+  2. The same file, § 3 "Staging & lifecycle design": "a standard layout
+     for temporary media files under the session workspace
+     (=/workspace/.ah-media/…= or similar)", with "snapshots should capture
+     corresponding media files".
+  3. =milestones/ACP.server.status.md=: "a media staging subsystem inside
+     each session workspace (=/workspace/.ah-media/<uuid>=)".
+
+  The first is outside the workspace, so the workspace snapshots the same
+  document asks to capture media in would not see it. The other two
+  disagree on whether the layout is per session. No code implements any
+  of them yet (no =ah-media= or =harborMediaId= in =crates/=), so nothing
+  has picked one.
+
+* Expected
+
+  Not specified which; the spec should state one layout before the planned
+  staging subsystem is built. Proposed: the in-workspace path the
+  milestone names, since § 3's snapshot requirement rules out =/tmp=,
+  with the README's example changed to match. Requirements belong in the
+  spec, so the milestone should then cite it instead of restating a path.
+
+* Evidence
+
+  - =grep -n 'ah-media' specs/3rd-Party-Agents/README.md milestones/ACP.server.status.md=
+  - =grep -rn 'ah-media\|harborMediaId' crates/= (no matches)
+
+  Severity: low (draft spec; prevents an implementer picking the wrong
+  path).
+
+* Related
+
+  - The multimodal ingestion itself is planned (unchecked deliverables in
+    =milestones/ACP.server.status.md=) and the string-only
+    =session/prompt= is recorded in
+    =2026-11-12-the-daemons-acp-socket-closes-every-connection-without-a-remote-server.org=;
+    this issue is only about the path contradiction.
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md=.
