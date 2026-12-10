@@ -12,6 +12,9 @@ pub mod detection;
 #[cfg(all(test, unix))]
 mod env_transport_tests;
 pub(crate) mod pane_env;
+// The prompt-injection tests start stand-ins written as `/bin/sh` scripts.
+#[cfg(all(test, unix))]
+mod prompt_injection_fixture;
 #[cfg(test)]
 mod test_env;
 #[cfg(all(test, unix))]

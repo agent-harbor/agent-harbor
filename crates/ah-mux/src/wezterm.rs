@@ -144,6 +144,17 @@ fn wezterm_mux_server_command() -> Command {
     cmd
 }
 
+/// The `bash -c` script of a pane split with a command: run the command
+/// (`$1`) in this shell and, if it succeeds, replace the shell with an
+/// interactive login shell so the pane stays open.
+///
+/// The command is never spliced into this script. It is the positional
+/// parameter after it, and `eval "$1"` parses it on its own, exactly as
+/// `bash -c "$command"` would, so the caller's quoting reaches the shell
+/// unchanged and a comment or a trailing newline in it cannot swallow the
+/// `exec`.
+const WEZTERM_PANE_COMMAND_THEN_LOGIN_SHELL: &str = r#"eval "$1" && exec bash -l"#;
+
 /// WezTerm's client may lose a single connection attempt while a busy mux
 /// server is draining several spawn/title requests. Listing is read-only, so a
 /// short retry is safe and avoids treating transient socket backpressure as a
@@ -154,37 +165,43 @@ fn is_transient_mux_connection_failure(stderr: &str) -> bool {
         || stderr.contains("Connection refused")
 }
 
-/// The launcher a new split pane runs (see [`crate::pane_env`]).
+/// The launcher a split pane runs, given to `wezterm cli split-pane` after
+/// `--` as `sh <launcher>` (see [`crate::pane_env`]).
 ///
-/// The pane runs a login `bash` that first re-applies the pane's environment
-/// — this process's `PATH`, then the pane's own variables (so a `PATH` among
-/// them wins) — after the login profile, then `initial_cmd` followed by a
-/// login shell that keeps the pane open (or just the login shell), as it
-/// always has. The environment travels in the launcher, a private file: it
-/// used to be pasted into the pane's command line as `export KEY='VALUE'`
-/// statements, unescaped, so every value was on the argv of `wezterm cli` and
-/// of the pane's shells, and a `'` in a value ended the quoting and let the
-/// rest of the value run as shell code.
+/// WezTerm sends the words after `--` to its mux server as a vector
+/// (`CommandBuilder::from_argv`) and execs them with no shell (`wezterm cli
+/// split-pane --help`: "Instead of executing your shell, run PROG";
+/// <https://wezterm.org/cli/cli/split-pane.html>). The mux server starts the
+/// pane from its own environment, not the caller's, so the launcher exports
+/// this process's `PATH` and then the pane's variables (a `PATH` among them
+/// wins). It is a private file: no value is on the argv of `wezterm cli` or of
+/// any process of the pane, where any local user could read it.
+///
+/// The launcher then execs the pane's program as an argv, nothing spliced into
+/// shell text: with a command, `bash -c` runs
+/// [`WEZTERM_PANE_COMMAND_THEN_LOGIN_SHELL`] with the command as `$1`, so the
+/// caller's quoting reaches the shell unchanged; without one, a login shell.
 fn split_pane_launcher(
     env: Option<&[(&str, &str)]>,
     initial_cmd: Option<&str>,
 ) -> Result<PaneEnvLauncher, MuxError> {
     let path = std::env::var("PATH").unwrap_or_default();
-
-    // After the command runs, a login shell keeps the pane open.
-    let script = match initial_cmd {
-        Some(initial_cmd) => format!("{initial_cmd} && exec bash -l"),
-        None => "bash -l".to_string(),
+    let exec = match initial_cmd {
+        // `bash` is the script's `$0`, as for a plain `bash -c`.
+        Some(command) => vec![
+            Word::Literal("bash".into()),
+            Word::Flag("-c"),
+            Word::Literal(WEZTERM_PANE_COMMAND_THEN_LOGIN_SHELL.into()),
+            Word::Literal("bash".into()),
+            Word::Literal(command.into()),
+        ],
+        None => vec![Word::Literal("bash".into()), Word::Flag("-l")],
     };
     PaneEnvLauncher::create(
         &path_then(&path, env),
         &LaunchPlan {
             before_exec: None,
-            exec: vec![
-                Word::Literal("bash".into()),
-                Word::Flag("-lc"),
-                Word::RestoringEnvThen(&script),
-            ],
+            exec,
         },
     )
 }
@@ -734,9 +751,10 @@ impl Multiplexer for WezTermMultiplexer {
             cmd.arg("--cwd").arg(cwd);
         }
 
-        // The pane runs its launcher, which carries the environment and the
-        // command: only the launcher's path is on the command line (and in
-        // the log).
+        // The new pane runs its launcher, which carries the environment and
+        // execs the pane's program as an argv, never a shell string built
+        // here (see `split_pane_launcher`): only the launcher's path is on
+        // the command line (and in the log).
         let launcher = split_pane_launcher(opts.env, initial_cmd)?;
         cmd.arg("--").args(launcher.os_argv());
         debug!(
@@ -3482,3 +3500,7 @@ mod tests {
         recorder.assert_received(&value, &log);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/wezterm.rs"]
+mod prompt_injection_tests;

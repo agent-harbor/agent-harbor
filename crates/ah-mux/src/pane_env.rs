@@ -28,7 +28,7 @@
 //!    <https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html>:
 //!    the file's contents stay readable until the last descriptor is closed),
 //! 2. exports the pane's variables, each value single-quoted by
-//!    [`crate::utils::shell_single_quote`], and
+//!    [`crate::utils::shell_quote`], and
 //! 3. `exec`s the program the pane runs ([`LaunchPlan`]).
 //!
 //! The caller removes the launcher itself when the terminal refused the pane
@@ -45,11 +45,11 @@ use std::time::{Duration, Instant};
 use ah_mux_core::MuxError;
 use tracing::{debug, warn};
 
-use crate::utils::shell_single_quote;
+use crate::utils::shell_quote;
 
 /// The name a launcher's private directory starts with, under the
 /// temporary directory (`std::env::temp_dir()`: `$TMPDIR`, else `/tmp`).
-const LAUNCHER_DIR_PREFIX: &str = "ah-mux-env.";
+pub(crate) const LAUNCHER_DIR_PREFIX: &str = "ah-mux-env.";
 
 /// The launcher script's name inside its private directory.
 const LAUNCHER_FILE_NAME: &str = "launch.sh";
@@ -266,7 +266,7 @@ impl PaneEnvLauncher {
     /// terminal that runs a pane's program through a shell (tmux's
     /// shell-command, Tilix's `--command`).
     pub(crate) fn shell_command(&self) -> String {
-        format!("sh {}", shell_single_quote(&self.script_text))
+        format!("sh {}", shell_quote(&self.script_text))
     }
 
     /// The argv that runs the launcher, `["sh", "<script>"]`, for a terminal
@@ -287,19 +287,28 @@ impl PaneEnvLauncher {
     /// never stays on disk. A pane that starts later than that finds no
     /// launcher and fails to start, rather than starting without its
     /// environment.
-    pub(crate) fn hand_over(mut self) {
+    pub(crate) fn hand_over(self) {
+        // A test that runs the pane's process itself, after the backend call
+        // returned, keeps the launcher for it (see `KeptForTest`).
+        #[cfg(test)]
+        let Some(mut this) = keep_for_test(self) else {
+            return;
+        };
+        #[cfg(not(test))]
+        let mut this = self;
+
         let timeout = launcher_timeout();
         let started = Instant::now();
         let deadline = started + timeout;
         let mut pause = Duration::from_millis(2);
         loop {
-            if !self.still_there() {
+            if !this.still_there() {
                 debug!(
-                    launcher = %self.script.display(),
+                    launcher = %this.script.display(),
                     waited_ms = started.elapsed().as_millis() as u64,
                     "the new pane started its environment launcher"
                 );
-                self.armed = false;
+                this.armed = false;
                 return;
             }
             let now = Instant::now();
@@ -310,7 +319,7 @@ impl PaneEnvLauncher {
             pause = (pause * 2).min(Duration::from_millis(50));
         }
         warn!(
-            launcher = %self.script.display(),
+            launcher = %this.script.display(),
             timeout_ms = timeout.as_millis() as u64,
             "the new pane did not start its environment launcher in time; removing the \
              launcher so the pane's environment does not stay on disk"
@@ -348,6 +357,62 @@ impl Drop for PaneEnvLauncher {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The launchers kept for the test running on this thread, while a
+    /// [`KeptForTest`] guard lives.
+    static KEPT_FOR_TEST: std::cell::RefCell<Option<Vec<PaneEnvLauncher>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: while it lives, [`PaneEnvLauncher::hand_over`] on this thread
+/// keeps each launcher for the test instead of waiting for the pane to start
+/// it, for a test that runs the pane's process itself after the backend call
+/// returned (the launcher removes itself when that process runs it). Dropping
+/// the guard removes every kept launcher the test did not run, so none
+/// outlives the test. Only test builds have it; a launcher handed over in a
+/// release build is always waited for and then removed.
+#[cfg(test)]
+pub(crate) struct KeptForTest {
+    // Thread-bound, as the list it clears is.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl KeptForTest {
+    pub(crate) fn start() -> Self {
+        KEPT_FOR_TEST.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            assert!(kept.is_none(), "launchers are already kept for this test");
+            *kept = Some(Vec::new());
+        });
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for KeptForTest {
+    fn drop(&mut self) {
+        // Each dropped launcher removes itself if it is still there.
+        drop(KEPT_FOR_TEST.with(|kept| kept.borrow_mut().take()));
+    }
+}
+
+/// `launcher` back when no [`KeptForTest`] guard lives on this thread; kept
+/// for the test (and `None`) otherwise.
+#[cfg(test)]
+fn keep_for_test(launcher: PaneEnvLauncher) -> Option<PaneEnvLauncher> {
+    KEPT_FOR_TEST.with(|kept| match kept.borrow_mut().as_mut() {
+        Some(kept) => {
+            kept.push(launcher);
+            None
+        }
+        None => Some(launcher),
+    })
+}
+
 /// [`LAUNCHER_TIMEOUT_ENV`], or [`DEFAULT_LAUNCHER_TIMEOUT`] when it is unset,
 /// zero or not a number.
 fn launcher_timeout() -> Duration {
@@ -368,18 +433,18 @@ fn render_script(dir: &str, env: &[(&str, &str)], plan: &LaunchPlan<'_>) -> Stri
          # pane's environment, so only its owner can read it, and its first command\n\
          # removes it (the shell goes on reading it through the descriptor it opened).\n",
     );
-    script.push_str(&format!("rm -rf -- {}\n", shell_single_quote(dir)));
+    script.push_str(&format!("rm -rf -- {}\n", shell_quote(dir)));
     if plan.uses_pane_shell() {
         script.push_str(&format!("{PANE_SHELL_VAR}=${{SHELL:-/bin/sh}}\n"));
     }
     for (key, value) in env {
-        script.push_str(&format!("export {key}={}\n", shell_single_quote(value)));
+        script.push_str(&format!("export {key}={}\n", shell_quote(value)));
     }
     if plan.restores_env() {
         for (key, value) in env {
             script.push_str(&format!(
                 "{SAVED_PREFIX}{key}={}\nexport {SAVED_PREFIX}{key}\n",
-                shell_single_quote(value)
+                shell_quote(value)
             ));
         }
     }
@@ -398,11 +463,11 @@ fn render_script(dir: &str, env: &[(&str, &str)], plan: &LaunchPlan<'_>) -> Stri
 
 fn render_word(word: &Word<'_>, env: &[(&str, &str)]) -> String {
     match word {
-        Word::Literal(text) => shell_single_quote(text),
+        Word::Literal(text) => shell_quote(text),
         Word::Flag(flag) if is_plain_flag(flag) => (*flag).to_string(),
-        Word::Flag(flag) => shell_single_quote(flag),
+        Word::Flag(flag) => shell_quote(flag),
         Word::PaneShell => format!("\"${PANE_SHELL_VAR}\""),
-        Word::RestoringEnvThen(then) => shell_single_quote(&restoring_env_then(env, then)),
+        Word::RestoringEnvThen(then) => shell_quote(&restoring_env_then(env, then)),
     }
 }
 
@@ -725,7 +790,7 @@ mod tests {
             &fake_shell,
             format!(
                 "#!/bin/sh\nprintf '%s|%s' \"$SHELL\" \"$1\" > {}\n",
-                shell_single_quote(&marker.to_string_lossy())
+                shell_quote(&marker.to_string_lossy())
             ),
         )
         .expect("write the fake shell");
@@ -781,7 +846,7 @@ mod tests {
         let first_command = script.lines().find(|line| !line.starts_with('#')).expect("a command");
         assert_eq!(
             first_command,
-            format!("rm -rf -- {}", shell_single_quote(&dir.to_string_lossy()))
+            format!("rm -rf -- {}", shell_quote(&dir.to_string_lossy()))
         );
 
         let script_path = launcher.script_path().to_path_buf();

@@ -28,7 +28,9 @@ use regex::Regex;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::MuxError;
-use crate::utils::{TimedCommandError, command_output_with_timeout};
+use crate::utils::{
+    TimedCommandError, command_line_in_dir, command_output_with_timeout, shell_quote,
+};
 
 static INIT: Once = Once::new();
 
@@ -105,22 +107,31 @@ fn screen_checked_output(command: Command, operation: &str) -> Result<Output, Mu
     }
 }
 
-fn escape_screen_shell_command(command: &str) -> String {
-    command.replace('\\', "\\\\").replace('$', "\\$").replace('\'', "'\\''")
-}
-
+/// The line `split_pane` types into the new window's shell: `bash -lc
+/// <script>`, where the script changes to `cwd` and runs `initial_cmd` (a
+/// shell command line, as on every backend) or an interactive `bash`; a
+/// plain `bash` when there is neither.
+///
+/// The script is one word quoted with [`shell_quote`] (and the cwd inside it
+/// another, see [`command_line_in_dir`]), so the window's shell hands
+/// `bash -lc` the script byte for byte and the caller's quoting inside it is
+/// untouched. This is the shell-level text only: it reaches the window
+/// through `screen -X stuff`, whose argument screen decodes again
+/// (`\`-escapes, `$VAR`, `^X`), so the caller passes it through
+/// [`escape_screen_command_arg`]. Escaping both levels in one pass is what
+/// broke this before: screen turned each `'\''` into `'''`, which inverted
+/// the caller's quoting and ran a prompt's `$(…)` in the window's shell.
 fn build_screen_stuff_shell_command(
     cwd: Option<&std::path::Path>,
     initial_cmd: Option<&str>,
 ) -> String {
-    let cmd_str = match (cwd, initial_cmd) {
-        (Some(cwd), Some(cmd)) => format!("cd '{}' && {}", cwd.display(), cmd),
-        (Some(cwd), None) => format!("cd '{}' && bash", cwd.display()),
-        (None, Some(cmd)) => cmd.to_string(),
+    let script = match (cwd, initial_cmd) {
+        (_, Some(cmd)) => command_line_in_dir(cwd, cmd),
+        (Some(_), None) => command_line_in_dir(cwd, "bash"),
         (None, None) => return "bash\n".to_string(),
     };
 
-    format!("bash -lc '{}'\n", escape_screen_shell_command(&cmd_str))
+    format!("bash -lc {}\n", shell_quote(&script))
 }
 
 /// Escape one argument of a `screen -X` command. Screen substitutes `$VAR`
@@ -138,23 +149,6 @@ fn escape_screen_command_arg(arg: &str) -> String {
         escaped.push(c);
     }
     escaped
-}
-
-/// POSIX-shell single quoting.
-fn sh_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-/// The `sh -c` script a new window runs: `command` (a full shell command
-/// line, as on every backend), started in `cwd`.
-fn screen_window_script(cwd: Option<&std::path::Path>, command: &str) -> String {
-    match cwd {
-        Some(cwd) => format!(
-            "cd -- {} && {command}",
-            sh_single_quote(&cwd.to_string_lossy())
-        ),
-        None => command.to_string(),
-    }
 }
 
 /// The `screen -Q windows` format this adapter lists windows with: one
@@ -437,7 +431,7 @@ impl Multiplexer for ScreenMultiplexer {
             .arg(escape_screen_command_arg(task_name));
         if let Some(init_command) = opts.init_command {
             new_window_command.arg("sh").arg("-c").arg(escape_screen_command_arg(
-                &screen_window_script(opts.cwd, init_command),
+                &command_line_in_dir(opts.cwd, init_command),
             ));
         }
         if let Err(error) = screen_output(new_window_command, "screen -t task") {
@@ -542,8 +536,10 @@ impl Multiplexer for ScreenMultiplexer {
             debug!(cwd = %cwd.display(), "Setting working directory for pane");
         }
 
+        // The shell line, then escaped for screen's own decoding of `-X`
+        // arguments, so the window's shell receives exactly that line.
         let stuff_text = build_screen_stuff_shell_command(opts.cwd, initial_cmd);
-        stuff_command.arg(stuff_text);
+        stuff_command.arg(escape_screen_command_arg(&stuff_text));
         screen_checked_output(stuff_command, "stuff split command")?;
 
         // A screen region shows a window; the new window's number identifies
@@ -567,8 +563,11 @@ impl Multiplexer for ScreenMultiplexer {
         let session_name = std::env::var("STY").unwrap_or_default();
         debug!(session_name = %session_name, pane_id = %pane, command = %cmd, "Running command in pane");
 
-        // Send the command as text input to the focused window (region)
-        let stuff_command = format!("{}\n", cmd);
+        // Send the command as text input to the focused window (region).
+        // Screen decodes `\`-escapes, `$VAR` and `^X` in `-X` arguments, so
+        // the line is escaped for it: the window's shell gets the caller's
+        // command line byte for byte, its quoting intact.
+        let stuff_command = escape_screen_command_arg(&format!("{}\n", cmd));
 
         let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(stuff_command);
@@ -595,9 +594,15 @@ impl Multiplexer for ScreenMultiplexer {
         // Screen doesn't have addressable region IDs in the CLI, so we target the current session
         let session_name = std::env::var("STY").unwrap_or_default();
 
-        // Use screen's stuff command to send text
+        // Use screen's stuff command to send text, escaped for screen's own
+        // decoding of `-X` arguments so it arrives literally.
         let mut command = screen_command();
-        command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(text);
+        command
+            .arg("-S")
+            .arg(&session_name)
+            .arg("-X")
+            .arg("stuff")
+            .arg(escape_screen_command_arg(text));
 
         let output = screen_output(command, "stuff text")?;
 
@@ -852,7 +857,8 @@ impl Multiplexer for ScreenMultiplexer {
 
             if let Some(cmd_str) = command {
                 debug!(command = %cmd_str, "Sending command to current session");
-                let stuff_text = format!("{}\n", cmd_str);
+                // Escaped for screen's decoding of `-X` arguments.
+                let stuff_text = escape_screen_command_arg(&format!("{}\n", cmd_str));
                 let mut command = screen_command();
                 command.args(["-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff current session");
@@ -907,7 +913,8 @@ impl Multiplexer for ScreenMultiplexer {
 
             // If an initial command was provided, send it via `stuff`.
             if let Some(cmd_str) = command {
-                let stuff_text = format!("{}\n", cmd_str);
+                // Escaped for screen's decoding of `-X` arguments.
+                let stuff_text = escape_screen_command_arg(&format!("{}\n", cmd_str));
                 let mut command = screen_command();
                 command.args(["-S", session_name, "-X", "stuff", &stuff_text]);
                 let send_output = screen_output(command, "stuff initial session command");
@@ -1498,10 +1505,10 @@ mod tests {
         );
         assert_eq!(escape_screen_command_arg("ah-attach-1"), "ah-attach-1");
         assert_eq!(
-            screen_window_script(Some(std::path::Path::new("/tmp/it's here")), "ah x"),
+            command_line_in_dir(Some(std::path::Path::new("/tmp/it's here")), "ah x"),
             r"cd -- '/tmp/it'\''s here' && ah x"
         );
-        assert_eq!(screen_window_script(None, "ah x"), "ah x");
+        assert_eq!(command_line_in_dir(None, "ah x"), "ah x");
     }
 
     /// The formatted window listing keeps titles with spaces whole and skips
@@ -1711,21 +1718,60 @@ mod tests {
         assert_eq!(windows[2], "test789");
     }
 
-    /// Verifies that split_pane builds the exact shell payload sent via
-    /// `screen -X stuff` for commands containing shell-sensitive characters.
+    /// Verifies the two levels of the text split_pane sends via `screen -X
+    /// stuff` for commands containing shell-sensitive characters: the shell
+    /// line holds the command as one single-quoted word, unchanged, and the
+    /// `-X` argument escapes that line for screen's own decoding.
+    ///
+    /// This used to expect `bash -lc 'echo '\''test \$HOME \\path'\'''` as
+    /// the `-X` argument. Screen decodes `\'` to `'`, so the window's shell
+    /// received `'echo '''test $HOME \path''''`: the caller's quoting
+    /// inverted. The prompt-injection tests run the decoded line
+    /// (`prompt_injection_tests`); this pins both strings exactly.
     #[test]
     #[serial_test::parallel(env)]
     fn test_screen_stuff_shell_command_escapes_initial_cmd() {
         let log_path = unique_test_log_path("stuff-shell-command-escaping");
         let input = "echo 'test $HOME \\path'";
         let payload = build_screen_stuff_shell_command(None, Some(input));
-        std::fs::write(&log_path, format!("input={input:?}\npayload={payload:?}\n"))
-            .expect("write test log");
+        let screen_arg = escape_screen_command_arg(&payload);
+        let in_dir = build_screen_stuff_shell_command(
+            Some(std::path::Path::new("/tmp/it's here")),
+            Some(input),
+        );
+        std::fs::write(
+            &log_path,
+            format!(
+                "input={input:?}\npayload={payload:?}\nscreen_arg={screen_arg:?}\nin_dir={in_dir:?}\n"
+            ),
+        )
+        .expect("write test log");
 
         assert_eq!(
             payload,
-            concat!(r#"bash -lc 'echo '\''test \$HOME \\path'\'''"#, "\n"),
-            "screen stuff payload must preserve literal dollar signs, backslashes, and single quotes; {}",
+            concat!(r#"bash -lc 'echo '\''test $HOME \path'\'''"#, "\n"),
+            "the shell line must hold the command as one quoted word, unchanged; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            screen_arg,
+            concat!(r#"bash -lc 'echo '\\''test \$HOME \\path'\\'''"#, "\n"),
+            "the -X argument must escape every backslash and dollar sign for screen; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            in_dir,
+            concat!(
+                r#"bash -lc 'cd -- '\''/tmp/it'\''\'\'''\''s here'\'' && echo '\''test $HOME \path'\'''"#,
+                "\n"
+            ),
+            "the working directory must be quoted inside the script; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            build_screen_stuff_shell_command(None, None),
+            "bash\n",
+            "{}",
             log_status(&log_path)
         );
     }
@@ -3137,3 +3183,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/screen.rs"]
+mod prompt_injection_tests;

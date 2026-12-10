@@ -437,6 +437,21 @@ enum TmuxPaneCommand<'a> {
     Plain(&'a str),
 }
 
+/// `value` written so that tmux's format expansion gives it back unchanged.
+///
+/// tmux expands formats in some option values it is given, among them the
+/// start directory (`-c` of `new-session`, `new-window`, `split-window`,
+/// `respawn-pane`) and the session name (`new-session -s`): `#{…}` is
+/// replaced and `#(…)` runs a shell command inside the tmux server. A
+/// directory or a name is data, so every `#` is doubled: `##` expands to a
+/// literal `#` and nothing else in the value is special. (tmux(1),
+/// "FORMATS": "`##` is replaced by a single `#`";
+/// <https://man.openbsd.org/tmux.1#FORMATS>.) A `-t` target is not expanded,
+/// so a session created as `-s a##b` is found again as `-t a#b`.
+fn tmux_format_literal(value: &str) -> String {
+    value.replace('#', "##")
+}
+
 /// The launcher that gives a new tmux pane the environment `env_vars` and
 /// then runs `command`. tmux is given [`PaneEnvLauncher::shell_command`] as
 /// the pane's shell-command, so no value is on the tmux command line: the
@@ -650,6 +665,10 @@ fn tmux_command_status_success(socket: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// The `-c` start-directory argument for `path`: in tmux's form for this
+/// platform, and with every `#` doubled, as tmux format-expands it (see
+/// [`tmux_format_literal`]; a `#(…)` in a directory name would otherwise run
+/// in the tmux server).
 fn tmux_working_dir_arg(path: &std::path::Path) -> String {
     #[cfg(windows)]
     {
@@ -657,14 +676,14 @@ fn tmux_working_dir_arg(path: &std::path::Path) -> String {
         let bytes = raw.as_bytes();
         if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' {
             let drive = raw[..1].to_ascii_lowercase();
-            return format!("/{drive}/{}", &raw[3..]);
+            return tmux_format_literal(&format!("/{drive}/{}", &raw[3..]));
         }
-        raw
+        tmux_format_literal(&raw)
     }
 
     #[cfg(not(windows))]
     {
-        path.to_string_lossy().to_string()
+        tmux_format_literal(&path.to_string_lossy())
     }
 }
 
@@ -677,11 +696,13 @@ fn build_new_session_args(
     cwd: Option<&std::path::Path>,
     env: Option<&[(&str, &str)]>,
 ) -> Result<NewSessionArgs, MuxError> {
+    // `-s` is format-expanded by tmux; `-t` targets are not, so the session
+    // is still found by its plain name.
     let mut args = vec![
         "new-session".to_string(),
         "-d".to_string(),
         "-s".to_string(),
-        session_name.to_string(),
+        tmux_format_literal(session_name),
     ];
 
     // Detached sessions have no client to size them, so state the geometry
@@ -1127,13 +1148,15 @@ impl TmuxMultiplexer {
                     let (size_columns, size_rows) = detached_session_size();
                     let size_columns = size_columns.to_string();
                     let size_rows = size_rows.to_string();
+                    // `-s` is format-expanded; the `-t` lookups are not.
+                    let session_arg = tmux_format_literal(&self.session_name);
 
                     #[cfg(windows)]
                     let create_args: Vec<&str> = vec![
                         "new-session",
                         "-d",
                         "-s",
-                        &self.session_name,
+                        &session_arg,
                         "-x",
                         &size_columns,
                         "-y",
@@ -1148,7 +1171,7 @@ impl TmuxMultiplexer {
                         "new-session",
                         "-d",
                         "-s",
-                        &self.session_name,
+                        &session_arg,
                         "-x",
                         &size_columns,
                         "-y",
@@ -1860,6 +1883,8 @@ impl TestMultiplexer for TmuxMultiplexer {
         let size_columns = size_columns.to_string();
         let size_rows = size_rows.to_string();
 
+        // `-s` is format-expanded by tmux; `-t` targets are not.
+        let session_arg = tmux_format_literal(name);
         #[cfg(not(windows))]
         let create_output = tmux_command_output_with_timeout_on_socket(
             &socket_name,
@@ -1867,7 +1892,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 "new-session",
                 "-d",
                 "-s",
-                name,
+                &session_arg,
                 "-x",
                 &size_columns,
                 "-y",
@@ -1884,7 +1909,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 "new-session",
                 "-d",
                 "-s",
-                name,
+                &session_arg,
                 "-x",
                 &size_columns,
                 "-y",
@@ -2929,7 +2954,7 @@ case "$1" in
     ;;
 esac
 "#,
-                crate::utils::shell_single_quote(fake_tmux_log.to_string_lossy().as_ref())
+                crate::utils::shell_quote(fake_tmux_log.to_string_lossy().as_ref())
             ),
         )
         .expect("write fake tmux");
@@ -5510,3 +5535,7 @@ mod pane_marker_tests {
         assert_eq!(socket_name_from_tmux_env("/,1,0"), None);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "prompt_injection_tests/tmux.rs"]
+mod prompt_injection_tests;
