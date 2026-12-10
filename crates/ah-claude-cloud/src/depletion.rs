@@ -95,14 +95,16 @@ pub fn choose_account(accounts: &[AccountInput], now_ms: i64) -> Decision {
     }
     let mut eligible = Vec::new();
     for input in usable {
-        // Staleness is None, so the reading and both windows exist.
+        // Staleness is None, so the reading and its seven_day window exist;
+        // an account without a five-hour cap has no five_hour window.
         let Some(reading) = &input.reading else {
             continue;
         };
-        let (Some(five), Some(seven)) = (&reading.five_hour, &reading.seven_day) else {
+        let Some(seven) = &reading.seven_day else {
             continue;
         };
-        if !window_has_headroom(five, input.floor) {
+        let five = reading.five_hour.as_ref();
+        if five.is_some_and(|five| !window_has_headroom(five, input.floor)) {
             excluded.push((input.account.clone(), Excluded::AtFloor("five_hour")));
         } else if !window_has_headroom(seven, input.floor) {
             excluded.push((input.account.clone(), Excluded::AtFloor("seven_day")));
@@ -117,7 +119,13 @@ pub fn choose_account(accounts: &[AccountInput], now_ms: i64) -> Decision {
         reset(a.2)
             .cmp(&reset(b.2))
             .then_with(|| a.2.utilization.partial_cmp(&b.2.utilization).unwrap_or(Ordering::Equal))
-            .then_with(|| a.1.utilization.partial_cmp(&b.1.utilization).unwrap_or(Ordering::Equal))
+            .then_with(|| {
+                // No five-hour cap counts as an empty window.
+                let five = |w: Option<&ah_domain_types::cloud_account::CloudUsageWindow>| {
+                    w.map_or(0.0, |w| w.utilization)
+                };
+                five(a.1).partial_cmp(&five(b.1)).unwrap_or(Ordering::Equal)
+            })
             .then_with(|| a.0.cmp(b.0))
     });
     match best {
@@ -297,5 +305,13 @@ mod tests {
             choose_account(&[a, acct("b", 0.1, 0.7, 5)], NOW),
             chosen("b")
         );
+    }
+
+    #[test]
+    fn an_account_without_a_five_hour_cap_is_usable() {
+        // CLD-M6 (live, 2026-12-10): no five_hour window is no five-hour cap.
+        let mut a = acct("a", 0.1, 0.2, 10);
+        a.reading.as_mut().unwrap().five_hour = None;
+        assert_eq!(choose_account(&[a], NOW), Decision::Chosen("a".into()));
     }
 }

@@ -22,12 +22,29 @@ use std::time::Duration;
 use ah_llm_usage::UsageSource;
 use ah_rest_api_contract::{SessionEvent, SessionLlmUsageEvent};
 use ah_rest_client::RestClient;
-use ah_rest_client::herd::{HubFailure, StreamPacer};
+use ah_rest_client::herd::{
+    BACKOFF_BASE, Backoff, FIRST_CONNECT_SPREAD, HubFailure, StreamPacer, bounded_retry_after,
+    full_jitter, jittered_period,
+};
+use ah_tui::live_usage_feed::LocalRequests;
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 
 /// The wire type of the usage records (`?kinds=`, HHP-M4).
 const USAGE_KIND: &str = "llm_usage";
+
+/// How long the feed waits, at most, between asks of a hub that does not
+/// serve the session (a refusal: `404` before the proxy posted the
+/// session's first record, and again 24 h after its last one; LRC-AREQ1,
+/// "Reconnecting to the hub's stream"). Each wait is drawn within ±20 % of
+/// it (32-48 min), so an idle session asks at most twice in any hour.
+pub const REFUSED_IDLE_PERIOD: Duration = Duration::from_secs(40 * 60);
+
+/// How long after the recorder saw a request the feed asks the hub: the
+/// remote proxy posts the request's record when its response completes, and
+/// the recorder sees it about then, so the feed lets the post land first.
+/// A draw over [`FIRST_CONNECT_SPREAD`] is added.
+pub const AFTER_REQUEST_SETTLE: Duration = Duration::from_secs(2);
 
 /// [`ah_tui::live_usage_feed::RemoteUsageSource`] over the hub's session
 /// event stream.
@@ -117,9 +134,20 @@ impl FailureLog {
 ///   a minute; longer while the stream keeps ending without a new record;
 /// - after the hub failed a connection (`5xx`, `429`, a connection error),
 ///   a backoff from 1 s up to a minute, never sooner than its `Retry-After`;
-/// - after the hub refused the session (`404` before the proxy announced
-///   its capture session, or for a session it never serves), a backoff up
-///   to 5 minutes.
+/// - after the hub refused the session (`404` before the proxy posted the
+///   session's first record, or 24 h after its last one; `403`), the feed
+///   does not ask on a short timer. With `requests` (the recorder sees the
+///   session's requests itself), it waits for the next one, then
+///   [`AFTER_REQUEST_SETTLE`] and a draw over [`FIRST_CONNECT_SPREAD`], or
+///   for [`REFUSED_IDLE_PERIOD`] at most. Without, a backoff from 1 s that
+///   grows to [`REFUSED_IDLE_PERIOD`]. The first connection waits for a
+///   request the same way, since the hub refuses the session until its
+///   first record. When the recorder signals the ending (the agent exited
+///   and it reads the last records), the feed asks at once, and after a
+///   refusal every [`AFTER_REQUEST_SETTLE`] until the recorder stops
+///   reading. A late connection loses nothing: it reads from the
+///   cursor (from the start on the first), so a request's records arrive at
+///   the request's end rather than live.
 ///
 /// Each connection asks for usage events only (`kinds=llm_usage`) after the
 /// last event id the feed received (`from=`, RA-M3), so a hub that keeps the
@@ -143,6 +171,7 @@ async fn feed_records<S, F, R>(
     client: RestClient,
     session_id: String,
     tx: tokio::sync::mpsc::Sender<SessionLlmUsageEvent>,
+    requests: Option<LocalRequests>,
     sleep: S,
     mut rng: R,
 ) where
@@ -151,15 +180,31 @@ async fn feed_records<S, F, R>(
     R: rand::Rng,
 {
     let mut pacer = StreamPacer::new();
+    // The refusals' own backoff (no request signal): from a second up to
+    // the idle period. A failing hub keeps the pacer's.
+    let mut refused = Backoff::new(BACKOFF_BASE, REFUSED_IDLE_PERIOD);
     let mut failures = FailureLog::default();
     let mut received = std::collections::HashSet::<Vec<u8>>::new();
     let mut identified = std::collections::HashSet::<(String, Vec<u8>)>::new();
     let mut cursor: Option<String> = None;
-    let first = pacer.first_wait(&mut rng);
-    tracing::debug!(connect_in = ?first, "connecting to the hub usage stream");
-    tokio::select! {
-        () = sleep(first) => {}
-        () = tx.closed() => return,
+    let connected = match &requests {
+        // The hub refuses the session until its first record: wait for the
+        // session's first request.
+        Some(requests) => {
+            tracing::debug!("waiting for the session's first request to read the hub usage stream");
+            wait_for_request(requests, None, &sleep, &tx, &mut rng).await
+        }
+        None => {
+            let first = pacer.first_wait(&mut rng);
+            tracing::debug!(connect_in = ?first, "connecting to the hub usage stream");
+            tokio::select! {
+                () = sleep(first) => true,
+                () = tx.closed() => false,
+            }
+        }
+    };
+    if !connected {
+        return;
     }
     while !tx.is_closed() {
         let mut progressed = false;
@@ -198,6 +243,7 @@ async fn feed_records<S, F, R>(
                                 && received.insert(record.request_id.clone())
                             {
                                 pacer.progressed();
+                                refused.succeeded();
                                 failures.progressed();
                                 progressed = true;
                             }
@@ -216,6 +262,44 @@ async fn feed_records<S, F, R>(
             }
             Err(error) => (false, None, Some(error)),
         };
+        if !accepted
+            && matches!(
+                refusal_class(refusal.as_ref(), failure.as_ref()),
+                HubFailure::Refused
+            )
+        {
+            let retry_after = refusal.and_then(|r| r.retry_after).map(bounded_retry_after);
+            let woke = match &requests {
+                Some(requests) => {
+                    if let Some(error) = &failure {
+                        failures.failed(error, HubFailure::Refused, REFUSED_IDLE_PERIOD);
+                    }
+                    wait_for_request(requests, retry_after, &sleep, &tx, &mut rng).await
+                }
+                None => {
+                    let drawn = refused.failed(Duration::MAX, retry_after, &mut rng);
+                    // At the ceiling the wait is the idle period's draw, so
+                    // an idle session settles at under two asks an hour.
+                    let wait = if refused.step() == Some(REFUSED_IDLE_PERIOD) {
+                        jittered_period(REFUSED_IDLE_PERIOD, &mut rng)
+                            .max(retry_after.unwrap_or_default())
+                    } else {
+                        drawn
+                    };
+                    if let Some(error) = &failure {
+                        failures.failed(error, HubFailure::Refused, wait);
+                    }
+                    tokio::select! {
+                        () = sleep(wait) => true,
+                        () = tx.closed() => false,
+                    }
+                }
+            };
+            if !woke {
+                return;
+            }
+            continue;
+        }
         let wait = if accepted {
             let wait = pacer.ended(&mut rng);
             // A stream that delivered new records and ended is a restart or
@@ -228,11 +312,7 @@ async fn feed_records<S, F, R>(
             }
             wait
         } else {
-            let class = match (refusal, &failure) {
-                (Some(refusal), _) => HubFailure::of_status(refusal.status),
-                (None, Some(error)) => HubFailure::of_error(error),
-                (None, None) => HubFailure::Failing,
-            };
+            let class = refusal_class(refusal.as_ref(), failure.as_ref());
             let wait = pacer.failed(class, refusal.and_then(|r| r.retry_after), &mut rng);
             match &failure {
                 Some(error) => failures.failed(error, class, wait),
@@ -245,6 +325,76 @@ async fn feed_records<S, F, R>(
             () = tx.closed() => return,
         }
     }
+}
+
+/// The class of a connection the hub did not accept: its refusal's status,
+/// else its error's; an end with neither is the hub failing.
+fn refusal_class(
+    refusal: Option<&ah_rest_client::sse::StreamRefusal>,
+    failure: Option<&ah_rest_client::RestClientError>,
+) -> HubFailure {
+    match (refusal, failure) {
+        (Some(refusal), _) => HubFailure::of_status(refusal.status),
+        (None, Some(error)) => HubFailure::of_error(error),
+        (None, None) => HubFailure::Failing,
+    }
+}
+
+/// Wait for the session's next request (`requests`), then
+/// [`AFTER_REQUEST_SETTLE`] and a draw over [`FIRST_CONNECT_SPREAD`] (and at
+/// least `retry_after`), or for [`REFUSED_IDLE_PERIOD`]'s draw if no request
+/// comes. `false` when the recorder stopped reading meanwhile.
+///
+/// A request wins over the idle period when both are ready, so a request
+/// seen while the feed was connected is not lost to the timer.
+///
+/// Once the recorder is ending ([`LocalRequests::ending`]: the agent exited
+/// and it reads the last records), the first ask is made at once and, after
+/// a refusal, each next one [`AFTER_REQUEST_SETTLE`] later, until the
+/// recorder stops reading; a settle under way is cut short by the ending.
+async fn wait_for_request<S, F>(
+    requests: &LocalRequests,
+    retry_after: Option<Duration>,
+    sleep: &S,
+    tx: &tokio::sync::mpsc::Sender<SessionLlmUsageEvent>,
+    rng: &mut impl rand::Rng,
+) -> bool
+where
+    S: Fn(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if requests.is_ending() {
+        // The ending's own signal (kept by `next`) is the ask at once; after
+        // that, a refusal waits the settle, never the idle period.
+        tracing::debug!("the recorder is reading the session's last usage records; asking the hub");
+        tokio::select! {
+            biased;
+            () = requests.next() => {}
+            () = sleep(AFTER_REQUEST_SETTLE.max(retry_after.unwrap_or_default())) => {}
+            () = tx.closed() => return false,
+        }
+        return true;
+    }
+    let idle = jittered_period(REFUSED_IDLE_PERIOD, rng);
+    tracing::debug!(at_most = ?idle, "the hub does not serve the session's usage yet; waiting for a request");
+    let requested = tokio::select! {
+        biased;
+        () = requests.next() => true,
+        () = sleep(idle) => false,
+        () = tx.closed() => return false,
+    };
+    if requested && !requests.is_ending() {
+        let settle = (AFTER_REQUEST_SETTLE + full_jitter(FIRST_CONNECT_SPREAD, rng))
+            .max(retry_after.unwrap_or_default());
+        tracing::debug!(connect_in = ?settle, "the session made a request; reading the hub usage stream");
+        tokio::select! {
+            biased;
+            () = requests.ended() => {}
+            () = sleep(settle) => {}
+            () = tx.closed() => return false,
+        }
+    }
+    true
 }
 
 /// [`ah_tui::view_model::context_endpoint::ContextBreakdownSource`] over the
@@ -323,12 +473,33 @@ impl ah_tui::live_usage_feed::RemoteUsageSource for HubUsageSource {
     }
 
     fn records(&self, session_id: String) -> BoxStream<'static, SessionLlmUsageEvent> {
+        self.spawn_feed(session_id, None)
+    }
+
+    fn records_on_requests(
+        &self,
+        session_id: String,
+        requests: LocalRequests,
+    ) -> BoxStream<'static, SessionLlmUsageEvent> {
+        self.spawn_feed(session_id, Some(requests))
+    }
+}
+
+impl HubUsageSource {
+    /// Run [`feed_records`] for `session_id` in a task of its own; its
+    /// records, as a stream.
+    fn spawn_feed(
+        &self,
+        session_id: String,
+        requests: Option<LocalRequests>,
+    ) -> BoxStream<'static, SessionLlmUsageEvent> {
         let client = self.client.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<SessionLlmUsageEvent>(1024);
         tokio::spawn(feed_records(
             client,
             session_id,
             tx,
+            requests,
             tokio::time::sleep,
             <rand::rngs::StdRng as rand::SeedableRng>::from_entropy(),
         ));
@@ -408,24 +579,51 @@ mod tests {
         client: RestClient,
         stop: fn(&[Duration]) -> bool,
     ) -> (Vec<Duration>, Vec<SessionLlmUsageEvent>) {
+        run_feed_with(client, None, stop, |_| {}).await
+    }
+
+    /// [`run_feed`] with the recorder's request signal `requests`, and
+    /// `elapsed` called with the waits so far each time one elapses (so a
+    /// test can signal a request at a simulated time). A wait is recorded
+    /// only when it elapses: a wait for the idle period that a request cut
+    /// short is not, so the recorded waits add up to the simulated time.
+    async fn run_feed_with(
+        client: RestClient,
+        requests: Option<LocalRequests>,
+        stop: fn(&[Duration]) -> bool,
+        elapsed: impl Fn(&[Duration]) + Send + Sync + 'static,
+    ) -> (Vec<Duration>, Vec<SessionLlmUsageEvent>) {
         let waits = Arc::new(Mutex::new(Vec::<Duration>::new()));
         let done = Arc::new(tokio::sync::Notify::new());
+        let elapsed = Arc::new(elapsed);
         let sleep = {
             let (waits, done) = (waits.clone(), done.clone());
             move |wait: Duration| -> BoxFuture<'static, ()> {
-                let mut waits = waits.lock().expect("waits");
-                waits.push(wait);
-                if stop(&waits) {
-                    done.notify_one();
-                    Box::pin(std::future::pending())
-                } else {
-                    Box::pin(async {})
-                }
+                let (waits, done, elapsed) = (waits.clone(), done.clone(), elapsed.clone());
+                Box::pin(async move {
+                    let stopped = {
+                        let mut waits = waits.lock().expect("waits");
+                        waits.push(wait);
+                        elapsed(&waits);
+                        stop(&waits)
+                    };
+                    if stopped {
+                        done.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                })
             }
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
         let rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0x0feed);
-        let feed = tokio::spawn(feed_records(client, "s-1".to_string(), tx, sleep, rng));
+        let feed = tokio::spawn(feed_records(
+            client,
+            "s-1".to_string(),
+            tx,
+            requests,
+            sleep,
+            rng,
+        ));
         tokio::time::timeout(Duration::from_secs(120), done.notified())
             .await
             .expect("the feed reached the test's stop within the timeout");
@@ -438,29 +636,52 @@ mod tests {
         (waits, records)
     }
 
-    /// The window over which the attempt rate is measured.
-    const WINDOW: Duration = Duration::from_secs(30 * 60);
-
-    fn window_elapsed(waits: &[Duration]) -> bool {
-        waits.iter().sum::<Duration>() >= WINDOW
-    }
-
-    use ah_rest_client::herd::{
-        BACKOFF_CAP, FIRST_CONNECT_SPREAD, RECONNECT_SPREAD, REFUSED_BACKOFF_CAP,
-    };
+    use ah_rest_client::herd::{BACKOFF_CAP, RECONNECT_SPREAD};
 
     /// Asserts `wait` is at most `ceiling`, a full-jitter draw's bound.
     fn assert_within(wait: Duration, ceiling: Duration, what: &str) {
         assert!(wait <= ceiling, "{what}: waited {wait:?}, over {ceiling:?}");
     }
 
+    /// The simulated times at which the feed asked the hub: attempt `k`
+    /// follows wait `k` (the first wait precedes the first attempt), and the
+    /// last wait recorded is the one the test stopped in.
+    fn attempt_times(waits: &[Duration]) -> Vec<Duration> {
+        let mut at = Duration::ZERO;
+        let mut times = Vec::new();
+        for wait in &waits[..waits.len().saturating_sub(1)] {
+            at += *wait;
+            times.push(at);
+        }
+        times
+    }
+
+    /// The most attempts in any one-hour window starting at an attempt.
+    fn most_in_an_hour(times: &[Duration]) -> usize {
+        let hour = Duration::from_secs(3600);
+        times
+            .iter()
+            .map(|start| times.iter().filter(|t| **t >= *start && **t < *start + hour).count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const IDLE_LOW: Duration = Duration::from_secs(32 * 60);
+    const IDLE_HIGH: Duration = Duration::from_secs(48 * 60);
+
+    fn ten_hours(waits: &[Duration]) -> bool {
+        waits.iter().sum::<Duration>() >= 10 * HOUR
+    }
+
     /// LRC-AREQ1 (the usage feed's reconnects): against a hub that refuses
     /// the stream (`404`, a session it does not serve; `403`, one it will
-    /// not serve this caller), the feed keeps retrying, backing off to
-    /// minutes: over 30 minutes it makes a bounded number of attempts, each
-    /// one a real request the hub answered.
+    /// not serve this caller) and with no request signal, the feed backs
+    /// off from a second to the idle period: after the first hour it asks
+    /// at most twice an hour, each ask a real request the hub answered, and
+    /// it never gives up.
     #[tokio::test]
-    async fn the_attempt_rate_against_a_refusing_hub_is_bounded() {
+    async fn without_a_request_signal_a_refused_session_settles_under_two_asks_an_hour() {
         fn not_found(_: usize) -> Response {
             StatusCode::NOT_FOUND.into_response()
         }
@@ -469,7 +690,7 @@ mod tests {
         }
         for (status, script) in [(404, not_found as fn(usize) -> Response), (403, forbidden)] {
             let (client, hits) = hub(script).await;
-            let (waits, records) = run_feed(client, window_elapsed).await;
+            let (waits, records) = run_feed(client, ten_hours).await;
             let attempts = hits.load(Ordering::SeqCst);
             assert_within(waits[0], FIRST_CONNECT_SPREAD, "the first connection");
             // Each later wait follows one attempt, so the hub answered each.
@@ -482,37 +703,220 @@ mod tests {
                 records.is_empty(),
                 "{status}: a refusing hub yields no record"
             );
-            // Vacuity guard: the feed did not give up; it kept retrying
-            // through the window. At the cap a wait averages 2.5 minutes, so
-            // the 30 minutes hold about 9 steps up to it and then about 10.
+            let times = attempt_times(&waits);
+            let first_hour = times.iter().filter(|t| **t < HOUR).count();
             assert!(
-                attempts >= 12,
-                "{status}: only {attempts} attempts in 30 minutes"
+                first_hour <= 20,
+                "{status}: {first_hour} attempts in the first hour"
             );
+            let later: Vec<Duration> = times.iter().copied().filter(|t| *t >= HOUR).collect();
             assert!(
-                attempts <= 30,
-                "{status}: {attempts} attempts in 30 minutes; the backoff must reach minutes"
+                most_in_an_hour(&later) <= 2,
+                "{status}: more than two attempts in an hour after the first: {waits:?}"
+            );
+            // Vacuity guard: it kept asking through the ten hours.
+            assert!(
+                later.len() >= 9,
+                "{status}: only {} attempts after the first hour",
+                later.len()
             );
             let longest = waits.iter().max().copied().unwrap_or_default();
             assert!(
-                longest <= REFUSED_BACKOFF_CAP,
-                "{status}: waited {longest:?}, over the cap"
-            );
-            assert!(
-                longest >= REFUSED_BACKOFF_CAP / 2,
-                "{status}: the longest wait {longest:?} never reached the cap's range"
+                (IDLE_LOW..=IDLE_HIGH).contains(&longest),
+                "{status}: the longest wait {longest:?} is not the idle period's draw"
             );
         }
+    }
+
+    /// LRC-AREQ1 (B, OBS-M16's hub volume review): with the recorder's
+    /// request signal, a session the hub refuses is asked at most twice in
+    /// any simulated idle hour (its first connection waits for a request
+    /// too), and exactly once more, a few seconds after a request is
+    /// signalled.
+    #[tokio::test]
+    async fn a_refused_session_is_asked_again_on_a_request_not_on_a_timer() {
+        fn not_found(_: usize) -> Response {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        let (client, hits) = hub(not_found).await;
+        let requests = LocalRequests::new();
+        let signal = requests.clone();
+        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (waits, records) = run_feed_with(client, Some(requests), ten_hours, move |waits| {
+            // One request, five simulated hours in.
+            if waits.iter().sum::<Duration>() >= 5 * HOUR && !signalled.swap(true, Ordering::SeqCst)
+            {
+                signal.seen();
+            }
+        })
+        .await;
+        assert!(records.is_empty());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            waits.len() - 1,
+            "every attempt reached the hub"
+        );
+        let settle_high = AFTER_REQUEST_SETTLE + FIRST_CONNECT_SPREAD;
+        let settles: Vec<usize> = (0..waits.len()).filter(|n| waits[*n] <= settle_high).collect();
+        assert_eq!(
+            settles.len(),
+            1,
+            "one ask follows the one request: {waits:?}"
+        );
+        assert!(
+            waits[settles[0]] >= AFTER_REQUEST_SETTLE,
+            "the ask lets the proxy's post land first"
+        );
+        for (n, wait) in waits.iter().enumerate().filter(|(n, _)| *n != settles[0]) {
+            assert!(
+                (IDLE_LOW..=IDLE_HIGH).contains(wait),
+                "wait {n} ({wait:?}) is not the idle period's: {waits:?}"
+            );
+        }
+        // The first connection waited for a request (none came): no ask in
+        // its first half hour.
+        assert!(
+            waits[0] >= IDLE_LOW,
+            "the first connection did not wait: {:?}",
+            waits[0]
+        );
+        let times = attempt_times(&waits);
+        let settle_at = times[settles[0] - 1];
+        for start in &times {
+            let window: Vec<&Duration> =
+                times.iter().filter(|t| **t >= *start && **t < *start + HOUR).collect();
+            let allowed = if window.iter().any(|t| **t == settle_at) {
+                3
+            } else {
+                2
+            };
+            assert!(
+                window.len() <= allowed,
+                "{} asks in the hour from {start:?}",
+                window.len()
+            );
+        }
+        assert!(
+            times.len() >= 12,
+            "it kept asking through the ten hours: {times:?}"
+        );
+    }
+
+    /// LRC-AREQ1 (B), "nothing is dropped": the hub refuses the session
+    /// until the proxy's post of its first request lands, then serves a
+    /// record made before the request that woke the feed, and one after.
+    /// The late connection reads from the start, so both arrive.
+    #[tokio::test]
+    async fn a_late_connection_delivers_the_records_made_before_it() {
+        fn script(n: usize, query: &str) -> Response {
+            match (n, query) {
+                (1 | 2, _) => StatusCode::NOT_FOUND.into_response(),
+                // From the start only: a cursor here would skip req-1.
+                (_, "kinds=llm_usage") => stream(vec![
+                    frame(Some("5"), Some("req-1")),
+                    frame(Some("6"), Some("req-2")),
+                ]),
+                _ => stream(vec![]),
+            }
+        }
+        let (client, queries) = hub_reading_queries(script).await;
+        let requests = LocalRequests::new();
+        // The session's first request, seen before the feed starts.
+        requests.seen();
+        let signal = requests.clone();
+        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (waits, records) = run_feed_with(
+            client,
+            Some(requests),
+            |waits| waits.len() >= 5,
+            move |waits| {
+                // A second request, during the idle wait after the second 404.
+                if waits.len() == 3 && !signalled.swap(true, Ordering::SeqCst) {
+                    signal.seen();
+                }
+            },
+        )
+        .await;
+        let queries = queries.lock().expect("queries").clone();
+        assert_eq!(&queries[..3], ["kinds=llm_usage"; 3], "{queries:?}");
+        assert_eq!(
+            request_ids(&records),
+            vec!["req-1", "req-2"],
+            "nothing was dropped: {waits:?}"
+        );
+    }
+
+    /// LRC-AREQ1 (B): a session the hub served, then stops serving (24 h
+    /// after its last record the hub answers `404` again), drops to the
+    /// same wait as an idle one.
+    #[tokio::test]
+    async fn a_session_that_stopped_being_served_waits_like_an_idle_one() {
+        fn script(n: usize) -> Response {
+            match n {
+                1 => served_record("req-1"),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        let (client, hits) = hub(script).await;
+        let requests = LocalRequests::new();
+        requests.seen();
+        let (waits, records) =
+            run_feed_with(client, Some(requests), |waits| waits.len() >= 8, |_| {}).await;
+        assert_eq!(request_ids(&records), vec!["req-1"]);
+        assert_eq!(hits.load(Ordering::SeqCst), 7);
+        // waits[0]: the settle after the request; waits[1]: the served
+        // stream ended; then each 404 waits the idle period.
+        assert!(
+            waits[0] <= AFTER_REQUEST_SETTLE + FIRST_CONNECT_SPREAD,
+            "{waits:?}"
+        );
+        assert_within(waits[1], RECONNECT_SPREAD, "after the served stream ended");
+        for (n, wait) in waits.iter().enumerate().skip(2) {
+            assert!(
+                (IDLE_LOW..=IDLE_HIGH).contains(wait),
+                "wait {n} after a 404 ({wait:?}) is not the idle period's: {waits:?}"
+            );
+        }
+    }
+
+    /// LRC-AREQ1 (B): when the recorder is ending (the agent exited and it
+    /// reads the last records), a session the hub has not served yet is
+    /// asked at once, not after a request that will not come, and after
+    /// each refusal again a settle later, so a short session's records
+    /// reach the recording before it is finalized.
+    #[tokio::test]
+    async fn an_ending_recorder_asks_at_once_then_a_settle_after_each_refusal() {
+        fn script(n: usize) -> Response {
+            match n {
+                1 | 2 => StatusCode::NOT_FOUND.into_response(),
+                _ => served_record("req-1"),
+            }
+        }
+        let (client, hits) = hub(script).await;
+        let requests = LocalRequests::new();
+        requests.ending();
+        let (waits, records) =
+            run_feed_with(client, Some(requests), |waits| waits.len() >= 3, |_| {}).await;
+        // The first ask had no wait before it (falsified by waiting for a
+        // request: the first wait would be the idle period's).
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "{waits:?}");
+        assert_eq!(
+            &waits[..2],
+            [AFTER_REQUEST_SETTLE; 2],
+            "each refusal waits the settle"
+        );
+        assert_within(waits[2], RECONNECT_SPREAD, "after the served stream ended");
+        assert_eq!(request_ids(&records), vec!["req-1"]);
     }
 
     /// The window of [`a_recorder_refused_with_404_backs_off_and_does_not_loop`].
     const TEN_MINUTES: Duration = Duration::from_secs(10 * 60);
 
     /// The most attempts the refusal backoff may make in [`TEN_MINUTES`].
-    /// Its full-jitter steps double from a second, so they average about
-    /// 4 minutes in all by the ninth attempt and 2.5 minutes each at the
-    /// cap: about a dozen attempts fit in ten minutes. A feed that loops
-    /// makes one a second, 600.
+    /// Its full-jitter steps double from a second toward
+    /// [`REFUSED_IDLE_PERIOD`], so they average about 4 minutes in all by
+    /// the ninth attempt: about a dozen attempts fit in ten minutes, fewer
+    /// as the steps keep growing. A feed that loops makes one a second, 600.
     const MOST_ATTEMPTS_IN_TEN_MINUTES: usize = 20;
 
     /// What [`refused_for_ten_minutes`] saw by the time its clock passed
@@ -567,7 +971,14 @@ mod tests {
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
         let rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0x0feed);
-        let feed = tokio::spawn(feed_records(client, "s-1".to_string(), tx, sleep, rng));
+        let feed = tokio::spawn(feed_records(
+            client,
+            "s-1".to_string(),
+            tx,
+            None,
+            sleep,
+            rng,
+        ));
         tokio::time::timeout(Duration::from_secs(120), switched.notified())
             .await
             .expect("the feed's clock passed ten minutes within the timeout");
@@ -589,9 +1000,11 @@ mod tests {
     }
 
     /// LRC-AREQ1 (M2f, "Recorders stop looping on 404"): against a hub that
-    /// answers `404` for the session, the recorder's feed makes at most the
-    /// refusal backoff's attempts in ten minutes, its steps growing past the
-    /// minute toward the 5-minute cap. Once the hub serves the session, the
+    /// answers `404` for the session, the recorder's feed (here one with no
+    /// request signal, which waits on the refusal backoff) makes at most the
+    /// backoff's attempts in ten minutes, its steps growing past the minute
+    /// toward [`REFUSED_IDLE_PERIOD`] (LRC-AREQ1 (B) raised the 5-minute cap
+    /// to it). Once the hub serves the session, the
     /// very next attempt (one wait later) connects and the record comes
     /// through. Control: a feed that loops, retrying every second, makes an
     /// attempt a second against the same hub, far over the bound.
@@ -629,8 +1042,8 @@ mod tests {
         assert_eq!(window.attempts, window.waits.len() - 1);
         let longest = window.waits.iter().max().copied().unwrap_or_default();
         assert!(
-            longest <= REFUSED_BACKOFF_CAP,
-            "waited {longest:?}, over the cap"
+            longest <= REFUSED_IDLE_PERIOD,
+            "waited {longest:?}, over the refusal ceiling"
         );
         assert!(
             longest > BACKOFF_CAP,

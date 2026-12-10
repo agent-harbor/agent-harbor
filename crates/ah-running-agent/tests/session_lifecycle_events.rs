@@ -228,3 +228,68 @@ async fn test_session_ended_persists_dormant_mapped_status() {
         );
     }
 }
+
+/// Session-Analytics M7 D2: a Manager resume that ends a park records what it
+/// ended, right after it and with its timestamp (`SessionResumedKind`), so the
+/// prevented-halts metric tells a question the Manager answered
+/// (`manager.answer`) from a turn end it followed (`manager.continue`). A
+/// person's resume records no kind (it is no prevented halt), and a wait
+/// marked without a kind records none either: the resume alone counts as the
+/// continuation it proves.
+#[tokio::test]
+async fn a_manager_resume_records_the_wait_it_ended() {
+    use ah_rest_api_contract::AwaitingInputKind;
+    let kinds_after_resume =
+        |events: &[SessionEvent]| -> Vec<(SessionDeliverer, Option<AwaitingInputKind>)> {
+            events
+                .iter()
+                .enumerate()
+                .filter_map(|(at, event)| match event {
+                    SessionEvent::SessionResumed(resumed) => Some((
+                        resumed.deliverer,
+                        match events.get(at + 1) {
+                            Some(SessionEvent::SessionResumedKind(kind)) => {
+                                assert_eq!(kind.timestamp, resumed.timestamp, "same timestamp");
+                                Some(kind.kind)
+                            }
+                            _ => None,
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+
+    // Parked on a question, resumed by the Manager.
+    let sink = Arc::new(RecordingSink::default());
+    let mut session = Session::live("sess-kind", mock_agent("sess-kind"));
+    session.set_lifecycle_sink(sink.clone());
+    session.await_input("fr-1");
+    session.resume(SessionDeliverer::Manager);
+    // Parked again, resumed by a person.
+    session.adopt(mock_agent("sess-kind"));
+    session.await_input("fr-2");
+    session.resume(SessionDeliverer::Human);
+    // A wait marked without a kind, resumed by the Manager.
+    session.adopt(mock_agent("sess-kind"));
+    session.set_awaiting_input(true);
+    session.resume(SessionDeliverer::Manager);
+    assert_eq!(
+        kinds_after_resume(&sink.events()),
+        vec![
+            (
+                SessionDeliverer::Manager,
+                Some(AwaitingInputKind::QuestionPending)
+            ),
+            (SessionDeliverer::Human, None),
+            (SessionDeliverer::Manager, None),
+        ]
+    );
+    assert!(
+        !sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::SessionResumedKind(k) if k.kind == AwaitingInputKind::Unknown)),
+        "an unknown kind is never recorded"
+    );
+}

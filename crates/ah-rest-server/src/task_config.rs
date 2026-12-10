@@ -1,0 +1,491 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! **Per-task configuration resolution** (`specs/Configuration.md` § "Key
+//! scopes" → "Per-task resolution").
+//!
+//! One daemon serves every workspace on the host, so a `task` key cannot be
+//! read from the directory the daemon happens to run in: each task resolves
+//! its configuration from its own inputs, and the daemon and the `ah agent
+//! start` it launches resolve the same inputs with the same function,
+//! [`resolve_task_configuration`].
+//!
+//! # The inputs
+//!
+//! [`TaskConfigInputs`] names them explicitly:
+//!
+//! - the task's **workspace root** (the session's workspace path), from which
+//!   the workspace is detected and its selected configuration source read
+//!   (`ah_core::workspace_source`), with the **enrolled source** the daemon's
+//!   workspace catalog records for it, which decides the tier the loaded
+//!   revision earns;
+//! - the **repository root** found from the workspace root by Repository
+//!   discovery (`config_core::paths::discover_repo_root`), whose repo and
+//!   repo-user files are read;
+//! - the **database layers** selected by the task's organization, team,
+//!   workspace identity and catalog repository, exactly as the server's
+//!   session resolution selects them
+//!   ([`crate::config::assemble_db_injected_layers`]), carried as documents;
+//! - the launch's own flags, passed to the resolver by the caller.
+//!
+//! The daemon's working directory is never an input. The daemon's environment
+//! is not one either: the environment layer is the resolving process's own
+//! (Configuration.md open question 6 leaves it so).
+//!
+//! # How the launched process gets them
+//!
+//! [`gather_task_config_inputs`] collects the inputs once per launch, the
+//! executor writes them to an owner-only file in the session's private launch
+//! directory ([`write_task_config_file`]) and names it to the launcher in
+//! [`TASK_CONFIG_ENV`], one of the control-plane variables a launch carries and
+//! scrubs before the agent runs. The launcher reads the file once and resolves
+//! every configuration of the task from it, so both processes see the same
+//! layers, and a running task keeps the resolution it launched with.
+//!
+//! The database layers travel as documents rather than as selectors: the
+//! launched process does not open the daemon's database (a hosted server keeps
+//! it in PostgreSQL, and a launch holds no descriptor on it), and documents
+//! read once cannot change under a running task.
+
+use std::path::{Path, PathBuf};
+
+use ah_local_db::{CatalogWorkspace, Database, SessionConfigScope, WorkspaceCatalog};
+use anyhow::Context as _;
+use config_core::workspace_file::{EnrolledSource, SourceLocator, SourceRevision};
+use config_core::{InjectedLayer, Scope};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as J;
+
+/// The environment variable naming the file of a launch's
+/// [`TaskConfigInputs`], set by the executor on the launch and read by the
+/// launcher (`ah agent start` and the direct launchers) before it scrubs it.
+pub const TASK_CONFIG_ENV: &str = "AH_TASK_CONFIG";
+
+/// The file name of a launch's inputs in its session's launch directory.
+pub const TASK_CONFIG_FILE_NAME: &str = "task-config.json";
+
+/// The format tag of [`TaskConfigInputs`], so a launcher of another version
+/// refuses a file it does not understand instead of misreading it.
+pub const TASK_CONFIG_FORMAT: &str = "ah.task-config-inputs.v1";
+
+/// The inputs of one task's configuration resolution (module documentation).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskConfigInputs {
+    /// [`TASK_CONFIG_FORMAT`].
+    pub format: String,
+    /// The task's workspace root (the session's workspace path). `None` for a
+    /// task with no workspace: only the host and database layers apply.
+    pub workspace_root: Option<PathBuf>,
+    /// The identity of the workspace detected at [`Self::workspace_root`]
+    /// when the inputs were gathered. The enrolled source below is that
+    /// workspace's, and is applied only to a workspace of the same identity.
+    pub workspace_id: Option<String>,
+    /// The enrolled source the workspace catalog records for that workspace,
+    /// when its enrollment is in force and names a revision.
+    pub enrolled_source: Option<TaskEnrolledSource>,
+    /// The repository root found from the workspace root by Repository
+    /// discovery (the workspace root itself when it is in no repository).
+    pub repo_root: Option<PathBuf>,
+    /// The database layers, lowest precedence first.
+    pub db_layers: Vec<TaskDbLayer>,
+}
+
+/// An enrolled workspace-file source: the repository, the file's path in it
+/// and the enrolled commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEnrolledSource {
+    pub repository: String,
+    pub path: String,
+    pub revision: String,
+}
+
+/// The database scope a [`TaskDbLayer`] is merged at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskDbScope {
+    Org,
+    Team,
+    Workspace,
+    Repo,
+}
+
+impl TaskDbScope {
+    fn from_scope(scope: Scope) -> Option<Self> {
+        match scope {
+            Scope::DbOrg => Some(Self::Org),
+            Scope::DbTeam => Some(Self::Team),
+            Scope::DbWorkspace => Some(Self::Workspace),
+            Scope::DbRepo => Some(Self::Repo),
+            _ => None,
+        }
+    }
+
+    fn scope(self) -> Scope {
+        match self {
+            Self::Org => Scope::DbOrg,
+            Self::Team => Scope::DbTeam,
+            Self::Workspace => Scope::DbWorkspace,
+            Self::Repo => Scope::DbRepo,
+        }
+    }
+}
+
+/// One database layer: one named fragment's document (with its `enforced`
+/// pins) at its scope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDbLayer {
+    pub scope: TaskDbScope,
+    pub document: J,
+    pub fragment: Option<String>,
+}
+
+impl TaskDbLayer {
+    fn injected(&self) -> InjectedLayer {
+        InjectedLayer {
+            scope: self.scope.scope(),
+            json: self.document.clone(),
+            fragment: self.fragment.clone(),
+        }
+    }
+}
+
+impl TaskConfigInputs {
+    /// Inputs naming no workspace and no database layer: a resolution of the
+    /// host layers and the launch's flags alone.
+    pub fn empty() -> Self {
+        Self {
+            format: TASK_CONFIG_FORMAT.to_string(),
+            workspace_root: None,
+            workspace_id: None,
+            enrolled_source: None,
+            repo_root: None,
+            db_layers: Vec::new(),
+        }
+    }
+
+    /// The enrolled source as `config_core` judges it. A revision that does
+    /// not parse is no enrolled source: an unknown answer costs trust.
+    fn enrolled(&self) -> Option<EnrolledSource> {
+        let source = self.enrolled_source.as_ref()?;
+        Some(EnrolledSource {
+            locator: SourceLocator {
+                repository: source.repository.clone(),
+                path: source.path.clone(),
+            },
+            revision: SourceRevision::parse(&source.revision).ok()?,
+        })
+    }
+}
+
+/// One task's resolution: the merged configuration and what it was resolved
+/// from.
+#[derive(Debug)]
+pub struct TaskResolution {
+    /// The merged configuration with its provenance.
+    pub resolved: config_core::Resolved,
+    /// The file layers' paths (the repository's, at the inputs' repository
+    /// root).
+    pub paths: config_core::paths::Paths,
+    /// The workspace detected at the inputs' workspace root.
+    pub workspace: Option<ah_core::workspace::Workspace>,
+    /// Its selected configuration source and what came of reading it.
+    pub source: Option<ah_core::workspace_source::WorkspaceSource>,
+}
+
+/// Resolve a task's configuration from `inputs`: the host files, the selected
+/// source's workspace file at the tier its loaded revision earns, the
+/// repository's files at the inputs' repository root, the database layers,
+/// the resolving process's environment, the launch's `--config` file
+/// (`cli_config`) and its flags (`flags`), with `extra` caller-built layers
+/// (the built-in Extensions' default enablement) merged at their own scopes.
+///
+/// The one resolver of a task's configuration: the daemon's executor and the
+/// launched `ah agent start` both call it, with the same inputs. It reads
+/// files and may run `git` to read a pinned workspace-file revision, so an
+/// async caller runs it on the blocking pool.
+///
+/// # Errors
+///
+/// As [`config_core::load_all_with_workspace_file`] under
+/// [`config_core::FileLayerPolicy::IgnoreInvalid`]: a layer that does not load
+/// is recorded in [`config_core::Resolved::layer_errors`], not returned.
+pub fn resolve_task_configuration(
+    inputs: &TaskConfigInputs,
+    flags: Option<&J>,
+    cli_config: Option<&Path>,
+    extra: &[InjectedLayer],
+) -> anyhow::Result<TaskResolution> {
+    anyhow::ensure!(
+        inputs.format == TASK_CONFIG_FORMAT,
+        "the task configuration inputs are in format {:?}; this version reads {TASK_CONFIG_FORMAT:?}",
+        inputs.format
+    );
+    let workspace = inputs.workspace_root.as_deref().and_then(ah_core::workspace::detect_workspace);
+    // The enrolled source the daemon read belongs to the workspace it
+    // detected; a different workspace at the same path earns nothing from it.
+    let enrolled = workspace
+        .as_ref()
+        .filter(|workspace| inputs.workspace_id.as_deref() == Some(workspace.id.as_str()))
+        .and_then(|_| inputs.enrolled());
+    let source = workspace.as_ref().map(|workspace| {
+        ah_core::workspace_source::resolve_workspace_source(workspace, enrolled.as_ref())
+    });
+    let mut paths = config_core::paths::discover_paths(inputs.repo_root.as_deref());
+    paths.cli_config = cli_config.map(Path::to_path_buf);
+    let mut injected: Vec<InjectedLayer> =
+        inputs.db_layers.iter().map(TaskDbLayer::injected).collect();
+    injected.extend_from_slice(extra);
+    let resolved = config_core::load_all_with_workspace_file(
+        &paths,
+        flags,
+        &injected,
+        source.as_ref().and_then(|source| source.layer()),
+        config_core::FileLayerPolicy::IgnoreInvalid,
+    )?;
+    Ok(TaskResolution {
+        resolved,
+        paths,
+        workspace,
+        source,
+    })
+}
+
+/// The enrolled source recorded in a workspace catalog row, for the
+/// workspace-file trust decision: `None` — untrusted — for a revoked
+/// enrollment, or one with no revision (a `db-only` source, or a root source
+/// that had no committed file).
+pub fn enrolled_source(record: &CatalogWorkspace) -> Option<EnrolledSource> {
+    let source = record.enrollment.active_source()?;
+    let (Some(repository), Some(path), Some(revision)) =
+        (&source.repository, &source.path, &source.revision)
+    else {
+        return None;
+    };
+    Some(EnrolledSource {
+        locator: SourceLocator {
+            repository: repository.clone(),
+            path: path.clone(),
+        },
+        revision: SourceRevision::parse(revision).ok()?,
+    })
+}
+
+/// Gather the inputs of a task of `scope` whose workspace is `workspace_root`:
+/// the workspace detected there and the enrolled source `db`'s catalog
+/// records for it (in the task's organization), the repository root
+/// discovered from it, and the database layers `scope` selects.
+///
+/// A workspace root that is not a directory contributes nothing: the task
+/// resolves its host and database layers.
+///
+/// # Errors
+///
+/// The database layers or the catalog cannot be read. Configuration decides
+/// what a task may do, so a task whose layers cannot be read is not resolved
+/// without them.
+pub async fn gather_task_config_inputs(
+    db: &Database,
+    scope: &SessionConfigScope,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<TaskConfigInputs> {
+    let selectors = crate::config::DbLayerSelectors::for_session(scope);
+    let db_layers = crate::config::assemble_db_injected_layers(db, &selectors)
+        .await
+        .map_err(|error| anyhow::anyhow!("failed to assemble database config layers: {error}"))?
+        .into_iter()
+        .filter_map(|layer| {
+            Some(TaskDbLayer {
+                scope: TaskDbScope::from_scope(layer.scope)?,
+                document: layer.json,
+                fragment: layer.fragment,
+            })
+        })
+        .collect();
+    let mut inputs = TaskConfigInputs {
+        db_layers,
+        ..TaskConfigInputs::empty()
+    };
+    let Some(root) = workspace_root.filter(|root| root.is_dir()) else {
+        return Ok(inputs);
+    };
+    inputs.workspace_root = Some(root.to_path_buf());
+    inputs.repo_root =
+        Some(config_core::paths::discover_repo_root(root).unwrap_or_else(|| root.to_path_buf()));
+    let Some(workspace) = ah_core::workspace::detect_workspace(root) else {
+        return Ok(inputs);
+    };
+    if workspace.id_kind == ah_core::workspace::WorkspaceIdKind::Enrolled {
+        let mut tx = db.begin_tenant_tx(&scope.org_id).await?;
+        let record = WorkspaceCatalog::get(tx.as_mut(), &scope.org_id, &workspace.id)
+            .await
+            .with_context(|| format!("read the catalog record of workspace {}", workspace.id))?;
+        tx.commit().await?;
+        inputs.enrolled_source =
+            record.as_ref().and_then(enrolled_source).map(|source| TaskEnrolledSource {
+                repository: source.locator.repository,
+                path: source.locator.path,
+                revision: source.revision.as_str().to_string(),
+            });
+    }
+    inputs.workspace_id = Some(workspace.id);
+    Ok(inputs)
+}
+
+/// Write `inputs` into the session's private launch directory `dir` as
+/// [`TASK_CONFIG_FILE_NAME`], owner-only, and answer its path for
+/// [`TASK_CONFIG_ENV`]. A file a previous launch of the session left is
+/// replaced.
+///
+/// # Errors
+///
+/// The directory cannot be prepared or the file cannot be written.
+pub fn write_task_config_file(dir: &Path, inputs: &TaskConfigInputs) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("prepare {} for the task configuration", dir.display()))?;
+    let path = dir.join(TASK_CONFIG_FILE_NAME);
+    let bytes = serde_json::to_vec(inputs).context("serialize the task configuration inputs")?;
+    // Replace rather than overwrite in place: an existing file keeps its mode,
+    // and a planted symlink would be followed by an open for writing.
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("replace {}", path.display()));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).with_context(|| format!("create {}", path.display()))?;
+    std::io::Write::write_all(&mut file, &bytes)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// Read the inputs a launch was handed in `path`.
+///
+/// # Errors
+///
+/// The file cannot be read, is not [`TaskConfigInputs`], or is in another
+/// format.
+pub fn read_task_config_file(path: &Path) -> anyhow::Result<TaskConfigInputs> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read the task configuration inputs {}", path.display()))?;
+    let inputs: TaskConfigInputs = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse the task configuration inputs {}", path.display()))?;
+    anyhow::ensure!(
+        inputs.format == TASK_CONFIG_FORMAT,
+        "{} is in format {:?}; this version reads {TASK_CONFIG_FORMAT:?}",
+        path.display(),
+        inputs.format
+    );
+    Ok(inputs)
+}
+
+/// The inputs `session`'s task resolves: those its launch recorded in
+/// `launch_dir` (a running task keeps the resolution it launched with), else
+/// gathered now from its workspace path and `scope`.
+///
+/// # Errors
+///
+/// As [`gather_task_config_inputs`]. A recorded file that cannot be read is
+/// not an error: the inputs are gathered again.
+pub async fn session_task_config(
+    db: &Database,
+    session: &ah_rest_api_contract::Session,
+    scope: &SessionConfigScope,
+    launch_dir: &Path,
+) -> anyhow::Result<TaskConfigInputs> {
+    let recorded = launch_dir.join(TASK_CONFIG_FILE_NAME);
+    if recorded.is_file() {
+        match read_task_config_file(&recorded) {
+            Ok(inputs) => return Ok(inputs),
+            Err(error) => tracing::warn!(
+                session_id = %session.id,
+                error = %format!("{error:#}"),
+                "the task configuration its launch recorded cannot be read; resolving again"
+            ),
+        }
+    }
+    gather_task_config_inputs(db, scope, session_workspace_root(session).as_deref()).await
+}
+
+/// The workspace root of `session`: its workspace path, when it has one.
+pub fn session_workspace_root(session: &ah_rest_api_contract::Session) -> Option<PathBuf> {
+    (!session.workspace.mount_path.is_empty()).then(|| PathBuf::from(&session.workspace.mount_path))
+}
+
+/// [`resolve_task_configuration`] on the blocking pool, with no flags and no
+/// extra layers: the daemon's own reads of a task key.
+///
+/// # Errors
+///
+/// As [`resolve_task_configuration`], or the blocking task failed.
+pub async fn resolve_task_configuration_blocking(
+    inputs: TaskConfigInputs,
+    extra: Vec<InjectedLayer>,
+) -> anyhow::Result<config_core::Resolved> {
+    tokio::task::spawn_blocking(move || {
+        resolve_task_configuration(&inputs, None, None, &extra).map(|task| task.resolved)
+    })
+    .await
+    .context("the task configuration resolution failed")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The inputs survive the file the executor writes and the launcher reads,
+    /// and a file in another format is refused rather than misread.
+    #[test]
+    fn inputs_round_trip_through_the_launch_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inputs = TaskConfigInputs {
+            workspace_root: Some(dir.path().join("ws")),
+            workspace_id: Some("ws_01J0000000000000000000000".to_string()),
+            enrolled_source: Some(TaskEnrolledSource {
+                repository: ".".to_string(),
+                path: ".agents/workspace.toml".to_string(),
+                revision: "0".repeat(40),
+            }),
+            repo_root: Some(dir.path().join("ws")),
+            db_layers: vec![TaskDbLayer {
+                scope: TaskDbScope::Org,
+                document: serde_json::json!({"inbox": {"default-priority": "high"}}),
+                fragment: Some("inbox".to_string()),
+            }],
+            ..TaskConfigInputs::empty()
+        };
+        let path = write_task_config_file(dir.path(), &inputs).expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "owner-only");
+        }
+        assert_eq!(read_task_config_file(&path).expect("read"), inputs);
+        // A second launch of the session replaces it.
+        let path = write_task_config_file(dir.path(), &TaskConfigInputs::empty()).expect("rewrite");
+        assert_eq!(
+            read_task_config_file(&path).expect("read"),
+            TaskConfigInputs::empty()
+        );
+
+        let mut other = serde_json::to_value(&inputs).expect("json");
+        other["format"] = serde_json::json!("ah.task-config-inputs.v0");
+        std::fs::write(&path, other.to_string()).expect("write");
+        let error = read_task_config_file(&path).expect_err("another format");
+        assert!(
+            format!("{error:#}").contains("this version reads"),
+            "{error:#}"
+        );
+    }
+}

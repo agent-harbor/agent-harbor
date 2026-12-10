@@ -303,7 +303,7 @@ fn read_secret_half(args: &AwsAddArgs) -> Result<Secret> {
             .context("reading the secret access key from stdin")?;
         return Ok(Secret::new(text.trim().to_string()));
     }
-    match std::env::var(SECRET_ACCESS_KEY_ENV) {
+    match ah_proc_contain::server_secrets::var(SECRET_ACCESS_KEY_ENV) {
         Ok(v) if !v.trim().is_empty() => Ok(Secret::new(v.trim().to_string())),
         _ => bail!(
             "the secret access key is not set: export {SECRET_ACCESS_KEY_ENV} or pass --secret-stdin \

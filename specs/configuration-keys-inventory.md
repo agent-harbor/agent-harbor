@@ -307,6 +307,30 @@ rather than restates:
   `agent-config.auto-memory`, `agent-config.commit-attribution`,
   `agent-config.ui.{theme,notifications,status-line}` (user layers only)
   - **Sources**: Shared-Agent-Configuration/Session-Settings.md
+- `agent-config.{checkpointing,compaction.auto,compaction.threshold,context-window,max-turns,
+headless-timeout,session-retention-days,prompt-history,session-titles,ask-user,output-style}`,
+  `agent-config.output-styles.<name>.*`, `agent-config.context.read-other-agents`,
+  `agent-config.{disabled-tools,subagent-delegation,web-search,web-fetch,shell-timeout-secs}`,
+  `agent-config.{shell,tool-environment,additional-directories}` (**security-critical**),
+  `agent-config.dangerous-command-guard` (**security-critical**, monotonic),
+  `agent-config.agents.<agent>.{fallback-models,secondary-model,keymap}`,
+  `agent-config.ui.{vim-mode,editor,screen,show-thinking,transcript-detail,show-costs,tips}`
+  (user layers only)
+  - **Sources**: Shared-Agent-Configuration/Session-Settings.md § Session behaviour, § Tools and
+    shell, § Terminal presentation
+- `agent-config.agent-sandbox.*` (`enabled`, `filesystem`, `writable-paths`, `denied-paths`,
+  `network`, `allowed-domains`, `denied-domains`, `auto-allow-shell`, `strict`) -
+  **security-critical**, monotonic
+  - **Sources**: Shared-Agent-Configuration/Agent-Sandbox.md
+- `agent-config.lsp.enabled`, `agent-config.lsp.servers.<name>.*` (`command`, `env`, `languages`,
+  `agents`, `enabled`, `required`) - servers **security-critical**
+  - **Sources**: Shared-Agent-Configuration/LSP.md
+- `agent-config.agents.<agent>.<key>`: the per-agent form of every shared key (same type and
+  rules; beats the shared value for that agent), the single-agent keys (those marked SC are
+  **security-critical**), `agent-config.agents.<agent>.native` and `.native-files.<id>` (the
+  native pass-through, every leaf **security-critical**)
+  - **Sources**: Shared-Agent-Configuration/README.md § Per-agent forms and precedence;
+    Shared-Agent-Configuration/Agent-Specific.md
 
 The security-critical classes are `ah_config_types::policy_floor::SecurityCriticalKey`'s
 `AgentConfig*` entries. A repository or workspace layer's value of one is withheld until the user
@@ -557,14 +581,18 @@ Configuration keys (re-read on every scheduler tick):
 - `cloud.launch.preflight-max-age`, `cloud.launch.canary-timeout`, `cloud.launch.min-spacing`,
   `cloud.launch.launch-timeout` (durations, defaults `6h`, `15m`, `20s`, `3m`) - The preflight's
   validity, the canary's bound, the spacing between launches on a host and one run's bound
+- `cloud.launch.provision-wait` (duration, default `60s`) - How long a launch follows its new
+  session until the sandbox is provisioned or refused
 - `cloud.launch.max-in-flight` (integer, default 1), `cloud.launch.max-load` (number, default the
   logical CPU count) - The host gate's concurrency and load threshold
 - `cloud.launch.clones-dir` (string path, default `<state dir>/cloud-clones`) - The
   shared clones, one per repository per host
 - `cloud.launch.headroom-floor`, `cloud.launch.session-share` (numbers, defaults `0.05`, `0.003`) -
   The usage floor and the per-session share of the weekly window
+- `cloud.launch.environment` (string, an environment id or name, default none) - The cloud
+  environment launched sessions run in (Claude Code's `remote.defaultEnvironmentId`)
 - `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
-session-share}`) - One account the launcher may use, its config dir and its overrides
+session-share, environment}`) - One account the launcher may use, its config dir and its overrides
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: preflight, launcher and depletion policy (CLD-M3)"
 
@@ -719,6 +747,50 @@ resolves and floors them and passes them to the recorder, which owns the launch:
 **Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
 `AntiHaltingSettings`)
 
+### 6f1. Overload Resume (ah-command-trace-server, ah-recorder, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-command-trace-server` (`OverloadResumeSettings`, `settings_notices`);
+handed to the recorder by `ah-cli` (`live_anti_halting::overload_resume_config`, for
+`ah agent record` and the direct launchers) as `ah_recorder::overload_resume::OverloadResumeConfig`,
+which the recorder's overload-resume rule runs under
+
+Configuration keys (under `[anti_halting.overload_resume]`; `max_attempts`, `prompt` and
+`max_hold` are read from trusted scopes only by `ah-cli`'s `security_floor::floor_overload_resume`, the same
+mechanism as the investigator subsection: a repository's value is ignored and reported). The
+underscore spelling is the only one accepted, because the floor matches the literal dotted
+path. A refused value makes `[anti_halting]` unusable, and the recorder then runs with the
+defaults and says so:
+
+- `anti_halting.overload_resume.max_attempts` (integer, default `1000`) - Scheduled wakes an
+  overload-resume episode may take before it closes as `attempts_exhausted`; `0` disables
+  overload resume, and a turn that ends after a hand-off then opens no episode. Trusted scopes
+  only
+  - **Sources**: Halt-Discovery.md §"Resuming after an overload the proxy could not absorb"
+    (HD-AREQ6), Configuration.md §"`[anti_halting.overload_resume]` Section"
+- `anti_halting.overload_resume.first_interval` (duration text, default `"2m"`) - The first
+  wait after the stopped turn; the wait doubles after each wake. Needs a unit (a bare number
+  is refused) and must be longer than zero and no longer than `max_interval`
+  - **Sources**: Halt-Discovery.md §"The recorder resumes the session" (Schedule)
+- `anti_halting.overload_resume.max_interval` (duration text, default `"15m"`) - The longest
+  wait; the schedule stays at it once the doubling reaches it. Needs a unit
+  - **Sources**: Halt-Discovery.md §"The recorder resumes the session" (Schedule)
+- `anti_halting.overload_resume.prompt` (string, default `"The session was interrupted due to
+Codex server overload. Please resume all work. (Sent automatically by Agent Harbor.)"`) -
+  What the recorder types into the session to resume it; must not be empty. Trusted scopes
+  only
+  - **Sources**: Halt-Discovery.md §"The recorder resumes the session" (Resume)
+- `anti_halting.overload_resume.max_hold` (duration text, default `"60m"`) - The longest the
+  capture proxy holds one agent turn in total on provider overloads, across the agent's
+  re-sends; past it each overload is handed back at once and the resume schedule takes over.
+  Counted afresh for each turn the recorder begins (its resume prompt, a human's input).
+  Needs a unit and must be at least 1ms. Not read by the recorder's schedule: `ah agent
+record` declares it to the capture proxy of the command it records
+  (`AH_OVERLOAD_MAX_TURN_HOLD_MS`, `llm-api-proxy`'s `OverloadPolicy::max_turn_hold_ms`), and
+  only while the resume is on. Trusted scopes only
+  - **Sources**: Halt-Discovery.md §"One turn's hold is capped" (HD-AREQ7)
+
+**Subsystem Config Type**: `OverloadResumeSettings` (inside `AntiHaltingSettings`)
+
 ### 6g. Repository State Fetcher (ah-config-types, ah-repository-fetcher, ah-rest-server, ah-cli crates)
 
 **Primary Crate**: `ah-config-types` (`RepositoryFetcherConfig`, its `validate`, and
@@ -727,9 +799,9 @@ resolves and floors them and passes them to the recorder, which owns the launch:
 server's TOML file (`[repository-fetcher]`, unknown keys refused) and the daemon's own
 configuration (`ah-cli` `repository_fetcher_config`) go through (milestone RSF-M1 stage 4)
 
-Configuration keys (all security-critical, `TrustedScopesOnly`: a repository's or an
-un-enrolled workspace file's value is ignored and reported by `ah config --explain-security`;
-the daemon reads the section only from the system, managed and user files). Durations are
+Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope,
+[Key scopes](#key-scopes): the loader admits the section only from the system, managed and user
+files and reports every refused value in `ah config --explain-security`). Durations are
 strings in the configuration duration syntax and must be positive:
 
 - `repository-fetcher.enabled` (boolean, default `true`) - Background fetching; off, the
@@ -774,9 +846,8 @@ shared machine-wide reader `host_section`); applied to
 server's TOML file (`[badges]`, unknown keys refused) and the daemon's own configuration
 (`ah-cli` `badges_config`) both use (badge milestone M6, D7; approved 2026-11-26 by operator, relayed by fm-mgr)
 
-Configuration keys (both security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
-proposal; the daemon and `ah server start` read the section only from the system, managed and user
-files):
+Configuration keys (both security-critical, `TrustedScopesOnly`; `host` scope, [Key scopes](#key-scopes):
+the loader admits the section only from the system, managed and user files):
 
 - `badges.merge-detector-interval` (duration, default `1m`, at least `10s`) - Cadence of the
   detector's full pass, candidate refresh and delivery retries
@@ -799,9 +870,8 @@ start` it turns only the detector off (logged with the key).
 (`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
 `vcs_activity_config`) both use (VAM-M1, VAM-M2, VAM-M3 and VAM-M4; approved 2026-11-29 by operator, relayed by fm-mgr)
 
-Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
-proposal; the daemon and `ah server start` read the section only from the system, managed and user
-files):
+Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope, [Key scopes](#key-scopes):
+the loader admits the section only from the system, managed and user files):
 
 - `vcs-activity-metrics.enabled` (bool, default `false`) - Count at all, the local report included
 - `vcs-activity-metrics.include-repos` (array of globs, default `["**"]`) - Repositories counted
@@ -944,6 +1014,127 @@ Configuration keys:
 
 **Subsystem Config Type**: `TomlUsageSummaryConfig` → `ServerConfig::usage_summary_keep_alive_millis`
 
+## Key scopes
+
+The scope of every configuration key
+([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)),
+as `ah_config_types::key_scopes::KEY_SCOPES` declares it. A row names a key
+or a section; a key takes the row of the longest prefix that matches it, so a
+section's row covers its keys unless a longer row names one, and a `*`
+segment stands for one name of a table keyed by name. Process input (the
+reading process's environment, `--config` and flags) applies to the `host`
+and `host-narrowable` keys only. Every key the configuration schema describes
+and every security-critical key matches a row (tested by `config-core`'s
+`tests/key_scopes.rs`). (approval: pending: the classification.)
+
+| Key or section                                      | Scope             | Process input                                   | Narrowing   | Org-scoped |
+| --------------------------------------------------- | ----------------- | ----------------------------------------------- | ----------- | ---------- |
+| `badges`                                            | `host`            | not admitted                                    | —           | —          |
+| `cloud.aws`                                         | `host`            | not admitted                                    | —           | —          |
+| `cloud.public-address`                              | `host`            | not admitted                                    | —           | —          |
+| `credentials.account-limits`                        | `host`            | not admitted                                    | —           | —          |
+| `credentials.account-limits.probe.enabled`          | `host-narrowable` | not admitted                                    | turn off    | yes        |
+| `credentials.account-limits.probe.exclude-accounts` | `host-narrowable` | not admitted                                    | add entries | yes        |
+| `daemon`                                            | `host`            | not admitted                                    | —           | —          |
+| `daemon.idle-timeout-secs`                          | `host`            | admitted: `ah server start --idle-timeout` flag | —           | —          |
+| `enrollment`                                        | `host`            | not admitted                                    | —           | —          |
+| `fleet-balance`                                     | `host`            | admitted: AH*FLEET_BALANCE*\* environment       | —           | —          |
+| `inbox`                                             | `host`            | not admitted                                    | —           | —          |
+| `network.quic-handshake-timeout`                    | `host`            | not admitted                                    | —           | —          |
+| `repository-fetcher`                                | `host`            | not admitted                                    | —           | —          |
+| `repository-fetcher.enabled`                        | `host`            | not admitted                                    | —           | yes        |
+| `repository-fetcher.exclude`                        | `host-narrowable` | not admitted                                    | add entries | yes        |
+| `servers.*.device_name`                             | `host`            | not admitted                                    | —           | —          |
+| `servers.*.enroll`                                  | `host`            | not admitted                                    | —           | —          |
+| `servers.*.join_vault`                              | `host`            | not admitted                                    | —           | —          |
+| `servers.*.vault_fingerprint`                       | `host`            | not admitted                                    | —           | —          |
+| `supervision`                                       | `host`            | not admitted                                    | —           | —          |
+| `user-config-location`                              | `host`            | admitted: AH_USER_CONFIG_LOCATION               | —           | —          |
+| `vcs-activity-metrics`                              | `host`            | not admitted                                    | —           | —          |
+| `agent-config`                                      | `task`            | —                                               | —           | —          |
+| `agent-session-user`                                | `task`            | —                                               | —           | —          |
+| `anti-halting`                                      | `task`            | —                                               | —           | —          |
+| `anti_halting`                                      | `task`            | —                                               | —           | —          |
+| `areq-ledger`                                       | `task`            | —                                               | —           | —          |
+| `branch`                                            | `task`            | —                                               | —           | —          |
+| `breakage-reports`                                  | `task`            | —                                               | —           | —          |
+| `browser-automation`                                | `task`            | —                                               | —           | —          |
+| `browser-profile`                                   | `task`            | —                                               | —           | —          |
+| `capability_policy`                                 | `task`            | —                                               | —           | —          |
+| `captcha-solver`                                    | `task`            | —                                               | —           | —          |
+| `chatgpt-username`                                  | `task`            | —                                               | —           | —          |
+| `cloud`                                             | `task`            | —                                               | —           | —          |
+| `codex-workspace`                                   | `task`            | —                                               | —           | —          |
+| `credentials`                                       | `task`            | —                                               | —           | —          |
+| `data-sources`                                      | `task`            | —                                               | —           | —          |
+| `default-agents`                                    | `task`            | —                                               | —           | —          |
+| `enforced`                                          | `task`            | —                                               | —           | —          |
+| `execution-profiles`                                | `task`            | —                                               | —           | —          |
+| `experimental`                                      | `task`            | —                                               | —           | —          |
+| `experimental-features`                             | `task`            | —                                               | —           | —          |
+| `extensions`                                        | `task`            | —                                               | —           | —          |
+| `fleet`                                             | `task`            | —                                               | —           | —          |
+| `fleet_manager`                                     | `task`            | —                                               | —           | —          |
+| `history`                                           | `task`            | —                                               | —           | —          |
+| `history-accounts`                                  | `task`            | —                                               | —           | —          |
+| `import`                                            | `task`            | —                                               | —           | —          |
+| `inbound-email`                                     | `task`            | —                                               | —           | —          |
+| `inbox.default-priority`                            | `task`            | —                                               | —           | —          |
+| `intents`                                           | `task`            | —                                               | —           | —          |
+| `llm-provider`                                      | `task`            | —                                               | —           | —          |
+| `llm-providers`                                     | `task`            | —                                               | —           | —          |
+| `llm-proxy`                                         | `task`            | —                                               | —           | —          |
+| `log-level`                                         | `task`            | —                                               | —           | —          |
+| `manager`                                           | `task`            | —                                               | —           | —          |
+| `manager_agent`                                     | `task`            | —                                               | —           | —          |
+| `milestones`                                        | `task`            | —                                               | —           | —          |
+| `monitoring`                                        | `task`            | —                                               | —           | —          |
+| `network`                                           | `task`            | —                                               | —           | —          |
+| `notifications`                                     | `task`            | —                                               | —           | —          |
+| `org`                                               | `task`            | —                                               | —           | —          |
+| `plugin-host`                                       | `task`            | —                                               | —           | —          |
+| `project-materializers`                             | `task`            | —                                               | —           | —          |
+| `remote-server`                                     | `task`            | —                                               | —           | —          |
+| `rendezvous`                                        | `task`            | —                                               | —           | —          |
+| `repo`                                              | `task`            | —                                               | —           | —          |
+| `research`                                          | `task`            | —                                               | —           | —          |
+| `sandbox`                                           | `task`            | —                                               | —           | —          |
+| `sandbox-profile`                                   | `task`            | —                                               | —           | —          |
+| `sandbox-profiles`                                  | `task`            | —                                               | —           | —          |
+| `screen-activity`                                   | `task`            | —                                               | —           | —          |
+| `secret-shielding`                                  | `task`            | —                                               | —           | —          |
+| `semantic-index`                                    | `task`            | —                                               | —           | —          |
+| `server`                                            | `task`            | —                                               | —           | —          |
+| `servers`                                           | `task`            | —                                               | —           | —          |
+| `service-base-url`                                  | `task`            | —                                               | —           | —          |
+| `session`                                           | `task`            | —                                               | —           | —          |
+| `sharing`                                           | `task`            | —                                               | —           | —          |
+| `spend`                                             | `task`            | —                                               | —           | —          |
+| `starting-points`                                   | `task`            | —                                               | —           | —          |
+| `step-up`                                           | `task`            | —                                               | —           | —          |
+| `sudo`                                              | `task`            | —                                               | —           | —          |
+| `supervision.launch`                                | `task`            | —                                               | —           | —          |
+| `task`                                              | `task`            | —                                               | —           | —          |
+| `telemetry`                                         | `task`            | —                                               | —           | —          |
+| `upgrades`                                          | `task`            | —                                               | —           | —          |
+| `default-split-mode`                                | `invocation`      | —                                               | —           | —          |
+| `editor`                                            | `invocation`      | —                                               | —           | —          |
+| `editor-open-command`                               | `invocation`      | —                                               | —           | —          |
+| `editor-placement`                                  | `invocation`      | —                                               | —           | —          |
+| `fleet-followers`                                   | `invocation`      | —                                               | —           | —          |
+| `fleetctl`                                          | `invocation`      | —                                               | —           | —          |
+| `keymap`                                            | `invocation`      | —                                               | —           | —          |
+| `multiplexer-navigation`                            | `invocation`      | —                                               | —           | —          |
+| `session-viewer`                                    | `invocation`      | —                                               | —           | —          |
+| `terminal-multiplexer`                              | `invocation`      | —                                               | —           | —          |
+| `tui`                                               | `invocation`      | —                                               | —           | —          |
+| `tui-font`                                          | `invocation`      | —                                               | —           | —          |
+| `tui-font-style`                                    | `invocation`      | —                                               | —           | —          |
+| `tui-user-shell`                                    | `invocation`      | —                                               | —           | —          |
+| `ui`                                                | `invocation`      | —                                               | —           | —          |
+| `ui-default`                                        | `invocation`      | —                                               | —           | —          |
+| `workspace-tools`                                   | `invocation`      | —                                               | —           | —          |
+
 ## Implementation Notes
 
 1. **Configuration Loading**: The `ah-cli` crate is responsible for loading configuration from all layers (system, user, repo, repo-user, environment, CLI flags) and creating the unified `Config` struct.
@@ -952,7 +1143,7 @@ Configuration keys:
 
 3. **Schema Validation**: All configuration is validated against the JSON schema in `specs/schemas/config.schema.json`.
 
-4. **Environment Variables**: All keys support `AH_*` prefixed environment variables with underscores instead of dots/dashes.
+4. **Environment Variables**: All keys support `AH_*` prefixed environment variables with underscores instead of dots/dashes, except that a `host` or `host-narrowable` key's environment value is refused unless its scope admits process input ([Key scopes](#key-scopes)).
 
 5. **CLI Flags**: Most keys support `--flag-name` equivalents for command-line override.
 

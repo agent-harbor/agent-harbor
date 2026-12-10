@@ -67,6 +67,9 @@ pub struct World {
     pub stop: PathBuf,
     pub daemon_unit: String,
     pub probe_value: String,
+    /// Variables [`Self::ah`] sets on top of the world's, for the daemon too
+    /// (its environment is [`Self::ah_environment`]).
+    pub extra_env: Vec<(OsString, OsString)>,
 }
 
 impl World {
@@ -98,6 +101,7 @@ impl World {
             agent,
             started,
             stop,
+            extra_env: Vec::new(),
         };
         this.write_agent(&format!(
             "i=0\n\
@@ -136,6 +140,9 @@ impl World {
             .env(PROBE, &self.probe_value)
             .current_dir(&self.repo)
             .stdin(Stdio::null());
+        for (name, value) in &self.extra_env {
+            command.env(name, value);
+        }
         let set_here: Vec<OsString> =
             command.get_envs().map(|(name, _)| name.to_os_string()).collect();
         for (name, _) in std::env::vars_os() {
@@ -390,6 +397,61 @@ impl World {
                 }
             })
         })
+    }
+
+    /// One column of the session's obligation, as text: `NULL` when the
+    /// column is unset or no obligation names the session.
+    pub fn obligation_column(&self, column: &str, session: &str) -> String {
+        self.ledger_texts(
+            &format!("SELECT {column} FROM session_obligations WHERE session_id = ?"),
+            session,
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "NULL".into())
+    }
+
+    /// `SIGKILL` the daemon (its unit's main process, so only the daemon this
+    /// world started is signalled) and wait until its unit is gone, so that
+    /// nothing stores a report until [`Self::start_daemon`] runs again.
+    /// Returns when the signal was sent, in milliseconds since the Unix epoch.
+    pub fn kill_daemon(&self, log: &mut FailureLog) -> u64 {
+        let daemon_pid = unit_main_pid(&self.daemon_unit).expect("the daemon's pid");
+        log.note(&format!("SIGKILL to the daemon {daemon_pid}"));
+        let killed_at = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis(),
+        )
+        .expect("milliseconds fit u64");
+        // SAFETY: `kill(2)` with a PID and a signal number has no memory
+        // preconditions; the PID is this world's daemon, read from its unit.
+        let killed = unsafe {
+            libc::kill(
+                libc::pid_t::try_from(daemon_pid).expect("pid"),
+                libc::SIGKILL,
+            )
+        };
+        assert_eq!(
+            killed,
+            0,
+            "SIGKILL the daemon: {}",
+            std::io::Error::last_os_error()
+        );
+        self.wait("the daemon's unit to go", PATIENCE, log, || {
+            !unit_active(&self.daemon_unit)
+                && matches!(
+                    unit_property(&self.daemon_unit, "ActiveState").as_str(),
+                    "inactive" | "failed" | ""
+                )
+        });
+        if unit_property(&self.daemon_unit, "LoadState") != "not-found" {
+            // A failed transient unit not yet collected keeps its name.
+            let reset = systemctl(&["reset-failed"], &self.daemon_unit);
+            log.output("systemctl reset-failed (daemon)", &reset);
+        }
+        killed_at
     }
 }
 

@@ -178,10 +178,11 @@ let
   # themselves (pg_namespace). A schema, and only a schema, may also be owned
   # by pg_database_owner, which stands for the database's owner (PostgreSQL 15
   # and later give `public` to it); `assert_hub_owns_everything` checks that the
-  # database's owner is the hub's role, so that allowance hides no other owner. Exempt, and nothing else: the objects pg_depend records as
-  # extension members (deptype 'e'), and the array types of member types
-  # (matched through typelem). A trusted extension's script runs as the
-  # bootstrap superuser, which owns what it creates
+  # database's owner is the hub's role, so that allowance hides no other owner.
+  # Exempt, and nothing else: the objects pg_depend records as extension members
+  # (deptype 'e'), and the array types of member types (matched through
+  # typelem). A trusted extension's script runs as the bootstrap superuser,
+  # which owns what it creates
   # (https://www.postgresql.org/docs/17/sql-createextension.html).
   foreignOwnedSql = ''
     SELECT o.kind || ' ' || n.nspname || '.' || o.name || ' owned by ' || o.owner::regrole

@@ -1,0 +1,34 @@
+#+TITLE: The macOS launch drops the projection root's deny rule, and agents does not compile for aarch64-darwin
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the rule is assigned back to the launcher configuration (crates/ah-cli/src/agent/start.rs)
+  :recorded: 2026-12-08
+  :observed_in: agent-harbor pin/0.6.24 (fe3e163b5ee4) and agents aa313ea225, building =packages.aarch64-darwin.ah-release= on m3
+  :area: =crates/ah-cli/src/agent/start.rs= (the macOS launcher configuration), introduced by 7915bc0590
+  :END:
+
+* Observed
+
+  The darwin build of pin/0.6.24 fails:
+
+  #+begin_example
+  error[E0382]: use of moved value: `launcher_config`
+       --> crates/ah-cli/src/agent/start.rs:11618:25
+  11617 |  for form in crate::sandbox::seatbelt_path_forms(&exposure.hidden_root) {
+  11618 |      launcher_config.deny_read(form.to_string_lossy().into_owned());
+        |      ^^^^^^^^^^^^^^^ value moved here, in previous iteration of loop
+  #+end_example
+
+  =LauncherConfig::deny_read= takes the configuration by value and returns
+  it, so the call consumed it without keeping the result. Were it to
+  compile, the projection root's deny rule would be dropped: the launch
+  would not deny the hidden root that =specs/Sensitive-Data-Sources.md= SDS7 requires to
+  be denied. The block is macOS-only, so no Linux build or test compiles
+  it.
+
+* Fix
+
+  Assign the result back (=launcher_config = launcher_config.deny_read(...)=),
+  as every other rule in the block does. Verified by the darwin release
+  build of the fixed tree.

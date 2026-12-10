@@ -19,8 +19,19 @@
  * - a circuit-breaker without a spend reading is `unobserved` and is never
  *   drawn as safe or as zero spend;
  * - an `oracle.live` that is absent is "no live session reported";
- * - per-role spend utilisation and held approval proposals are not part of the
- *   projection at all, so the inspection drawer says "not available" for them.
+ * - a role without `periodSpend` (the ledger was not read) has no utilisation,
+ *   never a 0%; a person has none at all (the ledger records spend by role),
+ *   and held approval proposals are not part of the projection, so the
+ *   inspection drawer says "not available" for them.
+ *
+ * # Money
+ *
+ * The ledger's spend is API-equivalent US dollars. WebUI-PRD WUI-AREQ1 shows
+ * money as subscription-equivalent dollars (API-rate figures only as labelled
+ * detail), and the currency rule of Spend-Circuit-Breakers (G1-6) is pending,
+ * so the chart shows spend as percentages of the configured ceilings and
+ * envelopes, never as a spent or remaining dollar amount
+ * (`specs/Workspace-Templates.md` "WebUI Implementation Details").
  */
 
 import type {
@@ -218,11 +229,54 @@ function windowGauge(
     : status.usedPercent >= GAUGE_WARN_PERCENT
       ? 'warn'
       : 'ok';
+  // A share of the ceiling, not a dollar amount (see "Money" above).
   return {
     window,
     tone,
     percent,
-    text: `${formatUsd(status.spentUsd)} / ${ceiling} (${status.usedPercent.toFixed(1)}%)`,
+    text: `${status.usedPercent.toFixed(1)}% of the ${ceiling} ceiling used`,
+  };
+}
+
+/** How the inspection drawer draws a role's spend utilisation. */
+export type RoleUtilisation =
+  | {
+      kind: 'measured';
+      /** Share of the envelope used, clamped to 0..100 for the meter. */
+      percent: number;
+      text: string;
+    }
+  | { kind: 'no-share' | 'not-read'; text: string };
+
+/** Why a role has no utilisation: the spend ledger was not read. */
+export const UTILISATION_NOT_READ =
+  'Not available: the spend ledger was not read for this projection, so utilisation of this envelope is unknown.';
+
+/** Why a person has no utilisation: the ledger records spend by role. */
+export const UTILISATION_NOT_PER_PERSON =
+  "Not available: the spend ledger records spend by role, not by person; see each of the person's roles.";
+
+/**
+ * A role's spend utilisation this month. Only a reading the projection
+ * carries becomes a number: no `periodSpend` is "not read", never 0%.
+ */
+export function roleUtilisation(role: OrgRoleNode): RoleUtilisation {
+  const spend = role.periodSpend;
+  if (!spend) {
+    return { kind: 'not-read', text: UTILISATION_NOT_READ };
+  }
+  if (spend.envelopeUsedPercent === undefined || spend.envelopeRemainingPercent === undefined) {
+    return {
+      kind: 'no-share',
+      text: role.spendEnvelope?.unlimited
+        ? 'Unlimited envelope: there is no share of it to use up.'
+        : 'No monthly envelope, so there is no utilisation to show.',
+    };
+  }
+  return {
+    kind: 'measured',
+    percent: Math.max(0, Math.min(100, spend.envelopeUsedPercent)),
+    text: `${spend.envelopeUsedPercent.toFixed(1)}% of the envelope used this month, ${spend.envelopeRemainingPercent.toFixed(1)}% left`,
   };
 }
 

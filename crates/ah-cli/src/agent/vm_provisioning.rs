@@ -255,11 +255,7 @@ impl AgentStartArgs {
     /// testing `vm_provisioning`. Kept here so vm_provisioning tests
     /// don't need to drag full CLI-arg fixtures across crate boundaries.
     pub fn default_for_vm_provisioning() -> Self {
-        Self {
-            // M-S4: the posture default is unchanged (`dynamic`); the
-            // safety-prompt gate's sandbox condition is satisfiable only in
-            // the static one, which a launch has to ask for by name.
-            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        let mut args = Self {
             // The recorder exports it; a launch assembled here has none.
             session_state_dir: None,
             agent: AgentSoftware::Claude,
@@ -296,21 +292,21 @@ impl AgentStartArgs {
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,
-            sandbox: true,
-            sandbox_type: "vm".to_string(),
+            // The `vm` built-in, resolved below as `run` resolves it.
+            sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs::of_profile("vm"),
+            sandbox_overrides: Default::default(),
+            resolved_sandbox: None,
+            sandbox_settings: Default::default(),
+            sandbox_config: Some(std::sync::Arc::new(Default::default())),
             vm_orchestrator: "tart".to_string(),
             vm_guest_os: "auto".to_string(),
+            aws_doctor: Default::default(),
             vm_name: None,
-            allow_network: None,
-            allow_containers: None,
-            allow_vms: None,
-            allow_kvm: None,
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: false,
             allowed_tools: None,
             read_only_workspace: false,
-            blacklist: Vec::new(),
             mount_ro: Vec::new(),
             model: None,
             codex_model: None,
@@ -321,8 +317,6 @@ impl AgentStartArgs {
             muse_model: None,
             zcode_model: None,
             minimax_code_model: None,
-            mount_rw: vec![],
-            overlay: vec![],
             prompt: None,
             agent_flags: None,
             mcp_config: None,
@@ -336,6 +330,7 @@ impl AgentStartArgs {
             allow_desktop_sharing: false,
             use_desktop_skill: false,
             print_launch_secret_needs: false,
+            show_agent_config: false,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
             role_with_extras: Vec::new(),
@@ -351,6 +346,7 @@ impl AgentStartArgs {
             prefix_normalization: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            launch_prompt_recorder: None,
             notification_section_follow_up: None,
             adopted_session_row: None,
             launch_stop_signals: None,
@@ -366,7 +362,9 @@ impl AgentStartArgs {
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
             priority: None,
-        }
+        };
+        args.resolve_sandbox(&[]).expect("the built-in vm profile resolves");
+        args
     }
 }
 

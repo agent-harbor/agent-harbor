@@ -785,6 +785,32 @@ pub(crate) fn apply_sqlite_connect_hook(
     }
 }
 
+/// A process-wide adjustment of the options of each SQLite pool this crate
+/// opens on a file: given the pool's name (`notification` for the store's
+/// pool, `notification_poll` for its background polls) and its options, the
+/// options to use. The hub installs one that reads each connection's page
+/// cache when it is released (`ah_local_db::db_status::observe_named_sqlite_pool`;
+/// `specs/State-Persistence.md` § Concurrency and Locking), so this crate
+/// needs no knowledge of it.
+pub type SqlitePoolObserver = fn(&'static str, SqlitePoolOptions) -> SqlitePoolOptions;
+
+static SQLITE_POOL_OBSERVER: std::sync::OnceLock<SqlitePoolObserver> = std::sync::OnceLock::new();
+
+/// Install this process's [`SqlitePoolObserver`], once; a second install is
+/// ignored. Pools opened before it are not observed.
+pub fn install_sqlite_pool_observer(observer: SqlitePoolObserver) {
+    let _ = SQLITE_POOL_OBSERVER.set(observer);
+}
+
+/// `options` of the pool `name`, adjusted by the process's
+/// [`SqlitePoolObserver`] when one is installed.
+fn observe_sqlite_pool(name: &'static str, options: SqlitePoolOptions) -> SqlitePoolOptions {
+    match SQLITE_POOL_OBSERVER.get() {
+        Some(observer) => observer(name, options),
+        None => options,
+    }
+}
+
 /// sqlx-backed CRUD store for notification routes (and stubs for
 /// notifications + deliveries; those operations land in A.2).
 ///
@@ -1004,6 +1030,44 @@ impl NotificationStore {
         Ok(rows.iter().map(|row| (row.get("id"), row.get("org_id"))).collect())
     }
 
+    /// The distinct `responsibility:<label>` references `org_id`'s
+    /// `AlertsDigest` notifications created at or after `since` were addressed
+    /// to, whatever their state: the responsibilities a daemon reconnecting
+    /// to the hub may hold a standing entry of
+    /// (Agent-Notification-Channel.md ANC-AREQ3).
+    pub async fn digest_references_since(
+        &self,
+        org_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        let kind = notification_kind_as_str(NotificationKind::AlertsDigest);
+        let recipient_ids: Vec<String> = if let InboxBackend::Postgres(pg) = &self.inbox {
+            crate::postgres_inbox::session_recipient_ids_since(pg, org_id, kind, since).await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT DISTINCT recipient_id FROM notifications \
+                 WHERE org_id = ? AND recipient_kind = 'session' AND kind = ? \
+                   AND created_at >= ?",
+            )
+            .bind(org_id)
+            .bind(kind)
+            .bind(since.to_rfc3339())
+            .fetch_all(&self.pool)
+            .await?
+        };
+        // `recipient_id` is `<session id>/<reference>`
+        // (`NotificationRecipient::id_str`).
+        let mut references: Vec<String> = recipient_ids
+            .iter()
+            .filter_map(|id| id.split_once('/').map(|(_, reference)| reference))
+            .filter(|reference| reference.starts_with("responsibility:"))
+            .map(str::to_string)
+            .collect();
+        references.sort();
+        references.dedup();
+        Ok(references)
+    }
+
     /// Convenience constructor that opens a SqlitePool against the
     /// supplied database URL (a `sqlite:...` URL or a raw filesystem
     /// path) and runs the embedded migrations.  Used by the rest-server
@@ -1034,12 +1098,15 @@ impl NotificationStore {
             .busy_timeout(Duration::from_secs(5));
         let file = options.get_filename().to_path_buf();
         let options = apply_sqlite_connect_hook(&file, options);
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(4)
-            .acquire_timeout(Duration::from_secs(10))
-            .connect_with(options)
-            .await?;
+        let pool = observe_sqlite_pool(
+            "notification",
+            SqlitePoolOptions::new()
+                .min_connections(1)
+                .max_connections(4)
+                .acquire_timeout(Duration::from_secs(10)),
+        )
+        .connect_with(options)
+        .await?;
         ensure_wal(&pool).await?;
         let store = Self::new(pool);
         store.run_migrations().await?;
@@ -1075,13 +1142,14 @@ impl NotificationStore {
         let options = apply_sqlite_connect_hook(&file, options);
         let prepared = std::sync::Arc::new(tokio::sync::OnceCell::<()>::new());
         let prepare_options = options.clone();
-        let pool = SqlitePoolOptions::new()
+        let pool_options = SqlitePoolOptions::new()
             .min_connections(0)
             .max_connections(4)
             // RA-M7b: what a wrapper reads (the retraction lookup, the wait
             // gate's log) it reads for a moment; no descriptor stays open.
             .idle_timeout(Some(Duration::from_secs(5)))
-            .acquire_timeout(Duration::from_secs(10))
+            .acquire_timeout(Duration::from_secs(10));
+        let pool = observe_sqlite_pool("notification", pool_options)
             .after_connect(move |_connection, _metadata| {
                 let prepared = prepared.clone();
                 let options = prepare_options.clone();
@@ -1126,12 +1194,15 @@ impl NotificationStore {
             let idle = Some(Duration::from_secs(60));
             match &self.inbox {
                 InboxBackend::Sqlite => PollPool::Sqlite(
-                    SqlitePoolOptions::new()
-                        .min_connections(0)
-                        .max_connections(1)
-                        .idle_timeout(idle)
-                        .acquire_timeout(Duration::from_secs(10))
-                        .connect_lazy_with(quiet_sqlite_options(&self.pool)),
+                    observe_sqlite_pool(
+                        "notification_poll",
+                        SqlitePoolOptions::new()
+                            .min_connections(0)
+                            .max_connections(1)
+                            .idle_timeout(idle)
+                            .acquire_timeout(Duration::from_secs(10)),
+                    )
+                    .connect_lazy_with(quiet_sqlite_options(&self.pool)),
                 ),
                 InboxBackend::Postgres(pg) => PollPool::Postgres(
                     sqlx::postgres::PgPoolOptions::new()
@@ -1151,6 +1222,16 @@ impl NotificationStore {
     /// dependency wiring.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// The pool of the background polls when the inbox is on SQLite, made on
+    /// first use (for tests of the pool's options and observer).
+    #[doc(hidden)]
+    pub fn sqlite_poll_pool(&self) -> Option<&SqlitePool> {
+        match self.poll_pool() {
+            PollPool::Sqlite(pool) => Some(pool),
+            PollPool::Postgres(_) => None,
+        }
     }
 
     /// Whether the database already holds the current notification schema,

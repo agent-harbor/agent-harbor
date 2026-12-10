@@ -134,6 +134,127 @@ fn check_version(
     Ok(())
 }
 
+/// Why [`store_object`] did not store.
+#[derive(Debug)]
+enum StoreError {
+    /// The version check failed: a `409`.
+    Version(String),
+    /// The filesystem failed: a `500`.
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<StoreError> for ServerError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Version(message) => ServerError::Conflict(message),
+            StoreError::Io(error) => error.into(),
+        }
+    }
+}
+
+/// Check `version` against the object stored at `path` and, if it advances it,
+/// replace the object with `json`, as one step.
+///
+/// Two PUTs of one object can arrive together (a client cycling PUT/GET over
+/// its objects; on 2026-12-04 a hub got two 0.18 ms apart). So:
+///
+/// - The check and the write hold the owner's lock ([`lock_owner`]), so two
+///   PUTs establishing the same version cannot both pass the check: one wins,
+///   the other gets a `409` and re-reads, and no write silently replaces
+///   another.
+/// - Each write goes through a temporary file of its own
+///   ([`create_private_temp`]) renamed over the object. With one fixed
+///   `<id>.json.tmp` the first PUT renamed the second's temporary into place
+///   and the second's rename failed with `ENOENT`, a `500`. The rename is
+///   atomic, so a concurrent GET sees the old object or the new one
+///   (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html>).
+fn store_object(
+    path: &std::path::Path,
+    version: i64,
+    base_version: Option<i64>,
+    json: &str,
+) -> Result<(), StoreError> {
+    use std::io::Write as _;
+
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let _lock = lock_owner(dir)?;
+    let stored = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|data| serde_json::from_str::<StoredObject>(&data).ok())
+        .map(|s| s.version);
+    check_version(stored, version, base_version).map_err(StoreError::Version)?;
+
+    let (temp, mut file) = create_private_temp(dir, path)?;
+    let written = file.write_all(json.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temp, path)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Hold the lock on the owner's object directory `dir` until the returned file
+/// is dropped: an exclusive advisory lock (`File::lock`, `flock` on Unix) on
+/// `dir/.lock`. It is per open file, so it serializes threads of this server
+/// and other processes on the same store alike. The lock file is not an
+/// object: [`list_objects`] lists only `*.json`.
+fn lock_owner(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(dir.join(".lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Create a temporary sibling of `path` that only this write uses:
+/// `.<name>.<pid>.<nanoseconds>.<n>.tmp`, created exclusively (`O_CREAT |
+/// O_EXCL`: never a symlink followed or a file another writer made), mode 0600
+/// on Unix. A name that exists already is skipped for the next.
+fn create_private_temp(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("object");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut last_error = None;
+    for _ in 0..16 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = dir.join(format!(".{name}.{}.{nanos}.{n}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("no free temporary name")))
+}
+
 /// PUT /api/v1/vault/objects/{id}
 pub async fn put_object(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -153,22 +274,17 @@ pub async fn put_object(
     let path = object_path(&owner, &object_id)
         .ok_or_else(|| ServerError::BadRequest("invalid object id".to_string()))?;
 
-    let stored = read_stored(&owner, &object_id).map(|s| s.version);
-    check_version(stored, req.version, req.base_version).map_err(ServerError::Conflict)?;
-
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let obj = StoredObject {
         version: req.version,
         ciphertext: req.ciphertext.clone(),
     };
     let json = serde_json::to_string(&obj)
         .map_err(|e| ServerError::Internal(format!("serialize vault object: {e}")))?;
-    // Atomic write so a crash mid-write cannot corrupt a stored object.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
+    let (version, base_version) = (req.version, req.base_version);
+    // File locking and the write block: off the async workers.
+    tokio::task::spawn_blocking(move || store_object(&path, version, base_version, &json))
+        .await
+        .map_err(|e| ServerError::Internal(format!("vault object write task: {e}")))??;
 
     Ok(Json(PutObjectResponse {
         object_id,

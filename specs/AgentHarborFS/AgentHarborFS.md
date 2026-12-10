@@ -14,11 +14,11 @@ The same two-piece abstraction underlies every supported OS:
 
 The overlay-implementation and the worldview-swap mechanism are both OS-specific, but interchangeable within the conceptual model:
 
-| OS      | Overlay (kernel-level) implementation | Worldview-swap mechanism      | Spec                                                                                                                                               |
-| ------- | ------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux   | FUSE                                  | User + mount namespaces       | [AgentHarborFS-FUSE-Adapter.md](AgentHarborFS-FUSE-Adapter.md), [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)         |
-| macOS   | FSKit (FUSE-T fallback)               | `chroot(2)` (root-privileged) | [AgentHarborFS-FsKit-Adapter.md](AgentHarborFS-FsKit-Adapter.md), [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)       |
-| Windows | WinFsp                                | `subst` / `DefineDosDevice`   | [AgentHarborFS-WinFsp-Adapter.md](AgentHarborFS-WinFsp-Adapter.md), [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) |
+| OS      | Overlay (kernel-level) implementation           | Worldview-swap mechanism      | Spec                                                                                                                                               |
+| ------- | ----------------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | FUSE                                            | User + mount namespaces       | [AgentHarborFS-FUSE-Adapter.md](AgentHarborFS-FUSE-Adapter.md), [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)         |
+| macOS   | FSKit (FUSE experimental, used only when named) | `chroot(2)` (root-privileged) | [AgentHarborFS-FsKit-Adapter.md](AgentHarborFS-FsKit-Adapter.md), [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)       |
+| Windows | WinFsp                                          | `subst` / `DefineDosDevice`   | [AgentHarborFS-WinFsp-Adapter.md](AgentHarborFS-WinFsp-Adapter.md), [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) |
 
 **Implication for callers and benchmarks:** the source repository being launched into AgentHarborFS does not need to "live inside" any platform's mount. The launcher applies the worldview-swap so the process sees the same path it would on the host, served by the branch overlay. See [AgentHarborFS-Per-process-FS-mounts.md](AgentHarborFS-Per-process-FS-mounts.md) for the per-platform mechanism details and [Auto-Daemonization.md](../Auto-Daemonization.md) for how the user-mode filesystem host (FUSE/FSKit/WinFsp) is launched on demand.
 

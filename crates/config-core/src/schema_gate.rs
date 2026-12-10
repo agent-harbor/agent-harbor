@@ -280,6 +280,84 @@ fn display_path(path: &Path) -> String {
     }
 }
 
+/// The definition [`factor_agent_forms`] moves the shared part of the agent
+/// tables into.
+pub const AGENT_FORMS_DEFINITION: &str = "AgentForms";
+
+/// Write the keys every `agent-config.agents.<agent>` table shares once
+/// (SAC-M12).
+///
+/// The generator inlines every subschema, and each of the 18 agent tables
+/// (one struct per agent, so each can refuse the others' keys) carries the
+/// same per-agent forms of the shared keys: inlined, they made the checked-in
+/// schema 820 KB, close to the repository's 1 MiB file guard. This moves the
+/// properties that are identical in every agent table into
+/// `definitions.AgentForms` and has each table reference it, keeping only its
+/// own keys (`native-files` and the agent's own settings) beside the
+/// reference. `additionalProperties: false` becomes `unevaluatedProperties:
+/// false`, which counts the referenced properties as evaluated (JSON Schema
+/// 2019-09 § 9.3.2.4, <https://json-schema.org/draft/2019-09/json-schema-core#rfc.section.9.3.2.4>),
+/// so each table accepts and refuses exactly the documents it did. The
+/// definition has no `type`, so a table that is `null` is still accepted.
+pub fn factor_agent_forms(schema: &mut Value) {
+    let Some(agents) = schema
+        .pointer_mut("/properties/agent-config/properties/agents/properties")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let tables: Vec<&serde_json::Map<String, Value>> = agents
+        .values()
+        .filter_map(|table| table.get("properties").and_then(Value::as_object))
+        .collect();
+    let Some(first) = tables.first() else {
+        return;
+    };
+    let shared: serde_json::Map<String, Value> = first
+        .iter()
+        .filter(|(key, value)| tables.iter().all(|table| table.get(key.as_str()) == Some(value)))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if shared.is_empty() {
+        return;
+    }
+    for table in agents.values_mut() {
+        let Some(object) = table.as_object_mut() else {
+            continue;
+        };
+        // Only a table the shared keys were taken from references them: a
+        // table with no `properties` (one that admits no key) would
+        // otherwise gain every shared key once its `additionalProperties:
+        // false` became `unevaluatedProperties: false`.
+        let Some(Value::Object(properties)) = object.get_mut("properties") else {
+            continue;
+        };
+        properties.retain(|key, _| !shared.contains_key(key));
+        if object.remove("additionalProperties") == Some(Value::Bool(false)) {
+            object.insert("unevaluatedProperties".into(), Value::Bool(false));
+        }
+        object.insert(
+            "$ref".into(),
+            Value::String(format!("#/definitions/{AGENT_FORMS_DEFINITION}")),
+        );
+    }
+    let definitions = schema
+        .as_object_mut()
+        .expect("a schema object")
+        .entry("definitions")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(definitions) = definitions.as_object_mut() {
+        definitions.insert(
+            AGENT_FORMS_DEFINITION.into(),
+            serde_json::json!({
+                "description": "The keys every `agent-config.agents.<agent>` table has: the \
+                    per-agent-only keys, the per-agent form of each shared key, and `native`.",
+                "properties": shared,
+            }),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +396,45 @@ mod tests {
         assert_eq!(
             verify_or_update(&path, reordered, false).unwrap(),
             GateOutcome::Verified
+        );
+    }
+
+    /// `factor_agent_forms` references the shared forms only from the tables
+    /// they were taken from: a table that admits no key keeps admitting none.
+    #[test]
+    fn factoring_leaves_a_table_without_properties_closed() {
+        let table = |extra: Value| {
+            let mut properties = serde_json::Map::new();
+            properties.insert("model".into(), json!({"type": "string"}));
+            if let Value::Object(more) = extra {
+                properties.extend(more);
+            }
+            json!({"type": ["object", "null"], "properties": properties, "additionalProperties": false})
+        };
+        let closed = json!({"type": ["object", "null"], "additionalProperties": false});
+        let mut schema = json!({"properties": {"agent-config": {"properties": {"agents": {
+            "properties": {
+                "claude": table(json!({"language": {"type": "string"}})),
+                "codex": table(json!({})),
+                "reserved": closed.clone(),
+            }
+        }}}}});
+        factor_agent_forms(&mut schema);
+        let agents = &schema["properties"]["agent-config"]["properties"]["agents"]["properties"];
+        assert_eq!(agents["reserved"], closed, "{agents}");
+        assert_eq!(agents["claude"]["$ref"], json!("#/definitions/AgentForms"));
+        assert_eq!(agents["claude"]["unevaluatedProperties"], json!(false));
+        assert!(
+            agents["claude"]["properties"].get("model").is_none(),
+            "{agents}"
+        );
+        assert!(
+            agents["claude"]["properties"].get("language").is_some(),
+            "{agents}"
+        );
+        assert_eq!(
+            schema["definitions"]["AgentForms"]["properties"]["model"],
+            json!({"type": "string"})
         );
     }
 

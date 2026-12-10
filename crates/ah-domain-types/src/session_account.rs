@@ -157,6 +157,39 @@ pub struct SessionAccountAffinity {
     /// them, exactly as it inherits `history_exposed_repositories`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub governing_data_sources: Vec<DataSourceGovernance>,
+    /// The workspace facts of the session's launch ([`WorkspaceFacts`]),
+    /// recorded beside the exposure set and not in it
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"): they do not decide which accounts may take the session over.
+    /// `None` when no launch recorded them (a row or a recording written
+    /// before they were recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_facts: Option<WorkspaceFacts>,
+}
+
+/// The workspace facts a session's launch records in its exposure record,
+/// beside the exposure set (`specs/Credentials-Management.md`, "History
+/// exposure, in general" and "What the record holds, and how it grows").
+///
+/// A repository the workspace includes and the session's view parks never
+/// entered the session's context, so it is a fact about the workspace, not
+/// part of $\text{HistoryExposedRepos}(S)$: these facts never narrow the
+/// accounts that may take the session over. A forked, resumed or seeded
+/// session records the facts of its own launch; it inherits its parent's
+/// exposure set, not its parent's facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkspaceFacts {
+    /// The repositories the workspace includes, parked or not, in the
+    /// workspace's order: their workspace ids where the launch reads a
+    /// workspace, or the repository the native file of an imported session
+    /// names for its working directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
+    /// Whether the session's view is a subset of the workspace: some
+    /// repository the workspace includes is not in the view (parked, or not
+    /// present in it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_is_subset: bool,
 }
 
 /// The wire code of a data-source read or account change that the session's
@@ -517,6 +550,60 @@ impl SessionAccountAffinity {
         });
     }
 
+    /// Keep the exposure record `stored` already holds (the session row this
+    /// affinity is about to replace): `specs/Credentials-Management.md`,
+    /// "History exposure, in general", says the record grows during the
+    /// session and never shrinks, and it decides which accounts may take the
+    /// session over when its account pin breaks.
+    ///
+    /// - the exposed repositories and the governing data sources become the
+    ///   union of both (this affinity's first, in order, then any of
+    ///   `stored`'s it lacks);
+    /// - each allow-list becomes the intersection of both, so it can only
+    ///   narrow: `None` is unrestricted, so `None` ∩ X = X. An account token
+    ///   is kept when the other list admits it (the same token, or the bare
+    ///   label of a qualified `<agent>:<label>` token), so a bare `personal`
+    ///   met with `claude:personal` keeps only `claude:personal`. Provider ids
+    ///   compare case-insensitively. Disjoint lists leave an empty list, which
+    ///   permits nothing (fail closed).
+    ///
+    /// The binding (account, provider, lineage) is not exposure and is left
+    /// as this affinity has it.
+    ///
+    /// The workspace facts are not exposure either ("What the record holds,
+    /// and how it grows"): they are the facts of a launch of the session, so
+    /// facts this affinity carries (a launch's, a resume's own launch) are
+    /// kept, and when it carries none (a projection, a fork's inheritance,
+    /// a snapshot read before the launch recorded them) `stored`'s stay. They
+    /// are never unioned: a resume in a smaller view records that view, and
+    /// widening the recorded workspace from an earlier launch would describe a
+    /// workspace no launch had.
+    pub fn keep_exposure_of(&mut self, stored: &Self) {
+        if self.workspace_facts.is_none() {
+            self.workspace_facts.clone_from(&stored.workspace_facts);
+        }
+        for repository in &stored.history_exposed_repositories {
+            if !self.history_exposed_repositories.contains(repository) {
+                self.history_exposed_repositories.push(repository.clone());
+            }
+        }
+        for governance in &stored.governing_data_sources {
+            if !self.governing_data_sources.contains(governance) {
+                self.governing_data_sources.push(governance.clone());
+            }
+        }
+        self.effective_allowed_accounts = meet_allow_lists(
+            self.effective_allowed_accounts.take(),
+            stored.effective_allowed_accounts.as_deref(),
+            account_list_admits,
+        );
+        self.effective_allowed_providers = meet_allow_lists(
+            self.effective_allowed_providers.take(),
+            stored.effective_allowed_providers.as_deref(),
+            |list, provider| list.iter().any(|p| p.trim().eq_ignore_ascii_case(provider.trim())),
+        );
+    }
+
     /// Record a switch to `to` (a no-op when `to` is already bound).
     pub fn switch_to(
         &mut self,
@@ -532,7 +619,8 @@ impl SessionAccountAffinity {
     /// starts with when its governed repositories are its parent's (a timeline
     /// branch, an in-place reconstruction in the parent's working directory):
     /// the parent's account, provider, policy and cumulative history exposure,
-    /// with a lineage that starts at the inherited binding.
+    /// with a lineage that starts at the inherited binding. Not the parent's
+    /// workspace facts: the child's own launch records those.
     ///
     /// When the child also adds repositories of its own, its policy must be
     /// resolved over $\text{RemainingRepos}(S_{\text{child}}) \cup
@@ -547,6 +635,9 @@ impl SessionAccountAffinity {
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
             governing_data_sources: self.governing_data_sources.clone(),
+            // The child's own launch records its workspace facts; it inherits
+            // the parent's exposure set, not the parent's facts (record 23).
+            workspace_facts: None,
         };
         if let Some(account) = &self.associated_account {
             child.bind(
@@ -558,6 +649,42 @@ impl SessionAccountAffinity {
         }
         child
     }
+}
+
+/// The intersection of two allow-lists ([`SessionAccountAffinity::keep_exposure_of`]):
+/// `None` is unrestricted, and otherwise a token of either list is kept when
+/// the other list `admits` it, `incoming`'s tokens first, leaving out a
+/// token the result already admits.
+fn meet_allow_lists(
+    incoming: Option<Vec<String>>,
+    stored: Option<&[String]>,
+    admits: impl Fn(&[String], &str) -> bool,
+) -> Option<Vec<String>> {
+    let Some(stored) = stored else {
+        return incoming;
+    };
+    let Some(incoming) = incoming else {
+        return Some(stored.to_vec());
+    };
+    let mut met: Vec<String> = Vec::new();
+    let kept_incoming = incoming.iter().filter(|token| admits(stored, token));
+    let kept_stored = stored.iter().filter(|token| admits(&incoming, token));
+    for token in kept_incoming.chain(kept_stored) {
+        // A token the result already admits adds nothing (the same token,
+        // a provider in another case, a qualified token under its bare label).
+        if !admits(&met, token) {
+            met.push(token.clone());
+        }
+    }
+    Some(met)
+}
+
+/// Whether an account allow-list admits `token`: it holds the token itself,
+/// or the bare label of a qualified `<agent>:<label>` token (a bare label
+/// names that label's account under any agent).
+fn account_list_admits(list: &[String], token: &str) -> bool {
+    let label = account_label(token);
+    list.iter().any(|allowed| allowed == token || allowed == label)
 }
 
 /// The account part of an `<agent>:<account>` token (the whole token when it
@@ -895,6 +1022,171 @@ impl AccountLineageReplay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `specs/Credentials-Management.md`, "History exposure, in general":
+    /// merging a stored affinity unions the exposure, only narrows the
+    /// allow-lists (`None` is unrestricted), meets a bare label with a
+    /// qualified token at the qualified one, and keeps the incoming binding.
+    #[test]
+    fn keep_exposure_of_unions_exposure_and_only_narrows_allow_lists() {
+        let strings = |values: &[&str]| values.iter().map(|v| (*v).to_string()).collect();
+        let source = DataSourceGovernance::unrestricted("directory:finance");
+        let mut stored = SessionAccountAffinity {
+            effective_allowed_providers: Some(strings(&["Anthropic"])),
+            effective_allowed_accounts: Some(strings(&["claude:personal", "corp"])),
+            history_exposed_repositories: strings(&["api", "billing"]),
+            governing_data_sources: vec![source.clone()],
+            ..Default::default()
+        };
+        stored.bind("corp", None, AccountLineageReason::Initial, 1);
+        let mut incoming = SessionAccountAffinity {
+            effective_allowed_providers: None,
+            effective_allowed_accounts: Some(strings(&["personal", "other"])),
+            history_exposed_repositories: strings(&["docs", "api"]),
+            ..Default::default()
+        };
+        incoming.bind("personal", None, AccountLineageReason::Initial, 2);
+        incoming.keep_exposure_of(&stored);
+        assert_eq!(
+            incoming.history_exposed_repositories,
+            strings(&["docs", "api", "billing"])
+        );
+        assert_eq!(incoming.governing_data_sources, vec![source]);
+        assert_eq!(
+            incoming.effective_allowed_providers,
+            Some(strings(&["Anthropic"])),
+            "unrestricted meets a list at the list"
+        );
+        assert_eq!(
+            incoming.effective_allowed_accounts,
+            Some(strings(&["claude:personal"])),
+            "a bare label meets a qualified token at the qualified token"
+        );
+        assert_eq!(incoming.associated_account.as_deref(), Some("personal"));
+        assert_eq!(incoming.account_lineage.len(), 1);
+
+        // Providers compare case-insensitively; disjoint lists permit nothing.
+        let mut narrower = SessionAccountAffinity {
+            effective_allowed_providers: Some(strings(&["anthropic", "openai"])),
+            effective_allowed_accounts: Some(strings(&["elsewhere"])),
+            ..Default::default()
+        };
+        narrower.keep_exposure_of(&stored);
+        assert_eq!(
+            narrower.effective_allowed_providers,
+            Some(strings(&["anthropic"]))
+        );
+        assert_eq!(narrower.effective_allowed_accounts, Some(Vec::new()));
+    }
+
+    /// FM2 Spec Changes record 23 (`specs/Credentials-Management.md`, "What
+    /// the record holds, and how it grows"): the workspace facts are the
+    /// launch's own. A write that carries facts records them (a later launch
+    /// of the session, such as a resume, records its own); a write that
+    /// carries none (a projection, a fork's inheritance) keeps the facts the
+    /// row holds. They are not exposure: merging them never touches the
+    /// exposure set or the allow-lists.
+    #[test]
+    fn test_workspace_facts_are_the_launchs_own_and_survive_a_write_without_them() {
+        let launch = WorkspaceFacts {
+            repositories: vec!["api".into(), "billing".into()],
+            view_is_subset: true,
+        };
+        let stored = SessionAccountAffinity {
+            history_exposed_repositories: vec!["api".into()],
+            workspace_facts: Some(launch.clone()),
+            ..Default::default()
+        };
+        let mut projection = SessionAccountAffinity::default();
+        projection.keep_exposure_of(&stored);
+        assert_eq!(
+            projection.workspace_facts,
+            Some(launch.clone()),
+            "a write without facts keeps the row's"
+        );
+        assert_eq!(
+            projection.history_exposed_repositories,
+            vec!["api".to_string()]
+        );
+
+        let resumed = WorkspaceFacts {
+            repositories: vec!["api".into(), "billing".into(), "docs".into()],
+            view_is_subset: false,
+        };
+        let mut relaunch = SessionAccountAffinity {
+            workspace_facts: Some(resumed.clone()),
+            ..Default::default()
+        };
+        relaunch.keep_exposure_of(&stored);
+        assert_eq!(
+            relaunch.workspace_facts,
+            Some(resumed),
+            "a launch records its own facts"
+        );
+        assert_eq!(
+            relaunch.history_exposed_repositories,
+            vec!["api".to_string()],
+            "the facts' repositories do not enter the exposure set"
+        );
+        assert_eq!(relaunch.effective_allowed_accounts, None);
+    }
+
+    /// Record 23: a fork (and a seed or a timeline branch, which inherit as
+    /// a fork does) inherits its parent's exposure set but not its parent's
+    /// workspace facts; its own launch records those.
+    #[test]
+    fn test_a_fork_inherits_the_exposure_set_but_not_the_workspace_facts() {
+        let parent = SessionAccountAffinity {
+            history_exposed_repositories: vec!["api".into()],
+            workspace_facts: Some(WorkspaceFacts {
+                repositories: vec!["api".into(), "personal".into()],
+                view_is_subset: true,
+            }),
+            ..Default::default()
+        };
+        let child = parent.inherited_by_fork(3);
+        assert_eq!(child.history_exposed_repositories, vec!["api".to_string()]);
+        assert_eq!(child.workspace_facts, None);
+    }
+
+    /// An affinity (or handoff) written before the facts existed parses, with
+    /// none; recorded facts round-trip, and empty facts (a workspace of no
+    /// repository whose view is whole) are kept apart from none.
+    #[test]
+    fn test_workspace_facts_are_serde_compatible_with_older_records() {
+        let old: SessionAccountAffinity = serde_json::from_str(
+            r#"{"associated_account":"corp","history_exposed_repositories":["api"]}"#,
+        )
+        .expect("an older affinity parses");
+        assert_eq!(old.workspace_facts, None);
+        let recorded = SessionAccountAffinity {
+            workspace_facts: Some(WorkspaceFacts {
+                repositories: vec!["api".into()],
+                view_is_subset: true,
+            }),
+            ..old.clone()
+        };
+        let text = serde_json::to_string(&recorded).expect("JSON");
+        assert!(
+            text.contains(r#""workspace_facts":{"repositories":["api"],"view_is_subset":true}"#),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionAccountAffinity>(&text).expect("parse"),
+            recorded
+        );
+        let empty = SessionAccountAffinity {
+            workspace_facts: Some(WorkspaceFacts::default()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&empty).expect("JSON");
+        assert_eq!(text, r#"{"workspace_facts":{}}"#);
+        assert_eq!(
+            serde_json::from_str::<SessionAccountAffinity>(&text).expect("parse"),
+            empty
+        );
+        assert!(!serde_json::to_string(&old).expect("JSON").contains("workspace_facts"));
+    }
 
     #[test]
     fn bind_is_idempotent_and_switch_extends_lineage() {

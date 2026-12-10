@@ -12,7 +12,10 @@
 //! template-activity = "{cost} {spacer} {context} {switch}"
 //! ```
 //!
-//! A template is widget names in braces, in order, separated by spaces. A
+//! A template is widget names in braces, in order. Between two entries it may
+//! write text, which belongs to the entry before it (SVSB-AREQ20, the
+//! operator's decision of 2026-12-09: the default templates begin
+//! `{leader:5} then {new:20}`); `{{` and `}}` write a brace in it. A
 //! name is one of the built-in widgets ([`BUILT_IN_WIDGETS`]), `spacer` (at
 //! most twice: the left, centre and right groups of SVSB-AREQ14), or a
 //! contributed widget `<plugin-id>.<widget-id>`. A widget may carry its
@@ -127,13 +130,17 @@ pub enum TemplateEntry {
 }
 
 /// One entry of a parsed template with the priority it wrote, if any
-/// (SVSB-AREQ15).
+/// (SVSB-AREQ15), and the text written after it (SVSB-AREQ20).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateItem {
     /// The widget, or `{spacer}`.
     pub entry: TemplateEntry,
     /// The priority after the colon; `None` when the entry writes none.
     pub priority: Option<u8>,
+    /// The text between this entry and the next: trimmed, each run of
+    /// whitespace one space, `{{` and `}}` a brace; `None` when there is
+    /// none. Always `None` on `{spacer}`, which takes no text.
+    pub text: Option<String>,
 }
 
 impl TemplateItem {
@@ -161,10 +168,14 @@ impl TemplateEntry {
 /// Why a template or a drop-order entry is rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateError {
-    /// Text outside braces (`{halts}, {cost}`, `cost`).
-    TextOutsideBraces(String),
+    /// Text with no widget before it: before the first entry or right after
+    /// a `{spacer}` (`then {leader}`), which would have nothing to be shown
+    /// and dropped with (SVSB-AREQ20).
+    TextWithoutWidget(String),
     /// A `{` without its `}`.
     UnclosedBrace,
+    /// A `}` in text that is not doubled (`}}` writes one).
+    UnmatchedCloseBrace,
     /// `{}`.
     EmptyName,
     /// A name that is neither built in, `spacer`, nor of the
@@ -182,8 +193,11 @@ pub enum TemplateError {
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TextOutsideBraces(text) => write!(f, "text outside braces: `{text}`"),
+            Self::TextWithoutWidget(text) => write!(f, "text `{text}` has no widget before it"),
             Self::UnclosedBrace => f.write_str("a `{` is not closed"),
+            Self::UnmatchedCloseBrace => {
+                f.write_str("a `}` in text is not doubled (write `}}` for a brace)")
+            }
             Self::EmptyName => f.write_str("an empty `{}` names no widget"),
             Self::UnknownWidget(name) => write!(f, "unknown widget `{{{name}}}`"),
             Self::ThirdSpacer => f.write_str("`{spacer}` appears more than twice"),
@@ -248,22 +262,75 @@ fn parse_priority(text: &str) -> Option<u8> {
     text.parse::<u8>().ok().filter(|priority| *priority <= MAX_PRIORITY)
 }
 
-/// Parse a template with each entry's priority (SVSB-AREQ15): widget names in
-/// braces, in order, separated by whitespace, each optionally followed by a
-/// colon and its priority (`{cost:80}`; spaces around the name, the colon
-/// and the number are allowed). A widget named twice is kept once, at its
-/// first place with the priority written there (SVSB-AREQ8, § Configuration);
-/// a third `{spacer}`, a priority on `{spacer}`, a priority out of 0 to 99,
-/// text outside braces or an unknown name is an error. An empty template is
-/// valid (an empty row). One `{spacer}` gives the two-group layout, two the
-/// three groups of SVSB-AREQ14.
+/// Reads text between entries up to the next `{` that opens an entry
+/// (SVSB-AREQ20): `{{` and `}}` are a brace, a lone `}` is an error.
+/// Returns the text as written (braces unescaped) and the rest, which is
+/// empty or starts at the opening `{`.
+fn take_text(text: &str) -> Result<(String, &str), TemplateError> {
+    let mut out = String::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '{' if text[at + 1..].starts_with('{') => {
+                out.push('{');
+                chars.next();
+            }
+            '{' => return Ok((out, &text[at..])),
+            '}' if text[at + 1..].starts_with('}') => {
+                out.push('}');
+                chars.next();
+            }
+            '}' => return Err(TemplateError::UnmatchedCloseBrace),
+            other => out.push(other),
+        }
+    }
+    Ok((out, ""))
+}
+
+/// The text as the row draws it: trimmed, each run of whitespace one space;
+/// `None` when nothing is left.
+fn normalized_text(text: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Parse a template with each entry's priority (SVSB-AREQ15) and the text
+/// after it (SVSB-AREQ20): widget names in braces, in order, each optionally
+/// followed by a colon and its priority (`{cost:80}`; spaces around the
+/// name, the colon and the number are allowed), and between two entries any
+/// text, which belongs to the entry before it. A widget named twice is kept
+/// once, at its first place with the priority and the text written there
+/// (SVSB-AREQ8, § Configuration); a third `{spacer}`, a priority on
+/// `{spacer}`, a priority out of 0 to 99, text before the first entry or
+/// right after a `{spacer}`, a `}` not doubled in text, or an unknown name is
+/// an error. An empty template is valid (an empty row). One `{spacer}` gives
+/// the two-group layout, two the three groups of SVSB-AREQ14.
 pub fn parse_prioritized_template(text: &str) -> Result<Vec<TemplateItem>, TemplateError> {
+    /// What the text being read belongs to.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Before {
+        /// Nothing: the template's start, or a `{spacer}`.
+        NoWidget,
+        /// The last item kept.
+        Kept,
+        /// A widget named a second time, which is not kept: its text goes
+        /// with it.
+        Repeated,
+    }
     let mut items: Vec<TemplateItem> = Vec::new();
-    let mut rest = text.trim_start();
-    while !rest.is_empty() {
-        let Some(after_open) = rest.strip_prefix('{') else {
-            let stray: String = rest.chars().take_while(|ch| !ch.is_whitespace()).collect();
-            return Err(TemplateError::TextOutsideBraces(stray));
+    let mut before = Before::NoWidget;
+    let mut rest = text;
+    loop {
+        let (written, after) = take_text(rest)?;
+        if let Some(words) = normalized_text(&written) {
+            match (before, items.last_mut()) {
+                (Before::Kept, Some(last)) => last.text = Some(words),
+                (Before::Repeated, _) => {}
+                _ => return Err(TemplateError::TextWithoutWidget(words)),
+            }
+        }
+        let Some(after_open) = after.strip_prefix('{') else {
+            break;
         };
         let Some(close) = after_open.find('}') else {
             return Err(TemplateError::UnclosedBrace);
@@ -290,21 +357,23 @@ pub fn parse_prioritized_template(text: &str) -> Result<Vec<TemplateItem>, Templ
             {
                 return Err(TemplateError::ThirdSpacer);
             }
-            items.push(TemplateItem { entry, priority });
-        } else if !items.iter().any(|known| known.entry == entry) {
-            items.push(TemplateItem { entry, priority });
+            items.push(TemplateItem {
+                entry,
+                priority,
+                text: None,
+            });
+            before = Before::NoWidget;
+        } else if items.iter().any(|known| known.entry == entry) {
+            before = Before::Repeated;
+        } else {
+            items.push(TemplateItem {
+                entry,
+                priority,
+                text: None,
+            });
+            before = Before::Kept;
         }
         rest = &after_open[close + 1..];
-        // Entries are separated by whitespace: `{a}{b}` or `{a}x` is text
-        // outside braces.
-        match rest.chars().next() {
-            None => {}
-            Some(ch) if ch.is_whitespace() => rest = rest.trim_start(),
-            Some(_) => {
-                let stray: String = rest.chars().take_while(|ch| !ch.is_whitespace()).collect();
-                return Err(TemplateError::TextOutsideBraces(stray));
-            }
-        }
     }
     Ok(items)
 }
@@ -347,8 +416,8 @@ pub fn take_retired_keys(json: &mut serde_json::Value) -> Vec<(String, String)> 
 
 /// The faults of the `[tui.status-bar]` template keys of one configuration
 /// layer `json`, as `(dotted key, problem)` pairs: each template that does not
-/// parse (an unknown name, a third `{spacer}`, text outside braces, a bad
-/// priority). Values of the wrong type are the schema's to report, and the
+/// parse (an unknown name, a third `{spacer}`, text with no widget before
+/// it, a `}` not doubled in text, a bad priority). Values of the wrong type are the schema's to report, and the
 /// retired keys [`take_retired_keys`]'s.
 ///
 /// The problem quotes the offending widget name: SVSB-AREQ8 requires the
@@ -381,8 +450,13 @@ mod tests {
     #[test]
     fn a_template_parses_in_order_and_keeps_a_repeated_widget_once() {
         assert_eq!(
-            parse_template("  {cost} {spacer}\t{context}  {cost} repo").unwrap_err(),
-            TemplateError::TextOutsideBraces("repo".to_string())
+            parse_template("  {cost} {spacer}\t{context}  {cost} repo").unwrap(),
+            vec![
+                TemplateEntry::BuiltIn("cost"),
+                TemplateEntry::Spacer,
+                TemplateEntry::BuiltIn("context"),
+            ],
+            "`repo` is the text of the repeated `{{cost}}`, dropped with it"
         );
         assert_eq!(
             parse_template("{cost} {spacer} {context} {cost} {repo-stats.ci}").unwrap(),
@@ -434,13 +508,10 @@ mod tests {
                 TemplateError::ThirdSpacer,
             ),
             (
-                "{cost}{context}",
-                TemplateError::TextOutsideBraces("{context}".to_string()),
+                "cost {context}",
+                TemplateError::TextWithoutWidget("cost".to_string()),
             ),
-            (
-                "{cost}, {context}",
-                TemplateError::TextOutsideBraces(",".to_string()),
-            ),
+            ("{cost} }", TemplateError::UnmatchedCloseBrace),
             ("{cost", TemplateError::UnclosedBrace),
             ("{}", TemplateError::EmptyName),
             ("{.ci}", TemplateError::UnknownWidget(".ci".to_string())),
@@ -461,10 +532,78 @@ mod tests {
         }
     }
 
+    /// M17 (SVSB-AREQ20, the operator's decision of 2026-12-09): text between
+    /// entries belongs to the entry before it.
+    #[test]
+    fn m17_template_text_grammar() {
+        let parsed = parse_prioritized_template(
+            "{leader:5}  then\t {new:20} {help} {cost} so  far\n{spacer} {context} {{x}} {halts}",
+        )
+        .unwrap();
+        let texts: Vec<(&str, Option<&str>)> =
+            parsed.iter().map(|item| (item.entry.name(), item.text.as_deref())).collect();
+        assert_eq!(
+            texts,
+            [
+                ("leader", Some("then")),
+                ("new", None),
+                ("help", None),
+                ("cost", Some("so far")),
+                ("spacer", None),
+                ("context", Some("{x}")),
+                ("halts", None),
+            ],
+            "trimmed, one space per whitespace run, braces doubled"
+        );
+        assert_eq!(parsed[0].priority, Some(5), "the priority is still read");
+        // Adjacent entries have no text between them.
+        assert_eq!(
+            parse_template("{cost}{context}").unwrap(),
+            vec![
+                TemplateEntry::BuiltIn("cost"),
+                TemplateEntry::BuiltIn("context")
+            ]
+        );
+        // A widget named twice is kept at its first place, and the text of
+        // the second one goes with it.
+        let twice = parse_prioritized_template("{cost} a {halts} {cost} b").unwrap();
+        assert_eq!(twice.len(), 2);
+        assert_eq!(twice[0].text.as_deref(), Some("a"));
+        assert_eq!(twice[1].text, None);
+        // Text with no widget before it, and a `}` not doubled.
+        let bad = |text: &str| parse_prioritized_template(text).unwrap_err();
+        assert_eq!(
+            bad("then {leader}"),
+            TemplateError::TextWithoutWidget("then".to_string())
+        );
+        assert_eq!(
+            bad("{cost} {spacer} so {context}"),
+            TemplateError::TextWithoutWidget("so".to_string())
+        );
+        assert_eq!(bad("{cost} a } b"), TemplateError::UnmatchedCloseBrace);
+        assert_eq!(
+            bad("then {leader}").to_string(),
+            "text `then` has no widget before it"
+        );
+        // Every default template parses (the viewer's own copies are in
+        // `ah_tui::view::status_bar`).
+        assert_eq!(
+            parse_prioritized_template("{leader:5} then {new:20} {help:40} {spacer} {model:75}")
+                .unwrap()[0]
+                .text
+                .as_deref(),
+            Some("then")
+        );
+    }
+
     /// M16 (SVSB-AREQ15): a widget's priority after a colon.
     #[test]
     fn m16_priority_grammar() {
-        let item = |entry: TemplateEntry, priority: Option<u8>| TemplateItem { entry, priority };
+        let item = |entry: TemplateEntry, priority: Option<u8>| TemplateItem {
+            entry,
+            priority,
+            text: None,
+        };
         assert_eq!(
             parse_prioritized_template(
                 "{cost:80} { context : 7 } {repo-stats.ci:0} {spacer} {help} {cost:3}"

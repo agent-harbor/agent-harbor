@@ -24,7 +24,10 @@
 //!    session an earlier run excluded after converting it as it is now;
 //! 4. converts every other session (`crate::session_import`), registers it and
 //!    uploads what the server lacks ([`engine`]), at a bounded rate and
-//!    concurrency, at a lowered IO and CPU priority ([`throttle`]);
+//!    concurrency, at a lowered IO and CPU priority ([`throttle`]), and
+//!    finalizes it, except a session that only grew while its file changed
+//!    within [`GROWTH_FINALIZE_QUIET_PERIOD`], whose finalize waits for a
+//!    later run (§3 "Finalize of a grown session");
 //! 5. records each session's state as it goes, so a killed run resumes where
 //!    it stopped; a session whose conversion an earlier run never finished
 //!    (release builds abort on a converter panic, and a conversion over
@@ -33,7 +36,8 @@
 //!
 //! The scope is every session whose file changed since the last run that
 //! completed (less a margin for the quiet period), plus every session whose
-//! upload failed in an earlier run, or every session with `--all`, or those
+//! upload failed in an earlier run and every session whose recording the
+//! state records as not finalized, or every session with `--all`, or those
 //! changed since `--since`. A session file named on the command line is
 //! imported alone. The run logs what it plans per store and, at least once a
 //! minute, its progress.
@@ -66,7 +70,7 @@ use self::credentials::{CredentialKind, EnrollmentDaemon, ImportTarget};
 pub use self::engine::{
     NoHooks, UploadError, UploadHooks, UploadOptions, UploadOutcome, upload_converted_session,
 };
-use self::state::{ExcludedState, FileState, Fingerprint, ImportState, StateKey};
+use self::state::{ExcludedState, FileState, Fingerprint, ImportState, StateKey, Unfinalized};
 use self::throttle::RateLimiter;
 use crate::rest_cli::{print_json, write_stdout};
 use crate::session_file_audit::discovery::{self, PlanContext, QUIET_PERIOD, StoreLocations};
@@ -81,6 +85,15 @@ pub const REPORT_SCHEMA: &str = "ah.session-import-upload.v1";
 /// How far before the last completed run's start a default run looks: the
 /// quiet period that run applied, and a minute of clock slack.
 const CUTOFF_MARGIN: Duration = Duration::from_secs(QUIET_PERIOD.as_secs() + 60);
+
+/// How long a grown session's native file must have been left unchanged
+/// before the import finalizes its recording (Fleet-Session-Archive.md §3,
+/// "Finalize of a grown session"; design choice: session-search-mgr,
+/// 2026-12-05, at agent-upgrades' request, for hub load). Each finalize
+/// schedules a rebuild of the session's whole index entry on the server, and
+/// a session still being written would otherwise be finalized again by every
+/// hourly run.
+pub const GROWTH_FINALIZE_QUIET_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How often a run logs its progress while it converts and uploads.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
@@ -142,6 +155,15 @@ pub enum SessionAction {
     Unchanged,
     /// `--dry-run`: it would be uploaded.
     WouldUpload,
+    /// `--dry-run` only: the per-file state records the session's finalize
+    /// as deferred, so the server holds every frame the import uploaded and
+    /// its recording is not finalized. The result's `detail` says what a real
+    /// run would do: nothing (no detail), upload new frames (`changed`), or
+    /// finalize it (`finalize`). A real run reports it `appended` or
+    /// `unchanged` with `finalize_deferred`. It is the dry-run counterpart of
+    /// `--count`'s `growing`, so a census never takes it for missing from the
+    /// hub (Fleet-Session-Archive.md §3, "Bulk import").
+    Growing,
     /// Left out by an exclusion of §3.
     Excluded,
     /// The converter refused it: no conversation and records the agent is
@@ -172,6 +194,10 @@ pub struct SessionResult {
     pub acknowledged_before: u64,
     /// Uploads a later registration superseded and that were redone.
     pub stale_generation_retries: u32,
+    /// Its recording is left unfinalized: the session grew and its file
+    /// changed within [`GROWTH_FINALIZE_QUIET_PERIOD`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub finalize_deferred: bool,
     /// Why it was excluded, or what failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -200,6 +226,9 @@ pub struct UploadReport {
     pub left_out: BTreeMap<String, u64>,
     pub frames_uploaded: u64,
     pub bytes_uploaded: u64,
+    /// Sessions whose recording the run left unfinalized because their
+    /// finalize waits for the file to be quiet.
+    pub finalize_deferred: u64,
     /// Sessions this run converted. A run over sources that have not changed
     /// since an earlier one converts none.
     pub converted: u64,
@@ -219,6 +248,7 @@ impl UploadReport {
             left_out: BTreeMap::new(),
             frames_uploaded: 0,
             bytes_uploaded: 0,
+            finalize_deferred: 0,
             converted: 0,
             sessions: Vec::new(),
         }
@@ -232,6 +262,7 @@ impl UploadReport {
         }
         self.frames_uploaded += result.frames_uploaded;
         self.bytes_uploaded += result.bytes_uploaded;
+        self.finalize_deferred += u64::from(result.finalize_deferred);
         self.sessions.push(result);
     }
 
@@ -283,6 +314,7 @@ impl Job {
             bytes_uploaded: 0,
             acknowledged_before: 0,
             stale_generation_retries: 0,
+            finalize_deferred: false,
             detail,
         }
     }
@@ -726,9 +758,13 @@ fn filter_jobs(
             report.leave_out("agent-harbor-home", 1);
             continue;
         }
-        // A session whose upload failed in an earlier run is retried, however
-        // old its file is.
-        if let Some(cutoff) = cutoff.filter(|_| !state.needs_retry(&job.key())) {
+        // A session whose upload failed in an earlier run is retried, and one
+        // whose recording is not finalized is finalized, however old its
+        // file is (a deferred finalize waits for the file to be old).
+        let key = job.key();
+        if let Some(cutoff) =
+            cutoff.filter(|_| !state.needs_retry(&key) && !state.awaits_finalize(&key))
+        {
             let modified = Fingerprint::of(&job.path, job.in_store())
                 .and_then(|fingerprint| fingerprint.modified());
             if modified.is_some_and(|modified| modified < cutoff) {
@@ -815,15 +851,19 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
     let fingerprint_proves_unchanged = job.agent != SessionFileAgent::Opencode || job.in_store();
     let key = job.key();
     let prior = context.state.lock().await.get(&key).cloned();
+    let quiet = file_is_quiet(fingerprint.as_ref(), Utc::now());
     if let (Some(prior), Some(fingerprint)) = (&prior, &fingerprint) {
-        if prior.finalized
+        if settled(prior, quiet)
             && prior.fingerprint_proves_unchanged
             && prior.converter_version == CONVERTER_VERSION
             && prior.fingerprint.as_ref() == Some(fingerprint)
         {
-            let mut result = job.result(SessionAction::Unchanged, None);
+            // Settled and unfinalized means deferred: a dry run reports it
+            // `growing`, held as it is and not yet quiet (nothing to do).
+            let mut result = job.result(held_action(context, prior), None);
             result.native_session_id = Some(prior.native_session_id.clone());
             result.session_id = Some(prior.session_id.clone());
+            result.finalize_deferred = !prior.finalized;
             return result;
         }
     }
@@ -932,7 +972,16 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         Err(error) if error.downcast_ref::<EmptySession>().is_some() => {
             return excluded("empty".to_string(), None).await;
         }
+        // Test pollution is excluded whether or not it converts (§3
+        // "Exclusions"): an early scenario-mock rollout, say, converts to no
+        // conversation event, and is still a mock's. Its facts come from the
+        // native records, since there is no conversion to read them from.
         Err(error) => {
+            if let Some(pollution) =
+                context.roots.classify(&unconverted_pollution_facts(&job).await)
+            {
+                return excluded(format!("test-pollution:{}", pollution.as_str()), None).await;
+            }
             return job.result(SessionAction::Unconvertible, Some(first_line(&error)));
         }
     };
@@ -956,28 +1005,48 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         )
         .await;
     }
-    if let Some(prior) = &prior {
-        if prior.finalized
-            && prior.converter_version == CONVERTER_VERSION
+    // The server holds the session as it is now (by the values it stored).
+    let holds_as_is = prior.as_ref().is_some_and(|prior| {
+        prior.converter_version == CONVERTER_VERSION
             && prior.native_len == converted.covered.len()
             && prior.native_sha256 == converted.covered.sha256_hex()
-        {
-            if !context.dry_run && prior.fingerprint != fingerprint {
-                let mut updated = prior.clone();
-                updated.fingerprint = fingerprint.clone();
-                updated.fingerprint_proves_unchanged = fingerprint_proves_unchanged;
-                updated.updated_at = Utc::now();
-                let _ = context.state.lock().await.put(key, updated);
-            }
-            let mut result = with_id(job.result(SessionAction::Unchanged, None));
-            result.session_id = Some(prior.session_id.clone());
-            return result;
+    });
+    if let Some(prior) = prior.as_ref().filter(|prior| holds_as_is && settled(prior, quiet)) {
+        if !context.dry_run && prior.fingerprint != fingerprint {
+            let mut updated = prior.clone();
+            updated.fingerprint = fingerprint.clone();
+            updated.fingerprint_proves_unchanged = fingerprint_proves_unchanged;
+            updated.updated_at = Utc::now();
+            let _ = context.state.lock().await.put(key, updated);
         }
+        let mut result = with_id(job.result(held_action(context, prior), None));
+        result.session_id = Some(prior.session_id.clone());
+        result.finalize_deferred = !prior.finalized;
+        return result;
     }
     if context.dry_run {
-        let detail = if prior.is_some() { "changed" } else { "new" };
-        return with_id(job.result(SessionAction::WouldUpload, Some(detail.to_string())));
+        let detail = match &prior {
+            None => "new",
+            // Held as it is, its finalize no longer waits: the run would
+            // finalize it.
+            Some(prior) if holds_as_is && prior.deferred_at().is_some() => "finalize",
+            Some(_) => "changed",
+        };
+        // The server holds every frame of a session whose finalize was
+        // deferred: never `would-upload`, whatever the run would do next.
+        let action = match &prior {
+            Some(prior) if prior.deferred_at().is_some() => SessionAction::Growing,
+            _ => SessionAction::WouldUpload,
+        };
+        let mut result = with_id(job.result(action, Some(detail.to_string())));
+        result.finalize_deferred = action == SessionAction::Growing;
+        return result;
     }
+    // The finalize of a growth waits while the file is not quiet; a session
+    // the state does not know, or whose first upload was never finalized,
+    // is finalized at once (§3 "Finalize of a grown session").
+    let finalized_before = prior.as_ref().is_some_and(FileState::finalized_before);
+    let defer_growth_finalize = finalized_before && !quiet;
 
     let hooks = StateHooks {
         context,
@@ -985,6 +1054,7 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         fingerprint: fingerprint.clone(),
         fingerprint_proves_unchanged,
         native_session_id: native_session_id.clone(),
+        finalized_before,
     };
     let continued_in = continued_in(&converted);
     // A parent the recorder listed is never imported (it was excluded
@@ -1009,6 +1079,7 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
                 known_native_len: known,
                 continued_in_native_session_id: continued_in,
                 parent_session_id: recorded_parent,
+                defer_growth_finalize,
                 limiter: context.limiter.as_ref(),
                 hooks,
             };
@@ -1042,7 +1113,12 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
         converter_version: outcome.response.converter_version,
         native_len: outcome.response.native_len,
         native_sha256: outcome.response.native_sha256.clone(),
-        finalized: true,
+        finalized: outcome.finalized,
+        // Recorded only after every frame was acknowledged, so a deferral in
+        // the state always means the server holds the whole growth.
+        unfinalized: (!outcome.finalized).then_some(Unfinalized::Deferred {
+            acknowledged_seq: outcome.acknowledged_seq,
+        }),
         fingerprint,
         fingerprint_proves_unchanged,
         updated_at: Utc::now(),
@@ -1067,7 +1143,37 @@ async fn process_job(context: &RunContext, job: Job) -> SessionResult {
     result.bytes_uploaded = outcome.bytes_uploaded;
     result.acknowledged_before = outcome.acknowledged_before;
     result.stale_generation_retries = outcome.stale_generation_retries;
+    result.finalize_deferred = !outcome.finalized;
     result
+}
+
+/// Whether the native file whose fingerprint is `fingerprint` has been left
+/// unchanged for [`GROWTH_FINALIZE_QUIET_PERIOD`] at `now`, so the finalize
+/// of its growth is due. A file whose time cannot be read counts as quiet:
+/// finalizing is the choice that never leaves a recording open.
+fn file_is_quiet(fingerprint: Option<&Fingerprint>, now: DateTime<Utc>) -> bool {
+    let period = chrono::Duration::from_std(GROWTH_FINALIZE_QUIET_PERIOD).unwrap_or_default();
+    fingerprint
+        .and_then(Fingerprint::modified)
+        .is_none_or(|modified| now - modified >= period)
+}
+
+/// What a run reports for a session the server holds as it is: `unchanged`,
+/// or `growing` in a dry run when its finalize was deferred
+/// ([`SessionAction::Growing`]).
+fn held_action(context: &RunContext, prior: &FileState) -> SessionAction {
+    if context.dry_run && prior.deferred_at().is_some() {
+        SessionAction::Growing
+    } else {
+        SessionAction::Unchanged
+    }
+}
+
+/// Whether the server's copy of the session `prior` describes needs nothing
+/// more from this run, once the session is as `prior` says: it is finalized,
+/// or its finalize was deferred and the file is not yet `quiet`.
+fn settled(prior: &FileState, quiet: bool) -> bool {
+    prior.finalized || (prior.deferred_at().is_some() && !quiet)
 }
 
 /// After `refused` (the configured credential) was refused with `403`: the
@@ -1104,6 +1210,10 @@ struct StateHooks<'a> {
     fingerprint: Option<Fingerprint>,
     fingerprint_proves_unchanged: bool,
     native_session_id: String,
+    /// The state says an earlier upload of the session was finalized (or
+    /// its finalize deferred): an `append` or `unchanged` registration then
+    /// continues a growth ([`Unfinalized::Growing`]), not a first upload.
+    finalized_before: bool,
 }
 
 #[async_trait::async_trait]
@@ -1111,7 +1221,19 @@ impl UploadHooks for StateHooks<'_> {
     /// The server stored the values of this registration before the upload:
     /// record them at once, so that a run killed during the upload sends the
     /// right `native_prefix` next time and resumes instead of re-importing.
+    ///
+    /// The reason the recording is not finalized goes with them: a first
+    /// upload (`created`, `reimport`, or the rest of one) has none, so the
+    /// next run finalizes it at once; a growth is [`Unfinalized::Growing`].
     async fn registered(&self, response: &SessionImportResponse) -> Result<()> {
+        let unfinalized = match response.action {
+            SessionImportAction::Append | SessionImportAction::Unchanged
+                if self.finalized_before =>
+            {
+                Some(Unfinalized::Growing)
+            }
+            _ => None,
+        };
         let pending = FileState {
             session_id: response.session_id.clone(),
             native_session_id: self.native_session_id.clone(),
@@ -1119,6 +1241,7 @@ impl UploadHooks for StateHooks<'_> {
             native_len: response.native_len,
             native_sha256: response.native_sha256.clone(),
             finalized: false,
+            unfinalized,
             fingerprint: self.fingerprint.clone(),
             fingerprint_proves_unchanged: self.fingerprint_proves_unchanged,
             updated_at: Utc::now(),
@@ -1199,7 +1322,38 @@ fn kill_self() -> ! {
 /// conversion or the store row found.
 fn pollution_facts(converted: &ConvertedSession, job: &Job) -> PollutionFacts {
     let mut facts = PollutionFacts::default();
-    for line in converted.covered.as_bytes().split(|byte| *byte == b'\n') {
+    observe_record_lines(&mut facts, converted.covered.as_bytes());
+    if let Some(cwd) = &converted.provenance.cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    if let Some(cwd) = &job.store_cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    facts
+}
+
+/// The test-pollution facts of a session whose conversion failed, read from
+/// its native records: the lines of a file read as JSONL, and the working
+/// directory a store's session row gave discovery. A store or a file read
+/// whole is not split into lines; only its row's directory counts. An
+/// unreadable file has no facts (the session stays `unconvertible`).
+async fn unconverted_pollution_facts(job: &Job) -> PollutionFacts {
+    let mut facts = PollutionFacts::default();
+    if !job.in_store() && crate::session_file_cmd::reads_jsonl(job.agent, &job.path) {
+        if let Ok(bytes) = tokio::fs::read(&job.path).await {
+            observe_record_lines(&mut facts, &bytes);
+        }
+    }
+    if let Some(cwd) = &job.store_cwd {
+        facts.add_cwd(Path::new(cwd));
+    }
+    facts
+}
+
+/// Observe each JSON record line of `bytes` for test pollution
+/// ([`PollutionFacts::observe_record`]).
+fn observe_record_lines(facts: &mut PollutionFacts, bytes: &[u8]) {
+    for line in bytes.split(|byte| *byte == b'\n') {
         // Only the first working directory counts, and originators are rare:
         // parse a line only while it can still tell something.
         if facts.cwd.is_some() && !contains(line, b"originator") {
@@ -1209,13 +1363,6 @@ fn pollution_facts(converted: &ConvertedSession, job: &Job) -> PollutionFacts {
             facts.observe_record(&record);
         }
     }
-    if let Some(cwd) = &converted.provenance.cwd {
-        facts.add_cwd(Path::new(cwd));
-    }
-    if let Some(cwd) = &job.store_cwd {
-        facts.add_cwd(Path::new(cwd));
-    }
-    facts
 }
 
 /// The session a Claude Code transcript was continued in (its last
@@ -1291,6 +1438,13 @@ pub fn format_report(report: &UploadReport) -> String {
             report.frames_uploaded, report.bytes_uploaded
         );
     }
+    if report.finalize_deferred > 0 {
+        let _ = writeln!(
+            out,
+            "  finalize deferred (still growing): {}",
+            report.finalize_deferred
+        );
+    }
     for (reason, count) in &report.excluded {
         let _ = writeln!(out, "  excluded ({reason}): {count}");
     }
@@ -1322,6 +1476,56 @@ pub fn format_report(report: &UploadReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fleet-Session-Archive.md §3 "Finalize of a grown session": the file
+    /// is quiet once its latest time is six hours old (a store's write-ahead
+    /// log counts), and a session whose finalize was deferred needs nothing
+    /// from a run until then; a first upload never finalized always does.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_deferred_finalize_is_due_once_the_file_is_quiet() {
+        let now = Utc::now();
+        let at = |ago: chrono::Duration| {
+            let nanos = (now - ago).timestamp_nanos_opt().unwrap();
+            (10u64, nanos)
+        };
+        let hours = chrono::Duration::hours;
+        let minutes = chrono::Duration::minutes;
+        let recent = Fingerprint(vec![at(minutes(10))]);
+        let old = Fingerprint(vec![at(hours(6) + minutes(1))]);
+        let old_with_recent_wal = Fingerprint(vec![at(hours(7)), at(minutes(5))]);
+        assert!(!file_is_quiet(Some(&recent), now));
+        assert!(file_is_quiet(Some(&old), now));
+        assert!(!file_is_quiet(Some(&old_with_recent_wal), now));
+        assert!(file_is_quiet(None, now), "an unreadable time finalizes");
+
+        let state = |finalized, unfinalized| FileState {
+            session_id: "s".to_string(),
+            native_session_id: "n".to_string(),
+            converter_version: CONVERTER_VERSION,
+            native_len: 1,
+            native_sha256: "0".repeat(64),
+            finalized,
+            unfinalized,
+            fingerprint: Some(recent.clone()),
+            fingerprint_proves_unchanged: true,
+            updated_at: now,
+        };
+        let deferred = state(
+            false,
+            Some(Unfinalized::Deferred {
+                acknowledged_seq: 7,
+            }),
+        );
+        assert!(settled(&deferred, false), "deferred, not yet quiet");
+        assert!(!settled(&deferred, true), "deferred and quiet: finalize");
+        assert!(settled(&state(true, None), false));
+        assert!(settled(&state(true, None), true));
+        for unfinished in [state(false, None), state(false, Some(Unfinalized::Growing))] {
+            assert!(!settled(&unfinished, false), "{unfinished:?}");
+            assert!(!settled(&unfinished, true), "{unfinished:?}");
+        }
+    }
 
     #[test]
     #[serial_test::parallel(env)]

@@ -383,5 +383,96 @@ class TarballCheckTest(unittest.TestCase):
             self.assertNotIn("release.tar.gz", result.stderr)
 
 
+APP_CLI = ("ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq", "ah-mcp-connector")
+STAGE_ELECTRON_CLI = ROOT / "scripts/stage-electron-linux-portable-cli.sh"
+
+
+def payload_sources(payload_dir: Path | None) -> subprocess.CompletedProcess[str]:
+    environment = {key: value for key, value in os.environ.items() if key != "AH_CLI_PAYLOAD_DIR"}
+    environment["AH_BUILD_CHANNEL"] = "release"
+    if payload_dir is not None:
+        environment["AH_CLI_PAYLOAD_DIR"] = str(payload_dir)
+    return subprocess.run(["bash", str(SCRIPT), "--print-payload-sources"], capture_output=True, text=True,
+                          env=environment, cwd=ROOT)
+
+
+class AppCliPayloadTest(unittest.TestCase):
+    """The unified packages take the Electron app's CLI instead of building it.
+
+    v0.6.18's "Check the unified packages carry the Electron x64 app" failed:
+    build-linux built ah-portable-release itself and got other bytes than the
+    app's (issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org).
+    With AH_CLI_PAYLOAD_DIR set, the script's real `--print-payload-sources`
+    mode shows where each payload comes from; the packaging path calls the
+    same `payload_source`.
+    """
+
+    def setUp(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="app-cli-payloads-"))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", "--", str(self.directory)], check=False))
+        for name in APP_CLI:
+            path = self.directory / name
+            path.write_text("#!/bin/sh\n")
+            path.chmod(0o755)
+
+    def rows(self, result: subprocess.CompletedProcess[str]) -> dict[str, tuple[str, str]]:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split("\t") for line in result.stdout.splitlines() if line]
+        self.assertTrue(rows and all(len(row) == 3 for row in rows), result.stdout)
+        return {row[0]: (row[1], row[2]) for row in rows}
+
+    def test_the_app_cli_comes_from_the_directory_and_the_rest_from_nix(self) -> None:
+        rows = self.rows(payload_sources(self.directory))
+        for name in APP_CLI:
+            self.assertEqual(rows[name], ("dir", str(self.directory / name)))
+        self.assertEqual({name: source for name, source in rows.items() if name not in APP_CLI},
+                         {name: ("nix", attribute) for name, attribute in UNCHANNELLED.items() if name not in APP_CLI})
+
+    def test_without_the_directory_every_payload_is_built(self) -> None:
+        rows = self.rows(payload_sources(None))
+        self.assertEqual({kind for kind, _ in rows.values()}, {"nix"})
+        self.assertEqual(rows["ah"], ("nix", "ah-portable-release"))
+
+    def test_a_directory_lacking_one_binary_is_refused_not_built(self) -> None:
+        for name, damage in (("oq", "missing"), ("ah", "symlink"), ("llm-api-proxy", "not executable")):
+            with self.subTest(name=name, damage=damage):
+                path = self.directory / name
+                path.unlink()
+                if damage == "symlink":
+                    path.symlink_to(self.directory / "oq.real")
+                    (self.directory / "oq.real").write_text("#!/bin/sh\n")
+                    (self.directory / "oq.real").chmod(0o755)
+                elif damage == "not executable":
+                    path.write_text("#!/bin/sh\n")
+                result = payload_sources(self.directory)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"has no executable regular file {name}", result.stderr)
+                path.unlink(missing_ok=True)
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+
+    def test_the_list_is_the_cli_the_app_carries(self) -> None:
+        staged = re.search(r"^binaries=\(([^)]*)\)$", STAGE_ELECTRON_CLI.read_text(), re.M)
+        listed = re.search(r'^APP_CLI_PAYLOADS="([^"]*)"$', SCRIPT.read_text(), re.M)
+        self.assertTrue(staged and listed)
+        self.assertEqual(sorted(staged.group(1).split()), sorted(APP_CLI))
+        self.assertEqual(sorted(listed.group(1).split()), sorted(APP_CLI))
+
+    def test_build_linux_hands_the_checked_app_cli_to_every_nfpm_step(self) -> None:
+        _, steps = build_linux_steps()
+        unpacks = [index for index, step in enumerate(steps) if "just unpack-electron-linux-x64-app" in step]
+        self.assertEqual(len(unpacks), 1, "build-linux must unpack the app exactly once")
+        unpack = steps[unpacks[0]]
+        match = re.search(r'just unpack-electron-linux-x64-app "[^"]+" "(?P<cli>[^"]+)"', unpack)
+        self.assertTrue(match, f"the unpack step extracts no CLI directory:\n{unpack}")
+        self.assertIn(f'echo "AH_CLI_PAYLOAD_DIR={match.group("cli")}" >> "${{GITHUB_ENV}}"', unpack)
+        nfpm = [index for index, step in enumerate(steps) if NFPM_STEP.search(step)]
+        self.assertTrue(nfpm)
+        self.assertLess(unpacks[0], min(nfpm))
+        for step in steps:
+            self.assertNotRegex(step, r"AH_CLI_PAYLOAD_DIR\s*[:=]\s*['\"]?\s*$",
+                                "a later step clears AH_CLI_PAYLOAD_DIR")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1158,6 +1158,261 @@ fn a_fallback_finds_the_database_as_the_previous_build_left_it() {
     let _ = std::fs::remove_dir_all(&env.root);
 }
 
+/// The migration that added `sessions.origin_front_end` (FES-M2): the first
+/// one the 0.6.17 releases lack and 0.6.20 has.
+const ORIGIN_FRONT_END_MIGRATION: i64 = 20_261_126_001_100;
+
+/// Give the daemon database at `path` the schema of a build that predates
+/// `first_version`: every migration from it on is reverted by its own down
+/// migration (`crates/ah-local-db/migrations/<version>_<name>.down.sql`),
+/// newest first, and its row is removed from the migration ledger. Returns
+/// the versions reverted.
+fn revert_migrations_from(path: &Path, first_version: i64) -> Vec<i64> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ah-local-db/migrations");
+    let mut downs: Vec<(i64, PathBuf)> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?.to_owned();
+            let version: i64 = name.strip_suffix(".down.sql")?.split('_').next()?.parse().ok()?;
+            (version >= first_version).then_some((version, path))
+        })
+        .collect();
+    downs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut conn = rusqlite::Connection::open(path)
+        .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+    conn.busy_timeout(Duration::from_secs(30)).expect("busy timeout");
+    // One transaction: no open of the database sees a half-reverted ledger.
+    let conn = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .expect("begin the revert");
+    for (version, down) in &downs {
+        let sql = std::fs::read_to_string(down).expect("down migration");
+        // Statement by statement, each one's rows drained: a down migration
+        // may hold a statement that returns rows (a PRAGMA), which
+        // `execute_batch` refuses.
+        let mut batch = rusqlite::Batch::new(&conn, &sql);
+        while let Some(mut statement) =
+            batch.next().unwrap_or_else(|error| panic!("revert {version}: {error}"))
+        {
+            let mut rows =
+                statement.query([]).unwrap_or_else(|error| panic!("revert {version}: {error}"));
+            while rows
+                .next()
+                .unwrap_or_else(|error| panic!("revert {version}: {error}"))
+                .is_some()
+            {}
+        }
+        let removed = conn
+            .execute(
+                "DELETE FROM ah_schema_migrations WHERE version = ?1",
+                [version],
+            )
+            .unwrap_or_else(|error| panic!("unrecord {version}: {error}"));
+        assert_eq!(removed, 1, "migration {version} was recorded as applied");
+    }
+    conn.commit().expect("commit the revert");
+    downs.into_iter().map(|(version, _)| version).collect()
+}
+
+/// Whether the `sessions` table of the daemon database at `path` has `column`.
+fn sessions_column_exists(path: &Path, column: &str) -> bool {
+    let conn = rusqlite::Connection::open(path).expect("open the daemon database");
+    conn.busy_timeout(Duration::from_secs(30)).expect("busy timeout");
+    conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('sessions') WHERE name = ?1",
+        [column],
+        |row| row.get::<_, i64>(0),
+    )
+    .expect("table info")
+        > 0
+}
+
+/// Write the row a previous daemon left `running` for a session whose event
+/// log already ends `completed` at `ended_ms` (it stopped between the two
+/// writes). Only the columns the schema at hand requires are written, so the
+/// row fits a database of any build.
+fn plant_running_session_whose_log_ended(path: &Path, session_id: &str, ended_ms: u64) {
+    let conn = rusqlite::Connection::open(path).expect("open the daemon database");
+    conn.busy_timeout(Duration::from_secs(30)).expect("busy timeout");
+    let started_at = "2026-12-04T10:00:00+00:00";
+    let mut columns = vec![
+        "id".to_string(),
+        "status".to_string(),
+        "started_at".to_string(),
+    ];
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        session_id.to_string().into(),
+        "running".to_string().into(),
+        started_at.to_string().into(),
+    ];
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, type FROM pragma_table_info('sessions') \
+             WHERE \"notnull\" = 1 AND dflt_value IS NULL AND pk = 0",
+        )
+        .expect("table info");
+    let required = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .expect("query")
+        .map(|row| row.expect("row"))
+        .collect::<Vec<_>>();
+    for (name, kind) in required {
+        if columns.contains(&name) {
+            continue;
+        }
+        values.push(if kind.to_ascii_uppercase().contains("INT") {
+            0_i64.into()
+        } else {
+            String::new().into()
+        });
+        columns.push(name);
+    }
+    let placeholders = (1..=columns.len()).map(|i| format!("?{i}")).collect::<Vec<_>>();
+    conn.execute(
+        &format!(
+            "INSERT INTO sessions ({}) VALUES ({})",
+            columns.join(", "),
+            placeholders.join(", ")
+        ),
+        rusqlite::params_from_iter(values),
+    )
+    .expect("insert the running session");
+    let payload =
+        serde_json::json!({"type": "status", "status": "completed", "timestamp": ended_ms});
+    conn.execute(
+        "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+         VALUES (?1, 1, 'status', ?2, ?3)",
+        rusqlite::params![session_id, payload.to_string(), started_at],
+    )
+    .expect("insert the session's terminal status event");
+}
+
+fn session_status(path: &Path, session_id: &str) -> String {
+    let conn = rusqlite::Connection::open(path).expect("open the daemon database");
+    conn.busy_timeout(Duration::from_secs(30)).expect("busy timeout");
+    conn.query_row(
+        "SELECT status FROM sessions WHERE id = ?1",
+        [session_id],
+        |row| row.get::<_, String>(0),
+    )
+    .expect("the planted session")
+}
+
+/// An in-place hand-over to a build whose migrations change the `sessions`
+/// table (FES-M2's `origin_front_end` column, which every 0.6.17 → 0.6.20
+/// hand-over met): the new build serves, its migrations are applied, and the
+/// session the previous daemon left `running` although its event log ended is
+/// settled. The start-up reconciliation reads and writes `sessions`, so in the
+/// image started as the new build it runs after the commit has applied the
+/// migrations it owed, never against the previous build's schema
+/// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", step 6,
+/// "The database"). Without that, the reconciliation's query fails on the
+/// missing column, the start falls back, and the previous build serves on.
+///
+/// The previous build is this build's daemon on a database whose migrations
+/// from FES-M2 on were reverted by their own down migrations while it served:
+/// the schema a 0.6.17 daemon leaves, which is what the new image meets.
+#[test]
+fn a_new_build_that_adds_a_session_column_settles_the_previous_builds_sessions_after_its_commit() {
+    let mut env = Env::new("a_new_build_that_adds_a_session_column_settles_sessions_after_commit");
+    let db = env.root.join("ah-home").join("daemon.sqlite");
+    let session_id = "previous-build-session-left-running";
+    let ended_ms = 1_796_400_000_000_u64;
+    // The previous build here is this build, which would migrate the database
+    // again at its next open (the hand-over request itself opens it); a 0.6.17
+    // daemon knows no such migration. While the hold file exists, every open
+    // of the daemon holds pending migrations back, as a build that does not
+    // know them leaves them; the new image's commit still applies them.
+    let hold = env.root.join("hold-migrations");
+    let hold_env = hold.display().to_string();
+    let daemon = env.start_daemon(&[
+        ("AH_DAEMON_EXEC_READY_TIMEOUT_SECS", "600"),
+        (
+            ah_server::exec_handover::TEST_HOLD_MIGRATIONS_ENV,
+            hold_env.as_str(),
+        ),
+    ]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+
+    std::fs::write(&hold, "").expect("the hold file");
+    let reverted = revert_migrations_from(&db, ORIGIN_FRONT_END_MIGRATION);
+    env.log(format!("reverted migrations: {reverted:?}"));
+    assert!(
+        reverted.contains(&ORIGIN_FRONT_END_MIGRATION),
+        "{}",
+        env.hint()
+    );
+    assert!(
+        !sessions_column_exists(&db, "origin_front_end"),
+        "the database has the previous build's schema; {}",
+        env.hint()
+    );
+    plant_running_session_whose_log_ended(&db, session_id, ended_ms);
+    assert_eq!(session_status(&db, session_id), "running", "{}", env.hint());
+
+    env.update_bundle_in_place();
+    #[cfg(target_os = "macos")]
+    warm(&env.bundle_bin);
+    assert!(
+        !sessions_column_exists(&db, "origin_front_end"),
+        "the previous build left its schema as it was until the hand-over; {}",
+        env.hint()
+    );
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!(
+        "hand-over to the build that adds the column: {outcome:?}"
+    ));
+    assert!(
+        outcome.is_ok(),
+        "the new build fell back instead of serving: {outcome:?}; {}",
+        env.hint()
+    );
+    let serving = env.wait_for_pid_file(Duration::from_secs(300), |pf| {
+        pf.pid == pid && pf.started_at != before.started_at
+    });
+    assert_eq!(
+        read_exec_record(&env.pid_file).map(|record| record.stage),
+        Some(ExecStage::Serving),
+        "{}",
+        env.hint()
+    );
+    assert!(
+        sessions_column_exists(&db, "origin_front_end"),
+        "the committed new build applied the migrations it owed; {}",
+        env.hint()
+    );
+    let recorded: Vec<String> = schema_fingerprint(&db)
+        .into_iter()
+        .filter_map(|row| row.strip_prefix("migration: ").map(str::to_string))
+        .collect();
+    for version in &reverted {
+        assert!(
+            recorded.contains(&version.to_string()),
+            "migration {version} is applied again; {}",
+            env.hint()
+        );
+    }
+    assert_eq!(
+        session_status(&db, session_id),
+        "completed",
+        "the new build settled the session its event log had ended; {}",
+        env.hint()
+    );
+    let port = serving.rest.as_ref().expect("REST endpoint").port;
+    let status = rest_status(port, "/api/v1/sessions");
+    assert!(
+        status.starts_with("HTTP/1.1 200"),
+        "{status}; {}",
+        env.hint()
+    );
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
 // ---------------------------------------------------------------------------
 // `specs/Auto-Daemonization.md` AD-AREQ10: an `AH_HOME` daemon's task-manager
 // sockets across the in-place exec.
@@ -1485,5 +1740,247 @@ fn an_ah_home_daemon_with_a_loose_run_directory_serves_the_transition_path_and_r
         env.hint()
     );
     drop(daemon);
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// A PostgreSQL database owned by a fresh ordinary role of the same name, on
+/// the cluster `DATABASE_URL` names (`scripts/with-ephemeral-postgres.sh`, as
+/// `common/hub_replicas.rs` creates one for a hub's replicas). Dropped on drop.
+struct ReplicaDatabase {
+    name: String,
+    admin_url: String,
+    url: String,
+}
+
+impl ReplicaDatabase {
+    fn create(runtime: &tokio::runtime::Runtime) -> Self {
+        let admin_url = std::env::var("DATABASE_URL").expect(
+            "DATABASE_URL must name a real PostgreSQL (scripts/with-ephemeral-postgres.sh); \
+             refusing a vacuous pass",
+        );
+        let name = format!("inplace_{}", uuid::Uuid::new_v4().simple());
+        runtime.block_on(async {
+            let admin = Self::connect(&admin_url).await;
+            for statement in [
+                format!("CREATE ROLE {name} LOGIN NOSUPERUSER NOBYPASSRLS"),
+                format!("CREATE DATABASE {name} OWNER {name}"),
+            ] {
+                sqlx::query(&statement).execute(&admin).await.expect("create the database");
+            }
+            admin.close().await;
+        });
+        // `postgres://postgres@127.0.0.1:<port>/<db>` -> as the owner role.
+        let authority = admin_url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('@'))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(authority, _)| authority.to_string())
+            .expect("DATABASE_URL has the shape postgres://user@host:port/db");
+        Self {
+            url: format!("postgres://{name}@{authority}/{name}"),
+            name,
+            admin_url,
+        }
+    }
+
+    async fn connect(url: &str) -> sqlx::AnyPool {
+        sqlx::any::install_default_drivers();
+        sqlx::any::AnyPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(20))
+            .connect(url)
+            .await
+            .unwrap_or_else(|e| panic!("connect to {url}: {e}"))
+    }
+
+    /// The migrations recorded in the database, in order (the tracking table
+    /// of `ah_db_migrations`, `DEFAULT_TRACKING_TABLE`).
+    fn migrations(&self, runtime: &tokio::runtime::Runtime) -> Vec<i64> {
+        runtime.block_on(async {
+            let pool = Self::connect(&self.url).await;
+            let versions = sqlx::query_scalar::<_, i64>(
+                "SELECT version FROM ah_schema_migrations ORDER BY version",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("read the migrations");
+            pool.close().await;
+            versions
+        })
+    }
+}
+
+impl Drop for ReplicaDatabase {
+    fn drop(&mut self) {
+        let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+        // Its own thread: a drop may run inside a test's runtime.
+        let _ = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            if let Ok(runtime) = runtime {
+                runtime.block_on(async {
+                    let admin = Self::connect(&admin_url).await;
+                    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .execute(&admin)
+                        .await;
+                    let _ =
+                        sqlx::query(&format!("DROP ROLE IF EXISTS {name}")).execute(&admin).await;
+                });
+            }
+        })
+        .join();
+    }
+}
+
+/// The daemon log's lines without the ANSI colours of its text format.
+fn plain_log_lines(daemon_log: &Path) -> Vec<String> {
+    let raw = std::fs::read_to_string(daemon_log).unwrap_or_default();
+    raw.lines()
+        .map(|line| {
+            let mut plain = String::with_capacity(line.len());
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c == '\u{1b}' {
+                    for c in chars.by_ref() {
+                        if c == 'm' {
+                            break;
+                        }
+                    }
+                } else {
+                    plain.push(c);
+                }
+            }
+            plain
+        })
+        .collect()
+}
+
+/// FHA-M8: a hub replica that shares its PostgreSQL database with peers
+/// (`AH_COORDINATION_MODE=db-claimed`) is never handed over in place
+/// (`specs/Durable-Execution-State-and-HA.md` § FHA-AREQ4,
+/// `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"). The new
+/// build refuses its start, naming the rolling restart, before any startup
+/// step: no database open, migration, node lease or ownership claim. The
+/// hand-over fails, and the previous build keeps serving under the same pid.
+///
+/// What the new build did is read from the daemon log, between the line in
+/// which the new build says how it started and the one in which the previous
+/// build, run again, says so. Every database step of a start is a logged
+/// startup step, and the replica's scope claim logs its own line; both are
+/// asserted to be in the log for the other starts, so their absence in the
+/// new build's part is not an artefact of the log. The recorded migrations
+/// are compared too, with the new build owing one more than it has
+/// (`AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION`).
+#[test]
+fn a_replica_sharing_its_database_is_not_handed_over_in_place_and_keeps_serving() {
+    let mut env =
+        Env::new("a_replica_sharing_its_database_is_not_handed_over_in_place_and_keeps_serving");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let database = ReplicaDatabase::create(&runtime);
+    let daemon = env.start_daemon(&[
+        ("AH_HUB_POSTGRES_URL", database.url.as_str()),
+        ("AH_COORDINATION_MODE", "db-claimed"),
+        ("AH_NODE_ID", "replica-a"),
+        ("AH_DEPLOYMENT_ID", "in-place-refusal"),
+        (ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV, "1"),
+    ]);
+    let pid = daemon.child.id();
+    let before = env.wait_for_pid_file(Duration::from_secs(5), |pf| pf.pid == pid);
+    let rest_port = before.rest.as_ref().expect("REST endpoint").port;
+    let migrations_before = database.migrations(&runtime);
+    env.log(format!("migrations before: {migrations_before:?}"));
+
+    env.update_bundle_in_place();
+    let outcome = hand_over(&mut env, pid);
+    env.log(format!("outcome: {outcome:?}"));
+    let error = outcome.expect_err("the hand-over of a db-claimed replica is refused");
+    assert!(
+        error.contains("previous build was run again in place"),
+        "{error}; {}",
+        env.hint()
+    );
+
+    // The previous build keeps serving, under the same pid.
+    let after = env.wait_for_pid_file(Duration::from_secs(60), |pf| pf.pid == pid);
+    let refusal =
+        "a hub replica sharing its database upgrades by rolling restart, not in-place hand-over";
+    let record = read_exec_record(&env.pid_file).expect("the hand-over record");
+    assert!(
+        matches!(&record.stage, ExecStage::FallbackServing { reason } if reason.contains(refusal)),
+        "the previous build serves again, for the refusal: {:?}; {}",
+        record.stage,
+        env.hint()
+    );
+    let mut daemon = daemon;
+    assert!(
+        matches!(daemon.child.try_wait(), Ok(None)),
+        "the daemon process still runs; {}",
+        env.hint()
+    );
+    let rest_port_after = after.rest.as_ref().expect("REST endpoint").port;
+    assert_eq!(
+        rest_port_after, rest_port,
+        "the REST listener was passed back"
+    );
+    // A REST route the previous build serves from the hub database.
+    let status = rest_status(rest_port_after, "/api/v1/sessions");
+    assert!(
+        status.starts_with("HTTP/1.1 200"),
+        "{status}; {}",
+        env.hint()
+    );
+    assert_eq!(
+        database.migrations(&runtime),
+        migrations_before,
+        "nothing was migrated; {}",
+        env.hint()
+    );
+
+    // What each image did, from the daemon log.
+    let lines = plain_log_lines(&env.daemon_log);
+    let started = |mode: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains("how this daemon image started") && line.contains(mode))
+    };
+    let new_build = started("ExecTarget")
+        .unwrap_or_else(|| panic!("the new build logged how it started; {}", env.hint()));
+    let previous_again = started("Fallback").unwrap_or_else(|| {
+        panic!(
+            "the previous build, run again, logged how it started; {}",
+            env.hint()
+        )
+    });
+    assert!(new_build < previous_again, "{}", env.hint());
+    let scope_claim = "the startup reconciliation is limited to this replica's sessions";
+    let database_step = |line: &String| line.contains("startup step") || line.contains(scope_claim);
+    assert!(
+        lines[..new_build].iter().any(|line| line.contains(scope_claim))
+            && lines[previous_again..].iter().any(|line| line.contains(scope_claim)),
+        "the first start and the previous build run again each claimed this replica's scope, \
+         so the log shows such a claim; {}",
+        env.hint()
+    );
+    assert!(
+        lines[..new_build].iter().any(|line| line.contains("startup step")),
+        "the log shows startup steps; {}",
+        env.hint()
+    );
+    let new_builds_part = &lines[new_build..previous_again];
+    assert!(
+        new_builds_part.iter().any(|line| line.contains(refusal)),
+        "the new build named the rolling restart: {new_builds_part:#?}; {}",
+        env.hint()
+    );
+    let stepped: Vec<&String> = new_builds_part.iter().filter(|line| database_step(line)).collect();
+    assert!(
+        stepped.is_empty(),
+        "the new build refused before any startup step: {stepped:#?}; {}",
+        env.hint()
+    );
+    drop(daemon);
+    drop(database);
     let _ = std::fs::remove_dir_all(&env.root);
 }

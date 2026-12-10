@@ -235,15 +235,15 @@ the terminal, keeps it with a single holder, hands it to a launch, and gets a ne
 OAuth 2.0 authorization-code grant with PKCE ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636),
 `S256`):
 
-| Step      | Claude Code 2.1.322                                                                                                                                                                                                                                                                   |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Authorize | `GET https://claude.com/cai/oauth/authorize?code=true&client_id=…&response_type=code&redirect_uri=…&scope=…&code_challenge=…&code_challenge_method=S256&state=…`                                                                                                                      |
-| Client id | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` (`ah_credentials::claude::CLAUDE_OAUTH_CLIENT_ID`)                                                                                                                                                                                             |
-| Scope     | `org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins`; the grant answers with the scopes actually given (a Max login on 2026-11-16 recorded all of them except `org:create_api_key`)                              |
-| Redirect  | `http://localhost:<port>/callback` (a loopback listener of the CLI), or the manual `https://platform.claude.com/oauth/code/callback`, which shows `<code>#<state>` for pasting                                                                                                        |
-| Exchange  | `POST https://platform.claude.com/v1/oauth/token`, JSON `{grant_type: "authorization_code", code, redirect_uri, client_id, code_verifier, state}`                                                                                                                                     |
-| Profile   | `GET https://api.anthropic.com/api/oauth/profile` with the new access token: account, organization (`uuid`, `organization_type`, `rate_limit_tier`), from which Claude Code derives `subscriptionType` and `rateLimitTier`                                                            |
-| Refresh   | the same token endpoint, JSON `{grant_type: "refresh_token", refresh_token, client_id, scope}`; the refresh token rotates (already implemented for held logins, [Remote-LLM-Proxy-Held-Logins.md § Refreshing a held login](Remote-LLM-Proxy-Held-Logins.md#refreshing-a-held-login)) |
+| Step      | Claude Code 2.1.322                                                                                                                                                                                                                                                                                                                                            |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Authorize | `GET https://claude.com/cai/oauth/authorize?code=true&client_id=…&response_type=code&redirect_uri=…&scope=…&code_challenge=…&code_challenge_method=S256&state=…`, which answers `307` to `https://claude.ai/oauth/authorize?…` (the same query) for everyone (measured 2026-12-10); the bundle declares `CLAUDE_AI_ORIGIN: "https://claude.ai"` beside the URL |
+| Client id | `9d1c250a-e61b-44d9-88ed-5944d1962f5e` (`ah_credentials::claude::CLAUDE_OAUTH_CLIENT_ID`)                                                                                                                                                                                                                                                                      |
+| Scope     | `org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins`; the grant answers with the scopes actually given (a Max login on 2026-11-16 recorded all of them except `org:create_api_key`)                                                                                                       |
+| Redirect  | `http://localhost:<port>/callback` (a loopback listener of the CLI), or the manual `https://platform.claude.com/oauth/code/callback`, which shows `<code>#<state>` for pasting                                                                                                                                                                                 |
+| Exchange  | `POST https://platform.claude.com/v1/oauth/token`, JSON `{grant_type: "authorization_code", code, redirect_uri, client_id, code_verifier, state}`                                                                                                                                                                                                              |
+| Profile   | `GET https://api.anthropic.com/api/oauth/profile` with the new access token: account, organization (`uuid`, `organization_type`, `rate_limit_tier`), from which Claude Code derives `subscriptionType` and `rateLimitTier`                                                                                                                                     |
+| Refresh   | the same token endpoint, JSON `{grant_type: "refresh_token", refresh_token, client_id, scope}`; the refresh token rotates (already implemented for held logins, [Remote-LLM-Proxy-Held-Logins.md § Refreshing a held login](Remote-LLM-Proxy-Held-Logins.md#refreshing-a-held-login))                                                                          |
 
 `claude auth login` also accepts `CLAUDE_CODE_OAUTH_REFRESH_TOKEN` with `CLAUDE_CODE_OAUTH_SCOPES`
 (required with it) and an optional `CLAUDE_CODE_OAUTH_CLIENT_ID`: it then skips the browser,
@@ -264,8 +264,42 @@ configuration directory ever holds the refresh token:
    [§ CDP-Attached Consent Mint](#cdp-attached-consent-mint-cm3) (same launch, attach, profile lock,
    trusted click and "never reads cookies, storage or passwords" rules). The page is recognised by a
    provisional locator set (roles and accessible names, as the email-login driver reads claude.ai);
-   any page outside it fails closed (`UnexpectedPage`, `NotSignedIn`, `ConsentRefused`), never
-   guessed. A signed-out profile is `NotSignedIn`, which the re-login below answers.
+   any page outside it fails closed (`UnexpectedPage`, `NotSignedIn`, `ReauthRequired`,
+   `ConsentRefused`), never guessed. The consent page may be served from either of the two
+   **consent origins** the bundle names, the authorize URL's (`https://claude.com`) and
+   `https://claude.ai`, which the authorize URL redirects to; a page on any other origin is
+   `NotSignedIn`. On a consent origin, claude.ai's sign-in page (a path with a `login` segment, for
+   example `/login?reauth=1&from=logout&returnTo=/oauth/authorize…`, "Log in — Continue with your
+   Claude.ai account to authenticate connections", seen 2026-12-10) is `ReauthRequired`, whatever
+   buttons it shows: claude.ai wants the account to sign in again, even when its home page looks
+   signed in. Any other page showing the sign-in locators is `NotSignedIn`. The re-login below
+   answers both; neither detail carries the page's query, which holds the address and the `state`.
+   Tests point the endpoints at a simulated provider: `AH_CLAUDE_OAUTH_AUTHORIZE_URL` then makes its
+   own origin the second consent origin too, unless `AH_CLAUDE_AI_ORIGIN` (`--claude-ai-origin`,
+   loopback only, like the other overrides) names another, so a simulated authorize page is never
+   paired with the live claude.ai.
+
+   **The approval is a person's click.** claude.ai's consent page ("Claude Code would like to
+   connect to your Claude chat account … Authorize · Decline · Logged in as <email>") answers
+   Authorize by minting an attestation that carries an hCaptcha token before it calls its authorize
+   endpoint, and hCaptcha withholds that token from automation (seen live on 2026-12-10: the button
+   stays busy behind a hidden challenge frame). Agent Harbor does not work around it: no solver and
+   no substituted attestation. So by default (`--consent-by person`) the driver recognises the
+   consent page, tells the person which window to use and what to check ("Logged in as" the
+   intended account), and waits for their click (`--consent-wait-minutes`, default 10) without
+   clicking itself; the window must be visible (`--headless` is refused with it), and the loopback
+   listener waits as long as the person may take. No click within the wait is `consent-not-given`.
+   `ah credentials mint` also hands the person a sign-in page met before consent
+   (`ReauthRequired`, `NotSignedIn`): they sign in in that window (the email link's "Sign in here
+   instead"), the driver keeps watching it, reopens the authorize page if the sign-in lands on
+   claude.ai's home (`/`, `/new`), and hands over the consent once it appears; each step has the
+   full wait. A re-login's mint does not: it stops there so the re-login signs in by email itself.
+   This click is the one interactive step of a login (CLD-AREQ6: "the interactive login happens once
+   per account"); everything before it and after it stays automated. The person is told on stderr;
+   routing the notice as a fleet-attention item is **open**. `--consent-by click` has the driver
+   click with trusted input instead, for a provider page without an attestation: the simulated
+   provider of the tests.
+
 3. Accept exactly one request on the listener: the `/callback` path with the `state` generated in
    step 1 (RFC 6749 §10.12); anything else is refused and the run fails `UnexpectedRedirect`. The
    code never appears in a log, an error or a report.
@@ -281,6 +315,16 @@ configuration directory ever holds the refresh token:
    `refreshToken`, `expiresAt` (milliseconds), `scopes` (from the answer's `scope`),
    `subscriptionType`, `rateLimitTier`, and `refreshTokenExpiresAt` when the answer has
    `refresh_token_expires_in`.
+
+**Target refused before the browser.** Before any browser starts, the mint refuses what custody
+would refuse after consent for a reason the registry already shows, so no consent is spent on a
+login that cannot be stored: this host is not a vault device (`no-vault-device`); the named account
+is encrypted at rest; it is held by another device (`not-held`); or it holds a `claude
+setup-token` (`setup-token-account`). A full login never replaces a setup token, which the remote
+LLM proxy serves: it is minted under the parallel label `<label>-cloud` and linked to the
+setup-token account by `cloud.accounts.<label>-cloud.limits-account = "claude:<label>"`
+(decision D1 of `cloud-mgr`, 2026-12-10), and the refusal names that remedy. Custody checks each
+again after consent.
 
 **Custody.** The minted login is stored as a held login of this host: a `rotating-token` registry
 entry with a holder record naming this vault device ([Remote-LLM-Proxy-Held-Logins.md § Holding a
@@ -321,7 +365,21 @@ refresh with its single-flight, lock and write-ahead journal; no second refreshe
    `.credentials.json`), because the CLI's own refresh would rotate the token outside the lock and
    journal and leave two holders.
 
-**Re-login on expiry (unattended).** When the held refresh answers
+**Cloud materialization (`materialize_cloud_login`).** `ah cloud preflight` and `ah cloud launch`
+materialize an account's held login into the account's config dir before they read it
+([3rd-Party-Agents/Claude-Code-Web.md § Accounts and their
+logins](3rd-Party-Agents/Claude-Code-Web.md#accounts-and-their-logins)): the Claude account of the
+registry named by the cloud account's label, with the default launch margin. A setup-token account
+is refused (`setup-token-account`); a label the registry does not name is left to the operator's
+directory. The preflight's GitHub calls and Claude Code read the account from the directory's
+`.claude.json`, and the held login records only fingerprints, so after materializing it seeds
+`oauthAccount.accountUuid` and `oauthAccount.organizationUuid` from the profile endpoint (with the
+materialized access token), keeping the file's other keys. The profile's account must be the one
+the held login records (`wrong-account` otherwise, and nothing is written); a file already naming
+that account and an organization is not fetched again.
+
+**Re-login on expiry.** Everything but the consent click runs unattended: the click is a
+person's, as in the mint (step 2). When the held refresh answers
 `remote_proxy_held_credential_needs_login` (the provider refused the refresh token, or an
 interrupted refresh could not be recovered) or reports refresh-token reuse, both permanent until
 the login is replaced, `ah_credentials::claude_full_relogin::relogin` (`ah credentials relogin
@@ -331,9 +389,12 @@ the login is replaced, `ah_credentials::claude_full_relogin::relogin` (`ah crede
 1. signs the account's managed browser profile in to claude.ai again through the email magic-link
    channel ([Email-Login-Link-Forwarding.md § Claude Email-Login Driver
    (CM5)](Email-Login-Link-Forwarding.md#claude-email-login-driver-cm5)), when the consent mint
-   reports `NotSignedIn`. The channel is the account's login mailbox fed by the sender-scoped
-   forwarding rule of the one Gmail account the operator dedicates to Agent Harbor; no TOTP seed and
-   no password is used (CLD-AREQ6);
+   reports `NotSignedIn`, or with `force_sign_in` when it reports `ReauthRequired` (the authorize
+   page sent a profile that looks signed in to `/login?reauth=1`). The channel is the account's
+   sign-in mail read from Apple Mail on the browser host
+   ([Email-Login-Link-Forwarding.md § Apple Mail read
+   (CLD-M8)](Email-Login-Link-Forwarding.md#apple-mail-read-cld-m8)); a host without Mail.app uses
+   the login mailbox or the IMAP read. No TOTP seed and no password is used (CLD-AREQ6);
 2. runs the full-login consent mint in that profile, with the account check of step 5 enforced
    against the account the stored login records (the operator's `--expect-account-fingerprint`
    only when it records none, and refused when it names another account, before any browser
@@ -370,7 +431,7 @@ the stored login is kept. Agent Harbor enrolls no trusted device ([Claude-Code-W
 and trusted devices](3rd-Party-Agents/Claude-Code-Web.md#passkeys-and-trusted-devices)).
 
 A human check on the sign-in page pauses through the step-up pause of the email-login driver and
-surfaces a fleet-attention item; nothing else asks the operator. The run never prints the address,
+surfaces a fleet-attention item; apart from it, only the consent click asks a person (mint step 2). The run never prints the address,
 the link, the code or a token.
 
 **Verification.** `full_login_from_vault_runs_cloud_api` and
@@ -874,7 +935,10 @@ relay endpoints consumed by `ah-vault-sync-client`:
 
 - `PUT /api/v1/vault/objects/{id}` — stores or replaces an owner-scoped opaque ciphertext object,
   enforcing a monotonically increasing `version` (starting at `1`) and optional `baseVersion`
-  compare-and-set.
+  compare-and-set. Concurrent PUTs of one object are serialized: the version check and the
+  replacement are one step, so of several PUTs establishing the same version exactly one succeeds
+  and the others get `409 Conflict`. A concurrent PUT is never answered `500`, and a concurrent
+  GET sees the previous object or the new one, never a partial or missing one.
 - `GET /api/v1/vault/objects/{id}` — returns `{objectId, version, ciphertext}` for the
   authenticated owner.
 - `GET /api/v1/vault/objects` — lists `{objectId, version}` summaries for the authenticated owner.

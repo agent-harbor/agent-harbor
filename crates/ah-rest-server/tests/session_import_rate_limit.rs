@@ -4,10 +4,12 @@
 //! The per-host request limits of the two session-import routes
 //! (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
 //! routes"; Hub-Synced-Session-Search HSS1): 12 held lookups and 120
-//! registrations a minute per device or per `session_import` token, a
-//! tenant-wide backstop of 60 and 600 for the owner credential's devices
-//! together, `429` with `Retry-After` past either, checked before the body or
-//! the database is read.
+//! registrations a minute per device or per `session_import` token, the
+//! backstop's 60 and 600 for the unknown device (an owner credential's
+//! requests without `X-AH-Device-Id`), a tenant-wide backstop of 60 and 600
+//! for the owner credential's devices together, `429` with `Retry-After` past
+//! any of them, checked before the body or the database is read; on a
+//! multi-tenant server an owner credential is `403` before anything else.
 //!
 //! * `held_lookup_admits_twelve_a_minute_per_token`: at the default limits
 //!   (asserted: 12, 120, 60 and 600 a minute), one token's 13th lookup in a
@@ -27,10 +29,19 @@
 //!   being limited does not limit another, the backstop limits the sum
 //!   across devices, and neither the body's `device_id` nor `X-User-Id`
 //!   changes the bucket.
-//! * `a_request_without_the_device_header_is_the_unknown_device_and_a_malformed_one_is_refused`:
+//! * `the_unknown_device_has_the_backstops_size_under_the_same_backstop`:
 //!   without the header, requests share the unknown device's bucket whatever
-//!   their body says; a header that is not a device id is `400`, counted
+//!   their body says, which admits past the per-device limit up to the
+//!   backstop's size; a named device is still held to the per-device limit,
+//!   and the unknown device and the named devices together to the backstop,
+//!   on both routes.
+//! * `a_malformed_device_header_is_refused_and_counted_nowhere`: on a
+//!   single-user server a header that is not a device id is `400`, counted
 //!   nowhere; a token's request ignores the header.
+//! * `a_multi_tenant_server_refuses_owner_credentials_before_the_header`: on
+//!   a multi-tenant server a user's JWT is `403`, not `400`, even with a
+//!   malformed header, and none of its requests counts in a bucket, so past
+//!   every limit it is still `403`, never `429`.
 //!
 //! The limiter's memory bound, the two-bucket admission and the clock are
 //! unit tests of `SlidingWindowLimiter` and `LimiterClock`
@@ -39,7 +50,8 @@
 //! # Mocks
 //!
 //! None. A real `ah-rest-server` over HTTP on a real SQLite database and
-//! recordings directory; tokens are minted with the server's own signer, as
+//! recordings directory; tokens and JWTs are signed with the server's own
+//! secret, as
 //! `session_import_api.rs` and `session_import_held_api.rs` do. Two
 //! departures from a production server: lowered limits
 //! (`ServerConfig::session_import_rate_limit`), so a test reaches them in a
@@ -60,6 +72,7 @@ use ah_rest_server::{
         RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadTokens, SessionImportGrant,
     },
 };
+use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,6 +108,11 @@ impl Drop for Harness {
 /// test session secret (which derives the recording-upload signer) and the
 /// import limits `limits`.
 async fn spawn_server(limits: SessionImportRateLimitConfig) -> Harness {
+    spawn_server_in(DeploymentMode::SingleUser, limits).await
+}
+
+/// [`spawn_server`] in the deployment mode `mode`.
+async fn spawn_server_in(mode: DeploymentMode, limits: SessionImportRateLimitConfig) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let recordings_dir = tmp.path().join("recordings");
     std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -103,7 +121,7 @@ async fn spawn_server(limits: SessionImportRateLimitConfig) -> Harness {
     let config = ServerConfig {
         bind_addr: addr,
         recordings_dir: Some(recordings_dir),
-        deployment_mode: DeploymentMode::SingleUser,
+        deployment_mode: mode,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
         api_key: Some(OWNER_KEY.to_string()),
         api_keys: Some(HashMap::new()),
@@ -160,6 +178,9 @@ enum Auth {
     },
     /// A recording-upload token, with an optional device header.
     Token(String, Option<String>),
+    /// A user's JWT (an owner credential of a multi-tenant server's tenant),
+    /// with an optional device header.
+    Jwt(String, Option<String>),
 }
 
 impl Auth {
@@ -193,6 +214,7 @@ impl Auth {
                 request.header("Authorization", format!("AhRecordingToken {token}")),
                 device,
             ),
+            Auth::Jwt(jwt, device) => (request.bearer_auth(jwt), device),
         };
         match device {
             Some(device) => request.header(SESSION_IMPORT_DEVICE_ID_HEADER, device.as_str()),
@@ -222,6 +244,27 @@ fn import_token(executor_id: &str) -> Auth {
             )
             .expect("mint"),
         None,
+    )
+}
+
+/// A user's JWT in tenant `org_id`, signed with the server's secret, naming
+/// `device` in the device header.
+fn user_jwt(org_id: &str, device: Option<String>) -> Auth {
+    let claims = json!({
+        "sub": "limit-user",
+        "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
+        "org_id": org_id,
+        "project_id": null,
+        "roles": ["owner"],
+    });
+    Auth::Jwt(
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+        )
+        .expect("jwt"),
+        device,
     )
 }
 
@@ -653,17 +696,16 @@ async fn owner_devices_have_their_own_buckets_under_a_tenant_backstop() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malformed_one_is_refused()
-{
+async fn the_unknown_device_has_the_backstops_size_under_the_same_backstop() {
     let clock = LimiterClock::manual();
-    // Backstops of 6 registrations and 1 lookup: exactly what the admitted
-    // requests below use, so a refused request counted in a backstop would
-    // turn a later admission into a `429`.
-    let h = spawn_server(lowered(&clock, 6, 1)).await;
+    // 3 registrations and 2 lookups per device; backstops (and so the
+    // unknown device) of 6 and 4.
+    let h = spawn_server(lowered(&clock, 6, 4)).await;
 
     // Without the header, every request is the unknown device, whatever its
-    // body names.
-    for n in 1..=3 {
+    // body names, and it admits past the per-device limit of 3 up to the
+    // backstop's 6.
+    for n in 1..=6 {
         let body_device = new_device();
         assert_admitted(
             send(
@@ -673,7 +715,7 @@ async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malform
                 Ok(&registration(&format!("u-{n}"), Some(&body_device))),
             )
             .await,
-            &format!("unknown device's registration {n}"),
+            &format!("unknown device's registration {n} of 6"),
         );
     }
     let body_device = new_device();
@@ -681,16 +723,165 @@ async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malform
         &h,
         &Auth::no_device(),
         REGISTER,
-        Ok(&registration("u-4", Some(&body_device))),
+        Ok(&registration("u-7", Some(&body_device))),
     )
     .await;
     assert!(
-        refused.2.to_string().contains("the unknown device"),
-        "the refusal says the request named no device: {}",
+        refused.2.to_string().contains(
+            "6 requests per 60 s per device (none named: the unknown device), \
+             and 6 for all devices together"
+        ),
+        "the refusal names the unknown device's limit: {}",
         refused.2
     );
-    assert_limited(refused, "the unknown device's fourth registration");
-    // A device that names itself has its own bucket.
+    assert_limited(refused, "the unknown device's seventh registration");
+    // The unknown device is counted in the backstop: a named device that has
+    // made none is refused too.
+    let d = new_device();
+    assert_limited(
+        send(
+            &h,
+            &Auth::device(&d),
+            REGISTER,
+            Ok(&registration("d-0", Some(&d))),
+        )
+        .await,
+        "a named device once the unknown device filled the backstop",
+    );
+
+    // Past the window: a named device is still held to the per-device 3.
+    clock.advance(PAST_THE_WINDOW);
+    for n in 1..=3 {
+        assert_admitted(
+            send(
+                &h,
+                &Auth::device(&d),
+                REGISTER,
+                Ok(&registration(&format!("d-{n}"), Some(&d))),
+            )
+            .await,
+            &format!("device d's registration {n} of 3"),
+        );
+    }
+    let refused = send(
+        &h,
+        &Auth::device(&d),
+        REGISTER,
+        Ok(&registration("d-4", Some(&d))),
+    )
+    .await;
+    assert!(
+        refused
+            .2
+            .to_string()
+            .contains("3 requests per 60 s per device, and 6 for all devices together"),
+        "a named device's refusal names the per-device limit: {}",
+        refused.2
+    );
+    assert_limited(refused, "device d's fourth registration");
+    // The unknown device and the named device together are capped by the
+    // backstop: 3 of the 6 are device d's, so the unknown device gets 3.
+    for n in 1..=3 {
+        let body_device = new_device();
+        assert_admitted(
+            send(
+                &h,
+                &Auth::no_device(),
+                REGISTER,
+                Ok(&registration(&format!("v-{n}"), Some(&body_device))),
+            )
+            .await,
+            &format!("unknown device's registration {n} beside device d"),
+        );
+    }
+    assert_limited(
+        send(
+            &h,
+            &Auth::no_device(),
+            REGISTER,
+            Ok(&registration("v-4", Some(&d))),
+        )
+        .await,
+        "the unknown device at the backstop it shares with device d",
+    );
+
+    // The held lookup the same way, in buckets of its own: the unknown
+    // device admits 4 (past the per-device 2), a named device 2 of the 4.
+    for n in 1..=4 {
+        assert_admitted(
+            send(
+                &h,
+                &Auth::no_device(),
+                HELD,
+                Ok(&lookup(&["u-1"], Some(&body_device))),
+            )
+            .await,
+            &format!("unknown device's lookup {n} of 4"),
+        );
+    }
+    assert_limited(
+        send(
+            &h,
+            &Auth::no_device(),
+            HELD,
+            Ok(&lookup(&["u-1"], Some(&body_device))),
+        )
+        .await,
+        "the unknown device's fifth lookup",
+    );
+    clock.advance(PAST_THE_WINDOW);
+    for n in 1..=2 {
+        assert_admitted(
+            send(&h, &Auth::device(&d), HELD, Ok(&lookup(&["d-1"], Some(&d)))).await,
+            &format!("device d's lookup {n} of 2"),
+        );
+    }
+    assert_limited(
+        send(&h, &Auth::device(&d), HELD, Ok(&lookup(&["d-1"], Some(&d)))).await,
+        "device d's third lookup",
+    );
+    for n in 1..=2 {
+        assert_admitted(
+            send(
+                &h,
+                &Auth::no_device(),
+                HELD,
+                Ok(&lookup(&["u-1"], Some(&body_device))),
+            )
+            .await,
+            &format!("unknown device's lookup {n} beside device d"),
+        );
+    }
+    assert_limited(
+        send(
+            &h,
+            &Auth::no_device(),
+            HELD,
+            Ok(&lookup(&["u-1"], Some(&body_device))),
+        )
+        .await,
+        "the unknown device at the held backstop it shares with device d",
+    );
+}
+
+/// The device headers that are not a device id: not hex, upper case, one
+/// digit short, empty.
+fn malformed_device_headers(device: &str) -> [String; 4] {
+    [
+        "not-a-device".to_string(),
+        device.to_uppercase(),
+        device[1..].to_string(),
+        String::new(),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_device_header_is_refused_and_counted_nowhere() {
+    let clock = LimiterClock::manual();
+    // Backstops of 3 registrations and 1 lookup: exactly what the admitted
+    // requests below use, so a refused request counted in a backstop (or in
+    // device d's bucket) would turn a later admission into a `429`.
+    let h = spawn_server(lowered(&clock, 3, 1)).await;
     let d = new_device();
     assert_admitted(
         send(
@@ -700,17 +891,12 @@ async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malform
             Ok(&registration("d-1", Some(&d))),
         )
         .await,
-        "a named device beside the full unknown device",
+        "device d's first registration",
     );
 
     // A header that is not a device id is `400`, on both routes, and counted
     // in no bucket.
-    for bad in [
-        "not-a-device".to_string(),
-        d.to_uppercase(),
-        d[1..].to_string(),
-        String::new(),
-    ] {
+    for bad in malformed_device_headers(&d) {
         for (path, body) in [
             (REGISTER, registration("bad", Some(&d))),
             (HELD, lookup(&["bad"], Some(&d))),
@@ -746,7 +932,7 @@ async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malform
     );
 
     // A token's request is counted under its executor; the device header,
-    // even a malformed one, is not read, and the full backstop (6 of 6) does
+    // even a malformed one, is not read, and the full backstop (3 of 3) does
     // not refuse it.
     let Auth::Token(token, _) = import_token("limit-executor-h") else {
         unreachable!("a token")
@@ -761,4 +947,51 @@ async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malform
         .await,
         "a token with a malformed device header",
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multi_tenant_server_refuses_owner_credentials_before_the_header() {
+    let clock = LimiterClock::manual();
+    // One request of each kind per device and in all: a refused request
+    // counted anywhere would make the next one `429` instead of `403`.
+    let h = spawn_server_in(
+        DeploymentMode::MultiTenant,
+        SessionImportRateLimitConfig {
+            register_per_window: 1,
+            held_per_window: 1,
+            register_backstop_per_window: 1,
+            held_backstop_per_window: 1,
+            clock: clock.clone(),
+            ..SessionImportRateLimitConfig::default()
+        },
+    )
+    .await;
+    let org = "aaaaaaaa-0000-4000-8000-000000000001";
+    let d = new_device();
+    let mut headers: Vec<Option<String>> =
+        malformed_device_headers(&d).into_iter().map(Some).collect();
+    // A well-formed header and none, each sent past every limit: still `403`.
+    headers.extend([Some(d.clone()), Some(d.clone()), None, None]);
+    for header in headers {
+        for (path, body) in [
+            (REGISTER, registration("mt", Some(&d))),
+            (HELD, lookup(&["mt"], Some(&d))),
+        ] {
+            let auth = user_jwt(org, header.clone());
+            let (status, retry_after, answer) = send(&h, &auth, path, Ok(&body)).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{path} with a user's JWT and the header {header:?}: {answer}"
+            );
+            assert!(
+                retry_after.is_none(),
+                "{path}: a 403 carries no Retry-After"
+            );
+            assert!(
+                answer.to_string().contains("session_import token"),
+                "{path}: the handlers' refusal: {answer}"
+            );
+        }
+    }
 }

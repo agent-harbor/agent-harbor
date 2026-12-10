@@ -29,6 +29,7 @@ pub mod hub_status;
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
+pub mod key_custody;
 #[cfg(windows)]
 pub mod run_as_user;
 // M13 — the policy half: which user an agent session runs as, resolved
@@ -155,6 +156,13 @@ pub enum ServerCommands {
     /// hot-reload plumbing.
     #[command(name = "enrollment-agent")]
     EnrollmentAgent(enrollment_agent::EnrollmentAgentArgs),
+    /// Run the key-custody broker (Linux): the `ExecStart` of the NixOS
+    /// module's `ah-key-custody.service`. With `--decision-keys` it holds
+    /// approval front-ends' decision keys in the TPM and signs only after
+    /// polkit has authenticated the person
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ13 to APR-AREQ15).
+    #[command(name = "key-custody", hide = true)]
+    KeyCustody(key_custody::KeyCustodyArgs),
     /// BI2 — Phase-1 oneshot. The `ExecStart` of
     /// `ah-bootstrap.service` (Linux) and the equivalent macOS
     /// `LaunchDaemon`. NOT user-facing; invoked by systemd / launchd at
@@ -376,6 +384,7 @@ impl ServerArgs {
             Some(ServerCommands::Start(args)) => run_server_start(args, config).await,
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
+            Some(ServerCommands::KeyCustody(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
@@ -483,6 +492,29 @@ async fn run_server_start(
             let _ = writeln!(std::io::stderr(), "{note}");
         }
         return Ok(());
+    }
+    // The startup service beside a hand-over in progress: the hand-over
+    // decides which daemon serves, so the service exits successfully at once
+    // rather than queue behind the instance lock and take it from a failing
+    // successor (Auto-Daemonization.md § Toggling afterwards, "A hand-over in
+    // progress"). Exit 0, as beside a serving daemon (`startup_service_outcome`).
+    if args.at_startup
+        && args.upgrade_from.is_none()
+        && launchd_request.is_none()
+        && !crate::daemon::exec_in_place::started_by_exec()
+    {
+        let pid_file = crate::daemon::resolve_pid_file_path(args.pid_file.as_deref());
+        if let Some(successor) = crate::daemon::handover::handover_in_progress(&pid_file) {
+            use std::io::Write as _;
+            let message = format!(
+                "a hand-over to daemon pid {successor} is in progress for {}; the startup \
+                 service exits rather than start a second daemon beside it",
+                pid_file.display()
+            );
+            tracing::info!(%message, "startup service exiting");
+            let _ = writeln!(std::io::stderr(), "{message}");
+            return Ok(());
+        }
     }
     // Under a unit with `Delegate=yes` (the packaged per-user service), the
     // daemon moves into the unit's `daemon` leaf, so the unit holds no

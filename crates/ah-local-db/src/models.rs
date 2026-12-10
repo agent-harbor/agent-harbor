@@ -719,7 +719,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -815,7 +816,8 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -975,6 +977,16 @@ pub struct SessionRecord {
     /// writes (a lifecycle upsert never changes it).
     #[serde(default)]
     pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
+    /// The workspace facts of the session's launch (the repositories the
+    /// workspace includes, and whether the session's view is a subset of
+    /// it), recorded beside the exposure set and not in it
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). `None` until a launch records them. Written with the affinity
+    /// ([`SessionStore::record_account_affinity`],
+    /// [`SessionStore::record_workspace_facts`], an upsert that carries them);
+    /// a write that carries none keeps the row's.
+    #[serde(default)]
+    pub workspace_facts: Option<ah_domain_types::WorkspaceFacts>,
 }
 
 impl SessionRecord {
@@ -1027,6 +1039,7 @@ impl SessionRecord {
             priority: ah_domain_types::SessionPriority::default(),
             origin_front_end: ah_domain_types::OriginFrontEnd::default(),
             governing_data_sources: Vec::new(),
+            workspace_facts: None,
         }
     }
 
@@ -1040,6 +1053,7 @@ impl SessionRecord {
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
             governing_data_sources: self.governing_data_sources.clone(),
+            workspace_facts: self.workspace_facts.clone(),
         }
     }
 
@@ -1052,6 +1066,7 @@ impl SessionRecord {
         self.effective_allowed_accounts = affinity.effective_allowed_accounts;
         self.history_exposed_repositories = affinity.history_exposed_repositories;
         self.governing_data_sources = affinity.governing_data_sources;
+        self.workspace_facts = affinity.workspace_facts;
     }
 }
 
@@ -1083,7 +1098,7 @@ async fn forget_route_when_ended(
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
      effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-     governing_data_sources";
+     governing_data_sources, workspace_facts";
 
 /// SDS7: refuse an affinity whose bound account (on `provider`, else its
 /// recorded provider) falls outside a data source in its governing set.
@@ -1142,13 +1157,51 @@ fn affinity_from_row(
             row.try_get("governing_data_sources")?,
             "governing_data_sources",
         )?,
+        workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
     })
 }
 
 /// Encode a list column (`account_lineage`, `history_exposed_repositories`) as
 /// its JSON array text.
+/// Whether the RFC 3339 instant `started_at` is later than `instant`. Rows and
+/// callers write either `+00:00` or `Z` offsets, so the two are compared as
+/// times, not as strings. A value that does not parse is taken as not later,
+/// which leaves the caller's write as it was before this check existed.
+fn started_after(started_at: &str, instant: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(started_at),
+        chrono::DateTime::parse_from_rfc3339(instant),
+    ) {
+        (Ok(started), Ok(instant)) => started > instant,
+        _ => false,
+    }
+}
+
 fn encode_json_list<T: Serialize>(items: &[T]) -> crate::Result<String> {
     Ok(serde_json::to_string(items)?)
+}
+
+/// Encode the nullable `workspace_facts` column: `NULL` when no launch
+/// recorded them, else the facts' JSON object.
+fn encode_workspace_facts(
+    facts: Option<&ah_domain_types::WorkspaceFacts>,
+) -> crate::Result<Option<String>> {
+    Ok(facts.map(serde_json::to_string).transpose()?)
+}
+
+/// Decode the nullable `workspace_facts` column (`NULL`: not recorded);
+/// malformed JSON is an error naming the column.
+fn decode_workspace_facts(
+    raw: Option<String>,
+) -> crate::Result<Option<ah_domain_types::WorkspaceFacts>> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => serde_json::from_str(text).map(Some).map_err(|error| {
+            crate::Error::generic(format!(
+                "sessions.workspace_facts holds malformed JSON: {error}"
+            ))
+        }),
+    }
 }
 
 /// Encode a nullable allow-list column: `NULL` means unrestricted.
@@ -1702,6 +1755,18 @@ impl<'a> RuntimeStore<'a> {
     }
 }
 
+/// The ids of the sessions this server deleted and recorded
+/// ([`SessionStore::delete_and_record`]): what a single-user server loads when
+/// it starts, so a deleted session stays deleted across restarts.
+pub async fn recorded_session_deletions(
+    pool: &sqlx::AnyPool,
+) -> crate::Result<std::collections::HashSet<String>> {
+    let rows = sqlx::query("SELECT session_id FROM session_deletions").fetch_all(pool).await?;
+    rows.iter()
+        .map(|row| Ok(sqlx::Row::try_get::<String, _>(row, "session_id")?))
+        .collect()
+}
+
 /// Database operations for sessions.
 ///
 /// All operations are automatically scoped to the tenant specified in TenantContext.
@@ -1967,7 +2032,7 @@ const SESSION_LIST_COLUMNS: &str = "id, task_id, role, project_id, repo_id, work
     head_snapshot_id, starting_point_selection_kind, starting_point_artifact_identity, \
     starting_point_fallback_reason, associated_account, associated_provider, account_lineage, \
     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-    priority, origin_front_end, governing_data_sources";
+    priority, origin_front_end, governing_data_sources, workspace_facts";
 
 /// The statement counting the rows of a listing (its `total`).
 pub(crate) fn session_list_count_sql(
@@ -2103,7 +2168,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             LIMIT 0
             "#,
@@ -2443,6 +2509,17 @@ impl SessionStore {
         conn: &mut sqlx::AnyConnection,
         record: &SessionRecord,
     ) -> crate::Result<()> {
+        // The exposure record never shrinks (`specs/Credentials-Management.md`,
+        // "History exposure, in general"): an upsert that carries a binding
+        // replaces the affinity columns (see the CASEs below), so what it
+        // writes is its affinity merged into the row's, read under the row's
+        // write lock (taken first: a transaction that will write must write
+        // first, `specs/State-Persistence.md`, "Concurrency and Locking").
+        // A row that does not exist yet is written as given.
+        self.lock_session_row(&mut *conn, &record.id).await?;
+        let affinity = self
+            .affinity_merged_with_row_on(&mut *conn, &record.id, &record.account_affinity())
+            .await?;
         // The task handler and its polymorphic SessionStore can persist the same
         // session in either order. Use a portable, tenant-fenced UPSERT: unlike
         // SQLite's INSERT OR REPLACE it works on Postgres and does not delete the
@@ -2464,9 +2541,10 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                workspace_facts
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2505,7 +2583,9 @@ impl SessionStore {
                 -- projection written by a component that never selected one)
                 -- must not erase a binding recorded by the launch that did:
                 -- the affinity columns are only ever replaced by a row that
-                -- carries a binding of its own. SDS7: and never once the
+                -- carries a binding of its own, and then by its affinity
+                -- merged into the row's (bound above), so the exposure record
+                -- never shrinks and the allow-lists never widen. SDS7: and never once the
                 -- session has a data-source governing set; from then on only
                 -- record_account_affinity and record_account_switch, which
                 -- check the binding against that set under the row lock, may
@@ -2534,7 +2614,13 @@ impl SessionStore {
                 -- upsert, which may not know it, never changes a recorded
                 -- origin, and fills one in only for a row that had none.
                 origin_front_end = CASE WHEN sessions.origin_front_end = 'unknown'
-                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END
+                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END,
+                -- The launch's workspace facts (Credentials-Management.md,
+                -- "What the record holds, and how it grows"): not exposure,
+                -- so not under the binding's CASEs above. An upsert that
+                -- carries facts records them; one that carries none keeps
+                -- the row's (the merge bound above already did so).
+                workspace_facts = COALESCE(excluded.workspace_facts, sessions.workspace_facts)
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2574,19 +2660,20 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
-            .bind(&record.associated_account)
-            .bind(&record.associated_provider)
-            .bind(encode_json_list(&record.account_lineage)?)
+            .bind(&affinity.associated_account)
+            .bind(&affinity.associated_provider)
+            .bind(encode_json_list(&affinity.account_lineage)?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_providers.as_deref(),
+                affinity.effective_allowed_providers.as_deref(),
             )?)
             .bind(encode_optional_json_list(
-                record.effective_allowed_accounts.as_deref(),
+                affinity.effective_allowed_accounts.as_deref(),
             )?)
-            .bind(encode_json_list(&record.history_exposed_repositories)?)
+            .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(record.priority.as_str())
             .bind(record.origin_front_end.as_str())
-            .bind(encode_json_list(&record.governing_data_sources)?)
+            .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -2708,7 +2795,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2739,7 +2827,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2812,6 +2901,7 @@ impl SessionStore {
                 row.try_get("governing_data_sources")?,
                 "governing_data_sources",
             )?,
+            workspace_facts: decode_workspace_facts(row.try_get("workspace_facts")?)?,
             priority: Self::priority_from_row(row)?,
             // Unlike `priority` this column has no CHECK (an extension's
             // front-end id is open-ended), so a value that does not parse
@@ -2884,6 +2974,33 @@ impl SessionStore {
             ));
         }
         let mut tx = self.begin_operation().await?;
+        // No execution ends before it starts: an end earlier than the row's
+        // start (a caller's clock, or an end decided before the row existed)
+        // is written as the start, so `ended_at < started_at` never reaches
+        // a reader (G7, 2026-12-04).
+        let started_sql = portable_conn(
+            tx.as_mut(),
+            "SELECT started_at FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let started_at: Option<String> = sqlx::query(&started_sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+            .map(|row| row.try_get::<String, _>("started_at"))
+            .transpose()?;
+        let ended_at = match started_at {
+            Some(started_at) if started_after(&started_at, ended_at) => {
+                tracing::warn!(
+                    session_id,
+                    started_at = %started_at,
+                    ended_at,
+                    "an end earlier than the session's start is written as its start"
+                );
+                started_at
+            }
+            _ => ended_at.to_string(),
+        };
         let sql = portable_conn(
             tx.as_mut(),
             "UPDATE sessions SET status = CASE WHEN status = 'stopping' AND CAST(? AS TEXT) = 'interrupted' THEN 'stopped' ELSE ? END, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed', 'interrupted') RETURNING status",
@@ -2891,7 +3008,7 @@ impl SessionStore {
         let written = sqlx::query(&sql)
             .bind(status)
             .bind(status)
-            .bind(ended_at)
+            .bind(&ended_at)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .fetch_optional(tx.as_mut())
@@ -3099,18 +3216,21 @@ impl SessionStore {
     /// `spared`: those whose live recorder the daemon may still adopt, and
     /// whose interruption the daemon's grace-aware recording reconciliation
     /// decides (`specs/Auto-Daemonization.md` § Foreground reconnection).
-    /// Answers the ids of the sessions it interrupted, in id order.
+    ///
+    /// `ended_at` is when the reconciliation began. A row that started after
+    /// it is left `running`: it is not one a previous daemon left, but one
+    /// started while this reconciliation ran (a client that launched while
+    /// the daemon was starting; G7, 2026-12-04, where a session started 38 s
+    /// after the reconciliation began read `interrupted` with an end before
+    /// its start). Answers the ids of the sessions it interrupted, in id order.
     pub async fn mark_running_sessions_interrupted_except(
         &self,
         ended_at: &str,
         spared: &std::collections::HashSet<String>,
     ) -> crate::Result<Vec<String>> {
-        if spared.is_empty() {
-            return self.mark_running_sessions_interrupted_returning_ids(ended_at).await;
-        }
         let mut interrupted = Vec::new();
         for row in self.list_by_status("running").await? {
-            if spared.contains(&row.id) {
+            if spared.contains(&row.id) || started_after(&row.started_at, ended_at) {
                 continue;
             }
             if self.publish_terminal_status(&row.id, "interrupted", ended_at).await? {
@@ -3119,6 +3239,56 @@ impl SessionStore {
         }
         interrupted.sort();
         Ok(interrupted)
+    }
+
+    /// Make `running` again, with no end, every `interrupted` row whose end
+    /// precedes its start. No execution ends before it starts, so such an end
+    /// is a reconciliation's mistake (a start-up reconciliation that stopped a
+    /// session started after it began, before
+    /// [`Self::mark_running_sessions_interrupted_except`] left those alone),
+    /// not a lost execution. The caller then judges the row as it judges any
+    /// running row. Answers the ids reopened, in id order.
+    pub async fn reopen_sessions_interrupted_before_they_started(
+        &self,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable(
+            &self.pool,
+            "SELECT id, started_at, ended_at FROM sessions \
+             WHERE CAST(org_id AS TEXT) = ? AND status = 'interrupted' AND ended_at IS NOT NULL",
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut reopened = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let started_at: String = row.try_get("started_at")?;
+            let ended_at: String = row.try_get("ended_at")?;
+            if !started_after(&started_at, &ended_at) {
+                continue;
+            }
+            let mut tx = self.begin_operation().await?;
+            let sql = portable_conn(
+                tx.as_mut(),
+                "UPDATE sessions SET status = 'running', ended_at = NULL \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'interrupted' AND ended_at = ?",
+            );
+            let changed = sqlx::query(&sql)
+                .bind(&id)
+                .bind(self.tenant.org_id().as_str())
+                .bind(&ended_at)
+                .execute(tx.as_mut())
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            if changed == 1 {
+                reopened.push(id);
+            }
+        }
+        reopened.sort();
+        Ok(reopened)
     }
 
     /// Make an `interrupted` session `running` again and clear its end: the
@@ -3320,6 +3490,32 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Set the row's `started_at` to `started_at` (RFC 3339) only while it
+    /// holds the epoch (1970-01-01), which is no start: a daemon registered
+    /// that when an event without a time of its own read as 1970. A start
+    /// the row already knows is never replaced. Returns whether it was set.
+    pub async fn replace_epoch_started_at(
+        &self,
+        session_id: &str,
+        started_at: &str,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET started_at = ? \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND started_at LIKE '1970-01-01T%'",
+        );
+        let updated = sqlx::query(&sql)
+            .bind(started_at)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated > 0)
+    }
+
     /// Replace the row's `runtime_config` alone, leaving its lifecycle and
     /// agent columns as they are: a direct session's re-registration
     /// (`PUT /api/v1/sessions/{id}/direct`) rewrites the host and description
@@ -3394,10 +3590,13 @@ impl SessionStore {
     /// repository LLM policy), leaving every other column untouched. Returns
     /// `false` when no row of this tenant has `session_id`.
     ///
-    /// SDS7: the data-source governing set only grows. The sources already on
-    /// the row are kept (the caller's affinity may have been read before a
-    /// data-source read added one), and the binding being written must satisfy
-    /// every one of them; otherwise nothing is written and the call fails with
+    /// The exposure record only grows (`specs/Credentials-Management.md`,
+    /// "History exposure, in general"): the affinity is merged into the
+    /// row's ([`Self::affinity_merged_with_row_on`]), so the repositories and
+    /// data sources already on the row are kept and the allow-lists only
+    /// narrow, whatever the caller's affinity was read from. SDS7: the binding
+    /// being written must satisfy every data source in the merged governing
+    /// set; otherwise nothing is written and the call fails with
     /// [`crate::Error::DataSourcePolicy`] (`disjoint-data-source-policy`).
     pub async fn record_account_affinity(
         &self,
@@ -3406,16 +3605,36 @@ impl SessionStore {
     ) -> crate::Result<bool> {
         let mut tx = self.begin_operation().await?;
         self.lock_session_row(tx.as_mut(), session_id).await?;
-        let mut merged = affinity.clone();
-        if let Some(existing) = self.affinity_on(tx.as_mut(), session_id).await? {
-            for governance in existing.governing_data_sources {
-                if !merged.governing_data_sources.contains(&governance) {
-                    merged.governing_data_sources.push(governance);
-                }
-            }
-        }
+        let merged = self.affinity_merged_with_row_on(tx.as_mut(), session_id, affinity).await?;
         refuse_binding_outside_governing_sources(&merged, None)?;
         let written = self.write_account_affinity_on(tx.as_mut(), session_id, &merged).await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    /// Record the workspace facts of a launch of the session (the
+    /// repositories the workspace includes, and whether the session's view is
+    /// a subset of it) on its row, beside the exposure set
+    /// (`specs/Credentials-Management.md`, "What the record holds, and how it
+    /// grows"). A launch records its own facts, so they replace any an
+    /// earlier launch of the session recorded (a resume launches again); the
+    /// exposure set, the allow-lists and the binding are left as the row has
+    /// them, so recording the facts never changes which accounts may take the
+    /// session over. Returns `false` when no row of this tenant has
+    /// `session_id`.
+    pub async fn record_workspace_facts(
+        &self,
+        session_id: &str,
+        facts: &ah_domain_types::WorkspaceFacts,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let Some(mut affinity) = self.affinity_on(tx.as_mut(), session_id).await? else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        affinity.workspace_facts = Some(facts.clone());
+        let written = self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
         tx.commit().await?;
         Ok(written)
     }
@@ -3440,6 +3659,29 @@ impl SessionStore {
             .fetch_optional(&mut *conn)
             .await?;
         row.as_ref().map(affinity_from_row).transpose()
+    }
+
+    /// `incoming` merged into the affinity the session's row holds, read on
+    /// `conn` (inside a transaction that already holds the row's lock): the
+    /// one place every whole-affinity write ([`Self::record_account_affinity`]
+    /// and the upsert in [`Self::insert_on`]) applies
+    /// `specs/Credentials-Management.md`, "History exposure, in general" —
+    /// the exposure record grows and never shrinks
+    /// ([`ah_domain_types::SessionAccountAffinity::keep_exposure_of`]: exposed
+    /// repositories and governing data sources are unioned, the allow-lists
+    /// only narrow). The binding is `incoming`'s. `incoming` as given when the
+    /// session has no row yet.
+    async fn affinity_merged_with_row_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        incoming: &ah_domain_types::SessionAccountAffinity,
+    ) -> crate::Result<ah_domain_types::SessionAccountAffinity> {
+        let mut merged = incoming.clone();
+        if let Some(stored) = self.affinity_on(conn, session_id).await? {
+            merged.keep_exposure_of(&stored);
+        }
+        Ok(merged)
     }
 
     /// SDS7: add a data source to the session's governing set when its content
@@ -3531,7 +3773,8 @@ impl SessionStore {
             UPDATE sessions
             SET associated_account = ?, associated_provider = ?, account_lineage = ?,
                 effective_allowed_providers = ?, effective_allowed_accounts = ?,
-                history_exposed_repositories = ?, governing_data_sources = ?
+                history_exposed_repositories = ?, governing_data_sources = ?,
+                workspace_facts = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -3547,6 +3790,7 @@ impl SessionStore {
             )?)
             .bind(encode_json_list(&affinity.history_exposed_repositories)?)
             .bind(encode_json_list(&affinity.governing_data_sources)?)
+            .bind(encode_workspace_facts(affinity.workspace_facts.as_ref())?)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(&mut *conn)
@@ -3646,6 +3890,21 @@ impl SessionStore {
     /// session that was never placed enqueues nothing, and a delete that
     /// removes no row enqueues nothing either.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, false).await
+    }
+
+    /// [`Self::delete`], and record the deletion in `session_deletions` in
+    /// the same transaction: a single-user server's durable record that the
+    /// session was deleted, which it reads back when it starts
+    /// ([`recorded_session_deletions`]), so leftover material (a late event,
+    /// a snapshot record) never finds the session again and a re-registration
+    /// is refused. Only a server that keeps the table calls it (no hosted
+    /// login holds authority on it).
+    pub async fn delete_and_record(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, true).await
+    }
+
+    async fn delete_session_row(&self, session_id: &str, record: bool) -> crate::Result<()> {
         use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
         let inspection = self
@@ -3685,7 +3944,38 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?
             .rows_affected();
-        if deleted == 0 {
+        // Its stored events go with it, in the same transaction: a server
+        // finds a session it holds no row for by its events (the REST
+        // server's legacy lookup), so events left behind brought a deleted
+        // session back on a server with no recordings directory to mark the
+        // deletion in
+        // (`issues/2026-12-05-a-deleted-session-comes-back-on-a-server-without-a-recordings-directory.org`).
+        // A server that records deletions (a single-user one, one
+        // organization) also deletes and records a session it holds only by
+        // its events, which no row names; otherwise only a session whose row
+        // this tenant deleted loses its events, as a delete by id alone could
+        // reach another organization's.
+        if deleted > 0 || record {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "DELETE FROM session_events WHERE session_id = ?",
+            );
+            sqlx::query(&sql).bind(session_id).execute(tx.as_mut()).await?;
+            if record {
+                let sql = portable_conn(
+                    tx.as_mut(),
+                    "INSERT INTO session_deletions (session_id, org_id, deleted_at) VALUES (?, ?, ?) \
+                     ON CONFLICT (session_id) DO NOTHING",
+                );
+                sqlx::query(&sql)
+                    .bind(session_id)
+                    .bind(self.tenant.org_id().as_str())
+                    .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    .execute(tx.as_mut())
+                    .await?;
+            }
+        }
+        if deleted == 0 && !record {
             // Nothing of this tenant's was deleted: nothing ended either.
             tx.rollback().await?;
         } else {
@@ -3733,7 +4023,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -3780,7 +4071,8 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources,
+                   workspace_facts
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -5184,6 +5476,11 @@ pub struct FeedbackRequestRecord {
     /// (`specs/Agent-Feedback.md` § "Related options"). `None` on every other
     /// request.
     pub questions: Option<serde_json::Value>,
+    /// The JSON `FeedbackReframes`: the waiting item a Manager's reframed
+    /// question stands in for, as the request's creator sent it
+    /// (`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). `None`
+    /// on every request that reframes nothing. Written once, at creation.
+    pub reframes: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -5266,6 +5563,10 @@ pub struct FeedbackRequestFilter {
     pub feedback_type: Option<FeedbackType>,
     /// Filter by session ID
     pub session_id: Option<String>,
+    /// Only the requests whose `reframes` names this inbox item: the
+    /// Manager's reframed questions of it (`specs/Manager-Agent.md`
+    /// FM-AREQ55).
+    pub reframes_item_id: Option<String>,
     /// Maximum number of results to return
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
@@ -5465,12 +5766,14 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(relayed_from AS TEXT) AS relayed_from, \
              CAST(exploration AS TEXT) AS exploration, \
              CAST(answered_at AS TEXT) AS answered_at, \
-             CAST(questions AS TEXT) AS questions"
+             CAST(questions AS TEXT) AS questions, \
+             CAST(reframes AS TEXT) AS reframes"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration, answered_at, questions"
+             origin, channel_delivery, relayed_from, exploration, answered_at, questions, \
+             reframes"
         }
     }
 
@@ -5539,7 +5842,20 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, None).await
+        self.create_with_relay(params, None, None).await
+    }
+
+    /// Create a Manager's reframed question: a request that stands in for the
+    /// waiting item `reframes` names (the JSON `FeedbackReframes` its creator
+    /// sent; `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55).
+    /// Written in the same statement as the request, so no reader ever sees
+    /// the request without it.
+    pub async fn create_reframing(
+        &self,
+        params: &CreateFeedbackRequestParams,
+        reframes: &serde_json::Value,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        self.create_with_relay(params, None, Some(reframes)).await
     }
 
     /// Create a request that mirrors one raised on another Agent Harbor server
@@ -5555,7 +5871,7 @@ impl<'a> FeedbackRequestStore<'a> {
         relayed_from: &serde_json::Value,
         relay_key: &str,
     ) -> crate::Result<FeedbackRequestRecord> {
-        self.create_with_relay(params, Some((relayed_from, relay_key))).await
+        self.create_with_relay(params, Some((relayed_from, relay_key)), None).await
     }
 
     /// The mirror of a relayed request, by its relay key.
@@ -5592,8 +5908,10 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
         relay: Option<(&serde_json::Value, &str)>,
+        reframes: Option<&serde_json::Value>,
     ) -> crate::Result<FeedbackRequestRecord> {
         let relayed_from_json = relay.map(|(value, _)| serde_json::to_string(value)).transpose()?;
+        let reframes_json = reframes.map(serde_json::to_string).transpose()?;
         let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
@@ -5627,12 +5945,14 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key, delivery_state, questions
+                origin, origin_channel, relayed_from, relay_key, delivery_state, questions,
+                reframes
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression})
+                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression},
+                    {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -5657,6 +5977,7 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&relayed_from_json)
             .bind(&relay_key)
             .bind(&questions_json)
+            .bind(&reframes_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -5840,6 +6161,15 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
+        if filter.reframes_item_id.is_some() {
+            // `reframes` is JSONB on PostgreSQL and JSON text on SQLite.
+            sql.push_str(if is_postgres {
+                " AND reframes ->> 'inboxItemId' = ?"
+            } else {
+                " AND json_extract(reframes, '$.inboxItemId') = ?"
+            });
+        }
+
         match filter.order {
             FeedbackRequestOrder::NewestCreated => {
                 sql.push_str(" ORDER BY created_at DESC, id DESC");
@@ -5900,6 +6230,10 @@ impl<'a> FeedbackRequestStore<'a> {
 
         if let Some(ref origin_channel) = filter.origin_channel {
             query = query.bind(origin_channel);
+        }
+
+        if let Some(ref item_id) = filter.reframes_item_id {
+            query = query.bind(item_id);
         }
 
         let rows = query.fetch_all(tx.as_mut()).await?;
@@ -6722,8 +7056,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// exploration, answered_at, questions, delivery_operation_state (the last
-    /// two read by name)
+    /// exploration, answered_at, questions, reframes, delivery_operation_state
+    /// (the last three read by name)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -6736,6 +7070,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let relayed_from_str: Option<String> = row.try_get(20)?;
         let exploration_str: Option<String> = row.try_get(21)?;
         let questions_str: Option<String> = row.try_get("questions")?;
+        let reframes_str: Option<String> = row.try_get("reframes")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -6763,6 +7098,7 @@ impl<'a> FeedbackRequestStore<'a> {
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
             answered_at: row.try_get(22)?,
             questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
+            reframes: reframes_str.and_then(|s| serde_json::from_str(&s).ok()),
             delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
@@ -8952,6 +9288,151 @@ mod tests {
         );
     }
 
+    async fn set_started_at(pool: &AnyPool, id: &str, started_at: &str) {
+        sqlx::query("UPDATE sessions SET started_at = ? WHERE id = ?")
+            .bind(started_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("set started_at");
+    }
+
+    async fn status_and_end(store: &SessionStore, id: &str) -> (String, Option<String>) {
+        let row = store.get(id).await.expect("read").expect("the row");
+        (row.status, row.ended_at)
+    }
+
+    /// G7 (high-mem-server, 2026-12-04, session 32025c03): the start-up
+    /// reconciliation began at 09:19:19Z and interrupted a session started at
+    /// 09:19:57Z, writing an end before its start. A row that started after
+    /// the reconciliation began is not one a previous daemon left: it stays
+    /// `running`, while the rows that started before it are interrupted.
+    /// Offsets differ (`Z` and `+00:00`), as the daemon's writers do.
+    #[tokio::test]
+    async fn the_start_up_marking_leaves_running_a_session_started_after_it_began() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        for (id, started_at) in [
+            ("left-by-the-previous-daemon", "2026-12-04T08:00:00Z"),
+            (
+                "started-during-the-reconciliation",
+                "2026-12-04T09:19:57.123+00:00",
+            ),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started_at).await;
+        }
+        let began = "2026-12-04T09:19:19.000000+00:00";
+        // Both spared-empty and spared-non-empty calls take the same path.
+        for spared in [HashSet::new(), HashSet::from(["unrelated".to_string()])] {
+            let interrupted = store
+                .mark_running_sessions_interrupted_except(began, &spared)
+                .await
+                .expect("mark");
+            assert!(
+                !interrupted.contains(&"started-during-the-reconciliation".to_string()),
+                "{interrupted:?}"
+            );
+        }
+        assert_eq!(
+            status_and_end(&store, "left-by-the-previous-daemon").await,
+            ("interrupted".to_string(), Some(began.to_string()))
+        );
+        assert_eq!(
+            status_and_end(&store, "started-during-the-reconciliation").await,
+            ("running".to_string(), None)
+        );
+    }
+
+    /// G7: no terminal publication writes an end before the row's start; the
+    /// start is written instead. An end after the start is written as given.
+    #[tokio::test]
+    async fn a_terminal_publication_never_writes_an_end_before_the_start() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let started = "2026-12-04T09:19:57.000Z";
+        for id in ["early-end", "late-end"] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started).await;
+        }
+        assert!(
+            store
+                .publish_terminal_status("early-end", "interrupted", "2026-12-04T09:19:19+00:00")
+                .await
+                .expect("publish")
+        );
+        assert_eq!(
+            status_and_end(&store, "early-end").await,
+            ("interrupted".to_string(), Some(started.to_string()))
+        );
+        assert!(
+            store
+                .publish_terminal_status("late-end", "completed", "2026-12-04T10:00:00+00:00")
+                .await
+                .expect("publish")
+        );
+        assert_eq!(
+            status_and_end(&store, "late-end").await,
+            (
+                "completed".to_string(),
+                Some("2026-12-04T10:00:00+00:00".to_string())
+            )
+        );
+    }
+
+    /// G7's repair: an `interrupted` row whose end precedes its start (written
+    /// by a reconciliation before the fix) is made `running` with no end, so
+    /// the start-up judges it again; an `interrupted` row ended after its
+    /// start, and a `completed` row, are left as they are.
+    #[tokio::test]
+    async fn rows_interrupted_before_they_started_are_reopened() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let started = "2026-12-04T09:19:57Z";
+        for (id, status, ended) in [
+            ("g7-row", "interrupted", "2026-12-04T09:19:19+00:00"),
+            (
+                "truly-interrupted",
+                "interrupted",
+                "2026-12-04T10:00:00+00:00",
+            ),
+            ("completed-oddly", "completed", "2026-12-04T09:00:00+00:00"),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started).await;
+            store.update_status(id, status, Some(ended)).await.expect("status");
+        }
+        assert_eq!(
+            store.reopen_sessions_interrupted_before_they_started().await.expect("reopen"),
+            vec!["g7-row".to_string()]
+        );
+        assert_eq!(
+            status_and_end(&store, "g7-row").await,
+            ("running".to_string(), None)
+        );
+        assert_eq!(
+            status_and_end(&store, "truly-interrupted").await.0,
+            "interrupted".to_string()
+        );
+        assert_eq!(
+            status_and_end(&store, "completed-oddly").await.0,
+            "completed".to_string()
+        );
+        assert!(
+            store
+                .reopen_sessions_interrupted_before_they_started()
+                .await
+                .expect("a second pass")
+                .is_empty()
+        );
+    }
+
     /// NI-M7 (1): an `interrupted` published over a row reading `stopping`
     /// (an operator's stop in progress, whose `SIGTERM` the recorder or
     /// launch read as a lost execution) is written `stopped`; over a
@@ -8986,6 +9467,10 @@ mod tests {
             ("already-cancelled", "cancelled", "interrupted", None),
         ] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the end published below, as every real session
+            // is: an end before the start is never written (the store writes
+            // the start instead, `specs/Auto-Daemonization.md` § Adoption).
+            set_started_at(db.pool(), id, "2026-11-11T00:00:00Z").await;
             store.update_status(id, row, None).await.unwrap();
             let written =
                 store.publish_terminal_status_returning(id, published, ended).await.unwrap();
@@ -9016,6 +9501,9 @@ mod tests {
         let org_id = tenant_ctx.org_id().as_str();
         for id in ["adoptable", "abandoned", "finished"] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the reconciliation below began, as a row a
+            // previous daemon left is.
+            set_started_at(db.pool(), id, "2026-06-01T00:00:00Z").await;
         }
         store
             .update_status("finished", "completed", Some("2026-06-01T00:00:00Z"))
@@ -12021,6 +12509,7 @@ mod tests {
             channel_delivery: None,
             relayed_from: None,
             exploration: None,
+            reframes: None,
         };
 
         assert!(!record.is_terminal());

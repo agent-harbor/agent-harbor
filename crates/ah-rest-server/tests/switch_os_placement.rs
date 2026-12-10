@@ -326,6 +326,7 @@ fn make_task_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -336,12 +337,20 @@ async fn open_db() -> (tempfile::TempDir, Arc<Database>) {
     (dir, Arc::new(db))
 }
 
+/// A Live session whose start was announced.
 async fn seed_live_session(store: &DatabaseSessionStore) -> String {
     let ids = store.create_session(&make_task_request()).await.expect("create session");
     let session_id = ids.into_iter().next().expect("one session id");
     let mut internal = store.get_session(&session_id).await.unwrap().unwrap();
     internal.session.status = SessionStatus::Running;
     store.update_session(&session_id, &internal).await.unwrap();
+    // The session's start writes its account handoff (here the empty one: the
+    // row has no account) into its recording, which a migration requires
+    // (FM2 Spec Changes record 22).
+    store
+        .add_session_event(&session_id, SessionEvent::session_started(1))
+        .await
+        .unwrap();
     session_id
 }
 

@@ -1,0 +1,66 @@
+#+TITLE: The anti-halting monitor concludes the session's own =ah agent notifications= command stalled, every time it is started
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor @ ah 0.6.22 (/nix/store/5zxmi6ad4f9hzdq9hm23pfhzcjs4d9w5-agent-harbor-cli-0.6.22), nixos-ci-bare-002
+  :area: anti-halting stall detection (Agent-Anti-Halting.md), the notification monitor (Agent-Notification-Channel.md)
+  :END:
+
+* Observed
+  A Claude Code driver session on nixos-ci-bare-002 was restored after a
+  restart, and Agent Harbor started its event monitor for it through the
+  agent's =Monitor= tool (the bootstrap of Agent-Anti-Halting.md, "Agent
+  Harbor bootstraps =ah agent notifications= at session start"):
+
+  #+begin_example
+  AH_SESSION_ID=<session> .../agent-harbor-cli-0.6.22/bin/.ah-wrapped agent monitor \
+    --session=<session> --database=/home/<user>/.local/share/agent-harbor/daemon.sqlite
+  #+end_example
+
+  Five minutes later the same stream delivered, about its own command:
+
+  #+begin_example
+  {"id":1,"kind":"stall.concluded","severity":"warning",
+   "summary":"command pid 272282 in session <session> is stalled: lock contention or deadlock,
+              concluded at L1 (detailed) after 5m0s; evidence bundle 7fb80351-..."}
+  #+end_example
+
+  Pid 272282 was the =bash -c= wrapper whose only child was that
+  =ah agent monitor= process. Twenty minutes in, a =process.timeout=
+  reminder followed (event 2, "still stalled after 20m3s ... reminder 1, the
+  next in 30m0s"). The harness ends a =Monitor= after 30 minutes; when it was
+  started again with =--since 2=, event 3 retracted event 2, and five minutes
+  later event 4 concluded the new wrapper (pid 1342421) stalled in the same
+  words. So every start of the monitor yields one false =stall.concluded=
+  warning after five minutes, and reminders while it runs.
+
+  The evidence bundle of event 4
+  (=.ah/diagnostics/2026-12-09/058a8b60-a762-4ad9-b575-301b6b57f1be.json=)
+  classifies it =DeadlockOrContention= with confidence 0.95: the monitor's
+  threads sit in =futex= with wchan =futex_do_wait=. That is the idle wait
+  of a process blocked until the next event arrives, not contention.
+
+* Expected
+  Agent-Notification-Channel.md § Summary: "=ah agent notifications= (alias
+  =ah agent monitor=) is a long-running command"; it waits for events by
+  design. Agent-Anti-Halting.md has the substrate start it in every eligible
+  session. A command the substrate itself starts to wait indefinitely should
+  not be concluded stalled for waiting: the stall detector should recognise
+  the session's own notification monitor (by its command, or by a marker the
+  bootstrap sets) and leave it out, or at least not report it on the very
+  channel it is. Each false =stall.concluded= costs the parent's context,
+  which Agent-Notification-Channel.md calls "the scarce resource", and
+  teaches the agent to ignore real ones.
+
+  Not specified: which mechanism exempts it. Options: (a) the bootstrap marks
+  the monitor command and the stall detector skips marked commands; (b) the
+  detector skips a command whose process tree is the =ah agent
+  notifications= binary itself; (c) a general rule for commands started in
+  the background by a stream-watching tool, which wait by design.
+
+* Notes
+  Found by the sup-core driver during M4 supervision work; nothing else in
+  that session was stalled. The four other evidence bundles of the same day
+  under =.ah/diagnostics/2026-12-09/= were not examined.

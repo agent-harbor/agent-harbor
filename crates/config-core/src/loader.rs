@@ -23,7 +23,7 @@ fn toml_to_json(t: toml::Value) -> J {
 /// The configuration schema as JSON, built once per process: the document
 /// [`compiled_schema`] validates with, and the one [`crate::cli_value`] reads a
 /// key's value types from.
-pub(crate) fn schema_json() -> &'static J {
+pub fn schema_json() -> &'static J {
     use std::sync::OnceLock;
 
     static SCHEMA: OnceLock<J> = OnceLock::new();
@@ -322,7 +322,7 @@ pub fn agent_config_faults(json: &J) -> Vec<crate::LayerFault> {
 /// Faults for the status row's templates
 /// (`ah_config_types::status_bar_template::layer_faults`,
 /// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, SVSB-AREQ15): a template
-/// naming an unknown widget, a third `{spacer}`, text outside braces or a bad
+/// naming an unknown widget, a third `{spacer}`, text with no widget before it or a bad
 /// priority is a configuration error the layer's warning names, with its
 /// file.
 pub fn status_bar_template_faults(json: &J) -> Vec<crate::LayerFault> {

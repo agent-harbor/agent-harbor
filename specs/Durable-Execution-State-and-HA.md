@@ -994,6 +994,42 @@ actions the receiving owner **re-checks current membership and permissions
 against the DB** rather than trusting a cached role or the forwarded claim —
 a forwarded request is an authenticated _hint_, never the authorization.
 
+**Load-balancer-to-replica transport.** 🚧
+([gap](../issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org))
+The hop from the load balancer to a replica carries every client's bearer
+tokens, session cookies and request bodies, and the replica takes the
+client's address and scheme from the forwarding headers the load balancer
+writes. A backend is therefore reached over one of three transports, and the
+load balancer module (`services.agent-harbor.load-balancer`,
+[nix/nixos-modules/README.md](../nix/nixos-modules/README.md#servicesagent-harborload-balancer))
+refuses at evaluation any backend that is on none of them:
+
+1. **Loopback.** The backend address is `localhost`, in `127.0.0.0/8`, or
+   `::1`: the replica runs on the load balancer's host, and the hop is plain
+   HTTP. This is the single-host hub (`ah-fleet-hub`), whose REST listener
+   binds loopback.
+2. **Mutual TLS.** The load balancer connects over TLS 1.3 and verifies the
+   replica's certificate against a backend CA that the operator names (never
+   the system trust store) and against the backend's name. It presents a
+   client certificate issued by the same CA. The replica serves its REST
+   listener over HTTPS (`--rest-tls-dir`) and requires a client certificate
+   that chains to that CA (`--rest-tls-client-ca`,
+   [CLI/server.md](CLI/server.md)); a handshake without one fails. The
+   backend CA is the deployment's own and is separate from the certificate
+   the load balancer presents to clients.
+3. **A named WireGuard network.** The backend address lies within the
+   `allowedIPs` of a peer of a WireGuard interface that the operator names
+   for that backend and that is declared on the load balancer's host.
+   WireGuard authenticates both ends by their keys and encrypts the hop, so
+   the hop inside the tunnel is plain HTTP. The replica binds its REST
+   listener to its address on that interface only.
+
+A network the module cannot name and check (a cloud VPC, a VLAN, a firewall
+rule) is not one of these transports: a backend on it uses mutual TLS. On
+every transport the replica reads the forwarding headers only from the load
+balancer's address on that transport (`webui.trusted-proxies`,
+[WebUI-PRD.md](WebUI-PRD.md) WSIGN-AREQ5).
+
 **First-release status (implementation note).** The internal owner-routing
 mechanism (`OwnerRouter`/`OwnerHandler`: authenticated internal proxy, signed
 service principal, stale-owner retry-once, owner-side membership re-check) is
@@ -1335,18 +1371,22 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   highest-accepted `shard_epoch` (per `(cell_id, shard_id)`) across process
   restarts** — an in-memory "highest epoch seen" does not survive an executor
   restart followed by an old buffered command.
-- **Non-idempotent commands need a journal, not just a result cache (Finding
-  from review).** A result cache only helps when the executor lives long
-  enough to persist the result; a crash can occur _after_ an irreversible
-  side effect but _before_ the result is written, and redelivery then cannot
-  tell whether the effect happened. So a non-idempotent `exec` is tracked in
-  a durable **executor-local journal** with states
+- **Non-idempotent commands need a journal, not just a result cache.** A
+  result cache only helps when the executor lives long enough to persist the
+  result; a crash can occur _after_ an irreversible side effect but _before_
+  the result is written, and redelivery then cannot tell whether the effect
+  happened. So a non-idempotent `exec` is tracked in a durable
+  **executor-local journal** with states
   `received → started → succeeded | failed | outcome_unknown`. After a crash
-  observed in `started`, the command is reported **`outcome_unknown`** and is
-  **never auto-re-executed**; resolution requires a command-specific status
-  probe, reconciliation, compensation, or operator action. Idempotent
-  commands retry normally. (`commands.state` carries `outcome_unknown` to
-  surface this upstream.)
+  observed in `started`, the command is **never auto-re-executed**. The
+  hosted workspace verbs are resolved by the executor from the pre-state it
+  recorded in the journal
+  ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations),
+  "An interrupted command"), and an `ExecuteOperation` run lets its lease
+  lapse and is blocked as `effect_ambiguous` until it is reconciled
+  ([Graph-Workflows.md](Graph-Workflows.md#operation-executions-on-an-organizations-executor)).
+  What no such rule decides is reported **`outcome_unknown`**
+  (`commands.state` carries it upstream). Idempotent commands retry normally.
 - **No long-lived secrets in durable payloads.** Command `payload` carries
   **references to short-lived, session-bound secrets** (fetched at execution
   time), not raw long-lived credentials; where a value must be inlined it is
@@ -1423,6 +1463,15 @@ production database requirements are therefore explicit:
   append tables (session events, usage events, audit). We do **not**
   create a schema/partition per tenant by default — only for very large or
   regulated tenants once workload justifies it.
+  Where a tenant is given its own partitions, the partition DDL is built
+  from the validated tenant UUID inside one typed function call
+  (`SELECT provision_tenant_partitions($1::uuid)`): table names with
+  `format('%I', …)` from an allowlist of parent tables, the partition bound
+  with `format('%L', …)` of the UUID. The value never reaches the DDL as a
+  bind parameter, which neither a `DO` block nor a partition bound accepts.
+  The call succeeds only when every listed parent exists, is partitioned
+  by tenant, and has the tenant's partition afterwards; a missing or
+  unpartitioned parent fails the call and names the parent.
 
 The shared primary is the **single largest failure domain**: every replica,
 shard/gateway lease, operations worker, command poller, billing reporter,
@@ -2203,6 +2252,18 @@ Rationale: upgrades are the most frequent outage of a single hub.
 Observation: the previous release passes the e2e smoke suite against the
 new schema, and the two-replica drain test fails no request and leaves no
 stream with a gap.
+
+A replica is never upgraded by
+[in-place hand-over](Daemon-Hot-Upgrades.md#in-place-hand-over-macos).
+With peers, the other replica keeps the hub available while one restarts,
+so a hand-over adds nothing. It would also defer this build's migrations
+past the start-up reconciliation, whose scope is this replica's sessions.
+The new build started by an in-place exec in `db-claimed` mode stops
+before its first database write, migration, lease or ownership claim,
+with an error that names the rolling restart. The hand-over fails, and the
+previous build keeps serving. Single-node and single-owner hubs are
+unaffected (approved by the operator on 2026-12-09, relayed by
+agent-upgrades).
 
 ### FHA-AREQ5: A verified copy from SQLite to PostgreSQL with a bounded cutover `[status:approved]` (operator, 2026-12-01)
 

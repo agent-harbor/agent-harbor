@@ -170,7 +170,7 @@ pub fn human_reply_participant(recipient: &ResolvedRecipient, reply_body: &str) 
 // `claims.sub`.
 
 /// Optional display name the outbound peer message is attributed *as*
-/// (`[from: <display> (agent)]`). This is **cosmetic** attribution only — it
+/// (the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`)). This is **cosmetic** attribution only — it
 /// carries no authority. Falls back to the principal's `sub`, then the session
 /// id.
 const HDR_FROM_DISPLAY: &str = "x-ah-from-display";
@@ -278,6 +278,7 @@ pub async fn handle_cross_agent_request(
     session_id: &str,
     headers: &HeaderMap,
     request: CrossAgentRequest,
+    sender: Option<&crate::session_sender::SenderIdentity>,
 ) -> ServerResult<(StatusCode, Json<CrossAgentResponse>)> {
     // Validate the requesting session belongs to the tenant (and get its status
     // for the reply-return delivery + its workspace root for org resolution).
@@ -449,6 +450,7 @@ pub async fn handle_cross_agent_request(
                         recipient_session_id,
                         trust,
                         resolved_summaries,
+                        sender,
                     )
                     .await
                 }
@@ -487,7 +489,7 @@ pub async fn handle_cross_agent_request(
 }
 
 /// Deliver a resolved cross-agent message into a peer agent session via the
-/// attributed-delivery seam, framed `[from: <sender> (agent)]`.
+/// attributed-delivery seam, framed the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`).
 ///
 /// **`--await` for peer agents is explicit:** awaiting a peer agent's reply
 /// inline would need a park/resume registry keyed on the correlation id for agent
@@ -505,20 +507,51 @@ async fn dispatch_peer_agent(
     recipient_session_id: &str,
     trust: ParticipantTrust,
     resolved_summaries: Vec<String>,
+    authenticated: Option<&crate::session_sender::SenderIdentity>,
 ) -> ServerResult<(StatusCode, Json<CrossAgentResponse>)> {
     let recipient = require_tenant_session(state, tenant_ctx, recipient_session_id).await?;
-    let sender = peer_agent_sender(from_session, from_display, trust);
-    deliver_to_session_as(
-        state.session_store.clone(),
-        state.task_controller.clone(),
-        None,
-        recipient_session_id,
-        recipient.session.status,
-        &request.body,
-        SessionDeliverer::System,
-        Some(sender),
-    )
-    .await?;
+    if let Some(sender) = authenticated {
+        // A session the server authenticated by its token (ANC-AREQ7): never
+        // to itself, within its bounds, attributed and recorded as itself.
+        if sender.session_id == recipient_session_id {
+            return Err(ServerError::BadRequest(
+                "a session cannot send a message to itself".to_string(),
+            ));
+        }
+        if let Err(wait) = crate::session_sender::admit(
+            &sender.session_id,
+            recipient_session_id,
+            state.config.rate_limit.session_messages_per_minute,
+            state.config.rate_limit.session_messages_per_target_per_minute,
+            std::time::Instant::now(),
+        ) {
+            return Err(ServerError::SessionMessageBound {
+                retry_after_secs: wait.as_secs().max(1),
+            });
+        }
+        crate::session_delivery::deliver_to_session_from_session(
+            state.session_store.clone(),
+            state.task_controller.clone(),
+            recipient_session_id,
+            recipient.session.status,
+            &request.body,
+            sender,
+        )
+        .await?;
+    } else {
+        let sender = peer_agent_sender(from_session, from_display, trust);
+        deliver_to_session_as(
+            state.session_store.clone(),
+            state.task_controller.clone(),
+            None,
+            recipient_session_id,
+            recipient.session.status,
+            &request.body,
+            SessionDeliverer::System,
+            Some(sender),
+        )
+        .await?;
+    }
 
     let note = if request.await_reply {
         format!(

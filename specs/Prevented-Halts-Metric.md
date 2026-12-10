@@ -1,7 +1,7 @@
 ---
 title: Prevented Halts Metric
 status: Draft
-last_updated: 2026-11-26
+last_updated: 2026-12-08
 ---
 
 # Prevented Halts Metric
@@ -56,7 +56,9 @@ session lives, and published to them
 Namespace `PHM`. PHM-AREQ1 records the operator's requirement of 2026-11-25
 that the count is computed once, by this spec's derivation, in the daemon or in
 the process that hosts the session, and that every UI only displays what that
-process publishes.
+process publishes. PHM-AREQ2 records the operator's decision of 2026-12-04 that
+the count is kept per specific cause, each with a name a person can read, shown
+in a popup from the halts indicator.
 
 <a id="phm-areq1"></a>
 
@@ -117,6 +119,43 @@ Distinguishing the two needs a third display state across both UIs, which is a
 presentation change the operator did not ask for. It is deliberately out of
 scope here; do not infer it from this clause.
 
+<a id="phm-areq2"></a>
+
+### PHM-AREQ2: Leaf counters with readable names, shown in a popup; no event-log UI `[status:approved]`
+
+Approved by the operator, 2026-12-04.
+
+The prevented-halts count is kept per **leaf**: the most specific cause the
+recorded event can tell apart, not an aggregate category. Leaves are grouped
+only where they are very strongly related. Each leaf has one user-facing name,
+used by every surface that shows it. The halts indicator in the TUI status row
+and in the WebUI opens a popup that lists the session's non-zero leaves by
+name with their counts. There is no new surface that shows the individual
+counted events; a developer tool extracts them from the session's AHR for
+diagnosis.
+
+_Why:_ the operator, 2026-12-04: the meter "started showing data on some
+hosts, but now I find it a bit confusing as I have no idea what was counted.
+Shall we introduce a popup similar to the popups being displayed for the
+other TUI status bar items, showing per-category counts? … I think it would be
+too noisy to show them [the events] and I don't see a need for new UX surfaces
+for displaying the full log, but we might have some developer tools for
+extracting the data for diagnostic purposes. … the popup I described should
+work both for the TUI session view and the WebUI"; "I want to count more
+specific leafs and less aggregate categories in general (leafs can be grouped
+when they are very strongly related)"; "Each counter should have a
+user-friendly name that is used in the UI". The leaves and names in
+[Leaf counters and their names](#leaf-counters-and-their-names) were proposed
+by anti-halting-mgr and accepted by the operator the same day.
+
+_Observed_ (2026-12-04, `agents` at `35759f0ccd`): the published level
+`SessionEvent::PreventedHalts { count, timestamp }` carries only the total,
+so neither surface can say what was counted. The derivation keys its store
+counter by five `kind`s, and one of them, `anti_halting`, holds eight stall
+diagnoses and the accepted safety prompts together. Clicking the halts
+indicator opens the Session Analytics view in the TUI and the analytics page in
+the WebUI rather than a popup.
+
 ## Definition
 
 A **prevented halt** is an occurrence in which Agent Harbor's machinery kept a session
@@ -140,14 +179,19 @@ recorded by the named subsystem for its own purposes; the metric simply selects 
 "qualifying condition" is what makes a given occurrence a prevented halt; the "dedup key" is
 the natural identity over which repeated/retried records fold into one count.
 
-| Source event                               | Recorded by                                                         | Qualifying condition                                                                                                                                                                                                                                                                                                                                                                    | Dedup key (one count per…)                                                                                                     |
-| ------------------------------------------ | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Credential rotation succeeded              | LLM API proxy (`CredentialSwitchEvent`)                             | the proxy rotated/refreshed credentials and the retried upstream call succeeded **without** forwarding the fault/429 to the agent                                                                                                                                                                                                                                                       | `(session_id, upstream_request_id, account_rotated_to)`                                                                        |
-| Rate-limit absorbed                        | LLM API proxy                                                       | the proxy held a 429/529 and retried transparently until success, never delivering the throttle to the agent                                                                                                                                                                                                                                                                            | `(session_id, upstream_request_id)` — all retries of one request fold into one                                                 |
-| Dispatcher restarted                       | Long-horizon loop driver (outer restart)                            | a fresh dispatcher was respawned to continue a campaign that would otherwise have ended; **excludes** a controlled `# Stop` halt                                                                                                                                                                                                                                                        | `(session_id, campaign_id, restart_seq)`                                                                                       |
-| Session continued by the Manager           | Session lifecycle (`SessionResumed`, deliverer = Manager)           | the Manager kept the session progressing when it would otherwise have **required user action** to proceed — either by answering a question it was blocked on, **or by continuing/steering it after it ended its turn awaiting direction** (it would otherwise just sit there until the user acted, which is a halt)                                                                     | `(session_id, resume_seq)` — one per Manager-driven continuation                                                               |
-| Anti-halting intervention resumed progress | Anti-halting subsystem (resume-confirmed)                           | a stall was detected and the intervention (diagnostic feedback, interactive-prompt unblock, deadlock/network/busy-loop recovery, progress-aware timeout) **resumed forward progress**                                                                                                                                                                                                   | `(session_id, intervention_id)` — one count per stall incident, not per retry                                                  |
-| Safety prompt accepted behind the gate     | Safety-prompt gate (resume-confirmed, `stall_type = safety_prompt`) | a third-party agent stopped on its own destructive-command confirmation and Agent Harbor answered it, having established that its exec-time veto is live and its sandbox keeps the host's root and home read-only ([`Agent-Safety-Prompts.md`](Agent-Safety-Prompts.md)); a prompt the gate **refused** is a halt that was made visible, not one that was prevented, and is not counted | `(session_id, intervention_id)` — the prompt's own request id, so one count per prompt however many settles it took to confirm |
+| Source event                               | Recorded by                                                         | Qualifying condition                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Dedup key (one count per…)                                                                                                     |
+| ------------------------------------------ | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| Credential rotation succeeded              | LLM API proxy (`CredentialSwitchEvent`)                             | the proxy rotated/refreshed credentials and the retried upstream call succeeded **without** forwarding the fault/429 to the agent                                                                                                                                                                                                                                                                                                                                                                                                                                  | `(session_id, upstream_request_id, account_rotated_to)`                                                                        |
+| Rate-limit absorbed                        | LLM API proxy                                                       | the proxy held a 429/529 and retried transparently until success, never delivering the throttle to the agent                                                                                                                                                                                                                                                                                                                                                                                                                                                       | `(session_id, upstream_request_id)` — all retries of one request fold into one                                                 |
+| Dispatcher restarted                       | Long-horizon loop driver (outer restart)                            | a fresh dispatcher was respawned to continue a campaign that would otherwise have ended; **excludes** a controlled `# Stop` halt                                                                                                                                                                                                                                                                                                                                                                                                                                   | `(session_id, campaign_id, restart_seq)`                                                                                       |
+| Session continued by the Manager           | Session lifecycle (`SessionResumed`, deliverer = Manager)           | the Manager kept the session progressing when it would otherwise have **required user action** to proceed — either by answering a question it was blocked on, **or by continuing/steering it after it ended its turn awaiting direction** (it would otherwise just sit there until the user acted, which is a halt)                                                                                                                                                                                                                                                | `(session_id, resume_seq)` — one per Manager-driven continuation                                                               |
+| Anti-halting intervention resumed progress | Anti-halting subsystem (resume-confirmed)                           | a stall was detected, the intervention (diagnostic feedback, interactive-prompt unblock, deadlock/network/busy-loop recovery, progress-aware timeout) followed, and the stalled command, or a re-run of it, then exited 0: the incident was **confirmed** ([`Agent-Anti-Halting.md`](Agent-Anti-Halting.md#live-command-execution-the-monitor-in-the-recorder), Recovery)                                                                                                                                                                                          | `(session_id, intervention_id)` — one count per stall incident, not per retry                                                  |
+| Safety prompt accepted behind the gate     | Safety-prompt gate (resume-confirmed, `stall_type = safety_prompt`) | a third-party agent stopped on its own destructive-command confirmation and Agent Harbor answered it, having established that its exec-time veto is live and its sandbox keeps the host's root and home read-only ([`Agent-Safety-Prompts.md`](Agent-Safety-Prompts.md)); a prompt the gate **refused** is a halt that was made visible, not one that was prevented, and is not counted                                                                                                                                                                            | `(session_id, intervention_id)` — the prompt's own request id, so one count per prompt however many settles it took to confirm |
+| Resumed after an overload                  | Recorder (`OverloadResume`, HD-AREQ6)                               | a provider overload the proxy could not absorb stopped the session's turn, and the recorder resumed it: the episode closed `llm_traffic_succeeded` after one of its wakes had the recorder type the resume prompt (a `wake` with `prompted`). An episode closed `human_input`, `session_ended`, `attempts_exhausted` or `abandoned`, and one whose traffic succeeded with no prompt typed, is not counted. A `ProxyRateLimitAbsorbed` recorded between that prompt and the episode's close is the resumed turn's own answer and folds into the episode (see below) | `(session_id, episode_id)` — one per episode, however many wakes and prompts it took                                           |
+
+Only `AntiHaltingResumeConfirmed` counts as a prevented halt. Other activity after an
+intervention (a different command succeeding, a file written) leaves the stall incident open
+and is not counted.
 
 The "Safety prompt accepted behind the gate" row is likewise not a new event: it is the same
 `AntiHaltingResumeConfirmed` the anti-halting subsystem emits, with its `stall_type` naming the
@@ -158,6 +202,26 @@ diagnosed. The accompanying `SessionResumed` carries `deliverer = System` rather
 which is both accurate (the decision came from measurements, not from a Manager reading a
 question) and what keeps one accepted prompt from being counted twice.
 
+The "Resumed after an overload" row is not a new event either: it is the `closed` state of the
+`OverloadResume` episode the recorder already writes
+([Halt-Discovery.md § "The recorder resumes the session"](Halt-Discovery.md#the-recorder-resumes-the-session)),
+read together with the episode's own `wake` events, so the derivation keeps, per session, the
+episodes whose prompt has been typed and not yet closed. The `ProxyOverloadHold` hand-offs that
+stopped the turn are not counted at all: the overload reached the agent. **The episode, not the
+proxy's absorption, counts the resumed turn.** The resumed turn's request can itself meet an
+overload the proxy retries until it succeeds; that request is the answer that ends the held
+sequence and closes the episode, so its `ProxyRateLimitAbsorbed` and the episode are one halt
+prevented. The derivation therefore counts no `ProxyRateLimitAbsorbed` of a session while one of
+its episodes stands between its prompt and its close, and counts the episode when it closes
+`llm_traffic_succeeded`. Such an absorbed overload whose episode then ends any other way is not
+counted either: the session was stopped on the overload the whole time, so nothing kept it going.
+Every close ends the window, `abandoned` included (an episode the recorder that took the recording
+over found open, or one that outlived its schedule), so a session's absorbed overloads count again
+after it.
+The absorbed event carries no sequence id to match on, which is why the window is the episode's
+rather than the request's. An absorbed overload before the prompt or after the close counts under
+its own row as before.
+
 Notably, the "Session continued by the Manager" row is **not a new event** — it is the
 existing `SessionResumed` lifecycle event from [`Session-Lifecycle.md`](Session-Lifecycle.md)
 with its `deliverer` field set to the Manager. The metric reads the deliverer; it does not
@@ -166,6 +230,84 @@ need a separate signal. Both forms of Manager continuation count: answering a bl
 sat awaiting user action, which is a halt. (A continuation the loop driver would have made
 automatically without any user action is not a Manager-driven continuation and is not counted
 here — it is the `dispatcher_restart` row when applicable.)
+
+## Leaf counters and their names
+
+Serves: [PHM-AREQ2](#phm-areq2).
+
+A leaf is identified by a stable key, `<source>.<cause>`, and has one name.
+The names below are the text the TUI, the WebUI, the analytics views and the
+developer tool show. They are defined once, in one table in code next to
+`PreventedHaltsDerivation`, and every surface reads them from there. A UI that
+cannot link Rust reads them from `GET /api/v1/analytics/prevented-halt-leaves`
+([REST-Service/API.md § Prevented-Halt Leaf Names](REST-Service/API.md#prevented-halt-leaf-names)),
+which the server generates from that table: every leaf's key, name and group,
+and every group's name and note. The published level stays keys and counts
+([Publication of the leaves](#publication-of-the-leaves)); the UI joins it to
+the table by key. The popup writes a line as `<count> × <name>`.
+
+| Leaf key                  | Name                                         | Counted event (row of [Counted Events](#counted-events))                                   |
+| ------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `proxy.rate_limit`        | Rate limit waited out                        | Rate-limit absorbed, for a 429 or a provider's rate-limit answer                           |
+| `proxy.overload`          | Provider overload waited out                 | Rate-limit absorbed, for a capacity or overload answer (529, Codex `server_is_overloaded`) |
+| `proxy.rotation`          | Switched to another account                  | Credential rotation succeeded                                                              |
+| `proxy.overload_resume`   | Resumed after a provider outage              | Resumed after an overload ([Halt-Discovery.md HD-AREQ6](Halt-Discovery.md))                |
+| `loop.dispatcher_restart` | Work loop restarted                          | Dispatcher restarted                                                                       |
+| `manager.answer`          | Question answered by the Manager             | Session continued by the Manager, answering a question the session was blocked on          |
+| `manager.continue`        | Continued by the Manager                     | Session continued by the Manager after the agent ended its turn                            |
+| `stall.interactive`       | Command stuck on a prompt                    | Anti-halting intervention resumed progress, `stall_type = interactive`                     |
+| `stall.deadlock`          | Command deadlocked                           | the same, `stall_type = deadlock`                                                          |
+| `stall.network`           | Command stuck on the network                 | the same, `stall_type = network`                                                           |
+| `stall.waiting_for_event` | Command waiting for an event that never came | the same, `stall_type = waiting_for_event`                                                 |
+| `stall.file_io`           | Command stuck on disk I/O                    | the same, `stall_type = file_io`                                                           |
+| `stall.resource_wait`     | Command waiting on a resource                | the same, `stall_type = resource_wait`                                                     |
+| `stall.busy_loop`         | Command spinning in a loop                   | the same, `stall_type = busy_loop`                                                         |
+| `stall.unknown`           | Command stalled (cause unknown)              | the same, `stall_type = unknown`, or a stall type this table does not name                 |
+| `safety.prompt`           | Safety prompt answered                       | Safety prompt accepted behind the gate                                                     |
+
+Rules:
+
+- **A leaf the event cannot tell apart is a recording gap, not a merged leaf.**
+  Where a source event does not yet record what its leaf needs (whether a
+  proxy hold was a rate limit or an overload; whether a Manager continuation
+  answered a question or followed a turn end), the source records it. Until it
+  does, its episodes count under the leaf the event can prove, and the gap is
+  written in [Implementation Status](#implementation-status).
+- **A rotation splits further when its reason is recorded.** If the proxy's
+  `CredentialSwitchEvent` records why it rotated (usage window used up,
+  authentication failed, and so on), `proxy.rotation` becomes one leaf per
+  reason, each named here before it ships.
+- **A new source or cause adds a leaf here, with its name,** in the same change
+  that makes the derivation count it.
+- **The total is the sum of the leaves.** Dedup is unchanged: one episode is one
+  count in exactly one leaf.
+- **Groups.** The popup heads leaves of one source with the source's name only
+  when two or more of that source's leaves are non-zero: `proxy` "LLM provider",
+  `loop` "Work loop", `manager` "Manager", `stall` "Stuck commands". The
+  "Stuck commands" note shows whenever at least one `stall.*` leaf is
+  non-zero: under the "Stuck commands" heading when two or more are, otherwise
+  right under the one stall row, which has no heading to carry it. The note
+  says what Agent Harbor did: it told the agent what the command was stuck on,
+  and the agent got going again.
+
+### Publication of the leaves
+
+The published level carries the leaves:
+`SessionEvent::PreventedHalts { count, leaves, timestamp }`, where `leaves` is
+the non-zero `(leaf key, count)` pairs and `count` is their sum. It stays a
+level (idempotent under reconnect, replay and late joiners), computed by the
+same fold in the same process ([PHM-AREQ1](#phm-areq1)); the surfaces still
+only render it. The store's `PreventedHalt` counter is keyed by the leaf key
+in place of today's five `kind`s, and the analytics breakdown and
+`ah.prevented_halts.count` use the same keys.
+
+### The developer tool
+
+`ah session-file inspect-ahr <AHR_FILE> --prevented-halts [--json]` lists the
+counted episodes of a recording: for each, its time, its leaf key and name,
+the source event it was selected from, and its dedup key; then the per-leaf
+totals. It runs `PreventedHaltsDerivation` itself, so its totals equal what the
+session published. It is a diagnostic tool, not a UI surface.
 
 ## Counting Methodology
 
@@ -178,7 +320,8 @@ here — it is the `dispatcher_restart` row when applicable.)
 - **Attribution.** Events emitted by the orchestration layer (dispatcher restart, Manager
   resume) are attributed to the session that was kept alive (the continued dispatcher session,
   or the agent that was unblocked), so the per-session indicator reflects help that session
-  received. A per-`kind` breakdown is available for the Analytics views.
+  received. The per-leaf breakdown ([Leaf counters and their names](#leaf-counters-and-their-names))
+  is published with the count and used by the Analytics views.
 - **Tiers.** Project and global rollups are sums of the per-session counts, computed by the
   analytics rollup layer ([`Session-Analytics.md`](Session-Analytics.md)). This spec defines
   only the selection + dedup rule; the store and rollups are part of the analytics substrate.
@@ -209,22 +352,92 @@ publication path of PHM-AREQ1 that carries the result to the surfaces.
 
 One fold, two hosts, one wire shape, and display layers that only render:
 
-| Piece                         | Where                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The one computation           | `SessionPreventedHalts` (`crates/ah-analytics/src/prevented_halts.rs`), deferring to `PreventedHaltsDerivation` for selection + dedup; `publish_after` (one event) and `publish_history` (a session's stored events) are its publishers                                                                                                                                                                                                                                                                                                         |
-| The wire shape                | `SessionEvent::PreventedHalts(SessionPreventedHaltsEvent { count, timestamp })` (`crates/ah-rest-api-contract/src/types.rs`), appended last in the SSZ union, never stored and never carrying an SSE id                                                                                                                                                                                                                                                                                                                                         |
-| Host: the Agent Harbor daemon | `build_session_event_sse` (`crates/ah-rest-server/src/handlers/sessions.rs`) folds the session's stored history into one publication, then folds each live event and publishes a fresh level whenever it changes — on `GET /api/v1/sessions/{id}/events`, which both the WebUI and the TUI's REST task manager already consume                                                                                                                                                                                                                  |
-| Host: the live recorder       | `RecorderEventSinks` (`crates/ah-tui/src/record.rs`) folds every event it records and publishes to the viewer it hosts; the publication is derived state, so it goes to the live view and not into the durable timeline                                                                                                                                                                                                                                                                                                                         |
-| Host: the replay viewer       | `recording_prevented_halts` (`crates/ah-tui/src/replay.rs`), applied by `configure_replay_viewer`: `ah replay` has neither a daemon nor a recorder behind it, so the replaying process hosts the session and folds the recording's own events                                                                                                                                                                                                                                                                                                   |
-| TUI (display only)            | `session_event_from_contract` (`crates/ah-core/src/rest_task_manager.rs`) and `convert_api_session_event` (`crates/ah-core/src/local_task_manager.rs`) forward it 1:1 as `ah_domain_types::SessionEvent::PreventedHalts`; `AgentSessionViewModel::handle_session_event` adopts it for the Agent Activity footer and `SwitchableSession::feed_session_event` forwards it to the native session viewer's status bar. `ah-tui` holds no counting rule and inspects no event kinds for the number                                                   |
-| Never durable                 | The publication is refused at the ingest boundary: `is_derived_publication` + the refusals in `ingest_durably` / `ingest_durably_gated` (`crates/ah-rest-server/src/gateway_event_ingest.rs`) and in `ingest_event_frame` (`crates/ah-rest-server/src/executor.rs`), so a frame arriving from an executor or gateway is never appended to `EventAppendStore` and never advances the cumulative ack. It also cannot be recounted: `PreventedHaltsDerivation::episode_of` matches only the five source kinds and returns `None` for a publication |
-| WebUI (display only)          | `readPreventedHaltsPublication` (`webui/shared/src/viewmodel/task-health-chips-vm.ts`) reads the published count; the Task Details page holds the last one it was given and feeds it to `deriveTaskHealthChips`, which keeps only the display clamping and formatting. The former client-side `countPreventedHaltEvents` is **deleted**, not kept as a fallback                                                                                                                                                                                 |
+| Piece                         | Where                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The one computation           | `SessionPreventedHalts` (`crates/ah-analytics/src/prevented_halts.rs`), deferring to `PreventedHaltsDerivation` for selection + dedup; `publish_after` (one event) and `publish_history` (a session's stored events) are its publishers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| The wire shape                | `SessionEvent::PreventedHalts(SessionPreventedHaltsEvent { count, leaves, timestamp })` (`crates/ah-rest-api-contract/src/types.rs`), `leaves` the non-zero `(leaf, count)` pairs in leaf-table order and `count` their sum (M7 D3, § "Publication of the leaves"), appended last in the SSZ union, never stored and never carrying an SSE id                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Host: the Agent Harbor daemon | `build_session_event_sse` (`crates/ah-rest-server/src/handlers/sessions.rs`) on `GET /api/v1/sessions/{id}/events`, which both the WebUI and the TUI's REST task manager already consume, by both of its paths. The **legacy stream** (a store that keeps no topics, or a topic that cannot serve the follower) folds the session's stored history into one publication, then folds each live event and publishes a fresh level whenever it changes. On the **topic stream** (HHP-M4; since M7 D3) the session's topic owns the fold: `TopicPreventedHalts` (`crates/ah-rest-server/src/active_session.rs`) folds every event the topic publishes, from zero when the topic holds the session from its first event, and otherwise from the seed the store folds from the session's events it holds when it publishes the next event to a topic entered mid-session, such as after an eviction or a restart (`seed_topic_prevented_halts`, `crates/ah-rest-server/src/models.rs`). A follower (`FollowHalts`, `crates/ah-rest-server/src/handlers/topic_event_stream.rs`), whether fresh, resuming with a cursor (`Last-Event-ID`, `from`, `after`) or filtering with `?kinds=`, takes the level the topic hands out with its subscription, under the lock of the ring snapshot, publishes it once caught up, before the live tail, then the level carried by each live event that changes it; it reads no history for the level, so a reconnect is still served from the ring. While the topic does not know the level (a direct session's topic entered mid-session, or a topic entered before the session's next event), a follower from the session's first event folds what it passes itself, and one resuming after a cursor publishes the topic's level once the topic knows it |
+| Host: the live recorder       | `RecorderEventSinks` (`crates/ah-tui/src/record.rs`) folds every event it records and publishes to the viewer it hosts; the publication is derived state, so it goes to the live view and not into the durable timeline                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Host: the replay viewer       | `recording_prevented_halts` (`crates/ah-tui/src/replay.rs`), applied by `configure_replay_viewer`: `ah replay` has neither a daemon nor a recorder behind it, so the replaying process hosts the session and folds the recording's own events                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| TUI (display only)            | `session_event_from_contract` (`crates/ah-core/src/rest_task_manager.rs`) and `convert_api_session_event` (`crates/ah-core/src/local_task_manager.rs`) forward it 1:1 as `ah_domain_types::SessionEvent::PreventedHalts`; `AgentSessionViewModel::handle_session_event` adopts it for the Agent Activity footer and `SwitchableSession::feed_session_event` forwards it to the native session viewer's status bar. `ah-tui` holds no counting rule and inspects no event kinds for the number                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Never durable                 | The publication is refused at the ingest boundary: `is_derived_publication` + the refusals in `ingest_durably` / `ingest_durably_gated` (`crates/ah-rest-server/src/gateway_event_ingest.rs`) and in `ingest_event_frame` (`crates/ah-rest-server/src/executor.rs`), so a frame arriving from an executor or gateway is never appended to `EventAppendStore` and never advances the cumulative ack. It also cannot be recounted: the derivation matches only the source kinds (`PreventedHaltsDerivation::episode_of` the five that need no history, `sight` also the overload-resume episode) and never a publication                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| WebUI (display only)          | `readPreventedHaltsPublication` (`webui/shared/src/viewmodel/task-health-chips-vm.ts`) reads the published count; the Task Details page holds the last one it was given and feeds it to `deriveTaskHealthChips`, which keeps only the display clamping and formatting. The former client-side `countPreventedHaltEvents` is **deleted**, not kept as a fallback                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 Recorded sessions take the same path on both surfaces: a session served by the hub gets the
 daemon's fold over the recording's reconstructed events when the stream opens, the TUI's
 catch-up / hydration path (`crates/ah-tui/src/view_model/hydration.rs`) feeds the same
 conversion and the same view models as a live session, and a recording opened directly with
 `ah replay` is folded by the replaying process itself.
+
+### The leaves (PHM-AREQ2) — _classification implemented, 2026-12-04_
+
+`PreventedHaltsDerivation::episode_of` puts every counted episode in exactly one leaf, read
+from the one table in code, `ah_analytics::prevented_halts::leaf` (`LEAVES`, `GROUPS`,
+`STUCK_COMMANDS_NOTE`), which a test checks against the table in
+[Leaf counters and their names](#leaf-counters-and-their-names). The store's `PreventedHalt`
+counter is keyed `leaf=<key>` and `ah.prevented_halts.count` carries the key as
+`ah.prevented_halts.leaf`. The dedup is unchanged: its namespace is still the Counted-Events
+row, so a safety prompt and a diagnosed stall share the anti-halting key space.
+
+#### Recording gaps (M7 D2) — _closed for the proxy hold and the Manager continuation, 2026-12-04_
+
+The two causes a counted event did not record are now recorded at their source. Both counted
+events shipped in fleet pins, so their SSZ layouts are frozen
+([`Session-Events.md`](Session-Events.md) § Wire compatibility of the SSZ union, rule 2): each
+cause travels as a **refinement**, a variant appended to the union that the producer writes right
+after the event it refines (rule 3). A peer that predates a refinement drops it and still sees
+the event. The derivation matches a refinement to its episode by the episode's dedup key, in
+either order, and moves the episode into the refinement's leaf; a refinement is never an episode
+of its own, so the total is unchanged.
+
+- **Absorbed hold → `proxy.rate_limit` or `proxy.overload`.**
+  `ProxyRateLimitAbsorbedReason { upstream_request_id, reason, timestamp }` (`reason` is
+  `ProxyHoldReason::RateLimit` or `Overload`) follows the `ProxyRateLimitAbsorbed` of the same
+  `upstream_request_id`. The proxy decides the reason from the held answer that opened the
+  episode: a `529` or `503`, a body naming an overload (Anthropic `overloaded_error`, "Server is
+  temporarily limiting requests") and Codex `server_is_overloaded` (both the `503` and a
+  `response.failed` in a stream, on the request-rewriting and the MITM paths) are
+  `Overload`; any other `429` is `RateLimit`. It travels proxy → recorder in a
+  `RateLimitAbsorbedReason` notification frame sent just before the episode's frame, only to a
+  recorder that declared it reads it (`AH_NOTIFICATION_HOLD_REASON`, like
+  `AH_NOTIFICATION_USAGE_TIMING`), because a recorder of an older build ends its connection on a
+  frame it cannot decode. A capture launched inside the recorded command (the MITM wrapper
+  `ah` starts) inherits the recorder's declaration; a request-rewriting `llm-api-proxy proxy`
+  started outside it sends the reason only when its own environment names the endpoint in
+  `AH_NOTIFICATION_HOLD_REASON`, and otherwise its holds count as `proxy.rate_limit`. The
+  recorder writes the pair to the AHR file and the session stream.
+- **Manager continuation → `manager.answer` or `manager.continue`.**
+  `SessionResumedKind { kind, timestamp }` (`kind` is an `AwaitingInputKind`: `QuestionPending`
+  when the delivery answered a question the session was blocked on, `TurnEnded` when it followed
+  a turn end) follows the `SessionResumed { deliverer = Manager }` of the same `timestamp`.
+  `ManagerDelivery::carry_out` decides it from the decision point that also picks the answer or
+  continue path (`Session::set_awaiting`), every park of `Session` (`await_input`,
+  `await_question`, `await_login`, `await_approval`) records `QuestionPending`, and the
+  recorder's native-TUI question pipe records `QuestionPending` when it confirms the Manager's
+  answer. Only Manager resumes carry it; other deliverers' resumes are no prevented halt.
+
+**Events recorded without the cause** — every recording made before these refinements, a
+recorder or proxy of an older build, a hold whose reason was not sent to the recorder, and a
+Manager delivery whose wait was marked without a kind (`Session::set_awaiting_input`, or a
+dormant session resumed by `deliver_to_session` with the Manager as deliverer) — still decode
+and still count, under the leaf the event proves: an absorbed hold as `proxy.rate_limit`, a
+Manager continuation as `manager.continue` (an `Unknown` kind decides nothing either).
+
+The `ah.prevented_halts.count` OpenTelemetry counter is monotonic, so `PreventedHaltsExporter`
+exports an episode a refinement may still move only once its leaf is final: at its refinement,
+at the next other event (producers write the refinement right after the event), or when the
+recorder's telemetry finishes. A refinement read after its episode was exported (an event
+slipped between the two) cannot move the exported point; the store counter
+(`AnalyticsStore::move_counter`), which can take a count back, still moves it.
+
+**One gap remains: the rotation reason.** `CredentialSwitchEvent` (the proxy's `warn!`-logged
+record) and the counted `ProxyCredentialRotated` record no reason field, but both carry
+`trigger_status`, the HTTP status that triggered the rotation (`401`/`403` for an authentication
+or account failure, `429` for a usage limit); at the switch the proxy also computes an
+`AccountLineageReason` (`RateLimit` or `AuthFailure`) that it records only on
+`SessionAccountSwitched`. A split of `proxy.rotation` by that reason needs leaf names approved
+here first (§ "Leaf counters and their names", rule "A rotation splits further…"), so until
+then every rotation counts as `proxy.rotation`.
 
 Per source:
 
@@ -241,6 +454,12 @@ Per source:
   `TimeoutExtended`, …) with only `pid` + timestamp. The metric needs an **incident identity**
   (`intervention_id` + `session_id`) opened at stall-detection and a **resume-confirmed** event
   closing it; the metric counts the resume-confirmed event, not the detection.
+- **Resumed after an overload** — _implemented, 2026-12-08 (Halt-Discovery H7)._ The recorder
+  writes the `OverloadResume` episode's `wake` and `closed` events for its own purposes;
+  `PreventedHaltsDerivation::sight` counts a closed `llm_traffic_succeeded` episode with a
+  prompted wake in the `proxy.overload_resume` leaf (OpenTelemetry
+  `ah.recovery.source = proxy_overload_resume`), and folds the resumed turn's absorbed overload
+  into it.
 - **Manager resume** — _new behavior, scoped._ Built by the Manager Decision-Making initiative (see
   [`Manager-Agent.md`](Manager-Agent.md) §Manager Decision-Making and Autonomy); the metric
   reads the existing `SessionResumed` event with `deliverer = Manager`.

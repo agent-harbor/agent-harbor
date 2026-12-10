@@ -218,6 +218,38 @@ fn a_poll_starts_within_its_period_and_backs_off_while_the_hub_fails() {
     }
 }
 
+/// A long-period poll with a short first spread (the account view's hub
+/// fallback: every 5 minutes) reads once within the spread, then keeps its
+/// period: the first read moves earlier and no read is added.
+#[test]
+fn a_long_poll_with_a_short_first_spread_reads_first_within_it_then_keeps_its_period() {
+    let mut rng = rng();
+    let five_minutes = Duration::from_secs(5 * 60);
+    let spread = Duration::from_secs(3);
+    let mut pacer = PollPacer::new(five_minutes).with_first_spread(spread);
+    let firsts: Vec<Duration> = (0..DRAWS).map(|_| pacer.first_wait(&mut rng)).collect();
+    assert!(
+        firsts.iter().all(|wait| *wait <= spread),
+        "{:?}",
+        firsts.iter().max()
+    );
+    // Spread over the 3 s, not all at once.
+    assert!(firsts.iter().any(|wait| *wait < Duration::from_millis(500)));
+    assert!(firsts.iter().any(|wait| *wait > Duration::from_millis(2500)));
+    // After the first answer the cadence is the period's, as without it.
+    let wait = pacer.answered(&mut rng);
+    assert!(
+        wait >= Duration::from_secs(240) && wait <= Duration::from_secs(360),
+        "{wait:?}"
+    );
+    // The spread never widens the first wait past the period.
+    let short = PollPacer::new(Duration::from_secs(1)).with_first_spread(spread);
+    assert!((0..DRAWS).all(|_| short.first_wait(&mut rng) <= Duration::from_secs(1)));
+    // Without it, the first poll is still drawn over the whole period.
+    let plain = PollPacer::new(five_minutes);
+    assert!((0..DRAWS).any(|_| plain.first_wait(&mut rng) > Duration::from_secs(60)));
+}
+
 #[test]
 fn a_stream_connects_first_within_three_seconds_and_backs_off_by_failure() {
     let mut rng = rng();

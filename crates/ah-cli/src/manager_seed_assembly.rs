@@ -15,7 +15,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ah_config_types::manager::{ManagerAgentConfig, ManagerSeedWatch};
+use ah_config_types::manager::{ManagerAgentConfig, ManagerSeedSandbox, ManagerSeedWatch};
+use ah_domain_types::manager_feed_launch::ManagerSandbox;
 use ah_domain_types::manager_seed::{
     SEED_AGENT_CLAUDE, SEED_SCRIPT_VERSION, SeedCall, SeedHandoff, SeedScript, SeedStep,
 };
@@ -26,10 +27,19 @@ use serde_json::json;
 /// most 2000 lines without a limit.
 pub const READ_MAX_LINES: usize = 2000;
 
-/// The most estimated tokens one scripted Read asks for, well under Claude
-/// Code's Read cap (about 25,000 tokens, past which the Read fails and with
-/// it the seed). Estimated as bytes / 4, like the journal window.
-pub const READ_MAX_TOKENS: usize = 15_000;
+/// The most estimated tokens one scripted Read asks for, under Claude Code's
+/// Read cap (25,000 tokens, past which the Read fails and with it the seed),
+/// estimated by [`read_tokens_estimate`].
+pub const READ_MAX_TOKENS: usize = 18_000;
+
+/// A conservative token count of a Read of `lines` lines holding `bytes`
+/// bytes: bytes / 2, plus one per line for the line-number prefix Claude Code
+/// adds. Claude Code counted 27,461 tokens for 59,952 bytes in 574 lines of a
+/// dense fleet document (2.18 bytes a token; step-0 smoke 7, 2026-12-08),
+/// which the former bytes / 4 estimate read as 15,000.
+pub fn read_tokens_estimate(bytes: usize, lines: usize) -> usize {
+    bytes.div_ceil(2) + lines
+}
 
 /// The variables S and its forks always inherit from the launch.
 pub const ALWAYS_INHERITED_ENV: &[&str] = &["PATH", "SSH_AUTH_SOCK"];
@@ -57,6 +67,14 @@ pub struct SeedAssembly {
     /// that are set. Never part of the launch configuration the baseline and
     /// the event forks share.
     pub operator_env: BTreeMap<String, String>,
+    /// How the baseline and every fork are sandboxed (`[manager_agent.seed]
+    /// sandbox`; the local sandbox with the network allowed unless it says
+    /// `none`; operator ruling 2026-12-04).
+    pub sandbox: ManagerSandbox,
+    /// The one stored account the baseline and every fork run on
+    /// (`ah manager tui --account`, or the selection policy's choice).
+    /// `None`: no account is pinned.
+    pub account: Option<String>,
 }
 
 /// Where the launch is. Not `Debug`: it borrows the launching environment as
@@ -165,7 +183,9 @@ fn list_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 pub fn read_calls(path: &Path, text: &str) -> Vec<SeedCall> {
     let file_path = path.to_string_lossy().to_string();
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if lines.len() <= READ_MAX_LINES && text.len().div_ceil(4) <= READ_MAX_TOKENS {
+    if lines.len() <= READ_MAX_LINES
+        && read_tokens_estimate(text.len(), lines.len()) <= READ_MAX_TOKENS
+    {
         return vec![SeedCall {
             name: "Read".into(),
             input: json!({ "file_path": file_path }),
@@ -178,7 +198,9 @@ pub fn read_calls(path: &Path, text: &str) -> Vec<SeedCall> {
         let mut bytes = 0;
         while end < lines.len()
             && end - start < READ_MAX_LINES
-            && (end == start || (bytes + lines[end].len()).div_ceil(4) <= READ_MAX_TOKENS)
+            && (end == start
+                || read_tokens_estimate(bytes + lines[end].len(), end + 1 - start)
+                    <= READ_MAX_TOKENS)
         {
             bytes += lines[end].len();
             end += 1;
@@ -329,6 +351,11 @@ pub fn assemble(config: &ManagerAgentConfig, ctx: &LaunchContext<'_>) -> Result<
         .filter_map(|name| (ctx.env)(name).map(|value| (name.clone(), value)))
         .collect();
 
+    let sandbox = match config.seed.sandbox.unwrap_or_default() {
+        ManagerSeedSandbox::Local => ManagerSandbox::LocalWithNetwork,
+        ManagerSeedSandbox::None => ManagerSandbox::Disabled,
+    };
+
     Ok(SeedAssembly {
         script,
         system_prompt,
@@ -336,6 +363,8 @@ pub fn assemble(config: &ManagerAgentConfig, ctx: &LaunchContext<'_>) -> Result<
         watches,
         env,
         operator_env,
+        sandbox,
+        account: None,
     })
 }
 

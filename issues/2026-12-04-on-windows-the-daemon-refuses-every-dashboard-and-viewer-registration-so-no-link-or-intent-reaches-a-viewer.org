@@ -1,0 +1,61 @@
+#+TITLE: On Windows the daemon refuses every dashboard and viewer registration, so no link or intent reaches a viewer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor status-bar-m16 33586333cc, the M9i Windows platform check on eli-pc
+  :area: crates/ah-server/src/dashboards.rs (OsProcessTable), crates/ah-ipc/src/peer.rs (sandbox attestation)
+  :END:
+
+* Observed
+
+  On Windows, a session viewer (=ah session view=) and a TUI dashboard
+  cannot register with the user's daemon. The daemon refuses both:
+
+  - =OsProcessTable::start_time= has no Windows reader, so every pid is
+    unknown and a registration is refused =process-unknown=, as its
+    documentation says (=crates/ah-server/src/dashboards.rs=, the doc of
+    =OsProcessTable=; =specs/Handling-AH-URL-Scheme.md= § The primary
+    dashboard: "On a platform where the daemon cannot read a process's start
+    time (Windows, until a reader exists) registration is refused").
+  - Every Windows peer's sandbox attestation is =Unknown=
+    (=crates/ah-ipc/src/peer.rs=), which the registries treat as sandboxed and
+    refuse =not-authorized=.
+
+  So on Windows nothing is ever delivered to a viewer or a dashboard:
+  =ah open agent-harbor://session/<id>/popup/cost= with a live
+  =ah session view= of the session answers as if no viewer were open (the
+  AUL-AREQ4 fallback runs), an Extension's granted popup intent is
+  =unavailable=, and a =surface=tui= link finds no primary dashboard.
+
+* Expected
+
+  On Windows a viewer and a dashboard register as they do on Linux and
+  macOS, with the same guarantees: the daemon reads the registering
+  process's start time itself (a Windows reader: for example the creation
+  time =GetProcessTimes= gives for a handle =OpenProcess= opens with
+  =PROCESS_QUERY_LIMITED_INFORMATION=), and an unsandboxed Agent Harbor
+  client of the user is attested as unsandboxed, so a link from the OS
+  (M9i) and an Extension's intent (M9e, M9h) reach the viewer that shows
+  the session.
+
+* Evidence
+
+  - The M9i Windows driver (2026-12-04, eli-pc, =status-bar-m16= at
+    =33586333cc= with its first-compile fixes =1dbb8d8e0c=): =ah-url-handler=
+    builds, its 13 unit tests pass, and the =HKCU\Software\Classes\agent-harbor=
+    register/status/unregister cycle works; =ah open= with no viewer, no app
+    and no daemon answers =nowhere= as AUL-AREQ4 says. The live case of a
+    popup link reaching a running =ah session view= could not be run: the
+    viewer's registration is refused as above.
+  - The refusals: =crates/ah-server/src/dashboards.rs= (=OsProcessTable=, the
+    =From<Refusal> for DashboardRefusal= mapping of =Sandboxed= and
+    =ProcessUnknown=).
+
+* Related
+
+  - Status-row plan, milestone M9i (its Windows viewer case is blocked on
+    this) and M9e (delivery to session viewers).
+  - =specs/Handling-AH-URL-Scheme.md= § The primary dashboard, § Intent
+    delivery to session viewers.

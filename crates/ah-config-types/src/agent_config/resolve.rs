@@ -44,8 +44,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use super::schema::{
-    AgentConfigSection, ApprovalMode, CommandEntry, CommitAttribution, Effort, HookEntry,
-    McpServerEntry, RuleEntry, SkillEntry, SubagentEntry, UiTheme,
+    AgentConfigSection, AgentSandboxEntry, ApprovalMode, CommandEntry, CommitAttribution, Effort,
+    HookEntry, KeymapValue, LspServerEntry, McpServerEntry, OutputStyleEntry, RuleEntry,
+    SandboxFilesystem, SandboxNetwork, SkillEntry, SubagentEntry, ToolEnvInherit, TranscriptDetail,
+    UiScreen, UiTheme,
 };
 use super::validate::{analyse_template, section_faults};
 use super::{AGENT_CONFIG_SECTION, NamedEntry};
@@ -322,6 +324,8 @@ pub struct ResolvedContext {
     pub ignore: Vec<Sourced<String>>,
     /// `respect-gitignore`, when a layer set it.
     pub respect_gitignore: Option<Sourced<bool>>,
+    /// `read-other-agents`, when a layer set it.
+    pub read_other_agents: Option<Sourced<bool>>,
 }
 
 /// The effective `agent-config.ui` (user layers only).
@@ -333,15 +337,167 @@ pub struct ResolvedUi {
     pub notifications: Option<Sourced<bool>>,
     /// `status-line`.
     pub status_line: Option<Sourced<Vec<String>>>,
+    /// `vim-mode`.
+    pub vim_mode: Option<Sourced<bool>>,
+    /// `editor`.
+    pub editor: Option<Sourced<Vec<String>>>,
+    /// `screen`.
+    pub screen: Option<Sourced<UiScreen>>,
+    /// `show-thinking`.
+    pub show_thinking: Option<Sourced<bool>>,
+    /// `transcript-detail`.
+    pub transcript_detail: Option<Sourced<TranscriptDetail>>,
+    /// `show-costs`.
+    pub show_costs: Option<Sourced<bool>>,
+    /// `tips`.
+    pub tips: Option<Sourced<bool>>,
 }
 
 /// The effective `agent-config.agents.<agent>`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ResolvedAgentSettings {
     /// `model`.
     pub model: Option<Sourced<String>>,
     /// `effort`.
     pub effort: Option<Sourced<Effort>>,
+    /// `fallback-models`.
+    pub fallback_models: Option<Sourced<Vec<String>>>,
+    /// `secondary-model`.
+    pub secondary_model: Option<Sourced<String>>,
+    /// `keymap` (user layers only, as the `ui.*` keys are).
+    pub keymap: Option<Sourced<BTreeMap<String, KeymapValue>>>,
+    /// The per-agent forms of the shared keys, resolved over the layers by
+    /// the shared section's own rules (their dotted keys, consent and
+    /// `--explain` lines name `agent-config.agents.<agent>.<key>`). Absent
+    /// when no layer sets one. [`AgentConfigResolution::for_agent`] applies
+    /// them over the shared values.
+    pub forms: Option<Box<AgentConfigResolution>>,
+    /// The agent's own keys in effect (`Agent-Specific.md` § Per-agent keys),
+    /// as JSON, by key relative to `agent-config.agents.<agent>.`; a keyed
+    /// map's entries as `<key>.<name>` (`formatters.black`).
+    pub specific: BTreeMap<String, Sourced<serde_json::Value>>,
+    /// The native pass-through in effect, by target: `native`, or
+    /// `native-files.<id>`. Each leaf from the highest layer that sets it.
+    pub native: BTreeMap<String, Vec<NativeLeaf>>,
+}
+
+/// One leaf of the native pass-through (`Agent-Specific.md` § The native
+/// pass-through): a scalar or an array at a path of the agent's settings
+/// document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeLeaf {
+    /// The path's segments (a quoted TOML key with dots is one segment).
+    pub path: Vec<String>,
+    /// The value, as JSON (converted to the target's format at delivery).
+    pub value: serde_json::Value,
+    /// The layer that set it.
+    pub layer: LayerRef,
+}
+
+impl NativeLeaf {
+    /// The path as the report and the consent key spell it.
+    pub fn dotted(&self) -> String {
+        super::launcher_owned::dotted_native_path(&self.path)
+    }
+}
+
+/// One use of a deprecated alias (`README.md` § Shared first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeprecatedUse {
+    /// The deprecated key as written (`agent-config.agents.qwen.side-models.fast`).
+    pub key: String,
+    /// The key it stands for (`agent-config.agents.qwen.secondary-model`).
+    pub replacement: String,
+    /// The last release that accepts it.
+    pub accepted_until: &'static str,
+    /// The layer that wrote it.
+    pub layer: LayerRef,
+}
+
+impl DeprecatedUse {
+    /// The deprecation line `ah config` and the launch report print.
+    pub fn describe(&self) -> String {
+        format!(
+            "deprecated: `{}` is the agent-specific spelling of `{}`, accepted until {}; \
+             use `{}`",
+            self.key, self.replacement, self.accepted_until, self.replacement
+        )
+    }
+}
+
+/// Which form supplied a value an agent receives (`README.md` § Per-agent
+/// forms and precedence: "The launch report names the form that supplied
+/// each delivered value"), recorded by [`AgentConfigResolution::for_agent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormNote {
+    /// The shared key (`agent-config.web-search`).
+    pub key: String,
+    /// The per-agent key that supplied the value
+    /// (`agent-config.agents.codex.web-search`).
+    pub per_agent_key: String,
+    /// Its layer.
+    pub layer: LayerRef,
+    /// The shared value it shadows for this agent (its JSON text and layer),
+    /// if one is set. For a list merged as a union nothing is shadowed: the
+    /// per-agent entries are added.
+    pub shadowed: Option<(String, LayerRef)>,
+}
+
+/// The effective `agent-config.tool-environment`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedToolEnvironment {
+    /// `inherit`, when a layer in effect set it.
+    pub inherit: Option<Sourced<ToolEnvInherit>>,
+    /// `exclude`, when a layer in effect set it.
+    pub exclude: Option<Sourced<Vec<String>>>,
+}
+
+/// The effective `agent-config.agent-sandbox`
+/// (`Agent-Sandbox.md` § Merge and trust): each field the strictest value
+/// any layer asked for, or a looser one a trusted (or consented) layer set;
+/// the lists are unions over the layers whose entries are in effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedAgentSandbox {
+    /// `enabled`.
+    pub enabled: Option<Sourced<bool>>,
+    /// `filesystem`.
+    pub filesystem: Option<Sourced<SandboxFilesystem>>,
+    /// `writable-paths`: every trusted layer's, and the consented entries of
+    /// repository and workspace layers.
+    pub writable_paths: Vec<Sourced<String>>,
+    /// `denied-paths`: the union over every layer.
+    pub denied_paths: Vec<Sourced<String>>,
+    /// `network`.
+    pub network: Option<Sourced<SandboxNetwork>>,
+    /// `allowed-domains`, as `writable-paths`.
+    pub allowed_domains: Vec<Sourced<String>>,
+    /// `denied-domains`: the union over every layer.
+    pub denied_domains: Vec<Sourced<String>>,
+    /// `auto-allow-shell`.
+    pub auto_allow_shell: Option<Sourced<bool>>,
+    /// `strict`.
+    pub strict: Option<Sourced<bool>>,
+}
+
+impl ResolvedAgentSandbox {
+    /// Whether no field is in effect.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// `strict` (default `false`).
+    pub fn strict(&self) -> bool {
+        self.strict.as_ref().is_some_and(|value| value.value)
+    }
+}
+
+/// The effective `agent-config.lsp`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedLsp {
+    /// `enabled`, when a layer set it.
+    pub enabled: Option<Sourced<bool>>,
+    /// Servers in effect, by name.
+    pub servers: BTreeMap<String, ResolvedItem<LspServerEntry>>,
 }
 
 /// The effective `[agent-config]` of a task, with the provenance and the
@@ -382,6 +538,53 @@ pub struct AgentConfigResolution {
     pub commit_attribution: Option<Sourced<CommitAttribution>>,
     /// `ui`.
     pub ui: ResolvedUi,
+    /// `checkpointing`.
+    pub checkpointing: Option<Sourced<bool>>,
+    /// `compaction.auto`.
+    pub compaction_auto: Option<Sourced<bool>>,
+    /// `compaction.threshold`.
+    pub compaction_threshold: Option<Sourced<f64>>,
+    /// `context-window`.
+    pub context_window: Option<Sourced<u64>>,
+    /// `max-turns`.
+    pub max_turns: Option<Sourced<u32>>,
+    /// `headless-timeout`.
+    pub headless_timeout: Option<Sourced<String>>,
+    /// `session-retention-days`.
+    pub session_retention_days: Option<Sourced<u32>>,
+    /// `prompt-history`.
+    pub prompt_history: Option<Sourced<bool>>,
+    /// `session-titles`.
+    pub session_titles: Option<Sourced<bool>>,
+    /// `ask-user`.
+    pub ask_user: Option<Sourced<bool>>,
+    /// `output-style`.
+    pub output_style: Option<Sourced<String>>,
+    /// Output styles in effect, by name.
+    pub output_styles: BTreeMap<String, ResolvedItem<OutputStyleEntry>>,
+    /// `disabled-tools` (the highest layer's list).
+    pub disabled_tools: Option<Sourced<Vec<String>>>,
+    /// `subagent-delegation`.
+    pub subagent_delegation: Option<Sourced<bool>>,
+    /// `web-search`.
+    pub web_search: Option<Sourced<bool>>,
+    /// `web-fetch`.
+    pub web_fetch: Option<Sourced<bool>>,
+    /// `shell`, when a layer in effect set it.
+    pub shell: Option<Sourced<String>>,
+    /// `shell-timeout-secs`.
+    pub shell_timeout_secs: Option<Sourced<u32>>,
+    /// `tool-environment`.
+    pub tool_environment: ResolvedToolEnvironment,
+    /// `additional-directories`: the union over the layers whose entries are
+    /// in effect.
+    pub additional_directories: Vec<Sourced<String>>,
+    /// `dangerous-command-guard`.
+    pub dangerous_command_guard: Option<Sourced<bool>>,
+    /// `agent-sandbox`.
+    pub agent_sandbox: ResolvedAgentSandbox,
+    /// `lsp`.
+    pub lsp: ResolvedLsp,
     /// Items an `enabled = false` removed.
     pub removed: Vec<RemovedItem>,
     /// Values not used, and why.
@@ -395,6 +598,12 @@ pub struct AgentConfigResolution {
     /// whatever their current answer: the queries a caller looks up before
     /// resolving with the answers.
     pub consent_candidates: Vec<ConsentQuery>,
+    /// The uses of a deprecated alias, each reported by `ah config` and the
+    /// launch report.
+    pub deprecated: Vec<DeprecatedUse>,
+    /// In a resolution projected for one agent ([`Self::for_agent`]), the
+    /// values its per-agent forms supplied; empty otherwise.
+    pub forms_applied: Vec<FormNote>,
 }
 
 impl AgentConfigResolution {
@@ -440,17 +649,7 @@ pub fn resolve_agent_config(
     session: SessionPolicy,
     consent: &dyn ConsentLookup,
 ) -> AgentConfigResolution {
-    let mut resolver = Resolver {
-        session,
-        consent,
-        out: AgentConfigResolution::default(),
-        commands: BTreeMap::new(),
-        rules: BTreeMap::new(),
-        skills: BTreeMap::new(),
-        mcp_servers: BTreeMap::new(),
-        subagents: BTreeMap::new(),
-        hooks: Vec::new(),
-    };
+    let mut resolver = Resolver::new(session, consent, AGENT_CONFIG_SECTION.to_string());
     for view in layers {
         let Some(section) = view.document.get(AGENT_CONFIG_SECTION) else {
             continue;
@@ -525,7 +724,18 @@ struct Resolver<'a> {
     skills: BTreeMap<String, Slot<SkillEntry>>,
     mcp_servers: BTreeMap<String, Slot<McpServerEntry>>,
     subagents: BTreeMap<String, Slot<SubagentEntry>>,
+    output_styles: BTreeMap<String, Slot<OutputStyleEntry>>,
+    lsp_servers: BTreeMap<String, Slot<LspServerEntry>>,
     hooks: Vec<(String, Slot<HookEntry>)>,
+    /// The dotted key the values read here live under: `agent-config` for the
+    /// shared section, `agent-config.agents.<agent>` for an agent's per-agent
+    /// forms, which this same resolver reads (`README.md` § Per-agent forms
+    /// and precedence: "Each of the shared key, the per-agent key and the
+    /// native leaf is resolved over the layers by the rules of this section").
+    prefix: String,
+    /// The per-agent forms of each agent, by canonical configuration name,
+    /// each read by a resolver of its own over the same layers.
+    forms: BTreeMap<&'static str, Resolver<'a>>,
 }
 
 /// The canonical JSON of an entry, its consent text.
@@ -533,8 +743,27 @@ fn canonical<T: serde::Serialize>(entry: &T) -> String {
     serde_json::to_string(entry).unwrap_or_default()
 }
 
-impl Resolver<'_> {
-    fn apply(&mut self, layer: &LayerRef, section: AgentConfigSection) {
+impl<'a> Resolver<'a> {
+    fn new(session: SessionPolicy, consent: &'a dyn ConsentLookup, prefix: String) -> Self {
+        Self {
+            session,
+            consent,
+            out: AgentConfigResolution::default(),
+            commands: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            skills: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
+            subagents: BTreeMap::new(),
+            output_styles: BTreeMap::new(),
+            lsp_servers: BTreeMap::new(),
+            hooks: Vec::new(),
+            prefix,
+            forms: BTreeMap::new(),
+        }
+    }
+
+    fn apply(&mut self, layer: &LayerRef, mut section: AgentConfigSection) {
+        let section_promoted = Promoted::take(&mut section);
         for (name, entry) in section.commands {
             apply_named(self, Kind::Commands, name, entry, layer, command_critical);
         }
@@ -561,20 +790,8 @@ impl Resolver<'_> {
                 layer: layer.clone(),
             });
         }
-        for (agent, settings) in section.agents {
-            let slot = self.out.agents.entry(agent).or_default();
-            if let Some(model) = settings.model {
-                slot.model = Some(Sourced {
-                    value: model,
-                    layer: layer.clone(),
-                });
-            }
-            if let Some(effort) = settings.effort {
-                slot.effort = Some(Sourced {
-                    value: effort,
-                    layer: layer.clone(),
-                });
-            }
+        for view in super::agents::agent_views(&section.agents) {
+            self.apply_agent_table(view, layer);
         }
         for (tier, models) in [
             ("fast", section.model_tiers.fast),
@@ -582,6 +799,10 @@ impl Resolver<'_> {
             ("strongest", section.model_tiers.strongest),
         ] {
             for (agent, model) in models.into_iter().flatten() {
+                // Keyed by the canonical name, so `agy` in one layer and
+                // `antigravity-cli` in another are one value resolved by
+                // precedence, and the report shows the canonical key.
+                let agent = super::agents::canonical_agent(&agent).map_or(agent, str::to_string);
                 self.out.model_tiers.entry(tier).or_default().insert(
                     agent,
                     Sourced {
@@ -592,7 +813,7 @@ impl Resolver<'_> {
             }
         }
         for (name, value) in section.env {
-            let item = format!("{AGENT_CONFIG_SECTION}.env.{name}");
+            let item = format!("{}.env.{name}", self.prefix);
             let text = format!("{name}={value}");
             if self.gate(SecurityCriticalKey::AgentConfigEnv, item, text, layer) {
                 self.out.env.insert(
@@ -613,6 +834,11 @@ impl Resolver<'_> {
                 layer: layer.clone(),
             });
         }
+        set(
+            &mut self.out.context.read_other_agents,
+            section.context.read_other_agents,
+            layer,
+        );
         if let Some(value) = section.telemetry {
             self.out.telemetry = Some(Sourced {
                 value,
@@ -632,6 +858,7 @@ impl Resolver<'_> {
             });
         }
         self.apply_ui(section.ui, layer);
+        self.apply_promoted(section_promoted, layer);
     }
 
     /// Decide one security-critical value: record it, and say whether it is
@@ -809,7 +1036,7 @@ impl Resolver<'_> {
             ),
         ] {
             for rule in rules.iter().flatten() {
-                let item = format!("{AGENT_CONFIG_SECTION}.permissions.{list}");
+                let item = format!("{}.permissions.{list}", self.prefix);
                 let (key, item, consent, state) = narrowing(key, &item, rule);
                 self.record(key, item, layer, consent, state, false);
                 let target = if list == "deny" {
@@ -821,7 +1048,7 @@ impl Resolver<'_> {
             }
         }
         for rule in entry.allow.iter().flatten() {
-            let item = format!("{AGENT_CONFIG_SECTION}.permissions.allow");
+            let item = format!("{}.permissions.allow", self.prefix);
             if self.gate(
                 SecurityCriticalKey::AgentConfigPermissionsAllow,
                 item,
@@ -833,7 +1060,7 @@ impl Resolver<'_> {
         }
         if let Some(mode) = entry.approval_mode {
             let key = SecurityCriticalKey::AgentConfigPermissionsApprovalMode;
-            let item = format!("{AGENT_CONFIG_SECTION}.permissions.approval-mode");
+            let item = format!("{}.permissions.approval-mode", self.prefix);
             // A repository or workspace layer compares against the mode in
             // effect so far; with none, against the strictest mode, because
             // the launcher's own choice is not known here and may be the
@@ -861,7 +1088,7 @@ impl Resolver<'_> {
         }
         if let Some(strict) = entry.strict {
             let key = SecurityCriticalKey::AgentConfigPermissionsStrict;
-            let item = format!("{AGENT_CONFIG_SECTION}.permissions.strict");
+            let item = format!("{}.permissions.strict", self.prefix);
             let loosens = !strict && self.out.permissions.strict();
             if layer.is_untrusted() && loosens {
                 self.out.ignored.push(IgnoredValue {
@@ -890,10 +1117,17 @@ impl Resolver<'_> {
                 ("theme", ui.theme.is_some()),
                 ("notifications", ui.notifications.is_some()),
                 ("status-line", ui.status_line.is_some()),
+                ("vim-mode", ui.vim_mode.is_some()),
+                ("editor", ui.editor.is_some()),
+                ("screen", ui.screen.is_some()),
+                ("show-thinking", ui.show_thinking.is_some()),
+                ("transcript-detail", ui.transcript_detail.is_some()),
+                ("show-costs", ui.show_costs.is_some()),
+                ("tips", ui.tips.is_some()),
             ] {
                 if set {
                     self.out.ignored.push(IgnoredValue {
-                        key: format!("{AGENT_CONFIG_SECTION}.ui.{field}"),
+                        key: format!("{}.ui.{field}", self.prefix),
                         layer: layer.clone(),
                         reason: "ignored: not a user layer".to_string(),
                     });
@@ -902,23 +1136,252 @@ impl Resolver<'_> {
             return;
         }
         let out = &mut self.out.ui;
-        if let Some(value) = ui.theme {
-            out.theme = Some(Sourced {
-                value,
-                layer: layer.clone(),
-            });
+        set(&mut out.theme, ui.theme, layer);
+        set(&mut out.notifications, ui.notifications, layer);
+        set(&mut out.status_line, ui.status_line, layer);
+        set(&mut out.vim_mode, ui.vim_mode, layer);
+        set(&mut out.editor, ui.editor, layer);
+        set(&mut out.screen, ui.screen, layer);
+        set(&mut out.show_thinking, ui.show_thinking, layer);
+        set(&mut out.transcript_detail, ui.transcript_detail, layer);
+        set(&mut out.show_costs, ui.show_costs, layer);
+        set(&mut out.tips, ui.tips, layer);
+    }
+
+    /// The keys SAC-M11 promoted: ordinary preferences, set by the highest
+    /// layer that sets them; the security-critical ones gated here
+    /// (README § Security: `shell`, `tool-environment`,
+    /// `additional-directories`, `dangerous-command-guard` (monotonic),
+    /// `agent-sandbox` (monotonic) and `lsp.servers.<name>`).
+    fn apply_promoted(&mut self, promoted: Promoted, layer: &LayerRef) {
+        let out = &mut self.out;
+        set(&mut out.checkpointing, promoted.checkpointing, layer);
+        set(&mut out.compaction_auto, promoted.compaction.auto, layer);
+        set(
+            &mut out.compaction_threshold,
+            promoted.compaction.threshold,
+            layer,
+        );
+        set(&mut out.context_window, promoted.context_window, layer);
+        set(&mut out.max_turns, promoted.max_turns, layer);
+        set(&mut out.headless_timeout, promoted.headless_timeout, layer);
+        set(
+            &mut out.session_retention_days,
+            promoted.session_retention_days,
+            layer,
+        );
+        set(&mut out.prompt_history, promoted.prompt_history, layer);
+        set(&mut out.session_titles, promoted.session_titles, layer);
+        set(&mut out.ask_user, promoted.ask_user, layer);
+        set(&mut out.output_style, promoted.output_style, layer);
+        set(&mut out.disabled_tools, promoted.disabled_tools, layer);
+        set(
+            &mut out.subagent_delegation,
+            promoted.subagent_delegation,
+            layer,
+        );
+        set(&mut out.web_search, promoted.web_search, layer);
+        set(&mut out.web_fetch, promoted.web_fetch, layer);
+        set(
+            &mut out.shell_timeout_secs,
+            promoted.shell_timeout_secs,
+            layer,
+        );
+        for (name, entry) in promoted.output_styles {
+            apply_named(self, Kind::OutputStyles, name, entry, layer, never_critical);
         }
-        if let Some(value) = ui.notifications {
-            out.notifications = Some(Sourced {
-                value,
-                layer: layer.clone(),
-            });
+        for (name, entry) in promoted.lsp_servers {
+            apply_named(self, Kind::LspServers, name, entry, layer, lsp_critical);
         }
-        if let Some(value) = ui.status_line {
-            out.status_line = Some(Sourced {
-                value,
-                layer: layer.clone(),
-            });
+        set(&mut self.out.lsp.enabled, promoted.lsp_enabled, layer);
+        if let Some(shell) = promoted.shell {
+            let item = format!("{}.shell", self.prefix);
+            if self.gate(
+                SecurityCriticalKey::AgentConfigShell,
+                item,
+                shell.clone(),
+                layer,
+            ) {
+                set(&mut self.out.shell, Some(shell), layer);
+            }
+        }
+        if !promoted.tool_environment.is_empty() {
+            let item = format!("{}.tool-environment", self.prefix);
+            let text = canonical(&promoted.tool_environment);
+            if self.gate(
+                SecurityCriticalKey::AgentConfigToolEnvironment,
+                item,
+                text,
+                layer,
+            ) {
+                let environment = &mut self.out.tool_environment;
+                set(
+                    &mut environment.inherit,
+                    promoted.tool_environment.inherit,
+                    layer,
+                );
+                set(
+                    &mut environment.exclude,
+                    promoted.tool_environment.exclude,
+                    layer,
+                );
+            }
+        }
+        for path in promoted.additional_directories.into_iter().flatten() {
+            let item = format!("{}.additional-directories", self.prefix);
+            if self.gate(
+                SecurityCriticalKey::AgentConfigAdditionalDirectories,
+                item,
+                path.clone(),
+                layer,
+            ) {
+                push_unique(&mut self.out.additional_directories, path, layer);
+            }
+        }
+        if let Some(guard) = promoted.dangerous_command_guard {
+            // Monotonic, `true` the stricter value: compared with the value
+            // in effect so far, or with `true` when no lower layer set one.
+            let inherited = self.out.dangerous_command_guard.as_ref().is_none_or(|v| v.value);
+            let narrows = guard || !inherited;
+            if self.monotonic(
+                SecurityCriticalKey::AgentConfigDangerousCommandGuard,
+                format!("{}.dangerous-command-guard", self.prefix),
+                guard.to_string(),
+                narrows,
+                layer,
+            ) {
+                set(&mut self.out.dangerous_command_guard, Some(guard), layer);
+            }
+        }
+        self.apply_agent_sandbox(promoted.agent_sandbox, layer);
+    }
+
+    /// Record a monotonic value: one that only narrows (`narrows`) applies
+    /// from any layer without consent; a looser one is gated as any
+    /// security-critical value is.
+    fn monotonic(
+        &mut self,
+        key: SecurityCriticalKey,
+        item: String,
+        text: String,
+        narrows: bool,
+        layer: &LayerRef,
+    ) -> bool {
+        if narrows {
+            let consent = ConsentQuery {
+                key: item.clone(),
+                text,
+                scope: layer.scope.tag.clone(),
+            };
+            let state = if layer.is_untrusted() {
+                SecurityState::Narrowing
+            } else {
+                SecurityState::Trusted
+            };
+            // Still a candidate: under another layer's value the same value
+            // may loosen.
+            self.record(key, item, layer, consent, state, true)
+        } else {
+            self.gate(key, item, text, layer)
+        }
+    }
+
+    /// `agent-config.agent-sandbox` (`Agent-Sandbox.md` § Merge and trust):
+    /// each field is monotonic, compared with the value in effect so far or,
+    /// when no lower layer set it, with the strictest value; the denied lists
+    /// are unions, and each writable path or allowed domain of a repository
+    /// or workspace layer needs consent.
+    fn apply_agent_sandbox(&mut self, sandbox: AgentSandboxEntry, layer: &LayerRef) {
+        let key = SecurityCriticalKey::AgentConfigAgentSandbox;
+        let prefix = self.prefix.clone();
+        let item = move |field: &str| format!("{prefix}.agent-sandbox.{field}");
+        if let Some(enabled) = sandbox.enabled {
+            let inherited = self.out.agent_sandbox.enabled.as_ref().is_none_or(|v| v.value);
+            let narrows = enabled || !inherited;
+            if self.monotonic(key, item("enabled"), enabled.to_string(), narrows, layer) {
+                set(&mut self.out.agent_sandbox.enabled, Some(enabled), layer);
+            }
+        }
+        if let Some(filesystem) = sandbox.filesystem {
+            let inherited = self
+                .out
+                .agent_sandbox
+                .filesystem
+                .as_ref()
+                .map_or(SandboxFilesystem::ReadOnly, |v| v.value);
+            let text = canonical(&filesystem).trim_matches('"').to_string();
+            if self.monotonic(
+                key,
+                item("filesystem"),
+                text,
+                filesystem <= inherited,
+                layer,
+            ) {
+                set(
+                    &mut self.out.agent_sandbox.filesystem,
+                    Some(filesystem),
+                    layer,
+                );
+            }
+        }
+        if let Some(network) = sandbox.network {
+            let inherited =
+                self.out.agent_sandbox.network.as_ref().map_or(SandboxNetwork::Off, |v| v.value);
+            let text = canonical(&network).trim_matches('"').to_string();
+            if self.monotonic(key, item("network"), text, network <= inherited, layer) {
+                set(&mut self.out.agent_sandbox.network, Some(network), layer);
+            }
+        }
+        if let Some(auto) = sandbox.auto_allow_shell {
+            let inherited =
+                self.out.agent_sandbox.auto_allow_shell.as_ref().is_some_and(|v| v.value);
+            let narrows = !auto || inherited;
+            if self.monotonic(
+                key,
+                item("auto-allow-shell"),
+                auto.to_string(),
+                narrows,
+                layer,
+            ) {
+                set(
+                    &mut self.out.agent_sandbox.auto_allow_shell,
+                    Some(auto),
+                    layer,
+                );
+            }
+        }
+        if let Some(strict) = sandbox.strict {
+            if layer.is_untrusted() && !strict && self.out.agent_sandbox.strict() {
+                self.out.ignored.push(IgnoredValue {
+                    key: item("strict"),
+                    layer: layer.clone(),
+                    reason: "a repository or workspace layer may turn `strict` on, not off"
+                        .to_string(),
+                });
+            } else {
+                set(&mut self.out.agent_sandbox.strict, Some(strict), layer);
+            }
+        }
+        for (field, entries) in [
+            ("writable-paths", sandbox.writable_paths),
+            ("allowed-domains", sandbox.allowed_domains),
+        ] {
+            for entry in entries.into_iter().flatten() {
+                if self.gate(key, item(field), entry.clone(), layer) {
+                    let list = if field == "writable-paths" {
+                        &mut self.out.agent_sandbox.writable_paths
+                    } else {
+                        &mut self.out.agent_sandbox.allowed_domains
+                    };
+                    push_unique(list, entry, layer);
+                }
+            }
+        }
+        for entry in sandbox.denied_paths.into_iter().flatten() {
+            push_unique(&mut self.out.agent_sandbox.denied_paths, entry, layer);
+        }
+        for entry in sandbox.denied_domains.into_iter().flatten() {
+            push_unique(&mut self.out.agent_sandbox.denied_domains, entry, layer);
         }
     }
 
@@ -933,13 +1396,666 @@ impl Resolver<'_> {
         self.out.mcp_servers = finish_named(&mut self.out, Kind::McpServers, servers);
         let subagents = std::mem::take(&mut self.subagents);
         self.out.subagents = finish_named(&mut self.out, Kind::Subagents, subagents);
+        let styles = std::mem::take(&mut self.output_styles);
+        self.out.output_styles = finish_named(&mut self.out, Kind::OutputStyles, styles);
+        let servers = std::mem::take(&mut self.lsp_servers);
+        self.out.lsp.servers = finish_named(&mut self.out, Kind::LspServers, servers);
         let hooks = std::mem::take(&mut self.hooks);
         for (id, slot) in hooks {
             if let Some(item) = finish_slot(&mut self.out, "hooks", id, slot) {
                 self.out.hooks.push(item);
             }
         }
+        // Each agent's per-agent forms: their security decisions, consent
+        // questions and ignored values join the task's (they are keyed by
+        // the per-agent dotted key), and their values stay with the agent.
+        let forms = std::mem::take(&mut self.forms);
+        for (agent, form) in forms {
+            let mut values = form.finish();
+            self.out.security.append(&mut values.security);
+            for query in values.consent_candidates.drain(..) {
+                if !self.out.consent_candidates.contains(&query) {
+                    self.out.consent_candidates.push(query);
+                }
+            }
+            self.out.ignored.append(&mut values.ignored);
+            self.out.removed.append(&mut values.removed);
+            self.out.faults.append(&mut values.faults);
+            self.out.agents.entry(agent.to_string()).or_default().forms = Some(Box::new(values));
+        }
         self.out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `agent-config.agents.<agent>` (SAC-M12)
+// ---------------------------------------------------------------------------
+
+impl<'a> Resolver<'a> {
+    /// One layer's table of one agent (`Agent-Specific.md` § The agent
+    /// table): the per-agent-only keys, the per-agent forms (read by the
+    /// agent's own resolver, so each form keeps its key's merge rule,
+    /// monotonicity and consent), the agent's own keys and the native
+    /// pass-through.
+    fn apply_agent_table(&mut self, view: super::agents::AgentTableView, layer: &LayerRef) {
+        let agent = view.agent;
+        let base = format!("{AGENT_CONFIG_SECTION}.agents.{agent}");
+        let user_layer = USER_LAYER_TAGS.contains(&layer.scope.tag.as_str());
+        let only = view.per_agent_only;
+        if let Some(keymap) = only.keymap {
+            if user_layer {
+                self.out.agents.entry(agent.to_string()).or_default().keymap = Some(Sourced {
+                    value: keymap,
+                    layer: layer.clone(),
+                });
+            } else {
+                self.out.ignored.push(IgnoredValue {
+                    key: format!("{base}.keymap"),
+                    layer: layer.clone(),
+                    reason: "ignored: not a user layer".to_string(),
+                });
+            }
+        }
+        let mut section = view.section;
+        let slot = self.out.agents.entry(agent.to_string()).or_default();
+        set(&mut slot.fallback_models, only.fallback_models, layer);
+        set(&mut slot.secondary_model, only.secondary_model, layer);
+        set(&mut slot.model, only.model, layer);
+        // `effort` keeps its SAC-M7 home: the session-settings emitter
+        // applies `agents.<agent>.effort` over `effort` itself.
+        set(&mut slot.effort, section.effort.take(), layer);
+
+        let mut specific = view.specific;
+        for alias in super::agents::DEPRECATED_ALIASES.iter().filter(|alias| alias.agent == agent) {
+            let Some(value) = take_json_path(&mut specific, alias.alias) else {
+                continue;
+            };
+            self.out.deprecated.push(DeprecatedUse {
+                key: format!("{base}.{}", alias.alias),
+                replacement: format!("{base}.{}", alias.key),
+                accepted_until: alias.accepted_until,
+                layer: layer.clone(),
+            });
+            // The alias stands for a per-agent-only model key; the
+            // validator refuses a layer that sets both spellings.
+            if let (Some(model), "secondary-model") = (value.as_str(), alias.key) {
+                let slot = self.out.agents.entry(agent.to_string()).or_default();
+                set(&mut slot.secondary_model, Some(model.to_string()), layer);
+            }
+        }
+
+        if section != AgentConfigSection::default() {
+            let (session, consent) = (self.session, self.consent);
+            self.forms
+                .entry(agent)
+                .or_insert_with(|| Resolver::new(session, consent, base.clone()))
+                .apply(layer, section);
+        }
+        for (key, value) in specific {
+            self.apply_specific(agent, &key, value, layer, user_layer);
+        }
+        self.apply_native(agent, "native", &view.native, layer);
+        for (id, table) in &view.native_files {
+            if let Some(table) = table.as_object() {
+                self.apply_native(agent, &format!("native-files.{id}"), table, layer);
+            }
+        }
+    }
+
+    /// One of the agent's own keys (`Agent-Specific.md` § The agent table:
+    /// merge, **U** and **SC**).
+    fn apply_specific(
+        &mut self,
+        agent: &'static str,
+        key: &str,
+        value: serde_json::Value,
+        layer: &LayerRef,
+        user_layer: bool,
+    ) {
+        use super::agents::SpecificClass;
+        // The schema admits only the agent's own keys; one the table does not
+        // list would be a schema key the data forgot, which the SAC-M12 test
+        // of the two catches.
+        let Some(spec) = super::agents::specific_key(agent, key) else {
+            return;
+        };
+        let dotted = format!("{AGENT_CONFIG_SECTION}.agents.{agent}.{key}");
+        if spec.class == SpecificClass::UserOnly && !user_layer {
+            self.out.ignored.push(IgnoredValue {
+                key: dotted,
+                layer: layer.clone(),
+                reason: "ignored: not a user layer".to_string(),
+            });
+            return;
+        }
+        if spec.keyed {
+            let entries = value.as_object().cloned().unwrap_or_default();
+            for (name, entry) in entries {
+                let item = format!("{dotted}.{name}");
+                let slot_key = format!("{key}.{name}");
+                let toggle_off = entry.as_object().is_some_and(|table| {
+                    table.len() == 1
+                        && table.get("enabled") == Some(&serde_json::Value::Bool(false))
+                });
+                if toggle_off {
+                    let slot = self.out.agents.entry(agent.to_string()).or_default();
+                    let defined_by = slot.specific.remove(&slot_key).map(|removed| removed.layer);
+                    self.out.removed.push(RemovedItem {
+                        key: item,
+                        removed_by: layer.clone(),
+                        defined_by,
+                    });
+                    continue;
+                }
+                if spec.class == SpecificClass::SecurityCritical
+                    && !self.gate(
+                        SecurityCriticalKey::AgentConfigAgentSpecific,
+                        item,
+                        canonical(&entry),
+                        layer,
+                    )
+                {
+                    continue;
+                }
+                let slot = self.out.agents.entry(agent.to_string()).or_default();
+                slot.specific.insert(
+                    slot_key,
+                    Sourced {
+                        value: entry,
+                        layer: layer.clone(),
+                    },
+                );
+            }
+            return;
+        }
+        let applies = match spec.class {
+            SpecificClass::Plain | SpecificClass::UserOnly => true,
+            SpecificClass::SecurityCritical => self.gate(
+                SecurityCriticalKey::AgentConfigAgentSpecific,
+                dotted,
+                canonical(&value),
+                layer,
+            ),
+            SpecificClass::Monotonic(order) => {
+                let rank = |value: &serde_json::Value| {
+                    value.as_str().and_then(|text| order.iter().position(|o| *o == text))
+                };
+                let inherited = self
+                    .out
+                    .agents
+                    .get(agent)
+                    .and_then(|slot| slot.specific.get(key))
+                    .and_then(|current| rank(&current.value))
+                    .unwrap_or(0);
+                let narrows = rank(&value).is_some_and(|rank| rank <= inherited);
+                self.monotonic(
+                    SecurityCriticalKey::AgentConfigAgentSpecific,
+                    dotted,
+                    canonical(&value),
+                    narrows,
+                    layer,
+                )
+            }
+        };
+        if applies {
+            let slot = self.out.agents.entry(agent.to_string()).or_default();
+            slot.specific.insert(
+                key.to_string(),
+                Sourced {
+                    value,
+                    layer: layer.clone(),
+                },
+            );
+        }
+    }
+
+    /// The native pass-through of one target (`native` or
+    /// `native-files.<id>`): per leaf, a launcher-owned leaf ignored, every
+    /// other leaf security-critical, a higher layer's leaf replacing a lower
+    /// layer's (and any leaf above or under it).
+    fn apply_native(
+        &mut self,
+        agent: &'static str,
+        target: &str,
+        table: &serde_json::Map<String, serde_json::Value>,
+        layer: &LayerRef,
+    ) {
+        let mut leaves = Vec::new();
+        native_leaves(table, &mut Vec::new(), &mut leaves);
+        for (path, value) in leaves {
+            let dotted = super::launcher_owned::dotted_native_path(&path);
+            let item = format!("{AGENT_CONFIG_SECTION}.agents.{agent}.{target}.{dotted}");
+            if target == "native" {
+                if let Some(owned) = super::launcher_owned::launcher_owned_path(agent, &path) {
+                    self.out.ignored.push(IgnoredValue {
+                        key: item,
+                        layer: layer.clone(),
+                        reason: format!(
+                            "ignored (launcher-owned): the {agent} launcher writes `{}` for the \
+                             session",
+                            owned.join(".")
+                        ),
+                    });
+                    continue;
+                }
+            }
+            if !self.gate(
+                SecurityCriticalKey::AgentConfigNative,
+                item,
+                canonical(&value),
+                layer,
+            ) {
+                continue;
+            }
+            let slot = self.out.agents.entry(agent.to_string()).or_default();
+            let leaves = slot.native.entry(target.to_string()).or_default();
+            leaves.retain(|leaf| !paths_overlap(&leaf.path, &path));
+            leaves.push(NativeLeaf {
+                path,
+                value,
+                layer: layer.clone(),
+            });
+        }
+    }
+}
+
+/// The leaves of a native table: every value that is not a table, at its
+/// path. An empty table sets nothing.
+fn native_leaves(
+    table: &serde_json::Map<String, serde_json::Value>,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, serde_json::Value)>,
+) {
+    for (key, value) in table {
+        prefix.push(key.clone());
+        match value {
+            serde_json::Value::Object(inner) => native_leaves(inner, prefix, out),
+            leaf => out.push((prefix.clone(), leaf.clone())),
+        }
+        prefix.pop();
+    }
+}
+
+/// Whether one path is equal to, under or above the other.
+fn paths_overlap(a: &[String], b: &[String]) -> bool {
+    let common = a.len().min(b.len());
+    a[..common] == b[..common]
+}
+
+/// Remove and return the value at a dotted path of a JSON object
+/// (`side-models.fast`), leaving an emptied parent table out.
+fn take_json_path(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    path: &str,
+) -> Option<serde_json::Value> {
+    match path.split_once('.') {
+        None => object.remove(path),
+        Some((head, rest)) => {
+            let inner = object.get_mut(head)?.as_object_mut()?;
+            let value = take_json_path(inner, rest);
+            if inner.is_empty() {
+                object.remove(head);
+            }
+            value
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Specificity (SAC-M12): one agent's view of the section
+// ---------------------------------------------------------------------------
+
+/// Calls `$m!(<shared key>, <field path>)` for every key whose layers resolve
+/// to one value (the highest layer's, or the monotonic rule's), the keys a
+/// per-agent form replaces for its agent.
+macro_rules! for_each_scalar {
+    ($m:ident) => {
+        $m!("telemetry", telemetry);
+        $m!("auto-memory", auto_memory);
+        $m!("commit-attribution", commit_attribution);
+        $m!("checkpointing", checkpointing);
+        $m!("compaction.auto", compaction_auto);
+        $m!("compaction.threshold", compaction_threshold);
+        $m!("context-window", context_window);
+        $m!("max-turns", max_turns);
+        $m!("headless-timeout", headless_timeout);
+        $m!("session-retention-days", session_retention_days);
+        $m!("prompt-history", prompt_history);
+        $m!("session-titles", session_titles);
+        $m!("ask-user", ask_user);
+        $m!("output-style", output_style);
+        $m!("disabled-tools", disabled_tools);
+        $m!("subagent-delegation", subagent_delegation);
+        $m!("web-search", web_search);
+        $m!("web-fetch", web_fetch);
+        $m!("shell", shell);
+        $m!("shell-timeout-secs", shell_timeout_secs);
+        $m!("dangerous-command-guard", dangerous_command_guard);
+        $m!("context.respect-gitignore", context.respect_gitignore);
+        $m!("context.read-other-agents", context.read_other_agents);
+        $m!("ui.theme", ui.theme);
+        $m!("ui.notifications", ui.notifications);
+        $m!("ui.status-line", ui.status_line);
+        $m!("ui.vim-mode", ui.vim_mode);
+        $m!("ui.editor", ui.editor);
+        $m!("ui.screen", ui.screen);
+        $m!("ui.show-thinking", ui.show_thinking);
+        $m!("ui.transcript-detail", ui.transcript_detail);
+        $m!("ui.show-costs", ui.show_costs);
+        $m!("ui.tips", ui.tips);
+        $m!("permissions.approval-mode", permissions.approval_mode);
+        $m!("tool-environment.inherit", tool_environment.inherit);
+        $m!("tool-environment.exclude", tool_environment.exclude);
+        $m!("agent-sandbox.enabled", agent_sandbox.enabled);
+        $m!("agent-sandbox.filesystem", agent_sandbox.filesystem);
+        $m!("agent-sandbox.network", agent_sandbox.network);
+        $m!(
+            "agent-sandbox.auto-allow-shell",
+            agent_sandbox.auto_allow_shell
+        );
+        $m!("lsp.enabled", lsp.enabled);
+    };
+}
+
+/// Calls `$m!(<shared key>, <field path>)` for every list whose layers merge
+/// as a union: a per-agent form adds its entries for its agent and drops
+/// none of the shared ones, so a narrowing (`deny`, `denied-paths`) set for
+/// every agent cannot be lifted for one by a more specific form.
+macro_rules! for_each_union {
+    ($m:ident) => {
+        $m!("permissions.allow", permissions.allow);
+        $m!("permissions.ask", permissions.ask);
+        $m!("permissions.deny", permissions.deny);
+        $m!("context.ignore", context.ignore);
+        $m!("additional-directories", additional_directories);
+        $m!("agent-sandbox.writable-paths", agent_sandbox.writable_paths);
+        $m!("agent-sandbox.denied-paths", agent_sandbox.denied_paths);
+        $m!(
+            "agent-sandbox.allowed-domains",
+            agent_sandbox.allowed_domains
+        );
+        $m!("agent-sandbox.denied-domains", agent_sandbox.denied_domains);
+    };
+}
+
+/// The JSON text of a value, for the report and `--explain`.
+fn value_text<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+impl AgentConfigResolution {
+    /// The section as `agent` (its canonical configuration name,
+    /// `Agent-Specific.md` § Agent names) receives it: every
+    /// key its per-agent forms set replaces the shared value for it
+    /// (`README.md` § Per-agent forms and precedence, step 2: "a more
+    /// specific value set in any layer beats a less specific one set in a
+    /// higher layer"), each recorded in [`Self::forms_applied`]. A list
+    /// merged as a union gains the per-agent entries; `strict` turned off by
+    /// a repository or workspace layer's per-agent form while the shared
+    /// form has it on stays on, as within one form. The other agents' tables
+    /// are kept (their values are reported `ignored` for this launch).
+    pub fn for_agent(&self, agent: &str) -> AgentConfigResolution {
+        let mut out = self.clone();
+        let Some(forms) = self.agents.get(agent).and_then(|settings| settings.forms.as_deref())
+        else {
+            return out;
+        };
+        let per_agent = |key: &str| format!("{AGENT_CONFIG_SECTION}.agents.{agent}.{key}");
+        macro_rules! scalar {
+            ($key:literal, $($field:ident).+) => {
+                if let Some(form) = &forms.$($field).+ {
+                    let shadowed = out.$($field).+.as_ref().map(|shared| {
+                        (value_text(&shared.value), shared.layer.clone())
+                    });
+                    out.forms_applied.push(FormNote {
+                        key: format!("{AGENT_CONFIG_SECTION}.{}", $key),
+                        per_agent_key: per_agent($key),
+                        layer: form.layer.clone(),
+                        shadowed,
+                    });
+                    out.$($field).+ = Some(form.clone());
+                }
+            };
+        }
+        for_each_scalar!(scalar);
+        macro_rules! union {
+            ($key:literal, $($field:ident).+) => {
+                for entry in &forms.$($field).+ {
+                    if !out.$($field).+.iter().any(|shared| shared.value == entry.value) {
+                        out.forms_applied.push(FormNote {
+                            key: format!("{AGENT_CONFIG_SECTION}.{}", $key),
+                            per_agent_key: per_agent($key),
+                            layer: entry.layer.clone(),
+                            shadowed: None,
+                        });
+                        out.$($field).+.push(entry.clone());
+                    }
+                }
+            };
+        }
+        for_each_union!(union);
+        for (name, value) in &forms.env {
+            let shadowed = out
+                .env
+                .get(name)
+                .map(|shared| ("(value not shown)".to_string(), shared.layer.clone()));
+            out.forms_applied.push(FormNote {
+                key: format!("{AGENT_CONFIG_SECTION}.env.{name}"),
+                per_agent_key: per_agent(&format!("env.{name}")),
+                layer: value.layer.clone(),
+                shadowed,
+            });
+            out.env.insert(name.clone(), value.clone());
+        }
+        // `strict` only narrows across forms too.
+        for (key, form, shared) in [
+            (
+                "permissions.strict",
+                &forms.permissions.strict,
+                &mut out.permissions.strict,
+            ),
+            (
+                "agent-sandbox.strict",
+                &forms.agent_sandbox.strict,
+                &mut out.agent_sandbox.strict,
+            ),
+        ] {
+            let Some(form) = form else { continue };
+            let shared_on = shared.as_ref().is_some_and(|shared| shared.value);
+            if !form.value && shared_on && form.layer.is_untrusted() {
+                out.ignored.push(IgnoredValue {
+                    key: per_agent(key),
+                    layer: form.layer.clone(),
+                    reason: "a repository or workspace layer may turn `strict` on, not off"
+                        .to_string(),
+                });
+                continue;
+            }
+            let shadowed = shared.as_ref().map(|s| (value_text(&s.value), s.layer.clone()));
+            out.forms_applied.push(FormNote {
+                key: format!("{AGENT_CONFIG_SECTION}.{key}"),
+                per_agent_key: per_agent(key),
+                layer: form.layer.clone(),
+                shadowed,
+            });
+            *shared = Some(form.clone());
+        }
+        out
+    }
+
+    /// The `--explain` lines of the per-agent forms of the shared key `rest`
+    /// (relative to `agent-config.`): for each agent whose per-agent form
+    /// sets it, the value and its layer, and the shared value it shadows
+    /// there.
+    fn explain_per_agent_forms(&self, rest: &str, out: &mut String) {
+        use fmt::Write as _;
+        for (agent, settings) in &self.agents {
+            let Some(forms) = settings.forms.as_deref() else {
+                continue;
+            };
+            let projected = self.for_agent(agent);
+            for note in projected.forms_applied.iter().filter(|note| {
+                covers(&format!("{AGENT_CONFIG_SECTION}.{rest}"), &note.key) || (rest.is_empty())
+            }) {
+                let shared = note.key.trim_start_matches("agent-config.");
+                match &note.shadowed {
+                    Some((value, layer)) => {
+                        let _ = writeln!(
+                            out,
+                            "{}: shared value {value} from the {layer} is shadowed for {agent} by \
+                             {} = {} from the {}",
+                            note.key,
+                            note.per_agent_key,
+                            forms.scalar_text(shared).unwrap_or_else(|| "(list entry)".into()),
+                            note.layer
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "{}: for {agent}, {} = {} from the {}",
+                            note.key,
+                            note.per_agent_key,
+                            forms.scalar_text(shared).unwrap_or_else(|| "(added entries)".into()),
+                            note.layer
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The JSON text of the scalar key `key` (relative to `agent-config.`),
+    /// if it is one and is set.
+    fn scalar_text(&self, key: &str) -> Option<String> {
+        let mut found = None;
+        macro_rules! text {
+            ($key:literal, $($field:ident).+) => {
+                if key == $key {
+                    found = self.$($field).+.as_ref().map(|value| value_text(&value.value));
+                }
+            };
+        }
+        for_each_scalar!(text);
+        if key == "permissions.strict" {
+            found = self.permissions.strict.as_ref().map(|v| v.value.to_string());
+        }
+        if key == "agent-sandbox.strict" {
+            found = self.agent_sandbox.strict.as_ref().map(|v| v.value.to_string());
+        }
+        found
+    }
+
+    /// The layer of the scalar key `key`, if it is one and is set.
+    fn scalar_layer(&self, key: &str) -> Option<LayerRef> {
+        let mut found = None;
+        macro_rules! layer {
+            ($key:literal, $($field:ident).+) => {
+                if key == $key {
+                    found = self.$($field).+.as_ref().map(|value| value.layer.clone());
+                }
+            };
+        }
+        for_each_scalar!(layer);
+        found
+    }
+
+    /// The `--explain` text of `agent-config.agents[.<agent>[.<key>]]`.
+    fn explain_agents(&self, rest: Option<&str>, out: &mut String) {
+        use fmt::Write as _;
+        let (agent_filter, key_filter) = match rest {
+            None => (None, None),
+            Some(rest) => match rest.split_once('.') {
+                Some((agent, key)) => (Some(agent), Some(key)),
+                None => (Some(rest), None),
+            },
+        };
+        let agent_filter =
+            agent_filter.map(|agent| super::agents::canonical_agent(agent).unwrap_or(agent));
+        let wants = |key: &str| {
+            key_filter.is_none_or(|filter| {
+                key == filter
+                    || key.starts_with(&format!("{filter}."))
+                    || filter.starts_with(&format!("{key}."))
+            })
+        };
+        for (agent, settings) in &self.agents {
+            if agent_filter.is_some_and(|filter| filter != agent) {
+                continue;
+            }
+            let base = format!("{AGENT_CONFIG_SECTION}.agents.{agent}");
+            for (key, value) in [
+                (
+                    "model",
+                    settings.model.as_ref().map(|v| (value_text(&v.value), &v.layer)),
+                ),
+                (
+                    "fallback-models",
+                    settings.fallback_models.as_ref().map(|v| (value_text(&v.value), &v.layer)),
+                ),
+                (
+                    "secondary-model",
+                    settings.secondary_model.as_ref().map(|v| (value_text(&v.value), &v.layer)),
+                ),
+                (
+                    "effort",
+                    settings.effort.as_ref().map(|v| (value_text(&v.value), &v.layer)),
+                ),
+            ] {
+                if let Some((value, layer)) = value.filter(|_| wants(key)) {
+                    let _ = writeln!(out, "{base}.{key} = {value}: from the {layer}");
+                }
+            }
+            for (key, value) in &settings.specific {
+                if wants(key) {
+                    let _ = writeln!(
+                        out,
+                        "{base}.{key} = {}: from the {}",
+                        value_text(&value.value),
+                        value.layer
+                    );
+                }
+            }
+            for (target, leaves) in &settings.native {
+                for leaf in leaves {
+                    let key = format!("{target}.{}", leaf.dotted());
+                    if wants(&key) {
+                        let _ = writeln!(
+                            out,
+                            "{base}.{key} = {}: from the {} (native leaf)",
+                            value_text(&leaf.value),
+                            leaf.layer
+                        );
+                    }
+                }
+            }
+            if let Some(forms) = settings.forms.as_deref() {
+                let mut keys = Vec::new();
+                macro_rules! collect {
+                    ($key:literal, $($field:ident).+) => {
+                        if forms.$($field).+.is_some() {
+                            keys.push($key);
+                        }
+                    };
+                }
+                for_each_scalar!(collect);
+                for key in keys.into_iter().filter(|key| wants(key)) {
+                    let layer = forms.scalar_layer(key).map(|l| l.to_string()).unwrap_or_default();
+                    let shadowed = match self.scalar_text(key) {
+                        Some(shared) => format!(
+                            "; shadows the shared value {shared} from the {}",
+                            self.scalar_layer(key).map(|l| l.to_string()).unwrap_or_default()
+                        ),
+                        None => String::new(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{base}.{key} = {}: from the {layer} (per-agent form){shadowed}",
+                        forms.scalar_text(key).unwrap_or_default()
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -951,6 +2067,8 @@ enum Kind {
     Skills,
     McpServers,
     Subagents,
+    OutputStyles,
+    LspServers,
 }
 
 impl Kind {
@@ -961,6 +2079,8 @@ impl Kind {
             Self::Skills => "skills",
             Self::McpServers => "mcp-servers",
             Self::Subagents => "subagents",
+            Self::OutputStyles => "output-styles",
+            Self::LspServers => "lsp.servers",
         }
     }
 }
@@ -985,6 +2105,8 @@ slot_table!(RuleEntry, rules);
 slot_table!(SkillEntry, skills);
 slot_table!(McpServerEntry, mcp_servers);
 slot_table!(SubagentEntry, subagents);
+slot_table!(OutputStyleEntry, output_styles);
+slot_table!(LspServerEntry, lsp_servers);
 
 /// Read one layer's definition or toggle of a named item. A definition whose
 /// security-critical value is not in effect is skipped, so the lower layer's
@@ -1145,6 +2267,86 @@ fn mcp_critical(name: &str, entry: &McpServerEntry) -> Option<Critical> {
     ))
 }
 
+/// A language server is a command the agent runs: every definition is
+/// security-critical, with the whole definition as the consent text
+/// (`LSP.md` § Keys), so a changed argument or variable is a new question.
+fn lsp_critical(name: &str, entry: &LspServerEntry) -> Option<Critical> {
+    Some((
+        SecurityCriticalKey::AgentConfigLspServers,
+        format!("{AGENT_CONFIG_SECTION}.lsp.servers.{name}"),
+        canonical(&entry.without_enabled()),
+    ))
+}
+
+/// Set `slot` to `value` from `layer` when the layer sets it.
+fn set<T>(slot: &mut Option<Sourced<T>>, value: Option<T>, layer: &LayerRef) {
+    if let Some(value) = value {
+        *slot = Some(Sourced {
+            value,
+            layer: layer.clone(),
+        });
+    }
+}
+
+/// The promoted keys of one layer's section (SAC-M11), taken out of it so
+/// [`Resolver::apply_promoted`] reads them in one place.
+struct Promoted {
+    checkpointing: Option<bool>,
+    compaction: super::schema::CompactionEntry,
+    context_window: Option<u64>,
+    max_turns: Option<u32>,
+    headless_timeout: Option<String>,
+    session_retention_days: Option<u32>,
+    prompt_history: Option<bool>,
+    session_titles: Option<bool>,
+    ask_user: Option<bool>,
+    output_style: Option<String>,
+    output_styles: BTreeMap<String, OutputStyleEntry>,
+    disabled_tools: Option<Vec<String>>,
+    subagent_delegation: Option<bool>,
+    web_search: Option<bool>,
+    web_fetch: Option<bool>,
+    shell: Option<String>,
+    shell_timeout_secs: Option<u32>,
+    tool_environment: super::schema::ToolEnvironmentEntry,
+    additional_directories: Option<Vec<String>>,
+    dangerous_command_guard: Option<bool>,
+    agent_sandbox: AgentSandboxEntry,
+    lsp_enabled: Option<bool>,
+    lsp_servers: BTreeMap<String, LspServerEntry>,
+}
+
+impl Promoted {
+    fn take(section: &mut AgentConfigSection) -> Self {
+        let lsp = std::mem::take(&mut section.lsp);
+        Self {
+            checkpointing: section.checkpointing.take(),
+            compaction: std::mem::take(&mut section.compaction),
+            context_window: section.context_window.take(),
+            max_turns: section.max_turns.take(),
+            headless_timeout: section.headless_timeout.take(),
+            session_retention_days: section.session_retention_days.take(),
+            prompt_history: section.prompt_history.take(),
+            session_titles: section.session_titles.take(),
+            ask_user: section.ask_user.take(),
+            output_style: section.output_style.take(),
+            output_styles: std::mem::take(&mut section.output_styles),
+            disabled_tools: section.disabled_tools.take(),
+            subagent_delegation: section.subagent_delegation.take(),
+            web_search: section.web_search.take(),
+            web_fetch: section.web_fetch.take(),
+            shell: section.shell.take(),
+            shell_timeout_secs: section.shell_timeout_secs.take(),
+            tool_environment: std::mem::take(&mut section.tool_environment),
+            additional_directories: section.additional_directories.take(),
+            dangerous_command_guard: section.dangerous_command_guard.take(),
+            agent_sandbox: std::mem::take(&mut section.agent_sandbox),
+            lsp_enabled: lsp.enabled,
+            lsp_servers: lsp.servers,
+        }
+    }
+}
+
 /// Append `value` unless an earlier layer already contributed it.
 fn push_unique(list: &mut Vec<Sourced<String>>, value: String, layer: &LayerRef) {
     if !list.iter().any(|existing| existing.value == value) {
@@ -1300,12 +2502,38 @@ impl AgentConfigResolution {
                             .as_ref()
                             .map(|v| (format!("{:?}", v.value), &v.layer)),
                     ),
-                    _ => None,
+                    // Every other key that resolves to one value (SAC-M12).
+                    _ => self
+                        .scalar_text(rest)
+                        .zip(self.scalar_layer(rest))
+                        .map(|(value, layer)| format!("{key} = {value}: from the {layer}\n")),
                 };
                 if let Some(text) = text {
                     out.push_str(&text);
                 }
             }
+        }
+        // The per-agent forms that shadow or extend this key for one agent
+        // (`README.md` § Per-agent forms and precedence), and the agents'
+        // own tables.
+        if table == "agents" {
+            self.explain_agents(name, &mut out);
+        } else if !rest.is_empty() {
+            self.explain_per_agent_forms(rest, &mut out);
+        }
+        for deprecated in self.deprecated.iter().filter(|d| {
+            rest.is_empty()
+                || covers(key, &d.key)
+                || covers(key, &d.replacement)
+                || covers(&d.key, key)
+        }) {
+            let _ = writeln!(
+                out,
+                "{} (from the {}): {}",
+                deprecated.key,
+                deprecated.layer,
+                deprecated.describe()
+            );
         }
         let prefix = key.to_string();
         for removed in self.removed.iter().filter(|removed| covers(&prefix, &removed.key)) {

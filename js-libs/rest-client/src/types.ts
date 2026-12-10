@@ -253,6 +253,16 @@ export interface TaskBudget {
   unit?: BudgetUnit;
 }
 
+/**
+ * The part of a task's `sandbox` request this client sends: the profile
+ * selection. The server accepts the other `sandbox` keys too
+ * (`specs/REST-Service/API.md`).
+ */
+export interface TaskSandboxRequest {
+  /** `disabled` runs the task's agents without a sandbox. */
+  profile?: string;
+}
+
 export interface CreateTaskRequest {
   /** Tenant identifier for multi-tenant deployments */
   tenantId?: string;
@@ -272,6 +282,12 @@ export interface CreateTaskRequest {
   workspace_path?: string;
   /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
   working_copy_mode?: string;
+  /**
+   * The sandbox the task's agents run in. Omitted, they run under the
+   * launcher's default profile, `local`; `{ profile: 'disabled' }` runs them
+   * without a sandbox (`specs/REST-Service/API.md`, `sandbox`).
+   */
+  sandbox?: TaskSandboxRequest;
   /** Delivery configuration */
   delivery?: Delivery;
   /** Output configuration */
@@ -1453,7 +1469,11 @@ export type InboxItemKind =
   // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
   | 'security_approval'
   | 'areq_approval'
-  | 'interactive_command';
+  | 'interactive_command'
+  // A call's verdict to confirm (Inbox-Prioritization.md; not listed by the server yet).
+  | 'call_verdict'
+  // A rough note the user has not reviewed (Inbox-Prioritization.md § Inbox Items).
+  | 'unreviewed_note';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1463,7 +1483,13 @@ export interface InboxItem {
   /** Stable while the item waits. */
   id: string;
   kind: InboxItemKind;
-  session: {
+  /**
+   * The session the item belongs to. Absent on an item no session raised: an
+   * `unreviewed_note`, and a `call_verdict` of a call no session started; its
+   * `explanation` names it then (API.md § Inbox). `inboxSessionLabel` and
+   * `inboxItemTitle` name every item.
+   */
+  session?: {
     id: string;
     title?: string;
     host?: string;
@@ -1522,12 +1548,40 @@ export interface InboxItem {
    * the WebUI's stand-ins send it.
    */
   managerDisposition?: InboxManagerDisposition;
+  /** An `ended_turn` item's last agent message of the turn, bounded. */
+  lastMessage?: string;
   /** The gate of a `security_approval` item (proposed; not sent by the server yet). */
   security?: InboxSecurityApproval;
   /** The AREQ of an `areq_approval` item (proposed; not sent by the server yet). */
   areq?: InboxAreqApproval;
   /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
   command?: InboxInteractiveCommand;
+  /** The call of a `call_verdict` item (not listed by the server yet). */
+  call?: InboxCallVerdict;
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub. */
+  note?: InboxNote;
+}
+
+/** The rough note an `unreviewed_note` item stands for (API.md § Inbox). */
+export interface InboxNote {
+  /** The note's id (the capturing client's UUID); the item's id is `note:<id>`. */
+  id: string;
+  /** When the note was captured (ISO 8601). */
+  capturedAt: string;
+  /** Where it was captured (`phone-app`, `webui`, …). */
+  surface: string;
+  /** The start of its redacted transcript, at most 120 characters; null when transcription failed. */
+  excerpt: string | null;
+}
+
+/** The call a `call_verdict` item's verdict is of; answered through
+ * `POST /api/v1/voice/calls/{callId}/verdicts/{n}`. */
+export interface InboxCallVerdict {
+  callId: string;
+  /** The verdict's number: 1 for a call's one verdict. */
+  n: number;
+  /** The call's title. */
+  title: string;
 }
 
 /** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */
@@ -1719,6 +1773,13 @@ export interface SessionPromptResponse {
   overLimitBy?: number;
   /** Remaining characters before the submitted prompt */
   remainingChars?: number;
+  /**
+   * A direct session's origin is still delivering the prompt: its answer
+   * budget ran out first (G1 f4). Comes with `accepted: false` and
+   * `stopReason: "delivery_uncertain"`; retry with `operationId` for the
+   * settled outcome.
+   */
+  originQueued?: boolean;
 }
 
 /**
@@ -2205,10 +2266,26 @@ export interface SessionAccountSwitchedEvent {
  */
 export interface SessionPreventedHaltsEvent {
   type: 'prevented_halts';
-  /** Deduplicated prevented-halt episodes attributed to the session. */
+  /** Deduplicated prevented-halt episodes attributed to the session: the sum of `leaves`. */
   count: number;
+  /**
+   * The non-zero leaves the episodes are counted in, keys and counts only, in
+   * the leaf table's order (`specs/Prevented-Halts-Metric.md` § "Publication
+   * of the leaves"). Their names come from
+   * `GET /api/v1/analytics/prevented-halt-leaves` ({@link PreventedHaltLeafTable}).
+   * Absent from a publication written before the leaves.
+   */
+  leaves?: SessionPreventedHaltLeafCount[];
   /** Unix timestamp of the event whose fold produced this count. */
   timestamp: number;
+}
+
+/** One leaf of a {@link SessionPreventedHaltsEvent}: its key and its episodes. */
+export interface SessionPreventedHaltLeafCount {
+  /** The leaf key, `<source>.<cause>` (for example `proxy.rate_limit`). */
+  leaf: string;
+  /** Episodes counted in the leaf; never zero in a publication. */
+  count: number;
 }
 
 export type SessionEvent =
@@ -4681,6 +4758,27 @@ export interface AcceptInvitationResponse {
   message: string;
   /** Organization the invitee joined, when reported by the server. */
   orgId?: string;
+}
+
+/**
+ * An invitation as `GET /api/v1/auth/invite/:token` describes it, before it is
+ * accepted (the platform's `InvitationDetailsResponse`).
+ */
+export interface InvitationDetailsResponse {
+  /** The inviting organization's display name. */
+  orgName: string;
+  /** The inviting organization's slug. */
+  orgSlug: string;
+  /** The address the invitation was sent to. */
+  email: string;
+  /** The role the invitation grants on acceptance. */
+  role: string;
+  /** When the invitation expires, ISO-8601 UTC. */
+  expiresAt: string;
+  /** `pending` (acceptable), `accepted` (already used) or `expired`. */
+  status: 'pending' | 'accepted' | 'expired';
+  /** The inviter's display name, when the server reports it. */
+  inviterName?: string;
 }
 
 /**
@@ -8714,6 +8812,40 @@ export interface AnalyticsRollup {
   snapshotFootprint: SessionSnapshotFootprint;
 }
 
+/**
+ * `GET /api/v1/analytics/prevented-halt-leaves`: the prevented-halt leaves'
+ * names, generated by the server from the one table in code
+ * (`ah_analytics::prevented_halts::leaf`; `specs/Prevented-Halts-Metric.md`
+ * § "Leaf counters and their names"). A surface shows a leaf's name only from
+ * this table. Mirrors the Rust `PreventedHaltLeafTable`.
+ */
+export interface PreventedHaltLeafTable {
+  /** Every leaf, in the table's order: the order a surface lists them in. */
+  leaves: PreventedHaltLeafName[];
+  /** The groups of very strongly related leaves, in the spec's order. */
+  groups: PreventedHaltLeafGroup[];
+}
+
+/** One leaf of a {@link PreventedHaltLeafTable}. */
+export interface PreventedHaltLeafName {
+  /** The stable key, `<source>.<cause>`, as a publication carries it. */
+  key: string;
+  /** The one user-facing name. */
+  name: string;
+  /** The key of the leaf's group in `groups`, when its source has one. */
+  group: string;
+}
+
+/** One group of a {@link PreventedHaltLeafTable}. */
+export interface PreventedHaltLeafGroup {
+  /** The source part of the member leaves' keys. */
+  key: string;
+  /** The heading over the group's leaves when two or more are non-zero. */
+  name: string;
+  /** What Agent Harbor did, shown whenever one of the group's leaves is non-zero. */
+  note?: string;
+}
+
 // =============================================================================
 // Platform-Analytics PM2 — commercial (platform-only) analytics payload
 // =============================================================================
@@ -10608,6 +10740,21 @@ export interface OrgRoleNode {
   /** The role grants every category (`"*"`) */
   grantsAll: boolean;
   spendEnvelope?: SpendEnvelopeNode;
+  /** The role's spend this month; absent when the spend ledger was not read */
+  periodSpend?: RoleSpendNode;
+}
+
+/**
+ * A role's accumulated spend in the current calendar month (UTC), from the
+ * spend ledger's `role` scope (`RoleSpendNode`). API-equivalent USD.
+ */
+export interface RoleSpendNode {
+  /** `0` when the ledger was read and the role spent nothing */
+  spentUsd: number;
+  /** `spent / envelope * 100`; absent without a finite envelope */
+  envelopeUsedPercent?: number;
+  /** `100 - envelopeUsedPercent`, floored at zero; absent with it */
+  envelopeRemainingPercent?: number;
 }
 
 /** One person of the topology (`OrgPersonNode`). */
@@ -11334,6 +11481,8 @@ export interface ApprovalAuditEntry {
   actorKind: ApprovalActorKind;
   grant?: string;
   detail?: string;
+  /** For a `policy_changed` entry: what changed (APR-AREQ10). */
+  policyChange?: PolicyChangeRecord;
 }
 
 /** How a request was answered. */
@@ -11586,7 +11735,7 @@ export interface CapabilityPolicy {
   preset: PolicyPreset;
   effects: Record<string, PolicyEntry>;
   cap: Record<string, PolicyCapEntry>;
-  audit: Array<ApprovalAuditEntry & { policyChange?: PolicyChangeRecord }>;
+  audit: ApprovalAuditEntry[];
 }
 
 /** Body of `PUT /api/v1/capability-policy/{scope}`: a field left out keeps its value. */

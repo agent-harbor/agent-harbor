@@ -1,5 +1,5 @@
-<!-- cspell:ignore RMODE -->
-<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost -->
+<!-- cspell:ignore RMODE autofs cifs configfs devtmpfs efivarfs fusectl glusterfs mqueue nsfs pstore securityfs unbranchable -->
+<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost RUNQUOTA nsdelegate NEWCGROUP -->
 
 # Local Sandboxing on Linux
 
@@ -15,6 +15,7 @@
 - Fork‑safe launch through a freshly executed setup helper, setup‑log forwarding and fail‑closed privilege setup (§30): `✓` ([`crates/sandbox-core/src/process/setup_helper.rs`](../../crates/sandbox-core/src/process/setup_helper.rs), [`crates/sandbox-core/src/process/setup_log.rs`](../../crates/sandbox-core/src/process/setup_log.rs), [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs))
 - No external sandbox runtime: `✓` — every Linux sandbox runs on sandbox-core; no `bwrap`, `newuidmap` or other setuid helper is needed ([Bwrap-Retirement](../../milestones/2026-09-29-Bwrap-Retirement.milestones.org))
 - Path policy compiler and classifier: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs), [`crates/ah-sandbox/src/path_classifier.rs`](../../crates/ah-sandbox/src/path_classifier.rs))
+- Nested sandboxes (`--allow-nested-sandbox`, §31): `✓` ([`crates/sandbox-cgroups/src/lib.rs`](../../crates/sandbox-cgroups/src/lib.rs), [`crates/sandbox-core/src/process/nested_cgroup.rs`](../../crates/sandbox-core/src/process/nested_cgroup.rs), [`crates/sandbox-cgroups/src/nested.rs`](../../crates/sandbox-cgroups/src/nested.rs), [`crates/ah-cli/tests/sandbox_nested_linux.rs`](../../crates/ah-cli/tests/sandbox_nested_linux.rs))
 - CLI interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 
 ---
@@ -116,6 +117,8 @@
 
 - Optionally use **overlayfs** to make select paths appear writable while persisting to a per‑session upperdir.
 
+- **Host view.** The sandbox spec's `host_view` ([Sandbox-Spec.md](Sandbox-Spec.md) § The type, § Backend admission) narrows what of the host tree is visible, in every posture: `system` keeps the system runtime read view (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`), `none` keeps only the program runtime (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, the Nix store and the system profile link). Every other host entry on the way is covered (`sandbox_core::hidden_outside_readable`), except the workspace, the writable, overlay and read-only paths, the endpoint directories the launch carries in, and the sandbox's own `/proc`, `/dev` and `/tmp`. `full` hides nothing beyond §5.2.
+
 ### 5.2 Secrets & sensitive paths
 
 - Default‑deny access to known sensitive locations (e.g., `$HOME/.ssh`, `$HOME/.gnupg`, cloud credential directories, password/keyring stores). Access only via explicit approval.
@@ -152,7 +155,7 @@ Static mode is **default‑deny for writes**: every mount in the sandbox's view 
 | Default tool‑cache overlays (below)                       | no — copy‑on‑write, upper layer discarded at exit              | static‑mode default              |
 | `/proc`                                                   | n/a — the sandbox's own procfs                                 | always                           |
 
-`/sys` — including cgroupfs — is read‑only, with or without `--allow-containers`. The sandbox's delegated `sbx-*` cgroup directory is owned by the caller and holds the sandbox's own limits, so a writable cgroupfs would let the workload raise `memory.max`/`pids.max` or migrate itself out of its cgroup. A container runtime nested in a static‑mode sandbox must run without cgroup management (for example `podman --cgroups=disabled`).
+`/sys` — including cgroupfs — is read‑only, with or without `--allow-containers`. The sandbox's delegated `sbx-*` cgroup directory is owned by the caller and holds the sandbox's own limits, so a writable cgroupfs would let the workload raise `memory.max`/`pids.max` or migrate itself out of its cgroup. A container runtime nested in a static‑mode sandbox must run without cgroup management (for example `podman --cgroups=disabled`). The one exception is opt‑in: a sandbox started with `--allow-nested-sandbox yes` gets a writable `cgroup2` mount at `/sys/fs/cgroup`, rooted in its own cgroup namespace at a delegated `job/` subtree below its limits, which is how a nested `ah sandbox` enforces its own (§31).
 
 **Default tool‑cache overlays.** So that toolchains keep working without making the host's caches writable, static mode lays an ephemeral copy‑on‑write overlay over each of these directories that exists on the host (host contents readable at the usual paths; writes land in a per‑session tmpfs upper layer capped at `--tmpfs-size` and charged to the sandbox's memory cgroup; nothing reaches the host or another sandbox):
 
@@ -191,7 +194,242 @@ An overlay that would contain the workspace or a `--mount-rw` path is skipped (i
 
 Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3). It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
 
+#### 5.4.2 Host endpoints carried into a sandbox `[status:approved]`
+
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-01, restated 2026-12-04 as a generic
+> mechanism. Verified by experiment on 2026-12-01 with an identity-mapped user
+> namespace, a private `/run` and the `runquota` preset's settings
+> (runquota 0.1.3). A client inside the namespace leased through the carried
+> socket, and the daemon recorded `foreign_pid_namespace = true` with the
+> host-translated pid. The socket could not be unlinked from inside.
+
+Every posture hides the host's `/run` (§5.4.1), so a host service's socket is
+invisible in a sandbox unless the sandbox carries it in. A host opts in by
+configuring a host integration
+([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)).
+For each integration of the launch, the setup helper carries **that socket
+and nothing else**:
+
+1. **Where it appears.** It creates the integration's `directory` in the
+   sandbox's private `/run` (or the private tmpfs that holds it). The
+   directory is mode `0750`, owned by the workload's uid and primary gid as
+   the identity map shows them inside.
+2. **How the socket gets there.** It binds the configured socket's **inode**
+   onto `<directory>/<socket-name>`. The source is the configured socket,
+   never its directory, so nothing else in the host's rendezvous directory
+   becomes visible.
+3. **Sealing.** It seals the directory read-only with the other endpoint
+   directories. The workload can `connect(2)` but cannot unlink, rename or
+   bind over the socket.
+4. **The client's environment.** It sets the integration's `env`, with the
+   placeholders filled. `{uid}` and `{gid}` are the workload's own ids **as
+   numbers**. A client that checks the directory it connects through against
+   an expected owner can be given these: inside a user namespace, the host
+   service's own account and group show as the overflow ids, so a check
+   against the host's names would refuse a correctly carried socket. Naming
+   the workload's own ids does not weaken such a check: the directory was
+   made by the setup helper in a tmpfs only this sandbox sees, and it is
+   sealed.
+
+Why a carried inode and not a forwarding proxy:
+
+- The workload keeps the caller's supplementary groups. The kernel's
+  permission check at `connect(2)` is therefore exactly the host's: a socket
+  whose group admits only certain accounts admits the workload only if the
+  caller is a member.
+- The service sees the client itself as the peer. It can judge the client's
+  pid and user namespaces from `/proc` and its peer credentials, and watch the
+  real process, with no proxy process in between.
+
+The integrations are **host configuration only**. They are read from the
+system and managed layers, like the other daemon-wide keys
+([Configuration § Key scopes](../Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)).
+Neither a workspace file nor an environment variable nor a REST request can
+name one, so no caller can point a sandbox at another socket. A configured
+socket that is missing at launch is reported and not carried, and the launch
+proceeds without it unless the integration is `required`. A sandbox with no
+integration runs exactly as before.
+
+The `runquota` preset
+([Configuration § The `runquota` preset](../Configuration.md#the-runquota-preset))
+is one such integration. It fills these settings for RunQuota's client,
+whose directory check reads `RUNQUOTA_ENDPOINT_OWNER_UID` and
+`RUNQUOTA_ENDPOINT_GROUP`.
+
 ---
+
+### 5.5 Discard branches: writes the host would allow `[status:approved]`
+
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-04. Realizes
+> [Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusapproved)
+> on Linux.
+
+Every posture applies it: static mode, dynamic mode and the REST
+`local-sandbox` jobs. §5.4.1's writable list and its default‑deny stay, but
+"read‑only" in them changes meaning for user‑writable paths, as listed under
+"What changes in this document" below.
+
+**Discovery.** Before it builds the mount namespace, the launcher, running as
+the launching user, reads its own `/proc/self/mountinfo` and keeps each mount
+that is:
+
+- mounted read‑write (no `ro` in the mount or superblock options);
+- not under a path the sandbox already handles: the workspace, a designated
+  writable host directory, `/tmp`, `/dev/shm`, a hidden path (§5.2, §5.4.1)
+  or an Agent Harbor endpoint directory;
+- of a local, disk‑backed filesystem type. Excluded: `proc`, `sysfs`,
+  `cgroup2`, `devtmpfs`, `devpts`, `mqueue`, `tracefs`, `debugfs`,
+  `securityfs`, `bpf`, `pstore`, `efivarfs`, `fusectl`, `configfs`,
+  `binfmt_misc`, `autofs`, `tmpfs` and `ramfs` (a host tmpfs other than
+  those the sandbox replaces is covered by an overlay on a private tmpfs,
+  below, not branched), `overlay` (already a copy‑on‑write view, covered by
+  an overlay), `nsfs`, and the network filesystems (`nfs`, `nfs4`, `cifs`,
+  `smb3`, `9p`, `ceph`, `glusterfs`, `fuse.sshfs`, `afs`), whose writes the
+  sandbox cannot branch and which get the overlay fallback;
+- **writable by the launching user**: the user can write the mount's root,
+  or the user owns it, or a bounded probe finds a directory in it that the
+  user can write. The probe is `faccessat(…, W_OK, AT_EACCESS)` as the
+  launching user on the mount root, on the user's own directories that lie
+  in the mount (`$HOME`, the XDG base directories, `$TMPDIR`), and on each
+  directory down to a fixed depth below the mount root (default 2), stopping
+  at mount boundaries. The first writable directory found is the mount's
+  **witness**. A mount with no witness is left as the host has it: the user
+  cannot write its top levels on the host either.
+
+The probe's depth is configuration (`sandbox.discard.probe-depth`). A
+user‑writable directory deeper than the probe in a mount with no witness
+higher up is the residue: it stays read‑only, and the launch log names the
+mount so the operator can raise the depth or designate the directory.
+
+**Branching.** For each discovered mount, the launcher picks the first
+mechanism that applies:
+
+1. **ZFS**, when the ZFS snapshot provider is in use and the mount is a ZFS
+   dataset: the privileged daemon snapshots the dataset and clones it as a
+   discard branch, for this sandbox, after checking that the launching user
+   may branch it (Privileged Daemon, "Discard branches of writable
+   datasets"). All of a launch's datasets are snapshotted in one atomic
+   `zfs snapshot` so they share one point in time.
+2. **Btrfs**, when the Btrfs provider is in use and the mount is a Btrfs
+   subvolume: a writable snapshot of the subvolume, through the same daemon
+   and the same check.
+3. **Overlay** for every other discovered mount: an overlayfs whose lower
+   layer is the host mount and whose upper and work directories are in the
+   sandbox's private state (a tmpfs capped at `--tmpfs-size` for small
+   mounts, or the session state directory on disk when
+   `sandbox.discard.overlay-upper = "disk"`). This generalizes the default
+   tool‑cache overlays of §5.4.1, which become this rule's instances.
+4. **AgentHarborFS** where overlayfs cannot stack on the lower filesystem.
+5. **None**: the mount stays read‑only, and the launch reports it
+   (Strategies §3.1).
+
+The branch (or overlay) is bound over the original mount point in the
+sandbox's mount namespace, before sealing, with `nosuid` and `nodev`, so
+paths stay where the developer expects them. Mounts nested inside a branched
+mount are re‑attached on top of it, each with its own treatment. Hidden paths
+and sealed endpoint directories are applied after the branches, so a branch
+never re‑exposes them, as §5.4.1 already requires for overlays.
+
+**Bounds.** `sandbox.discard.max-branched-datasets` caps the datasets and
+subvolumes one launch branches (default 16). Branching time and teardown grow
+linearly with the count; on a file‑backed test pool each clone and its
+teardown take a large fraction of a second. Past the cap, the remaining
+discovered mounts get the overlay. The daemon applies its own per‑principal
+cap on live discard branches (Privileged Daemon). A mount that holds many
+child datasets is branched per mounted child, never with `zfs snapshot -r`
+over children that are not mounted in the sandbox's view.
+
+**Space.** A clone costs nothing until written. Its snapshot pins the blocks
+that the host later frees on the source dataset while the sandbox lives, so
+a long session on a busy dataset holds space. The status of a sandbox shows
+the space each discard branch's snapshot holds (`used` of the snapshot plus
+the clone's `written`).
+
+**Teardown.** The sandbox's teardown destroys each clone, then its snapshot,
+through the daemon, after the mount namespace is gone. Destroy failures are
+retried by the orphan reclaim, never left to accumulate silently.
+
+**What changes in this document.** These earlier statements are superseded as follows:
+
+- §5.1 "Flip the majority of the tree to read‑only": the tree is sealed
+  read‑only, and every discovered user‑writable mount is then re‑opened
+  writable on its discard branch. Paths the user cannot write stay
+  read‑only.
+- §5.1 "Optionally use overlayfs…": overlays become one realization of
+  discard branches, not an option.
+- §5.4 "Provide a read‑only view…": a copy‑on‑write view of what the user can
+  write, and a read‑only view of the rest.
+- §5.4.1 "default‑deny for writes… nothing else is writable, including
+  `$HOME`, the workspace's parent directories, `/srv`, `/nix/var`,
+  `/var/tmp`": default‑deny now means nothing else **reaches the host**.
+  Those paths, where the user can write them on the host, are writable on a
+  discard branch. `/nix/var` is not user‑writable on a multi‑user Nix
+  install, so it stays read‑only there.
+- §5.4.1's writable‑areas table gains a row: "Any other path the launching
+  user can write — no, discard branch (§5.5) — always".
+- §5.4.1 "Default tool‑cache overlays": kept as the overlay rule's
+  instances; a tool cache on a branched dataset is covered by the branch.
+- §5.4.1 "A path that cannot be overlaid … stays read‑only: failure is in the
+  safe direction": unchanged in effect, but reported (§5.5, case 5).
+- §5.4.1 "Host session IPC is hidden": unchanged, except that the private
+  tmpfs over the runtime directory is writable in static mode too.
+- §5.4.1 "Root‑run daemons are hidden", "The daemon's own endpoints are
+  hidden", "Agent Harbor endpoint directories are read‑only", the blacklist,
+  read‑only binds and sealing: unchanged; they are the security floor of
+  Strategies §3.1.
+- §5.2 Agent Harbor's protected configuration: unchanged, read‑only.
+- §29 session sandboxes: their read view (`DEFAULT_SESSION_READABLE_PATHS`)
+  shows only system paths that a user cannot write, so nothing in it is
+  branched. Their boundary is a hidden read view, not a writable illusion, and
+  that stays.
+- Dynamic mode (§5.4.1, last paragraph): it already leaves user‑writable host
+  paths writable **on the host**. Under §5.5 those writes go to discard
+  branches instead, except under the workspace and designated directories.
+  This changes what an interactive agent session keeps: its own state under
+  `$HOME` no longer persists unless that directory is designated, so Agent
+  Harbor designates the directories its agents need to keep (open question).
+
+**Open questions.**
+
+- **Decision needed (operator).** Dynamic mode today writes `$HOME` on the
+  host. Under §5.5: (a) Agent Harbor designates each agent's own state
+  directories (for example its configuration and session history under
+  `$HOME`) as writable host directories, and everything else is discarded
+  [recommended]; (b) dynamic mode keeps writing the host, and §5.5 applies to
+  static mode only.
+- **Decision needed (developer).** The probe depth default (2) and the
+  branch cap default (16): confirm, or set them from measurements on the
+  target hosts.
+
+**Tests that gate it.** Each fails on the current tree, where the write
+fails with `EROFS`, and passes after.
+
+- `t_static_sandbox_write_to_user_writable_home_lands_in_discard_branch`
+  (`crates/ah-cli/tests/`): a static sandbox writes a new file in `$HOME`
+  outside every designated directory. The write succeeds and the file is
+  readable inside. After exit the host has no such file. Negative controls:
+  a write to the workspace persists; a write to `/etc`, which the user
+  cannot write on the host, fails as on the host; `~/.ssh` stays hidden;
+  Agent Harbor's protected configuration stays read‑only.
+- `t_zfs_writable_dataset_is_branched_at_startup_and_destroyed_at_exit`, on
+  the ZFS test dataset only: the test creates a child dataset owned by the
+  user and mounts it, launches the sandbox, and writes in it. Inside, the
+  write succeeds. On the host, the dataset is unchanged and one clone and
+  one snapshot of it exist while the sandbox lives. After exit, neither
+  exists. Negative control: a sibling child dataset owned by an unused uid
+  with mode `0700` is not branched, and a write to it fails as on the host.
+- `t_branch_cap_falls_back_to_overlay`: with
+  `sandbox.discard.max-branched-datasets = 1` and two writable child
+  datasets, one is branched and the other overlaid; both accept writes and
+  neither reaches the host.
+- `t_rest_job_discard_branches_destroyed_on_delete`: a `local-sandbox` job
+  writes under `/var/tmp`, and after `DELETE` no branch or overlay state of
+  the job remains.
+- `t_unbranchable_user_writable_path_is_reported`: a user‑writable mount on a
+  filesystem no mechanism can cover stays read‑only, and the launch log and
+  the sandbox status name it.
 
 ## 6) Process & debugging requirements
 
@@ -203,6 +441,13 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
   - Host `yama` setting respected (e.g., `ptrace_scope=1`); `PR_SET_PTRACER` used as needed.
 
   - Option to disable debugging globally (`--no-debug`) or per session.
+    No Linux launch path denies `ptrace`, so `debug = false`
+    (`--debug no`) is refused before launch with exit code `2`
+    (`sandbox_field_not_enforced`), naming `process.debug`, rather than
+    accepted and ignored
+    ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
+    So is a `mmap-exec` policy other than `allow`, or an allowlist, which no
+    Linux launcher reads (`process.mmap_exec`).
 
 - Prevent tracing/inspection of the supervisor/helper (they run outside and are non‑dumpable).
 
@@ -216,10 +461,22 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
 
-- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are the daemon's token-only session listener, the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
+- **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are those of the session's necessary services (next item: its capture routes' upstreams and the daemon's token-only session listener), the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
+- **Necessary services.** A session's upstream LLM and the Agent Harbor REST server are necessary services of the session: every sandboxed session can reach them, and the sandbox arranges it itself, with no per-launch opt-in. Each is reachable as exactly that service, never by opening the host's loopback in general:
+  - _The upstream LLM._ The agent's own LLM endpoint, as above, and, when the launch is captured, every upstream and custom backend of the capture wrapper's routes (`HOST=URL[,backend=URL]`): the wrapper runs inside the sandbox and connects to them itself. A route target on the host's loopback (a local LLM proxy, a test's scenario server) would be the sandbox's own empty loopback there, so `ah agent start` rewrites it to the slirp host address and names its port as a host-loopback exception (`sandbox_capture_route_access`). A target elsewhere is ordinary egress under the sandbox's network policy and is left as it is. A loopback `https` target is dialled at the slirp host address, so its certificate must hold for that address.
+  - _The REST server._ The session reaches the server only through the daemon's token-only session listener, which serves the same application and admits nothing but a session capability token or an SDK token: every call from inside is authenticated as the session, and an unauthenticated call is refused (`401`). The listener's port is named as a host-loopback exception (`sandbox_daemon_session_access`); the main REST port never is, because its other routes serve a caller without authentication. The session is given the listener's address as `AH_DAEMON_SESSION_URL` and as its `AH_SDK_BASE_URL` (`sandbox_sdk_base_url`); a launch's `AH_SDK_BASE_URL` on the host's loopback names this host's server and is replaced, and one naming another server is left as it is. The session's capability token (`AH_SESSION_TOKEN`) crosses the environment allowlist; a launch's own SDK token (`AH_SDK_TOKEN`) does not yet, so a session presents one only when it obtains it inside the sandbox.
+
+  Both reach the host through the slirp uplink, which every launch with an egress allowlist has (EG3); a launch with no uplink reaches neither. Nothing else on the host's loopback is opened for them.
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
+
+  _Telemetry is not a necessary service._ The configured OTLP collector is never reachable from the sandbox. Its port is never named as a host-loopback exception, and a remote collector is never added to the egress allowlist. Telemetry from inside the sandbox leaves only through the session listener, authenticated as the session, and the daemon exports it to the session's own collector ([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md) § "Exporter Lifecycle", "Telemetry from inside a sandbox"). For a launch whose sandbox reaches the session listener, `ah agent start` sets `AH_TELEMETRY_RELAY` to the listener's telemetry ingest, `…/api/v1/telemetry/otel/ingest` at the address the sandbox reaches it (`sandbox_telemetry_relay`). It also carries the session's `[telemetry.otel]` table (`AH_TELEMETRY_OTEL`) and trace context (`AH_TRACEPARENT`, `AH_TRACESTATE`) across the environment allowlist, which otherwise drops them (`carry_session_telemetry`). None of these holds a secret, and the telemetry vendors' credentials still do not cross. An exporting process inside, the request-capture wrapper, sends OTLP/HTTP to the relay with the session's `AH_SESSION_TOKEN`. An unauthenticated call there is refused (`401`). A launch whose sandbox reaches no session listener carries none of these variables, and nothing inside exports.
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 - **A remote LLM proxy is admitted at the address the host resolves.** In remote mode the device relay runs in the sandbox, and its one destination is the proxy. `ah` resolves the proxy's host with the host's own name service before the sandbox starts, because the sandbox's filtering resolver and slirp's DNS forwarder do not see names the host resolves otherwise (mDNS `.local`, `/etc/hosts` through `nscd`), and a name resolved without the filtering resolver never enters the allowlist. The relay dials that address (`--remote-proxy-dial`; a loopback address becomes `10.0.2.2` and the proxy's one host-loopback port), and the allowlist admits it, together with the name so the filtering resolver stays in place. The allowlist admits an address whole, so the address is narrowed to the proxy's port (`Sandbox::with_egress_port_restrictions`: an nftables `output` chain of its own that drops every other packet to it, failing the launch closed if it cannot be installed); the proxy host's other services stay out of reach. The uplink is IPv4 only, so an IPv6-only proxy fails the launch, and the address is resolved once per launch. No blanket loopback or outbound access is opened (decision Q93, [Remote-LLM-Proxy-Launch.md § The default Linux sandbox](../Remote-LLM-Proxy-Launch.md#the-default-linux-sandbox-decision-q93)).
 
 - Policy must allow per‑session enabling/disabling and optional egress filtering (domain/IP allow‑lists).
+
+- **The spec's network.** The sandbox spec's `network` ([Sandbox-Spec.md](Sandbox-Spec.md) § Backend admission) lowers onto these mechanisms: `none` is loopback only, plus the necessary services above; `host` is the unrestricted slirp4netns uplink; `allowlist` is the uplink behind the deny-by-default egress chain, its host patterns admitted through the in-netns filtering resolver (EX8b) and its CIDRs admitted whole (`Sandbox::with_egress_allowlist_networks`, in both the static and the dynamic chain); `brokered` has no direct egress: every launch of a brokered spec runs the egress broker ([Egress-Broker.md](Egress-Broker.md)), and a host becomes reachable only by a grant of that broker over the resolver control channel; its domain requests go to the session's approval queue, or to the terminal of a standalone `ah sandbox`, and a launch with neither is refused, naming `network`. An `allowlist` launch whose third-party Extensions restrict egress too keeps only the Extension hosts an allowlist pattern covers.
 
 ---
 
@@ -237,8 +494,18 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
 
+- **Disabling them is refused.** `containers = false`
+  (`--allow-containers no`) hides `/dev/fuse` under `ah sandbox` but does not
+  stop the workload from creating user namespaces, and `vms = false`
+  (`--allow-vms no`) is read by no launcher, so on both `ah sandbox` and
+  `ah agent start` each is refused before launch with exit code `2`
+  (`sandbox_field_not_enforced`), naming `nesting.containers` or
+  `nesting.vms` ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
+  `--allow-kvm yes` is admitted.
+
 - `[status:approved]` **A static‑mode sandbox delegates no cgroup subtree to
-  its container runtime.**
+  its container runtime.** (A nested `ah sandbox` is served by the opt‑in
+  delegation of §31, not by this.)
   - Its nested containers run without cgroup management (§5.4.1) and stay in
     the workload's cgroup, unless a configured admission program places them
     (§23.1).
@@ -292,6 +559,10 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
   configured, set `memory.swap.max=0` so swapping cannot bypass it. Until
   `io.max` wiring is implemented, an explicit I/O limit is rejected.
 
+- A launch inside a sandbox that allows nesting uses the delegated subtree it
+  is already in instead of the user manager, and its limits stay within the
+  outer sandbox's (§31.3, §31.4).
+
 - Expose session metrics to the supervisor for observability.
 
 ---
@@ -317,7 +588,18 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
   - Containers/VMs = **enabled**.
 
-- **Toggles:** `--no-debug`, `--allow-network`, `--allow-containers <yes|no>`, `--allow-kvm <yes|no>`, `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--ro-bind <src> <dest>`, `--tmpfs-size <SIZE>`, `--memory-max <SIZE>`, `--memory-high <SIZE>`.
+- **Toggles:** `--no-debug`, `--allow-network`, `--allow-containers <yes|no>`, `--allow-kvm <yes|no>`, `--allow-nested-sandbox <yes|no>` (default `no`, §31), `--static` (enables RO/overlay mode), `--rw <path>`, `--overlay <path>`, `--blacklist <path>`, `--ro-bind <src> <dest>`, `--tmpfs-size <SIZE>`, `--memory-max <SIZE>`, `--memory-high <SIZE>`.
+
+- **Refused toggles.** A value no Linux launch path enforces is refused
+  before launch with exit code `2` (`sandbox_field_not_enforced`), naming the
+  field and the value, never ignored: `--debug no`, `--allow-containers no`,
+  `--allow-vms no`, a `--mmap-exec-policy` other than `allow` and
+  `--mmap-exec-allow` on every launch path, and `--tmpfs-size` (other than
+  its default) on `ah agent start`, whose `/tmp` keeps a fixed size;
+  `ah sandbox` applies `--tmpfs-size`. The same values are refused from
+  `AH_SANDBOX_*` variables, configuration keys and profiles
+  ([CLI/sandbox.md](../CLI/sandbox.md),
+  [Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
 
 - Config files: user‑level, project‑level (checked into repo as needed), org‑level baseline.
 
@@ -506,9 +788,83 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
   descendants, wait for `populated 0`, remove descendant cgroups and the AH
   child, and let systemd collect the transient scope.
 
+- With nesting allowed (§31.2), the AH child is split: limits stay on
+  `sbx-<uuid>/`, which then holds no process and distributes its controllers,
+  and the workload runs in `sbx-<uuid>/job/workload/` under a cgroup
+  namespace rooted at `job/`. The supervisor is not attached to the AH child;
+  the setup helper places itself before it unshares.
+
+- Inside a sandbox that allows nesting, the root comes from the in-place
+  acquisition of §31.3 instead of a transient scope: the cgroup namespace root
+  `ah` already runs below, shared by concurrent inner launches, each with its
+  own `sbx-<uuid>/`.
+
 - Expose usage metrics via procfs/cgroupfs to the supervisor for live charts
   and kill thresholds. Explicit `io.max` policy currently fails closed until
   its production wiring is implemented.
+
+- **With a delegated cgroup subtree (§5.4.2)** `[status:approved]`. A host
+  integration that sets `delegate-cgroup = "<name>"` gives its service's
+  clients a subtree in which they size work themselves, for example a
+  resource governor that grants a tree a CPU width. A tree placed there must
+  run at the size its service grants, which the sandbox's own limits must not
+  cap. The `sbx-<uuid>/` child is therefore split:
+
+  ```
+  sbx-<uuid>/        pids.max; memory.max = host-relative memory-max; NO cpu.max
+    job/             cpu.max = cpu-max; memory.max = memory-max (when set);
+                     memory.swap.max = 0. The workload starts here.
+    <name>/          empty. The delegated subtree.
+  ```
+
+  - **The namespace.** The workload gets a cgroup namespace rooted at
+    `sbx-<uuid>/`, and its own cgroupfs mount at `/sys/fs/cgroup`. The mount
+    is sealed read-only like every other mount, except `<name>/`, which is
+    re-opened writable.
+  - **What the workload can and cannot write.** It cannot raise `job/`'s
+    bounds or `sbx-<uuid>/`'s, because those files are on a read-only mount.
+    It can create cgroups under `<name>/`, set their controllers' limits, and
+    move its own processes into them: cgroup v2's delegation rule for a move
+    checks the common ancestor's `cgroup.procs`, whose permission is the
+    owner's and not the mount's.
+  - **The client's settings.** `{cgroup}` in the integration's `env` is
+    `/sys/fs/cgroup/<name>`, so the service's client knows where to place
+    work. Agent Harbor sets nothing else for it.
+  - **The result.** Work the service's client places in `<name>/` runs at the
+    limits the client sets there. A process left in `job/` stays inside `job/`'s
+    `cpu-max` and `memory-max`, which are now bounds on work that does not
+    cooperate with the service, sized by the caller. All of it stays under
+    `sbx-<uuid>/`'s `memory.max` and `pids.max`.
+  - **Without a delegated subtree,** the layout is unchanged: one
+    `sbx-<uuid>/` that holds the workload and every limit.
+  - **Tests.** In `crates/ah-cli/tests/sandbox_integrations_linux.rs`, each
+    failing before the change. The generic tests place a busy-loop consumer
+    themselves and need no resource governor:
+    - `t_ah_sandbox_delegated_subtree_runs_at_its_own_cpu_max`: for each N in
+      1..cores, the test creates `<name>/w`, writes `cpu.max` = N CPUs, moves
+      N busy loops there, and measures about N CPUs of CPU time per second of
+      wall time, with `cpu-max` below N.
+    - `t_ah_sandbox_work_left_in_job_stays_within_cpu_max`: busy loops on every
+      core that stay in `job/` are throttled to `cpu-max`.
+    - `t_ah_sandbox_cannot_raise_its_own_bounds`: writes to `cpu.max` and
+      `memory.max` of `job/` and `sbx-<uuid>/` fail with `EROFS` inside.
+    - Negative control, `t_ah_sandbox_without_delegation_keeps_one_cgroup`:
+      with no `delegate-cgroup`, the workload's cgroup is `sbx-<uuid>/` and
+      holds every limit.
+    - Preset, against a test-owned `runquotad`:
+      `t_ah_sandbox_runquota_preset_leased_step_runs_at_granted_width`.
+  - **Verification.** Verified by experiment on 2026-12-01, on Linux 6.18
+    with a delegated user scope, with the `runquota` preset's settings
+    (`<name>` = `runquota`). The setup matched this section: a cgroup
+    namespace rooted at `sbx/`, a read-only cgroupfs except `runquota/`, the
+    workload stripped of every capability, `job/` `cpu.max` = one CPU, and
+    RunQuota's client given `RUNQUOTA_CGROUP_ROOT` and
+    `RUNQUOTA_AGENT_SESSION_SCOPE=job`. Results:
+    - writing `job/cpu.max` from inside failed with `EROFS`;
+    - four busy processes with no lease ran at 1.00 CPU;
+    - steps leased at widths 2, 4 and 6 were placed in
+      `runquota/group-<session>/cap-*` with `cpu.max` = the grant, and ran at
+      1.97, 3.98 and 5.95 CPUs.
 
 ---
 
@@ -975,6 +1331,343 @@ Tests: [`crates/sandbox-core/tests/session_sandbox_e2e.rs`](../../crates/sandbox
 
 Tests: [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs) (launches while another thread holds the tracing subscriber's lock, concurrent launches under a slow subscriber, the fresh‑exec helper, log forwarding, no setup descriptor reaching the workload, stray setup requests refused before `main`).
 
+---
+
+## 31) Nested sandboxes `[status:proposed]`
+
+> Requested by the operator on 2026-12-05. The design below is
+> agent-proposed and awaits review; it is implemented as described.
+
+An `ah sandbox` can run inside another `ah sandbox` when the **outer**
+sandbox's creator allows it. The case it serves: a CI runner that is itself a
+sandbox job, running a CI job that starts its own sandbox (a gate that runs an
+agent in a sandbox, or a test suite of Agent Harbor itself).
+
+Without the opt-in, an inner launch fails at the first step of §21. The outer
+sandbox hides the user bus (§5.4.1, "Host session IPC is hidden"), so the
+inner `ah` cannot ask the user manager for a scope. Its cgroupfs is read-only,
+so it could not create one either. Both refusals stay the default.
+
+### 31.1 The opt-in
+
+- **Who opts in.** The creator of the outer sandbox, per launch:
+  `ah sandbox --allow-nested-sandbox yes`, or
+  `"allowNestedSandbox": true` in the `sandbox` object of a sandbox job's
+  request
+  ([Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md#launch)).
+  The default is `no`. There is no configuration-file key and no environment
+  variable for it, so nesting is never switched on for every sandbox at once.
+- **Never the inner workload.** Nothing the workload sets, writes or runs can
+  create the delegation. It exists only if the outer launcher built it
+  before the workload started (§31.2). An inner `ah` only detects it (§31.3).
+- **Linux only.** On macOS and Windows `--allow-nested-sandbox yes` is
+  refused before anything starts.
+- **Incompatible launches are refused.** The opt-in needs the full sandbox
+  mount tree with a mount, user and PID namespace (every `ah sandbox`
+  launch has them). It is refused, before anything starts, together with:
+  - the deny-risky seccomp filter (§10), which denies `unshare` and so every
+    nested namespace;
+  - the minimal `/dev` of session sandboxes (§29), which has no
+    `/dev/net/tun`;
+  - a host whose cgroup v2 hierarchy is not mounted with `nsdelegate`
+    (§31.6 explains why it is required).
+
+### 31.2 What the outer sandbox delegates
+
+**A cgroup subtree with its own cgroup namespace.** The outer launcher builds
+this layout below its delegated root (§21):
+
+```text
+<delegated root>/
+  ah-supervisor/            the outer ah (never in the subtree below)
+  sbx-<uuid>/               the outer limits: pids.max, memory.max, …
+    job/                    the delegated subtree; the cgroup-namespace root
+      workload/             where the outer workload starts
+```
+
+- `sbx-<uuid>/` holds the outer sandbox's limits, set and verified exactly as
+  in §21. The workload can neither see nor write it. With nesting allowed it
+  also enables the `cpu`, `memory` and `pids` controllers the host offers in
+  its `cgroup.subtree_control`, so a nested sandbox can enforce the same
+  kinds of limits. It holds no process. The outer launcher does not attach
+  itself to it, because a cgroup that distributes controllers cannot hold
+  processes; it stays in `ah-supervisor/`.
+- `job/` is the delegated subtree. The launcher creates it and caps
+  `cgroup.max.descendants` (`512`) and `cgroup.max.depth` (`16`) on it,
+  which bounds the kernel memory the workload can spend on cgroups. It marks
+  `job/` as delegated with the extended attribute `user.delegate=1`. That is
+  the marker systemd puts on a cgroup it delegates to a user, so the inner
+  side needs no Agent Harbor-specific signal. `job/` holds no process.
+- `job/workload/` is where the workload starts.
+- **Order.** The setup helper (§30) moves itself into `job/` before it
+  unshares its namespaces. It adds `CLONE_NEWCGROUP` to the unshare, so the
+  new cgroup namespace is rooted at `job/` and owned by the sandbox's user
+  namespace. It then moves itself into `job/workload/`, before it forks the
+  namespace init, so every workload process starts there.
+- **The mount.** After the tree is sealed (§5.4.1), the sandbox init mounts a
+  fresh `cgroup2` at `/sys/fs/cgroup` (`nosuid,nodev,noexec`). Its root is the
+  namespace root, `job/`. It is the one writable mount of `/sys`. The host's
+  cgroupfs below it stays read-only and locked. A failure at any of these
+  steps aborts the launch.
+
+Inside the outer sandbox, `/proc/self/cgroup` reads `0::/workload`, and
+`/sys/fs/cgroup` shows `job/`'s files and `workload/`.
+
+**Locked mounts inside a writable area.** A launcher hides its own state
+directories (§5.2) behind read-only mounts. When its `HOME` lies inside the
+workspace it hands to a sandbox, those mounts are inside that workspace. A
+mount namespace copied into a less privileged user namespace receives every
+read-only mount locked (`MNT_LOCK_READONLY`, mount_namespaces(7)). So a
+sandbox started one level further down finds locked read-only mounts inside
+its workspace, and the single recursive `mount_setattr` that re-opens a
+writable area (§5.4.1, "Sealing") fails as a whole with `EPERM`. A writable
+area is therefore re-opened like this (`mount_api::reopen_writable`):
+
+- the recursive call first;
+- on `EPERM`, each mount listed at or below the area on its own, reached by
+  descriptor: opened with `openat2` and `RESOLVE_NO_SYMLINKS`, so no symbolic
+  link is followed in any component, and changed through that descriptor
+  only if `statx` reports the listed mount's id. A process sharing the area
+  therefore cannot redirect the change by swapping a directory for a link.
+  A listed mount not reachable that way (a link at or above its mount point,
+  a mount covered by a later one, a vanished mount point) is skipped.
+
+A mount the kernel still refuses stays read-only. That is the safe direction,
+and such a mount is never the area's content: it is an enclosing level's
+hiding of its own state, which stays hidden. The area's own mount must
+become writable, or the launch fails. A top-level sandbox never meets a
+locked mount, so for it nothing changes. Measured 2026-12-05: before this,
+a third level whose launchers kept `HOME` inside the workspace failed with
+`mount_setattr(clear RDONLY) … Operation not permitted`; the test of §31.8
+covers it.
+
+**`/dev/net/tun`.** It stays reachable when nesting is allowed, so the inner
+sandbox can run slirp4netns (§20). `ah sandbox` keeps the host's `/dev` today
+([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)).
+When that is narrowed, a sandbox that allows nesting keeps `/dev/net/tun`.
+
+**User namespaces and procfs.** Nothing more is needed:
+
+- The outer workload already creates user, mount, PID and network
+  namespaces (§5.4.1, "Sealing"). Its mounts arrive locked in them.
+- It can mount a fresh procfs in a nested PID namespace, because the outer
+  `/proc` is fully visible.
+- A nested `sysfs` mount is refused by the kernel ("mount too revealing").
+  The inner sandbox does not mount one.
+
+These were measured on Linux 7.2.8 inside a static-mode `ah sandbox` on
+2026-12-05.
+
+### 31.3 How an inner `ah` uses it
+
+`ah` acquires its delegated root (§21) in one of three ways, chosen in this
+order:
+
+1. **Relaunched.** `ah` already runs in a scope of its own, carrying the
+   private relaunch marker. This is unchanged.
+2. **In place.** `ah` uses the delegated subtree it is already in, when all of
+   these hold:
+   - `/sys/fs/cgroup` is a cgroup v2 mount;
+   - its root carries `user.delegate=1`;
+   - `/proc/self/cgroup` names a cgroup strictly below that root, which
+     exists under `/sys/fs/cgroup`. So the mount's root is the cgroup
+     namespace root;
+   - the mount is writable, and `ah` may write the root's directory,
+     `cgroup.procs` and `cgroup.subtree_control`.
+
+   The root itself is the delegated root, and nothing is created between
+   them. `ah` enables the controllers its limits need in the root's
+   `cgroup.subtree_control`, which is delegatable. It creates its own
+   `sbx-<uuid>/` there, beside `workload/`, and moves itself in before it
+   forks. At teardown it moves itself back to the cgroup it came from and
+   removes `sbx-<uuid>/` (§21). Concurrent inner sandboxes share the root,
+   each with its own `sbx-<uuid>/`. The in-place mode keeps no state, so a
+   launch that re-runs itself (a branch view) detects it again. No
+   `systemd-run` is involved.
+
+3. **Through the user manager.** `ah` asks for a fresh scope over the user
+   bus. This is unchanged.
+
+Detection fails closed:
+
+- If the marker is present but any other condition fails, the launch is
+  refused, naming the condition. A read-only mount with the marker is what a
+  sandbox that does not allow nesting shows when it runs inside one that
+  does (the outer delegation, sealed). Its refusal also carries the message
+  below, which names the flag. A read-only mount, a cgroup outside the
+  mount's root and an unwritable `cgroup.subtree_control` are examples. `ah`
+  does not fall back to the user manager.
+- If there is no marker, `container=agent-harbor-sandbox` is set and
+  `/sys/fs/cgroup` is not writable, the process runs in an Agent Harbor
+  sandbox that does not allow nesting. The launch is refused with this
+  message (one line):
+
+  ```text
+  this process runs inside an Agent Harbor sandbox that does not allow
+  nested sandboxes: its cgroup filesystem is read-only and its user bus is
+  hidden, so a nested sandbox could not enforce its resource limits; start
+  the outer sandbox with --allow-nested-sandbox yes (sandbox jobs:
+  sandbox.allowNestedSandbox)
+  ```
+
+- Otherwise the user-manager path runs as before, with its own error when no
+  manager answers.
+
+The in-place mode also serves a runner that gives a job a delegated subtree
+in its own cgroup namespace, marked `user.delegate=1`, and no user bus.
+
+An inner `ah` that itself allows nesting builds §31.2 again inside its own
+`sbx-<uuid>/`. Nesting therefore recurses, up to the kernel's limit of 32
+nested user namespaces and `job/`'s `cgroup.max.depth`.
+
+### 31.4 Resource limits
+
+cgroup v2 limits are hierarchical: a process is held to the tightest limit
+of every ancestor of its cgroup. An inner sandbox's `sbx-<uuid>/` lies below
+the outer's `sbx-<uuid>/job/`, so the outer `memory.max`, `pids.max` and
+`cpu.max` bound the inner workload whatever the inner launch asks for. A
+larger inner request is accepted, verified on the inner cgroup (§21) and
+ineffective beyond the outer bound. The inner defaults are computed from the
+host's capacity, as on the host
+([host-relative resource defaults](../Configuration.md#host-relative-resource-defaults)),
+and are capped the same way. A smaller inner limit is enforced on the inner
+workload alone. The outer launcher, in `ah-supervisor/`, is outside both.
+
+### 31.5 Network
+
+The inner sandbox's namespaces are created inside the outer's network
+namespace:
+
+- **Isolated inner (the default).** It has only its own loopback.
+- **`--allow-network yes`.** The inner slirp4netns runs in the outer sandbox
+  and attaches to the outer's network namespace. The inner egress is
+  therefore at most the outer's: none when the outer is isolated. When the
+  outer's egress is filtered, the outer's filter applies to the inner too.
+- **`10.0.2.2`.** The inner slirp4netns keeps `--disable-host-loopback`
+  (§7). Its `10.0.2.2` would forward to the outer namespace's loopback, never
+  to the host's.
+- **nftables.** The inner rules (§7, §20) are installed in the inner
+  namespace, by the inner setup, which holds `CAP_NET_ADMIN` there. They
+  cannot change the outer's rules.
+
+### 31.6 Threat model
+
+The inner workload, and the outer workload that started it, are untrusted.
+The delegation gives them a writable cgroup filesystem, which §5.4.1
+otherwise forbids, because the caller owns the sandbox's own `sbx-<uuid>/`.
+What they can and cannot reach:
+
+- **They can** create cgroups below `job/`, up to its descendant and depth
+  caps. They can move their own processes among those cgroups, set limits on
+  them, and freeze or kill them. They can enable delegatable controllers and
+  read the counters of the subtree. None of this reaches outside `job/`.
+- **They cannot raise or remove the outer limits.** Those are on
+  `sbx-<uuid>/`, above the namespace root, which is not visible in the
+  workload's `cgroup2` mount: a mount in a cgroup namespace shows only that
+  namespace's root and below. The host's cgroupfs under it is read-only and
+  locked. A fresh `cgroup2` mount the workload makes in a namespace of its own
+  is rooted at its own cgroup, which lies inside `job/`. That mount needs a
+  user namespace that owns the cgroup namespace, so without a new cgroup
+  namespace it is refused.
+- **They cannot write `job/`'s own limits.** With `nsdelegate`, only
+  `cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control` of a cgroup
+  namespace root can be written from inside the namespace. Every other file
+  answers `EPERM`, `memory.max`, `cgroup.max.descendants` and
+  `cgroup.max.depth` among them. Measured on 2026-12-05.
+- **They cannot migrate out.** With `nsdelegate`, a migration must have both
+  its source and its destination inside the writer's cgroup namespace, so no
+  process leaves `job/`. Processes outside the outer sandbox, the outer
+  launcher in `ah-supervisor/` included, are also absent from its PID
+  namespace and cannot be named.
+- **Why `nsdelegate` is required.** Without it, the namespace root is no
+  delegation boundary: an unprivileged process could write the files of
+  `job/` and migrate processes across the root. The launch refuses rather
+  than run on such a host.
+- **Why `job/`, and not `sbx-<uuid>/` itself.** With `nsdelegate` alone,
+  delegating `sbx-<uuid>/` would already make its limits unwritable. Putting
+  the namespace root one level lower keeps the outer limits out of the
+  workload's view entirely. They then stay protected by visibility, not only
+  by the write rule, and the workload's `memory.max` at its root reads
+  `max`. The test of §31.8 checks that.
+- **Not new.** User, mount, PID and network namespaces were already open to a
+  static-mode workload. The delegation adds the cgroup filesystem and its
+  kernel interface to the attack surface. Kernel defects in them are out of
+  scope, as everywhere in this document (§1).
+
+### 31.7 Non-goals
+
+- **Agent launches.** Nesting below `ah agent start`, the REST task
+  substrates or session sandboxes (§29) is not offered. They keep their
+  read-only cgroupfs. Session sandboxes cannot create namespaces at all.
+- **The user bus.** An inner `systemd-run --user` stays impossible: the bus
+  stays hidden in every posture (§5.4.1).
+- **Containers.** A nested container runtime still runs without cgroup
+  management (§9, §23.1). The delegated subtree serves a nested `ah`.
+  Pointing a container runtime at it is not specified.
+- **Hiding the inner sandbox from the outer.** The outer workload, which
+  created the inner sandbox, can see its processes, cgroups and files.
+  Nesting isolates the inner workload from the outer one, not the reverse.
+- **Snapshot providers inside.** A nested `ah` reaches no host snapshot daemon
+  ([issue](../../issues/2026-10-12-a-nested-sandbox-cannot-use-the-root-owned-snapshots-daemon-because-its-owner-maps-to-overflow-uid.org)).
+  Inner launches use `--fs-snapshots disable` or a provider they can run
+  themselves.
+- **Escaping the workspace owner worker from the scope.** On the host, a
+  workspace's owner-liveness worker is started outside the delegated scope
+  (`escape_delegated_scope_prefix`). In place there is no manager to start it
+  elsewhere, so it runs in the inner `ah`'s own cgroup.
+
+### 31.8 Tests
+
+All of them run the real `ah` binary inside a real outer `ah sandbox`
+([`crates/ah-cli/tests/sandbox_nested_linux.rs`](../../crates/ah-cli/tests/sandbox_nested_linux.rs)):
+
+- **The command runs.** An inner sandbox runs a command, and its status
+  reaches the caller.
+- **Limits stack.** An inner workload allocating more than the outer
+  `memory.max` is killed although the inner limit is larger. A second inner
+  workload, under the outer bound but over a smaller inner limit, is killed
+  too. A control under both limits completes.
+- **The view and its limits.** Inside the outer sandbox:
+  - `/proc/self/cgroup` is `0::/workload`;
+  - `memory.max` at the namespace root reads `max`;
+  - writing it fails;
+  - a mount of a fresh `cgroup2` in a nested user namespace without its own
+    cgroup namespace fails.
+- **Inner network isolation.** The inner sandbox sees only its own loopback.
+  It binds a port the outer workload is already listening on, so its network
+  namespace is not the outer's. With egress allowed, its slirp4netns starts
+  inside the outer sandbox and gives it a `tap0`.
+- **Negative: no opt-in.** An inner launch in an outer sandbox without the
+  opt-in fails with the §31.3 message.
+- **Three levels.** An inner sandbox inside a middle one inside the outer,
+  both allowing nesting. The inner command's status comes back through both
+  levels. A fill over the outer `memory.max` is killed although the middle
+  and inner limits are larger. A fill over the middle's `memory.max` is
+  killed although the inner limit is larger. A control under all three
+  completes. A middle level without the opt-in refuses the inner launch with
+  the §31.3 message, although the outer allows nesting.
+- **Launchers' homes inside the workspace.** Three levels whose middle and
+  innermost launchers keep `HOME` inside the shared workspace. The innermost
+  command writes to the workspace, and the host sees the file. The middle
+  launcher's hidden state stays hidden: nothing of it is listed, and nothing
+  written there reaches the host.
+- **Negative: the inner sandbox is confined.** From the inner workload,
+  writing `cgroup.procs` or `cgroup.subtree_control` under `/sys/fs/cgroup`
+  fails.
+
+Mutation checks run against the same tests:
+
+- delegating `sbx-<uuid>/` instead of `job/`;
+- dropping `CLONE_NEWCGROUP`;
+- starting the workload in `job/` instead of `job/workload/`;
+- accepting a delegated root without the marker;
+- an `ah` inside a sandbox ignoring its own `--allow-nested-sandbox yes`,
+  so the opt-in does not propagate below the first level;
+- re-opening a writable area with the single recursive call only, so a
+  locked mount inside it fails the launch.
+
+Each must fail at least one test.
+
 ## Rationale
 
 ### Why binding the host Docker socket is dangerous
@@ -1013,6 +1706,8 @@ Binding `\/var\/run\/docker.sock` into the sandbox hands the sandboxed process *
 - [`tests/cgroup-enforcement/src/test_orchestrator_unix.rs`](../../tests/cgroup-enforcement/src/test_orchestrator_unix.rs): Tests cgroups v2 resource ceilings (`pids.max`, `memory.max`, `cpu.max`) under memory and fork pressure.
 - [`crates/sandbox-core/tests/session_sandbox_e2e.rs`](../../crates/sandbox-core/tests/session_sandbox_e2e.rs): Session sandbox boundary (§29): read-only root, hidden host files and daemon sockets, minimal `/dev`, hosts-only resolution, unprivileged identity, seccomp denials, teardown.
 - [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs): Fork safety, setup helper and setup-log forwarding (§30).
+- [`crates/ah-cli/tests/sandbox_nested_linux.rs`](../../crates/ah-cli/tests/sandbox_nested_linux.rs): Nested sandboxes (§31): an inner `ah sandbox` in a real outer one, the delegated view, stacked memory limits, the inner network, and the refusals without the opt-in and outside the delegated subtree.
 - [`crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs`](../../crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs): Each deny-risky rule enforced in a real process, with process, thread, Node.js and Tokio creation still working (§10).
 - [`crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs`](../../crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs): Delegated-agent filesystem isolation and egress allowlist through `LinuxSandboxProvisioner`.
+- [`crates/ah-cli/tests/sandbox_necessary_services.rs`](../../crates/ah-cli/tests/sandbox_necessary_services.rs): The necessary services (§7): from inside a sandbox restricted to an egress allowlist, a capture route's host-loopback upstream is reachable, the REST server is reachable as its session listener and refuses an unauthenticated call while answering the session's token, and the main REST port and an unrelated host-loopback port are not. A second cell checks telemetry: the capture wrapper's exporter, installed inside the sandbox, gets its LLM span to the session's collector on the host's loopback through the session listener's telemetry ingest. The span keeps the session's trace context and carries the session's `ah.session_id`. The ingest refuses an unauthenticated call, and the collector's port stays unreachable.
 - [`tests/fs-snapshots-test-harness/tests/smoke.rs`](../../tests/fs-snapshots-test-harness/tests/smoke.rs): Validates `ah sandbox` snapshot workspace isolation and mounting under load.

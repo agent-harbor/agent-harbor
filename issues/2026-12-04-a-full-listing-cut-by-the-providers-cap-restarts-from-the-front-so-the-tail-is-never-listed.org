@@ -1,0 +1,54 @@
+#+TITLE: A full listing cut by the provider's cap restarts from the front, so the tail is never listed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor agents 25865c771ba (read from the code)
+  :area: electron-app/src/main/browser-automation/chat-history/backfill.ts (GROK_PAGE_CAP, CHATGPT_OFFSET_CAP, the listing's nextPageCursor); crates/ah-cli/src/chat_history_sync.rs (the listing loop, ListingEnd::Incomplete); crates/ah-local-db (chat_sync_accounts)
+  :spec: specs/Chat-History-Sync-State.md § 5.4 (A listing cut by the provider's cap), § 4.2 (chat_sync_accounts), § 5.6, § 8, § 9 test 33, § 10 question 15
+  :owner: chat-history backfill
+  :END:
+
+* Observed
+
+  The host stops a Grok listing after =GROK_PAGE_CAP= (25) pages of at
+  most 60, and a ChatGPT listing at =CHATGPT_OFFSET_CAP= (5000), and
+  returns no continuation past the cap. The CLI starts every listing
+  with no cursor and records =ListingEnd::Incomplete=. An account with
+  more unchanged conversations than the cap (a Grok account with 1 501)
+  never has its tail listed, never completes a full listing, and so never
+  infers a deletion or moves =W=.
+
+* Expected
+
+  § 5.4: a full listing that stops at the cap keeps its continuation and
+  its scan generation in =chat_sync_accounts= (committed with each page);
+  the next run lists the front by the early-stop rule with the earlier
+  of =W= and the generation's start, then resumes the generation, which
+  is complete only at a page that ends the listing. Until then nothing is
+  marked gone and =W= does not move. A continuation the provider refuses,
+  or a ChatGPT shift at the resumption, restarts the generation.
+
+* Work
+
+  1. Schema: =scan_generation_started_at= and =scan_continuation= on
+     =chat_sync_accounts= (§ 6.1 says where a schema change goes).
+  2. Host: the capped listing returns its continuation (Grok's
+     =nextPageToken=, ChatGPT's listing and offset) marked as a cap stop,
+     distinct from the end of the listing; =listConversationEnvelopes=
+     accepts a continuation to resume from.
+  3. CLI: the front pass with the generation-aware early stop, then the
+     resumption; the continuation committed with each page; completion,
+     =gone_at= inference and =W= computed over the generation's union.
+  4. The live check of § 10 question 15 (Grok token lifetime) before the
+     Grok half is relied on.
+
+* Test
+
+  None added: the CLI end-to-end tests need the scripted host of § 9,
+  which does not page a listing yet, and a cargo build. The test to write
+  with the fix is § 9 test 33: a fixture one page larger than each cap,
+  the last conversation listed on the second run, nothing gone and =W=
+  unmoved after the first; control: an account within the cap completes
+  in one run.

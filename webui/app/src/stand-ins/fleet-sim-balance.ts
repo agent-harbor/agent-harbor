@@ -294,7 +294,10 @@ function perishable(s: SimState, sup: Supplies, throughput: number): PerishableE
       kind: 'rented_compute_idling',
       executor: rent.executor,
       ownership: 'managed',
+      // Elapsed idle time; the projection adds the 2.6 hours left until the
+      // auto-stop (Balance-Model.md, Perishable surplus, decided 2026-11-27).
       idle_hours: 1.4,
+      projected_idle_hours: 4,
       auto_stop_at: new Date(s.t + 2.6 * 3_600_000).toISOString(),
     });
   }

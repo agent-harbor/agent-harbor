@@ -1,0 +1,125 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: Apache-2.0
+# cspell:words aistudio defaultmodels
+
+# Google's current Gemini models, their prices and the models filling each
+# model tier (world data, specs/ah-lib/ah-lib-overview.md § 5 "World Data").
+# Updated independently of Agent Harbor releases; Agent Harbor reads this file
+# through the ah-lib overlay chain on every use.
+#
+# Two launchers resolve their tiers from this catalog: Gemini CLI and
+# Antigravity CLI (agy). Each takes, per tier, the first model in the order
+# below that its own built-in catalog offers, so one list serves both:
+# - Gemini CLI 0.68.0 (@google/gemini-cli-core dist/src/config/models.js):
+#   BASE_GEMINI_FLASH_LITE_MODEL = 'gemini-3.1-flash-lite',
+#   BASE_GEMINI_FLASH_MODEL = 'gemini-3.5-flash' (the stable GA flash tier),
+#   DEFAULT_GEMINI_MODEL = 'gemini-2.5-pro'. It names no gemini-4 model.
+# - Antigravity CLI: the operator, 2026-12-07: "For agy, the current fast
+#   model is called hydrogen." The installed agy 1.5.18 (Nix package
+#   google-antigravity-cli-1.5.18-6386224290725888, bin/agy) carries it in its
+#   built-in model list (defaultmodels.Gemini4Hydrogen) as one id per thinking
+#   level: gemini-4-hydrogen-low, -medium, -high and -xhigh ("Gemini 4
+#   Hydrogen (Low)" ...), recorded below as aliases of gemini-4-hydrogen, the
+#   name the Gemini API pricing page lists. agy 1.5.18 run in API-key mode
+#   ran gemini-4-hydrogen-low as its fast model (measured by voice-mgr,
+#   2026-12-08). The older agy 1.5.5 does not carry Gemini 4 Hydrogen at all.
+#   agy serves every model, its Claude models included, through Google's
+#   backend, so its provider is `google`; this catalog lists Gemini models
+#   only.
+# - Prices: the Gemini API pricing page (ai.google.dev/gemini-api/docs/pricing
+#   now redirects to aistudio.google.com/docs/pricing), paid tier, standard,
+#   text input, the lowest prompt-length band, USD per million tokens, read
+#   2026-12-08. gemini-3.5-flash and gemini-2.5-pro were not found on that
+#   page and carry no price here.
+
+schema = "provider-models"
+schema-version = 1
+provider = "google"
+display-name = "Google"
+refresh-interval-days = 30
+
+[[models]]
+id = "gemini-4-hydrogen"
+aliases = [
+  "gemini-4-hydrogen-low",
+  "gemini-4-hydrogen-medium",
+  "gemini-4-hydrogen-high",
+  "gemini-4-hydrogen-xhigh",
+]
+description = "Gemini 4 Hydrogen (the Gemini app's \"Everyday help\" model)."
+as-of = 2026-12-08
+source = "https://aistudio.google.com/docs/pricing; Antigravity CLI 1.5.18 built-in model list (defaultmodels.Gemini4Hydrogen: gemini-4-hydrogen-low/-medium/-high/-xhigh); operator statement 2026-12-07 (agy's fast model)"
+
+[models.price]
+input = 1.50
+output = 7.50
+as-of = 2026-12-08
+source = "https://aistudio.google.com/docs/pricing"
+
+[[models]]
+id = "gemini-4-carbon"
+description = "Gemini 4 Carbon"
+as-of = 2026-12-08
+source = "https://aistudio.google.com/docs/pricing; Antigravity CLI 1.5.18 built-in model list (defaultmodels.Gemini4Carbon)"
+
+[models.price]
+input = 4.00
+output = 20.00
+as-of = 2026-12-08
+source = "https://aistudio.google.com/docs/pricing"
+
+[[models]]
+id = "gemini-4-argon"
+description = "Gemini 4 Argon"
+as-of = 2026-12-08
+source = "https://aistudio.google.com/docs/pricing; Antigravity CLI 1.5.18 built-in model list (defaultmodels.Gemini4Argon)"
+note = "Deprecated: the pricing page says requests route to Gemini 4 Carbon after 2026-12-15."
+
+[models.price]
+input = 4.00
+output = 20.00
+as-of = 2026-12-08
+source = "https://aistudio.google.com/docs/pricing"
+
+[[models]]
+id = "gemini-3.1-flash-lite"
+description = "Gemini 3.1 Flash-Lite"
+as-of = 2026-12-08
+source = "Gemini CLI 0.68.0 models.js (BASE_GEMINI_FLASH_LITE_MODEL)"
+
+[models.price]
+input = 0.25
+output = 1.50
+as-of = 2026-12-08
+source = "https://aistudio.google.com/docs/pricing"
+
+[[models]]
+id = "gemini-3.5-flash"
+description = "Gemini 3.5 Flash"
+as-of = 2026-12-08
+source = "Gemini CLI 0.68.0 models.js (BASE_GEMINI_FLASH_MODEL)"
+
+[[models]]
+id = "gemini-2.5-pro"
+description = "Gemini 2.5 Pro"
+as-of = 2026-12-08
+source = "Gemini CLI 0.68.0 models.js (DEFAULT_GEMINI_MODEL)"
+
+# fast: gemini-4-hydrogen for a launcher that offers it (agy, per the
+# operator; agy 1.5.18 offers it under its aliases, gemini-4-hydrogen-low
+# among them), else gemini-3.1-flash-lite (Gemini CLI, as SAC-M4's shipped
+# model-tier defaults, which this catalog replaces, had it).
+[tiers.fast]
+models = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]
+as-of = 2026-12-08
+source = "operator statement 2026-12-07 (agy: hydrogen); agy 1.5.18 ran gemini-4-hydrogen-low as its fast model (voice-mgr, 2026-12-08); Gemini CLI 0.68.0 models.js (BASE_GEMINI_FLASH_LITE_MODEL)"
+
+[tiers.balanced]
+models = ["gemini-3.5-flash"]
+as-of = 2026-12-08
+source = "Gemini CLI 0.68.0 models.js (BASE_GEMINI_FLASH_MODEL)"
+
+[tiers.strongest]
+models = ["gemini-2.5-pro"]
+as-of = 2026-12-08
+source = "Gemini CLI 0.68.0 models.js (DEFAULT_GEMINI_MODEL)"

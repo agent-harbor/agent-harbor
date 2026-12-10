@@ -283,6 +283,9 @@ pub enum SessionViewerMouseAction {
     OpenVersionPopup,
     /// Click on the runway segment: open the account popup (SVSB-AREQ7).
     OpenAccountPopup,
+    /// Click on the halts indicator: open the halts popup (SVSB-AREQ19),
+    /// whose `Open analytics` row emits the Session Analytics deep-link.
+    OpenHaltsPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
@@ -546,6 +549,12 @@ pub struct SessionViewerViewModel {
     /// is not shown as zero for longer than that first frame takes.
     pub halts_prevented: usize,
 
+    /// The leaves of [`Self::halts_prevented`], as the session's host
+    /// published them with it (`specs/Prevented-Halts-Metric.md` §
+    /// "Publication of the leaves"). Held for the halts popup; never derived
+    /// here.
+    pub halts_leaves: Vec<ah_domain_types::PreventedHaltLeafCount>,
+
     /// Aggregated snapshot disk footprint for the session (Session-Analytics
     /// M2). Drives the "N changes recorded · S MB" indicator and updates live
     /// after a reclaim.
@@ -704,6 +713,12 @@ pub struct SessionViewerViewModel {
     /// a step focuses a pane.
     pub navigation_notice: Option<String>,
 
+    /// What the status row says about a launch prompt the live recorder did
+    /// not type (`specs/Configuration.md` § "The launch prompt of an
+    /// `assembly` launch"): the person who launched the session has to type
+    /// it again. `None` otherwise.
+    pub launch_prompt_notice: Option<String>,
+
     /// Whether the status row leaves the switch affordance out: in the live
     /// recorder's native view (SVSB-AREQ4; operator, 2026-11-21), where the
     /// switch is reached through the leader (`Tab`, or `F4`) and the command
@@ -836,6 +851,7 @@ impl SessionViewerViewModel {
             search_state: None,
             current_snapshot_index: None,
             halts_prevented: 0,
+            halts_leaves: Vec::new(),
             snapshot_footprint: SessionSnapshotFootprint::default(),
             fs_snapshots: Vec::new(),
             changes_modal: None,
@@ -868,6 +884,7 @@ impl SessionViewerViewModel {
             footer_model: None,
             switch_hidden_in_row: false,
             navigation_notice: None,
+            launch_prompt_notice: None,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
                 crate::live_keys::primary_key_label(
                     &crate::Settings::default().keymap(),
@@ -1919,6 +1936,12 @@ impl SessionViewerViewModel {
         self.halts_prevented = count;
     }
 
+    /// Set the leaves of the published prevented-halts level, alongside
+    /// [`Self::set_halts_prevented`] and from the same callers.
+    pub fn set_halts_leaves(&mut self, leaves: Vec<ah_domain_types::PreventedHaltLeafCount>) {
+        self.halts_leaves = leaves;
+    }
+
     /// Context-window usage percentage for the unified footer, or `None` to hide
     /// `N% ctx` (no usage source attached). Set by the switchable session
     /// loop from the co-owned Agent Activity model's `N% ctx` (LRC-AREQ3).
@@ -2103,10 +2126,11 @@ impl SessionViewerViewModel {
             self.changes_disk_bytes(),
             self.fs_snapshot_mode,
         )
+        .with_halts_leaves(self.halts_leaves.clone())
     }
 
-    /// Activate the halts-prevented indicator: emit a deep-link into the
-    /// Analytics session view (destination screen lands in SA M5).
+    /// Emit a deep-link into the Analytics session view: the halts popup's
+    /// `Open analytics` (SVSB-AREQ19).
     pub fn activate_analytics_deeplink(&mut self) {
         self.pending_nav = Some(SessionViewerNavIntent::OpenAnalyticsForSession {
             session_id: self.session_id.clone(),

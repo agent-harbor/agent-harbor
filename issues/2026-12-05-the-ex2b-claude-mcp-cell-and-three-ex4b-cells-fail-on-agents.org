@@ -1,0 +1,69 @@
+#+TITLE: The EX2b Claude MCP cell and the three EX4b cells fail on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0d0a59c40a1 (=origin/agents=)
+  :area: tests/e2e-tests/acp-client-runs-scenario/tests/extensions_proxy_surface.rs (=e2e_extra_surfaced_in_agent_llm_requests_via_proxy=), tests/e2e-tests/acp-client-runs-scenario/tests/extensions_live_launch.rs (=e2e_extra_live_in_real_session_via_llm_proxy=)
+  :END:
+
+* Observed
+
+  On a clean worktree of =origin/agents= =0d0a59c40a1= (nixos-ci-bare-003,
+  2026-12-05; Claude Code 2.1.322, codex-cli 0.167.1, opencode 1.19.5 on
+  =PATH=) both Extensions e2e matrices fail:
+
+  #+begin_example
+  FAIL [ 492.632s] (1/2) acp-client-runs-scenario::extensions_live_launch e2e_extra_live_in_real_session_via_llm_proxy
+  FAIL [   6.581s] (2/2) acp-client-runs-scenario::extensions_proxy_surface e2e_extra_surfaced_in_agent_llm_requests_via_proxy
+  #+end_example
+
+  EX2b fails only its Claude Code cell; the Codex skill cell and the OpenCode
+  honest-absence cell pass:
+
+  #+begin_example
+  Error: EX2b matrix had failing cells: [(ClaudeCode, "ClaudeCode (mcp facet Supported { native_surface: \".mcp.json\" }): expected the fixture MCP tool 'extensions_fixture_probe' in the captured request `tools`, but it was absent. Observed tools: [\"Agent\", \"Bash\", \"Edit\", \"ListAgents\", \"Read\", \"ReportFindings\", \"ScheduleWakeup\", \"Skill\", \"ToolSearch\", \"Workflow\", \"DeferredToolPlaceholder\", \"Write\"]")]
+  #+end_example
+
+  EX4b fails all three cells:
+
+  #+begin_example
+  Error: EX4b matrix had failing cells: [(Codex, "`ah codex` timed out after 180s"), (ClaudeCode, "`ah claude` timed out after 180s"), (OpenCode, "`ah opencode` (without=false) failed with Some(1)
+  --- stdout ---
+  [stackable-hooks] resolved getpid -> 0x7ffff672f900
+  [stackable-hooks] dispatch  getpid -> 0x7ffff7f7faa0
+  ...
+  Vault passphrase:
+  --- stderr ---
+  Error: ah: opencode printed nothing for 120 s in a one-shot launch; it was waiting on its model provider's first response (`opencode run` prints each step of the turn as it completes, and none completed). Agent Harbor stopped it. Check the network and the provider's status, or the provider credential it uses.
+  ")]
+  #+end_example
+
+  The SAC-M0 implementer measured the same failing cells on the SAC-M0 branch
+  and on a clean worktree of =8cbe212c23= on 2026-12-04.
+
+* Expected
+
+  =milestones/Extras.milestones.org=, EX2b and EX4b: every cell of both
+  matrices runs and passes against the installed agents. EX2b's Claude Code
+  cell finds =extensions_fixture_probe= in the captured request's =tools=;
+  each EX4b cell's =ah <agent>= launch completes.
+
+* Evidence
+
+  In the clean worktree, inside =nix develop=, after
+  =just build-rust-test-binaries=:
+
+  =just test-rust-package-focused acp-client-runs-scenario -E 'binary_id(=acp-client-runs-scenario::extensions_proxy_surface) | binary_id(=acp-client-runs-scenario::extensions_live_launch)'=
+
+  Exit status 100. Not investigated further. Two observations, not
+  conclusions: the captured Claude request carries =ToolSearch= and
+  =DeferredToolPlaceholder=, so Claude Code may now defer MCP tools out of
+  =tools= as the EX4b notes already record for Codex; and the OpenCode EX4b
+  launch printed a =Vault passphrase:= prompt and =stackable-hooks= debug
+  lines before it stalled.
+
+* Related
+
+  =milestones/Extras.milestones.org= (EX2b, EX4b).

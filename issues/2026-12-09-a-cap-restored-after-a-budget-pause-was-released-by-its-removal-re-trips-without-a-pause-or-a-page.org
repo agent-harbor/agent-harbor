@@ -1,0 +1,76 @@
+#+TITLE: A cap restored after a budget pause was released by its removal re-trips without a pause or a page
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor spend-otel @ 8e54e3593ed (with the uncommitted M5 release tree, crates/ah-rest-server/src/budget_release.rs)
+  :area: crates/ah-tui/src/record.rs (BudgetTripDedupe), crates/ah-rest-server/src/budget_pause.rs (episode_key, the page's idempotency key), crates/ah-rest-server/src/budget_release.rs
+  :kind: logic
+  :severity: medium (latent: no production proxy gates a turn yet)
+  :source: Spend Circuit-Breakers M5, the release when no cap blocks (implementer's finding, confirmed in review)
+  :owner: Spend Circuit-Breakers (fm-mgr): M5
+  :spec: specs/Spend-Circuit-Breakers.md § "Boundary 1" item 1 (a refused turn parks the session in PausedByBudget), § "Release when no cap blocks", § "Smart Inbox Escalation & Notification Routing"
+  :END:
+
+* Observed
+
+  A session paused on a cap is released when the cap is removed from its
+  policy (§ "Release when no cap blocks": the budget-pause worker's pass, or
+  a plain resume, a prompt or a Manager decision weighing the caps on
+  arrival). If the cap is then restored at the same limit within the same
+  window instance, the next turn's refusal is the same trip as the first
+  one by every key that de-duplicates a pause:
+
+  - the recorder's =BudgetTripDedupe= (=crates/ah-tui/src/record.rs=) keys a
+    trip by scope, window, unit, window start and limit, for the lifetime of
+    the recorder. A session released into its live process keeps its
+    recorder, so the refused turn writes no new =BudgetCircuitBreakerTripped=
+    and the session is never paused again: its turns are refused by the gate
+    while its status says =running=;
+  - when the recorder is a new one (the process was retired while paused and
+    the release relaunched it), the trip is written and the session is paused
+    again, but the page's idempotency key (=budget_pause::episode_key=: pause
+    key, window start, limit) matches the first pause's page, so
+    =budget_pause::escalate= finds it and pages nobody; the Smart Inbox
+    item is the only prompt.
+
+  For a =per_campaign= window, whose window start is fixed, this holds for
+  the life of the campaign, not just for a day.
+
+* Expected
+
+  § "Boundary 1" item 1: a refused turn signals the recorder so the session
+  parks in =PausedByBudget=. § "Smart Inbox Escalation & Notification
+  Routing": each pause of a cap pages once. A pause released without an
+  approval ends that pause, so a later trip of the same ceiling is a new
+  pause, with its own trip event and its own page.
+
+* Evidence
+
+  Read at =8e54e3593ed= plus the M5 release tree: =BudgetTripDedupe::admits=
+  (=record.rs=, the key =scope|window|unit|window_start|limit=) and
+  =budget_pause::episode_key= (=budget-approval|{key}|{window_start}|{limit}=)
+  hold nothing that changes when a pause is released by
+  =BudgetConstraintExpired=. Not reproduced by a test: no production proxy
+  installs a session's gate
+  ([[file:2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org][2026-12-07 issue]]),
+  so in a running deployment no turn is refused and the gap cannot be
+  reached yet. Searched =issues/= for "re-trip", "BudgetTripDedupe" and
+  "episode_key": the 2026-11-18 re-trip issue (resolved) is about an
+  approval's ordering, not this.
+
+* Notes
+
+  A release rolls over neither key, which an approval does by raising the
+  limit. A fix needs a rule for when a released pause's key may be reused
+  (for example, a release epoch in both keys, or the recorder forgetting a
+  trip once its session is resumed), decided in § "Release when no cap
+  blocks" before it is built. Tracked as an Outstanding Task of M5.
+
+* Related
+
+  - [[file:2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org]]:
+    why the gap is latent.
+  - [[file:../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit-Breakers milestones]]
+    M5 (the release when no cap blocks).

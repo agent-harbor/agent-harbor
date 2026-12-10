@@ -17,6 +17,8 @@
 //!   the backfill, a claim taken or released;
 //! - the session lifecycle feed: a session's status changed, it was created
 //!   or deleted;
+//! - a rough note stored, reviewed or deleted (the same change signal), which
+//!   adds or removes the caller's `unreviewed_note` items;
 //! - time: the inbox's `nextChangeAt`, a claim's lapse, and at the latest
 //!   every [`SAFETY_INTERVAL`] (a signal can fall between two waits).
 //!
@@ -107,10 +109,18 @@ pub async fn stream_inbox_events(
             .session_store
             .session_lifecycle()
             .map(|journal| journal.subscribe(Some(&journal.cursor(journal.head()))).live),
-        changed: state.inbox.change_signal(),
+        changed: {
+            // A call's verdict kept or answered changes the caller's
+            // `call_verdict` items: the voice engine wakes this signal too.
+            state.voice_rings.engine.attach_change_signal(state.inbox.change_signal());
+            state.inbox.change_signal()
+        },
         org_id: tenant_ctx.org_id().as_ref().to_string(),
         team: team_ctx.team().map(|team| team.as_str().to_string()),
         allow_unscoped: matches!(state.config.deployment_mode, DeploymentMode::SingleUser),
+        notes: crate::inbox::NoteReader {
+            caller: crate::handlers::voice_notes::note_caller(&state, principal.as_deref()),
+        },
         filters: FilterQuery {
             org_id: scope.org_id,
             project_id: scope.project_id,
@@ -202,6 +212,8 @@ struct InboxFeed {
     org_id: String,
     team: Option<String>,
     allow_unscoped: bool,
+    /// Whose unreviewed notes the caller's inbox lists.
+    notes: crate::inbox::NoteReader,
     changed: Arc<tokio::sync::Notify>,
     lifecycle:
         Option<tokio::sync::broadcast::Receiver<Arc<crate::session_lifecycle::LifecycleRecord>>>,
@@ -274,12 +286,13 @@ impl InboxFeed {
         self.signalled = false;
         self.last_read = Some(Instant::now());
         self.wake_at = Instant::now() + SAFETY_INTERVAL;
-        let inbox = match crate::inbox::inbox_for(
+        let inbox = match crate::inbox::caller_inbox_for(
             &self.state,
             &self.filters,
             &self.org_id,
             self.team.as_deref(),
             self.allow_unscoped,
+            Some(&self.notes),
         )
         .await
         {

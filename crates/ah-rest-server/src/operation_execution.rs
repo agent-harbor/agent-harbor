@@ -21,9 +21,10 @@
 //!    ([`ah_core::agent_executor::AgentProcessHandle::spawn_contained`]) in the
 //!    task's workspace, with an environment built from nothing: no provider
 //!    key, no SDK token, nothing of the executor's own environment beyond a
-//!    `PATH` to find its interpreter. When the task's sessions are sandboxed,
-//!    so is the program (`ah sandbox`); when that is not possible it does not
-//!    run at all. Input arrives as a JSON file (`AH_OPERATION_INPUT`); the
+//!    `PATH` to find its interpreter. It runs under the sandbox the task's
+//!    agents run under (`ah sandbox`), so unsandboxed only when the task asked
+//!    for none (`disabled`); when the sandbox is not possible it does not run
+//!    at all. Input arrives as a JSON file (`AH_OPERATION_INPUT`); the
 //!    result is whatever JSON the program writes to `AH_OPERATION_OUTPUT`.
 //!    Stdout and stderr are LOG DATA, recorded on the session — never read as
 //!    a result and never as an engine directive.
@@ -793,10 +794,15 @@ pub fn build_command(
         Some(wrap) => {
             let mut wrapped = vec![
                 "sandbox".to_string(),
-                "--type".to_string(),
+                "--sandbox-profile".to_string(),
                 wrap.sandbox_type.clone(),
             ];
             wrapped.extend(wrap.flags.iter().cloned());
+            // The run's private directory (its home, temporary directory,
+            // input and result files) is the one place outside the
+            // workspace the program writes.
+            wrapped.push("--mount-rw".to_string());
+            wrapped.push(files.dir.to_string_lossy().into_owned());
             wrapped.push("--command-status-file".to_string());
             wrapped.push(files.command_status.to_string_lossy().into_owned());
             wrapped.push("--".to_string());
@@ -808,6 +814,18 @@ pub fn build_command(
                 "AH_HOME".to_string(),
                 files.dir.join("home").to_string_lossy().into_owned(),
             ));
+            // The launcher takes a delegated cgroup scope from the user's
+            // service manager before it builds the sandbox (`systemd-run
+            // --user --scope`), which it reaches through the user session's
+            // runtime directory and bus; without them it cannot start the
+            // sandbox at all. Neither names a secret, and the sandbox hides
+            // the runtime directory from the program.
+            #[cfg(target_os = "linux")]
+            for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                if let Ok(value) = std::env::var(name) {
+                    env.push((name.to_string(), value));
+                }
+            }
             (wrap.ah_binary.clone(), wrapped)
         }
     };
@@ -821,22 +839,28 @@ pub fn build_command(
 }
 
 /// The sandbox a run of `session` needs, as the `ah sandbox` type and flags:
-/// `Some` when the task's sessions are sandboxed (its launch envelope turns
-/// the sandbox on, or the session carries a sandbox configuration).
+/// the sandbox the task's agents run under. `None` only when they run on the
+/// host: the task asked for no sandbox (`sandbox.profile = "disabled"`), or
+/// its launch envelope turns the sandbox off (its agents get `--no-sandbox`).
+/// A task with no sandbox request runs its agents under the launcher's
+/// default profile, `local` (`specs/CLI/sandbox.md` § Sandbox Profile
+/// Selection and Shared Flags, decided 2026-12-01), and so its operations
+/// (decided 2026-12-02).
 pub fn sandbox_spec(
     session: &Session,
     envelope: Option<&ah_rest_api_contract::SubSessionLaunchEnvelope>,
 ) -> Option<OperationSandbox> {
-    let from_envelope = envelope.filter(|envelope| envelope.sandbox);
     let from_session = session.sandbox.as_ref();
-    if from_envelope.is_none() && from_session.is_none() {
+    let disabled = from_session.and_then(|config| config.profile.as_deref())
+        == Some(ah_core::agent_executor::DISABLED_SANDBOX_PROFILE);
+    if disabled || envelope.is_some_and(|envelope| !envelope.sandbox) {
         return None;
     }
     let mut flags = Vec::new();
     if let Some(config) = from_session {
         flags.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(config));
     }
-    if let Some(envelope) = from_envelope {
+    if let Some(envelope) = envelope {
         for (flag, value) in [
             ("--allow-network", envelope.allow_network),
             ("--allow-containers", envelope.allow_containers),
@@ -852,7 +876,7 @@ pub fn sandbox_spec(
         }
     }
     Some(OperationSandbox {
-        sandbox_type: from_envelope
+        sandbox_type: envelope
             .and_then(|envelope| envelope.sandbox_type.clone())
             .unwrap_or_else(|| "local".to_string()),
         flags,
@@ -1363,6 +1387,50 @@ mod tests {
         assert_eq!(command.timeout, Some(Duration::from_secs(5)));
     }
 
+    /// A session of the fleet fixture, with `sandbox` as its task's request.
+    fn session_with(sandbox: Option<ah_rest_api_contract::SandboxConfig>) -> Session {
+        let fleet: ah_scenario_format::FleetSession =
+            serde_json::from_value(serde_json::json!({ "id": "s-op" })).expect("fleet session");
+        let agent = crate::mock_fleet::fleet_agent(&fleet).expect("agent");
+        let mut session = crate::mock_fleet::fleet_session(&fleet, agent);
+        session.sandbox = sandbox;
+        session
+    }
+
+    /// SBP-M4 (decided 2026-12-02): an operation runs under the sandbox the
+    /// task's agents run under. No request is the launcher's default,
+    /// `local`; `disabled`, or an envelope that turns the sandbox off, is the
+    /// host. Before, the first ran unsandboxed and the second sandboxed.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_operation_runs_under_the_agents_sandbox() {
+        let local = sandbox_spec(&session_with(None), None).expect("no request runs under local");
+        assert_eq!(local.sandbox_type, "local");
+        assert!(local.flags.is_empty(), "{:?}", local.flags);
+
+        let disabled = ah_rest_api_contract::SandboxConfig {
+            profile: Some("disabled".into()),
+            ..Default::default()
+        };
+        assert_eq!(sandbox_spec(&session_with(Some(disabled)), None), None);
+
+        let off = ah_rest_api_contract::SubSessionLaunchEnvelope {
+            sandbox: false,
+            ..Default::default()
+        };
+        assert_eq!(sandbox_spec(&session_with(None), Some(&off)), None);
+
+        let restricted = ah_rest_api_contract::SandboxConfig {
+            allow_network: Some(false),
+            ..Default::default()
+        };
+        let wrapped = sandbox_spec(&session_with(Some(restricted)), None).expect("sandboxed");
+        assert_eq!(
+            wrapped.flags,
+            vec!["--allow-network".to_string(), "false".into()]
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn a_sandboxed_run_goes_through_ah_sandbox_with_its_flags() {
@@ -1384,7 +1452,11 @@ mod tests {
         let separator = command.args.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(
             &command.args[..3],
-            &["sandbox".to_string(), "--type".into(), "local".into()]
+            &[
+                "sandbox".to_string(),
+                "--sandbox-profile".into(),
+                "local".into()
+            ]
         );
         assert!(command.args[..separator].contains(&"--allow-network".to_string()));
         assert!(command.args[..separator].contains(&"--command-status-file".to_string()));

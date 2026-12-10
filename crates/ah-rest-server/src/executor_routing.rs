@@ -344,6 +344,14 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
                 execution.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
             }
         }
+        PullRpcRequest::ResumeAgent(resume) => {
+            for entry in resume.credential_env.iter_mut() {
+                entry.value = REDACTED_CREDENTIAL.to_string();
+            }
+            if resume.credential_reference.is_some() {
+                resume.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+            }
+        }
         _ => {}
     }
     redacted
@@ -364,7 +372,9 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
 ///
 /// An `ExecuteOperation` is sealed the same way: a registered command's
 /// execution carries the SDK token bound to its operation (Graph-Workflows
-/// GW4), which a durable command must not hold either.
+/// GW4), which a durable command must not hold either. So is a `ResumeAgent`:
+/// the continuation of a Manager session carries the Manager's credential
+/// (FM23 step 5).
 pub fn seal_execute_agent_credentials(
     mut request: PullRpcRequest,
     key: Option<&ah_local_db::ExecutorCredentialKey>,
@@ -382,6 +392,11 @@ pub fn seal_execute_agent_credentials(
             &mut execution.credential_env,
             &mut no_files,
             &mut execution.credential_reference,
+        ),
+        PullRpcRequest::ResumeAgent(resume) => (
+            &mut resume.credential_env,
+            &mut no_files,
+            &mut resume.credential_reference,
         ),
         _ => return Ok((request, None)),
     };
@@ -496,7 +511,9 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         // finished, a payload without it.
         let execute_agent = matches!(
             &request,
-            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_)
+            PullRpcRequest::ExecuteAgent { .. }
+                | PullRpcRequest::ExecuteOperation(_)
+                | PullRpcRequest::ResumeAgent(_)
         );
         // An agent or an operation's program: the placement's own launch.
         let launch = request.is_launch();
@@ -1631,6 +1648,7 @@ mod tests {
                 history_exposed_repositories: Vec::new(),
                 priority: Default::default(),
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             })
             .await

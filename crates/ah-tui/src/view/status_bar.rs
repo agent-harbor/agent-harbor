@@ -18,13 +18,15 @@
 //! label is ever cut mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!   Ctrl+6 then key  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox      Opus 4.7 • $3.12 • 34% ctx • 0 halts prevented
+//!   Ctrl+6 then n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox      Opus 4.7 • $3.12 • 34% ctx • 0 halts prevented
 //! ```
 //!
 //! Each shortcut widget shows the keys that run its command from the user's
 //! bindings: a command behind the leader only its post-leader key, a key that
-//! needs no leader whole; the leader caption at the left end says the
-//! post-leader keys follow the leader ([`StatusShortcuts`]).
+//! needs no leader whole; the leader caption at the left end, the leader
+//! widget and the template's text `then` after it, says the post-leader keys
+//! follow the leader ([`StatusShortcuts`]). Text a template writes after an
+//! entry is drawn with that entry's widget and goes with it (SVSB-AREQ20).
 //!
 //! View-specific overlays that replace the row (the native exit-confirmation
 //! prompt, the Activity search footer, the fork tooltip, the live recorder's
@@ -134,6 +136,8 @@ pub fn context_color(pct: u8, theme: &Theme) -> Color {
 const WIDGET_SEPARATOR: &str = " \u{2022} ";
 /// Separator before and between docked widgets (`switch`, `acp`, `leader`).
 const DOCKED_SEPARATOR: &str = "  ";
+/// Separator after a widget followed by template text (SVSB-AREQ20).
+const TEXT_SEPARATOR: &str = " ";
 /// The narrowest a spacer between two groups gets, so the groups never read
 /// as one.
 const MIN_SPACER: usize = 2;
@@ -178,7 +182,8 @@ pub enum WidgetKind {
     Switch,
     /// `<agent> (ACP)`, or the read-only banner of a joined shared session.
     Acp,
-    /// `<leader> then key` (LRK-AREQ5, SVSB-AREQ14).
+    /// The leader key alone, `Ctrl+6` (LRK-AREQ5, SVSB-AREQ14,
+    /// SVSB-AREQ20); the default templates write `then` after it.
     Leader,
     /// A widget an Extension contributes, `<plugin-id>.<widget-id>`
     /// (SVSB-AREQ9); its name is the widget's [`StatusWidget::name`].
@@ -263,7 +268,8 @@ pub enum StatusView {
 
 impl StatusView {
     /// The view's default template (§ Layout, SVSB-AREQ14, the operator's
-    /// decision of 2026-12-02): the leader caption first, then the global
+    /// decision of 2026-12-02): the leader caption (the leader and the text
+    /// `then`, SVSB-AREQ20) first, then the global
     /// leader commands, the inbox widgets and the contextual shortcuts on the
     /// left; one spacer; the indicators at the right edge in the WebUI's
     /// order (the model, the spend: the cost and its rate; context, halts
@@ -278,7 +284,7 @@ impl StatusView {
             // only the switch affordance's destination differs, and the
             // native live recorder supplies no switch (SVSB-AREQ4).
             Self::NativeLive => {
-                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                "{leader:5} then {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
                  {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} \
                  {changes:65} {shared:60}"
             }
@@ -286,11 +292,11 @@ impl StatusView {
             // supplies the leader caption, the post-record viewer the switch,
             // and neither shows the other's widget.
             Self::PostRecord => {
-                "{leader:5} {help:40} {tools:10} {switch:35} {spacer} {model:75} {cost:80} \
+                "{leader:5} then {help:40} {tools:10} {switch:35} {spacer} {model:75} {cost:80} \
                  {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}"
             }
             Self::Activity => {
-                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                "{leader:5} then {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
                  {acp:30} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} \
                  {halts:70} {changes:65} {shared:60}"
             }
@@ -327,18 +333,26 @@ pub struct StatusTemplate {
     entries: Vec<TemplateEntry>,
     /// The priority each entry writes, by index into `entries`.
     priorities: Vec<Option<u8>>,
+    /// The text written after each entry (SVSB-AREQ20), by index into
+    /// `entries`.
+    texts: Vec<Option<String>>,
 }
 
 impl StatusTemplate {
     /// Parse a template's text.
     pub fn parse(text: &str) -> Result<Self, TemplateError> {
         ah_config_types::status_bar_template::parse_prioritized_template(text).map(|items| {
-            let (entries, priorities) =
-                items.into_iter().map(|item| (item.entry, item.priority)).unzip();
-            Self {
-                entries,
-                priorities,
+            let mut template = Self {
+                entries: Vec::with_capacity(items.len()),
+                priorities: Vec::with_capacity(items.len()),
+                texts: Vec::with_capacity(items.len()),
+            };
+            for item in items {
+                template.entries.push(item.entry);
+                template.priorities.push(item.priority);
+                template.texts.push(item.text);
             }
+            template
         })
     }
 
@@ -355,6 +369,11 @@ impl StatusTemplate {
     /// The priority the entry at `index` writes, if any.
     pub fn priority(&self, index: usize) -> Option<u8> {
         self.priorities.get(index).copied().flatten()
+    }
+
+    /// The text written after the entry at `index`, if any (SVSB-AREQ20).
+    pub fn text(&self, index: usize) -> Option<&str> {
+        self.texts.get(index).and_then(Option::as_deref)
     }
 
     /// The contributed widgets the template names.
@@ -442,7 +461,7 @@ impl StatusTemplateState {
     /// show in the relay notice's place, if any.
     ///
     /// The configured template is rejected when it does not parse (an
-    /// unknown name, a third `{spacer}`, text outside braces) or names a
+    /// unknown name, a third `{spacer}`, text with no widget before it) or names a
     /// contributed widget no enabled plugin declares (`contributed`); a name
     /// whose plugin host has not said what it runs yet is not a rejection.
     /// A rejected template gives the view's default, and the notice naming
@@ -554,7 +573,17 @@ pub struct StatusWidget<K> {
     /// The priority its template entry writes (SVSB-AREQ15); `None`: the
     /// kind's default.
     priority: Option<u8>,
+    /// The text its template entry writes after it (SVSB-AREQ20), drawn
+    /// after it and shown only while it is. With text the row draws the
+    /// widget in one form more than `forms`: row form 0 is `forms[0]` with
+    /// the text, row form `n` is `forms[n - 1]` with the text shortened to
+    /// [`TEXT_COMPACT`].
+    text: Option<String>,
 }
+
+/// The compact form of template text (SVSB-AREQ20, § "When the row is too
+/// narrow" step 1): `Ctrl+6 then` becomes `Ctrl+6 …`.
+const TEXT_COMPACT: &str = "\u{2026}";
 
 impl<K> StatusWidget<K> {
     fn built_in(kind: WidgetKind, forms: Vec<Vec<Piece<K>>>) -> Self {
@@ -564,6 +593,7 @@ impl<K> StatusWidget<K> {
             forms,
             needs_leader: false,
             priority: None,
+            text: None,
         }
     }
 
@@ -587,6 +617,32 @@ impl<K> StatusWidget<K> {
     /// else its kind's default (SVSB-AREQ15).
     pub fn priority(&self) -> u8 {
         self.priority.unwrap_or_else(|| self.kind.default_priority())
+    }
+
+    /// The widget with the text its template entry writes after it
+    /// (SVSB-AREQ20); `None` leaves it without.
+    pub fn with_text(mut self, text: Option<&str>) -> Self {
+        self.text = text.filter(|text| !text.is_empty()).map(str::to_string);
+        self
+    }
+
+    /// How many forms the row may draw it in: its own, and with text one
+    /// more (its widest with the text whole).
+    fn form_count(&self) -> usize {
+        self.forms.len() + usize::from(self.text.is_some())
+    }
+
+    /// The row form that draws the widget's own form `own` (`forms[own]`)
+    /// with its text shortened: with text every own form is one further on,
+    /// past the form with the text whole.
+    fn row_form(&self, own: usize) -> usize {
+        own + usize::from(self.text.is_some())
+    }
+
+    /// The text drawn after the widget in row form `form`: whole in form 0,
+    /// [`TEXT_COMPACT`] after it; `None` without text.
+    fn text_in(&self, form: usize) -> Option<&str> {
+        self.text.as_deref().map(|text| if form == 0 { text } else { TEXT_COMPACT })
     }
 
     /// Whether this is the widget the template entry `entry` names.
@@ -618,22 +674,36 @@ impl<K> StatusWidget<K> {
             forms,
             needs_leader: false,
             priority: None,
+            text: None,
         })
     }
 
-    /// Display columns of form `form` (the last form when past it).
+    /// Display columns of row form `form` (the last form when past it), its
+    /// text included, one space from it.
     fn width(&self, form: usize) -> usize {
-        self.form(form).iter().map(|piece| piece.text.width()).sum()
+        let text = self.text_in(form).map_or(0, |text| 1 + text.width());
+        self.form(form).iter().map(|piece| piece.text.width()).sum::<usize>() + text
     }
 
+    /// The pieces of row form `form` (the last form when past it), without
+    /// its text.
     fn form(&self, form: usize) -> &[Piece<K>] {
+        let own = if self.text.is_some() {
+            form.saturating_sub(1)
+        } else {
+            form
+        };
         let last = self.forms.len().saturating_sub(1);
-        self.forms.get(form.min(last)).map_or(&[], Vec::as_slice)
+        self.forms.get(own.min(last)).map_or(&[], Vec::as_slice)
     }
 
     /// `N halts prevented`, then `N halts`; the count in the success color once
-    /// any halt was prevented, muted before.
-    pub fn halts(indicators: &SessionIndicatorsViewModel, theme: &Theme) -> Self {
+    /// any halt was prevented, muted before. A click on it runs `hit`, which
+    /// opens the halts popup (SVSB-AREQ19); `None` registers no click target.
+    pub fn halts(indicators: &SessionIndicatorsViewModel, theme: &Theme, hit: Option<K>) -> Self
+    where
+        K: Clone,
+    {
         let color = if indicators.halts_prevented > 0 {
             theme.success
         } else {
@@ -645,9 +715,10 @@ impl<K> StatusWidget<K> {
             name: None,
             needs_leader: false,
             priority: None,
+            text: None,
             forms: vec![
-                vec![Piece::new(indicators.halts_label(), style, None)],
-                vec![Piece::new(indicators.halts_label_compact(), style, None)],
+                vec![Piece::new(indicators.halts_label(), style, hit.clone())],
+                vec![Piece::new(indicators.halts_label_compact(), style, hit)],
             ],
         }
     }
@@ -664,6 +735,7 @@ impl<K> StatusWidget<K> {
             name: None,
             needs_leader: false,
             priority: None,
+            text: None,
             forms: vec![
                 vec![Piece::new(indicators.changes_label(), style, None)],
                 vec![Piece::new(
@@ -694,6 +766,7 @@ impl<K> StatusWidget<K> {
             name: None,
             needs_leader: false,
             priority: None,
+            text: None,
             forms: vec![marked_pieces(segment.mark, &segment.total, theme, hit)],
         }
     }
@@ -709,6 +782,7 @@ impl<K> StatusWidget<K> {
             name: None,
             needs_leader: false,
             priority: None,
+            text: None,
             forms: vec![marked_pieces(segment.mark, &segment.rate, theme, hit)],
         }
     }
@@ -739,6 +813,7 @@ impl<K> StatusWidget<K> {
             )]],
             needs_leader: false,
             priority: None,
+            text: None,
         }
     }
 
@@ -750,6 +825,7 @@ impl<K> StatusWidget<K> {
             name: None,
             needs_leader: false,
             priority: None,
+            text: None,
             forms: vec![vec![Piece::new(
                 format!("{percent}% ctx"),
                 Style::default().fg(context_color(percent, theme)),
@@ -795,6 +871,7 @@ impl<K> StatusWidget<K> {
             name: None,
             needs_leader: false,
             priority: None,
+            text: None,
             forms: vec![vec![Piece::new(
                 label,
                 Style::default().fg(theme.muted),
@@ -803,40 +880,22 @@ impl<K> StatusWidget<K> {
         })
     }
 
-    /// The leader caption's forms, widest first — `<leader> then key`, then
-    /// `<leader> …` (SVSB-AREQ14) — muted, with the leader itself (the form's
-    /// first word) in the accent color (§ Colors); a click on it enters
-    /// leader mode. Empty forms are skipped; `None` when every form is empty
-    /// (the leader has no binding).
-    pub fn leader(forms: &[&str], theme: &Theme, hit: K) -> Option<Self>
-    where
-        K: Clone,
-    {
-        let forms: Vec<Vec<Piece<K>>> = forms
-            .iter()
-            .map(|form| form.trim())
-            .filter(|form| !form.is_empty())
-            .map(|form| {
-                let (key, rest) = match form.find(' ') {
-                    Some(at) => form.split_at(at),
-                    None => (form, ""),
-                };
-                let mut pieces = vec![Piece::new(
+    /// The leader key alone (`Ctrl+6`, SVSB-AREQ20) in the accent color
+    /// (§ Colors); a click on it enters leader mode. The words after it are
+    /// the template's text (the default templates write `then`). `None` when
+    /// `key` is empty (the leader has no binding).
+    pub fn leader(key: &str, theme: &Theme, hit: K) -> Option<Self> {
+        let key = key.trim();
+        (!key.is_empty()).then(|| {
+            Self::built_in(
+                WidgetKind::Leader,
+                vec![vec![Piece::new(
                     key,
                     Style::default().fg(theme.accent),
-                    Some(hit.clone()),
-                )];
-                if !rest.is_empty() {
-                    pieces.push(Piece::new(
-                        rest,
-                        Style::default().fg(theme.muted),
-                        Some(hit.clone()),
-                    ));
-                }
-                pieces
-            })
-            .collect();
-        (!forms.is_empty()).then_some(Self::built_in(WidgetKind::Leader, forms))
+                    Some(hit),
+                )]],
+            )
+        })
     }
 
     /// The inbox bell with its count, `🔔 N` (SVSB-AREQ14, LRK-AREQ7); a
@@ -893,6 +952,7 @@ impl<K> StatusWidget<K> {
             forms: vec![pieces],
             needs_leader: key.after_leader && !key_text.is_empty(),
             priority: None,
+            text: None,
         }
     }
 
@@ -960,6 +1020,7 @@ impl<K> StatusWidget<K> {
             forms,
             needs_leader,
             priority: None,
+            text: None,
         })
     }
 
@@ -1062,7 +1123,7 @@ pub struct StatusShortcuts {
     /// All shortcuts ([`HELP_KEY`]).
     pub help: Option<ShortcutKey>,
     /// The leader as the operator types it (`Ctrl+6`), in a view with a
-    /// leader: the caption `<leader> then key`.
+    /// leader: the `leader` widget (SVSB-AREQ20).
     pub leader: Option<String>,
     /// The `tools` widget's chips, one per configured workspace tool
     /// (SVSB-AREQ13); empty, and the widget not shown, while none is.
@@ -1082,15 +1143,6 @@ impl StatusShortcuts {
             leader: None,
             tools: Vec::new(),
         }
-    }
-
-    /// The leader caption's forms, widest first: `<leader> then key`, then
-    /// `<leader> …` (SVSB-AREQ14).
-    pub fn leader_captions(&self) -> Vec<String> {
-        self.leader
-            .iter()
-            .flat_map(|leader| [format!("{leader} then key"), format!("{leader} \u{2026}")])
-            .collect()
     }
 }
 
@@ -1115,8 +1167,6 @@ pub fn shortcut_widgets<K: Clone>(
     theme: &Theme,
     hits: ShortcutHits<K>,
 ) -> Vec<Option<StatusWidget<K>>> {
-    let captions = shortcuts.leader_captions();
-    let captions: Vec<&str> = captions.iter().map(String::as_str).collect();
     vec![
         shortcuts
             .inbox
@@ -1134,7 +1184,10 @@ pub fn shortcut_widgets<K: Clone>(
             .as_ref()
             .map(|key| StatusWidget::shortcut(WidgetKind::Help, key, HELP_LABEL, theme, hits.help)),
         StatusWidget::tools(&shortcuts.tools, theme, hits.tool),
-        StatusWidget::leader(&captions, theme, hits.leader),
+        shortcuts
+            .leader
+            .as_deref()
+            .and_then(|leader| StatusWidget::leader(leader, theme, hits.leader)),
     ]
 }
 
@@ -1258,7 +1311,9 @@ impl<K> StatusRow<K> {
     /// name is not shown. Widgets before the first `{spacer}` form the left
     /// group, those between the two the centre group, those after the last
     /// the right group; without a spacer every widget is in the left group.
-    /// Each widget takes the priority its entry writes (SVSB-AREQ15).
+    /// Each widget takes the priority its entry writes (SVSB-AREQ15) and the
+    /// text written after it (SVSB-AREQ20), which is drawn with it and so is
+    /// not shown when it is not.
     pub fn from_template(
         gutter: impl Into<Gutter>,
         template: &StatusTemplate,
@@ -1278,7 +1333,9 @@ impl<K> StatusRow<K> {
                 .find(|widget| widget.as_ref().is_some_and(|widget| widget.is(entry)))
                 .and_then(Option::take)
             {
-                widgets.push(widget.with_priority(template.priority(index)));
+                widgets.push(
+                    widget.with_priority(template.priority(index)).with_text(template.text(index)),
+                );
             }
         }
         let first = spacers.first().copied().unwrap_or(widgets.len());
@@ -1306,15 +1363,18 @@ impl<K> StatusRow<K> {
 enum Level {
     /// To its form at this index (its last form when it has fewer).
     Form(usize),
+    /// Its template text shortened to `…` (SVSB-AREQ20).
+    TextCompact,
     /// Off the row.
     Dropped,
 }
 
-/// Steps 1 to 5 of § "When the row is too narrow", which shorten widgets
-/// before any widget gives up its space, whatever the priorities.
+/// Steps 2 to 5 of § "When the row is too narrow", which shorten widgets
+/// before any widget gives up its space, whatever the priorities; step 1,
+/// every template text to `…`, is [`Level::TextCompact`] on each widget that
+/// has text ([`narrowing_steps`]). A `Level::Form(n)` is the widget's own
+/// form `n`.
 const SHORTENING_STEPS: &[&[(WidgetKind, Level)]] = &[
-    // 1. The leader caption shortens to `<leader> …`.
-    &[(WidgetKind::Leader, Level::Form(1))],
     // 2. The switch affordance shortens to `<destination> TUI`.
     &[(WidgetKind::Switch, Level::Form(1))],
     // 3. The halts and changes labels take their compact forms.
@@ -1335,9 +1395,14 @@ type Plan = Vec<Option<usize>>;
 /// how far.
 type Step = Vec<(usize, Level)>;
 
-/// The separator drawn between two adjacent widgets of a group.
-fn separator(left: WidgetKind, right: WidgetKind) -> &'static str {
-    if left.is_docked() || right.is_docked() {
+/// The separator drawn between two adjacent widgets of a group: one space
+/// after a widget followed by template text, which reads on into the next
+/// widget (SVSB-AREQ20); else two spaces beside a docked widget, `•`
+/// otherwise.
+fn separator<K>(left: &StatusWidget<K>, right: &StatusWidget<K>) -> &'static str {
+    if left.text.is_some() {
+        TEXT_SEPARATOR
+    } else if left.kind.is_docked() || right.kind.is_docked() {
         DOCKED_SEPARATOR
     } else {
         WIDGET_SEPARATOR
@@ -1358,13 +1423,13 @@ fn shown<'r, K>(
 /// Display columns a group takes, separators included.
 fn group_width<K>(widgets: &[StatusWidget<K>], plan: &[Option<usize>]) -> usize {
     let mut width = 0;
-    let mut previous: Option<WidgetKind> = None;
+    let mut previous: Option<&StatusWidget<K>> = None;
     for (widget, form) in shown(widgets, plan) {
         if let Some(previous) = previous {
-            width += separator(previous, widget.kind).width();
+            width += separator(previous, widget).width();
         }
         width += widget.width(form);
-        previous = Some(widget.kind);
+        previous = Some(widget);
     }
     width
 }
@@ -1385,6 +1450,7 @@ fn row_width<K>(row: &StatusRow<K>, plan: &[Option<usize>]) -> usize {
 fn shortening_steps_of<K>(row: &StatusRow<K>, indices: &[usize]) -> Vec<Step> {
     let mut steps = Vec::new();
     for &index in indices.iter().rev() {
+        // Own forms: the text, if any, was shortened at step 1.
         for form in 1..row.widgets[index].forms.len() {
             steps.push(vec![(index, Level::Form(form))]);
         }
@@ -1402,9 +1468,13 @@ fn shortening_steps_of<K>(row: &StatusRow<K>, indices: &[usize]) -> Vec<Step> {
 /// is shown: [`narrow`] drops it with the last of them.
 fn narrowing_steps<K>(row: &StatusRow<K>) -> Vec<Step> {
     let count = row.widgets.len();
-    let mut steps: Vec<Step> = SHORTENING_STEPS
-        .iter()
-        .map(|step| {
+    // 1. Every template text shortens to `…` (SVSB-AREQ20).
+    let texts: Step = (0..count)
+        .filter(|&index| row.widgets[index].text.is_some())
+        .map(|index| (index, Level::TextCompact))
+        .collect();
+    let mut steps: Vec<Step> = std::iter::once(texts)
+        .chain(SHORTENING_STEPS.iter().map(|step| {
             step.iter()
                 .flat_map(|&(kind, level)| {
                     (0..count)
@@ -1412,7 +1482,7 @@ fn narrowing_steps<K>(row: &StatusRow<K>) -> Vec<Step> {
                         .map(move |index| (index, level))
                 })
                 .collect()
-        })
+        }))
         .collect();
     let contributed: Vec<usize> = (0..count)
         .filter(|&index| row.widgets[index].kind == WidgetKind::Contributed)
@@ -1438,12 +1508,12 @@ fn narrow<K>(row: &StatusRow<K>, plan: &mut Plan, step: &[(usize, Level)]) {
     for &(index, level) in step {
         let widget = &row.widgets[index];
         let form = &mut plan[index];
+        let last = widget.form_count().saturating_sub(1);
         *form = match (level, *form) {
             (_, None) | (Level::Dropped, _) => None,
             // A step never widens a widget an earlier step narrowed.
-            (Level::Form(next), Some(current)) => {
-                Some(current.max(next.min(widget.forms.len().saturating_sub(1))))
-            }
+            (Level::Form(own), Some(current)) => Some(current.max(widget.row_form(own).min(last))),
+            (Level::TextCompact, Some(current)) => Some(current.max(1.min(last))),
         };
     }
     // The leader caption is shown while any leader command is: once the
@@ -1491,14 +1561,15 @@ fn push_group<K: Clone>(
     y: u16,
     theme: &Theme,
 ) {
-    let mut previous: Option<WidgetKind> = None;
+    let mut previous: Option<&StatusWidget<K>> = None;
     for (widget, form) in shown(widgets, plan) {
         if let Some(previous) = previous {
-            let sep = separator(previous, widget.kind);
+            let sep = separator(previous, widget);
             spans.push(Span::styled(sep, Style::default().fg(theme.border)));
             x = x.saturating_add(columns(sep));
         }
-        for piece in widget.form(form) {
+        let pieces = widget.form(form);
+        for piece in pieces {
             let width = columns(&piece.text);
             if let Some(hit) = &piece.hit {
                 hits.push((
@@ -1514,7 +1585,31 @@ fn push_group<K: Clone>(
             spans.push(Span::styled(piece.text.clone(), piece.style));
             x = x.saturating_add(width);
         }
-        previous = Some(widget.kind);
+        // The template's text after the widget (SVSB-AREQ20), muted, one
+        // space on; a click on it does what a click on the end of its widget
+        // does (on the leader's `then`, leader mode).
+        if let Some(text) = widget.text_in(form) {
+            spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+            let width = columns(text);
+            if let Some(hit) = pieces.last().and_then(|piece| piece.hit.as_ref()) {
+                hits.push((
+                    hit.clone(),
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height: 1,
+                    },
+                ));
+            }
+            spans.push(Span::styled(
+                text.to_string(),
+                Style::default().fg(theme.muted),
+            ));
+            x = x.saturating_add(width);
+        }
+        previous = Some(widget);
     }
 }
 
@@ -1697,8 +1792,24 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     const MIB: u64 = 1024 * 1024;
+    /// The caption of these rows: the leader with the text `then key`, as
+    /// a template that keeps the wording of before SVSB-AREQ20 writes it
+    /// (`{leader} then key`); [`with_caption_text`] gives a row built
+    /// without a template the same text.
     const CAPTION: &str = "Ctrl+6 then key";
     const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
+    const CAPTION_TEXT: &str = "then key";
+
+    /// The leader widget with the caption's text (SVSB-AREQ20).
+    fn with_caption_text(
+        leader: Option<StatusWidget<&'static str>>,
+    ) -> Option<StatusWidget<&'static str>> {
+        leader.map(|widget| widget.with_text(Some(CAPTION_TEXT)))
+    }
+
+    fn caption_leader(theme: &Theme) -> Option<StatusWidget<&'static str>> {
+        with_caption_text(StatusWidget::leader("Ctrl+6", theme, "leader"))
+    }
     const SWITCH: &str = "F4 Switch to AH TUI";
     const SWITCH_SHORT: &str = "AH TUI";
     const BELL: &str = "\u{1f514} 3";
@@ -1751,12 +1862,12 @@ mod tests {
         let theme = Theme::default();
         let vm = indicators(snapshots);
         let mut shortcut = shortcut_widgets(&shortcuts(inbox), &theme, hits());
-        let leader = shortcut.pop().flatten();
+        let leader = with_caption_text(shortcut.pop().flatten());
         StatusRow::with_groups(
             inset,
             shortcut,
             [
-                Some(StatusWidget::halts(&vm, &theme)),
+                Some(StatusWidget::halts(&vm, &theme, None)),
                 StatusWidget::changes(&vm, &theme),
                 Some(StatusWidget::context(45, &theme, "context")),
             ],
@@ -1847,7 +1958,7 @@ mod tests {
                         for (hit, rect) in &hits {
                             let expected: &[&str] = match *hit {
                                 "switch" => &[SWITCH, SWITCH_SHORT],
-                                "leader" => &["Ctrl+6", " then key", " \u{2026}"],
+                                "leader" => &["Ctrl+6", "then key", "\u{2026}"],
                                 // The bell's second cell is blank.
                                 "inbox" => &["\u{1f514}  ", "3"],
                                 "next" => &["Alt+] ", "Next in inbox"],
@@ -2019,13 +2130,14 @@ mod tests {
     #[test]
     fn one_spacer_keeps_two_groups_and_an_empty_group_takes_no_room() {
         let theme = Theme::default();
-        let template = StatusTemplate::parse("{context} {spacer} {leader}").expect("parses");
+        let template =
+            StatusTemplate::parse("{context} {spacer} {leader} then key").expect("parses");
         let row = StatusRow::from_template(
             1,
             &template,
             [
                 Some(StatusWidget::context(45, &theme, "context")),
-                StatusWidget::leader(&[CAPTION, CAPTION_SHORT], &theme, "leader"),
+                StatusWidget::leader("Ctrl+6", &theme, "leader"),
             ],
         );
         let (cells, _) = render(60, &row);
@@ -2037,13 +2149,14 @@ mod tests {
             )
         );
         let template =
-            StatusTemplate::parse("{help} {spacer} {context} {spacer} {leader}").expect("parses");
+            StatusTemplate::parse("{help} {spacer} {context} {spacer} {leader} then key")
+                .expect("parses");
         let row = StatusRow::from_template(
             0,
             &template,
             [
                 Some(StatusWidget::context(45, &theme, "context")),
-                StatusWidget::leader(&[CAPTION, CAPTION_SHORT], &theme, "leader"),
+                StatusWidget::leader("Ctrl+6", &theme, "leader"),
             ],
         );
         let (cells, _) = render(60, &row);
@@ -2129,7 +2242,7 @@ mod tests {
         let vm = indicators(FsSnapshotMode::Enabled);
         let text = |budget: usize| -> String {
             let widgets: Vec<StatusWidget<()>> = [
-                Some(StatusWidget::halts(&vm, &theme)),
+                Some(StatusWidget::halts(&vm, &theme, None)),
                 StatusWidget::changes(&vm, &theme),
             ]
             .into_iter()
@@ -2188,14 +2301,10 @@ mod tests {
                 Some(StatusWidget::cost(&segment, &theme, "cost")),
                 Some(StatusWidget::cost_rate(&segment, &theme, "cost")),
                 Some(StatusWidget::context(45, &theme, "context")),
-                Some(StatusWidget::halts(&vm, &theme)),
+                Some(StatusWidget::halts(&vm, &theme, None)),
                 StatusWidget::changes(&vm, &theme),
             ],
-            [StatusWidget::leader(
-                &[CAPTION, CAPTION_SHORT],
-                &theme,
-                "leader",
-            )],
+            [caption_leader(&theme)],
         )
     }
 
@@ -2383,7 +2492,7 @@ mod tests {
             ..StatusShortcuts::default()
         };
         let mut widgets = shortcut_widgets(&shortcuts, &theme, hits());
-        let leader = widgets.pop().flatten();
+        let leader = with_caption_text(widgets.pop().flatten());
         let tools = widgets.pop().flatten();
         StatusRow::new(1, [], [tools, leader])
     }

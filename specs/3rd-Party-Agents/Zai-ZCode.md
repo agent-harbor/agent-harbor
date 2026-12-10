@@ -57,6 +57,34 @@ policy can refuse. The real-binary adapter test skips (tracked) when a
 PATH-found `zcode` does not answer with a ZCode CLI version line, and fails
 only when `AH_ZCODE_BINARY` pins a binary that does not.
 
+> **Never probe ZCode with `zcode --help`.** On 2026-12-04 the
+> configuration survey ran `zcode --help` against ZCode 3.17.2: it printed no
+> help, opened the ZCode Electron desktop app, logged the macOS Finder service
+> `~/Library/Services/Open in ZCode.workflow` as installed and wrote
+> crash-reporter directories under `~/.zcode/v2/crash`
+> ([survey](../../docs/research/Agent-Configuration-Survey-2026-12/Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md)).
+> The desktop launcher accepts no CLI flags, so any argument starts the GUI.
+> Agent Harbor's ZCode version probe never executes the `zcode` binary with
+> `--help`: it passes only `--version`, and only after inspecting the resolved
+> executable without running it. An executable inside a macOS `.app` bundle,
+> one with an Electron `resources/app.asar` (or `../Resources/app.asar`)
+> beside it, or a wrapper script that `exec`s such a program is refused as
+> the desktop app, with an error naming the evidence and `AH_ZCODE_BINARY`.
+> The same inspection guards every other place that runs a `zcode` it did not
+> build: the generic `installed_version::version_of` and the recovery
+> registry's declared probe (`recovery_probe`, which also refuses any declared
+> arguments other than `--version`), the session writer's schema-template run
+> (`zcode_session::schema_template_from_binary`, `zcode --resume <absent id>`),
+> the launcher e2e test's CLI discovery (`launcher_recording.rs`) and the
+> native-TUI harness's version probe (`version_matrix::probe_launch_version`).
+> See `crates/ah-agents/src/zcode.rs` (`detect_version`),
+> `crates/ah-agents/src/zcode_probe.rs` and the test
+> `sac_m0_zcode_probe_never_opens_gui`. Tests and agents follow the same rule:
+> nothing runs `zcode --help` or another argument that reaches the desktop
+> launcher. A _launch_ (`prepare_launch`) does not inspect the binary yet: a
+> `zcode` on `PATH` that is the desktop app is refused at the version probe,
+> and a launch that skips the probe would still reach it.
+
 ### Vendor / packaging status
 
 There is **no npm package, Homebrew formula or hosted CLI installer**; the
@@ -164,7 +192,10 @@ Yes — Claude-Code-shaped _(source: 09-hooks.md)_. Events: `SessionStart`,
 under `hooks.enabled` + `hooks.events.<Event>[] = {matcher, hooks:[{type:
 "process", command, args, timeoutMs}]}`; stdin is JSON with
 `hook_event_name`, stdout may return `hookSpecificOutput.permissionDecision`.
-Exactly one of `PostToolUse`/`PostToolUseFailure` runs per tool call — a
+Process hooks take `command` + `args`; a plain `command` hook type exists
+too, and exit status 2 blocks. Project hooks are trusted per digest with
+`zcode hooks trust grant` (<https://github.com/zai-org/ZCode/tree/main/apps/zcode-cli/docs/usage>,
+checked 2026-12-04). Exactly one of `PostToolUse`/`PostToolUseFailure` runs per tool call — a
 per-step hook suitable for Agent Time Travel snapshots. **Project hooks need
 separate workspace trust** (`zcode hooks trust …`); AH must install its hooks
 at **user** scope in the synthetic HOME, which needs no trust _(measure in M1)_.
@@ -191,6 +222,34 @@ TUI slash commands (`/help`, `/login`, `/logout`, `/goal …`) plus custom
 commands and skills (`08-skills.md`, `zcode commands list`). Headless dispatch
 differs from the TUI: slash commands placed in `--prompt` are not all executed
 _(source: 06-sessions.md)_. Argument substitution semantics: _(measure in M1)_.
+
+### Skills, instructions and permission modes
+
+Source: <https://github.com/zai-org/ZCode/tree/main/apps/zcode-cli/docs/usage>
+(`03-config.md`, `08-skills.md`), checked 2026-12-04.
+
+- **Skills:** user and project `.zcode/skills` and `.agents/skills` (`.zcode`
+  wins), `skills.roots`, plugins; standard `SKILL.md` fields; gated by
+  `features.skill` and `skills.enabled`.
+- **Commands:** plugin `commands/<name>.md` with frontmatter `description` and
+  `argument-hint`; the body uses `$ARGUMENTS`. `zcode commands list --json`
+  lists them; a headless `--prompt "/hello x"` expands one.
+- **Instructions:** `~/.zcode/AGENTS.md`, then the project `AGENTS.md`. Other
+  products' instruction files (`CLAUDE.md` and the like) are not read, and
+  there is no rules directory.
+- **Subagents:** `features.subagent` and `--workflow-mode`; custom agent files
+  are not documented.
+- **Permission modes:** `--mode plan|build|edit|yolo|guarded` (`--prompt`
+  defaults to `yolo`); `permission.disallowedTools`, allow rules, `alwaysAsk`.
+- **Ignore files:** none documented.
+
+**Agent Harbor's Extensions facets** for ZCode: skills, MCP servers and
+plugins are all **unverified**. MCP stays unverified even though the launcher
+writes servers into `<home>/.zcode/cli/config.json`
+([below](#how-to-run-the-agent-with-a-set-of-mcp-servers)): it can do so only
+in an isolated home, and a host-home launch with MCP servers fails. The facet
+enum has no "partial" value to express that until Shared Agent Configuration
+SAC-M2 adds one.
 
 ### Modifying the built-in tool list
 
@@ -523,7 +582,7 @@ yet.`; in `guarded`: `No permission client configured`). `AskUserQuestion`,
 
 ### Agent-Question Automation & Capability-Model Obligations
 
-Status per obligation (1, 2, 4, 5, 6 and 7 done in M12):
+Status per obligation (1, 2, 4, 5 and 6 done in M12; 7 as its item states):
 
 1. **`QuestionAgent::Zcode`** in
    `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wired into

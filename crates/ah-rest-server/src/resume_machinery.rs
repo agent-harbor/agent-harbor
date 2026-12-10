@@ -278,6 +278,12 @@ pub struct ResumeOutcome {
     pub handle: SharedRunningAgent,
     /// Empty when the agent was resumed from its own session.
     pub restore_events: Vec<RestSessionEvent>,
+    /// The workspace the resumed process runs in, when the resume branched a
+    /// new one from the dormant session's own: it is the session's workspace
+    /// from now on, which the next resume branches from and the session's
+    /// completion criteria are evaluated in (`specs/Task-Completion-Criteria.md`
+    /// TCC-AREQ3). `None` when the process runs in the workspace it had.
+    pub workspace_path: Option<PathBuf>,
 }
 
 /// The single mocked boundary (see module docs): materialize a live
@@ -1104,6 +1110,7 @@ impl ProductionResumeMachinery {
         Ok(ResumeOutcome {
             handle,
             restore_events: Vec::new(),
+            workspace_path: None,
         })
     }
 
@@ -1241,6 +1248,7 @@ impl ProductionResumeMachinery {
         Ok(ResumeOutcome {
             handle,
             restore_events,
+            workspace_path: Some(forked.launch_config.workspace_path.clone()),
         })
     }
 }
