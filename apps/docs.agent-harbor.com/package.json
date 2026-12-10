@@ -10,7 +10,7 @@
     "dev": "next --turbopack",
     "build": "next build && yarn build:pagefind",
     "build:pagefind": "pagefind --site .next/server/app --output-path public/_pagefind && cp -r public/_pagefind/ out/",
-    "verify:links": "lychee --config ../../lychee.toml --accept \"200..=299,403\" --no-progress --require-https --max-concurrency 8 \"app/editor-support/**/*.mdx\"",
+    "verify:links": "lychee --config ../../lychee.toml --accept \"200..=299,403\" --no-progress --require-https --max-concurrency 8 \"app/editor-support/**/*.mdx\" \"app/features/sandboxing/**/*.mdx\" \"app/cli/commands/sandbox/**/*.mdx\" \"app/guides/sandboxed-agents/**/*.mdx\" \"app/guides/troubleshooting/sandboxing/**/*.mdx\"",
     "verify:search": "node ../../scripts/verify-docs-search-indexing.mjs"
   },
   "dependencies": {

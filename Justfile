@@ -4386,13 +4386,31 @@ generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
 docs-site-build:
     yarn workspace @agent-harbor/docs.agent-harbor.com run build
 
-# Verify links in editor-support docs
+# Verify the external links of the editor-support and sandboxing docs
 verify_docs_site_lychee:
     yarn workspace @agent-harbor/docs.agent-harbor.com run verify:links
 
-# Verify Pagefind returns editor-support docs for required queries
+# Verify Pagefind returns the editor-support and sandboxing docs for required queries
 verify_docs_search_indexing:
     yarn workspace @agent-harbor/docs.agent-harbor.com run verify:search
+
+# Check that every internal link and #anchor of every docs page resolves to a
+# docs route and heading (lychee cannot resolve root-relative MDX links).
+verify_docs_internal_links:
+    node scripts/verify-docs-internal-links.mjs
+
+# Check the sandboxing pages against the code they document: the flags of
+# `ah sandbox` and the direct launchers, the [sandbox] / [sandbox-profiles.*] /
+# [network] keys and the AH_SANDBOX_* variables, read from the clap and config
+# sources; plus the checkers' own tests (negative controls on fixture pages).
+verify_docs_sandbox_reference:
+    node --test tests/docs_internal_links_test.mjs tests/docs_sandbox_reference_test.mjs
+    node scripts/verify-docs-sandbox-reference.mjs
+
+# The user-documentation gate: build the docs site (Next.js static export and
+# Pagefind index), then check internal cross-references, the sandboxing pages
+# against the CLI and configuration code, external links, and search indexing.
+user_docs_build_and_link_check: docs-site-build verify_docs_internal_links verify_docs_sandbox_reference verify_docs_site_lychee verify_docs_search_indexing
 
 # Build Agent Harbor Dev site (Next.js static export)
 website-build:

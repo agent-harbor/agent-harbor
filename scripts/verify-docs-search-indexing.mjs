@@ -30,6 +30,41 @@ const requiredQueries = [
     query: 'agent harbor vim neovim install',
     expectedPath: '/editor-support/vim',
   },
+  // The sandboxing pages: the feature overview, its threat model, the
+  // `ah sandbox` reference, the per-agent guides and the troubleshooting
+  // recipes must each be reachable from the site search.
+  {
+    query: 'sandbox profile',
+    expectedPath: '/features/sandboxing',
+  },
+  {
+    query: 'sandbox threat model',
+    expectedPath: '/features/sandboxing/threat-model',
+  },
+  {
+    query: 'ah sandbox print-sandbox-spec',
+    expectedPath: '/cli/commands/sandbox',
+  },
+  {
+    query: 'run claude code sandboxed',
+    expectedPath: '/guides/sandboxed-agents/claude-code',
+  },
+  {
+    query: 'run codex sandboxed',
+    expectedPath: '/guides/sandboxed-agents/codex',
+  },
+  {
+    query: 'run goose sandboxed',
+    expectedPath: '/guides/sandboxed-agents/goose',
+  },
+  {
+    query: 'kvm acceleration sandbox',
+    expectedPath: '/guides/troubleshooting/sandboxing',
+  },
+  {
+    query: 'request-domain egress',
+    expectedPath: '/guides/troubleshooting/sandboxing',
+  },
 ];
 
 function normalizeUrl(value) {
@@ -89,7 +124,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log('Docs search indexing verified for editor-support queries.');
+  console.log('Docs search indexing verified for the editor-support and sandboxing queries.');
 }
 
 main().catch(error => {
