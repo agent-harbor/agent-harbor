@@ -785,6 +785,32 @@ pub(crate) fn apply_sqlite_connect_hook(
     }
 }
 
+/// A process-wide adjustment of the options of each SQLite pool this crate
+/// opens on a file: given the pool's name (`notification` for the store's
+/// pool, `notification_poll` for its background polls) and its options, the
+/// options to use. The hub installs one that reads each connection's page
+/// cache when it is released (`ah_local_db::db_status::observe_named_sqlite_pool`;
+/// `specs/State-Persistence.md` § Concurrency and Locking), so this crate
+/// needs no knowledge of it.
+pub type SqlitePoolObserver = fn(&'static str, SqlitePoolOptions) -> SqlitePoolOptions;
+
+static SQLITE_POOL_OBSERVER: std::sync::OnceLock<SqlitePoolObserver> = std::sync::OnceLock::new();
+
+/// Install this process's [`SqlitePoolObserver`], once; a second install is
+/// ignored. Pools opened before it are not observed.
+pub fn install_sqlite_pool_observer(observer: SqlitePoolObserver) {
+    let _ = SQLITE_POOL_OBSERVER.set(observer);
+}
+
+/// `options` of the pool `name`, adjusted by the process's
+/// [`SqlitePoolObserver`] when one is installed.
+fn observe_sqlite_pool(name: &'static str, options: SqlitePoolOptions) -> SqlitePoolOptions {
+    match SQLITE_POOL_OBSERVER.get() {
+        Some(observer) => observer(name, options),
+        None => options,
+    }
+}
+
 /// sqlx-backed CRUD store for notification routes (and stubs for
 /// notifications + deliveries; those operations land in A.2).
 ///
@@ -848,6 +874,70 @@ enum InboxBackend {
     /// the inbox is hub state. The SQLite `notifications` and
     /// `notification_deliveries` tables are then never read or written.
     Postgres(sqlx::PgPool),
+}
+
+/// A `BEGIN IMMEDIATE` transaction on one pooled connection (production
+/// hotfix HF11, 0.6.18), the shape of `ah_local_db`'s `ImmediateTx`.
+///
+/// sqlx 0.8.0's `Pool::begin` issues a deferred `BEGIN` and has no
+/// `begin_with`, so the immediate transaction is opened by hand. A pooled
+/// connection must never go back to the pool with it open: for up to the
+/// connection's lifetime it would hold the write lock and pin the WAL. So
+/// the connection is in the guard before `BEGIN IMMEDIATE` is sent; a failed
+/// `COMMIT` is rolled back; and a guard dropped before its end (its future
+/// cancelled, or a panic) detaches (closes) the connection, which rolls the
+/// transaction back, instead of returning it to the pool. A connection is
+/// returned only after a `BEGIN` that failed (nothing open), a `COMMIT` or a
+/// `ROLLBACK` that succeeded.
+struct ImmediateTx {
+    conn: Option<sqlx::pool::PoolConnection<Sqlite>>,
+}
+
+impl ImmediateTx {
+    async fn begin(pool: &SqlitePool) -> Result<Self, StoreError> {
+        let mut tx = Self {
+            conn: Some(pool.acquire().await?),
+        };
+        if let Err(error) = sqlx::query("BEGIN IMMEDIATE").execute(tx.conn()).await {
+            // No transaction was opened: the connection goes back as it is.
+            drop(tx.conn.take());
+            return Err(error.into());
+        }
+        Ok(tx)
+    }
+
+    fn conn(&mut self) -> &mut sqlx::SqliteConnection {
+        self.conn.as_mut().expect("the transaction is open until commit or rollback")
+    }
+
+    async fn commit(mut self) -> Result<(), StoreError> {
+        match sqlx::query("COMMIT").execute(self.conn()).await {
+            Ok(_) => {
+                drop(self.conn.take());
+                Ok(())
+            }
+            Err(error) => {
+                self.rollback().await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Roll back; when even that fails, the dropped guard detaches the
+    /// connection.
+    async fn rollback(mut self) {
+        if sqlx::query("ROLLBACK").execute(self.conn()).await.is_ok() {
+            drop(self.conn.take());
+        }
+    }
+}
+
+impl Drop for ImmediateTx {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            drop(conn.detach());
+        }
+    }
 }
 
 impl NotificationStore {
@@ -940,6 +1030,44 @@ impl NotificationStore {
         Ok(rows.iter().map(|row| (row.get("id"), row.get("org_id"))).collect())
     }
 
+    /// The distinct `responsibility:<label>` references `org_id`'s
+    /// `AlertsDigest` notifications created at or after `since` were addressed
+    /// to, whatever their state: the responsibilities a daemon reconnecting
+    /// to the hub may hold a standing entry of
+    /// (Agent-Notification-Channel.md ANC-AREQ3).
+    pub async fn digest_references_since(
+        &self,
+        org_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        let kind = notification_kind_as_str(NotificationKind::AlertsDigest);
+        let recipient_ids: Vec<String> = if let InboxBackend::Postgres(pg) = &self.inbox {
+            crate::postgres_inbox::session_recipient_ids_since(pg, org_id, kind, since).await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT DISTINCT recipient_id FROM notifications \
+                 WHERE org_id = ? AND recipient_kind = 'session' AND kind = ? \
+                   AND created_at >= ?",
+            )
+            .bind(org_id)
+            .bind(kind)
+            .bind(since.to_rfc3339())
+            .fetch_all(&self.pool)
+            .await?
+        };
+        // `recipient_id` is `<session id>/<reference>`
+        // (`NotificationRecipient::id_str`).
+        let mut references: Vec<String> = recipient_ids
+            .iter()
+            .filter_map(|id| id.split_once('/').map(|(_, reference)| reference))
+            .filter(|reference| reference.starts_with("responsibility:"))
+            .map(str::to_string)
+            .collect();
+        references.sort();
+        references.dedup();
+        Ok(references)
+    }
+
     /// Convenience constructor that opens a SqlitePool against the
     /// supplied database URL (a `sqlite:...` URL or a raw filesystem
     /// path) and runs the embedded migrations.  Used by the rest-server
@@ -970,12 +1098,15 @@ impl NotificationStore {
             .busy_timeout(Duration::from_secs(5));
         let file = options.get_filename().to_path_buf();
         let options = apply_sqlite_connect_hook(&file, options);
-        let pool = SqlitePoolOptions::new()
-            .min_connections(1)
-            .max_connections(4)
-            .acquire_timeout(Duration::from_secs(10))
-            .connect_with(options)
-            .await?;
+        let pool = observe_sqlite_pool(
+            "notification",
+            SqlitePoolOptions::new()
+                .min_connections(1)
+                .max_connections(4)
+                .acquire_timeout(Duration::from_secs(10)),
+        )
+        .connect_with(options)
+        .await?;
         ensure_wal(&pool).await?;
         let store = Self::new(pool);
         store.run_migrations().await?;
@@ -1011,13 +1142,14 @@ impl NotificationStore {
         let options = apply_sqlite_connect_hook(&file, options);
         let prepared = std::sync::Arc::new(tokio::sync::OnceCell::<()>::new());
         let prepare_options = options.clone();
-        let pool = SqlitePoolOptions::new()
+        let pool_options = SqlitePoolOptions::new()
             .min_connections(0)
             .max_connections(4)
             // RA-M7b: what a wrapper reads (the retraction lookup, the wait
             // gate's log) it reads for a moment; no descriptor stays open.
             .idle_timeout(Some(Duration::from_secs(5)))
-            .acquire_timeout(Duration::from_secs(10))
+            .acquire_timeout(Duration::from_secs(10));
+        let pool = observe_sqlite_pool("notification", pool_options)
             .after_connect(move |_connection, _metadata| {
                 let prepared = prepared.clone();
                 let options = prepare_options.clone();
@@ -1062,12 +1194,15 @@ impl NotificationStore {
             let idle = Some(Duration::from_secs(60));
             match &self.inbox {
                 InboxBackend::Sqlite => PollPool::Sqlite(
-                    SqlitePoolOptions::new()
-                        .min_connections(0)
-                        .max_connections(1)
-                        .idle_timeout(idle)
-                        .acquire_timeout(Duration::from_secs(10))
-                        .connect_lazy_with(quiet_sqlite_options(&self.pool)),
+                    observe_sqlite_pool(
+                        "notification_poll",
+                        SqlitePoolOptions::new()
+                            .min_connections(0)
+                            .max_connections(1)
+                            .idle_timeout(idle)
+                            .acquire_timeout(Duration::from_secs(10)),
+                    )
+                    .connect_lazy_with(quiet_sqlite_options(&self.pool)),
                 ),
                 InboxBackend::Postgres(pg) => PollPool::Postgres(
                     sqlx::postgres::PgPoolOptions::new()
@@ -1087,6 +1222,16 @@ impl NotificationStore {
     /// dependency wiring.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// The pool of the background polls when the inbox is on SQLite, made on
+    /// first use (for tests of the pool's options and observer).
+    #[doc(hidden)]
+    pub fn sqlite_poll_pool(&self) -> Option<&SqlitePool> {
+        match self.poll_pool() {
+            PollPool::Sqlite(pool) => Some(pool),
+            PollPool::Postgres(_) => None,
+        }
     }
 
     /// Whether the database already holds the current notification schema,
@@ -2165,8 +2310,8 @@ impl NotificationStore {
         if let InboxBackend::Postgres(pg) = &self.inbox {
             return crate::postgres_inbox::update_payload_extras(pg, org_id, id, update).await;
         }
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let conn = tx.conn();
         let result: Result<(), StoreError> = async {
             let row = sqlx::query("SELECT payload FROM notifications WHERE id = ? AND org_id = ?")
                 .bind(id.to_string())
@@ -2195,12 +2340,9 @@ impl NotificationStore {
         }
         .await;
         match result {
-            Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(())
-            }
+            Ok(()) => tx.commit().await,
             Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                tx.rollback().await;
                 Err(error)
             }
         }
@@ -3222,5 +3364,120 @@ mod tests {
             .await
             .expect("list empty none-of");
         assert_eq!(empty_none_of.len(), 3);
+    }
+
+    /// HF11: a store over ONE pooled connection, so the connection an update
+    /// used is the one the next acquire gets. Rollback journal (not WAL), so a
+    /// reader's shared lock makes a COMMIT fail with `SQLITE_BUSY`.
+    async fn one_connection_store() -> (NotificationStore, SqlitePool, TempDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("nr.sqlite");
+        let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))
+            .expect("parse")
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete)
+            .busy_timeout(Duration::from_millis(200));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("pool");
+        let store = NotificationStore::new(pool.clone());
+        store.run_migrations().await.expect("migrate");
+        (store, pool, tmp)
+    }
+
+    /// Whether the pool's connection is free of an open transaction: a new
+    /// `BEGIN IMMEDIATE` on it succeeds.
+    async fn pooled_connection_has_no_open_transaction(pool: &SqlitePool) -> Result<(), String> {
+        let mut conn = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
+            .await
+            .map_err(|_| "the pool's connection was not returned".to_string())?
+            .map_err(|e| format!("acquire: {e}"))?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("the pooled connection is still in a transaction: {e}"))?;
+        sqlx::query("ROLLBACK").execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// HF11 (1): a `COMMIT` that fails (`SQLITE_BUSY`: a reader holds the
+    /// shared lock) leaves no transaction open on the pooled connection.
+    #[tokio::test]
+    async fn a_failed_commit_leaves_no_open_transaction_on_the_pooled_connection() {
+        let (store, pool, tmp) = one_connection_store().await;
+        let notif = store
+            .create_notification("t", &notification_of_kind(NotificationKind::TaskCompletion))
+            .await
+            .expect("create");
+
+        use sqlx::ConnectOptions as _;
+        let reader_options = SqliteConnectOptions::from_str(&format!(
+            "sqlite:{}",
+            tmp.path().join("nr.sqlite").display()
+        ))
+        .expect("parse")
+        .busy_timeout(Duration::from_millis(200));
+        let mut reader = reader_options.connect().await.expect("reader");
+        sqlx::query("BEGIN").execute(&mut reader).await.expect("begin reader");
+        let _: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
+            .fetch_one(&mut reader)
+            .await
+            .expect("the reader takes the shared lock");
+
+        let written = store.set_payload_extra("t", notif.id, "k", serde_json::json!("v")).await;
+        assert!(
+            written.is_err(),
+            "the COMMIT must fail while the reader holds its lock"
+        );
+
+        // While the reader still holds its lock: the old code returned the
+        // connection with the failed COMMIT's transaction open (writers wait
+        // on it); HF11 rolled it back.
+        pooled_connection_has_no_open_transaction(&pool)
+            .await
+            .expect("no open transaction while the reader holds its lock");
+
+        sqlx::query("COMMIT").execute(&mut reader).await.expect("the reader ends");
+        pooled_connection_has_no_open_transaction(&pool)
+            .await
+            .expect("no open transaction");
+    }
+
+    /// HF11 (2): an update dropped between `BEGIN IMMEDIATE` and `COMMIT`
+    /// (here by a panic inside the transaction, which drops the future as a
+    /// cancellation does) leaves no transaction open on the pooled connection.
+    #[tokio::test]
+    async fn an_update_dropped_mid_transaction_leaves_no_open_transaction() {
+        let (store, pool, _tmp) = one_connection_store().await;
+        let notif = store
+            .create_notification("t", &notification_of_kind(NotificationKind::TaskCompletion))
+            .await
+            .expect("create");
+
+        let dropped = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .update_payload_extras("t", notif.id, |_| {
+                        panic!("dropped between BEGIN IMMEDIATE and COMMIT")
+                    })
+                    .await
+            }
+        })
+        .await;
+        assert!(
+            dropped.is_err(),
+            "the update's future was dropped mid-transaction"
+        );
+
+        pooled_connection_has_no_open_transaction(&pool)
+            .await
+            .expect("no open transaction");
+        store
+            .set_payload_extra("t", notif.id, "k", serde_json::json!("v"))
+            .await
+            .expect("a later update commits");
     }
 }

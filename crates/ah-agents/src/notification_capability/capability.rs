@@ -27,7 +27,7 @@
 //!   to start a long-running command whose stdout lines reach the
 //!   conversation *as they arrive* while the agent keeps working — per
 //!   [`VERIFIED_STREAM_WATCH_TOOLS`]. It is what the LLM API proxy's
-//!   first-response monitor bootstrap calls `ah agent monitor` under
+//!   first-response monitor bootstrap calls `ah agent notifications` under
 //!   (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
 //!   bootstrap"), and each verified row also records **whether the agent can
 //!   receive and act on that output while a foreground command is in
@@ -240,8 +240,9 @@ pub struct VerifiedStreamWatchContract {
     pub conversation: Option<ConversationRecord>,
     /// The tool the harness checks the stream-watching command's permission
     /// against, when it applies a shell tool's permission rules to it: the
-    /// launch then allows exactly the bootstrapped command under that tool's
-    /// rules (Claude Code: an exact `Bash(<command>)` allow rule).
+    /// launch then allows the bootstrapped command, alone or with further
+    /// arguments, under that tool's rules (Claude Code: a `Bash(<command>:*)`
+    /// prefix allow rule).
     pub permission_tool: Option<&'static str>,
     /// What the claim was checked against.
     pub evidence: &'static str,
@@ -495,7 +496,7 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
         agent: "gemini",
         boundary: InjectionBoundary::NextTurn,
         first: "0.40.1",
-        last: "0.66.0-nightly.20261013.g204db94ae",
+        last: "0.68.0",
         evidence: "packages/core/src/core/client.ts: `BeforeAgent` fires once per user prompt \
                    (`hasFiredBeforeAgent`), `AfterAgent` once at the end of the turn — only on \
                    the outermost call with no pending tool calls — and the TUI returns to idle \
@@ -509,7 +510,13 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
                    a PTY); a CR within 40 ms of a paste becomes a newline (InputPrompt.tsx), so \
                    the recorder's 500 ms submit gap is required; Enter during a turn queues the \
                    text for the next turn (useMessageQueue.ts). The verified hook (0.64.0+) \
-                   outranks this row",
+                   outranks this row. Extended to 0.68.0 (SAC-M8, 2026-12-09): the real \
+                   0.68.0 in its TUI under Agent Harbor's recorder, launched with a command \
+                   line as its interactive prompt against the llm-api-proxy scenario stand-in \
+                   (milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M8 \
+                   Verification): the first turn carried the session preamble alone, the \
+                   recorder saw it end through the installed `BeforeAgent` / `AfterAgent` \
+                   hooks and typed the line as a turn of its own, which Gemini CLI expanded",
         hooks: TuiTurnSignal::Install(TurnHookFormat::Gemini),
     },
     VerifiedTuiInjection {
@@ -560,27 +567,40 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
         agent: "copilot",
         boundary: InjectionBoundary::NextTurn,
         first: "1.0.40",
-        last: "1.0.40",
+        last: "1.0.105",
         evidence: "the app.js the installed github-copilot-cli 1.0.40 (the dev shell's \
                    `copilot`) unpacks: hooks from `$COPILOT_HOME/hooks/**/*.json` run as \
                    `bash --norc --noprofile -c`; `userPromptSubmitted` fires at the start of \
                    `runAgenticLoop`, `agentStop` at its end after every tool call (skipped on \
                    abort, rejection or error, which leaves the session without a boundary \
                    until its next turn end); the input hook writes ESC [ ? 2004 h on mount \
-                   (observed under a PTY); no other build was inspected",
+                   (observed under a PTY). Extended to 1.0.105 (SAC-M8, 2026-12-09): the \
+                   package the real 1.0.105 unpacks names `userPromptSubmitted` and \
+                   `agentStop` (changelog.json, copilot-sdk) and writes ESC [ ? 2004 h \
+                   (cli-main.js); run in its TUI under Agent Harbor's recorder with a command \
+                   line as its interactive prompt, against the llm-api-proxy scenario \
+                   stand-in, its first turn carried the session preamble alone, the recorder \
+                   saw it end through the installed hooks and typed the line as a turn of its \
+                   own, which Copilot CLI expanded (SAC-M8 Verification). The builds between \
+                   1.0.40 and 1.0.105 were not inspected",
         hooks: TuiTurnSignal::Install(TurnHookFormat::Copilot),
     },
     VerifiedTuiInjection {
         agent: "cursor-cli",
         boundary: InjectionBoundary::NextTurn,
         first: "2026.01.17",
-        last: "2026.10.14",
+        last: "2026.11.10-731fb78",
         evidence: "the cursor-agent bundles of every installed build 2026-01-17..=2026.10.14 \
                    (190.index.js, 7000.index.js, 9494.index.js): `beforeSubmitPrompt` and \
                    `stop` hooks from `~/.cursor/hooks.json`, run in the interactive TUI, `stop` \
                    after the turn's stream with status completed / aborted / error; the prompt \
                    input writes ESC [ ? 2004 h on mount; Enter while busy queues a follow-up \
-                   for after `stop` (the 2026-01-02 build has no `stop` hook)",
+                   for after `stop` (the 2026-01-02 build has no `stop` hook). Extended to \
+                   2026.11.10-731fb78 (SAC-M8, 2026-12-09): the real build in its TUI under \
+                   Agent Harbor's recorder, launched with a command line as its interactive \
+                   prompt against the llm-api-proxy scenario stand-in: its first turn carried \
+                   the session preamble alone, the recorder saw it end through the installed \
+                   hooks and typed the line as a turn of its own, which Cursor CLI expanded",
         hooks: TuiTurnSignal::Install(TurnHookFormat::Cursor),
     },
     VerifiedTuiInjection {
@@ -601,7 +621,7 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
         agent: "open_code",
         boundary: InjectionBoundary::NextTurn,
         first: "1.1.30",
-        last: "1.19.0",
+        last: "1.19.5",
         evidence: "the installed opencode 1.1.30, 1.14.31, 1.16.2, 1.17.9 and 1.19.0 binaries: \
                    `SessionStatus.set` publishes `session.status` busy / retry / idle on the \
                    plugin bus (idle when the runner finishes, also on error), plugins load \
@@ -609,7 +629,12 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
                    `$XDG_CONFIG_HOME/opencode`, and a child session has a `parentID`; the TUI \
                    emits ESC [ ? 2004 h (observed from the real 1.19.0 under a PTY); Enter \
                    while busy queues the message (\" QUEUED \"). `experimental.hook` \
-                   `session_completed` is schema-only and gone from 1.14.31",
+                   `session_completed` is schema-only and gone from 1.14.31. Extended to 1.19.5 \
+                   (SAC-M8, 2026-12-09): the real 1.19.5 in its TUI under Agent Harbor's \
+                   recorder, launched with a command line as its interactive prompt against \
+                   the llm-api-proxy scenario stand-in: its first turn carried the session \
+                   preamble alone, the recorder saw it end through the installed plugin and \
+                   typed the line as a turn of its own, which OpenCode expanded",
         hooks: TuiTurnSignal::Install(TurnHookFormat::OpenCode),
     },
 ];
@@ -670,7 +695,7 @@ pub enum TuiTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NotificationTier {
-    /// The agent tails `ah agent monitor` continuously.
+    /// The agent tails `ah agent notifications` continuously.
     NativeStream,
     /// An Agent-Harbor-installed hook drains the queue at the agent's next
     /// tool call or model step.
@@ -843,7 +868,7 @@ impl NotificationCapability {
         }
     }
 
-    /// Whether the agent receives and can act on `ah agent monitor` output
+    /// Whether the agent receives and can act on `ah agent notifications` output
     /// while a foreground command is in flight. `false` unless a verified
     /// stream contract says so: an agent whose tool was not verified for
     /// this version, or that has none, is assumed to be blocked by a
@@ -899,7 +924,7 @@ impl NotificationCapability {
     ///
     /// A verified background stream-watching tool is `native-stream` when the
     /// agent's traffic passes the LLM API proxy: the proxy's first-response
-    /// bootstrap starts `ah agent monitor` under that tool. Unproxied, nothing
+    /// bootstrap starts `ah agent notifications` under that tool. Unproxied, nothing
     /// starts the monitor for the agent, and the tier falls through to the
     /// rest of the chain.
     ///
@@ -1279,7 +1304,7 @@ mod tests {
 
     /// The record's answer for `[anti_halting.process_timeouts] mode = "auto"`
     /// (Agent Notification Channel M11): Claude Code at a verified version
-    /// cannot act on `ah agent monitor` output during a foreground command, so
+    /// cannot act on `ah agent notifications` output during a foreground command, so
     /// its foreground stalls resolve to `auto_background`; neither can an
     /// unverified version or an agent with no verified stream tool; a verified
     /// row that can resolves to `monitor`. Pins the record → resolution path

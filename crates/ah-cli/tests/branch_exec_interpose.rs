@@ -258,12 +258,19 @@ fn f1_interpose_branches_of_two_repositories_keep_their_sessions() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let a = id(&world.create_unhinted(&world.source, &runtime));
-    world.exec_ok(&a, "echo a > f");
-    let b = id(&world.create_unhinted(&other, &runtime));
-    world.exec_ok(&b, "echo b > f");
-    let a2 = id(&world.create_unhinted(&world.source, &runtime));
-    world.exec_ok(&a2, "echo a2 > f");
+    // Each step's duration goes to a log of this case's own, so a run that
+    // stalls (the third m3 session, 2026-11-27) shows where.
+    let mut trace = StepTrace::new("f1_interpose_branches_of_two_repositories_keep_their_sessions");
+    let a = trace.step("create A", || {
+        id(&world.create_unhinted(&world.source, &runtime))
+    });
+    trace.step("write A", || world.exec_ok(&a, "echo a > f"));
+    let b = trace.step("create B", || id(&world.create_unhinted(&other, &runtime)));
+    trace.step("write B", || world.exec_ok(&b, "echo b > f"));
+    let a2 = trace.step("create A2", || {
+        id(&world.create_unhinted(&world.source, &runtime))
+    });
+    trace.step("write A2", || world.exec_ok(&a2, "echo a2 > f"));
 
     assert_eq!(
         world.exec_ok(&a, "cat f"),
@@ -274,11 +281,11 @@ fn f1_interpose_branches_of_two_repositories_keep_their_sessions() {
     assert_eq!(world.exec_ok(&a2, "cat f"), "a2\n", "A2 keeps its session");
     assert!(!world.source.join("f").exists() && !other.join("f").exists());
 
-    world.delete(&b);
+    trace.step("delete B", || world.delete(&b));
     assert_eq!(world.exec_ok(&a, "cat f"), "a\n", "deleting B leaves A");
     assert_eq!(world.exec_ok(&a2, "cat f"), "a2\n", "deleting B leaves A2");
-    world.delete(&a);
-    world.delete(&a2);
+    trace.step("delete A", || world.delete(&a));
+    trace.step("delete A2", || world.delete(&a2));
 
     let sessions = runtime.join("agentharborfs-interpose-sessions");
     let left: Vec<PathBuf> = std::fs::read_dir(&sessions)
@@ -671,4 +678,42 @@ fn f1_macos_auto_without_fskit_records_an_interpose_binding() {
     assert_eq!(world.exec_ok(&b, "cat f"), "m\n");
     assert!(!world.source.join("f").exists(), "the source is untouched");
     world.delete(&b);
+}
+
+/// The duration of each step of one case, written to a log file of its own
+/// under the system temporary directory (its path goes to stderr once).
+struct StepTrace {
+    file: std::fs::File,
+    started: std::time::Instant,
+}
+
+impl StepTrace {
+    fn new(case: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{case}-{}.trace.log", std::process::id()));
+        let file = std::fs::File::create(&path).expect("step trace log");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "step trace: {}", path.display());
+        Self {
+            file,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn step<T>(&mut self, name: &str, f: impl FnOnce() -> T) -> T {
+        use std::io::Write as _;
+        let _ = writeln!(
+            self.file,
+            "{:>8.1}s start {name}",
+            self.started.elapsed().as_secs_f64()
+        );
+        let step = std::time::Instant::now();
+        let out = f();
+        let _ = writeln!(
+            self.file,
+            "{:>8.1}s done  {name} ({:.1}s)",
+            self.started.elapsed().as_secs_f64(),
+            step.elapsed().as_secs_f64()
+        );
+        out
+    }
 }

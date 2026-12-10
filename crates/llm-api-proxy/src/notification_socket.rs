@@ -161,6 +161,15 @@ pub enum ExpectedEventRequest {
     /// `SessionEvent::BudgetCircuitBreakerTripped` for a tripped breaker. Appended last
     /// so the SSZ union indices of the earlier variants are unchanged.
     SpendSignal(SpendSignalData),
+    /// What answer was held in the [`Self::RateLimitAbsorbed`] episode that
+    /// follows it (Session-Analytics M7 D2): a rate limit or an overload,
+    /// which the shipped [`RateLimitAbsorbedData`] layout cannot carry. Sent
+    /// only on a connection whose reader declared it reads it
+    /// ([`NOTIFICATION_HOLD_REASON_ENV`]), immediately before its episode,
+    /// because a reader that predates it ends its connection on a frame it
+    /// cannot decode. Appended last so the SSZ union indices of the earlier
+    /// variants are unchanged.
+    RateLimitAbsorbedReason(RateLimitAbsorbedReasonData),
     /// A held provider-overload sequence of the session (HD-AREQ6,
     /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
     /// could not absorb"): a hand-off the proxy delivered to the agent at
@@ -385,11 +394,35 @@ pub const NOTIFICATION_USAGE_TIMING_ENV: &str = "AH_NOTIFICATION_USAGE_TIMING";
 /// same name.
 pub const NOTIFICATION_OVERLOAD_HOLD_ENV: &str = "AH_NOTIFICATION_OVERLOAD_HOLD";
 
+/// The environment variable a recorder exports to the command it records to
+/// declare that it reads [`ExpectedEventRequest::RateLimitAbsorbedReason`]:
+/// the notification endpoints it reads, as a platform path list, exactly like
+/// [`NOTIFICATION_USAGE_TIMING_ENV`] (and for the same reason: a recorder of an
+/// older build is never sent a frame it cannot decode). The recorder's
+/// `ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV` is the same
+/// name.
+pub const NOTIFICATION_HOLD_REASON_ENV: &str = "AH_NOTIFICATION_HOLD_REASON";
+
 /// Whether the reader of `endpoint` declared, in `declared` (the value of
-/// [`NOTIFICATION_USAGE_TIMING_ENV`] or [`NOTIFICATION_OVERLOAD_HOLD_ENV`]),
-/// that it reads the frame that variable stands for.
+/// [`NOTIFICATION_USAGE_TIMING_ENV`], [`NOTIFICATION_OVERLOAD_HOLD_ENV`] or
+/// [`NOTIFICATION_HOLD_REASON_ENV`]), that it reads the frame that variable
+/// stands for: whether the platform path list `declared` names `endpoint`.
 pub fn reader_declared(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
     declared.is_some_and(|declared| std::env::split_paths(declared).any(|path| path == endpoint))
+}
+
+/// Whether the reader of `endpoint` declared, in `declared` (the value of
+/// [`NOTIFICATION_USAGE_TIMING_ENV`]), that it reads
+/// [`ExpectedEventRequest::LlmUsageTiming`].
+pub fn reads_usage_timing(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
+    reader_declared(declared, endpoint)
+}
+
+/// Whether the reader of `endpoint` declared, in `declared` (the value of
+/// [`NOTIFICATION_HOLD_REASON_ENV`]), that it reads
+/// [`ExpectedEventRequest::RateLimitAbsorbedReason`].
+pub fn reads_hold_reason(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
+    reader_declared(declared, endpoint)
 }
 
 /// The declarations a server read when it was bound: for each frame an older
@@ -400,6 +433,8 @@ struct ReaderDeclarations {
     usage_timing: Option<std::ffi::OsString>,
     /// [`NOTIFICATION_OVERLOAD_HOLD_ENV`].
     overload_hold: Option<std::ffi::OsString>,
+    /// [`NOTIFICATION_HOLD_REASON_ENV`].
+    hold_reason: Option<std::ffi::OsString>,
 }
 
 impl ReaderDeclarations {
@@ -408,36 +443,55 @@ impl ReaderDeclarations {
         Self {
             usage_timing: std::env::var_os(NOTIFICATION_USAGE_TIMING_ENV),
             overload_hold: std::env::var_os(NOTIFICATION_OVERLOAD_HOLD_ENV),
+            hold_reason: std::env::var_os(NOTIFICATION_HOLD_REASON_ENV),
         }
     }
 
     /// What the reader of `endpoint` declared it reads.
-    fn of(&self, endpoint: &Path) -> ReaderReads {
-        ReaderReads {
-            usage_timing: reader_declared(self.usage_timing.as_deref(), endpoint),
+    fn of(&self, endpoint: &Path) -> ReaderFrames {
+        ReaderFrames {
+            usage_timing: reads_usage_timing(self.usage_timing.as_deref(), endpoint),
             overload_hold: reader_declared(self.overload_hold.as_deref(), endpoint),
+            hold_reason: reads_hold_reason(self.hold_reason.as_deref(), endpoint),
         }
     }
 }
 
-/// The frames one connection's reader declared it reads, beyond those every
-/// shipped reader decodes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ReaderReads {
-    /// [`ExpectedEventRequest::LlmUsageTiming`].
-    usage_timing: bool,
+/// The frames a connection's reader declared it reads beyond the layouts
+/// every reader shares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReaderFrames {
+    /// [`ExpectedEventRequest::LlmUsageTiming`] ([`reads_usage_timing`]).
+    pub(crate) usage_timing: bool,
     /// [`ExpectedEventRequest::OverloadHold`].
-    overload_hold: bool,
+    pub(crate) overload_hold: bool,
+    /// [`ExpectedEventRequest::RateLimitAbsorbedReason`]
+    /// ([`reads_hold_reason`]).
+    pub(crate) hold_reason: bool,
 }
 
 /// The frames that deliver `request` to a reader: the request alone, or,
 /// for a reader that reads [`ExpectedEventRequest::LlmUsageTiming`], an
-/// `LlmApiCall` whose response streamed usage preceded by its time. An
+/// `LlmApiCall` whose response streamed usage preceded by its time, and for
+/// one that reads [`ExpectedEventRequest::RateLimitAbsorbedReason`], an
+/// absorbed episode whose reason is known preceded by its reason. An
 /// [`ExpectedEventRequest::OverloadHold`] reaches only a reader that declared
 /// it reads it; any other gets nothing for it.
-fn frames_for(request: ExpectedEventRequest, reads: ReaderReads) -> Vec<ExpectedEventRequest> {
+fn frames_for(request: ExpectedEventRequest, reads: ReaderFrames) -> Vec<ExpectedEventRequest> {
     if matches!(request, ExpectedEventRequest::OverloadHold(_)) && !reads.overload_hold {
         return Vec::new();
+    }
+    if reads.hold_reason {
+        if let ExpectedEventRequest::RateLimitAbsorbed(episode) = &request {
+            if episode.reason != hold_reasons::UNKNOWN {
+                let reason =
+                    ExpectedEventRequest::RateLimitAbsorbedReason(RateLimitAbsorbedReasonData {
+                        upstream_request_id: episode.upstream_request_id.clone(),
+                        reason: episode.reason,
+                    });
+                return vec![reason, request];
+            }
+        }
     }
     if reads.usage_timing {
         if let ExpectedEventRequest::LlmApiCall(call) = &request {
@@ -488,6 +542,51 @@ pub struct RateLimitAbsorbedData {
     pub cumulative_wait_ms: u64,
     /// When the episode ended (ns since the Unix epoch).
     pub received_at_ns: u64,
+    /// What answer was held ([`hold_reasons`]).
+    ///
+    /// Not part of the SSZ layout: the recorder and the capture can be
+    /// different builds, and this layout is the one both shipped. The reason
+    /// reaches a reader that declared it reads it in an
+    /// [`ExpectedEventRequest::RateLimitAbsorbedReason`] frame before the
+    /// episode ([`NOTIFICATION_HOLD_REASON_ENV`]); every other reader decodes
+    /// the episode as before, with the reason unknown.
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub reason: u8,
+}
+
+/// What answer the proxy held in the absorbed episode that follows it
+/// ([`ExpectedEventRequest::RateLimitAbsorbedReason`]), which the shipped
+/// [`RateLimitAbsorbedData`] layout cannot carry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RateLimitAbsorbedReasonData {
+    /// The episode's [`RateLimitAbsorbedData::upstream_request_id`] (UTF-8),
+    /// so the reader matches the reason to the episode it precedes.
+    pub upstream_request_id: Vec<u8>,
+    /// [`RateLimitAbsorbedData::reason`] ([`hold_reasons`]).
+    pub reason: u8,
+}
+
+/// The [`hold_reasons`] code of `reason`.
+pub fn hold_reason_code(reason: ah_rest_api_contract::ProxyHoldReason) -> u8 {
+    match reason {
+        ah_rest_api_contract::ProxyHoldReason::RateLimit => hold_reasons::RATE_LIMIT,
+        ah_rest_api_contract::ProxyHoldReason::Overload => hold_reasons::OVERLOAD,
+    }
+}
+
+/// The codes of [`RateLimitAbsorbedData::reason`]: what answer the proxy held
+/// when it absorbed the episode (Session-Analytics M7 D2), which the
+/// prevented-halts metric counts as `proxy.rate_limit` or `proxy.overload`.
+pub mod hold_reasons {
+    /// Not recorded: a notification of a proxy that predates the reason, or
+    /// one whose reason was not sent to this reader.
+    pub const UNKNOWN: u8 = 0;
+    /// A `429` or another answer in which the provider said the caller is
+    /// sending too much.
+    pub const RATE_LIMIT: u8 = 1;
+    /// A capacity or overload answer: a `529` or `503`, Anthropic's
+    /// `overloaded_error`, OpenAI's `server_is_overloaded`.
+    pub const OVERLOAD: u8 = 2;
 }
 
 /// One notification of the proxy's LLM traffic capture
@@ -1204,10 +1303,12 @@ pub struct NotificationSocketServer {
     /// The endpoint this server binds, for [`reader_declared`]; `None`
     /// when nothing was bound.
     endpoint: Option<std::path::PathBuf>,
-    /// The values of [`NOTIFICATION_USAGE_TIMING_ENV`] and
-    /// [`NOTIFICATION_OVERLOAD_HOLD_ENV`] when the server was bound: the
-    /// endpoints whose readers read [`ExpectedEventRequest::LlmUsageTiming`]
-    /// and [`ExpectedEventRequest::OverloadHold`].
+    /// The values of [`NOTIFICATION_USAGE_TIMING_ENV`],
+    /// [`NOTIFICATION_OVERLOAD_HOLD_ENV`] and [`NOTIFICATION_HOLD_REASON_ENV`]
+    /// when the server was bound: the endpoints whose readers read
+    /// [`ExpectedEventRequest::LlmUsageTiming`],
+    /// [`ExpectedEventRequest::OverloadHold`] and
+    /// [`ExpectedEventRequest::RateLimitAbsorbedReason`].
     readers: ReaderDeclarations,
 }
 
@@ -1301,6 +1402,12 @@ impl NotificationSocketServer {
     /// at bind time (tests, and an embedder that knows its reader).
     pub fn set_overload_hold_readers(&mut self, readers: Option<std::ffi::OsString>) {
         self.readers.overload_hold = readers;
+    }
+
+    /// Replace the declaration read from [`NOTIFICATION_HOLD_REASON_ENV`]
+    /// at bind time (tests, and an embedder that knows its reader).
+    pub fn set_hold_reason_readers(&mut self, readers: Option<std::ffi::OsString>) {
+        self.readers.hold_reason = readers;
     }
 
     /// Get a handle to the per-client task tracker so callers can drain
@@ -1546,7 +1653,7 @@ async fn handle_client_connection(
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
     shutdown: CancellationToken,
     client: ClientFrames,
-    reads: ReaderReads,
+    reads: ReaderFrames,
 ) -> io::Result<()> {
     let (read_half, write_half) = tokio::io::split(stream);
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1558,9 +1665,9 @@ async fn handle_client_connection(
     let send_request = async |stream: &mut tokio::io::WriteHalf<ah_ipc::BoxedIpcStream>,
                               request: ExpectedEventRequest|
            -> io::Result<()> {
-        // A call's usage time goes first, in its own frame, to a reader that
-        // declared it reads one, and an overload notice only to a reader that
-        // declared it reads those (`frames_for`).
+        // A call's usage time and an episode's reason go first, in their own
+        // frames, to a reader that declared it reads them, and an overload
+        // notice only to a reader that declared it reads those (`frames_for`).
         for frame in frames_for(request, reads) {
             let request_bytes = frame.as_ssz_bytes();
             let request_len = request_bytes.len() as u32;
@@ -2979,9 +3086,9 @@ mod tests {
     }
 
     /// SSZ round trip of `ExpectedEventRequest::OverloadHold`, pinned to
-    /// union selector 13: both enums append it after `SpendSignal`, and
-    /// ah-core's mirror test pins the same selector, so a hand-off notice
-    /// decodes in the recorder as itself.
+    /// union selector 14: both enums append it after `RateLimitAbsorbedReason`
+    /// (selector 13), and ah-core's mirror test pins the same selector, so a
+    /// hand-off notice decodes in the recorder as itself.
     #[test]
     fn test_expected_event_request_overload_hold_roundtrip() {
         let data = OverloadHoldData {
@@ -3000,14 +3107,14 @@ mod tests {
         assert_eq!(data.held_ms(), 362_500);
         let request = ExpectedEventRequest::OverloadHold(data.clone());
         let encoded = request.as_ssz_bytes();
-        assert_eq!(encoded[0], 13, "union selector of OverloadHold");
+        assert_eq!(encoded[0], 14, "union selector of OverloadHold");
         let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
         assert_eq!(decoded, ExpectedEventRequest::OverloadHold(data));
     }
 
     /// The probe frames encode to the bytes ah-core's
     /// `test_overload_probe_frames_roundtrip` pins: the answer at union
-    /// selector 14 (after `OverloadHold`), the request at selector 3 (after
+    /// selector 15 (after `OverloadHold`), the request at selector 3 (after
     /// `TurnContext`), with the same field layout, so each decodes on the
     /// other side as itself.
     #[test]
@@ -3021,10 +3128,10 @@ mod tests {
             detail: b"busy".to_vec(),
         });
         let encoded = result.as_ssz_bytes();
-        assert_eq!(encoded[0], 14, "union selector of OverloadProbeResult");
+        assert_eq!(encoded[0], 15, "union selector of OverloadProbeResult");
         assert_eq!(
             hex(&encoded),
-            "0e13000000070000000000000001f701180000007365712d3162757379"
+            "0f13000000070000000000000001f701180000007365712d3162757379"
         );
         assert_eq!(
             ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode"),
@@ -3221,6 +3328,8 @@ mod tests {
             attempts: 3,
             cumulative_wait_ms: 7_000,
             received_at_ns: 1_706_300_000_000_000_000,
+            // Not in the SSZ layout, so the round trip keeps it unknown.
+            reason: hold_reasons::UNKNOWN,
         };
         let request = ExpectedEventRequest::RateLimitAbsorbed(data.clone());
         let encoded = request.as_ssz_bytes();
@@ -3526,9 +3635,10 @@ mod usage_timing_tests {
     }
 
     /// A reader that declared it reads usage timing, and nothing else.
-    const TIMING: ReaderReads = ReaderReads {
+    const TIMING: ReaderFrames = ReaderFrames {
         usage_timing: true,
         overload_hold: false,
+        hold_reason: false,
     };
 
     /// HD-AREQ6: an overload notice reaches only a reader that declared it
@@ -3594,6 +3704,72 @@ mod usage_timing_tests {
         assert_eq!(
             frames_for(ExpectedEventRequest::LlmApiCall(anonymous.clone()), TIMING).len(),
             1
+        );
+    }
+
+    /// A reader that declared it reads usage timing (and nothing newer).
+    fn usage_timing_reader() -> ReaderFrames {
+        ReaderFrames {
+            usage_timing: true,
+            overload_hold: false,
+            hold_reason: false,
+        }
+    }
+
+    /// Session-Analytics M7 D2: an absorbed episode whose reason is known
+    /// reaches a reader that declared it reads the reason as the reason
+    /// frame, then the episode in its shipped layout; every other reader gets
+    /// the episode alone, and an episode of unknown reason sends no reason
+    /// frame. The episode's bytes do not change with the reason, which is not
+    /// part of its layout.
+    #[test]
+    fn a_reader_that_declared_it_gets_the_hold_reason_before_the_episode() {
+        let episode = |reason| RateLimitAbsorbedData {
+            session_id: b"sess".to_vec(),
+            upstream_request_id: b"req-9".to_vec(),
+            attempts: 6,
+            cumulative_wait_ms: 3150,
+            received_at_ns: 7,
+            reason,
+        };
+        let overload = ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::OVERLOAD));
+        let reads = ReaderFrames {
+            usage_timing: true,
+            overload_hold: false,
+            hold_reason: true,
+        };
+        let frames = frames_for(overload.clone(), reads);
+        assert_eq!(
+            frames,
+            vec![
+                ExpectedEventRequest::RateLimitAbsorbedReason(RateLimitAbsorbedReasonData {
+                    upstream_request_id: b"req-9".to_vec(),
+                    reason: hold_reasons::OVERLOAD,
+                }),
+                overload.clone(),
+            ]
+        );
+        // The reason frame is the union member right after `SpendSignal`.
+        let spend = ExpectedEventRequest::SpendSignal(SpendSignalData::default()).as_ssz_bytes();
+        assert_eq!(frames[0].as_ssz_bytes()[0], spend[0] + 1);
+        // The episode keeps its shipped bytes: the reason is not in them.
+        assert_eq!(
+            frames[1].as_ssz_bytes(),
+            ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::UNKNOWN)).as_ssz_bytes()
+        );
+        assert_eq!(
+            frames_for(overload.clone(), usage_timing_reader()),
+            vec![overload]
+        );
+        let unknown = ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::UNKNOWN));
+        assert_eq!(frames_for(unknown.clone(), reads), vec![unknown]);
+        assert_eq!(
+            hold_reason_code(ah_rest_api_contract::ProxyHoldReason::RateLimit),
+            hold_reasons::RATE_LIMIT
+        );
+        assert_eq!(
+            hold_reason_code(ah_rest_api_contract::ProxyHoldReason::Overload),
+            hold_reasons::OVERLOAD
         );
     }
 }

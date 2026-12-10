@@ -147,6 +147,14 @@ pub enum ExpectedEventRequest {
     /// Appended last so the SSZ union indices of the earlier variants are
     /// unchanged. The proxy's copy of this enum carries the same layout.
     SpendSignal(SpendSignalData),
+    /// What answer was held in the [`Self::RateLimitAbsorbed`] episode that
+    /// follows it (Session-Analytics M7 D2). Mirrors the proxy's variant;
+    /// sent only to a recorder that declared it reads it
+    /// ([`NOTIFICATION_HOLD_REASON_ENV`]).
+    /// [`ExpectedEventsClient::recv_request`] folds it into that episode's
+    /// [`RateLimitAbsorbedData::reason`] and never returns it. Appended last
+    /// so the SSZ union indices of the earlier variants are unchanged.
+    RateLimitAbsorbedReason(RateLimitAbsorbedReasonData),
     /// A held provider-overload sequence of the session (HD-AREQ6,
     /// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy
     /// could not absorb"): a hand-off the proxy delivered, another error that
@@ -398,6 +406,13 @@ pub const NOTIFICATION_USAGE_TIMING_ENV: &str = "AH_NOTIFICATION_USAGE_TIMING";
 /// `NOTIFICATION_OVERLOAD_HOLD_ENV` is the same name.
 pub const NOTIFICATION_OVERLOAD_HOLD_ENV: &str = "AH_NOTIFICATION_OVERLOAD_HOLD";
 
+/// The environment variable through which a recorder declares that it reads
+/// [`ExpectedEventRequest::RateLimitAbsorbedReason`]: the notification
+/// endpoints it reads, as a platform path list, exactly like
+/// [`NOTIFICATION_USAGE_TIMING_ENV`]. The proxy's
+/// `NOTIFICATION_HOLD_REASON_ENV` is the same name.
+pub const NOTIFICATION_HOLD_REASON_ENV: &str = "AH_NOTIFICATION_HOLD_REASON";
+
 /// One traffic-source record ([`ExpectedEventRequest::TrafficSourceRecords`]).
 ///
 /// The payload is the JSON of
@@ -432,6 +447,43 @@ pub struct RateLimitAbsorbedData {
     pub cumulative_wait_ms: u64,
     /// When the episode ended (ns since the Unix epoch).
     pub received_at_ns: u64,
+    /// What answer was held ([`hold_reasons`]).
+    ///
+    /// Not part of the SSZ layout: the recorder and the capture can be
+    /// different builds, and this layout is the one both shipped. The reason
+    /// arrives in an [`ExpectedEventRequest::RateLimitAbsorbedReason`] frame
+    /// before the episode, which [`ExpectedEventsClient::recv_request`] folds
+    /// in here; it stays [`hold_reasons::UNKNOWN`] from a capture that
+    /// predates it.
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub reason: u8,
+}
+
+/// What answer the proxy held in the absorbed episode that follows it
+/// ([`ExpectedEventRequest::RateLimitAbsorbedReason`]), which the shipped
+/// [`RateLimitAbsorbedData`] layout cannot carry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RateLimitAbsorbedReasonData {
+    /// The episode's [`RateLimitAbsorbedData::upstream_request_id`] (UTF-8),
+    /// so the reader matches the reason to the episode it precedes.
+    pub upstream_request_id: Vec<u8>,
+    /// [`RateLimitAbsorbedData::reason`] ([`hold_reasons`]).
+    pub reason: u8,
+}
+
+/// The codes of [`RateLimitAbsorbedData::reason`]: what answer the proxy held
+/// when it absorbed the episode (Session-Analytics M7 D2), which the
+/// prevented-halts metric counts as `proxy.rate_limit` or `proxy.overload`.
+pub mod hold_reasons {
+    /// Not recorded: a notification of a proxy that predates the reason, or
+    /// one whose reason was not sent to this reader.
+    pub const UNKNOWN: u8 = 0;
+    /// A `429` or another answer in which the provider said the caller is
+    /// sending too much.
+    pub const RATE_LIMIT: u8 = 1;
+    /// A capacity or overload answer: a `529` or `503`, Anthropic's
+    /// `overloaded_error`, OpenAI's `server_is_overloaded`.
+    pub const OVERLOAD: u8 = 2;
 }
 
 /// One notification of the proxy's LLM traffic capture
@@ -971,6 +1023,9 @@ pub struct ExpectedEventsClient {
     /// The last [`ExpectedEventRequest::LlmUsageTiming`] read, waiting for
     /// the call it precedes.
     pending_usage_timing: Option<LlmUsageTimingData>,
+    /// The last [`ExpectedEventRequest::RateLimitAbsorbedReason`] read,
+    /// waiting for the episode it precedes.
+    pending_hold_reason: Option<RateLimitAbsorbedReasonData>,
     /// The probes sent over this connection that wait for their answer.
     probes: PendingProbes,
 }
@@ -1160,6 +1215,7 @@ impl ExpectedEventsClient {
             },
             pending_usage_timing: None,
             probes: PendingProbes::default(),
+            pending_hold_reason: None,
         }
     }
 
@@ -1243,6 +1299,19 @@ impl ExpectedEventsClient {
                         }
                     }
                     return Ok(ExpectedEventRequest::LlmApiCall(call));
+                }
+                // What the episode that follows held (Session-Analytics M7
+                // D2): kept for it, never returned.
+                ExpectedEventRequest::RateLimitAbsorbedReason(reason) => {
+                    self.pending_hold_reason = Some(reason);
+                }
+                ExpectedEventRequest::RateLimitAbsorbed(mut episode) => {
+                    if let Some(reason) = self.pending_hold_reason.take() {
+                        if reason.upstream_request_id == episode.upstream_request_id {
+                            episode.reason = reason.reason;
+                        }
+                    }
+                    return Ok(ExpectedEventRequest::RateLimitAbsorbed(episode));
                 }
                 request => return Ok(request),
             }
@@ -1512,8 +1581,9 @@ mod tests {
     }
 
     /// SSZ round trip of `ExpectedEventRequest::OverloadHold`, pinned to
-    /// union selector 13: both enums append it after `SpendSignal`, and the
-    /// proxy's own test pins the same selector and field layout.
+    /// union selector 14: both enums append it after `RateLimitAbsorbedReason`
+    /// (selector 13), and the proxy's own test pins the same selector and
+    /// field layout.
     #[test]
     #[serial_test::parallel(env)]
     fn test_expected_event_request_overload_hold_roundtrip() {
@@ -1534,16 +1604,16 @@ mod tests {
         assert_eq!(data.transport_label(), "mitm-websocket");
         let request = ExpectedEventRequest::OverloadHold(data.clone());
         let encoded = request.as_ssz_bytes();
-        assert_eq!(encoded[0], 13, "union selector of OverloadHold");
+        assert_eq!(encoded[0], 14, "union selector of OverloadHold");
         let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
         assert_eq!(decoded, ExpectedEventRequest::OverloadHold(data));
     }
 
-    /// The SSZ bytes of the probe answer, pinned with its union selector 14
+    /// The SSZ bytes of the probe answer, pinned with its union selector 15
     /// (after `OverloadHold`) and its field layout. The proxy's own test pins
     /// the same bytes, so an answer encoded there decodes here as itself.
     const OVERLOAD_PROBE_RESULT_HEX: &str =
-        "0e13000000070000000000000001f701180000007365712d3162757379";
+        "0f13000000070000000000000001f701180000007365712d3162757379";
 
     /// The SSZ bytes of the probe request, pinned with its union selector 3
     /// (after `TurnContext`); the proxy's test pins the same bytes.
@@ -1567,7 +1637,7 @@ mod tests {
             detail: b"busy".to_vec(),
         });
         let encoded = result.as_ssz_bytes();
-        assert_eq!(encoded[0], 14, "union selector of OverloadProbeResult");
+        assert_eq!(encoded[0], 15, "union selector of OverloadProbeResult");
         assert_eq!(hex_of(&encoded), OVERLOAD_PROBE_RESULT_HEX);
         assert_eq!(
             ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode"),
@@ -1644,6 +1714,8 @@ mod tests {
             attempts: 3,
             cumulative_wait_ms: 7_000,
             received_at_ns: 1_706_300_000_000_000_000,
+            // Not in the SSZ layout, so the round trip keeps it unknown.
+            reason: hold_reasons::UNKNOWN,
         };
         let request = ExpectedEventRequest::RateLimitAbsorbed(data.clone());
         let encoded = request.as_ssz_bytes();
@@ -1878,6 +1950,58 @@ mod usage_timing_tests {
             .collect();
         let decoded = ExpectedEventRequest::from_ssz_bytes(&shipped).expect("decode");
         assert_eq!(decoded, ExpectedEventRequest::LlmApiCall(call(0)));
+    }
+
+    /// Session-Analytics M7 D2: a capture that was told the recorder reads
+    /// the hold reason sends it before the absorbed episode; the client sets
+    /// it on the episode and never returns the reason frame. A reason for
+    /// another request sets nothing, and an episode without one keeps the
+    /// unknown reason.
+    #[tokio::test]
+    async fn the_hold_reason_frame_sets_the_reason_of_the_episode_it_precedes() {
+        let reason = |request_id: &[u8], code: u8| {
+            ExpectedEventRequest::RateLimitAbsorbedReason(RateLimitAbsorbedReasonData {
+                upstream_request_id: request_id.to_vec(),
+                reason: code,
+            })
+            .as_ssz_bytes()
+        };
+        let episode = |code: u8| RateLimitAbsorbedData {
+            session_id: b"sess".to_vec(),
+            upstream_request_id: b"req-9".to_vec(),
+            attempts: 6,
+            cumulative_wait_ms: 3150,
+            received_at_ns: 7,
+            reason: code,
+        };
+        let episode_frame =
+            ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::UNKNOWN)).as_ssz_bytes();
+        let mut client = client_reading(vec![
+            reason(b"req-9", hold_reasons::OVERLOAD),
+            episode_frame.clone(),
+            reason(b"another", hold_reasons::RATE_LIMIT),
+            episode_frame.clone(),
+            episode_frame,
+        ])
+        .await;
+        assert_eq!(
+            client.recv_request().await.expect("first"),
+            ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::OVERLOAD))
+        );
+        assert_eq!(
+            client.recv_request().await.expect("second"),
+            ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::UNKNOWN)),
+            "another request's reason"
+        );
+        assert_eq!(
+            client.recv_request().await.expect("third"),
+            ExpectedEventRequest::RateLimitAbsorbed(episode(hold_reasons::UNKNOWN)),
+            "no reason frame"
+        );
+        assert!(matches!(
+            client.recv_request().await,
+            Err(ExpectedEventsClientError::ConnectionClosed)
+        ));
     }
 
     /// A capture that was told the recorder reads the time sends it first;

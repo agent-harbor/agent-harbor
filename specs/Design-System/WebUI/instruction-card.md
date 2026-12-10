@@ -190,7 +190,8 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-15** `N halts prevented` and `N changes recorded · S` have no
   symbol before N (TDP-AREQ24), are shown only when their condition holds
   (halts > 0; snapshots enabled, SVSB-AREQ1), and are buttons with a
-  tooltip naming what they open (Analytics; the recorded-changes browser).
+  tooltip naming what they open (the halts popup, SVSB-AREQ19; the
+  recorded-changes browser).
 
 ### 2.4 The popups and the model dialog
 
@@ -456,7 +457,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
 - **CARD-40** Text area focus: a visible focus state on the card or the
   field (≥ 3:1 ring or border change), never only a caret.
 - **CARD-41** Icon buttons and chips: rest, hover (fill), pressed, focus
-  (2 px ring ≥ 3:1), disabled, and "open" (the chip whose popup is open
+  (the focus ring, 3 px `--focus-ring-width`, ≥ 3:1), disabled, and "open" (the chip whose popup is open
   shows a pressed or selected state while open).
 - **CARD-52** Keyboard: Tab order is view switch → verbosity → chips (model,
   spend, context, halts, changes) → attach → record → options → Go; the

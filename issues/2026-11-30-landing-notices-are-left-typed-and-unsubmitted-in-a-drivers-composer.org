@@ -75,9 +75,19 @@
     =--notify-check= (=fleet-campaign status {host} {window}=). For
     another host it does so only with =--remote-notify=, which needs the
     same SSH. If the composer still holds the notice (its first 40
-    characters, or a paste placeholder), the notice counts as stuck
-    (=landing_notify_stuck_total=), and the registration's manager gets a
-    copy saying so. The queue presses no key itself.
+    characters, or a paste placeholder), the notice counts as stuck.
+  - A stuck notice, from either route, is now submitted (2026-12-04, after
+    inference-node@voice-mgr and mobile-pwa@voice-mgr on
+    nixos-ci-bare-003 sat with one typed for ~3 h). The queue reads the
+    pane and, while the composer still holds the notice, presses Enter on
+    it (=--notify-submit=, =fleet-campaign send {host} {window} --keys
+    --force Enter=), waits =--notify-submit-wait= (5 s) and reads it
+    again, at most =--notify-submit-tries= (3) presses. Once the notice
+    has left the composer it counts as delivered
+    (=landing_notify_stuck_submitted_total=). Only a notice still there
+    after the last press, or on a pane that cannot be read, counts as
+    stuck (=landing_notify_stuck_total=), and the registration's manager
+    gets a copy saying so. Each press is logged.
 
 * Next steps
 

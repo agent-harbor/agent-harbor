@@ -17,6 +17,7 @@ import type { Intent } from '../intent-resolver';
 import type { AhRun, AhRunner } from '../tui-delivery';
 import {
   deliverSessionIntent,
+  fallbackRoute,
   readSessionIntentDelivery,
   readSessionPopupPolicy,
   sessionIntentArgs,
@@ -83,6 +84,32 @@ test.describe('the task page a session intent falls back to', () => {
   test('an account switch opens the account panel', () => {
     expect(taskPageRoute({ form: 'account.switch', session: SESSION })).toBe(
       `/tasks/${SESSION}?panel=account`,
+    );
+  });
+});
+
+test.describe('the fallback of a session intent', () => {
+  // Intents.md (Does) and Handling-AH-URL-Scheme.md (No viewer): with no live viewer
+  // the app opens the session's task page at its panel; a delivered intent opens nothing.
+  test('no viewer opens the task page at the panel the popup names', () => {
+    expect(fallbackRoute(popup('cost'), { kind: 'no-viewer' })).toBe(
+      `/tasks/${SESSION}?panel=cost`,
+    );
+    expect(fallbackRoute(popup('context'), { kind: 'no-viewer' })).toBe(
+      `/tasks/${SESSION}?panel=context`,
+    );
+    expect(fallbackRoute({ form: 'account.switch', session: SESSION }, { kind: 'no-viewer' })).toBe(
+      `/tasks/${SESSION}?panel=account`,
+    );
+  });
+
+  test('a delivered intent opens no page', () => {
+    expect(fallbackRoute(popup('cost'), { kind: 'delivered' })).toBeNull();
+  });
+
+  test('a failed delivery falls back to the task page as well', () => {
+    expect(fallbackRoute(popup('cost'), { kind: 'failed', reason: 'ah is missing' })).toBe(
+      `/tasks/${SESSION}?panel=cost`,
     );
   });
 });
@@ -154,6 +181,23 @@ test.describe('the popup policy of links', () => {
   test('only the answer open lets a link run', async () => {
     expect(await readSessionPopupPolicy(policy(run('open\n')))).toBe('open');
     expect(await readSessionPopupPolicy(policy(run('ask\n')))).toBe('ask');
+  });
+
+  // Intents.md § Open a session popup: the key's default is `open`. With no
+  // layer setting it, `ah config get` answers that the key is not found.
+  // `ah config get` prints a string value JSON-encoded: `"open"`, `"ask"`.
+  test('a quoted value reads as the value', async () => {
+    expect(await readSessionPopupPolicy(policy(run('"open"\n')))).toBe('open');
+    expect(await readSessionPopupPolicy(policy(run('"ask"\n')))).toBe('ask');
+    expect(await readSessionPopupPolicy(policy(run('"garbage"\n')))).toBe('ask');
+  });
+
+  test('an unset key is the default, open', async () => {
+    const unset = run("Configuration key 'intents.from-links.session-popup' not found\n", 1);
+    expect(await readSessionPopupPolicy(policy(unset))).toBe('open');
+    // Another key's answer, or the same answer on success, is not this key unset.
+    const other = run("Configuration key 'some.other.key' not found\n", 1);
+    expect(await readSessionPopupPolicy(policy(other))).toBe('ask');
   });
 
   test('anything else fails closed to ask', async () => {

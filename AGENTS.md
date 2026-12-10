@@ -165,7 +165,11 @@ have been failing, run just that test on `origin/agents` with
 ## Landing on `agents`
 
 Two ways, chosen per branch. The policy is metacraft-dev-guidelines
-`policies/agents-landing-queue.md`.
+`policies/agents-landing-queue.md`. What the local gates may run, and what
+they leave to the queue, is [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md)
+(the gates on `agents` are light; a push is judged by its own change, so
+the `agents` commits a branch merged after a landing trigger no musl build
+and no workspace lint).
 
 - **Registered branch (the landing queue).** Your launcher or manager ran
   `python3 scripts/land_queue.py register --branch <b> --session <handle> --hub macbook-2012 [--manager <handle>]`.
@@ -177,7 +181,8 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   host with no hub session behind it, which only the queue's `--remote-notify`
   route reaches (it warns). With no hub named it refuses; `--unverified`
   skips the check. A manager handle gets a copy of any notice the session
-  certainly missed, or that was left in its composer without being submitted.
+  certainly missed, or that stayed in its composer, not submitted, after the queue
+  pressed Enter on its pane (up to three times).
   A notice is one line. It goes first to the handle's window through
   `fleet-campaign send`, which submits it and confirms that. `ah` (the
   host's daemon, or the hub) is tried only when that typed nothing, and the

@@ -183,7 +183,7 @@ impl Rig {
     ) -> Vec<Value> {
         let policy = load_connector_policy(extension)
             .unwrap_or_else(|error| panic!("the built-in {extension} resolves: {error:#}"));
-        let interceptor = Interceptor::new(extension, policy, Some(SESSION.to_string()));
+        let interceptor = Interceptor::new(extension, policy, SESSION).expect("a session");
         let (mut agent_writes, proxy_reads) = tokio::io::duplex(1 << 20);
         let (proxy_writes, agent_reads) = tokio::io::duplex(1 << 20);
         let mut answers = BufReader::new(agent_reads).lines();

@@ -4,8 +4,8 @@
   :PROPERTIES:
   :manager: @voice-mgr
   :next_steps: PHN-S1 applied 2026-11-27. Next PHN-M1 (manifest, service worker, microphone=(self), mobile-emulation Playwright) and PHN-M4 (rough-note capture) in parallel; PHN-M2 after Notification-Routing's Push sink; PHN-M3 after VCP-1. PHN-O1: origin B approved, its host name awaited from the operator; A (the private-root home.arpa name) is the development stopgap on the operator's own phone.
-  :last_updated: 2026-12-01
-  :current_milestone: PHN-M1
+  :last_updated: 2026-12-07
+  :current_milestone: PHN-M5
   :executive_summary: The phone experience in two phases. P1 is the hub WebUI as an installable PWA, with Web Push, the call surfaces on a phone and rough-note capture. P2 is a Capacitor shell for a locked-phone ring and an Action Button or Quick Settings note.
   :END:
 
@@ -25,6 +25,9 @@
   transcripts until reviewed or deleted) and this plan: approved 2026-11-27 by ZK.
   The origin: option B (a public name with a publicly trusted certificate, pointing at the hub's
   private addresses), with option A (the private-root =home.arpa= name) as the stopgap.
+  The terminal app's plan, PHN-T1 and PHN-T2 as f9deb288eb added them: approved 2026-12-04 by
+  ZK (relayed by voice-mgr). The distil step's text in Manager-Agent.md (e15d3d332f): approved
+  2026-12-04 by ZK.
 
   Parallel lines owned elsewhere, consumed here and not built here:
   - the Push sink (Web Push/VAPID first) and the PresenceAware routing: Notification-Routing's
@@ -33,11 +36,9 @@
     Calls in the Product" plan (VCP), driven by call-surfaces@voice-mgr;
   - the Manager's distil pass: Manager-Agent.md's owner.
 
-  Test rules:
-  - Playwright with mobile emulation (Chromium "Pixel 7", WebKit "iPhone 13") for every UI
-    milestone; real devices once the operator has set them up.
-  - No microphone in automated runs: Chromium's fake audio capture fed a `say -o` WAV.
-  - Nothing is installed on a phone without the operator's approval, per step.
+  Test rules: Phone-PWA.md § Testing (mobile emulation for every UI milestone, Chromium's fake
+  capture for the microphone, real phones in the development loop, the owner's approval of each
+  change to a phone).
 
 * Milestones
 
@@ -80,17 +81,17 @@
 
 ** PHN-M1: The installable shell
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: PHN-S1
    :complexity: medium
    :END:
 
 *** Deliverables
     - [X] =manifest.webmanifest= (name, icons 192/512 and maskable, =display: standalone=, =start_url=, =scope=, =theme_color=, Android =shortcuts= "New voice note"), served by ah-rest-server with the right MIME type
-    - [X] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue (the shell cache keyed by the bundle hash, =/api/= never cached; push and click, e169ec2327; the queue on a Background Sync, c7a85f5497, with the next launch as Safari's path)
+    - [X] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue (the shell cache keyed by the bundle hash, =/api/= never cached; push and click, e169ec2327; the queue on a Background Sync, c7a85f5497, per Phone-PWA.md § The Service Worker)
     - [X] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt (a banner on a phone's browser, Phone-PWA.md § Installing)
     - [X] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
-    - [ ] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner
+    - [X] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner (WUI-PHONE-AREQ1, approved 2026-12-02 by ZK; the Design Brief's =phone= review group; ab0f83ca7b..ef3ba6ea30)
 
 *** Verification
     - test_name: phn_m1_installability_e2e
@@ -111,10 +112,14 @@
       file: webui/e2e-tests/phone-pwa/test_phone_pwa_installable.spec.ts
       description: On the signed-in app, the iPhone shows the Share → Add to Home Screen guide and the Pixel the Install button once Chrome fires beforeinstallprompt (dispatched by the test: headless Chromium never fires it); Install shows Chrome's prompt once; "Not now" hides the banner across reloads. Unit tests of the decision in webui/app/src/lib/pwa/__tests__/install-offer.test.ts (12)
       status: passing (2026-11-29, phone-android and phone-ios profiles at 3704cd9966's WebUI, 2 tests in 4.5 min)
+    - test_name: phn_m1_phone_shell
+      file: webui/e2e-tests/phone-pwa/test_phone_shell.spec.ts
+      description: WUI-PHONE-AREQ1 on the home, task, new-note and settings pages at 320 px and the profile's width: no sideways scroll, the top bar's controls and an open question's options are at least 44 × 44, and the safe-area insets are honoured; with a simulated keyboard at 360 × 640 the bottom band hides and a live call's compact bar stays (its mute toggle shown, 44 px controls), lifted by the keyboard's height, while an ended call's bar hides (call-surfaces q7)
+      status: passing (2026-12-03, phone-android and phone-ios profiles on phone-call-bar-keyboard, 2 tests in 8.9 min; the call bar is a stand-in row in the band's real call slot, the real bar's mute toggle being call-surfaces' test)
 
 ** PHN-M2: Web Push on the phone
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: PHN-M1
    :complexity: medium
    :END:
@@ -159,7 +164,7 @@
 
 ** PHN-M4: Rough-note capture
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: PHN-S1 PHN-M1
    :complexity: large
    :END:
@@ -187,11 +192,19 @@
    :END:
 
 *** Deliverables
-    - [ ] The Notes list in the WebUI, and "N unreviewed notes" as one inbox item
+    - [ ] The Notes list in the WebUI (8e79b5c76a, WNOTES-AREQ1 approved 2026-12-04 by ZK), and one inbox item per unreviewed note as Inbox-Prioritization.md § Inbox Items (=unreviewed_note=), REST-Service/API.md § Inbox and Communication-Channels.md § Rough Notes (=[voice.notes] inbox_priority=) specify (approved 2026-12-07 by ZK)
     - [ ] "Distil my notes": it calls the Manager's distil step once its owner has agreed and it exists
     - [ ] The proposal review: accept, edit or drop each proposal, with what accepting commits per Voice-Dictation-Intents
 
 *** Verification
+    - test_name: phn_m5_notes_page
+      file: webui/app/src/pages/notes/__tests__/notes-page.test.tsx
+      description: WebUI-PRD WNOTES-AREQ1. The page ViewModel (notes-page-vm.test.ts: the status choice kept in the URL, each note's lines, a failed transcription, the secrets removed, the empty and unreadable states, delete with one confirmation and its failure), the notes routes' client (lib/notes/__tests__/notes-api.test.ts) and the View over the stand-in API; and phn_m4_note_capture_e2e on the phone-android profile against a real hub, which opens /notes after the capture, finds the note with its redacted transcript and deletes it from the page, its files leaving the hub
+      status: passing (2026-12-04, 63 vitest tests on notes-page; phn_m4_note_capture_e2e on phone-android, 5.4 min, after a first attempt timed out at the daemon's 240 s start under a load of 210)
+    - test_name: phn_m5_unreviewed_note_items
+      file: crates/ah-rest-server/tests/voice_notes_users.rs
+      description: Inbox-Prioritization.md § Inbox Items, =unreviewed_note=; API.md § Inbox and =POST /api/v1/voice/notes=. Over HTTP, two users of one organization: the hub keeps the capturing user, a repeat is the same note only for that user and another user's id is refused (409); the note is one item of its capturer's inbox alone (=note:<id>=, no session, at =low=, entered at its capture, named "Note · …"), not under a project filter, not claimable, and leaves when deleted. With the store's, the selector's, the contract's and the WebUI's tests (inbox-vm.test.ts, inbox-page-path.test.ts, inbox-page.test.tsx)
+      status: pending
     - test_name: phn_m5_notes_review_e2e
       description: Playwright: 5 fixture notes are distilled through the Manager's step; each proposal cites its notes; accepting a task proposal saves a task draft and launches nothing
       status: pending
@@ -204,8 +217,8 @@
    :END:
 
 *** Deliverables
-    - [x] The fast loop (operator, 2026-11-27: "a locally running agent can upload a new build of the app, test on a locally connected phone, then iterate without any lengthy gated steps"): =scripts/phone-dev-loop.sh= / =just phone-dev=, a dev hub serving the CSR build from disk, one ssh session to the phone's host and =adb reverse=; Playwright drives Chrome on the phone through the forwarded adb server
-    - [ ] The real-origin variant: =https://localhost-app.agent-harbor.com:<port>= through =adb reverse=, with a TLS front holding that name's certificate (DNS-01, the challenge delegated; waits for the challenge zone)
+    - [x] The development loop of Phone-PWA.md § Testing (operator, 2026-11-27: "a locally running agent can upload a new build of the app, test on a locally connected phone, then iterate without any lengthy gated steps"): =scripts/phone-dev-loop.sh= / =just phone-dev=
+    - [ ] The real origin in development (Phone-PWA.md § Testing; waits for the DNS-01 challenge zone)
     - [ ] An Android phone and an iPhone on a developer's phone host, set up by their owner (Developer options and USB debugging; Trust and Safari's Web Inspector)
     - [ ] Install, push while the app is closed, a call opened from a tap, and a note captured, on each phone, driven from that host (Chrome remote debugging over adb; Safari Web Inspector)
     - [ ] Measured: push latency, whether Chrome mints a WebAPK for the origin, and iOS audio when the screen locks during a call
@@ -227,8 +240,8 @@
    :END:
 
 *** Deliverables
-    - [ ] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved
-    - [x] A Kotlin app: Device Owner admin receiver, the persistent Home activity, Lock Task, stay-on-while-plugged-in, the update window, the battery exemption, =DISALLOW_SAFE_BOOT= and =DISALLOW_FACTORY_RESET=
+    - [X] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved (the points approved 2026-12-04 by ZK)
+    - [x] A Kotlin app: the Device Owner, its policies and the boot path of Phone-PWA.md § The Terminal App
     - [ ] The microphone foreground service started from the visible Home activity (built: it starts while Home is visible, then the screen goes off); the VAD, the rolling buffer and the spotter of Voice-Apps § The Trigger Pipeline
     - [ ] Pairing with a hub given by URL (Voice-Apps § Pairing); the hub is configurable
     - [ ] Gap recorded for the hosted hub: =issues/2026-11-27-a-production-hub-session-has-no-specified-way-to-reach-a-home-gpu-voice-cascade-that-must-stay-local.org=
@@ -250,9 +263,9 @@
    :END:
 
 *** Deliverables
-    - [ ] The self-test: no frames for 30 s, or a flat level for N minutes, restarts the audio pipeline; the microphone is re-armed after every session and interruption
-    - [ ] The heartbeat every 30 s: uptime, frames and a level percentile, the last wake-word fire, Wi-Fi RSSI, battery %, temperature, charging state and whether the cap holds
-    - [ ] The hub's alerts (with voice-apps' registry and notif-routing's route): dead, deaf, not charging (with the estimated time left), above 45 °C
+    - [ ] The self-test and the microphone's re-arming (Phone-PWA.md § The Terminal App, "The self-test")
+    - [ ] The heartbeat (Voice-Apps.md § Voice Endpoints, "The heartbeat")
+    - [ ] The hub's alerts: the endpoint states of Voice-Apps.md § Voice Endpoints, routed by Notification-Routing
     - [ ] The hub's signed restart and reboot commands (=DevicePolicyManager.reboot()=)
 
 *** Verification
@@ -268,7 +281,7 @@
    :END:
 
 *** Deliverables
-    - [x] The route approved by the operator (mobile-pwa question 4: no factory reset; Device Owner over adb after the accounts are removed)
+    - [x] The route approved by the operator (mobile-pwa question 4), now Phone-PWA.md § The Terminal App, "Provisioning"
     - [x] The read-only inventory: model, Android version, users, account types, the charge cap's state
     - [x] Provisioned (2026-11-28): the account-owning apps uninstalled and the Google accounts removed over adb, the operator removed the screen lock, the app installed and made Device Owner
     - [ ] Paired and running for two weeks

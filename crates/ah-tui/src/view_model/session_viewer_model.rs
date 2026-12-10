@@ -283,6 +283,9 @@ pub enum SessionViewerMouseAction {
     OpenVersionPopup,
     /// Click on the runway segment: open the account popup (SVSB-AREQ7).
     OpenAccountPopup,
+    /// Click on the halts indicator: open the halts popup (SVSB-AREQ19),
+    /// whose `Open analytics` row emits the Session Analytics deep-link.
+    OpenHaltsPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
@@ -546,6 +549,12 @@ pub struct SessionViewerViewModel {
     /// is not shown as zero for longer than that first frame takes.
     pub halts_prevented: usize,
 
+    /// The leaves of [`Self::halts_prevented`], as the session's host
+    /// published them with it (`specs/Prevented-Halts-Metric.md` §
+    /// "Publication of the leaves"). Held for the halts popup; never derived
+    /// here.
+    pub halts_leaves: Vec<ah_domain_types::PreventedHaltLeafCount>,
+
     /// Aggregated snapshot disk footprint for the session (Session-Analytics
     /// M2). Drives the "N changes recorded · S MB" indicator and updates live
     /// after a reclaim.
@@ -596,11 +605,16 @@ pub struct SessionViewerViewModel {
     /// (SVSB-AREQ5, [`Self::status_row_gutter`]).
     status_row_inset: u16,
 
+    /// The status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2), whose built-in widgets
+    /// this native view leaves out of its row (SVSB-AREQ16). Empty: none.
+    agent_screen_facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+
     /// `tui.status-bar.gutter`: measure the status row's gutter or use the
     /// configured one ([`Self::status_row_gutter`]).
     status_row_gutter_setting: crate::view::status_bar::GutterSetting,
 
-    /// The status row's configured template and drop order
+    /// The status row's configured templates, with their priorities
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
     status_template: crate::view::status_bar::StatusTemplateState,
 
@@ -831,6 +845,7 @@ impl SessionViewerViewModel {
             search_state: None,
             current_snapshot_index: None,
             halts_prevented: 0,
+            halts_leaves: Vec::new(),
             snapshot_footprint: SessionSnapshotFootprint::default(),
             fs_snapshots: Vec::new(),
             changes_modal: None,
@@ -841,6 +856,7 @@ impl SessionViewerViewModel {
             switch_affordance_short: String::new(),
             fs_snapshot_mode: FsSnapshotMode::default(),
             status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
+            agent_screen_facts: &[],
             status_row_gutter_setting: crate::view::status_bar::GutterSetting::Auto,
             status_template: Default::default(),
             contributed_widgets: Default::default(),
@@ -1913,6 +1929,12 @@ impl SessionViewerViewModel {
         self.halts_prevented = count;
     }
 
+    /// Set the leaves of the published prevented-halts level, alongside
+    /// [`Self::set_halts_prevented`] and from the same callers.
+    pub fn set_halts_leaves(&mut self, leaves: Vec<ah_domain_types::PreventedHaltLeafCount>) {
+        self.halts_leaves = leaves;
+    }
+
     /// Context-window usage percentage for the unified footer, or `None` to hide
     /// `N% ctx` (no usage source attached). Set by the switchable session
     /// loop from the co-owned Agent Activity model's `N% ctx` (LRC-AREQ3).
@@ -2020,8 +2042,26 @@ impl SessionViewerViewModel {
         self.status_row_inset = inset;
     }
 
+    /// Set the status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2,
+    /// [`crate::view::status_bar::agent_screen_facts`]): this native view's
+    /// row leaves out their built-in widgets, whatever the template names
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16).
+    pub fn set_agent_screen_facts(
+        &mut self,
+        facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+    ) {
+        self.agent_screen_facts = facts;
+    }
+
+    /// Whether the session's agent shows the fact of the built-in widget
+    /// `name` on its own screen (SVSB-AREQ16).
+    pub fn agent_shows(&self, name: &str) -> bool {
+        self.agent_screen_facts.iter().any(|fact| fact.widget_name() == name)
+    }
+
     /// Apply the status row's configured layout (`tui.status-bar.template`,
-    /// the native views' templates, `drop-order`; SVSB-AREQ8).
+    /// the native views' templates; SVSB-AREQ8, SVSB-AREQ15).
     /// The announcement of a rejected template survives setting the same
     /// layout again.
     pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
@@ -2079,10 +2119,11 @@ impl SessionViewerViewModel {
             self.changes_disk_bytes(),
             self.fs_snapshot_mode,
         )
+        .with_halts_leaves(self.halts_leaves.clone())
     }
 
-    /// Activate the halts-prevented indicator: emit a deep-link into the
-    /// Analytics session view (destination screen lands in SA M5).
+    /// Emit a deep-link into the Analytics session view: the halts popup's
+    /// `Open analytics` (SVSB-AREQ19).
     pub fn activate_analytics_deeplink(&mut self) {
         self.pending_nav = Some(SessionViewerNavIntent::OpenAnalyticsForSession {
             session_id: self.session_id.clone(),

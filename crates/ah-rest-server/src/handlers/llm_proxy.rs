@@ -1639,6 +1639,88 @@ fn log_usage_post(
     }
 }
 
+/// How long a usage post may take to commit its records when the hub stores
+/// them: half the remote proxy's 10-second limit on a request to the hub
+/// (`llm_api_proxy::remote::server_verifier::DEFAULT_SERVER_TIMEOUT`), so the
+/// proxy never re-posts a batch the hub is still committing (LRC-AREQ7).
+pub const USAGE_COMMIT_BOUND: Duration = Duration::from_secs(5);
+
+/// The `Retry-After` of a usage post the hub could not store now.
+const USAGE_STORE_RETRY_AFTER_SECS: u64 = 1;
+
+/// Commit the records of `admitted` (LRC-AREQ7, "Committed before the
+/// answer"): one batched `INSERT … ON CONFLICT DO NOTHING` in one
+/// transaction, within [`USAGE_COMMIT_BOUND`]. An item the bus would refuse
+/// as another owner's is removed and counted in `refused` first, so no row is
+/// written for it. Returns the `(session, request id)` of each row the post
+/// added; a record of `admitted` that is not among them was stored before.
+/// Answers [`ServerError::UsageStoreBusy`] when no writer is free (`429`) or
+/// the commit failed or did not finish in time (`503`); then nothing of the
+/// post is committed.
+async fn store_usage_records(
+    state: &AppState,
+    org_id: &str,
+    admitted: &mut Vec<(
+        ah_rest_api_contract::LlmProxyUsageItem,
+        crate::proxy_usage::UsageOwner,
+        bool,
+    )>,
+    refused: &mut usize,
+) -> ServerResult<HashSet<(String, Vec<u8>)>> {
+    admitted.retain(|(item, owner, takeover)| {
+        let takes = state.proxy_usage.would_take(org_id, owner, &item.ah_session_id, *takeover);
+        if !takes {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "llm_usage_other_owner",
+                org_id = %org_id,
+                "refused a usage item for a session bound to another owner"
+            );
+            *refused += 1;
+        }
+        takes
+    });
+    let now = crate::proxy_usage::now_wall_ms();
+    let rows: Vec<_> = admitted
+        .iter()
+        .filter_map(|(item, owner, _)| crate::proxy_usage::stored_record(org_id, owner, item, now))
+        .collect();
+    if rows.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let busy = |saturated| ServerError::UsageStoreBusy {
+        saturated,
+        retry_after_secs: USAGE_STORE_RETRY_AFTER_SECS,
+    };
+    let Some(_writer) = state.proxy_usage.try_usage_writer() else {
+        return Err(busy(true));
+    };
+    let commit = async {
+        let mut tx = state.db.pool().begin().await?;
+        let added = ah_local_db::ProxyUsageRecordStore::insert_new(&mut tx, &rows).await?;
+        tx.commit().await?;
+        Ok::<_, ah_local_db::Error>(added)
+    };
+    match tokio::time::timeout(USAGE_COMMIT_BOUND, commit).await {
+        Ok(Ok(added)) => Ok(added
+            .into_iter()
+            .map(|(session, request)| (session, request.into_bytes()))
+            .collect()),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, rows = rows.len(), "could not store a usage post's records");
+            Err(busy(false))
+        }
+        Err(_) => {
+            tracing::warn!(
+                rows = rows.len(),
+                bound_ms = duration_ms(USAGE_COMMIT_BOUND),
+                "a usage post's records were not committed within the bound"
+            );
+            Err(busy(false))
+        }
+    }
+}
+
 /// [`post_usage`]'s work: authenticate the proxy, validate the batch and
 /// attach its items.
 async fn take_usage_batch(
@@ -1659,10 +1741,13 @@ async fn take_usage_batch(
             ah_rest_api_contract::LLM_PROXY_USAGE_BATCH_MAX
         )));
     }
-    // Validate every item before forwarding any.
-    for item in &batch.items {
-        crate::proxy_usage::validate(item)
-            .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    // Validate every item before forwarding any. A malformed item refuses the
+    // batch with its index and the field it breaks, never its content.
+    for (index, item) in batch.items.iter().enumerate() {
+        crate::proxy_usage::validate(item).map_err(|error| ServerError::UsageItemInvalid {
+            index,
+            reason: error.to_string(),
+        })?;
     }
     // Each item's owner: the user and device of the device token its capture
     // session is bound to, which must be a device token of the proxy's own
@@ -1705,6 +1790,9 @@ async fn take_usage_batch(
         crate::handlers::sessions::session_launchers_in_org(state, &caller.org_id, &session_ids)
             .await?;
     let (mut accepted, mut refused) = (0, 0);
+    // Each item the owner and launcher checks admit, with its owner and
+    // whether it replaces another's binding.
+    let mut admitted = Vec::with_capacity(batch.items.len());
     for item in batch.items {
         // An item whose token is no device token of this organization for its
         // device is not attached (one bad item does not cost the others).
@@ -1731,6 +1819,27 @@ async fn take_usage_batch(
                 continue;
             }
         }
+        admitted.push((item, owner.clone(), launchers_item));
+    }
+    // With `llm-proxy.persist-usage` on, the records are committed before the
+    // answer (LRC-AREQ7): only the rows this post added are attached and sent,
+    // and a record whose row exists is a re-post, taken and not sent again.
+    let stored = if state.config.llm_proxy_persist_usage {
+        Some(store_usage_records(state, &caller.org_id, &mut admitted, &mut refused).await?)
+    } else {
+        None
+    };
+    for (item, owner, launchers_item) in admitted {
+        if let (Some(added), Some(record)) = (&stored, &item.record) {
+            if !added.contains(&(item.ah_session_id.clone(), record.request_id.clone())) {
+                accepted += 1;
+                continue;
+            }
+        }
+        let owner = &owner;
+        // A record committed above is taken even when the bus has no room to
+        // send it live: readers get it from its row.
+        let committed = stored.is_some() && item.record.is_some();
         match state.proxy_usage.accept_with(&caller.org_id, owner, item, launchers_item) {
             // A re-post of a record the session holds is answered as taken,
             // so the proxy that re-posted it stops (`crate::proxy_usage`,
@@ -1747,6 +1856,7 @@ async fn take_usage_batch(
                 );
                 refused += 1;
             }
+            crate::proxy_usage::Accepted::NoRoom if committed => accepted += 1,
             crate::proxy_usage::Accepted::NoRoom => refused += 1,
         }
     }

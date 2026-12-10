@@ -578,9 +578,28 @@ async fn read_existing(store: &ClaudeLoginStore) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Whether this is a test run that must leave the login Keychain alone
+/// ([`ah_domain_types::test_harness::os_keyring_refusal`]): the Keychain then
+/// holds no item as far as rotation is concerned, so it reads and writes the
+/// credentials file, the documented fallback, instead of the developer's own
+/// Claude login.
+#[cfg(target_os = "macos")]
+fn keychain_refused_under_test() -> bool {
+    match ah_domain_types::test_harness::os_keyring_refusal() {
+        Some(refusal) => {
+            tracing::warn!("Claude login rotation: {refusal}");
+            true
+        }
+        None => false,
+    }
+}
+
 /// The login document of the first Keychain candidate that holds one.
 #[cfg(target_os = "macos")]
 async fn read_keychain(store: &ClaudeLoginStore) -> Option<Value> {
+    if keychain_refused_under_test() {
+        return None;
+    }
     for service in &store.keychain_services {
         let output = tokio::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service, "-w"])
@@ -649,6 +668,9 @@ async fn write_login(
 /// The Keychain candidate that already holds an item, if any.
 #[cfg(target_os = "macos")]
 async fn existing_keychain_service(store: &ClaudeLoginStore) -> Option<String> {
+    if keychain_refused_under_test() {
+        return None;
+    }
     for service in &store.keychain_services {
         let status = tokio::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service])

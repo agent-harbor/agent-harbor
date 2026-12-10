@@ -1,6 +1,6 @@
 # Agent Harbor Inference Node
 
-<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized -->
+<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized Qwen SGLang vLLM CustomVoice GPTQ HeartMuLa TangoFlux MMAudio integ -->
 
 **Status:** _Approved 2026-11-27 by ZK (inference-node q2, §5.1; amended the same day for the image design agreed with BPP, in that question's addendum; generalised 2026-11-30, approved by ZK (inference-node q18, q19))._
 **Plan:** [2026-11-27-Inference-Node.milestones.org](../milestones/2026-11-27-Inference-Node.milestones.org).
@@ -13,13 +13,15 @@ The inference node serves models on a GPU host for Agent Harbor:
 - embeddings;
 - speech-to-text;
 - text-to-speech;
+- generative music and sound effects (`music`, `sfx`) for video production studios;
 - the speech-to-speech talker.
 
 It composes upstream engines behind one control and health API, and it manages the model files those engines load:
 
-- llama.cpp;
+- llama.cpp, vLLM, and SGLang;
 - faster-whisper through Speaches;
-- Kokoro;
+- Kokoro, vLLM-Omni (Qwen3-TTS), and SGLang-Omni (Fish Audio Drama 3);
+- ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), and Stable Audio Open (Stability AI Community License) for commercial-safe music and SFX;
 - MiniCPM-o, in Agent Harbor's talker server.
 
 It does **not** implement an inference engine. The engines stay replaceable.
@@ -43,7 +45,7 @@ These are the documented consumers. The node adds no purpose of its own.
 | Privacy-preserving inference           | AgentHarborOS                                            | platform `specs/AgentHarborOS-Privacy-Preserving-Inference.md` (proposed)                |
 | A local safety classifier              | the voice apps' child-safety output gate                 | [Voice-Apps.md](Voice-Apps.md) § Child Audiences, item d                                 |
 
-_The safety-classifier row: approved 2026-12-01 by ZK (inference-node q25)._
+_The safety-classifier row: approved 2026-12-01 by ZK (inference-node q25)._ Its catalog model is `qwen3guard-gen-0.6b-q8` (Qwen3Guard-Gen 0.6B, Q8_0 GGUF, about 0.8 GB).
 
 ## Why not an off-the-shelf server
 
@@ -84,9 +86,10 @@ Namespace `IN`. IN-AREQ1 to IN-AREQ11 record the operator's direction of 2026-11
 
 **Outcome.** Each capability is served by an upstream engine that the node starts, supervises and reports on:
 
-- llama.cpp for the LLM and embeddings;
+- llama.cpp, vLLM, and SGLang for the LLM and embeddings;
 - Speaches (faster-whisper) for speech-to-text;
-- Kokoro for text-to-speech, plus optional Piper in its own process;
+- Kokoro, vLLM-Omni (Qwen3-TTS 1.7B CustomVoice), and SGLang-Omni (Fish Audio Drama 3, defaulting to `tp-size = 1` because TP > 1 corrupts GPTQ weights on Gated DeltaNet layers in sglang 0.5.23) for text-to-speech, all behind the same `openai-audio-speech` protocol (`/v1/audio/speech`), plus optional Piper in its own process;
+- ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), and Stable Audio Open (Stability AI Community License, gated under IN-AREQ13) for generative music (`POST /v1/audio/music`) and sound effects (`POST /v1/audio/sfx`), returning lossless `48 kHz` audio (`.flac` or `.wav`);
 - the talker server for speech-to-speech.
 
 Replacing an engine changes the node's configuration and catalog, not its API.
@@ -128,8 +131,8 @@ It does this through `ah inference-node models list|pull|verify|prune` and the s
 
 **Outcome.** The manifest lists:
 
-- each enabled capability (`llm`, `embeddings`, `stt`, `tts`, `dialogue`);
-- its protocol (`openai-chat`, `openai-embeddings`, `openai-audio-transcriptions`, `openai-audio-speech`, `realtime-ws`) and its URL;
+- each enabled capability (`llm`, `embeddings`, `stt`, `tts`, `music`, `sfx`, `dialogue`);
+- its protocol (`openai-chat`, `openai-embeddings`, `openai-audio-transcriptions`, `openai-audio-speech`, `ah-audio-music`, `ah-audio-sfx`, `realtime-ws`) and its URL;
 - its models, with id, digest and engine revision;
 - its limits: context per slot, slots, languages, voices, sample rates and the talker's context;
 - the node's version and the revision of its configuration.
@@ -151,6 +154,10 @@ The schema is versioned: `agent-harbor.inference-node.manifest.v1`.
 
 Agent Harbor reads `/v1/node` when the endpoint exists and fills in only what configuration leaves unset. Where both are present, configuration wins, and a disagreement is reported once as a warning that names both values. A stack without a discovery endpoint is configured fully by hand and works the same way.
 
+A backend entry names either the node's control URL or an engine's own URL. Agent Harbor reads `/v1/node` at the configured URL. When that is a node's control URL, the manifest is there, and Agent Harbor reaches the capability on the port and path the manifest gives for it. When the entry names an engine directly, no manifest answers there, and the entry is used as configured, with no discovery.
+
+_Approved 2026-12-07 by ZK (inference-node IN-AREQ5): this paragraph, and the design moved here from the plan the same day (the key check per connection, one key per node, the talker's `/health` fields, the cache budgets, the vLLM and SGLang build, the proxy's discovery and usage pass-through, the classifier's model, the talker's move)._
+
 **Why.** The operator: "(b), but what discovery would discover can also be pre-configured in configuration" (2026-11-27, Q1).
 
 **Observed by.** Tests that cover three cases:
@@ -168,7 +175,7 @@ Agent Harbor reads `/v1/node` when the endpoint exists and fills in only what co
 - model digests;
 - the digest of its settings.
 
-For the talker it also reports its source digest. `GET /v1/node/load` reports:
+For the talker it also reports its source digest; the talker's own `/health` carries these as `sources` and `settings`. `GET /v1/node/load` reports:
 
 - busy slots and clients per capability;
 - host load1;
@@ -240,11 +247,11 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 
 - **Automatic reuse:** a request whose prompt starts with a prefix the node has processed recently, for the same tenant, reuses that prefix instead of recomputing it. The time to first token for the cached part is at most a tenth of recomputing it.
 - **Cheap forks:** many sessions may branch from one prefix at once.
-- **Tiers:** a prefix evicted from the GPU moves to host RAM, then to disk, within configured budgets. A later match reloads it whenever reloading is faster than recomputing.
+- **Tiers:** a prefix evicted from the GPU moves to host RAM, then to disk, within configured budgets (proposed defaults per node: 32 GiB of RAM and 200 GiB of disk). A later match reloads it whenever reloading is faster than recomputing.
 - **API:**
   - automatic caching, like OpenAI's;
   - explicit caching with a TTL, like Anthropic's `cache_control` breakpoints and Gemini's `cachedContents`: a handle a client can fork from;
-  - usage reports cached-read and cache-write tokens in each API's own fields (`prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`).
+  - usage reports cached-read and cache-write tokens in each API's own fields (`prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`), and `llm-api-proxy` passes those fields through unchanged.
 - **Isolation:**
   - every cache entry belongs to one namespace, which the node or proxy derives from the authenticated tenant, never from the request;
   - no hit, cached-token count or timing difference crosses namespaces;
@@ -258,7 +265,7 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 - an evict-and-reload cycle through RAM and disk;
 - an isolation test: a second tenant sees zero cached tokens and no time-to-first-token gap on the first tenant's prefix.
 
-**Engines (operator, 2026-11-29, Q29; _approved 2026-11-29 by ZK (inference-node q14)_).** The node serves `llm` with llama.cpp, vLLM and SGLang behind one engine interface. **Each GPU class's default engine is chosen by measurement**, and recorded with its numbers.
+**Engines (operator, 2026-11-29, Q29; _approved 2026-11-29 by ZK (inference-node q14)_).** The node serves `llm` with llama.cpp, vLLM and SGLang behind one engine interface. vLLM and SGLang are built with uv2nix like the other Python engines (§ Packaging and build), and serve a 4-bit safetensors build of a model, tensor-parallel across the engine's GPUs. **Each GPU class's default engine is chosen by measurement**, and recorded with its numbers.
 
 - On 24 GB Ampere cards (for example the RTX 3090), llama.cpp is the default. It serves 8 concurrent 256K-context sessions where vLLM serves 3–4 (metacraft-labs/infra `docs/llm-self-hosting.md`, 2026-07).
 - Every engine meets this requirement:
@@ -266,6 +273,27 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
   - llama.cpp through the Agent Harbor patch series ([§ The llama.cpp patch series](#the-llamacpp-patch-series)).
 - vLLM's and SGLang's CUDA kernels pass a licence check before any image with them is pushed publicly, as the voice engines' wheels did.
 - Hybrid models need more than a KV prefix. In such a model (for example Qwen3.6-35B-A3B, where 10 of 40 layers use full attention and 30 use linear attention), the linear layers carry a fixed recurrent state that can't be cut back, so a cached prefix also needs a snapshot of that state at its end.
+
+### IN-AREQ13: Fail-closed commercial license gate for public / multi-tenant hosting `[status:proposed]`
+
+**Outcome.**
+
+- Catalog entries (`catalog.toml`) carry optional hosting-license metadata alongside `license`:
+  - `public_hosting_requires_license = true` (default `false` for permissive SPDX licenses such as `Apache-2.0` and `MIT`);
+  - `attribution = "<notice>"` (optional, e.g. `"Built with Fish Audio"` for Fish Audio Drama 3).
+- Node configuration declares `exposure = "internal" | "public"` (default `"internal"`).
+- When `exposure = "public"` (production multi-tenant hosting), any enabled model whose catalog entry sets `public_hosting_requires_license = true` **must** have a matching, non-expired commercial license attestation configured (`[[inference-node.commercial_licenses]]` with `model_id`, `agreement_ref`, `licensee`, `expires_at` RFC-3339 date or timestamp, and `license_file` pointing to a readable, non-empty vaulted license artifact). Otherwise the node **refuses to start that engine**, reporting capability state `license-required` in `GET /v1/node` and `GET /health` (and failing strict license validation).
+- `GET /v1/node` exposes `public_hosting_allowed: bool`, `license: String`, and `attribution: Option<String>` on every advertised model so Hub and platform routers refuse to route public customer traffic to any model with `public_hosting_allowed == false`, and downstream consumers (such as video production studios) automatically inject required attribution.
+- **Commercial audio-generation gate (`music` and `sfx`):** For generative `music` (`POST /v1/audio/music`) and `sfx` (`POST /v1/audio/sfx`) capabilities, the catalog admits commercially safe open-weight backends — **ACE-Step v1.5/XL** (`MIT`, `public_hosting_requires_license = false`), **HeartMuLa** (`Apache-2.0`, `public_hosting_requires_license = false`), and **Stable Audio Open** (`Stability-AI-Community`, `public_hosting_requires_license = true` so public/SaaS multi-tenant hosting requires a valid commercial license attestation). Non-commercial `CC-BY-NC*` checkpoints (such as TangoFlux or MMAudio) carry `commercial_allowed = false` / `public_hosting_requires_license = true` without commercial attestation eligibility and are **explicitly forbidden** in commercial and `exposure = "public"` profiles (refused fail-closed with `state = "license-required"`).
+
+**Why.** Community-licensed weights (such as Fish Audio Drama 3 under Fish Audio Community License v1.0) may be permitted for internal use while requiring a separate commercial license before being exposed as a multi-tenant hosted service to third parties. Enforcing the gate fail-closed in the node and advertising `public_hosting_allowed` in `/v1/node` ensures misconfiguration can never expose an unlicensed model to public traffic, while permissive models (such as Qwen3-TTS 1.7B CustomVoice and Kokoro-82M under Apache-2.0) serve public multi-tenant deployments without friction.
+
+**Observed by.** Unit and integration tests proving that:
+
+- `exposure = "public"` blocks a model with `public_hosting_requires_license = true` when no license record is configured, when the record is expired, or when `license_file` is missing/empty (engine never starts; `GET /v1/node` reports `state = "license-required"` and `public_hosting_allowed = false`);
+- `exposure = "public"` allows the same model once a valid, non-expired commercial license record with a readable non-empty `license_file` is provided (`public_hosting_allowed = true`);
+- `exposure = "internal"` allows the model without a commercial license while still reporting `public_hosting_allowed = false` and its `attribution` in `GET /v1/node`;
+- permissive models (`public_hosting_requires_license = false`) are allowed in both `internal` and `public` modes with `public_hosting_allowed = true`.
 
 ## External inference stacks
 
@@ -278,19 +306,21 @@ Agent Harbor pairs with an inference stack it does not ship by URL, per capabili
 | Speech-to-text, text-to-speech | `[[voice.backends.asr]]` / `[[voice.backends.tts]]` with `kind = "openai-audio-http"`, `url`   | **new** `ah-voice` backends |
 | Talker                         | `[[voice.backends.dialogue]]` with `kind = "realtime-ws"`, `url`                               | **new** `ah-voice` backend  |
 
-Each of these entries accepts the manifest fields of IN-AREQ4 as configuration (IN-AREQ5). An inference node is configured with its URL alone. Ollama, vLLM or LocalAI is configured with its URL plus whatever it cannot report. A stack without a talker simply has no `dialogue` entry.
+Each of these entries accepts the manifest fields of IN-AREQ4 as configuration (IN-AREQ5). `llm-api-proxy` may read a node backend's `/v1/node` the same way; it is optional there, because the proxy's backends are already configured with what it needs. An inference node is configured with its URL alone. Ollama, vLLM or LocalAI is configured with its URL plus whatever it cannot report. A stack without a talker simply has no `dialogue` entry.
 
 A stack-wide trait was considered and rejected (operator, 2026-11-27, Q1). It would have duplicated the LLM proxy's registry and the voice registry, while abstracting over nothing but URLs.
 
 ## Components
 
-| Component       | Engine or code                                                      | Exposed as                                                                       | Default port |
-| --------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------ |
-| LLM, embeddings | llama.cpp `llama-server`                                            | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080         |
-| Speech-to-text  | Speaches (faster-whisper)                                           | OpenAI `/v1/audio/transcriptions`                                                | 8771         |
-| Text-to-speech  | Kokoro-FastAPI; Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech`                                                        | 8772         |
-| Talker          | Agent Harbor's talker server (MiniCPM-o 4.5)                        | `/v1/realtime` WebSocket                                                         | 8770         |
-| Control         | `ah inference-node`                                                 | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health`                        | 8769         |
+| Component       | Engine or code                                                                                                               | Exposed as                                                                       | Default port |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------ |
+| LLM, embeddings | llama.cpp `llama-server`                                                                                                     | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080         |
+| Speech-to-text  | Speaches (faster-whisper)                                                                                                    | OpenAI `/v1/audio/transcriptions`                                                | 8771         |
+| Text-to-speech  | Kokoro-FastAPI, vLLM-Omni (Qwen3-TTS), SGLang-Omni (Fish Audio Drama 3); Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech`                                                        | 8772         |
+| Music           | ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), Stable Audio Open (Community License, IN-AREQ13)                             | `POST /v1/audio/music` (`prompt`, `seed`, `duration_s`, `format`)                | 8777         |
+| Sound effects   | Stable Audio Open (Community License, IN-AREQ13) and commercial-safe open-weight SFX backends                                | `POST /v1/audio/sfx` (`prompt`, `seed`, `duration_s`, `format`)                  | 8778         |
+| Talker          | Agent Harbor's talker server (MiniCPM-o 4.5)                                                                                 | `/v1/realtime` WebSocket                                                         | 8770         |
+| Control         | `ah inference-node`                                                                                                          | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health`                        | 8769         |
 
 The ports are today's, so that consumers need no change during the migration. A single front port with path routing is future work.
 
@@ -324,7 +354,9 @@ cpu-weight = 8192
 nice = -20
 ```
 
-**vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so the node fronts it with its key check, as it does for the talker and Kokoro (IN-AREQ9); vLLM checks the key itself (`VLLM_API_KEY`).
+**vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so it gets none; vLLM gets the key in its environment (`VLLM_API_KEY`).
+
+**Every engine sits behind the node's key check.** An engine's own key check does not cover all of its endpoints: llama-server answers `/health`, `/v1/health`, `/models` and `/v1/models` without its `--api-key`, and vLLM checks `VLLM_API_KEY` only on its `/v1` routes. The talker, Kokoro and SGLang check no key at all. So on a node reachable from the network, every engine binds to loopback on an internal port (its port + 10000), and the node's key-checking front listens on the engine's public port (IN-AREQ9). The front checks the key on the first request of each connection: without it, the front answers HTTP 401 with `WWW-Authenticate: Bearer` and closes the connection before anything reaches the engine. With it, the front passes that connection through byte for byte, keep-alive requests and WebSocket upgrades included; the connection has authenticated. An engine that can check the key itself is also given it, as a second check (llama-server `--api-key-file`, Speaches `API_KEY`, vLLM `VLLM_API_KEY`). Each node has its own key (operator, 2026-12-01, inference-node question 34 (a)).
 
 **One engine, several models.** Each engine loads one catalog model (`model`). An engine that loads a model per request may also serve `extra-models` on the same port, and today only Speaches does: clients name the Whisper model in each request, and a deployment may list several. Each extra model is pulled, verified and leased like `model`, and only `model` is warmed up.
 
@@ -426,9 +458,11 @@ The node itself makes no confidentiality claim. Pinning (IN-AREQ2) and revision 
 | What                                                                                           | Where                          |
 | ---------------------------------------------------------------------------------------------- | ------------------------------ |
 | `crates/ah-inference-node`: control API, supervisor, model manager, GPU plan, auth, enrollment | agent-harbor                   |
-| `services/voice-talker/`, moved from `PoC/voice-mode/talker` with its history                  | agent-harbor                   |
+| `services/voice-talker/`, moved from `PoC/voice-mode/talker` with its history (see below)      | agent-harbor                   |
 | The model catalog                                                                              | agent-harbor                   |
 | `openai-audio-http` and `realtime-ws` backends                                                 | agent-harbor `crates/ah-voice` |
 | NixOS module and image derivations                                                             | agent-harbor `nix/`            |
 | Host choices: profile, GPUs, models, keys                                                      | infra `machines/server/`       |
 | Experiments and benchmarks                                                                     | agent-harbor `PoC/voice-mode`  |
+
+**The talker's move.** Only the service moves: `server.py`, `minicpm.py`, `onset.py`, `gpu/`, its tests and its README. `talker/spike/` and `talker/integ/` stay in `PoC/voice-mode`. `latency/` reaches the talker through one `TALKER_DIR` constant. Until the move, the node runs the talker from `PoC/` (the `voice-talker` program).

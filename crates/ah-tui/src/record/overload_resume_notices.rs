@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! What the recorder tells others about its overload-resume episodes
-//! (HD-AREQ6, H6 D6, `specs/Halt-Discovery.md` § "The recorder resumes the
+//! (HD-AREQ6, H7 D6, `specs/Halt-Discovery.md` § "The recorder resumes the
 //! session"): the Class 1 line of an episode that ran out of attempts, and
 //! the session's one overload-resume rule, which the silence policy reads
 //! to link a silence the overload explains instead of raising a second

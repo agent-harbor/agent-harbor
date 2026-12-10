@@ -1124,6 +1124,34 @@ not older than `DEFAULT_MAX_RECORD_AGE`) as veto-live's.
   `write_confined` or `propagation_live`, carried it — and counted as an
   anti-halting prevented halt.
 
+### A person's answer from the browser
+
+☐ Proposed (2026-12-03, [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4)). A parked safety
+prompt reaches the browser whole (the reason as the danger, the command, the agent's `Yes` and
+`No`), and a person can give either answer there, as at the terminal. The gate above decides only
+when Agent Harbor answers by itself; a person's `Yes` is that person's decision and is delivered
+as given. The exec-time veto still judges the command, and the acceptance is logged with the
+command and who gave it. The card asks for the approval twice: choosing `Yes` shows the command
+again, and only its own **run it** button sends the answer.
+
+The recorder takes the answer while the prompt is parked under the request it was surfaced with
+(`<session>:safety-prompt:<n>`). The answer names one of the prompt's two options: by its label,
+by its id (`opt-<n>`, its place in the agent's order), or as a yes or a no. It is checked against
+the prompt on the screen now, not a remembered copy, and an answer naming neither option, or
+given when the prompt has left the screen, is refused with nothing typed.
+
+- **Only a person approves.** The Manager's and Agent Harbor's own answers can refuse a parked
+  prompt but never accept it: an acceptance not made by a person is the gate's, and the gate
+  already parked this one. Such an answer is refused with nothing typed.
+- **Logged before it is typed.** Each answer is appended to the decision log (below) with the
+  command and who gave it before its keystrokes are written. An acceptance that cannot be logged
+  is refused, as the gate's own is parked; a refusal is delivered all the same.
+- **Taken when the prompt leaves the screen.** The answer is confirmed only when the prompt is
+  gone from the agent's screen; the session then resumes as `SessionResumed{deliverer}` with the
+  deliverer who answered. It is not a prevented halt, since a person answered it. A prompt still
+  on screen when the confirmation window closes stays parked under the same request, without a
+  second notification, for another answer.
+
 ### How each condition is established
 
 `ah_recorder::safety_prompt_gate` is the gate, and it is the same decision in
@@ -1375,8 +1403,10 @@ So the relay is built, and this is what it is:
 Each decision — in both directions — is appended to
 `safety-prompt-decisions.jsonl` in the session's state directory with the
 command the agent proposed, the gate's reason and, on an acceptance, the
-evidence it rested on. A command the screen no longer carried is recorded as
-unknown rather than omitted. An acceptance that cannot be written to that log
+evidence it rested on. A person's answer to a parked prompt is appended there
+too, as `accepted` or `refused`, with `answered_by` naming who gave it (`human`,
+`manager`); the gate's own decisions carry no `answered_by`. A command the
+screen no longer carried is recorded as unknown rather than omitted. An acceptance that cannot be written to that log
 is **downgraded to a park**: an acceptance nobody can review is not one this
 spec permits.
 

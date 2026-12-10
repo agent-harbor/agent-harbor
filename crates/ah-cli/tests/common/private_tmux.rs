@@ -141,13 +141,30 @@ impl PrivateTmux {
         width: u16,
         height: u16,
     ) -> Self {
+        Self::start_running_configured(tmpdir, label, pane_command, width, height, |_| {})
+    }
+
+    /// [`Self::start_running`], with `configure` given the `tmux` command
+    /// that starts the server. The server keeps the environment it was
+    /// started with as its global environment, which every pane and window
+    /// it opens later inherits, so a test that opens windows from inside the
+    /// pane (the session TUI's workspace tools) shapes their environment here.
+    pub fn start_running_configured(
+        tmpdir: &Path,
+        label: &str,
+        pane_command: &[impl AsRef<OsStr>],
+        width: u16,
+        height: u16,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         std::fs::create_dir_all(tmpdir).expect("tmux dir");
         let server = Self {
             socket: test_socket_name(label),
             tmpdir: tmpdir.to_path_buf(),
         };
-        let output = server
-            .command()
+        let mut start = server.command();
+        configure(&mut start);
+        let output = start
             .args(["new-session", "-d", "-s", "t", "-x"])
             .arg(width.to_string())
             .arg("-y")

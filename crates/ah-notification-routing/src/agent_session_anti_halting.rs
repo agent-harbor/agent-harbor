@@ -1372,6 +1372,59 @@ impl AntiHaltingChannel {
         }
     }
 
+    /// Publish one `command.returned` line: a command of `subject_session`
+    /// that was with a person came back (`specs/Agent-Anti-Halting.md` §
+    /// "Handing a command to a person", "The monitor event"; ICH1 D5).
+    ///
+    /// Not suppressed during a rate-limit wait-out, unlike a stall: the
+    /// person is done with the command whether or not the agent is idle on
+    /// purpose, and the line waits on the queue for it. Publishing the same
+    /// return twice refreshes its one entry (its `correlation_id` names the
+    /// hand-over), so a reader is never handed it twice.
+    pub async fn publish_command_returned(
+        &self,
+        returned: &crate::agent_session_handover::CommandReturn,
+    ) -> Result<NotificationEvent, QueueError> {
+        let event = crate::agent_session_handover::command_returned_event(
+            self.progress.source(),
+            &self.subject_session,
+            returned,
+        );
+        self.progress.queue().append(&self.org_id, &self.recipient_session, event).await
+    }
+
+    /// Consume `returns` — the session's commands coming back from a person —
+    /// until every sender is gone, publishing each in order. The recorder's
+    /// hand-over observer sends to it; like [`Self::run`] it never fails the
+    /// recorder, and logs a line it could not publish at `warn`.
+    pub async fn run_command_returns(
+        self,
+        mut returns: UnboundedReceiver<crate::agent_session_handover::CommandReturn>,
+    ) {
+        while let Some(returned) = returns.recv().await {
+            match self.publish_command_returned(&returned).await {
+                Ok(event) => debug!(
+                    component = "ah-notification-routing",
+                    operation = "command_returned",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    command_id = %returned.command_id,
+                    event_id = event.id,
+                    "published a command's return from a person"
+                ),
+                Err(error) => warn!(
+                    component = "ah-notification-routing",
+                    operation = "command_returned",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    command_id = %returned.command_id,
+                    "could not publish a command's return from a person to the notification \
+                     channel: {error}"
+                ),
+            }
+        }
+    }
+
     /// Consume `events` until every sender is gone, acting on each.
     ///
     /// Never fails the monitor it serves: a conclusion that could not be

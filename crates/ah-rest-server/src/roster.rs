@@ -373,6 +373,8 @@ pub fn session_written(
     manager: ManagerWrite<'_>,
 ) {
     topics.roster.note_write(&session.id);
+    // HF4: an id found unknown is not answered from memory once written.
+    crate::unknown_sessions::forget(&session.id);
     // A cached ended card of the session is dropped when the write changes
     // what it shows (HHP-M3; a resume writes the row back to an active
     // status).
@@ -421,6 +423,31 @@ pub fn priority_changed(
     });
 }
 
+/// A re-registration replaced the session's epoch start with its known one
+/// (`DirectSessions` writes the row's `started_at` alone, outside the
+/// journal; `handlers::direct_sessions::update_registered`). The roster's
+/// copy of the row takes it, as its start and its creation time, and as its
+/// update when that was older.
+pub fn started_at_changed(
+    topics: &ActiveSessions,
+    session_id: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+) {
+    if topics.get(session_id).is_none() {
+        return;
+    }
+    update_facts(topics, session_id, |facts| {
+        if let RosterRow::Present { session, .. } = &mut facts.row {
+            let session = Arc::make_mut(session);
+            session.started_at = Some(started_at);
+            session.created_at = started_at;
+            // A row with no end reads its update as its start
+            // (`models::session_from_record`): the epoch one too.
+            session.updated_at = session.updated_at.max(started_at);
+        }
+    });
+}
+
 /// The owning team the roster holds for `session_id` (read with its row),
 /// `None` when it holds none: what a lifecycle record carries when the store
 /// that wrote it could not state the team.
@@ -455,6 +482,10 @@ pub fn recording_folded(
     session_id: &str,
     row: Option<&RecordingSummaryRecord>,
 ) {
+    // HF4: a recording of the id (legacy material) ends its 404 from memory.
+    if row.is_some() {
+        crate::unknown_sessions::forget(session_id);
+    }
     // A cached ended card of the session is dropped when its usage fold,
     // and so its cost, changed (HHP-M3). Whether or not the store keeps
     // topics.
@@ -466,6 +497,7 @@ pub fn recording_folded(
     let Some(topics) = topics else {
         return;
     };
+    topics.recent_recordings.written(session_id, row);
     let recording = row.and_then(RosterRecording::of_row).map(Arc::new);
     update_facts(topics, session_id, |facts| {
         facts.recording = recording.clone()

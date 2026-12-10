@@ -23,7 +23,7 @@ fn toml_to_json(t: toml::Value) -> J {
 /// The configuration schema as JSON, built once per process: the document
 /// [`compiled_schema`] validates with, and the one [`crate::cli_value`] reads a
 /// key's value types from.
-pub(crate) fn schema_json() -> &'static J {
+pub fn schema_json() -> &'static J {
     use std::sync::OnceLock;
 
     static SCHEMA: OnceLock<J> = OnceLock::new();
@@ -194,16 +194,24 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
     // `ah config` warns of it, naming the file
     // (`ah_config_types::extensions::retired_extras_keys`).
     let extras_key_faults = ah_config_types::extensions::rename_retired_extras_keys(&mut json);
+    // `tui.status-bar.tiers` and `drop-order` are retired by the widgets'
+    // priorities in the template (SVSB-AREQ15): each is a fault naming the
+    // replacement, and is taken out before the schema check so that the
+    // schema, which no longer knows it, does not report it again.
+    let status_bar_retired_faults =
+        ah_config_types::status_bar_template::take_retired_keys(&mut json);
 
     let mut faults: Vec<crate::LayerFault> = navigation_faults
         .into_iter()
         .chain(extras_key_faults)
+        .chain(status_bar_retired_faults)
         .map(|(key, problem)| crate::LayerFault::Key { key, problem })
         .collect();
     faults.extend(multiplexer_navigation_faults(&json, scope));
     faults.extend(retired_key_faults(&json));
     faults.extend(reserved_extension_name_faults(&json));
     faults.extend(status_bar_template_faults(&json));
+    faults.extend(agent_config_faults(&json));
     faults.extend(schema_faults(&json));
     if !faults.is_empty() {
         return Err(faults);
@@ -296,11 +304,27 @@ pub fn multiplexer_navigation_faults(json: &J, scope: crate::Scope) -> Vec<crate
         .collect()
 }
 
-/// Faults for the status row's templates and drop order
+/// One [`crate::LayerFault`] per problem of the layer's `[agent-config]`
+/// section that its schema cannot state: an item name, a prompt template
+/// (an unknown `$name`, an unbalanced `!{` or `@{`), a permission rule, a
+/// neutral tool name, a hook matcher, a missing or doubled field
+/// (`ah_config_types::agent_config::validate::layer_faults`,
+/// `specs/Shared-Agent-Configuration/`). Each names its dotted key and never
+/// the value; the layer is named by the [`crate::LayerLoadError`] that
+/// carries them.
+pub fn agent_config_faults(json: &J) -> Vec<crate::LayerFault> {
+    ah_config_types::agent_config::validate::layer_faults(json)
+        .into_iter()
+        .map(|(key, problem)| crate::LayerFault::Key { key, problem })
+        .collect()
+}
+
+/// Faults for the status row's templates
 /// (`ah_config_types::status_bar_template::layer_faults`,
-/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8): a template naming an
-/// unknown widget, a second `{spacer}` or text outside braces is a
-/// configuration error the layer's warning names, with its file.
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, SVSB-AREQ15): a template
+/// naming an unknown widget, a third `{spacer}`, text with no widget before it or a bad
+/// priority is a configuration error the layer's warning names, with its
+/// file.
 pub fn status_bar_template_faults(json: &J) -> Vec<crate::LayerFault> {
     ah_config_types::status_bar_template::layer_faults(json)
         .into_iter()

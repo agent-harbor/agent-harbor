@@ -40,6 +40,11 @@ pub fn palette_rows(snapshots: ah_tui::view_model::FsSnapshotMode) -> Vec<Row> {
         // The attached viewer draws no status-row popup (it has no ratatui
         // frame), so it does not offer the account popup.
         account_popup: false,
+        // Nor New conversation: the attached viewer runs no such command
+        // (its leader reads only the keys of `LEADER_COMMANDS`), and it is
+        // offered only where it can act
+        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ18).
+        new_conversation: false,
     };
     ah_tui::live_keys::attach_palette_entries(
         &keymap,
@@ -458,6 +463,9 @@ mod tests {
         );
         let shown = String::from_utf8_lossy(&palette(40, 120, "", &rows)).to_string();
         assert!(shown.contains("Ctrl+6 t"), "{shown:?}");
+        // SVSB-AREQ18: no New conversation, which the attached viewer cannot run.
+        let new = ah_tui::settings::KeyboardOperation::NewConversation.english_description();
+        assert!(!rows.iter().any(|row| row.name == new), "{rows:?}");
     }
 
     /// A repaint clears, paints the snapshot, then draws the status row.
@@ -575,7 +583,10 @@ mod tests {
                         None,
                         &ah_tui::view_model::context_breakdown::SessionUsage::default(),
                         &mut ah_tui::status_widgets::StatusWidgetHost::default(),
-                        Some(&versions),
+                        ah_tui::view::status_popup::PopupModels {
+                            versions: Some(&versions),
+                            ..Default::default()
+                        },
                         &ah_tui::theme::Theme::default(),
                     );
                 })

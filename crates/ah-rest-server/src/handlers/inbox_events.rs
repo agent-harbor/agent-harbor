@@ -17,6 +17,8 @@
 //!   the backfill, a claim taken or released;
 //! - the session lifecycle feed: a session's status changed, it was created
 //!   or deleted;
+//! - a rough note stored, reviewed or deleted (the same change signal), which
+//!   adds or removes the caller's `unreviewed_note` items;
 //! - time: the inbox's `nextChangeAt`, a claim's lapse, and at the latest
 //!   every [`SAFETY_INTERVAL`] (a signal can fall between two waits).
 //!
@@ -25,6 +27,11 @@
 //! read itself costs the waiting items, not the history (`crate::inbox`,
 //! `crate::roster`). The stream keeps no history of a caller's inbox, so
 //! every (re)connection starts with a [`InboxResync`].
+//!
+//! Every move of one of the caller's inbox cursors (FES-M13,
+//! [`crate::inbox_cursors`]) is sent at once as a `changed` frame with reason
+//! `cursor`, apart from the reads above, so a front-end showing the cursor's
+//! item follows a move made in another without waiting for a coalesced read.
 //!
 //! The stream covers this server's own items. A daemon that merges its
 //! fleet's inboxes into `GET /api/v1/inbox` does not watch its servers here:
@@ -55,6 +62,8 @@ use crate::ServerResult;
 use crate::config::DeploymentMode;
 use crate::handlers::inbox::InboxQuery;
 use crate::handlers::sessions::SessionSseStream;
+use crate::inbox_cursors::CursorMove;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// How long signals are gathered before the inbox is read.
@@ -85,20 +94,33 @@ fn epoch() -> &'static str {
 pub async fn stream_inbox_events(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Query(scope): Query<InboxQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Sse<SessionSseStream>> {
     let reconnected = headers.contains_key("last-event-id");
     let feed = InboxFeed {
+        // Subscribed before the first read, so no move after the `resync`
+        // the reader reads its cursor on is missed.
+        cursor_moves: Some(state.inbox.cursor_moves().subscribe()),
+        cursor_owner: crate::inbox_cursors::cursor_owner(principal.as_deref()),
         lifecycle: state
             .session_store
             .session_lifecycle()
             .map(|journal| journal.subscribe(Some(&journal.cursor(journal.head()))).live),
-        changed: state.inbox.change_signal(),
+        changed: {
+            // A call's verdict kept or answered changes the caller's
+            // `call_verdict` items: the voice engine wakes this signal too.
+            state.voice_rings.engine.attach_change_signal(state.inbox.change_signal());
+            state.inbox.change_signal()
+        },
         org_id: tenant_ctx.org_id().as_ref().to_string(),
         team: team_ctx.team().map(|team| team.as_str().to_string()),
         allow_unscoped: matches!(state.config.deployment_mode, DeploymentMode::SingleUser),
+        notes: crate::inbox::NoteReader {
+            user: crate::handlers::voice_notes::note_user(&state, principal.as_deref()),
+        },
         filters: FilterQuery {
             org_id: scope.org_id,
             project_id: scope.project_id,
@@ -180,6 +202,7 @@ pub(crate) fn diff(before: &Seen, after: &Seen, epoch: &str, seq: u64) -> Option
         claims,
         reasons,
         next_change_at: after.next_change_at,
+        cursors: Vec::new(),
     })
 }
 
@@ -189,9 +212,15 @@ struct InboxFeed {
     org_id: String,
     team: Option<String>,
     allow_unscoped: bool,
+    /// Whose unreviewed notes the caller's inbox lists.
+    notes: crate::inbox::NoteReader,
     changed: Arc<tokio::sync::Notify>,
     lifecycle:
         Option<tokio::sync::broadcast::Receiver<Arc<crate::session_lifecycle::LifecycleRecord>>>,
+    /// Every cursor move of this server; the connection sends its caller's.
+    cursor_moves: Option<tokio::sync::broadcast::Receiver<Arc<CursorMove>>>,
+    /// The caller's cursor owner ([`crate::inbox_cursors::cursor_owner`]).
+    cursor_owner: String,
     seq: u64,
     /// What the connection last told its reader about (`None`: nothing yet,
     /// or the last read failed).
@@ -228,6 +257,20 @@ impl InboxFeed {
                     Ok(_) | Err(RecvError::Lagged(_)) => self.signalled = true,
                     Err(RecvError::Closed) => self.lifecycle = None,
                 },
+                received = recv_broadcast(&mut self.cursor_moves) => match received {
+                    Ok(moved) => {
+                        if let Some(frame) = self.cursor_frame(&moved) {
+                            return frame;
+                        }
+                    }
+                    // Moves were missed: the next read starts the reader
+                    // over with a `resync`, on which it reads its cursor.
+                    Err(RecvError::Lagged(_)) => {
+                        self.seen = None;
+                        self.signalled = true;
+                    }
+                    Err(RecvError::Closed) => self.cursor_moves = None,
+                },
                 () = tokio::time::sleep_until(self.wake_at) => {}
             }
             if self.signalled {
@@ -243,12 +286,13 @@ impl InboxFeed {
         self.signalled = false;
         self.last_read = Some(Instant::now());
         self.wake_at = Instant::now() + SAFETY_INTERVAL;
-        let inbox = match crate::inbox::inbox_for(
+        let inbox = match crate::inbox::caller_inbox_for(
             &self.state,
             &self.filters,
             &self.org_id,
             self.team.as_deref(),
             self.allow_unscoped,
+            Some(&self.notes),
         )
         .await
         {
@@ -325,6 +369,30 @@ impl InboxFeed {
         }))
     }
 
+    /// The `changed` frame announcing `moved`, when it is a move of the
+    /// caller's cursors in the caller's organization. Before the stream's
+    /// `resync` nothing is sent: the reader reads its cursor on that frame.
+    fn cursor_frame(&mut self, moved: &CursorMove) -> Option<Event> {
+        if !self.started || moved.org_id != self.org_id || moved.owner_user_id != self.cursor_owner
+        {
+            return None;
+        }
+        let position = moved.position.clone();
+        let next_change_at = self.seen.as_ref().and_then(|seen| seen.next_change_at);
+        Some(self.frame(INBOX_CHANGED_SSE_EVENT, |epoch, seq| {
+            serde_json::to_string(&InboxChanged {
+                epoch,
+                seq,
+                entered: Vec::new(),
+                left: Vec::new(),
+                claims: Vec::new(),
+                reasons: vec![InboxChangeReason::Cursor],
+                next_change_at,
+                cursors: vec![position],
+            })
+        }))
+    }
+
     fn frame(
         &mut self,
         event: &str,
@@ -345,6 +413,13 @@ async fn recv_lifecycle(
         tokio::sync::broadcast::Receiver<Arc<crate::session_lifecycle::LifecycleRecord>>,
     >,
 ) -> Result<Arc<crate::session_lifecycle::LifecycleRecord>, RecvError> {
+    recv_broadcast(receiver).await
+}
+
+/// The next message of `receiver`, or never once there is none.
+async fn recv_broadcast<T: Clone>(
+    receiver: &mut Option<tokio::sync::broadcast::Receiver<T>>,
+) -> Result<T, RecvError> {
     match receiver {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,

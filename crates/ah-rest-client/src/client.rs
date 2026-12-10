@@ -373,7 +373,14 @@ impl RestClient {
             .renewal
             .as_ref()
             .is_some_and(|hook| hook.due.swap(false, std::sync::atomic::Ordering::SeqCst));
-        if due {
+        // A bearer JWT says when it expires: one that has, or will within
+        // [`JWT_EXPIRY_MARGIN`], is renewed before it is presented, not after
+        // the server refuses it. A daemon's reply on the hub's daemon channel
+        // was refused for a token that expired while the request was served
+        // (high-mem, 2026-12-08), and a streamed reply cannot be sent again.
+        let expiring = self.renewal.is_some()
+            && bearer_jwt_expires_within(&self.effective_auth().method, JWT_EXPIRY_MARGIN);
+        if due || expiring {
             self.renew_after_unauthorized().await?;
         }
         Ok(())
@@ -466,7 +473,15 @@ impl RestClient {
     ) -> RestClientResult<(Response, AuthMethod)> {
         let auth = self.effective_auth();
         let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        let response = request.headers(headers).send().await?;
+        let (http_client, request) = request.headers(headers).build_split();
+        let request = request?;
+        // Every request this client sends passes here, so a test run cannot
+        // reach (or present a credential to) a server off this host, whatever
+        // its configuration resolved (Self-Hosted-Fleet.md §"Under a test run").
+        if let Some(refusal) = crate::test_isolation::off_host_refusal(request.url().as_str()) {
+            return Err(RestClientError::RefusedUnderTest(refusal));
+        }
+        let response = http_client.execute(request).await?;
         Ok((response, auth.method))
     }
 
@@ -2317,12 +2332,38 @@ impl RestClient {
         .await
     }
 
-    async fn approve_budget(
+    /// Approve a top-up of one window of a workspace's tripped spend circuit
+    /// breaker (`POST /api/v1/workspaces/{id}/breaker/approve`;
+    /// `specs/Spend-Circuit-Breakers.md` § "Workspace-Template Circuit
+    /// Breaker", item 11). The approver credential and the refusal's body are
+    /// handled as for [`Self::approve_session_budget`].
+    pub async fn approve_workspace_breaker(
+        &self,
+        workspace_id: &str,
+        request: &ah_rest_api_contract::ApproveWorkspaceBreakerRequest,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ApproveWorkspaceBreakerResponse> {
+        self.approve_budget(
+            &format!(
+                "/api/v1/workspaces/{}/breaker/approve",
+                path_component(workspace_id)
+            ),
+            request,
+            approver_token,
+        )
+        .await
+    }
+
+    async fn approve_budget<Req, Resp>(
         &self,
         path: &str,
-        request: &ah_rest_api_contract::ApproveBudgetRequest,
+        request: &Req,
         approver_token: Option<&str>,
-    ) -> RestClientResult<ah_rest_api_contract::ApproveBudgetResponse> {
+    ) -> RestClientResult<Resp>
+    where
+        Req: serde::Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(token) = approver_token {
             let mut value = reqwest::header::HeaderValue::from_str(token).map_err(|_| {
@@ -2501,6 +2542,25 @@ impl RestClient {
         let url = format!("/api/v1/sessions/{}", session_id);
         let request = UpdateSessionRequest {
             priority: Some(priority),
+            ..UpdateSessionRequest::default()
+        };
+        self.patch(&url, &request).await
+    }
+
+    /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
+    /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
+    /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
+    /// scope holds (`409`, naming it). Returns the session as the server now
+    /// has it, its handle history included.
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> RestClientResult<SessionView> {
+        let url = format!("/api/v1/sessions/{}", session_id);
+        let request = UpdateSessionRequest {
+            name: Some(name.to_string()),
+            ..UpdateSessionRequest::default()
         };
         self.patch(&url, &request).await
     }
@@ -2893,7 +2953,7 @@ impl RestClient {
     ) -> RestClientResult<ah_rest_api_contract::InboxClaimOutcome> {
         let url = self.inbox_item_claim_url(item_id)?;
         let request = self.http_client.post(url).json(&ah_rest_api_contract::InboxClaimRequest {
-            claimant: claimant.to_string(),
+            claimant: Some(claimant.to_string()),
         });
         let response = self.send_authenticated(request).await?;
         let status = response.status();
@@ -2924,6 +2984,18 @@ impl RestClient {
         }
         let text = response.text().await?;
         Err(error_for_status(status, text))
+    }
+
+    /// `POST /api/v1/inbox/items/{itemId}/stop-manager`: stop the Manager's
+    /// activity on the item for the user (`specs/REST-Service/API.md` § Stop
+    /// the Manager's activity on an item). Any refusal is an error.
+    pub async fn stop_inbox_item_manager(
+        &self,
+        item_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::InboxManagerStopped> {
+        let url = self.inbox_item_url(item_id, "stop-manager")?;
+        let response = self.send_authenticated(self.http_client.post(url)).await?;
+        self.handle_response(response).await
     }
 
     /// `POST /api/v1/sessions/{id}/manager-decision`: send a Manager's
@@ -2968,6 +3040,11 @@ impl RestClient {
 
     /// The claim route of inbox item `item_id`, the id one path segment.
     fn inbox_item_claim_url(&self, item_id: &str) -> RestClientResult<Url> {
+        self.inbox_item_url(item_id, "claim")
+    }
+
+    /// `/api/v1/inbox/items/{itemId}/{action}`, the item id escaped.
+    fn inbox_item_url(&self, item_id: &str, action: &str) -> RestClientResult<Url> {
         let mut url = self.base_url.join("/api/v1/inbox/items/")?;
         url.path_segments_mut()
             .map_err(|()| {
@@ -2975,7 +3052,7 @@ impl RestClient {
             })?
             .pop_if_empty()
             .push(item_id)
-            .push("claim");
+            .push(action);
         Ok(url)
     }
 
@@ -2985,6 +3062,18 @@ impl RestClient {
         session_id: &str,
     ) -> RestClientResult<SessionEventStream> {
         SessionEventStream::connect(self, session_id).await
+    }
+
+    /// A session-event stream that resumes after the server ends it
+    /// ([`SessionEventStream::follow`]), from `after` when given: the CLI's
+    /// live views, which must not lose the session's events when the hub ends
+    /// a stream (a `lagged` frame, a clean end).
+    pub async fn follow_session_events(
+        &self,
+        session_id: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::follow(self, session_id, after).await
     }
 
     /// `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the context
@@ -3196,6 +3285,50 @@ impl RestClient {
         body: &SessionImportRequest,
     ) -> RestClientResult<SessionImportResponse> {
         self.post("/api/v1/sessions/import", body).await
+    }
+
+    /// Which of this host's own import keys the server holds, with its
+    /// native-file values and upload state (`POST
+    /// /api/v1/sessions/import/held`, Fleet-Session-Archive.md §3 "Which of
+    /// a host's sessions the server holds"). Read-only; at most
+    /// `SESSION_IMPORT_HELD_MAX_KEYS` keys per call.
+    pub async fn session_import_held(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> RestClientResult<ah_rest_api_contract::SessionImportHeldResponse> {
+        self.post("/api/v1/sessions/import/held", body).await
+    }
+
+    /// [`Self::import_session`], keeping the hub's `Retry-After` of a
+    /// refusal: the server limits registrations per host and answers
+    /// `429` with it (Fleet-Session-Archive.md §3, "Request limits of the
+    /// import routes").
+    ///
+    /// The body's `device_id` is also sent in the
+    /// `SESSION_IMPORT_DEVICE_ID_HEADER` (`X-AH-Device-Id`), by which the
+    /// server counts the owner credential's requests per device before it
+    /// reads the body.
+    pub async fn import_session_with_retry_after(
+        &self,
+        body: &SessionImportRequest,
+    ) -> Result<SessionImportResponse, crate::herd::HubError> {
+        self.post_with_retry_after("/api/v1/sessions/import", body.device_id.as_deref(), body)
+            .await
+    }
+
+    /// [`Self::session_import_held`], keeping the hub's `Retry-After` of a
+    /// refusal and naming the body's `device_id` in the device header (as
+    /// [`Self::import_session_with_retry_after`]).
+    pub async fn session_import_held_with_retry_after(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> Result<ah_rest_api_contract::SessionImportHeldResponse, crate::herd::HubError> {
+        self.post_with_retry_after(
+            "/api/v1/sessions/import/held",
+            body.device_id.as_deref(),
+            body,
+        )
+        .await
     }
 
     /// [`Self::recording_append`] for an imported session: the request names
@@ -3744,6 +3877,7 @@ impl RestClient {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create
@@ -3772,6 +3906,39 @@ impl RestClient {
         body: &B,
     ) -> RestClientResult<T> {
         self.request(Method::POST, path, Some(body)).await
+    }
+
+    /// [`Self::post`] of an import route, naming `device_id` (when there is
+    /// one) in `SESSION_IMPORT_DEVICE_ID_HEADER`, and keeping the
+    /// `Retry-After` of a refusal ([`crate::herd::retry_after_header`]),
+    /// which the generic error drops.
+    async fn post_with_retry_after<T: DeserializeOwned, B: serde::Serialize>(
+        &self,
+        path: &str,
+        device_id: Option<&str>,
+        body: &B,
+    ) -> Result<T, crate::herd::HubError> {
+        let unhinted = |error: RestClientError| crate::herd::HubError {
+            error,
+            retry_after: None,
+        };
+        let url = self.base_url.join(path).map_err(|error| unhinted(error.into()))?;
+        let mut request = self.http_client.post(url).json(body);
+        if let Some(device_id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
+            request = request.header(
+                ah_rest_api_contract::SESSION_IMPORT_DEVICE_ID_HEADER,
+                device_id,
+            );
+        }
+        let response = self.send_authenticated(request).await.map_err(unhinted)?;
+        let retry_after = if response.status().is_success() {
+            None
+        } else {
+            crate::herd::retry_after_header(response.headers())
+        };
+        self.handle_response(response)
+            .await
+            .map_err(|error| crate::herd::HubError { error, retry_after })
     }
 
     async fn put<T: DeserializeOwned, B: serde::Serialize>(
@@ -4307,6 +4474,44 @@ fn path_component(value: &str) -> String {
         }
     }
     out
+}
+
+/// How close to its expiry a bearer JWT is renewed before it is presented
+/// ([`RestClient::ensure_fresh_credential`]): long enough for a request sent
+/// now to reach the server before the token runs out.
+const JWT_EXPIRY_MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `method` is a bearer JWT whose `exp` claim (RFC 7519 §4.1.4,
+/// seconds since the epoch) is within `margin` of now or past. Only the
+/// claims are read, never verified: the server verifies the token, and this
+/// only decides to renew it early. A token that is not a JWT, or names no
+/// `exp`, is `false` (it is renewed after a `401`, as before).
+fn bearer_jwt_expires_within(method: &AuthMethod, margin: std::time::Duration) -> bool {
+    use base64::Engine as _;
+    let AuthMethod::Bearer(token) = method else {
+        return false;
+    };
+    let mut parts = token.split('.');
+    let (Some(_header), Some(claims), Some(_signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(claims) =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(claims.trim_end_matches('='))
+    else {
+        return false;
+    };
+    let Some(exp) = serde_json::from_slice::<serde_json::Value>(&claims)
+        .ok()
+        .and_then(|claims| claims.get("exp").and_then(serde_json::Value::as_f64))
+    else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    exp <= now + margin.as_secs_f64()
 }
 
 #[cfg(test)]
@@ -4994,6 +5199,143 @@ mod tests {
         assert!(
             matches!(&err, RestClientError::Auth(message) if message.contains("ah login")),
             "{err:?}"
+        );
+    }
+
+    /// A bearer JWT whose `exp` (RFC 7519 §4.1.4) is `exp`, unsigned: the
+    /// client reads only its claims, never verifies it.
+    fn jwt_expiring_at(exp: i64) -> String {
+        use base64::Engine as _;
+        let part = |json: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.to_string())
+        };
+        format!(
+            "{}.{}.signature",
+            part(serde_json::json!({"alg": "HS256", "typ": "JWT"})),
+            part(serde_json::json!({"sub": "daemon", "exp": exp}))
+        )
+    }
+
+    /// A daemon's reply on the hub's daemon channel was refused for an
+    /// expired JWT (high-mem, 2026-12-08): the reply was sent with a token
+    /// whose `exp` had passed while the request was served. A bearer JWT the
+    /// client can see has expired is renewed before it is presented, on the
+    /// JSON path and on the byte-stream path, whose body cannot be replayed
+    /// after a `401`. A token that has not expired, or that is not a JWT, is
+    /// presented as it is.
+    #[tokio::test]
+    async fn an_expired_bearer_jwt_is_renewed_before_a_reply_is_sent() {
+        let presented = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = |presented: Arc<Mutex<Vec<String>>>| {
+            move |headers: HeaderMap| {
+                let presented = presented.clone();
+                async move {
+                    let value = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let fresh = value == "Bearer renewed-1";
+                    presented.lock().expect("log").push(value);
+                    if fresh {
+                        Json(serde_json::json!({})).into_response()
+                    } else {
+                        (AxumStatusCode::UNAUTHORIZED, "token expired").into_response()
+                    }
+                }
+            }
+        };
+        let app = Router::new().route(
+            "/api/v1/daemon-channel/:id",
+            post(record(presented.clone())),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        let now = chrono::Utc::now().timestamp();
+
+        // The JSON reply.
+        let renewal = Arc::new(CountingRenewal {
+            calls: Default::default(),
+            refuse: false,
+        });
+        let client = RestClient::from_url(
+            &format!("http://{addr}"),
+            AuthConfig::with_bearer(jwt_expiring_at(now - 60)),
+        )
+        .unwrap()
+        .with_credential_renewal(renewal.clone());
+        let _: serde_json::Value = client
+            .request_json_with_headers(
+                reqwest::Method::POST,
+                "/api/v1/daemon-channel/r-1",
+                HeaderMap::new(),
+                Some(&serde_json::json!({"status": 200})),
+            )
+            .await
+            .expect("the reply is delivered");
+        assert_eq!(
+            presented.lock().expect("log").as_slice(),
+            ["Bearer renewed-1".to_string()],
+            "the expired token is never presented; it is renewed first"
+        );
+        assert_eq!(renewal.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The byte-stream reply (an attachment's), which cannot be retried.
+        presented.lock().expect("log").clear();
+        let renewal = Arc::new(CountingRenewal {
+            calls: Default::default(),
+            refuse: false,
+        });
+        let client = RestClient::from_url(
+            &format!("http://{addr}"),
+            AuthConfig::with_bearer(jwt_expiring_at(now - 60)),
+        )
+        .unwrap()
+        .with_credential_renewal(renewal.clone());
+        let body = futures::stream::iter(vec![Ok::<_, std::io::Error>(b"frame".to_vec())]);
+        client
+            .post_byte_stream(
+                "/api/v1/daemon-channel/r-2",
+                HeaderMap::new(),
+                "application/octet-stream",
+                body,
+            )
+            .await
+            .expect("the streamed reply is delivered");
+        assert_eq!(
+            presented.lock().expect("log").as_slice(),
+            ["Bearer renewed-1".to_string()],
+            "the streamed reply presents the renewed token"
+        );
+
+        // Negative control: a token that has not expired is not renewed.
+        presented.lock().expect("log").clear();
+        let renewal = Arc::new(CountingRenewal {
+            calls: Default::default(),
+            refuse: false,
+        });
+        let fresh = jwt_expiring_at(now + 3600);
+        let client = RestClient::from_url(
+            &format!("http://{addr}"),
+            AuthConfig::with_bearer(fresh.clone()),
+        )
+        .unwrap()
+        .with_credential_renewal(renewal.clone());
+        let _ = client
+            .request_json_with_headers::<serde_json::Value, _>(
+                reqwest::Method::POST,
+                "/api/v1/daemon-channel/r-3",
+                HeaderMap::new(),
+                Some(&serde_json::json!({"status": 200})),
+            )
+            .await;
+        assert_eq!(
+            presented.lock().expect("log").first().map(String::as_str),
+            Some(format!("Bearer {fresh}").as_str()),
+            "a token that has not expired is presented as it is"
         );
     }
 

@@ -540,6 +540,8 @@ async fn an_adopted_baseline_is_forked_without_feeds() {
                 "/state/manager-seed/s/system-prompt.md",
             )),
             pinned_executor: None,
+            sandbox: Default::default(),
+            account: None,
         },
     };
     assert_eq!(slot.adopt(adopted.clone()), None);
@@ -566,6 +568,7 @@ async fn an_adopted_baseline_is_forked_without_feeds() {
     assert_eq!(config["workdir"], "/home/op/dotfiles");
     assert_eq!(config["env"]["PATH"], "/tools/bin");
     assert_eq!(config["env"][MANAGER_FORK_ROLE_ENV], "event");
+    assert_eq!(config["sandbox"], "local");
     assert_eq!(
         config["appendSystemPromptFile"],
         "/state/manager-seed/s/system-prompt.md"

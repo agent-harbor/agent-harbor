@@ -72,12 +72,39 @@ export interface CallReadback {
 }
 
 export interface CallVerdict {
-  /** The item's number in an inbox voice mode call; null for a call's one verdict. */
+  /**
+   * Its number: the item's in an inbox voice mode call, 1 for a call's one
+   * verdict (the hub's numbering; null where an older stream left it so).
+   */
   n: number | null;
+  /** `to_confirm`, `confirmed`, `discarded`, `delegated` or `failed` (API.md). */
   state: string;
   text?: string | undefined;
+  /** Why the engine could not write it (`failed`). */
+  error?: string | undefined;
+  /** The assistant's confidence: `high`, `medium` or `low`. */
   confidence?: string | undefined;
+  /** The turns the confidence cites (WCALL-AREQ5). */
+  confidenceTurns?: number[] | undefined;
 }
+
+/** The verdict event's confidence: `{level, turns}` as the hub sends it, or
+ * a bare level (stories, older streams). */
+function confidenceOf(value: unknown): { level?: string; turns?: number[] } {
+  const levels = ['high', 'medium', 'low'];
+  if (typeof value === 'string') return levels.includes(value) ? { level: value } : {};
+  if (typeof value !== 'object' || value === null) return {};
+  const record = value as Record<string, unknown>;
+  const level = record['level'];
+  if (typeof level !== 'string' || !levels.includes(level)) return {};
+  const turns = Array.isArray(record['turns'])
+    ? record['turns'].filter((turn): turn is number => Number.isInteger(turn))
+    : [];
+  return turns.length > 0 ? { level, turns } : { level };
+}
+
+/** What the user does with a verdict (WCALL-AREQ5). */
+export type CallVerdictAction = 'confirm' | 'discard';
 
 /** A frame of the call's event stream, read and checked. */
 export type CallEvent =
@@ -101,6 +128,16 @@ const STATES: readonly string[] = [
   'ended',
   'error',
 ];
+/**
+ * The call engine's own state names (PoC/voice-mode/conductor/call_mode.py), which the hub
+ * relays as they are, mapped onto Voice-Channel.md's states: `connected` (the call is up,
+ * waiting for the user) shows as listening.
+ */
+const ENGINE_STATES: Record<string, CallState> = {
+  connected: 'listening',
+  'user-speaking': 'user_speaking',
+  'assistant-speaking': 'speaking',
+};
 const ASSISTANT_STATES: readonly string[] = [
   'asked',
   'finding',
@@ -135,7 +172,8 @@ export function parseCallEvent(name: string, data: string): CallEvent | null {
   const turn = num(body['turn']);
   switch (name) {
     case 'state': {
-      const state = text(body['state']);
+      const raw = text(body['state']);
+      const state = raw === undefined ? undefined : (ENGINE_STATES[raw] ?? raw);
       return state && STATES.includes(state) ? { event: 'state', state: state as CallState } : null;
     }
     case 'transcript': {
@@ -187,12 +225,15 @@ export function parseCallEvent(name: string, data: string): CallEvent | null {
       const state = text(body['state']);
       const n = body['n'] === null || body['n'] === undefined ? null : num(body['n']);
       if (!state || n === undefined) return null;
+      const confidence = confidenceOf(body['confidence']);
       return {
         event: 'verdict',
         n,
         state,
         text: text(body['text']),
-        confidence: text(body['confidence']),
+        error: text(body['error']),
+        confidence: confidence.level,
+        confidenceTurns: confidence.turns,
       };
     }
     case 'ended': {
@@ -221,6 +262,16 @@ export interface CallServices {
   subscribeCall(callId: string, onEvent: (event: CallEvent) => void): () => void;
   /** Hangs up (`POST …/hangup`, `user_requested`). */
   hangUp(callId: string): Promise<void>;
+  /**
+   * Confirms (with the verdict's text, or `text` edited) or discards verdict
+   * `n` (`POST …/verdicts/{n}`); resolves to the verdict as the hub now keeps it.
+   */
+  answerVerdict(
+    callId: string,
+    n: number,
+    action: CallVerdictAction,
+    text?: string,
+  ): Promise<CallVerdict>;
   /** The current time, in ms; stories and tests fix it. */
   now(): number;
   /** Calls `tick` every `ms` until the returned stop; stories and tests drive it. */
@@ -246,6 +297,12 @@ export interface CallVM {
   /** The hang-up failed: its message. */
   hangUpError: Accessor<string | undefined>;
   hangUp(): Promise<void>;
+  /** The number of the verdict whose answer is in flight. */
+  verdictBusy: Accessor<number | undefined>;
+  /** The last verdict answer was refused: its message. */
+  verdictError: Accessor<string | undefined>;
+  /** Confirms (as written, or `text` edited) or discards verdict `n` (WCALL-AREQ5). */
+  answerVerdict(n: number, action: CallVerdictAction, text?: string): Promise<void>;
   /** Stops following the call. */
   dispose(): void;
 }
@@ -273,6 +330,14 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
   const [elapsedSecs, setElapsed] = createSignal(0);
   const [hangingUp, setHangingUp] = createSignal(false);
   const [hangUpError, setHangUpError] = createSignal<string | undefined>();
+  const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
+  const [verdictError, setVerdictError] = createSignal<string | undefined>();
+  const keepVerdict = (verdict: CallVerdict) =>
+    setVerdicts(list =>
+      list.some(v => v.n === verdict.n)
+        ? list.map(v => (v.n === verdict.n ? verdict : v))
+        : [...list, verdict],
+    );
 
   const tickElapsed = () =>
     setElapsed(Math.max(0, Math.floor((services.now() - answeredAt) / 1000)));
@@ -327,7 +392,7 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
       }
       case 'verdict': {
         const { event: _e, ...verdict } = frame;
-        setVerdicts(list => [...list.filter(v => v.n !== verdict.n), verdict]);
+        keepVerdict(verdict);
         return;
       }
       case 'ended':
@@ -357,6 +422,22 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
     elapsedSecs,
     hangingUp,
     hangUpError,
+    verdictBusy,
+    verdictError,
+    async answerVerdict(n, action, text) {
+      if (verdictBusy() !== undefined) return;
+      setVerdictBusy(n);
+      setVerdictError(undefined);
+      try {
+        // The hub's answer, at once; its `verdict` event says the same to
+        // every other surface following the call.
+        keepVerdict(await services.answerVerdict(options.callId, n, action, text));
+      } catch (error) {
+        setVerdictError(error instanceof Error ? error.message : String(error));
+      } finally {
+        setVerdictBusy(undefined);
+      }
+    },
     async hangUp() {
       if (hangingUp() || endedReason() !== undefined) return;
       setHangingUp(true);

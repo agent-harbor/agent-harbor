@@ -144,6 +144,7 @@ impl HubFailure {
             | RestClientError::Url(_)
             | RestClientError::ApiContract(_)
             | RestClientError::Auth(_)
+            | RestClientError::RefusedUnderTest(_)
             | RestClientError::UnexpectedResponse(_) => Self::Refused,
         }
     }
@@ -271,7 +272,10 @@ impl Backoff {
 
 /// The waits of a periodic poll of the hub.
 ///
-/// - The first poll is drawn uniformly within the first period.
+/// - The first poll is drawn uniformly within the first period, or within a
+///   shorter first spread ([`Self::with_first_spread`]) for a poll whose
+///   period is long: a view that polls every 5 minutes still makes its first
+///   read within seconds of starting, once, then keeps the period.
 /// - After an answer, each wait is the period ±[`PERIOD_JITTER_PERCENT`] %.
 /// - After the hub failed ([`HubFailure::Failing`]), the wait is the longest
 ///   of the period's draw and the backoff's: steps from the period, doubling
@@ -282,6 +286,8 @@ impl Backoff {
 #[derive(Debug, Clone)]
 pub struct PollPacer {
     period: Duration,
+    /// The span the first poll is drawn over: the period, unless shortened.
+    first_spread: Duration,
     backoff: Backoff,
 }
 
@@ -290,13 +296,23 @@ impl PollPacer {
     pub fn new(period: Duration) -> Self {
         Self {
             period,
+            first_spread: period,
             backoff: Backoff::new(period, (period * 4).min(POLL_BACKOFF_CAP).max(period)),
         }
     }
 
+    /// The same pacer, its first poll drawn over `spread` instead of the
+    /// whole period (never over more than the period). The cadence after the
+    /// first poll is unchanged, so this adds no load: it only moves the one
+    /// first read earlier.
+    pub fn with_first_spread(mut self, spread: Duration) -> Self {
+        self.first_spread = spread.min(self.period);
+        self
+    }
+
     /// The wait before the first poll.
     pub fn first_wait(&self, rng: &mut impl Rng) -> Duration {
-        full_jitter(self.period, rng)
+        full_jitter(self.first_spread, rng)
     }
 
     /// The hub answered: the wait before the next poll.

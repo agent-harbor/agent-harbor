@@ -938,7 +938,8 @@ fn recording_notification_socket(session_id: &str) -> String {
 /// department `shield_patterns` (`\x1f`-separated registry names) from the
 /// Extras resolution to [`secret_shielding_launch_args`] (Department SaaS
 /// Connectors M7f).
-pub(crate) const SHIELD_DEPARTMENT_PATTERNS_ENV: &str = "AH_SHIELD_DEPARTMENT_PATTERNS";
+pub(crate) const SHIELD_DEPARTMENT_PATTERNS_ENV: &str =
+    ah_agents::request_capture::SHIELD_DEPARTMENT_PATTERNS_ENV;
 
 /// TPWI M16 deliverable 2. One spelling of the marker, shared with
 /// `rest_branch_cmd`'s hook refusal and with the proxy itself, so the three
@@ -3043,7 +3044,7 @@ pub(crate) fn agent_overload_timing_args(
     }
 }
 
-/// Add the session's first-response `ah agent monitor` bootstrap (Agent
+/// Add the session's first-response `ah agent notifications` bootstrap (Agent
 /// Notification Channel M9) to a transparent-capture wrapper command line
 /// built by [`wrap_command_with_transparent_request_capture_backend`]: the
 /// spec as `--monitor-bootstrap <json>`, and the session it names as
@@ -3560,6 +3561,90 @@ fn recording_backend_for(
     RecordingBackend::FullRecorder
 }
 
+/// The recorder's side of a recorded foreground launch's stop-signal
+/// hand-over (`ah_tui::record::StopSignalHandover`), run once the recorder's
+/// own `SIGINT`/`SIGTERM`/`SIGHUP` handling is installed: take the launch's
+/// handling over, so it no longer settles the row and ends the process, and
+/// raise again any stop signal it received but had not acted on (the
+/// hand-over request wins a tie with a signal), which the recorder's handling
+/// now receives and acts on as its own. Nothing to do off Unix.
+async fn take_over_launch_stop_signals(
+    stop_signals: crate::agent::launch_wait::AdoptedStopSignals,
+) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let Some(mut handed) = stop_signals.take().await else {
+            return;
+        };
+        while let Ok(received) = handed.signals.try_recv() {
+            tracing::info!(
+                signal = received.signal,
+                "a stop signal reached the launch as its recorder took the handling over; \
+                 raising it again for the recorder"
+            );
+            // SAFETY: raise(3) on this process; the recorder's handlers for
+            // these signals are installed, so it does not end by them.
+            unsafe {
+                libc::raise(received.signal);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = stop_signals.take().await;
+    }
+}
+
+/// `AH_TEST_HOLD_AFTER_FOREGROUND_REGISTRATION_UNTIL`: a debug-build-only
+/// seam for the test of a stop signal that reaches a recorded foreground
+/// launch after it registered its session row and before its recorder
+/// handles stop signals (G5, `crates/ah-cli/tests/session_handles_launch.rs`
+/// `g5_a_foreground_launch_signalled_before_its_recorder_handles_signals_frees_its_name`).
+/// In a test launch that window lasts milliseconds. Set to a path, the launch
+/// notes that it holds (it creates `<path>.held`) and waits for `<path>` to
+/// exist, polling asynchronously so the stop-signal handling runs meanwhile;
+/// a test that never releases it still ends after
+/// [`HOLD_AFTER_FOREGROUND_REGISTRATION_BOUND`]. A release build never reads
+/// it.
+#[cfg(debug_assertions)]
+const HOLD_AFTER_FOREGROUND_REGISTRATION_ENV: &str =
+    "AH_TEST_HOLD_AFTER_FOREGROUND_REGISTRATION_UNTIL";
+
+/// See [`HOLD_AFTER_FOREGROUND_REGISTRATION_ENV`].
+#[cfg(debug_assertions)]
+const HOLD_AFTER_FOREGROUND_REGISTRATION_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Hold a recorded foreground launch right after its row is registered when
+/// a test asks for it ([`HOLD_AFTER_FOREGROUND_REGISTRATION_ENV`]); nothing
+/// otherwise.
+async fn hold_after_foreground_registration_for_tests() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(release) = std::env::var_os(HOLD_AFTER_FOREGROUND_REGISTRATION_ENV) else {
+            return;
+        };
+        let release = std::path::PathBuf::from(release);
+        let held = {
+            let mut held = release.clone().into_os_string();
+            held.push(".held");
+            std::path::PathBuf::from(held)
+        };
+        if let Err(error) = std::fs::write(&held, b"") {
+            tracing::warn!(%error, marker = %held.display(), "could not mark the test hold");
+        }
+        tracing::warn!(
+            release = %release.display(),
+            "holding the launch after its row's registration, for a test \
+             ({HOLD_AFTER_FOREGROUND_REGISTRATION_ENV})"
+        );
+        let deadline = tokio::time::Instant::now() + HOLD_AFTER_FOREGROUND_REGISTRATION_BOUND;
+        while !release.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
 /// Preserve the current direct-launcher ownership boundary explicitly: the
 /// invoking `ah <agent>` process awaits the recorded child's lifetime and
 /// returns its result, so the launcher never returns while the recorded child
@@ -3652,14 +3737,37 @@ impl AgentLaunch {
         // `ah claude ... -- --dangerously-skip-permissions`), disable Agent
         // Harbor's own sandbox as well while still forwarding the flag to the
         // third-party agent.
-        if self.common.disables_native_sandbox(agent, &self.extra_args) {
-            self.common.no_sandbox = true;
+        //
+        // The sandbox is resolved HERE, first, so `--print-sandbox-spec`
+        // answers before anything else and a refused selection costs
+        // nothing; the launch below runs under this spec
+        // (`crate::sandbox_selection`). An explicit selection of another
+        // profile beside a bypass flag is refused, not silently overridden.
+        {
+            let implied = self.common.implied_sandbox_selections(agent, &self.extra_args);
+            let config =
+                crate::sandbox_selection::load_effective_config(self.common.cwd.as_deref())?;
+            let resolved = crate::sandbox_selection::resolve_invocation(
+                crate::sandbox_selection::SandboxInvocation {
+                    selection: &self.common.sandbox_selection,
+                    overrides: &self.common.sandbox_overrides,
+                    extra: &implied,
+                    extra_overrides: &[],
+                    default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
+                },
+                &config,
+                &crate::sandbox_selection::process_env,
+            )?;
+            if self.common.sandbox_selection.print_sandbox_spec {
+                return crate::sandbox_selection::print_spec(&resolved.spec);
+            }
+            self.common.resolved_sandbox = Some(resolved);
         }
         // `ah session new --seed-from`: refused, and preflighted, before the
         // empty-start and server decisions below and before anything is
         // provisioned or detached, so a refusal writes and starts nothing.
         if self.seed_from.is_some() {
-            self.plan_seed(json).await?;
+            self.plan_seed().await?;
         }
         // The empty start is validated BEFORE anything else, and refused
         // with its own reason rather than with the generic "a prompt is
@@ -3703,17 +3811,23 @@ impl AgentLaunch {
         if crate::supervised_cli_launch::requested(&self)? {
             return crate::supervised_cli_launch::run(self).await;
         }
-        let server_target = self.common.server_target();
-        // A launcher turns this machine's own sandbox on by default (it is
-        // not opt-in as for `ah agent start`). That default protects a local
-        // agent run and is not a request about another machine: the session
-        // runs under the executor's own isolation, as one `ah agent start
-        // --server` creates. Isolation the caller asked for explicitly
-        // (`--allow-network`, `--sandbox-type vm`, …) is still sent, and
-        // refused by the Direct API dispatch while it cannot be forwarded.
-        if server_target.is_some() {
-            self.common.no_sandbox = true;
+        // Only the daemon evaluates completion criteria (TCC-AREQ1): an
+        // unsupervised launch has no process that outlives its agent to do
+        // it, so it refuses them rather than run as if none were declared.
+        if self.common.completion_criteria.is_some() {
+            anyhow::bail!(
+                "--completion-criteria needs a supervised launch (--supervised): only the daemon \
+                 evaluates completion criteria"
+            );
         }
+        let server_target = self.common.server_target();
+        // Every launch resolves this machine's `local` profile by default.
+        // That default protects a local agent run and is not a request about
+        // another machine: the session runs under the executor's own
+        // isolation, as one `ah agent start --server` creates. Isolation the
+        // caller asked for explicitly (`--allow-network`, `--sandbox-profile
+        // vm`, …) is still sent, and refused by the Direct API dispatch while
+        // it cannot be forwarded (`AgentStartArgs::sandbox_explicitly_requested`).
         if json && server_target.is_some() {
             self.common.output_format = ah_domain_types::OutputFormat::Json;
         }
@@ -3754,10 +3868,16 @@ impl AgentLaunch {
                 &ah_executor_features::manifest::RequestedCapabilities {
                     working_copy: Some(self.common.working_copy),
                     operating_system: None,
-                    // `--sandbox-type` is only a request when the sandbox is
-                    // on; `--no-sandbox` asks the executor for nothing.
-                    sandbox_profile: (!self.common.no_sandbox)
-                        .then(|| self.common.sandbox_type.clone()),
+                    // The resolved spec's kind (the capability vocabulary
+                    // names kinds); `--no-sandbox` asks the executor for
+                    // nothing, and neither does a launch with a server target,
+                    // whose isolation is the executor's own.
+                    sandbox_profile: self
+                        .common
+                        .resolved_sandbox
+                        .as_ref()
+                        .filter(|resolved| resolved.sandboxed() && server_target.is_none())
+                        .map(|resolved| resolved.kind().as_str().to_string()),
                 },
             )
             .await?;
@@ -3848,7 +3968,7 @@ impl AgentLaunch {
         // agent run. The child re-execs this same argv with
         // `AH_DETACHED_CHILD` set, which is what stops it detaching
         // again.
-        let work = self.detachable_work(empty_start, json, priority, manager);
+        let work = self.detachable_work(empty_start, json, priority, manager)?;
         // The same session facts the detached registration writes, for the
         // row a recorded foreground launch registers itself.
         let launch_session = work.launch_session();
@@ -3875,13 +3995,15 @@ impl AgentLaunch {
 
     /// The seed of `--seed-from` (`crate::session_seed`): its refusals, then
     /// its preflight, pinned in [`Self::seed_plan`]. A lossy seed prints the
-    /// loss notice to stderr, and `--json` prints the import's record and
-    /// coverage as one JSON line on stdout.
+    /// loss notice to stderr. Nothing is printed to stdout here: under
+    /// `--json` the import's record and coverage are folded into the
+    /// launcher's one JSON object ([`Self::detachable_work`]'s
+    /// `payload_fields`; FM2 Spec Changes record 18, approved 2026-12-01).
     ///
     /// The `--no-record` child the recorder runs is handed the written seed
     /// (`--resume-session-file`, the resume arguments after `--`), and plans
     /// nothing again.
-    async fn plan_seed(&mut self, json: bool) -> anyhow::Result<()> {
+    async fn plan_seed(&mut self) -> anyhow::Result<()> {
         let Some(parent) = self.seed_from.clone() else {
             return Ok(());
         };
@@ -3906,12 +4028,6 @@ impl AgentLaunch {
         let plan = crate::session_seed::plan_seed(&server, &parent, self.agent).await?;
         if let Some(note) = plan.loss_note() {
             crate::rest_cli::write_stderr_line(note)?;
-        }
-        if json {
-            crate::rest_cli::write_stdout_line(serde_json::to_string(&serde_json::json!({
-                "seededFrom": plan.record(),
-                "coverage": plan.preflight.coverage,
-            }))?)?;
         }
         self.seed_plan = Some(Box::new(plan));
         Ok(())
@@ -3941,15 +4057,23 @@ impl AgentLaunch {
 
     /// What the detach decision runs, and what every session row this launch
     /// registers is written from ([`crate::detach::DetachableWork::launch_session`]).
-    fn detachable_work(
+    pub(crate) fn detachable_work(
         &self,
         empty_start: bool,
         json: bool,
         priority: ah_domain_types::SessionPriority,
         manager: Option<ah_rest_api_contract::ManagerRequest>,
-    ) -> crate::detach::DetachableWork {
+    ) -> anyhow::Result<crate::detach::DetachableWork> {
         let agent = self.agent;
-        crate::detach::DetachableWork {
+        // A seeded launch's import record and coverage, folded into the one
+        // object a detached `--json` launch prints (FM2 Spec Changes record
+        // 18). The plan is the one `Self::plan_seed` made before the detach
+        // decision; a launch without `--seed-from` adds nothing.
+        let payload_fields = match self.seed_plan.as_deref() {
+            Some(plan) => plan.launch_json_fields()?,
+            None => serde_json::Map::new(),
+        };
+        Ok(crate::detach::DetachableWork {
             // The person-versus-agent split, and the ONLY place it is
             // taken: `auto` is the parameter M4 made it, and an empty
             // start supplies a different one. See
@@ -3979,12 +4103,25 @@ impl AgentLaunch {
             // dropped.
             json,
             branch: self.common.branch.clone(),
+            // The launch's opt-in to continuous snapshots, recorded beside
+            // a `--branch` launch's provider: the same decision `ah agent
+            // start` makes from the `--fs-snapshots` it forwards
+            // (`crate::continuous_snapshots::launch_continuous_provider`).
+            continuous_snapshots: Some(ah_rest_api_contract::ContinuousSnapshots::from_opted_in(
+                crate::continuous_snapshots::launch_continuous_provider(
+                    self.common.fs_snapshots,
+                    crate::continuous_snapshots::configured_fs_snapshots(),
+                    None,
+                )
+                .is_some(),
+            )),
             final_message: self.final_message_format(),
             priority: Some(priority),
             description: self.common.description.clone(),
             name: self.common.requested_name(),
             manager,
-        }
+            payload_fields,
+        })
     }
 
     /// Where this launch's agent leaves its final message in the detached log,
@@ -4234,11 +4371,15 @@ impl AgentLaunch {
         // after the whole subcommand path, and `ah session new` is two
         // words where `ah claude` is one.
         let (mut command, mut args) = build_no_record_command_at(self.subcommand_words)?;
+        // A wrapped re-run (a shell around it) is not the PTY child's direct
+        // child, so it cannot take the gate link: none is served to it.
+        let mut launcher_child = true;
         if let Some((wrapped_command, wrapped_args)) =
             wrap_no_record_command_for_review_report_acceptance(&command, &args)
         {
             command = wrapped_command;
             args = wrapped_args;
+            launcher_child = false;
         }
         // `--seed-from`: the seed is written now, inside the launch's working
         // directory, and the recorded child is told to resume it
@@ -4395,8 +4536,12 @@ impl AgentLaunch {
             agent,
             crate::agent::start::guest_network_for(
                 crate::agent::start::ExecutionTarget::resolve(
-                    !self.common.no_sandbox,
-                    &self.common.sandbox_type,
+                    self.common
+                        .resolved_sandbox
+                        .as_ref()
+                        .map_or(ah_domain_types::sandbox::SandboxKind::Disabled, |r| {
+                            r.kind()
+                        }),
                 ),
                 &self.common.vm_orchestrator,
             )
@@ -4453,6 +4598,9 @@ impl AgentLaunch {
         // launch's setup to answer in.
         let agent_version = version_probe.await.ok().flatten();
         let mut record_args = ah_tui::record::RecordArgs {
+            // The recorded command is this launcher's own re-run, whose
+            // broker reports gates on the recording's gate link.
+            launcher_child,
             adoption: Default::default(),
             resume_launch: Some(crate::resume_launch::resume_args),
             launch_sandbox: Some(crate::resume_launch::launch_sandbox),
@@ -4531,6 +4679,7 @@ impl AgentLaunch {
             // Set below, from the foreground registration's daemon start.
             daemon_unreachable_after: None,
             terminal_status: None,
+            stop_signal_handover: Default::default(),
             // The live viewer's version item and popup name this binary's
             // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
             ah_version: Some(crate::version::long_version_string()),
@@ -4747,6 +4896,23 @@ impl AgentLaunch {
         // (`specs/CLI/session.md` § `ah session report`). A detached child's
         // report is its launcher's, settled by `run_detachable`.
         let settlement = if foreground {
+            // From before the row exists until the recorder handles stop
+            // signals itself, a stop signal must not end this launch by its
+            // default action and leave the row `running` with no process,
+            // holding its `--name` (G5, 2026-12-04; SH-AREQ5 counts every
+            // non-terminal holder as live). The handling settles the row as
+            // the signal reads (`interrupted` for SIGTERM/SIGHUP, `stopped`
+            // for SIGINT, NI-OD5) and ends the launch by the signal, as an
+            // unrecorded launch does (`session_priority`).
+            let pending = crate::agent::launch_wait::PendingStopSignals::install()
+                .map_err(|error| {
+                    tracing::warn!(
+                        "could not handle stop signals before registering the session row; \
+                         one that arrives before the recorder handles them leaves the row to \
+                         the daemon's startup sweep: {error}"
+                    );
+                })
+                .ok();
             // This launch settles its row through the registration's own
             // handle, so it starts its agent without waiting out the whole
             // Git baseline of a large workspace (#672).
@@ -4757,6 +4923,20 @@ impl AgentLaunch {
                 record_args.task_manager_socket.is_some(),
             )
             .await?;
+            let stop_signals = pending.map(|pending| {
+                pending.watch(registration.sessions().map(|sessions| {
+                    crate::session_priority::AdoptedRowLocation::of_registered_row(
+                        sessions,
+                        &session_id,
+                    )
+                }))
+            });
+            if let Some(stop_signals) = stop_signals {
+                record_args.stop_signal_handover = ah_tui::record::StopSignalHandover::new(
+                    take_over_launch_stop_signals(stop_signals),
+                );
+            }
+            hold_after_foreground_registration_for_tests().await;
             // The daemon this launch just failed to start is the one the
             // recorder would dial next; tell it so, rather than have the
             // launch wait for the same failing discovery twice.
@@ -4778,13 +4958,11 @@ impl AgentLaunch {
         if let (Some(seed), Some(plan)) = (&written_seed, self.seed_plan.as_deref()) {
             match crate::run_sessions::RunSessions::open(&session_id).await {
                 Some(sessions) => {
-                    let affinity = plan.source.affinity.as_ref().map(|parent| {
-                        crate::session_seed::seed_affinity(
-                            parent,
-                            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
-                        )
-                    });
-                    sessions.record_seed(&seed.record, affinity).await;
+                    let affinity = crate::session_seed::seed_affinity(
+                        &plan.affinity,
+                        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                    );
+                    sessions.record_seed(&seed.record, Some(affinity)).await;
                 }
                 None => tracing::warn!(
                     session_id = %session_id,
@@ -5857,12 +6035,14 @@ mod tests {
                         seed_plan: None,
                         subcommand_words: 1,
                     };
-                    let work = launch.detachable_work(
-                        false,
-                        false,
-                        ah_domain_types::SessionPriority::default(),
-                        None,
-                    );
+                    let work = launch
+                        .detachable_work(
+                            false,
+                            false,
+                            ah_domain_types::SessionPriority::default(),
+                            None,
+                        )
+                        .expect("a launch without a seed has no payload fields to fail");
                     assert_eq!(
                         work.launch_session().name.as_ref(),
                         Some(&requested),

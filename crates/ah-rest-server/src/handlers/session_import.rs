@@ -46,6 +46,15 @@
 //!   parent Agent Harbor recorded, which is never imported, is named by its
 //!   session id instead (`parent_session_id`), and linked when it is one of the
 //!   tenant's sessions ([`link_recorded_parent`]).
+//!
+//! `POST /api/v1/sessions/import/held` ([`held_sessions`]) answers, read-only,
+//! which of the caller's own keys the server holds and with which native-file
+//! values and upload state (Fleet-Session-Archive.md §3, "Which of a host's
+//! sessions the server holds"; HSS1). It derives the origin node as the
+//! registration does, reads only `imported_sessions` (with the session row's
+//! recording generation) and the recording index, each by its key, and never
+//! a recording or the session's events, so its cost is a bounded number of
+//! point lookups whatever the archive holds.
 
 use crate::ahr_events::SessionEventsGuard;
 use crate::config::DeploymentMode;
@@ -59,7 +68,8 @@ use ah_local_db::{
     TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext,
 };
 use ah_rest_api_contract::{
-    SessionImportAction, SessionImportRequest, SessionImportResponse, redact_remote_url,
+    SESSION_IMPORT_HELD_MAX_KEYS, SessionImportAction, SessionImportHeld, SessionImportHeldRequest,
+    SessionImportHeldResponse, SessionImportRequest, SessionImportResponse, redact_remote_url,
 };
 use axum::{
     Extension, Json,
@@ -213,6 +223,102 @@ pub async fn import_session(
     .into_response())
 }
 
+/// `POST /api/v1/sessions/import/held`: which of the caller's own import keys
+/// the server holds (see the module docs).
+///
+/// Refuses a batch of more than [`SESSION_IMPORT_HELD_MAX_KEYS`] keys and a
+/// malformed key with `400` before anything is read. Every key is one lookup
+/// by the unique key of `imported_sessions` in the tenant's transaction, and
+/// every held one a lookup of its recording index row by session id, as the
+/// registration's own response reads it. Nothing is written.
+pub async fn held_sessions(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    upload_auth: Option<Extension<RecordingUploadAuthorization>>,
+    Json(request): Json<SessionImportHeldRequest>,
+) -> Result<Json<SessionImportHeldResponse>, Response> {
+    if request.sessions.len() > SESSION_IMPORT_HELD_MAX_KEYS {
+        return Err(ServerError::BadRequest(format!(
+            "at most {SESSION_IMPORT_HELD_MAX_KEYS} keys per request, got {}",
+            request.sessions.len()
+        ))
+        .into_response());
+    }
+    for key in &request.sessions {
+        check_agent(&key.agent).map_err(IntoResponse::into_response)?;
+        check_id("native_session_id", Some(&key.native_session_id))
+            .map_err(IntoResponse::into_response)?;
+    }
+    let (origin_node, _) = caller_identity(
+        &state,
+        &tenant_ctx,
+        &principal,
+        upload_auth.as_ref().map(|Extension(auth)| auth),
+        request.device_id.as_deref(),
+    )
+    .map_err(IntoResponse::into_response)?;
+    let org_id = tenant_ctx.org_id().as_str().to_string();
+
+    let rows = {
+        let mut tx = state.db.begin_tenant_tx(&org_id).await.map_err(internal)?;
+        let mut rows = Vec::with_capacity(request.sessions.len());
+        for key in &request.sessions {
+            let key = ImportKey {
+                origin_node: &origin_node,
+                agent: &key.agent,
+                native_session_id: &key.native_session_id,
+            };
+            rows.push(ImportedSessions::by_key(tx.as_mut(), &org_id, key).await.map_err(internal)?);
+        }
+        // Read-only: ending the transaction either way changes nothing.
+        tx.commit().await.map_err(|e| internal(e.into()))?;
+        rows
+    };
+
+    let index = RecordingsIndexStore::new(state.db.pool());
+    let mut sessions = Vec::with_capacity(rows.len());
+    for (key, row) in request.sessions.into_iter().zip(rows) {
+        let Some(row) = row else {
+            sessions.push(SessionImportHeld {
+                agent: key.agent,
+                native_session_id: key.native_session_id,
+                held: false,
+                session_id: None,
+                converter_version: None,
+                native_len: None,
+                native_sha256: None,
+                recording_generation: None,
+                acknowledged_seq: None,
+                finalized: None,
+            });
+            continue;
+        };
+        let recording = index.get(&row.session_id).await.map_err(internal)?;
+        sessions.push(SessionImportHeld {
+            agent: key.agent,
+            native_session_id: key.native_session_id,
+            held: true,
+            session_id: Some(row.session_id),
+            converter_version: Some(u32::try_from(row.converter_version).unwrap_or(u32::MAX)),
+            native_len: Some(u64::try_from(row.native_len).unwrap_or_default()),
+            native_sha256: Some(row.native_sha256),
+            recording_generation: Some(u64::try_from(row.recording_generation).unwrap_or_default()),
+            acknowledged_seq: Some(
+                recording
+                    .as_ref()
+                    .map(|index| u64::try_from(index.acknowledged_seq).unwrap_or_default())
+                    .unwrap_or(0),
+            ),
+            finalized: Some(recording.is_some_and(|index| index.finalized)),
+        });
+    }
+    Ok(Json(SessionImportHeldResponse {
+        origin_node,
+        sessions,
+    }))
+}
+
 /// The origin node and owner of a registration (see the module docs,
 /// "Identity").
 fn import_identity(
@@ -221,6 +327,37 @@ fn import_identity(
     principal: &AuthenticatedTenantPrincipal,
     upload_auth: Option<&RecordingUploadAuthorization>,
     request: &SessionImportRequest,
+) -> Result<(String, Option<String>), ServerError> {
+    caller_identity(
+        state,
+        tenant_ctx,
+        principal,
+        upload_auth,
+        request.device_id.as_deref(),
+    )
+}
+
+/// The refusal of an owner credential (anything but a `session_import`
+/// token) on an import route of a multi-tenant server (see the module docs,
+/// "Identity"). The handlers and the routes' rate-limit layer answer it alike.
+pub(crate) fn multi_tenant_owner_credential_refusal() -> ServerError {
+    ServerError::Forbidden(
+        "a multi-tenant server registers imported sessions only with the importing \
+         executor's session_import token"
+            .to_string(),
+    )
+}
+
+/// The origin node and owner of the caller of an import route: the
+/// registration and the held lookup derive them alike (see the module docs,
+/// "Identity"), so a host's lookup names exactly the keys its registrations
+/// created.
+fn caller_identity(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
+    upload_auth: Option<&RecordingUploadAuthorization>,
+    device_id: Option<&str>,
 ) -> Result<(String, Option<String>), ServerError> {
     if let Some(RecordingUploadAuthorization(claims)) = upload_auth {
         return match claims.scope_kind() {
@@ -233,13 +370,12 @@ fn import_identity(
         };
     }
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
-        return Err(ServerError::Forbidden(
-            "a multi-tenant server registers imported sessions only with the importing \
-             executor's session_import token"
-                .to_string(),
-        ));
+        // The routes' rate-limit layer refuses these requests first, with
+        // this same answer (`crate::middleware::session_import_rate_limit`);
+        // the handler keeps the check so the identity never rests on a layer.
+        return Err(multi_tenant_owner_credential_refusal());
     }
-    let device_id = request.device_id.as_deref().map(str::trim).unwrap_or_default();
+    let device_id = device_id.map(str::trim).unwrap_or_default();
     if device_id.is_empty() {
         return Err(ServerError::BadRequest(
             "device_id is required when the registration is not authenticated with a \
@@ -302,17 +438,7 @@ async fn link_recorded_parent(
 
 fn validate_request(request: &SessionImportRequest) -> Result<(), ServerError> {
     let bad = |message: String| Err(ServerError::BadRequest(message));
-    let agent_ok = !request.agent.is_empty()
-        && request.agent.len() <= MAX_AGENT_LEN
-        && request
-            .agent
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !agent_ok {
-        return bad(format!(
-            "agent must be 1 to {MAX_AGENT_LEN} ASCII letters, digits, '-', '_' or '.'"
-        ));
-    }
+    check_agent(&request.agent)?;
     check_id("native_session_id", Some(&request.native_session_id))?;
     check_id(
         "parent_native_session_id",
@@ -367,6 +493,20 @@ fn validate_request(request: &SessionImportRequest) -> Result<(), ServerError> {
         }
     }
     Ok(())
+}
+
+/// An agent name as the registration accepts it.
+fn check_agent(agent: &str) -> Result<(), ServerError> {
+    let agent_ok = !agent.is_empty()
+        && agent.len() <= MAX_AGENT_LEN
+        && agent.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if agent_ok {
+        Ok(())
+    } else {
+        Err(ServerError::BadRequest(format!(
+            "agent must be 1 to {MAX_AGENT_LEN} ASCII letters, digits, '-', '_' or '.'"
+        )))
+    }
 }
 
 fn check_id(field: &str, value: Option<&str>) -> Result<(), ServerError> {
@@ -531,6 +671,7 @@ fn session_record(session_id: &str, request: &SessionImportRequest) -> SessionRe
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }

@@ -683,11 +683,32 @@ fn assert_account_popup(session: &SwitchableSession, buffer: &Buffer) {
     );
 }
 
-/// The fixed layout of a case: the widgets its row draws, in the spec's
-/// default order for the native live recorder.
+/// The fixed layout of a case: a user template that names the runway (no
+/// default template does since SVSB-AREQ17, the operator's decision of
+/// 2026-12-02; the widget stays available to user templates), in the three
+/// groups of the native live recorder's and the Agent Activity view's
+/// previous defaults.
 fn default_layout() -> StatusBarLayout {
-    StatusBarLayout::default()
+    StatusBarLayout {
+        template_native_live: Some(RUNWAY_TEMPLATE.to_string()),
+        template_activity: Some(RUNWAY_ACTIVITY_TEMPLATE.to_string()),
+        ..StatusBarLayout::default()
+    }
 }
+
+/// The Agent Activity view's template before M16, which names `{runway}`.
+///
+/// Its `{leader}` keeps the caption's wording of before SVSB-AREQ20 as the
+/// template's text, `then key`, which a user's template may write.
+const RUNWAY_ACTIVITY_TEMPLATE: &str = "{inbox} {next} {new} {help} {spacer} {model} {cost} \
+                                        {cost-rate} {runway} {context} {halts} {changes} \
+                                        {shared} {spacer} {tools} {switch} {acp} {leader} then key";
+
+/// The native live recorder's template before M16, which names `{runway}`,
+/// with the caption's wording of before SVSB-AREQ20 as the leader's text.
+const RUNWAY_TEMPLATE: &str = "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} \
+                               {runway} {context} {halts} {changes} {shared} {spacer} {tools} \
+                               {switch} {leader} then key";
 
 // ---------------------------------------------------------------------------
 // The runway segment
@@ -706,16 +727,16 @@ struct RowState {
     right: Vec<&'static str>,
 }
 
-/// The states of the native live recorder's row in the spec's default
-/// template (`{inbox} {next} {new} {help} {spacer} {model} {cost}
-/// {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer}
-/// {tools} {switch} {leader}`; the inbox, shared and tools widgets have no
-/// source), widest first, as § "When the row is too narrow" narrows it
-/// (SVSB-AREQ14): the leader caption, the halts and changes labels shorten
-/// (steps 1 to 4); then New conversation (global, tier 3) and All shortcuts
-/// (global, tier 2) drop, the caption with the last leader command; then the
-/// indicators: the spending rate, the runway, the changes, the halts, the
-/// model, the cost. The live row has no switch (SVSB-AREQ4), so steps 2 and
+/// The states of the native live recorder's row in [`RUNWAY_TEMPLATE`]
+/// (`{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate}
+/// {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch}
+/// {leader}`; the inbox, shared and tools widgets have no source), widest
+/// first, as § "When the row is too narrow" narrows it (SVSB-AREQ15, the
+/// default priorities): the leader caption, the halts and changes labels
+/// shorten (steps 1 to 4); then New conversation (20) and All shortcuts (40)
+/// drop, the caption with the last leader command; then the indicators: the
+/// spending rate (50), the runway (55), the changes, the halts, the model,
+/// the cost. The live row has no switch (SVSB-AREQ4), so steps 2 and
 /// 6 change nothing.
 fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
     let mut states = Vec::new();
@@ -1611,23 +1632,20 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
     assert_eq!(body_lines(&session, &buffer), binding_popup_rows());
 }
 
+/// SVSB-AREQ17 (M16): no default template names the runway; a user template
+/// that names it shows it, and one that omits it omits the segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_templates_place_the_runway_between_the_spending_rate_and_the_context() {
+async fn no_default_template_names_the_runway_and_a_template_that_omits_it_omits_the_segment() {
     use ah_tui::view::status_bar::{StatusTemplate, StatusView, TemplateEntry};
-    for view in [StatusView::NativeLive, StatusView::Activity] {
-        let names: Vec<String> = StatusTemplate::default_for(view)
-            .entries()
-            .iter()
-            .map(|entry| match entry {
-                TemplateEntry::BuiltIn(name) => (*name).to_string(),
-                TemplateEntry::Spacer => "spacer".to_string(),
-                TemplateEntry::Contributed(name) => name.clone(),
-            })
-            .collect();
-        let at = names.iter().position(|n| n == "runway").expect("runway is in the template");
-        assert_eq!(names[at - 1], "cost-rate", "{view:?}");
-        // SVSB-AREQ14's centre group: model, cost, rate, runway, context.
-        assert_eq!(names[at + 1], "context", "{view:?}");
+    for view in [
+        StatusView::NativeLive,
+        StatusView::PostRecord,
+        StatusView::Activity,
+    ] {
+        let template = StatusTemplate::default_for(view);
+        let names: Vec<&str> = template.entries().iter().map(TemplateEntry::name).collect();
+        assert!(!names.contains(&"runway"), "{view:?}: {names:?}");
+        assert!(names.contains(&"cost-rate"), "{view:?}: the vacuity guard");
     }
     // A template that omits the widget omits the segment (SVSB-AREQ8).
     let (hub, addr) = start_hub().await;
@@ -1649,4 +1667,122 @@ async fn the_default_templates_place_the_runway_between_the_spending_rate_and_th
         status_row(&mut session, 80, HEIGHT),
         row_of(80, 2, "0 halts prevented", "0% ctx")
     );
+}
+
+// ---------------------------------------------------------------------------
+// The cost popup's account rows (M16, SVSB-AREQ17)
+// ---------------------------------------------------------------------------
+
+/// A figure as the cost popup draws it: its content is 52 columns wide (the
+/// popup's 56 less the border and the padding).
+fn cost_figure(label: &str, value: &str) -> String {
+    let used = label.chars().count() + value.chars().count();
+    format!("{label}{}{value}", " ".repeat(52 - used))
+}
+
+/// Open the cost popup as the operator does: the leader, then `$`.
+fn open_cost_popup(session: &mut SwitchableSession, agent: &mut Vec<u8>) {
+    press(session, leader(), agent);
+    press(session, key(KeyCode::Char('$')), agent);
+    assert!(session.cost_popup_open(), "leader $ opens the cost popup");
+}
+
+/// M16 (SVSB-AREQ17, the operator's decision of 2026-12-02): the runway
+/// leaves the default row, and the cost popup names the account in use, its
+/// limits and their resets in two rows right below its checkbox. With the
+/// default template (no runway), the viewer still reads the account's limits
+/// from the hub: `Account` reads the account that served the latest request
+/// with its plan, `Limits` the 5-hour and weekly windows with their use and
+/// reset. A click on `Account` opens the account popup in place of the cost
+/// popup. A limited window reads `limited` in the error color. Without a hub
+/// the `Account` row stands alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m16_cost_popup_names_the_account_its_limits_and_resets() {
+    let mut log = TestLog::new("m16_cost_popup_names_the_account_its_limits_and_resets");
+    let short = ah_account_limits_hub::dense::short_duration;
+    let (hub, addr) = start_hub().await;
+    hub.serve_limits(vec![Served::Binding.account("work-api")]);
+    hub.serve_picker(picker_accounts());
+    let mut session = live_session(Some(addr), StatusBarLayout::default());
+    let mut agent = Vec::new();
+    // The default row names no runway (SVSB-AREQ17).
+    let row = status_row(&mut session, 120, HEIGHT);
+    assert!(!row.contains('\u{27f3}'), "{row:?}");
+
+    open_cost_popup(&mut session, &mut agent);
+    let account_line = cost_figure("Account", "work-api \u{b7} max_20x");
+    let limits_line = cost_figure(
+        "Limits",
+        &format!(
+            "5h 62%, resets {} \u{b7} week 31%, resets {}",
+            short(160 * MINUTE_MS),
+            short(4560 * MINUTE_MS)
+        ),
+    );
+    let buffer = row_until_popup(&mut session, |lines| {
+        lines.iter().any(|line| *line == limits_line.trim_end())
+    })
+    .await;
+    let lines = body_lines(&session, &buffer);
+    log.line(format!("binding: {lines:#?}"));
+    assert!(lines[0].ends_with("] Show real cost"), "{lines:#?}");
+    assert_eq!(lines[1], account_line.trim_end());
+    assert_eq!(lines[2], limits_line.trim_end());
+
+    // A click on the Account row opens the account popup in its place.
+    let body = session
+        .status_popup()
+        .and_then(|popup| popup.layout())
+        .and_then(|layout| layout.body)
+        .expect("the cost popup's content box");
+    click(&mut session, body.x + 2, body.y + 1, &mut agent);
+    assert!(
+        session.account_popup_open(),
+        "the Account row opens the account popup"
+    );
+    assert!(!session.cost_popup_open());
+    press(&mut session, key(KeyCode::Esc), &mut agent);
+
+    // A limited window: `limited`, in the error color.
+    hub.serve_limits(vec![Served::Limited.account("work-api")]);
+    open_cost_popup(&mut session, &mut agent);
+    // Too wide for one row, each window takes its own.
+    let limited_line = cost_figure(
+        "Limits",
+        &format!("5h limited, resets {}", short(70 * MINUTE_MS)),
+    );
+    let weekly_line = cost_figure("", &format!("week 31%, resets {}", short(4560 * MINUTE_MS)));
+    let buffer = row_until_popup(&mut session, |lines| {
+        lines.iter().any(|line| *line == limited_line.trim_end())
+    })
+    .await;
+    let lines = body_lines(&session, &buffer);
+    log.line(format!("limited: {lines:#?}"));
+    assert_eq!(lines[2], limited_line.trim_end());
+    assert_eq!(lines[3], weekly_line.trim_end());
+    let body = session
+        .status_popup()
+        .and_then(|popup| popup.layout())
+        .and_then(|layout| layout.body)
+        .expect("the cost popup's content box");
+    let limits_row = body.y + 2;
+    let value_x = (body.x..body.x + body.width)
+        .find(|x| buffer[(*x, limits_row)].symbol() == "5")
+        .expect("the limits value");
+    assert_eq!(
+        buffer[(value_x, limits_row)].fg,
+        Theme::default().error,
+        "a limited window's value is in the error color"
+    );
+    press(&mut session, key(KeyCode::Esc), &mut agent);
+
+    // Without a hub the Account row stands alone, and it opens nothing.
+    let mut local = live_session(None, StatusBarLayout::default());
+    let mut local_agent = Vec::new();
+    open_cost_popup(&mut local, &mut local_agent);
+    let buffer = draw(&mut local, 120, TALL);
+    let lines = body_lines(&local, &buffer);
+    log.line(format!("no hub: {lines:#?}"));
+    assert_eq!(lines[1], cost_figure("Account", "work-api").trim_end());
+    assert!(!lines[2].starts_with("Limits"), "{lines:#?}");
 }

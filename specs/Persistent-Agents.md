@@ -43,7 +43,7 @@ Index (`workspace-index-path`, default `.ah/workspace-index.md`), Manager Behavi
 (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and timestamped Org-mode Manager
 Journal files under the configurable `manager-journal-dir` (default `.ah/manager-journal`
 at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
-`<manager-journal-dir>/standing-state.org`). While running, `ah agent monitor`
+`<manager-journal-dir>/standing-state.org`). While running, `ah agent notifications`
 delivers delta updates for all three file groups in-context; when `context-token-budget` is
 reached, the server never runs lossy LLM `/compact` — it simply starts a fresh session loaded
 with the latest Workspace Index, Manager Behavior Files, and the trimmed tail of the Manager
@@ -236,46 +236,94 @@ path.
 `disjoint-repository-llm-policy` refusal of a seed is not tested (the seeded row
 starts with the parent's persisted account affinity, and the launch re-binds it
 within its own repository policy as a continuation's launch does, but no test
-seeds into a repository whose policy is disjoint from the parent's); a parent on
-another server hands over no history exposure, and the AHR does not record the
-exposure that the proposal in the first pending block below replays; and a seeded launch with a server target (`--server`, `--api-base-url`)
+seeds into a repository whose policy is disjoint from the parent's); and
+a seeded launch with a server target (`--server`, `--api-base-url`)
 or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
 
-**Pending operator approval (FM2 slice S3, 2026-11-29; rewritten 2026-12-01).** FM2
-Spec Changes record 17 proposes this reading of "It inherits the parent's repository
-history"; it is not built, and an operator ruling replaces it. A parent's history
-exposure is the set of repositories whose history its context saw
-(`history_exposed_repositories` of its account affinity). It travels with the parent's
-recording, so a parent of this machine's daemon and a parent on another server hand
-over the same set:
+**A seeded parent's history exposure.** ✓ (FM2
+Spec Changes record 20, approved 2026-12-04 by ZK; it replaces the REST read of record 17,
+approved 2026-12-01). This is the reading of "It inherits the parent's repository
+history".
 
-- The seeding host replays the parent's AHR, which the seed already downloads, through
-  the account-lineage replay, and takes the history exposure from it. It takes the
-  account and the permitted accounts from the session view's `accountAffinity`.
-- The AHR records every widening of the exposure. `SessionStarted` carries `llmPolicy`
-  whether or not an account is bound, and a later launch that widens the exposure adds
-  it to the AHR's account-lineage events, by an additive field or event. The recorded
-  policy also carries the governing data sources.
-- The session view therefore needs no new field.
+A session's **history exposure** is the set of additional permissions it obtained
+while it ran: access to sensitive data resources that are gated on accounts. A
+repository whose code or history entered the session's context is one such
+resource, and a governing data source is another; nothing in the rules below
+treats repositories specially. The workspace metadata seeds the session's
+**exposure record** at session start (the repositories the workspace includes,
+whether the session's view is a subset of it, and the data sources that govern
+them), and the record grows during the session through dynamic requests, such as a
+granted access to a sensitive resource. The exposure set is also what decides which
+accounts may continue the session when its account pin breaks during a credential
+rotation ([Credentials Management](Credentials-Management.md) § Repository-Scoped
+Provider and Account Routing & Restrictions, and § Session-to-Account Affinity and
+Persistence).
 
-Two other carriers were examined and do not suffice. Moving a session's leader as
-[Session Leadership Migration](Session-Leadership-Migration.md) does carries the
-exposure only between executors of one server, read from that server's session record.
-A branch pushed to VCS, with or without unpersisted patches, carries the tree, not the
-repositories the transcript saw: a repository that was parked or removed, or whose
-history came from the parent's own parent, leaves no trace in it, and the code at a
-commit is already covered by the seeded launch's own workspace policy. The current
-build hands over no history exposure for a parent on another server: it inherits that
-parent's account when permitted, from `accountAffinity`, and nothing else of its
-affinity.
+The exposure travels with the session. The session's recording (its AHR) carries
+its **account handoff**: the associated account and provider, the effective
+allowed providers and accounts, and the exposure record. It is written when the
+session starts and again whenever it changes, so replaying the recording
+reconstructs it as replaying it reconstructs the account lineage. Every operation
+that moves or copies a session reads the handoff from that one data package:
 
-**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
-18 proposes where `--json` reports the import's coverage; it is built, and an
-operator ruling replaces it. The launch prints one JSON object on its own stdout
-line, `{"seededFrom": <the import record>, "coverage": <the import's coverage>}`,
-after the preflight and before any other output of the launch, so a
-`--detach --json` caller reads that line before the detach object.
+- A leadership migration (`ah agent command switch-os`) flushes the session's AHR
+  to the server before it confirms, and the target's continuation binds the
+  handoff that the flushed recording carries
+  ([Session Leadership Migration](Session-Leadership-Migration.md) § Migration
+  Flow, steps 1 and 6).
+- A seed takes the handoff from the AHR it already imports, as of the cut. It makes
+  no other read of the parent's server for the handoff and keeps no connection to the
+  parent's executor, so there is no case of a parent's server that answers the AHR
+  download and not the handoff. The seed's other read of that server, the parent's
+  session view, names the parent's agent and carries none of the handoff. A parent of
+  this machine's daemon and a parent on another server hand over the same set,
+  because they hand over the same recording. The seeded row inherits the handoff's
+  account and exposure as a migrated session's continuation does, and the launch
+  re-binds them within its own repository policy.
+- What migration carries and a seed does not: the working tree (a seed runs in its
+  own working directory), the execution epoch and the leases (the parent keeps
+  running).
+
+A branch pushed to VCS, with or without unpersisted patches, does not carry the
+exposure: it carries the tree, not the resources the transcript saw (a repository
+that was parked or removed, or whose history came from the parent's own parent, leaves
+no trace in it).
+
+_Approved 2026-12-04 by ZK (record 20: exposure travels in the AHR; it decides rotation eligibility)._
+_Approved 2026-12-05 by ZK (record 21: the seed's other read)._
+
+A recording that carries no account handoff, such as one written before the
+recording carried it, is no source of the exposure. A seed from it and a leadership
+migration of its session are refused, with an error that says the recording carries
+no account handoff, and the exposure is not derived from anything else (the
+parent's row in a daemon database, the account a server's session view names).
+_Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
+
+A recording that `ah session import` converts from an agent's native session file
+carries an account handoff, so a seed from an imported session proceeds like any
+other. The handoff is that of a session with no account: no associated account, no
+allow-list, and an empty exposure set, with the import's workspace facts
+([Fleet Session Archive](Fleet-Session-Archive.md) § 3, "The frames of an imported
+session"). The refusal above applies to every other recording that carries none.
+_Approved 2026-12-07 by ZK (record 24: an imported session's recording carries an account handoff)._
+
+**Where `--json` reports the coverage.** A seeded launch's `--json` output is the
+launcher's usual single JSON object, which gains two fields: `seededFrom`, the
+import record (the fields the seeded session's record holds under that name), and
+`coverage`, the import's coverage. No line of its own is printed, with or without
+`--detach`, so a `--detach --json` caller reads one document: the detach payload
+of [Auto-Daemonization](Auto-Daemonization.md) § "The same coordinates for a
+machine caller" with these two fields beside its own. The fields report the
+preflight of the process the caller ran; a detached run plans the seed again when
+it starts, so the seeded session's record names the cut it was written from. A
+foreground seeded launch prints no JSON object, because its stdout is the agent's
+output, so it reports no coverage on stdout and no seed line; the coverage stays in
+the seeded session's record, and a lossy seed's notice still goes to stderr.
+_Approved 2026-12-03 by ZK (a foreground seeded launch's --json coverage)._ This replaces the separate stdout line
+`{"seededFrom": …, "coverage": …}` that FM2 slice S3 printed before the launch's
+other output (FM2 Spec Changes record 18).
+_Approved 2026-12-01 by ZK (where --json reports a seed's coverage)._
 
 ## What a Persistent Agent May Assert
 

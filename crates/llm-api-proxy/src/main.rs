@@ -1229,7 +1229,7 @@ enum Commands {
         #[arg(long = "collection-mode", value_name = "AGENT")]
         collection_mode: Option<String>,
 
-        /// The session's first-response `ah agent monitor` bootstrap (Agent
+        /// The session's first-response `ah agent notifications` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
         /// capability record. The session's first qualifying Anthropic Messages
@@ -1609,6 +1609,21 @@ enum Commands {
         /// Symbols for scenario rule evaluation (KEY=VAL). Repeatable.
         #[arg(long = "scenario-define", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         scenario_defines: Vec<String>,
+
+        /// A file holding one JSON object whose values `${var:NAME}`
+        /// placeholders read, each time a response that uses one is served
+        /// (Scenario-Format.md "Runtime Placeholders"). A test writes a value
+        /// it learns after the agent started; until then the turn that needs
+        /// it is answered with a retryable error.
+        #[arg(long = "scenario-vars", value_name = "FILE")]
+        scenario_vars: Option<PathBuf>,
+
+        /// A model id the server's model catalog (`GET /models`) lists after
+        /// its default model, so a client that only runs a model its
+        /// catalog offers can be given that model (Scenario-Format.md
+        /// "Model catalog"). Repeatable.
+        #[arg(long = "catalog-model", value_name = "ID", action = clap::ArgAction::Append)]
+        catalog_models: Vec<String>,
 
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
@@ -2028,6 +2043,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             scenario_defines,
+            scenario_vars,
+            catalog_models,
             notification_socket,
         } => {
             run_test_server(
@@ -2044,6 +2061,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 scenario_defines,
+                scenario_vars,
+                catalog_models,
                 notification_socket,
             )
             .await?;
@@ -2188,6 +2207,19 @@ struct ServeRemoteArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     capture_sessions_per_device: u64,
+
+    /// Seconds between the regular posts of the limit observations to the
+    /// server (`specs/Account-Limits-Dashboard.md` AL17 sink (c), "Cadence");
+    /// a limited flip, a reset change or a recorded binding goes within 2 s
+    /// whatever this says. At least 1.
+    #[arg(
+        long = "limit-observation-flush-secs",
+        value_name = "SECS",
+        env = "AH_LIMIT_OBSERVATION_FLUSH_SECS",
+        default_value_t = llm_api_proxy::remote::limit_outbox::DEFAULT_FLUSH_INTERVAL.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    limit_observation_flush_secs: u64,
 
     #[command(flatten)]
     admin: AdminArgs,
@@ -2491,6 +2523,12 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // LRC-AREQ1: the usage feed keeps what the hub has not taken in this
     // directory while the hub is down, so a restart keeps it too.
     let usage_backlog_dir = state_dir.clone();
+    // AL17 sink (c), "Kept across a restart": likewise the limit
+    // observations the hub has not taken, and their next number.
+    let limit_backlog_dir = state_dir.clone();
+    let limit_flush_interval = Duration::from_secs(args.limit_observation_flush_secs);
+    let mut limit_outbox: Option<Arc<llm_api_proxy::remote::limit_outbox::LimitObservationOutbox>> =
+        None;
     let server = RemoteProxyServer::bind(RemoteProxyConfig {
         listen_addr: args.listen,
         state_dir,
@@ -2537,18 +2575,26 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         // Milestone EWS10: the same batches carry the latest binding per
         // account that this host records in its store (`account-bindings.json`)
         // and the server has not acknowledged.
-        let mut sink = llm_api_proxy::account_limits::IngestBufferSink::with_poster(
-            client.clone(),
-            llm_api_proxy::account_limits::INGEST_BUFFER_CAPACITY,
-        );
+        // LSM8-D14: through the coalescing outbox ("Delivery to the hub"),
+        // which posts on its own cadence rather than on every response.
+        let mut outbox_config = llm_api_proxy::remote::limit_outbox::LimitOutboxConfig {
+            flush_interval: limit_flush_interval,
+            state_dir: Some(limit_backlog_dir),
+            ..llm_api_proxy::remote::limit_outbox::LimitOutboxConfig::new()
+        };
         match credentials_config.storage_dir() {
-            Ok(dir) => sink = sink.with_binding_store(dir),
+            Ok(dir) => outbox_config.binding_store = Some(dir),
             Err(error) => tracing::warn!(
                 %error,
                 "serve-remote has no credentials store; its bindings are not reported"
             ),
         }
-        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = Arc::new(sink);
+        let outbox = llm_api_proxy::remote::limit_outbox::LimitObservationOutbox::start(
+            client.clone(),
+            outbox_config,
+        );
+        limit_outbox = Some(outbox.clone());
+        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = outbox;
         server.set_limit_reporter(reporter);
         // LOSS-AREQ1: the unspent-limits-loss counters are computed from the
         // hub's stored limit history, read with the same service token.
@@ -2637,8 +2683,37 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         let credentials = credentials.clone();
         tokio::spawn(async move { credentials.recover_held_logins().await });
     }
-    server.run().await?;
+    // AL17 sink (c), "Kept across a restart": on SIGTERM the limit outbox
+    // flushes once, for at most 5 seconds, and keeps the rest in its file.
+    tokio::select! {
+        result = server.run() => result?,
+        signal = terminated() => {
+            signal?;
+            tracing::info!("serve-remote: SIGTERM; flushing the limit observations once");
+            if let Some(outbox) = &limit_outbox {
+                outbox
+                    .shutdown(llm_api_proxy::remote::limit_outbox::SHUTDOWN_FLUSH_BOUND)
+                    .await;
+            }
+        }
+    }
     Ok(())
+}
+
+/// Complete when the process is asked to terminate (`SIGTERM`, as systemd
+/// stops a unit). On a platform without it, never.
+#[cfg(unix)]
+async fn terminated() -> std::io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    terminate.recv().await;
+    Ok(())
+}
+
+/// Complete when the process is asked to terminate: never, on a platform
+/// without `SIGTERM`.
+#[cfg(not(unix))]
+async fn terminated() -> std::io::Result<()> {
+    std::future::pending().await
 }
 
 /// Run `serve-remote rotate-ca`.
@@ -3387,7 +3462,7 @@ fn build_monitor_bootstrap(
             tracing::warn!(
                 component = "llm-api-proxy",
                 operation = "monitor_bootstrap",
-                "not bootstrapping ah agent monitor for this session: {error:#}"
+                "not bootstrapping ah agent notifications for this session: {error:#}"
             );
             None
         }
@@ -6264,6 +6339,8 @@ async fn run_test_server(
     log_responses: bool,
     minimize_logs: bool,
     scenario_defines: Vec<String>,
+    scenario_vars: Option<PathBuf>,
+    catalog_models: Vec<String>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6310,9 +6387,11 @@ async fn run_test_server(
     config.scenario.strict_tools_validation = strict_tools_validation;
     config.scenario.minimize_logs = minimize_logs;
     config.scenario.backend_style = backend_style;
+    config.scenario.catalog_models = catalog_models;
     if !scenario_defines.is_empty() {
         config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
+    config.scenario.vars_file = scenario_vars;
 
     // Create the proxy
     tracing::info!(
@@ -6362,6 +6441,7 @@ async fn run_test_server(
     let proxy_for_chat_compat = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_minimax_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let proxy_for_models_root = proxy.clone();
@@ -6372,6 +6452,7 @@ async fn run_test_server(
     let event_tx_chat_compat = notification_event_tx.clone();
     let event_tx_chat_root = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
+    let event_tx_minimax_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
     let app = add_cursor_routes(
@@ -6444,6 +6525,25 @@ async fn run_test_server(
                         headers,
                         body,
                         event_tx_messages.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            // MiniMax's Anthropic-compatible API mounts the Messages route
+            // under `/anthropic` (base URL `https://api.minimax.io/anthropic`),
+            // so MiniMax Code on a Token Plan key, connect-redirected to this
+            // server, posts `/anthropic/v1/messages`; the capture classifies
+            // that path as inference on the MiniMax hosts
+            // (`mitm::is_known_llm_inference_endpoint`).
+            .route(
+                "/anthropic/v1/messages",
+                post(move |headers: HeaderMap, body| {
+                    handle_anthropic_messages(
+                        proxy_for_minimax_messages.clone(),
+                        headers,
+                        body,
+                        event_tx_minimax_messages.clone(),
                         false,
                         None,
                     )
@@ -9727,7 +9827,7 @@ async fn handle_prepare_session(
             }
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
             // Agent Notification Channel M9: the session's first-response
-            // `ah agent monitor` bootstrap, when the launcher resolved one. It
+            // `ah agent notifications` bootstrap, when the launcher resolved one. It
             // never fails the session: a session without its monitor still does
             // its work, so a refused bootstrap is reported and logged instead.
             let monitor_bootstrap = match body.get("monitor_bootstrap") {
@@ -9743,7 +9843,7 @@ async fn handle_prepare_session(
                                 tracing::warn!(
                                     component = "llm-api-proxy",
                                     operation = "monitor_bootstrap",
-                                    "not bootstrapping ah agent monitor for this session: {error:#}"
+                                    "not bootstrapping ah agent notifications for this session: {error:#}"
                                 );
                                 format!("disabled: {error:#}")
                             }
@@ -9966,6 +10066,7 @@ fn broadcast_rate_limit_absorbed(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos() as u64)
             .unwrap_or(0),
+        reason: llm_api_proxy::notification_socket::hold_reason_code(absorbed.reason),
     };
     if let Err(error) =
         llm_api_proxy::notification_socket::send_rate_limit_absorbed_event(tx, event)
@@ -14788,6 +14889,42 @@ timeline:
     }
 
     #[test]
+    fn serve_remote_limit_observation_flush_interval_is_15_s_and_at_least_1() {
+        let base = [
+            "llm-api-proxy",
+            "serve-remote",
+            "--state-dir",
+            "/tmp/state",
+            "--public-name",
+            "localhost",
+            "--device-tokens",
+            "/tmp/tokens",
+        ];
+        let flush_secs = |extra: &[&str]| -> Result<u64, clap::Error> {
+            let cli = Cli::try_parse_from(base.iter().chain(extra.iter()).copied())?;
+            match cli.command {
+                Commands::ServeRemote { action: None, args } => {
+                    Ok(args.limit_observation_flush_secs)
+                }
+                _ => panic!("expected serve-remote"),
+            }
+        };
+        assert_eq!(
+            flush_secs(&[]).expect("parses"),
+            15,
+            "AL17 sink (c): 15 s by default"
+        );
+        assert_eq!(
+            flush_secs(&["--limit-observation-flush-secs", "1"]).expect("parses"),
+            1
+        );
+        assert!(
+            flush_secs(&["--limit-observation-flush-secs", "0"]).is_err(),
+            "a value below 1 is refused at start"
+        );
+    }
+
+    #[test]
     fn serve_remote_cli_parses_listener_and_rotate_ca() {
         let cli = Cli::try_parse_from([
             "llm-api-proxy",
@@ -14928,7 +15065,7 @@ timeline:
                      "description_field": "description", "persistent_field": "persistent",
                      "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
             "session_id": "ses-flag", "org_id": "org-flag", "database": null,
-            "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "command": "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "ledger": null
         })
         .to_string();
@@ -14975,7 +15112,7 @@ timeline:
             "a spec that names no organization is refused"
         );
         let blank_command = spec.replace(
-            "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());

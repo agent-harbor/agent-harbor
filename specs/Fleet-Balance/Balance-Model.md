@@ -75,9 +75,16 @@ work requires
 - _Amended 2026-11-24:_ operator capacity is fleet-wide for the same reason: the
   operator answers a session whatever executor it runs on. It is computed once
   and shared across pools like inference.
-- The model reports every pool that has ready work or executors, and a fleet
-  total. A pool with no executors and ready work is a compute deficit of the
-  whole demand.
+- The model reports every pool that has ready, running or waiting work, or
+  executors, and a fleet total. _Decided by the operator 2026-11-27:_ a pool
+  whose only work waits on the operator is reported too, with no supply and
+  the state `balanced`, so the total's and `fleet.work`'s waiting counts stay
+  the sums over the pools.
+- A pool with ready work and no executors is a compute deficit. _Decided by
+  the operator 2026-11-27:_ its size follows [Deficits](#deficits) like any
+  other: the supply of the next resource to bind minus `throughput`, so the
+  popup's "next limit" stays `throughput + deficit_sessions`. It is the whole
+  demand only when no other resource is smaller.
 
 ## The common unit
 
@@ -153,12 +160,50 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   `fleet.balance.footprint-window`. Without observations it uses the plan prior
   from `plan-capacity-priors.toml`
   ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)).
+  _Decided 2026-11-27 (agent-upgrades; the operator may overrule):_
+  `plan-capacity-priors.toml` gives dollars per window, which do not convert
+  to a window fraction per session-hour. So until `burn_per_session_w` is
+  measured, the prior is a configuration default, set in the host
+  configuration (the user's config file; the daemon reads no workspace layer
+  for it, because one daemon serves every repository on the host and the
+  balance is per organization, not per workspace). The keys are in the
+  top-level `[fleet-balance]` section: `burn-prior.five-hour` (default
+  `0.10` per session-hour) and `burn-prior.weekly` (default `0.02`).
+  `[fleet-balance]` and not `[fleet.balance]`, because `fleet` is already the
+  `[[fleet]]` array of tables ([Configuration.md](../Configuration.md)); the
+  other `fleet.balance.*` keys of this document move to `[fleet-balance]` as
+  they are wired (decided 2026-11-27, agent-upgrades). These are **priors
+  until measured**, not measurements. A window kind with no configured prior
+  has no prior, and the account counts as `unknown`.
 - The current period has `quota_k = remaining_w` and `overlap_k =
 min(H, resets_in_w)`; each later period that starts before the horizon ends
   has `quota_k = 1` and the hours of it inside the horizon. A session counts
   only if it can run for the whole horizon, so every period it crosses must
   hold it. A period with no overlap (a window resetting at the evaluation
   instant) is skipped (☐ Proposed 2026-11-30).
+  _Account windows in FBAL-M2. Decided 2026-12-06 by agent-upgrades (the
+  last three bullets; the first follows the Account-Limits decision):_
+  - A window presumed reset (`rolled_over`: its reset has passed and no
+    newer reading arrived) counts as 0% used, as the Account-Limits decision
+    of 2026-11-04 reads it ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md)):
+    its whole quota remains. It never makes the account `surplus`, because
+    its next reset is not known. (FBAL-M2 implements the model of FBAL-M1,
+    in which a window limits only the time until its reset; the periods
+    above arrive with FBAL-M6.)
+  - A window that is stale and not presumed reset, or a fresh one with no
+    utilization, cannot be read, and the account counts as `unknown`. A
+    fresh window does not hide a stale one: a stale 95% weekly window beside
+    a fresh 5-hour one still makes the account `unknown`.
+  - A fresh window with a utilization but no reset time limits the whole
+    horizon (`resets_in_w = H`) and adds no perishable entry. The Claude
+    usage API answers this way between windows, so an idle account does not
+    read as `unknown`.
+  - Only account-wide limit windows enter the window formula and decide `ok`
+    against `surplus`; scoped windows (one model family) do not. An
+    `overage` window never limits the account (Account-Limits
+    AL-INVALID-FIX). A `credits` window (a prepaid balance) does not enter
+    the formula, but a used-up balance (`limited`) makes the account
+    `exhausted`.
 - `max_concurrent_per_account` is the selection policy's per-account cap
   ([Credentials-Management.md → Multi-Account Selection Policy](../Credentials-Management.md#multi-account-selection-policy)).
 - An `exhausted` account contributes nothing. An `unknown` account contributes
@@ -185,6 +230,36 @@ B = running_work + ready_work
   that are filed against a workspace the fleet manager manages, and whose
   priority is at or above `fleet.balance.issue-priority-floor` (default
   `normal`) ([Agentic-Issue-Tracking.md](../Agentic-Issue-Tracking.md)).
+
+_Decided 2026-11-27 (follows from the operator's 2026-11-27 scope decision, relayed by agent-upgrades):_ when the server has no source of ready work (it hosts no checkout of
+a workspace, so the daemon's index of its milestones and issues files is
+not there, [Fleet-Capacity.md → Signal 3](../Fleet-Capacity.md#signal-3-backlog-pressure)),
+`B` is unknown, listed under `unknown.backlog`, and the pools' `backlog` and
+`fleet.work.ready` are `null`. It is never counted as zero ready work, which
+would read as "no work".
+_Implementation choices of FBAL-M2 (2026-11-27), where this document is
+silent; open to the operator's review:_
+
+- Not delayed by `fleet.balance.window`: an unknown backlog is reported as
+  `unknown` at once and clears at once when the source returns, because a held
+  state such as `backlog` cannot stand beside a `null` backlog.
+- Shares split by running work: inference and the operator supply are split
+  across pools by running work alone while ready work is unknown. No state or
+  deficit reads those shares then, because every pool is `unknown`.
+- No pool for ready-only classes: a requirement class with only ready work is
+  not reported, and spare compute goes to `any`.
+
+_Known limits of the ready-work count (FBAL-M2, 2026-11-27), documented and
+not yet solved:_
+
+- nothing links a live session to the milestone it works on, so a ready
+  milestone that a session is working on is counted as running and as
+  ready, and `B` can exceed the distinct work;
+- initiatives whose plan is approved and has no `:manager:` are not counted;
+- issue files carry no priority, so `fleet.balance.issue-priority-floor`
+  cannot apply, and every `open` issue counts;
+- "the plans the fleet manager oversees" is read as every plan in a checkout
+  the server hosts.
 
 Work that waits on the operator is not in `B`. The model reports it separately
 as **waiting on the operator** (and, _amended 2026-11-24_, it is the operator
@@ -240,10 +315,17 @@ median that is not positive), no cap applies and `O = O_fit`.
   the target. It is a first-order estimate (latency grows faster than
   linearly near saturation), to be calibrated from the history.
 - `O` is fleet-wide; each pool's share is proportional to its running and
-  ready work, as for inference. With several people answering a workspace's
-  items, `O` is the sum of each person's `A_H / a`, each from that person's
-  own signals or priors (Open question 5 of
-  [Fleet-Balance.md](Fleet-Balance.md#open-questions)).
+  ready work, as for inference.
+- **Several people.** With several people answering a workspace's items, `O`
+  is the largest decision load the people can serve when each waiting item
+  can go only to the people eligible to answer it (its route and the grants
+  it needs), each person's capacity being their own `A_H / a` from their own
+  signals or priors; when anyone may answer anything this is the sum. Two
+  people of ten sessions each give `O = 20` only when either may answer every
+  item; when every waiting item can go to one of them, `O = 10`. An item
+  counts against the person who answers it. The hub shows one supply for the
+  workspace, and each person sees their own supply only on their own
+  surfaces.
 - An `unknown` verdict makes `O` unknown, listed under `unknown.operator`;
   it is never counted as zero supply.
 - **No upper bound.** A fleet whose questions are all answered by the manager
@@ -257,18 +339,26 @@ median that is not positive), no cap applies and `O = O_fit`.
 Per pool, with `T = min(C, I, B, O)` (_amended 2026-11-24_; the rules read
 the same for three or four resources):
 
-| State        | Rule                                                                                                                                   |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `balanced`   | `max(C, I, B, O) ≤ T × (1 + fleet.balance.tolerance)` (default 0.25): no resource has meaningful slack                                 |
-| `<resource>` | One resource is the strict minimum and the others exceed `T × (1 + tolerance)`. That resource is the **binding resource**              |
-| `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                             |
-| `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown` |
+| State        | Rule                                                                                                                                                                                     |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `balanced`   | `max(C, I, B, O) ≤ T × (1 + fleet.balance.tolerance)` (default 0.25): no resource has meaningful slack                                                                                   |
+| `<resource>` | One resource is the strict minimum and the others exceed `T × (1 + tolerance)`. That resource is the **binding resource**                                                                |
+| `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                                                                               |
+| `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown`, or the backlog is unknown (_decided 2026-11-27_) |
+
+_Design choice, agent-upgrades 2026-12-07 (the operator may overrule):_ until
+an operator-signal source exists, an `unknown` operator verdict is left out of
+the pool state and reported only under `unknown.operator`. Without that source
+the verdict is always `unknown`, which would hold every pool `unknown` for
+good. The rule above applies once a source exists.
 
 An `unknown` pool has no binding resource and raises no deficit. It is raised
 as a level-triggered condition keyed `balance:unknown:<pool>`, naming the
 executors and accounts that are `unknown` or offline, so that the remedies that
 recover them ([Compute-Remedies.md → Revive](Compute-Remedies.md#2-revive))
-have a condition to answer (☐ Proposed 2026-11-30).
+have a condition to answer (☐ Proposed 2026-11-30). It is built with the list
+of those executors and accounts, in FBAL-M6 of the Fleet Balance plan
+(agent-upgrades, 2026-12-07).
 
 A state is reported once it has held for `fleet.balance.window` (default 30
 minutes). Until then the previous state stands. This prevents a burst of
@@ -293,14 +383,38 @@ An operator deficit is raised only while the operator verdict is `ok` or
 ([Operator-Capacity.md → The verdict](Operator-Capacity.md#the-verdict)). Its
 remedies are [Operator-Remedies.md](Operator-Remedies.md)'s.
 
+_Design choice, agent-upgrades 2026-12-07 (the operator may overrule):_ the
+condition is a level-triggered notification whose correlation id is the
+condition id. Its recipients are the operator and the fleet manager's inbox;
+the manager is woken when the condition starts or clears, as for the capacity
+signals ([Fleet-Capacity.md → Delivery](../Fleet-Capacity.md#delivery),
+[Manager-Agent.md → Triggers](../Manager-Agent.md#triggers)). Its urgency is
+Medium, the lowest routed level above Low: a deficit is a planning signal, not
+an outage. One notification goes to each recipient, with distinct correlation
+ids. It is updated in place while the deficit lasts and retracted when it
+clears. FBAL-M11 builds it, once notification routing keeps a level-triggered
+notification that expects no response live until it is retracted (decided
+2026-12-09 by agent-upgrades).
+
 ## Perishable surplus
 
 A surplus is **perishable** when its value is lost if it goes unused.
 
-| Surplus                | Measure                                                                                                                      |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Quota resetting unused | Per account window, Fleet-Capacity's projected unused fraction at reset, divided by `burn_per_session_w`: session-hours lost |
-| Rented compute idling  | Per rented executor, the hours it has run with no session in the last `fleet.balance.window`, projected to its auto-stop     |
+| Surplus                | Measure                                                                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Quota resetting unused | Per account window, Fleet-Capacity's projected unused fraction at reset, divided by `burn_per_session_w`: session-hours lost                                                    |
+| Rented compute idling  | Per rented executor, the hours it has run with no session in the last `fleet.balance.window` (`idle_hours`), and separately projected to its auto-stop (`projected_idle_hours`) |
+
+_Decided by the operator 2026-11-27:_
+`idle_hours` is the elapsed idle time only. `projected_idle_hours` is
+`idle_hours` plus the time left until the auto-stop, and it is `null` without
+an auto-stop. The popup's "idle for more than an hour" reads `idle_hours`.
+
+_Known gap (FBAL-M2, 2026-11-27, accepted by agent-upgrades):_ nothing yet
+records when an executor last ran a session. So a live server has no
+`idle_since` for any executor and reports no `rented_compute_idling` entries.
+A "last session ended" record on executor presence, a follow-up milestone of
+the Fleet Balance plan, supplies it.
 
 Idle owned compute is reported as slack but is not perishable: its cost is the
 same whether it works or not. The exception is the away hours (_amended
@@ -365,7 +479,16 @@ turns into recommendations.
   ([Away-Hours.md → REST and CLI](Away-Hours.md#rest-and-cli)).
   `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=` returns samples and
   waste events. A `balance` SSE event on the fleet event stream fires on every
-  state change and at most once per sample interval otherwise. Visibility follows
+  state change and at most once per sample interval otherwise. A state change
+  is a change in the set of `(pool, state)` pairs, a pool appearing or
+  disappearing included. A pool's state names its binding resources, so a
+  change of binding resource is a state change; a change in `deficit_sessions`
+  alone is not (_design choice, agent-upgrades 2026-12-07; the operator may
+  overrule_). _Implementation choice of FBAL-M3 (2026-12-09):_ the interval
+  is measured on the snapshots' own `at` with a 5% allowance, because a
+  sample's `at` is read after the timer wakes; two events that are not state
+  changes are at least 95% of a sample interval apart, and a client that
+  connects mid-interval gets each periodic sample at once. Visibility follows
   [Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces).
 - **Metrics.** Exported per [Fleet-Observability.md §5](../Fleet-Observability.md#5-metrics):
   `ah_fleet_balance_sessions{pool,resource}` (gauge),
@@ -518,7 +641,9 @@ for them.
   whose host-room verdict is `unknown`, offline ones included. `accounts` is
   fleet-wide, because inference is: it is the same in every pool and in the
   total, and the total's value is not a sum. In the total, `executors` counts
-  each executor once.
+  each executor once. _Decided 2026-11-27 (follows from the operator's 2026-11-27 scope decision, relayed by agent-upgrades):_ `backlog` (0 or 1) is 1 when the server has no
+  source of ready work ([Backlog supply `B`](#backlog-supply-b)); like
+  `accounts` it is fleet-wide, the same in every pool and the total.
 - **States** that name two resources join them with `+` in alphabetical order
   (`backlog+compute`), so each state has one spelling.
 - **`deficit_sessions`** is the supply of the next resource to bind minus
@@ -542,11 +667,14 @@ for them.
   because one account can have two windows resetting unused, and gives
   `session_hours` and `resets_at`. A `rented_compute_idling` entry names its
   `executor` and its `ownership` (`managed` or `cloud`) and gives
-  `idle_hours` and `auto_stop_at` (`null` without an auto-stop). The two
+  `idle_hours` (elapsed), `projected_idle_hours` (to the auto-stop) and
+  `auto_stop_at`, the last two `null` without an auto-stop
+  (_decided by the operator 2026-11-27_, [Perishable surplus](#perishable-surplus)). The two
   measures are in different units, so the list holds the quota entries first,
   largest `session_hours` first, then the compute entries, largest
   `idle_hours` first. The popup shows the first entry that qualifies (quota
-  resetting within 24 hours, or rented compute idle for more than an hour).
+  resetting within 24 hours, or rented compute whose elapsed `idle_hours`
+  exceed one hour).
 - **`away_waste`** (_proposed 2026-11-26_): present only while the
   `away-capacity-unused` evidence holds. `away_nights`, and `compute` and
   `inference`: the session-hours each left unused per night over the
@@ -611,7 +739,9 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
 - **Operator supply.** `O` over synthetic `a`, presence forecasts and
   latencies: a horizon over the night lowers `A_H`; an `overwhelmed` verdict
   applies the latency cap; manager-answered items do not raise `a`; the cap
-  at `max-sessions` sets `capped`.
+  at `max-sessions` sets `capped`; two people of ten sessions each give
+  `O = 20` when either may answer every item and `O = 10` when every waiting
+  item may go to only one of them.
 - **Pools.** An executor satisfying two pools is never counted twice. With a
   Mac whose 2 spare sessions could serve `any` or `macos`, 10 ready `any`
   items, ample Linux spare and 2 ready macOS items, the Mac's spare goes to

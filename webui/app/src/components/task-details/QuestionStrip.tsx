@@ -236,7 +236,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
           // (Design-System.md, "Borders", "No left-edge accent bars"). Open,
           // it is the header of the grown row: it stays in place, and the
           // question wraps in full under the same first line.
-          class="flex min-h-7 w-full min-w-0 items-start gap-2 rounded px-2 py-1 text-left text-[13px] leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
+          class="flex min-h-7 w-full min-w-0 items-start gap-2 rounded px-2 py-1 text-left text-[13px] leading-5 transition-colors focus-ring focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
           classList={{
             'bg-question-bg hover:bg-question-bg-open': !mounted(),
             'bg-question-bg-open rounded-b-none': mounted(),
@@ -519,6 +519,9 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
         role="group"
         data-testid="feedback-requests"
         aria-label="Questions"
+        // On a touch screen the rows and their forms' controls are 44 px
+        // targets (WebUI-PRD.md WUI-PHONE-AREQ1; the rule is in app.css).
+        data-touch-targets=""
       >
         <Show when={paged()}>
           <div

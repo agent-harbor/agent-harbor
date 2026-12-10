@@ -1,0 +1,11 @@
+{
+  "input": {
+    "event": {
+      "id": "evt_23eb5c2db0025h3eHHziyFPNBn",
+      "type": "session.idle",
+      "properties": {
+        "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy"
+      }
+    }
+  }
+}

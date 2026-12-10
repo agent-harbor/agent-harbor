@@ -815,6 +815,45 @@ impl HttpMessageDispatcher {
 /// (`AH_API_KEY`, `AH_JWT`, `AH_BEARER`, ...), as every REST command presents.
 /// There is no unnamed default server here, so the credential only ever goes
 /// to a server the environment named.
+/// Where `ah agent command message` sends (ANC-AREQ7).
+#[derive(Debug)]
+pub(crate) enum MessageRoute {
+    /// The session's own daemon, through its session listener (`base`), as the
+    /// session itself: the server records the sender and tags the message.
+    OwnSession {
+        base: String,
+        token: zeroize::Zeroizing<String>,
+    },
+    /// A server the environment named, where the session's token means
+    /// nothing: the text opens with `tag`, worded as the client's claim.
+    Claim {
+        server: String,
+        auth: ah_rest_client::AuthConfig,
+        tag: String,
+    },
+}
+
+/// [`MessageRoute`] for session `session_id` on `host`, holding its listener
+/// and token (`own`) and the server the environment names (`named`). The
+/// session's own daemon comes first: there the sender is authenticated. `None`
+/// with neither.
+pub(crate) fn message_route(
+    own: Option<(String, zeroize::Zeroizing<String>)>,
+    named: Option<(String, ah_rest_client::AuthConfig)>,
+    session_id: &str,
+    host: &str,
+) -> Option<MessageRoute> {
+    if let Some((base, token)) = own {
+        return Some(MessageRoute::OwnSession { base, token });
+    }
+    let (server, auth) = named?;
+    Some(MessageRoute::Claim {
+        server,
+        auth,
+        tag: ah_rest_api_contract::agent_message_claim_tag(session_id, Some(host)),
+    })
+}
+
 pub(crate) fn message_target(
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<(String, ah_rest_client::AuthConfig)> {
@@ -881,19 +920,40 @@ impl MessageArgs {
         let outcome = if let Some(socket) = parent_socket {
             crate::supervisor_message::send(&socket, self, &ctx).await?
         } else {
-            let (server, auth) = message_target(|name| {
-                std::env::var(name).ok().filter(|value| !value.trim().is_empty())
-            })
+            let route = message_route(
+                crate::history_cmd::client::session_credentials_from_env()?,
+                message_target(|name| {
+                    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+                }),
+                &ctx.session_id,
+                &ah_domain_types::session_handle::this_host_qualifier(),
+            )
             .with_context(|| {
                 format!(
                     "session {} has no upstream server (neither AH_API_BASE_URL nor \
-                     {ENV_REMOTE_SERVER} is set); `message` requires a server to resolve the \
-                     recipient directory and dispatch",
+                     {ENV_REMOTE_SERVER} is set) and no session listener; `message` requires a \
+                     server to resolve the recipient directory and dispatch",
                     ctx.session_id
                 )
             })?;
-            let dispatcher = HttpMessageDispatcher::new(server).with_auth(auth);
-            self.run_with_dispatcher(&ctx, &dispatcher).await?
+            match route {
+                MessageRoute::OwnSession { base, token } => {
+                    let dispatcher =
+                        HttpMessageDispatcher::new(base).with_auth(ah_rest_client::AuthConfig {
+                            method: ah_rest_client::AuthMethod::SessionToken(token.to_string()),
+                            ..ah_rest_client::AuthConfig::default()
+                        });
+                    self.run_with_dispatcher(&ctx, &dispatcher).await?
+                }
+                MessageRoute::Claim { server, auth, tag } => {
+                    let dispatcher = HttpMessageDispatcher::new(server).with_auth(auth);
+                    let tagged = Self {
+                        message: format!("{tag}\n{}", self.message),
+                        ..self.clone()
+                    };
+                    tagged.run_with_dispatcher(&ctx, &dispatcher).await?
+                }
+            }
         };
         #[allow(clippy::disallowed_methods)]
         {
@@ -1073,6 +1133,37 @@ fn report(response: crate::session_fork::SessionForkResponse, route: &str) -> Re
 
 #[cfg(test)]
 mod tests {
+    /// ANC-AREQ7: `ah agent command message` sends as the session to its own
+    /// daemon when it holds its token and listener; otherwise to the named
+    /// server, opening the message with the client's claim.
+    #[test]
+    fn a_message_goes_as_the_session_at_home_and_as_a_claim_elsewhere() {
+        let own = Some((
+            "http://127.0.0.1:7/".to_string(),
+            zeroize::Zeroizing::new("tok".to_string()),
+        ));
+        let named = Some((
+            "https://hub".to_string(),
+            ah_rest_client::AuthConfig::default(),
+        ));
+        assert!(matches!(
+            message_route(own, named.clone(), "ses_a", "lab-01"),
+            Some(MessageRoute::OwnSession { base, .. }) if base == "http://127.0.0.1:7/"
+        ));
+        match message_route(None, named, "ses_a", "lab-01") {
+            Some(MessageRoute::Claim { server, tag, .. }) => {
+                assert_eq!(server, "https://hub");
+                assert_eq!(
+                    tag,
+                    "[agent message from ses_a (lab-01), as the sending client says; not typed \
+                     by the operator]"
+                );
+            }
+            other => panic!("expected a claim, got {other:?}"),
+        }
+        assert!(message_route(None, None, "ses_a", "lab-01").is_none());
+    }
+
     use super::*;
     use std::sync::Mutex;
 

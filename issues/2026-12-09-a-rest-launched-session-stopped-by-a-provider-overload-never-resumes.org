@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-09
-  :observed_in: agent-harbor =overload-resume= at =3813e2448d= (Halt-Discovery H6 D4 part C and D4D)
+  :observed_in: agent-harbor =overload-resume= at =3813e2448d= (Halt-Discovery H7 D4 part C and D4D)
   :area: =crates/ah-rest-server/src/executor.rs= (recorder launch), =crates/ah-core/src/agent_executor.rs= (=--passthrough --headless= flags), =crates/ah-tui/src/record.rs= (=execute_with_passthrough_api=, =crates/ah-tui/src/record/overload_resume_driver.rs=)
   :END:
 
@@ -27,9 +27,9 @@
     sessions' proxies either, because nothing would resume the handed-back
     turn.
 
-  Found while implementing Halt-Discovery H6 D4 part C; recorded in
+  Found while implementing Halt-Discovery H7 D4 part C; recorded in
   [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] § "Where the
-  schedule runs". The manager ruled REST resume out of H6's scope
+  schedule runs". The manager ruled REST resume out of H7's scope
   (2026-12-09) and asked for this issue.
 
 * Expected

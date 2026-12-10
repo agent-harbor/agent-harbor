@@ -67,7 +67,7 @@
 
 * Update 2026-12-06: reproduced in isolation on gpu-server-002
   :PROPERTIES:
-  :observed_in: agent-harbor =overload-resume= at =f1c3b355ec= plus the uncommitted Halt-Discovery H6 D4 diff, gpu-server-002 (load 20-95), cargo-nextest via =just test-rust-package ah-command-trace-e2e-tests --test codex_overload_resume_episode=
+  :observed_in: agent-harbor =overload-resume= at =f1c3b355ec= plus the uncommitted Halt-Discovery H7 D4 diff, gpu-server-002 (load 20-95), cargo-nextest via =just test-rust-package ah-command-trace-e2e-tests --test codex_overload_resume_episode=
   :END:
 
   - *Still happening.* Two back-to-back runs of that command, with no source edited between them,
@@ -108,7 +108,7 @@
     #+end_example
 
     Every other dirty unit is =StaleDepFingerprint= on that chain.
-  - Logs (gpu-server-002, the H6 implementer's scratch directory): =b1-e2efile.log= (the two runs),
+  - Logs (gpu-server-002, the H7 implementer's scratch directory): =b1-e2efile.log= (the two runs),
     =b1-fp.log=, =b1-fp2.log=, =b1-fp3.log=, and the cargo fingerprint logs =fp/A.log= … =fp/H.log=
     with both environments (=fp/env-recipe.txt=, =fp/env-setup.txt=). The diagnosis scripts are
     =b1_fingerprint.sh=, =b1_fingerprint2.sh= and =b1_fingerprint3.sh=.

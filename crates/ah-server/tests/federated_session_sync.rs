@@ -487,6 +487,11 @@ struct StreamCounters {
     pty_opened: AtomicUsize,
     pty_open: AtomicUsize,
     pty_frames: AtomicUsize,
+    /// The `events/head` answer's `lastEventId`; `None`: the route is
+    /// missing (a server older than it).
+    head: Mutex<Option<String>>,
+    /// The query of each events stream open, in order.
+    events_queries: Mutex<Vec<Option<String>>>,
 }
 
 /// Counts a stream open while it lives: the server drops it with the
@@ -510,8 +515,26 @@ const REMOTE_SESSION: &str = "remote-session-1";
 
 fn stand_in(counters: Arc<StreamCounters>) -> Router {
     let events = counters.clone();
+    let head = counters.clone();
     let pty = counters;
     Router::new()
+        .route(
+            "/api/v1/sessions/:id/events/head",
+            get(move |headers: HeaderMap| {
+                let counters = head.clone();
+                async move {
+                    if !authorized(&headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    match counters.head.lock().unwrap().clone() {
+                        Some(id) => {
+                            axum::Json(serde_json::json!({"lastEventId": id})).into_response()
+                        }
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        )
         .route(
             "/api/v1/healthz",
             get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
@@ -543,12 +566,13 @@ fn stand_in(counters: Arc<StreamCounters>) -> Router {
         )
         .route(
             "/api/v1/sessions/:id/events",
-            get(move |headers: HeaderMap| {
+            get(move |headers: HeaderMap, query: axum::extract::RawQuery| {
                 let counters = events.clone();
                 async move {
                     if !authorized(&headers) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
+                    counters.events_queries.lock().unwrap().push(query.0);
                     counters.events_opened.fetch_add(1, Ordering::SeqCst);
                     counters.events_open.fetch_add(1, Ordering::SeqCst);
                     let guard = OpenGuard(counters.clone(), |c| &c.events_open);
@@ -796,4 +820,106 @@ async fn test_adaptive_streaming_elevates_and_downgrades_on_demand() {
     broker.shutdown();
     pool.shutdown();
     server.abort();
+}
+
+/// What fills a server connection's stream budget (2026-12-09: devices'
+/// connections closed after the hub's 200-stream limit filled; the hub's own
+/// logs cannot say with what). The daemon counts its long-lived streams on
+/// each server by kind, in the server's status row: the lifecycle feed, and
+/// an elevated session's event and PTY streams while a consumer holds it,
+/// counted down when the last consumer goes, however it goes.
+#[tokio::test(flavor = "current_thread")]
+async fn the_status_row_counts_the_long_lived_streams_on_the_connection_by_kind() {
+    let _log = TestLog::new("open-streams-by-kind");
+    let counters = Arc::new(StreamCounters::default());
+    let (addr, server) = start_stand_in(counters.clone());
+    let pool = ServerConnectionPool::new(pool_config(), Arc::new(CatalogOnlyResolver));
+    pool.reconcile(&catalog(&format!("http://{addr}")));
+    let broker = UpstreamBroker::with_config(pool.clone(), sync_config(), stream_config());
+    eventually(
+        Duration::from_secs(10),
+        "the remote session in the index",
+        || broker.index().server_of(REMOTE_SESSION).is_some(),
+    )
+    .await;
+    let open = |kind: &str| {
+        pool.status_of("hub")
+            .and_then(|status| status.open_streams.get(kind).copied())
+            .unwrap_or(0)
+    };
+    eventually(Duration::from_secs(5), "the lifecycle feed counted", || {
+        open("lifecycle_feed") == 1
+    })
+    .await;
+    assert_eq!(open("elevated_events"), 0, "nothing elevated yet");
+
+    let (mut consumer, served) = connect_consumer(&broker);
+    let (id, _) = subscribe_session_events_on_stream(&mut consumer, 1, REMOTE_SESSION, "")
+        .await
+        .expect("subscribe");
+    until_event(&mut consumer, id, ElevatedStreamKind::Pty).await;
+    eventually(
+        Duration::from_secs(5),
+        "the elevation's two streams counted",
+        || open("elevated_events") == 1 && open("elevated_pty") == 1,
+    )
+    .await;
+    let row = serde_json::to_value(pool.status_of("hub").expect("pooled")).expect("a row");
+    assert_eq!(row["open_streams"]["elevated_pty"], 1, "{row}");
+
+    // The consumer goes without unsubscribing: both are counted down, and the
+    // feed is still counted.
+    drop(consumer);
+    eventually(
+        Duration::from_secs(5),
+        "the elevation's streams counted down",
+        || open("elevated_events") == 0 && open("elevated_pty") == 0,
+    )
+    .await;
+    assert_eq!(open("lifecycle_feed"), 1);
+    let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
+
+    broker.shutdown();
+    pool.shutdown();
+    server.abort();
+}
+
+/// hub-perf (0.6.18): an elevation opened without a cursor replayed the
+/// session's whole history (3-4 M events of a long direct session, on every
+/// `ah session view`). A new elevation asks the server for the session's
+/// latest event id (`events/head`, an opaque `seq.sub` here) and opens the
+/// events stream after it; against a server without that route it opens
+/// from the start, as before.
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_elevation_starts_after_the_sessions_latest_event() {
+    let _log = TestLog::new("adaptive-streaming-head");
+    for (head, expected) in [(Some("41.2"), Some("after=41.2")), (None, None)] {
+        let counters = Arc::new(StreamCounters::default());
+        *counters.head.lock().unwrap() = head.map(str::to_string);
+        let (addr, server) = start_stand_in(counters.clone());
+        let pool = ServerConnectionPool::new(pool_config(), Arc::new(CatalogOnlyResolver));
+        pool.reconcile(&catalog(&format!("http://{addr}")));
+        let broker = UpstreamBroker::with_config(pool.clone(), sync_config(), stream_config());
+        eventually(
+            Duration::from_secs(10),
+            "the remote session in the index",
+            || broker.index().server_of(REMOTE_SESSION).is_some(),
+        )
+        .await;
+        let (mut consumer, served) = connect_consumer(&broker);
+        let (id, _) = subscribe_session_events_on_stream(&mut consumer, 1, REMOTE_SESSION, "")
+            .await
+            .expect("subscribe");
+        until_event(&mut consumer, id, ElevatedStreamKind::Events).await;
+        assert_eq!(
+            *counters.events_queries.lock().unwrap(),
+            vec![expected.map(str::to_string)],
+            "head {head:?}"
+        );
+        drop(consumer);
+        let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
+        broker.shutdown();
+        pool.shutdown();
+        server.abort();
+    }
 }

@@ -1,0 +1,81 @@
+#+TITLE: A one-shot launch on a pipe adds CRLF line ends, a cursor escape and the device relay's refusal summary to the answer on stdout
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: xps-nixos (NixOS, x86-64), =ah= 0.6.22 (=/nix/store/5zxmi6ad…-agent-harbor-cli-0.6.22=), remote capture through a remote LLM proxy (=launcher.json= =mode: remote-relay=); Claude Code 2.1.322, Antigravity (agy) 1.5.18, OpenCode 1.19.5
+  :area: crates/llm-api-proxy/src/remote/relay_log.rs (the refusal summary line), the one-shot launch's stdout handling in the launcher and recorder (crates/ah-cli, crates/ah-tui)
+  :END:
+
+  A caller ran =ah claude --non-interactive --model haiku "<prompt>"= with
+  standard input =/dev/null= and standard output and standard error each a
+  pipe (Python =subprocess.run(..., capture_output=True)=). The agent's
+  answer was the one line ={"kind":"manager"}=. The caller received, on
+  stdout:
+
+  #+begin_example
+  b'{"kind":"manager"}\r\n\x1b[?25h[llm-api-proxy] device relay: refused 1 request(s) the agent made: http-intake.logs.us5.datadoghq.com: 1 remote_relay_tunnel_failed (Name or service not known); every tunnel is logged in /tmp/agent-harbor/request-capture/claude/ce8115e1-…/relay-tunnels.jsonl\r\n'
+  #+end_example
+
+  and nothing on stderr. Three things were added to the agent's bytes:
+
+  1. the answer's line end became =\r\n= (a terminal's output translation);
+  2. =\x1b[?25h= (show the cursor) followed the answer;
+  3. the device relay's end-of-run refusal summary followed that, on stdout.
+
+  The same happened in all 60 calls of a timing run on that host (20 each of
+  =ah claude=, =ah agy= and =ah opencode= with =--non-interactive=): every
+  stdout ended with the relay summary. The refusals themselves are the
+  sandbox's filtering resolver answering =NXDOMAIN= for hosts outside its
+  allowlist (telemetry, =aicode.googleapis.com=, =models.opencode.ai=), which
+  [[file:../specs/Sandboxing/Egress-Broker.md][Egress-Broker.md]] specifies; only where the summary is written is at
+  issue here.
+
+  In an earlier call on the same host with standard output and standard error
+  redirected to two files, the answer file held only the answer, and the
+  =\x1b[?25h= and the summary were in the standard-error file. So the bytes
+  reach stdout when the caller's descriptors are pipes. Whether the answer
+  file's line end was =\n= was not checked.
+
+* Expected
+
+  [[file:../specs/CLI/direct-launchers.md][CLI/direct-launchers.md]] § "One-shot launches end after the answer":
+
+  #+begin_quote
+  No terminal handling on a stdout that is not a terminal. […] On a pipe or a
+  file these would be bytes in and after the answer, so there the caller gets
+  the agent's bytes unchanged and nothing after them.
+  #+end_quote
+
+  The relay's summary is a diagnostic of Agent Harbor's, not part of the
+  answer, so on a one-shot launch it belongs on standard error (or only in the
+  tunnel log it already names), never after the answer on standard output.
+
+* Why it matters
+
+  A caller that parses the answer, such as the one-shot LLM call
+  ([[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]], proposed on branch =vuc-one-shot-llm-spec=, which
+  validates a JSON answer) or a script piping =ah <agent> --non-interactive=
+  into =jq=, gets an answer followed by non-JSON text, and =\r= in its text.
+
+* Reproduce
+
+  #+begin_src sh
+  python3 -c 'import subprocess; p = subprocess.run(["ah", "claude", "--non-interactive", "--model", "haiku", "Reply with exactly the JSON {\"kind\":\"manager\"} and nothing else."], stdin=subprocess.DEVNULL, capture_output=True); print(repr(p.stdout)); print(repr(p.stderr))'
+  #+end_src
+
+  on a host where the agent makes at least one request the device relay
+  refuses (any sandboxed launch whose agent sends telemetry). The existing
+  test =one_shot_launch_on_a_pipe_writes_only_the_agents_bytes=
+  (=crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs=)
+  covers the recorder's terminal handling, but not a run in which the relay
+  has refusals to summarise, and not standard error as a separate pipe.
+
+* Evidence
+
+  - The timing run's records, with each call's stdout and stderr tails:
+    =~/vuc-coldstart/real/{claude,agy,opencode}.out= on xps-nixos (VUC
+    evidence, not committed).
+  - The relay's tunnel logs under =/tmp/agent-harbor/request-capture/<agent>/<session>/relay-tunnels.jsonl=
+    on xps-nixos.

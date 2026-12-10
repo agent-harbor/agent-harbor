@@ -163,7 +163,7 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
                         type="button"
                         disabled={!canSubmit(action)}
                         onClick={() => void run(approval.id, action)}
-                        class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-visible:ring-2 focus-visible:ring-status-success focus-visible:outline-none ${
+                        class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-ring ${
                           canSubmit(action)
                             ? 'cursor-pointer border-status-success/40 bg-status-success/20 text-status-success-text hover:bg-status-success/30'
                             : 'cursor-not-allowed border-bdr bg-surface-hover text-muted'
@@ -178,7 +178,7 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
                     type="button"
                     disabled={submitting()}
                     onClick={() => void run(approval.id, 'deny')}
-                    class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-visible:ring-2 focus-visible:ring-status-error focus-visible:outline-none ${
+                    class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-base focus-ring ${
                       submitting()
                         ? 'cursor-not-allowed border-bdr bg-surface-hover text-muted'
                         : 'cursor-pointer border-status-error/40 bg-status-error/20 text-status-error-text hover:bg-status-error/30'

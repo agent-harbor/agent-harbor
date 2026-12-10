@@ -180,8 +180,9 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-23** Badges on the metadata line (origin/host, priority, warmth,
   account, waiting count, merged, cost chip): each ≤ 1 line, ≥ 11 px, with a
   `title`; at most one row of badges — overflow becomes "+N".
-- **DASH-24** **Selected (keyboard):** border + 2 px ring in
-  `--border-active` and nothing else — no hard-coded cyan glow
+- **DASH-24** **Selected (keyboard):** border + the focus ring (3 px
+  `--focus-ring-width`, 6 px in large-screen mode) in `--border-active` and
+  nothing else — no hard-coded cyan glow
   (`rgba(0,255,247,…)`) in either theme; mouse click does not show it
   ([Task Feed Cards](../../WebUI-PRD.md#task-feed-cards): "blue border ONLY
   when selected via keyboard").
@@ -240,7 +241,10 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-38** **ExecutorSummary** (top-bar fleet badge): `available/total`
   in mono ≥ 12 px plus per-OS mini badges; status colour paired with the
   number. Its dropdown uses the popup surface, rows ≥ 28 px, empty state "No
-  executors" in `--text-muted` (fixed to ≥ 4.5:1). Today it uses `gray-300/
+  executors" in `--text-muted` (fixed to ≥ 4.5:1). "No executors" means the
+  summary was read and counts none: a summary that cannot be read shows
+  "Executors unavailable" on the badge and in the dropdown, never the empty
+  state. Today it uses `gray-300/
 400/500` and `gray-800` hover — replace with tokens (light theme fails
   otherwise).
 - **DASH-39** **OrgChartPageView**: in the app frame (title "Org & Heartbeat" in
@@ -370,7 +374,8 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   shade (+1 step) within 150 ms; no glow in light theme; no layout shift.
 - **DASH-61** Keyboard: the grid is one tab stop with ↑/↓ (and ←/→ across
   columns) moving the selection; Enter opens; the selected card scrolls into
-  view; the live region announces it; focus ring 2 px `--border-active`,
+  view; the live region announces it; the focus ring (3 px
+  `--focus-ring-width`, 6 px in large-screen mode) in `--border-active`,
   ≥ 3:1. The footer shows "↑↓ Navigate • Enter Select Task"
   ([Keyboard Shortcuts Footer](../../WebUI-PRD.md#keyboard-shortcuts-footer)).
 - **DASH-62** Targets: action buttons ≥ 24 × 24 px, filter controls ≥ 28 px

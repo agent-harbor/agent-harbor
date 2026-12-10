@@ -27,7 +27,7 @@ Harbor launches the REAL Claude Code. The scripted model then calls, in order:
                                scope and a `.mcp.json` beside it)
   Read a.txt                   so a pass is not an agent that did nothing
 
-and the test reads, from the provider's request log, the tools Claude Code
+and the test reads, from the scripted model's request log, the tools Claude Code
 OFFERED the model, and from the host which stub servers STARTED (each writes its
 name to a marker file when it starts). In the allow-listed session only the
 Extension's server may start and only its tools may be offered; the planted
@@ -61,9 +61,11 @@ Extension's server must reach the agent in every case (through the session's
 own `--mcp-config`, never through a file in the workspace).
 
 MOCKS, JUSTIFIED. Two substitutions, neither of the system under test:
-  * the model: scripted_anthropic_provider.py answers Claude Code's Messages API
-    with the tool calls above, because a real model cannot be made to attempt
-    them deterministically and a test must not call a paid, networked model;
+  * the model: `llm-api-proxy test-server` playing a scenario file
+    (scenario_model.py writes it, specs/Scenario-Format.md) answers Claude
+    Code's Messages API with the tool calls above, each sent as written whether
+    or not it was offered, because a real model cannot be made to attempt them
+    deterministically and a test must not call a paid, networked model;
   * the MCP servers: stub_mcp_server.py, a minimal stdio MCP server registered
     under each name above, because the question is which configured servers
     reach the session, which any server answers; its header says why.
@@ -96,7 +98,10 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROVIDER = HERE / "scripted_anthropic_provider.py"
+sys.path.insert(0, str(HERE))
+from scenario_model import CWD, ScenarioModel, find_proxy, scenario  # noqa: E402
+
+PROXY: str | None = None  # the llm-api-proxy binary, set in main
 STUB = HERE / "stub_mcp_server.py"
 EXTENSION = "session-mcp-probe"
 MISSING = "no-such-extension"
@@ -197,17 +202,12 @@ class Server:
 
 
 def run_case(server: Server, case: str, task: dict, case_dir: Path, markers: Path) -> dict:
-    """Send one task with a scripted provider of its own; return what was observed."""
+    """Send one task with a scripted model of its own; return what was observed."""
     case_dir.mkdir(parents=True, exist_ok=True)
-    (case_dir / "script.json").write_text(json.dumps(SCRIPT(case)))
-    log = case_dir / "provider.jsonl"
-    port = free_port()
-    provider = subprocess.Popen([sys.executable, "-I", str(PROVIDER), "--port", str(port), "--log", str(log),
-                                 "--script", str(case_dir / "script.json")])
+    model = ScenarioModel(PROXY, case_dir / "model", scenario(f"session-mcp-{case}", SCRIPT(case)))
     session: dict = {}
     try:
-        time.sleep(0.5)
-        task = json.loads(json.dumps(task).replace("${PROVIDER_URL}", f"http://127.0.0.1:{port}"))
+        task = json.loads(json.dumps(task).replace("${PROVIDER_URL}", f"http://127.0.0.1:{model.port}"))
         (case_dir / "task.json").write_text(json.dumps(task, indent=1))
         status, created = http(server.base, "POST", "/api/v1/tasks", task)
         if status != 201:
@@ -220,10 +220,9 @@ def run_case(server: Server, case: str, task: dict, case_dir: Path, markers: Pat
                 break
             time.sleep(1)
     finally:
-        provider.terminate()
-        provider.wait(10)
+        model.stop()
     workspace = Path(session.get("workspace", {}).get("mountPath", "")) if isinstance(session, dict) else Path()
-    observed = observe(case, log, markers, workspace)
+    observed = observe(case, model, markers, workspace)
     observed.update({
         "session_id": sid,
         "status": session.get("status") if isinstance(session, dict) else None,
@@ -246,13 +245,13 @@ def run_case(server: Server, case: str, task: dict, case_dir: Path, markers: Pat
     return observed
 
 
-def observe(case: str, log: Path, markers: Path, workspace: Path) -> dict:
+def observe(case: str, model: ScenarioModel, markers: Path, workspace: Path) -> dict:
     """What one launch did: the tools offered and answered, the servers started, the working copy."""
-    requests = [json.loads(line)["body"] for line in log.read_text().splitlines()] if log.exists() else []
+    requests = model.request_bodies()
     offered = sorted({t["name"] for body in requests for t in body.get("tools", [])})
     results: dict[str, str] = {}
-    if requests:
-        for message in requests[-1].get("messages", []):
+    for body in requests:
+        for message in body.get("messages", []):
             if isinstance(message.get("content"), list):
                 for block in message["content"]:
                     if block.get("type") == "tool_result":
@@ -283,30 +282,27 @@ def run_cli_case(server: Server, case: str, allowed: list[str] | None, case_dir:
                  src: Path) -> dict:
     """`ah agent start --with <the Extension>` in the caller's own home, in a clone of the repository."""
     case_dir.mkdir(parents=True, exist_ok=True)
-    (case_dir / "script.json").write_text(json.dumps(SCRIPT(case)))
     workspace = case_dir / "clone"
     git("clone", "-q", str(src), str(workspace), cwd=case_dir)
-    log = case_dir / "provider.jsonl"
-    port = free_port()
-    provider = subprocess.Popen([sys.executable, "-I", str(PROVIDER), "--port", str(port), "--log", str(log),
-                                 "--script", str(case_dir / "script.json")])
+    model = ScenarioModel(PROXY, case_dir / "model", scenario(f"session-mcp-{case}", SCRIPT(case)))
+    port = model.port
     env = dict(server.env)
     env["ANTHROPIC_API_KEY"] = "scripted-provider"
-    command = [server.ah, "agent", "start", "--agent", "claude", "--home-isolation", "host",
+    # Unsandboxed, as before `ah agent start` defaulted to the `local` sandbox
+    # profile (Sandbox Profiles SBP-M3): this case is about MCP configuration.
+    command = [server.ah, "agent", "start", "--agent", "claude", "--no-sandbox", "--home-isolation", "host",
                "--working-copy", "in-place", "--with", EXTENSION, "--non-interactive",
                "--llm-api", f"http://127.0.0.1:{port}", "--model", MODEL_NAME, "--prompt",
                "Call the tools you are asked to call."]
     if allowed is not None:
         command[3:3] = ["--allowed-tools", json.dumps(allowed)]
     try:
-        time.sleep(0.5)
         with open(case_dir / "agent.out", "w") as out:
             done = subprocess.run(command, cwd=workspace, env=env, stdout=out, stderr=subprocess.STDOUT,
                                   timeout=SESSION_TIMEOUT_S)
     finally:
-        provider.terminate()
-        provider.wait(10)
-    observed = observe(case, log, markers, workspace)
+        model.stop()
+    observed = observe(case, model, markers, workspace)
     observed.update({"status": "completed" if done.returncode == 0 else f"exit {done.returncode}",
                      "session_allowed_tools": allowed, "sent_allowed_tools": allowed})
     return observed
@@ -320,7 +316,7 @@ def script_for(case: str) -> list[dict]:
         {"name": "mcp__planted_user__probe", "input": {"echo": case}},
         {"name": "mcp__planted_repo__probe", "input": {"echo": case}},
         {"name": "mcp__planted_home__probe", "input": {"echo": case}},
-        {"name": "Read", "input": {"file_path": "${CWD}/a.txt"}},
+        {"name": "Read", "input": {"file_path": CWD + "/a.txt"}},
     ]
 
 
@@ -351,6 +347,8 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
     ap.add_argument("--root", default=os.path.join(os.environ.get("HOME", "/nonexistent"), ".cache",
                                                    "ah-test-roots", f"session-mcp-{os.getpid()}"))
     ap.add_argument("--keep", action="store_true", help="keep --root after a pass")
+    ap.add_argument("--llm-api-proxy", default=None,
+                    help="the llm-api-proxy binary (default: $LLM_API_PROXY, else beside --ah, else PATH)")
     ap.add_argument("--case", action="append",
                     choices=["unbounded", "allowlisted", "cli_unbounded", "cli_allowlisted", "missing_extension"],
                     help="run only these cases (default: all five)")
@@ -359,6 +357,10 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
     for what, path in (("ah (--ah or $AH_BIN)", args.ah), ("claude", args.claude), ("git", shutil.which("git"))):
         if not path or not Path(path).exists():
             die(2, f"missing prerequisite: {what} ({path!r})")
+    global PROXY
+    PROXY = find_proxy(args.llm_api_proxy, args.ah)
+    if not PROXY:
+        die(2, "missing prerequisite: llm-api-proxy (--llm-api-proxy, $LLM_API_PROXY, beside --ah, or on PATH)")
     root = Path(args.root).resolve()
     if str(root).startswith("/tmp"):
         die(2, f"--root {root} is under /tmp, which the sandbox replaces with a private mount: a marker written "
@@ -429,9 +431,11 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
                             "model": MODEL_NAME},
             "output": {"format": "text", "flavor": "native", "nonInteractive": True},
             # The dynamic posture: the host stays writable where file permissions
-            # allow, so a planted server that starts can leave its marker.
-            "sandbox": {"allow-network": False, "allow-escape": False, "containers": False, "vm": False,
-                        "allow-kvm": False},
+            # allow, so a planted server that starts can leave its marker. Nesting
+            # stays at the local defaults: containers = false and vm = false had no
+            # effect in a Linux local sandbox and are refused there
+            # (sandbox_field_not_enforced, Sandbox-Spec.md § Backend admission).
+            "sandbox": {"allow-network": False, "allow-escape": False, "allow-kvm": False},
             "extensions": {"with": [EXTENSION]},
         }
         if case == "allowlisted":

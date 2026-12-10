@@ -435,6 +435,25 @@ fn error_code(error: &serde_json::Value) -> Option<&str> {
         .or_else(|| error.get("type").and_then(serde_json::Value::as_str))
 }
 
+/// What a held throttle answer was, for the absorbed episode it opens
+/// (Session-Analytics M7 D2; `specs/Prevented-Halts-Metric.md` § "Leaf
+/// counters and their names"): an **overload** for a capacity answer — a
+/// `529` or `503`, a body that names an overload (Anthropic's
+/// `overloaded_error`, the "Server is temporarily limiting requests"
+/// capacity throttle: the markers `ah_credentials` classifies faults by), or
+/// OpenAI's `server_is_overloaded` — and a **rate limit** for any other
+/// answer: a `429` that names no overload.
+pub fn hold_reason(status: u16, body: &str) -> ah_rest_api_contract::ProxyHoldReason {
+    if matches!(status, 503 | 529)
+        || ah_credentials::limit_reset::body_names_overload(body)
+        || is_overload_error_response(status, body.as_bytes())
+    {
+        ah_rest_api_contract::ProxyHoldReason::Overload
+    } else {
+        ah_rest_api_contract::ProxyHoldReason::RateLimit
+    }
+}
+
 /// Whether an HTTP error answer is the overload signal: status `503` with a
 /// body naming `server_is_overloaded`, with or without `Retry-After`.
 pub fn is_overload_error_response(status: u16, body: &[u8]) -> bool {

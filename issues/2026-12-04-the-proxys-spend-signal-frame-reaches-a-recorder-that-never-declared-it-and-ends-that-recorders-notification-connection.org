@@ -29,7 +29,7 @@
   =llm-api-proxy= apart from itself (=AH_LLM_API_PROXY_BIN=, =LLM_API_PROXY=,
   =PATH=), so a newer proxy can serve an older recorder.
 
-  Found while reviewing Halt-Discovery H6 D3. That review gated the new
+  Found while reviewing Halt-Discovery H7 D3. That review gated the new
   =OverloadHold= frame behind a reader declaration
   (=AH_NOTIFICATION_OVERLOAD_HOLD=) for exactly this reason, but left the
   older =SpendSignal= frame as it was.
@@ -41,7 +41,7 @@
   appended to the socket's union. Such a frame goes "only to a recorder that
   declared it reads it (=AH_NOTIFICATION_USAGE_TIMING=…), because a recorder
   that predates the frame ends its connection on it." =LlmUsageTiming= and
-  (since H6 D3) =OverloadHold= follow that rule. =SpendSignal= is appended to
+  (since H7 D3) =OverloadHold= follow that rule. =SpendSignal= is appended to
   the same union and should follow it too: only a recorder that declared it
   reads spend signals is sent one.
 

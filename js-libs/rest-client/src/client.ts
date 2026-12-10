@@ -113,6 +113,8 @@ import type {
   ExecutorSummaryResponse,
   FleetExecutorsResponse,
   FleetServersResponse,
+  SessionSearchParams,
+  SessionSearchResponse,
   ExecutorUsageData,
   ExtensionInfo,
   ExtensionsListResponse,
@@ -283,6 +285,7 @@ import type {
   ReclaimSessionFsSnapshotsResponse,
   AnalyticsQuery,
   AnalyticsRollup,
+  PreventedHaltLeafTable,
   PlatformAnalyticsPayload,
   PromptFeedPayload,
   SessionPromptResponse,
@@ -386,21 +389,37 @@ import type {
   SessionWatchDetailFrame,
   SessionWatchHandlers,
   SessionWatchLevel,
+  SessionLifecycleCaughtUp,
+  SessionLifecycleEvent,
+  SessionLifecycleFailure,
+  SessionLifecycleHandlers,
+  SessionLifecycleResync,
+  SessionLifecycleSubscription,
   ContextBreakdown,
   ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
-import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
+import {
+  SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+  SESSION_LIFECYCLE_EVENT,
+  SESSION_LIFECYCLE_RESYNC_EVENT,
+  SESSION_WATCH_CHANGE_EVENT,
+  SESSION_WATCH_SNAPSHOT_EVENT,
+} from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import {
+  readVoiceCallVerdict,
   readVoiceRingLost,
   readVoiceRingWon,
   readVoiceRings,
   voiceRingResponseRequest,
+  type VoiceCallVerdict,
+  type VoiceCallVerdictAction,
   type VoiceRing,
   type VoiceRingRespondResult,
   type VoiceRingResponse,
   type VoiceSurface,
+  type VoiceSurfaceDeclaration,
 } from './voice-rings.js';
 import type {
   LlmTrafficAvailability,
@@ -2070,6 +2089,116 @@ export class ApiClient {
     return eventSource;
   }
 
+  /** The URL of the session lifecycle feed, resuming after `after` when given. */
+  getSessionLifecycleEventsUrl(after?: string): string {
+    const query = after === undefined ? '' : `?after=${encodeURIComponent(after)}`;
+    return this.activeTeamUrl(`${this.baseUrl}/session-lifecycle/events${query}`);
+  }
+
+  /**
+   * Follows the session lifecycle feed with the browser's EventSource
+   * (`GET /api/v1/session-lifecycle/events[?after=<cursor>]`, REST-Service/API.md
+   * § Session Lifecycle Feed), as the other streams of this client do; the
+   * session cookie authenticates it.
+   *
+   * Frames arrive typed: `lifecycle` with its cursor, `resync` (rebuild from
+   * `GET /api/v1/sessions` and keep reading) and `caught_up`. The cursor of the
+   * last frame is kept (`cursor()`).
+   *
+   * On any error the subscription closes and reports it once: the browser's
+   * own retry would resend the URL's `?after=`, which the server prefers to
+   * `Last-Event-ID`, so the caller reopens it with `after: cursor()` on its own
+   * backoff. EventSource does not expose the status of a refused connection,
+   * so one plain request to the same URL reads it (aborted once the headers
+   * arrive): 501 is `unavailable` (the server keeps no journal), another
+   * non-2xx is `refused`, and no answer is `network`. A stream that had opened
+   * and dropped is `closed`.
+   */
+  subscribeSessionLifecycle(
+    handlers: SessionLifecycleHandlers,
+    options: { after?: string } = {},
+  ): SessionLifecycleSubscription {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client with getSessionLifecycleEventsUrl() outside the browser.',
+      );
+    }
+    const url = this.getSessionLifecycleEventsUrl(options.after);
+    const eventSource = new EventSource(url, { withCredentials: true });
+    let cursor = options.after;
+    let opened = false;
+    let done = false;
+    const parse = <T>(event: MessageEvent<string>): T | null => {
+      try {
+        return JSON.parse(event.data) as T;
+      } catch (error) {
+        console.error(`Failed to parse a session lifecycle ${event.type} frame:`, error);
+        return null;
+      }
+    };
+    eventSource.onopen = () => {
+      if (done) return;
+      opened = true;
+      handlers.onOpen?.();
+    };
+    eventSource.addEventListener(SESSION_LIFECYCLE_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleEvent>(event);
+      if (!frame) return;
+      if (event.lastEventId) cursor = event.lastEventId;
+      handlers.onLifecycle(frame, event.lastEventId);
+    });
+    eventSource.addEventListener(SESSION_LIFECYCLE_RESYNC_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleResync>(event);
+      if (!frame) return;
+      cursor = frame.cursor;
+      handlers.onResync(frame);
+    });
+    eventSource.addEventListener(
+      SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+      (event: MessageEvent<string>) => {
+        if (done) return;
+        const frame = parse<SessionLifecycleCaughtUp>(event);
+        if (!frame) return;
+        cursor = frame.cursor;
+        handlers.onCaughtUp?.(frame);
+      },
+    );
+    const fail = (failure: SessionLifecycleFailure) => {
+      if (done) return;
+      done = true;
+      handlers.onError(failure);
+    };
+    eventSource.onerror = () => {
+      if (done) return;
+      const neverOpened = !opened && eventSource.readyState === EventSource.CLOSED;
+      eventSource.close();
+      if (!neverOpened) {
+        fail(opened ? { kind: 'closed' } : { kind: 'network' });
+        return;
+      }
+      // Refused before it opened: read the status the browser does not expose.
+      const abort = typeof AbortController === 'undefined' ? undefined : new AbortController();
+      this.fetchUrl(url, abort ? { signal: abort.signal } : {}).then(
+        response => {
+          abort?.abort();
+          if (response.status === 501) fail({ kind: 'unavailable', status: 501 });
+          else if (!response.ok) fail({ kind: 'refused', status: response.status });
+          else fail({ kind: 'network' });
+        },
+        () => fail({ kind: 'network' }),
+      );
+    };
+    return {
+      close: () => {
+        done = true;
+        eventSource.close();
+      },
+      cursor: () => cursor,
+    };
+  }
+
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
   async getAccountLimits(accountId: string): Promise<AccountLimits> {
     return this.request(`/account-limits/${encodeURIComponent(accountId)}`);
@@ -3452,6 +3581,36 @@ export class ApiClient {
    */
   async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
     return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
+  }
+
+  /**
+   * Lists the executors registered with this server (`GET /api/v1/executors`,
+   * the host registry's view; `crates/ah-rest-server/src/handlers/capabilities.rs`,
+   * `list_executors`). The session search box completes `host:` from their ids.
+   * A caller the server does not entitle to enumerate the fleet gets an error
+   * (403), not an empty list.
+   */
+  async listRegisteredExecutors(): Promise<FleetExecutorsResponse> {
+    return this.request('/executors');
+  }
+
+  /**
+   * Searches the sessions the server holds (`GET /api/v1/search/sessions`,
+   * `specs/Federated-Session-Search.md` §3.3 and §5; milestone FSA5). `q` is
+   * the query text as typed in the session-search language
+   * (`specs/Hub-Synced-Session-Search.md`, HSS2); the server parses it.
+   *
+   * @param params - The query and the hit limit
+   * @param signal - Aborts the request (a newer query supersedes it)
+   */
+  async searchSessions(
+    params: SessionSearchParams,
+    signal?: AbortSignal,
+  ): Promise<SessionSearchResponse> {
+    const searchParams = new URLSearchParams({ q: params.q });
+    if (params.limit !== undefined) searchParams.set('limit', String(params.limit));
+    if (params.agent) searchParams.set('agent', params.agent);
+    return this.request(`/search/sessions?${searchParams.toString()}`, signal ? { signal } : {});
   }
 
   /**
@@ -4936,10 +5095,28 @@ export class ApiClient {
   /**
    * The URL of the ring stream (`GET /api/v1/voice/rings/events`), for an
    * `EventSource`: first a `ring_started` for every ring still ringing, then
-   * every change. Read its frames with `parseVoiceRingEvent`.
+   * every change. Read its frames with `parseVoiceRingEvent`. With
+   * `surfaceId`, it names the subscribing surface, declared before with
+   * `declareVoiceSurface`, whose last-seen time the hub refreshes.
    */
-  voiceRingEventsUrl(): string {
-    return `${this.baseUrl}/voice/rings/events`;
+  voiceRingEventsUrl(surfaceId?: string): string {
+    const url = `${this.baseUrl}/voice/rings/events`;
+    return surfaceId ? `${url}?surface=${encodeURIComponent(surfaceId)}` : url;
+  }
+
+  /**
+   * Declares or corrects a surface (`PUT /api/v1/voice/surfaces/{surfaceId}`;
+   * specs/Voice-Channel.md § Surface capabilities): its label, and any of its
+   * capabilities; one left out keeps what was declared before.
+   */
+  async declareVoiceSurface(
+    surfaceId: string,
+    declaration: VoiceSurfaceDeclaration,
+  ): Promise<void> {
+    await this.request<unknown>(`/voice/surfaces/${encodeURIComponent(surfaceId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(declaration),
+    });
   }
 
   /**
@@ -4966,6 +5143,35 @@ export class ApiClient {
     await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
       method: 'POST',
     });
+  }
+
+  /**
+   * Confirms (with the verdict's text, or `text` edited) or discards verdict
+   * `n` of an answered call (`POST /api/v1/voice/calls/{callId}/verdicts/{n}`;
+   * specs/WebUI-PRD.md WCALL-AREQ5). Resolves to the verdict as the hub now
+   * keeps it; the same answer again is a no-op there. A verdict already
+   * decided the other way (`409`) or unknown (`404`) rejects.
+   */
+  async answerVoiceCallVerdict(
+    callId: string,
+    n: number,
+    action: VoiceCallVerdictAction,
+    text?: string,
+  ): Promise<VoiceCallVerdict> {
+    const body = await this.request<unknown>(
+      `/voice/calls/${encodeURIComponent(callId)}/verdicts/${n}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(text === undefined ? { action } : { action, text }),
+      },
+    );
+    const verdict = readVoiceCallVerdict(
+      typeof body === 'object' && body !== null
+        ? (body as Record<string, unknown>)['verdict']
+        : undefined,
+    );
+    if (!verdict) throw new Error('The hub answered without the verdict.');
+    return verdict;
   }
 
   /**
@@ -5138,6 +5344,19 @@ export class ApiClient {
       params.set('id', query.id);
     }
     return this.request(`/analytics?${params.toString()}`);
+  }
+
+  /**
+   * Fetches the prevented-halt leaves' names, their groups and the groups'
+   * notes, as the server generates them from the one table in code
+   * (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+   * A session's published level carries leaf keys and counts only; this table
+   * names them.
+   *
+   * Backs `GET /api/v1/analytics/prevented-halt-leaves` (Session-Analytics M7).
+   */
+  async getPreventedHaltLeaves(): Promise<PreventedHaltLeafTable> {
+    return this.request('/analytics/prevented-halt-leaves');
   }
 
   /**

@@ -53,6 +53,7 @@ fn test_feedback_contract_round_trips_all_types() {
 
     let create_variants = [
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Question,
             question: "What should the agent do next?".to_string(),
             options: None,
@@ -63,8 +64,10 @@ fn test_feedback_contract_round_trips_all_types() {
             timeout: Some("30m".to_string()),
             expires_at: Some("2026-05-14T12:30:00Z".to_string()),
             origin: None,
+            reframes: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Options,
             question: "Pick a branch".to_string(),
             options: Some(options.clone()),
@@ -75,8 +78,10 @@ fn test_feedback_contract_round_trips_all_types() {
             timeout: Some("24h".to_string()),
             expires_at: Some("2026-05-15T12:00:00Z".to_string()),
             origin: None,
+            reframes: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Confirmation,
             question: "Approve the patch?".to_string(),
             options: None,
@@ -87,8 +92,10 @@ fn test_feedback_contract_round_trips_all_types() {
             timeout: None,
             expires_at: None,
             origin: None,
+            reframes: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Information,
             question: "Build completed.".to_string(),
             options: None,
@@ -99,8 +106,10 @@ fn test_feedback_contract_round_trips_all_types() {
             timeout: None,
             expires_at: None,
             origin: None,
+            reframes: None,
         },
         CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::CustomForm,
             question: "Fill in deployment metadata.".to_string(),
             options: None,
@@ -111,6 +120,7 @@ fn test_feedback_contract_round_trips_all_types() {
             timeout: Some("PT45M".to_string()),
             expires_at: Some("2026-05-14T13:00:00Z".to_string()),
             origin: None,
+            reframes: None,
         },
     ];
 
@@ -124,6 +134,7 @@ fn test_feedback_contract_round_trips_all_types() {
     }
 
     let response = FeedbackResponse {
+        questions: None,
         id: "fb-1".to_string(),
         task_id: "task-1".to_string(),
         session_id: Some("session-1".to_string()),
@@ -151,6 +162,7 @@ fn test_feedback_contract_round_trips_all_types() {
         origin: None,
         delivery: None,
         exploration: None,
+        reframes: None,
     };
     let response_json = serde_json::to_value(&response).expect("serialize feedback response");
     assert_eq!(response_json["taskId"], "task-1");
@@ -321,6 +333,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         derived: None,
     }];
     let create = CreateFeedbackRequest {
+        questions: None,
         feedback_type: FeedbackType::Options,
         question: "Which layout, and what is wrong with it?".to_string(),
         options: Some(options.clone()),
@@ -331,6 +344,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         timeout: None,
         expires_at: None,
         origin: None,
+        reframes: None,
     };
     create.validate_contract().expect("variant comparison request is valid");
     let create_json = serde_json::to_value(&create).unwrap();
@@ -415,6 +429,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
 
     // Hop 3: the recorded feedback the agent reads.
     let recorded = FeedbackResponse {
+        questions: None,
         id: "fb-1".to_string(),
         task_id: "task-1".to_string(),
         session_id: Some("session-1".to_string()),
@@ -442,6 +457,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         origin: None,
         delivery: None,
         exploration: None,
+        reframes: None,
     };
     let recorded_round_trip: FeedbackResponse =
         serde_json::from_value(serde_json::to_value(&recorded).unwrap()).unwrap();
@@ -870,6 +886,7 @@ fn test_a_pending_request_carries_the_set_of_answers_being_explored() {
     });
 
     let request = FeedbackResponse {
+        questions: None,
         id: "fb-speculate".to_string(),
         task_id: "task-1".to_string(),
         session_id: None,
@@ -897,6 +914,7 @@ fn test_a_pending_request_carries_the_set_of_answers_being_explored() {
         origin: None,
         delivery: None,
         exploration: Some(pending.clone()),
+        reframes: None,
     };
 
     // --- The wire carries every answer and the session exploring it. -------

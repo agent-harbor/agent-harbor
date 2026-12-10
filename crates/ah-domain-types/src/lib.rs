@@ -13,6 +13,7 @@
 pub mod account_standing;
 pub mod active_proxy;
 pub mod agent;
+pub mod agent_config_names;
 pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod auto_answer_timing;
@@ -123,13 +124,13 @@ pub use session_account::{
     DISJOINT_DATA_SOURCE_POLICY_CODE, DataSourceGovernance, DecodedAccountEvent,
     DisjointDataSourcePolicy, DisjointDataSourceReason, DurableAccountEvent,
     DurableAccountEventCodec, RateLimitWaitMode, RateLimitWaitOutcome, SessionAccountAffinity,
-    SessionAccountEvent, SessionLlmPolicySummary, account_label,
+    SessionAccountEvent, SessionLlmPolicySummary, WorkspaceFacts, account_label,
 };
 pub use session_event::{
     AgentSessionReport, CostLineage, DelegationKind, LlmUsageRecord, ModalityTokenUsage,
     OrchestrationKind, OutputStats, PermissionOptionKind, PipelineSegmentStatus, PlanEntry,
-    PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
-    TokenUsage, TokenUsagePhase, TokenUsageSource,
+    PlanEntryStatus, PreventedHaltLeafCount, SessionAgentQuestionKind, SessionAgentQuestionOption,
+    SessionEvent, TokenUsage, TokenUsagePhase, TokenUsageSource,
 };
 pub use session_execution_profile::{
     ProfileChangeKind, ProfileSubject, ProfileVersionRef, SESSION_EXECUTION_PROFILE_CHANGED_EVENT,

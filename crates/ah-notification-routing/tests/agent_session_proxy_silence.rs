@@ -15,7 +15,7 @@
 //! Every test drives the **production** `ProductionProxySilenceNotifier` —
 //! the publisher the launcher hands the recorder — into a real migrated
 //! SQLite queue, and reads the result back with `read_from`, the call
-//! `ah agent monitor` makes. The properties under test are properties of that
+//! `ah agent notifications` makes. The properties under test are properties of that
 //! path: admission (a process that runs no proxy detector must not be
 //! admitting the kind), the coalescing key that makes "one incident per
 //! silent period" true, the retraction new traffic performs, and the trust
@@ -264,7 +264,7 @@ async fn test_proxy_silence_is_suppressed_during_a_rate_limit_wait_out() {
     );
 }
 
-/// HD-AREQ6 (H6 D6): an overload-resume episode that took every scheduled
+/// HD-AREQ6 (H7 D6): an overload-resume episode that took every scheduled
 /// attempt is published once, through the same production notifier the
 /// recorder holds, as one `trust: substrate` class-1
 /// `overload.resume.exhausted` line correlated by the session and the

@@ -34,6 +34,18 @@
 //!
 //! The cache is never authoritative. Losing it costs a re-check: the next run
 //! registers each session again, and the server's stored values decide.
+//!
+//! A session's entry also says why its recording is not finalized
+//! ([`Unfinalized`]; §3 "Finalize of a grown session"): the finalize of a
+//! session that only grew waits until its file is quiet, and only the state
+//! tells such a session from a first upload a killed run left unfinished.
+//! Every value is written before the step it describes (the registration's
+//! values and reason before the upload, the deferral after the last append
+//! is acknowledged), and an entry that is not finalized keeps its session in
+//! every run's scope ([`ImportState::awaits_finalize`]), so a killed run
+//! never leaves a recording that no later run finalizes. A line an older
+//! `ah` wrote carries no reason: it reads as a first upload, which the next
+//! run finalizes at once.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -103,6 +115,25 @@ impl Fingerprint {
     }
 }
 
+/// Why a recording the per-file state records as not finalized is not
+/// (`specs/Fleet-Session-Archive.md` §3, "Finalize of a grown session").
+///
+/// A [`FileState`] that is not finalized and has none is a first upload
+/// (`created`) or a re-import whose finalize is still due: the next run
+/// finalizes it whatever the file's age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub(crate) enum Unfinalized {
+    /// A registration reopened (`append`) or resumed (`unchanged`) the
+    /// recording of a session an earlier upload finalized, or whose finalize
+    /// an earlier run deferred; its frames are being uploaded.
+    Growing,
+    /// Every frame of the growth is acknowledged, up to `acknowledged_seq`;
+    /// the finalize waits until the native file has been quiet for
+    /// [`super::GROWTH_FINALIZE_QUIET_PERIOD`].
+    Deferred { acknowledged_seq: u64 },
+}
+
 /// What the server holds for one native session, as the import last saw it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileState {
@@ -114,6 +145,9 @@ pub(crate) struct FileState {
     pub(crate) native_sha256: String,
     /// The recording was finalized after its last upload.
     pub(crate) finalized: bool,
+    /// Why it is not, when it is not ([`Unfinalized`]); `None` when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unfinalized: Option<Unfinalized>,
     /// The native file as it was when the values above were stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fingerprint: Option<Fingerprint>,
@@ -123,6 +157,27 @@ pub(crate) struct FileState {
     #[serde(default)]
     pub(crate) fingerprint_proves_unchanged: bool,
     pub(crate) updated_at: DateTime<Utc>,
+}
+
+impl FileState {
+    /// Whether an earlier upload of this session was finalized, or its
+    /// finalize deferred after a growth: a growth registered now is then a
+    /// growth of a finalized session, whose finalize may wait for the file to
+    /// be quiet. A first upload that was never finalized is not.
+    pub(crate) fn finalized_before(&self) -> bool {
+        self.finalized || self.unfinalized.is_some()
+    }
+
+    /// The server's high-water mark when every frame of a growth was
+    /// acknowledged and its finalize deferred; `None` otherwise.
+    pub(crate) fn deferred_at(&self) -> Option<u64> {
+        match self.unfinalized {
+            Some(Unfinalized::Deferred { acknowledged_seq }) if !self.finalized => {
+                Some(acknowledged_seq)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A session a run left out after converting it
@@ -325,6 +380,15 @@ impl ImportState {
     /// Whether the next run must take `key` in scope whatever its cutoff.
     pub(crate) fn needs_retry(&self, key: &StateKey) -> bool {
         self.retry.contains(key)
+    }
+
+    /// Whether the state records `key`'s recording as not finalized: an
+    /// unfinished upload or a deferred finalize. Such a session is in every
+    /// run's scope whatever its cutoff until it is finalized, since a
+    /// deferred one is finalized only after its file has been quiet for
+    /// hours, long past any cutoff.
+    pub(crate) fn awaits_finalize(&self, key: &StateKey) -> bool {
+        self.entries.get(key).is_some_and(|entry| !entry.finalized)
     }
 
     /// Record that a run excluded `key` after converting it, durably.
@@ -530,6 +594,7 @@ mod tests {
             native_len: len,
             native_sha256: "0".repeat(64),
             finalized: true,
+            unfinalized: None,
             fingerprint: Some(Fingerprint(vec![(len, 5)])),
             fingerprint_proves_unchanged: true,
             updated_at: Utc::now(),
@@ -714,6 +779,69 @@ mod tests {
         assert!(state.needs_retry(&key(1)));
         assert!(!state.needs_retry(&key(2)), "its upload was recorded");
         assert!(state.last_completed_run().is_some());
+    }
+
+    /// Fleet-Session-Archive.md §3 "Finalize of a grown session": why a
+    /// recording is not finalized survives a reload and compaction, an older
+    /// line without it reads as a first upload, and a session not finalized
+    /// awaits its finalize.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_reason_a_recording_is_not_finalized_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let deferred = FileState {
+            finalized: false,
+            unfinalized: Some(Unfinalized::Deferred {
+                acknowledged_seq: 42,
+            }),
+            ..entry(10)
+        };
+        let growing = FileState {
+            finalized: false,
+            unfinalized: Some(Unfinalized::Growing),
+            ..entry(20)
+        };
+        {
+            let mut state = ImportState::open(root.path(), "http://hub").unwrap();
+            state.put(key(1), deferred.clone()).unwrap();
+            state.put(key(2), growing.clone()).unwrap();
+            state.put(key(3), entry(30)).unwrap();
+            for round in 0..100 {
+                state.put(key(9), entry(round)).unwrap();
+            }
+            state.complete_run(Utc::now()).unwrap();
+        }
+        // A line an older `ah` wrote for a first upload a killed run left.
+        let journal = server_state_dir(root.path(), "http://hub").join(STATE_FILE);
+        let mut older = serde_json::to_value(JournalLine::Session {
+            key: key(4),
+            state: FileState {
+                finalized: false,
+                ..entry(40)
+            },
+        })
+        .unwrap();
+        older["state"].as_object_mut().unwrap().remove("unfinalized");
+        let mut file = OpenOptions::new().append(true).open(&journal).unwrap();
+        writeln!(file, "{older}").unwrap();
+        drop(file);
+
+        let state = ImportState::read_only(root.path(), "http://hub").unwrap();
+        assert_eq!(state.get(&key(1)), Some(&deferred));
+        assert_eq!(state.get(&key(1)).unwrap().deferred_at(), Some(42));
+        assert!(state.get(&key(1)).unwrap().finalized_before());
+        assert_eq!(state.get(&key(2)), Some(&growing));
+        assert_eq!(state.get(&key(2)).unwrap().deferred_at(), None);
+        assert!(state.get(&key(2)).unwrap().finalized_before());
+        let first_upload = state.get(&key(4)).unwrap();
+        assert_eq!(first_upload.unfinalized, None);
+        assert!(!first_upload.finalized_before());
+        for (n, awaits) in [(1, true), (2, true), (3, false), (4, true), (5, false)] {
+            assert_eq!(state.awaits_finalize(&key(n)), awaits, "key {n}");
+        }
+        // A finalized entry serializes as before, without the field.
+        let line = serde_json::to_string(&entry(1)).unwrap();
+        assert!(!line.contains("unfinalized"), "{line}");
     }
 
     #[test]

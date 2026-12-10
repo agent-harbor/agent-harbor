@@ -15,7 +15,7 @@
 
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 
 import type { CallMedia, CallMediaMicrophone } from '~/lib/voice/calls/media';
 import type { AnsweredCall } from '~/lib/voice/calls/rings';
@@ -31,8 +31,13 @@ function fakeMedia() {
   const media: CallMedia = {
     microphone,
     framesSent: () => 0,
-    mute: () => setMicrophone('muted'),
-    unmute: () => setMicrophone('live'),
+    // As media.ts does: muting changes only a live microphone, unmuting only a muted one.
+    mute: () => {
+      if (microphone() === 'live') setMicrophone('muted');
+    },
+    unmute: () => {
+      if (microphone() === 'muted') setMicrophone('live');
+    },
     close,
   };
   return {
@@ -92,5 +97,18 @@ describe('ActiveCall', { timeout: 20_000 }, () => {
     media.fail();
     await waitFor(() => expect(call.log).toContain('hangup call-7'));
     await waitFor(() => expect(screen.getByTestId('call-ended')).toBeTruthy());
+  });
+
+  it("the collapsed bar's microphone button mutes and unmutes the media (WCALL-AREQ4)", () => {
+    const { media } = mount();
+    media.setMicrophone('live');
+    fireEvent.click(screen.getByTestId('call-collapse'));
+    const toggle = screen.getByTestId('call-bar-mute');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(toggle);
+    expect(media.media.microphone()).toBe('muted');
+    expect(screen.getByTestId('call-bar-mute').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByTestId('call-bar-mute'));
+    expect(media.media.microphone()).toBe('live');
   });
 });

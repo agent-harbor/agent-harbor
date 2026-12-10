@@ -112,6 +112,9 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
 /// back by the dispatch of a session placed on an organization's executor,
 /// signed for the session's organization: SELECT and INSERT only, no
+/// sequence. The Manager sessions' installers (FM23 step 5) are recorded once
+/// when a Manager session is launched and read back whenever its credential
+/// is minted, signed for its organization: SELECT and INSERT only, no
 /// sequence. The session index's entries are the tenant's rows of
 /// `conversations` (below; Fleet-Session-Archive.md §4). The chat-platform
 /// installs are created by the install callbacks, read by the install routes
@@ -133,7 +136,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 34] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -170,10 +173,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
         "",
     ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
+    ("manager_session_installers", "INSERT,SELECT", ""),
     ("org_executor_policies", "SELECT", ""),
     ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
+    ("voice_call_records", "INSERT,SELECT,UPDATE", ""),
 ];
 
 /// Connections of the real-hosted badge service pool
@@ -197,8 +202,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// sequence privilege, neither worker principal holds any, and maintenance
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
-/// tokens, device revocations, registrations and usage bindings
-/// (`20261118000100_llm_proxy_usage_bindings`): their routes are mounted on
+/// tokens, device revocations, registrations, usage bindings
+/// (`20261118000100_llm_proxy_usage_bindings`) and stored usage records
+/// (`20261204001000_llm_proxy_usage_records`): their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the claim authority's
 /// claims of credential pool members
 /// (`20261119000300_credential_pool_claims`), which only the claim owner, a
@@ -246,12 +252,13 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261126001300_vcs_activity_metrics`), author registry
 /// (`20261127000100_vcs_activity_authors`) and forge import lookups
 /// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
-/// or server keeps (a multi-tenant server refuses to run the consumer). The
-/// feed log itself has hosted
+/// or server keeps (a multi-tenant server refuses to run the consumer), and
+/// the inbox cursors (`20261202000200_inbox_cursors`), whose routes answer 404
+/// on a multi-tenant server. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "agents",
     "runtimes",
     "operations",
@@ -264,6 +271,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "llm_proxy_usage_records",
     "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",
@@ -299,6 +307,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "session_deletions",
     "workspace_breaker_states",
     "vcs_activity_commits",
     "vcs_activity_reports",
@@ -306,7 +315,17 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 54] = [
     "vcs_author_features",
     "vcs_forge_lookups",
     "extension_owner_grants",
+    "inbox_cursors",
+    "chat_project_bindings",
 ];
+
+/// Product relations with no tenant column that no hosted serving path reads
+/// or writes (`UNSERVED_TENANTLESS_TABLES` in `crates/ah-migrate/src/lib.rs`):
+/// no role but the owner may hold any table or column privilege on them
+/// ([`validate_real_hosted_unserved_tenantless_relation`]). The GitHub-Channel
+/// webhook delivery claims (FHA-M4) are claimed before any organization is
+/// known, so they have no tenant column to floor.
+const REAL_HOSTED_UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
 
 /// Exact effective request privileges on `share_grants`, sorted and
 /// comma-separated. The owner's mint/list/revoke run in the signed tenant
@@ -421,6 +440,11 @@ async fn open_notification_routing_store(
     hub_database_url: &str,
 ) -> Result<Result<ah_notification_routing::NotificationStore, ah_notification_routing::StoreError>>
 {
+    // Its pools' page-cache readings, as the hub's own pools'
+    // (`ah_local_db::db_status`); installed once, before its pools open.
+    ah_notification_routing::store::install_sqlite_pool_observer(
+        ah_local_db::db_status::observe_named_sqlite_pool,
+    );
     let opened = ah_notification_routing::NotificationStore::open_at_url(url).await;
     if !single_owner_postgres {
         return Ok(opened);
@@ -577,6 +601,22 @@ pub enum AgentProcessOwnership {
     External,
 }
 
+/// A runner a restarted daemon adopted (Agent Session Supervision §4 step 3:
+/// the recording aggregator validated it against the obligation and its
+/// manifest, `RecordingAggregator::admit_runner`), handed to the controller
+/// so that it owns the execution again ([`TaskController::adopt_runner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedRunner {
+    /// The runner's PID, the obligation's published `process_id`.
+    pub pid: u32,
+    /// The runner's start time, its published birth identity.
+    pub start_ticks: u64,
+    /// The execution epoch the runner was launched under and adopted in.
+    pub execution_epoch: u64,
+    /// The runner's manifest, at the path the obligation records.
+    pub manifest_path: PathBuf,
+}
+
 /// A workspace hand-over ([`TaskController::transfer_workspace`]) the
 /// controller refused because it would put two sessions in one workspace or
 /// leak one: the predecessor already handed its workspace to another
@@ -585,6 +625,21 @@ pub enum AgentProcessOwnership {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct WorkspaceTransferRefused(pub String);
+
+/// What became of a request to interrupt a session's current turn
+/// ([`TaskController::interrupt_turn`]; `specs/REST-Service/API.md`
+/// § Interrupt the Current Turn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnInterrupt {
+    /// The interrupt reached the session: its ACP client (which sends the
+    /// agent `session/cancel`) or its recorder (which types the agent's
+    /// interrupt keys). Not a promise that the agent stopped.
+    Taken,
+    /// No recorder or ACP client of the session is connected.
+    NoRecorder,
+    /// The session's agent has no known way to be interrupted.
+    NotInterruptible,
+}
 
 /// Task control surface that can be injected into handlers
 #[async_trait]
@@ -646,6 +701,20 @@ pub trait TaskController: Send + Sync {
     /// shutdown_). Controllers that own no processes run none.
     async fn running_session_count(&self) -> usize {
         0
+    }
+
+    /// Own `runner`, the surviving runner of `session_id` that this daemon
+    /// adopted after a restart, as the controller owns a runner it launched:
+    /// stop and cancel retire it and join its retirement, pause and resume
+    /// require its control link, and its end settles the session (Agent
+    /// Session Supervision M4, rehydration). Returns whether the controller
+    /// took ownership; controllers that own no processes take none.
+    async fn adopt_runner(
+        &self,
+        _session_id: &str,
+        _runner: AdoptedRunner,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     /// Reserve the complete dormant-resume recipe before it can allocate a
@@ -749,6 +818,33 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no recorder is available to take an answer for session {session_id}")
     }
 
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// (a sudo or egress gate) to the session's recorder, which passes it to
+    /// the launcher's broker (`specs/Sandboxing/Sudo-Broker.md` § Approval
+    /// transport). Only over the recorder's attested control link. A
+    /// successful return means the recorder was handed it, not that the
+    /// broker resolved the request.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        _decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
+    /// Interrupt `session_id`'s current turn and keep the session, as "Esc to
+    /// interrupt" in the agent's own terminal does
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    ///
+    /// The default reaches nothing: a controller with no recorder must not
+    /// report an interrupt it did not deliver.
+    async fn interrupt_turn(&self, _session_id: &str) -> TurnInterrupt {
+        TurnInterrupt::NoRecorder
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -808,6 +904,45 @@ pub trait TaskController: Send + Sync {
     /// no terminal must not report keystrokes it dropped as written.
     async fn inject_bytes(&self, session_id: &str, _bytes: &[u8]) -> anyhow::Result<()> {
         anyhow::bail!("no terminal transport is available for session {session_id}")
+    }
+
+    /// Hand a delivered message to the session's recorder to type at the
+    /// agent's prompt boundary, and wait for its answer
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery). The default has no
+    /// such recorder: the caller falls back to the raw terminal write.
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        _org_id: &str,
+        _operation_id: &str,
+        _message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        Err(crate::boundary_prompts::BoundaryUnavailable::NoRecorder(
+            session_id.to_string(),
+        ))
+    }
+
+    /// The recorder adopted through the daemon's aggregator, writing to it on
+    /// `sender`, offered to type delivered prompts at the agent's boundary
+    /// (`SessionEventSeqPayload::boundary_prompts_offer`). The default
+    /// delivers no prompts, so it ignores the offer.
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        _session_id: &str,
+        _sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+    }
+
+    /// That recorder answered for a prompt it was handed
+    /// (`TaskManagerMessage::PromptDeliveryAck`).
+    async fn recorder_prompt_answer(
+        &self,
+        _session_id: &str,
+        _ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
     }
 
     /// Ask the runner of `session_id` to prepare an agent upgrade
@@ -990,6 +1125,10 @@ impl TaskController for TaskExecutor {
         self.running_session_count().await
     }
 
+    async fn adopt_runner(&self, session_id: &str, runner: AdoptedRunner) -> anyhow::Result<bool> {
+        TaskExecutor::adopt_runner(self, session_id, runner).await
+    }
+
     async fn reserve_resumed_task(
         &self,
         session_id: &str,
@@ -1036,6 +1175,18 @@ impl TaskController for TaskExecutor {
         TaskExecutor::deliver_question_answer(self, session_id, answer).await
     }
 
+    async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_gate_decision(self, session_id, decision).await
+    }
+
+    async fn interrupt_turn(&self, session_id: &str) -> TurnInterrupt {
+        TaskExecutor::interrupt_turn(self, session_id).await
+    }
+
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
         self.structured_prompt_ready(session_id).await
     }
@@ -1071,6 +1222,36 @@ impl TaskController for TaskExecutor {
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.inject_bytes(session_id, bytes).await
+    }
+
+    async fn deliver_prompt_at_boundary(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        operation_id: &str,
+        message: &str,
+    ) -> Result<
+        crate::boundary_prompts::BoundaryOutcome,
+        crate::boundary_prompts::BoundaryUnavailable,
+    > {
+        TaskExecutor::deliver_prompt_at_boundary(self, session_id, org_id, operation_id, message)
+            .await
+    }
+
+    async fn recorder_offers_boundary_prompts(
+        &self,
+        session_id: &str,
+        sender: &tokio::sync::mpsc::UnboundedSender<TaskManagerMessage>,
+    ) {
+        TaskExecutor::recorder_offers_boundary_prompts(self, session_id, sender);
+    }
+
+    async fn recorder_prompt_answer(
+        &self,
+        session_id: &str,
+        ack: &ah_core::task_manager_wire::PromptDeliveryAckPayload,
+    ) {
+        TaskExecutor::recorder_prompt_answer(self, session_id, ack);
     }
 
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -2447,6 +2628,12 @@ async fn validate_real_hosted_session_delivery_posture(
             RelationAccess::default(),
         )
         .await?;
+    }
+
+    // Tenant-less relations no hosted path reads or writes: any grant back to
+    // a serving role (or PUBLIC) would expose every organization's rows.
+    for unserved_table in REAL_HOSTED_UNSERVED_TENANTLESS_TABLES {
+        validate_real_hosted_unserved_tenantless_relation(pool, unserved_table).await?;
     }
 
     // `share_grants` holds live permalink capability tokens. The same forced
@@ -3862,6 +4049,55 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// column ACL is precisely those entries, each held directly and without
 /// grant option by the request role, and no other role holds any column
 /// privilege.
+/// Assert that no role but `table`'s owner holds any table or column
+/// privilege on it: the posture `ah-migrate` converges for the
+/// [`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`]. A relation without a tenant
+/// column has no row floor, so any grant would expose every organization's
+/// rows; a missing relation is refused too, since the migrations create it.
+async fn validate_real_hosted_unserved_tenantless_relation(
+    pool: &sqlx::AnyPool,
+    table: &str,
+) -> Result<()> {
+    let refuse = |detail: String| -> anyhow::Error {
+        anyhow::anyhow!(
+            "real-hosted `{table}` posture is unsafe ({detail}); refusing production startup"
+        )
+    };
+    let grantees: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(DISTINCT grantee.name, ',' ORDER BY grantee.name), '') \
+         FROM pg_catalog.pg_class relation \
+         LEFT JOIN LATERAL ( \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END AS name \
+           FROM aclexplode(COALESCE(relation.relacl, \
+                                    acldefault('r', relation.relowner))) privilege \
+           WHERE privilege.grantee <> relation.relowner \
+           UNION \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END \
+           FROM pg_catalog.pg_attribute attribute \
+           CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+           WHERE attribute.attrelid = relation.oid \
+             AND privilege.grantee <> relation.relowner \
+         ) grantee ON true \
+         WHERE relation.oid = to_regclass('public.' || quote_ident($1)) \
+         GROUP BY relation.oid",
+    )
+    .bind(table)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("inspect the grants on {table}"))?;
+    let Some(grantees) = grantees else {
+        return Err(refuse("the relation does not exist".to_string()));
+    };
+    if !grantees.is_empty() {
+        return Err(refuse(format!(
+            "[{grantees}] hold privileges on it, expected none but the owner"
+        )));
+    }
+    Ok(())
+}
+
 async fn validate_real_hosted_signed_request_tenant_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
@@ -4419,7 +4655,7 @@ async fn validate_real_hosted_badge_relation(
 /// privileges would reach the badge relations from every request statement,
 /// which is exactly what the class forbids.
 ///
-/// The role must also hold nothing outside the five badge relations
+/// The role must also hold nothing outside the badge relations
 /// ([`ah_local_db::HOSTED_BADGE_RELATIONS`]): no table, view, sequence or
 /// column privilege on any other relation, in any schema, and no default
 /// privilege that would grant it one on a relation created later. Every
@@ -4769,6 +5005,14 @@ struct BuildOptions {
     /// host's own layers. A build option, not a [`ServerConfig`] field, for
     /// the stack-size reason given on `per_host_database_path`.
     runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+    /// Whether the task executor starts its runners as transient systemd user
+    /// services of their own where a user manager answers
+    /// (`TaskExecutor::with_runner_units`): the per-user daemon's server only.
+    runner_units: bool,
+    /// The per-user daemon's stable task-manager socket, handed to the
+    /// supervised runners its executor launches
+    /// (`TaskExecutor::with_daemon_task_manager_socket`).
+    daemon_task_manager_socket: Option<std::path::PathBuf>,
 }
 
 impl BuildOptions {
@@ -4782,6 +5026,8 @@ impl BuildOptions {
             cloud_vm_image_backend: Default::default(),
             per_host_database_path: None,
             runner_supervision: Default::default(),
+            runner_units: false,
+            daemon_task_manager_socket: None,
         }
     }
 
@@ -4842,17 +5088,24 @@ impl DefaultServerDependencies {
     /// or [`Self::new_single_owner_postgres`] when `per_host_database_path`
     /// is given, whose task executor starts its runners with the
     /// `[supervision]` settings `runner_supervision` (Agent Session
-    /// Supervision §3.3; the daemon reads them from the host's own layers).
+    /// Supervision §3.3; the daemon reads them from the host's own layers),
+    /// each as a transient systemd user service of its own where a user
+    /// manager answers (`specs/Live-Upgrades.md` § Who starts the runner).
     pub fn new_daemon(
         config: ServerConfig,
         backend: crate::cloud_vm_image_launcher::CloudVmImageBackendSlot,
         per_host_database_path: Option<String>,
         runner_supervision: ah_session_supervision::runner_settings::RunnerSupervisionSettings,
+        daemon_task_manager_socket: Option<std::path::PathBuf>,
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
+        options.daemon_task_manager_socket = daemon_task_manager_socket;
         options.cloud_vm_image_backend = backend;
         options.per_host_database_path = per_host_database_path;
         options.runner_supervision = runner_supervision;
+        // The daemon's runners are units of their own, which outlive it
+        // (`specs/Live-Upgrades.md` § Who starts the runner).
+        options.runner_units = true;
         Self::build_boxed(config, options)
     }
 
@@ -4884,6 +5137,23 @@ impl DefaultServerDependencies {
         Self::build_boxed(config, options)
     }
 
+    /// [`Self::new_read_only`] in the single-owner PostgreSQL mode
+    /// ([`ServerConfig::single_owner_postgres`]), with `per_host_database_path`
+    /// as the machine's per-host SQLite file (see
+    /// [`Self::new_single_owner_postgres`]). For tests that run several servers
+    /// over one PostgreSQL database and drive their sessions themselves, so no
+    /// task executor may pick the sessions up.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_read_only_single_owner_postgres(
+        config: ServerConfig,
+        per_host_database_path: String,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::read_only();
+        options.per_host_database_path = Some(per_host_database_path);
+        Self::build_boxed(config, options)
+    }
+
     /// Build dependencies for read-only replay/inspection.
     ///
     /// This wires the same database and session-store stack as `new()`, but does
@@ -4903,6 +5173,18 @@ impl DefaultServerDependencies {
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
         let start_executor = options.start_executor;
+        // SDS5: the session listener this server's sessions are told. An
+        // embedder that serves one itself names it in the configuration
+        // (`ah daemon`, `ah acp`); any other server whose executor launches
+        // sessions binds its own here, before the executor starts (it may
+        // relaunch a persisted session at once), so every session it launches
+        // is told the address `Server::bind` then serves. A server that
+        // launches none binds none.
+        let session_listener = match config.session_listener_addr {
+            None if start_executor => crate::data_auth::SessionListenerSlot::bind_own()
+                .context("binding the server's session listener")?,
+            named => crate::data_auth::SessionListenerSlot::named(named),
+        };
         // The capability registry: the step capabilities and the connector
         // capabilities, with the tiers the served connectors give them
         // (Department-SaaS-Connectors.md § "The connector entries of the
@@ -5060,6 +5342,34 @@ impl DefaultServerDependencies {
         // X3); `wal_autocheckpoint` only bounds it should this fall behind.
         // Nothing on PostgreSQL or in-memory SQLite.
         let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
+        // The one-time fill of the capability policies' `admitted` lists
+        // (Department-SaaS-Connectors.md § "Capability sets", "Entries
+        // written before `admitted` existed"), before any write is served.
+        // A failure does not stop the server: an entry left unfilled only
+        // makes its members stricter, and the next start tries again.
+        match crate::handlers::capability_policy::upgrade_admitted_at_start(
+            db.as_ref(),
+            &capability_registry.current(),
+        )
+        .await
+        {
+            Ok(report) if report.failed > 0 => tracing::warn!(
+                filled = report.filled,
+                failed = report.failed,
+                "some capability policies written before `admitted` existed could not be \
+                 filled; a later start tries them again"
+            ),
+            Ok(report) if report.filled > 0 => tracing::info!(
+                policies = report.filled,
+                "capability policies written before `admitted` existed were filled"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "the capability policies written before `admitted` existed could not be filled; \
+                 their set entries only tighten until a later start fills them"
+            ),
+        }
         // HHP-M5: the appends' group commits, totals since start, read at
         // each scrape: how many appends a commit carries, and where its time
         // goes (the write lock against the fsync). Weak: the collector never
@@ -5187,7 +5497,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -5346,20 +5660,9 @@ impl DefaultServerDependencies {
         // store is `None`.
         let notification_awaiters = Arc::new(ah_notification_routing::PendingAwaitRegistry::new());
 
-        // Notification-Routing A.6: spawn the TTL reaper when the store
-        // is wired.  The reaper sweeps notifications past `expires_at`
-        // on a 30-second cadence, transitioning them to Expired and
-        // cancelling any in-flight `publish_and_await` futures.  The
-        // JoinHandle is intentionally dropped — the reaper runs for
-        // the lifetime of the process.  Tests that need deterministic
-        // expiry call `TtlReaper::run_once` directly via the typed
-        // API.
+        // The TTL reaper is spawned once the state exists (below): it tells
+        // the responsibility feed of each digest it expires.
         if let Some(store) = notification_routes.as_ref() {
-            let reaper = ah_notification_routing::TtlReaper::new(
-                store.clone(),
-                notification_awaiters.clone(),
-            );
-            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
             // RA-M7a: queue writes the daemon did not make wake their
             // sessions' waiting monitors. Runs for the process's lifetime.
             let _watch =
@@ -5400,6 +5703,17 @@ impl DefaultServerDependencies {
         // (`REAL_HOSTED_UNSERVED_TENANT_TABLES`). The background store below
         // shares this setting.
         let session_store = session_store.with_wait_state(crate::wait_state::kept_on(&config));
+        // So is the durable record of deleted sessions (`session_deletions`,
+        // also an unserved tenant table): read back here, so a session this
+        // server deleted stays deleted across restarts.
+        let session_store = if crate::wait_state::kept_on(&config) {
+            let recorded = ah_local_db::recorded_session_deletions(db.pool())
+                .await
+                .context("reading the record of deleted sessions")?;
+            session_store.with_recorded_deletions(recorded)
+        } else {
+            session_store
+        };
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {
@@ -5418,7 +5732,7 @@ impl DefaultServerDependencies {
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's
-        // database — the one the recipient's `ah agent monitor` reads — so the
+        // database — the one the recipient's `ah agent notifications` reads — so the
         // publisher is built over that store, and only when there is one.
         let session_store = Arc::new(match notification_routes.as_ref() {
             Some(store) => session_store.with_inbound_message_publisher(
@@ -5621,6 +5935,8 @@ impl DefaultServerDependencies {
                 options.cloud_vm_image_backend.clone(),
             )
             .with_runner_supervision(options.runner_supervision.clone())
+            .with_runner_units(options.runner_units)
+            .with_daemon_task_manager_socket(options.daemon_task_manager_socket.clone())
             // Admission reads (the session's contract, and the grants it is
             // re-authorized against at dispatch) run in the session's org's
             // signed REQUEST transaction: on a real hosted cell
@@ -5631,16 +5947,18 @@ impl DefaultServerDependencies {
             // SDS7: its token lists the contract's `data-sources` grant, limited
             // to the sources the configuration offers to agents.
             .with_session_capabilities(
-                crate::data_auth::SessionCapabilities::new(
+                crate::data_auth::SessionCapabilities::for_listener(
                     Arc::clone(&sdk_tokens),
-                    config.session_listener_addr,
+                    session_listener.clone(),
                 )
                 .with_data_access_policy(config.data_access_policy.clone())
                 .with_endpoint_brokers(Arc::clone(&endpoint_brokers))
                 // FM23 (B38): a Manager session also gets a Bearer JWT of its
                 // installer and the server's URL, minted here (the executor
                 // holds no `jwt_secret`), living as long as the session's
-                // capability token.
+                // capability token (FM23 step 5, Q4: a local launch keeps the
+                // session token's lifetime; a placed session's credential
+                // expires at its placement deadline).
                 .with_manager_credentials(
                     crate::manager_consent::ManagerCredentials::for_session_tokens(
                         &config,
@@ -5650,6 +5968,14 @@ impl DefaultServerDependencies {
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
+            // Task completion criteria (TCC-AREQ7): a verdict of not met
+            // reaches the agent on its own notification queue, which lives in
+            // the notification store's database, the one its `ah agent
+            // monitor` reads.
+            let task_executor = match notification_routes.as_ref() {
+                Some(store) => task_executor.with_notification_store(store.as_ref().clone()),
+                None => task_executor,
+            };
             // WA3: sessions whose contract pins a dependency closure are
             // prepared through the confined project-materializer preparer.
             let task_executor =
@@ -6011,7 +6337,12 @@ impl DefaultServerDependencies {
                             &db,
                         ))),
                         Some(Arc::clone(db.account_limit_changes())),
-                    );
+                    )
+                    // An open session idle for longer than an hour is
+                    // installed cold, no history read (HF-cold-open).
+                    .session_activity(Arc::new(crate::cache_warmth::DatabaseSessionActivity::new(
+                        Arc::clone(&db),
+                    )));
             }
             // An account's auth mode: this server's own credential registry
             // first, then the limit provider its account limits name, which
@@ -6090,6 +6421,17 @@ impl DefaultServerDependencies {
                 )
             });
         }
+        // The history vault the chat-history import opens bundles with (HSS6,
+        // HSS-AREQ10): the vault of the daemon's credential registry, unless
+        // the configuration names one.
+        if config.chat_history_vault.is_none() {
+            config.chat_history_vault = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(Arc::new(
+                    crate::handlers::chat_history_import::ChatHistoryVault::from_environment(dir),
+                ))
+            });
+        }
         // The facts the credential status reads (operator decision R): the
         // same vault, read through a cache, unless the configuration names a
         // reader.
@@ -6103,6 +6445,9 @@ impl DefaultServerDependencies {
                         as crate::service_credential_status::SharedServiceCredentialFacts)
                 });
         }
+        let context_asks = Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+            config.context_poller_fresh,
+        ));
         let state = AppState {
             db,
             background_db,
@@ -6151,9 +6496,12 @@ impl DefaultServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
+            session_listener,
+            session_exporters: Arc::default(),
             ui_auth,
             data_access,
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
@@ -6162,7 +6510,7 @@ impl DefaultServerDependencies {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks,
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
@@ -6442,6 +6790,26 @@ impl DefaultServerDependencies {
             grantee_resolver,
             capability_registry: std::sync::Arc::new(capability_registry),
         };
+
+        // Notification-Routing A.6: spawn the TTL reaper when the store
+        // is wired.  The reaper sweeps notifications past `expires_at`
+        // on a 30-second cadence, transitioning them to Expired and
+        // cancelling any in-flight `publish_and_await` futures; an expired
+        // digest's responsibility is restated to its holder
+        // (Agent-Notification-Channel.md ANC-AREQ3).  The JoinHandle is
+        // intentionally dropped — the reaper runs for the lifetime of the
+        // process.  Tests that need deterministic expiry call
+        // `TtlReaper::run_once` directly via the typed API.
+        if let Some(store) = state.notification_routes.as_ref() {
+            let reaper = ah_notification_routing::TtlReaper::new(
+                store.clone(),
+                state.notification_awaiters.clone(),
+            )
+            .with_holder_feed(Arc::new(crate::responsibility_feed::DaemonHolderFeed {
+                state: state.clone(),
+            }));
+            let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+        }
 
         // Best-effort: pick up adapter manifests from
         // $AH_AMPA_MANIFEST_DIR when set so operators can drop
@@ -6916,15 +7284,20 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    })
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

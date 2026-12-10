@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-09
-  :observed_in: agent-harbor =overload-resume=, Halt-Discovery H6 D6 (review)
+  :observed_in: agent-harbor =overload-resume=, Halt-Discovery H7 D6 (review)
   :area: =crates/ah-tui/src/record/overload_resume_notices.rs=, =crates/ah-recorder/src/overload_resume.rs= (exhaustion report), =crates/ah-notification-routing/src/agent_session_overload_resume.rs=
   :END:
 

@@ -9,7 +9,7 @@
 //! Active Proxy's `proxy-inject` reader when the transparent-capture proxy
 //! runs in the sandbox with the agent (milestone M5), TUI injection's `tui-inject`
 //! reader when the recorder that hosts it runs in a sandbox (milestone M6), and
-//! the session's own `ah agent monitor`, which records its presence and
+//! the session's own `ah agent notifications`, which records its presence and
 //! deliveries — cannot
 //! write its rows, because the sandbox denies it the daemon database write.
 //! So the launcher that builds the sandbox binds a Unix socket **outside** it,
@@ -46,7 +46,7 @@
 //!
 //! ## The monitor's presence
 //!
-//! The Active Proxy note and the session's own `ah agent monitor` deliver
+//! The Active Proxy note and the session's own `ah agent notifications` deliver
 //! into the same agent, and they keep each other from delivering one event
 //! twice through rows the monitor writes (`MonitorPresence`): a heartbeat, and
 //! before every write the furthest event it is about to write out, recorded

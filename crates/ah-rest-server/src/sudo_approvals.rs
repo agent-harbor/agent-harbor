@@ -43,6 +43,10 @@ use ah_sudo_broker::{
 #[derive(Clone, Default)]
 pub struct SudoApprovalBridge {
     inner: Arc<RwLock<HashMap<String, PendingRegistry>>>,
+    /// Woken when a registered session's pending requests change, so the
+    /// inbox's readers refresh (`specs/Inbox-Prioritization.md` § Inbox Items,
+    /// `security_approval`). Unset until the server connects it.
+    wake: Arc<RwLock<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl SudoApprovalBridge {
@@ -56,6 +60,13 @@ impl SudoApprovalBridge {
     /// The launch path calls this when it arms a per-session broker so the REST
     /// endpoints can reach the same pending queue.
     pub fn register(&self, session_id: impl Into<String>, registry: PendingRegistry) {
+        let wake = Arc::clone(&self.wake);
+        registry.on_change(Arc::new(move || {
+            let signal = wake.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(signal) = signal {
+                signal.notify_waiters();
+            }
+        }));
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(session_id.into(), registry);
     }
@@ -64,6 +75,28 @@ impl SudoApprovalBridge {
     pub fn unregister(&self, session_id: &str) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.remove(session_id);
+    }
+
+    /// Wakes `signal` whenever a registered session's pending requests
+    /// change: the inbox tracker's change signal, which the inbox's stream
+    /// waits on.
+    pub fn wake_on_change(&self, signal: Arc<tokio::sync::Notify>) {
+        *self.wake.write().unwrap_or_else(|e| e.into_inner()) = Some(signal);
+    }
+
+    /// Every registered session's pending requests, with when each was
+    /// parked: the inbox's `security_approval` items.
+    pub fn pending_gates(&self) -> Vec<(String, SudoApprovalRequest, std::time::SystemTime)> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .flat_map(|(session_id, registry)| {
+                registry
+                    .list_pending_since()
+                    .into_iter()
+                    .map(move |(request, parked_at)| (session_id.clone(), request, parked_at))
+            })
+            .collect()
     }
 
     /// Whether a broker is armed (registered) for `session_id`.

@@ -65,7 +65,7 @@ export const SaveStatus = (props: SaveStatusProps) => {
       <Show when={currentStatus() === 'error' && props.onRetry}>
         <button
           type="button"
-          class="ml-1 rounded px-0.5 font-semibold text-brand-primary underline underline-offset-2 hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+          class="ml-1 rounded px-0.5 font-semibold text-brand-primary underline underline-offset-2 hover:text-heading focus-ring"
           onClick={() => props.onRetry?.()}
           data-testid="save-status-retry"
         >

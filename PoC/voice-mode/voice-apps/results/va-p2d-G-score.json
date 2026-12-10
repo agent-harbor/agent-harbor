@@ -1,0 +1,91 @@
+{
+ "schema": "voice-apps.va-p2d.score.v1",
+ "g_sha256": "18f51db75b114c6bd1fa577e48fc936ff27c866400ffb7ec81baf6b918807b07",
+ "cells": {
+  "rules, text as written": {
+   "start_accepted": 22,
+   "start_n": 30,
+   "start_ci": [
+    0.556,
+    0.858
+   ],
+   "other_accepted": 1,
+   "other_n": 30,
+   "other_ci": [
+    0.006,
+    0.167
+   ],
+   "gated": false
+  },
+  "rules, large-v3": {
+   "start_accepted": 22,
+   "start_n": 30,
+   "start_ci": [
+    0.556,
+    0.858
+   ],
+   "other_accepted": 3,
+   "other_n": 30,
+   "other_ci": [
+    0.035,
+    0.256
+   ],
+   "gated": true,
+   "viable": false
+  },
+  "agent C, large-v3": {
+   "start_accepted": 27,
+   "start_n": 30,
+   "start_ci": [
+    0.744,
+    0.965
+   ],
+   "other_accepted": 1,
+   "other_n": 30,
+   "other_ci": [
+    0.006,
+    0.167
+   ],
+   "gated": true,
+   "latency_s": {
+    "n": 60,
+    "p10": 0.631,
+    "median": 0.708,
+    "p90": 0.849
+   },
+   "errors": 0,
+   "tokens_mean": 31.9,
+   "viable": true
+  },
+  "rules-then-C, both accept": {
+   "start_accepted": 20,
+   "start_n": 30,
+   "start_ci": [
+    0.488,
+    0.808
+   ],
+   "other_accepted": 1,
+   "other_n": 30,
+   "other_ci": [
+    0.006,
+    0.167
+   ],
+   "gated": false
+  },
+  "rules-then-C, either accepts": {
+   "start_accepted": 29,
+   "start_n": 30,
+   "start_ci": [
+    0.833,
+    0.994
+   ],
+   "other_accepted": 3,
+   "other_n": 30,
+   "other_ci": [
+    0.035,
+    0.256
+   ],
+   "gated": false
+  }
+ }
+}

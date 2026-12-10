@@ -60,6 +60,7 @@ fn create_completed_task_with_indicators(delivery_indicators: &str) -> TaskExecu
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {

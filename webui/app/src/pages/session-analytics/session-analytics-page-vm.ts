@@ -60,9 +60,13 @@ export function createSessionAnalyticsPageVM(
     return api.getAnalytics(q);
   });
 
+  // The prevented-halt leaf names the halts tile labels its rows with; while
+  // they are not in, or when they cannot be read, the rows show leaf keys.
+  const [leafTable] = createResource(() => api.getPreventedHaltLeaves().catch(() => undefined));
+
   const view = createMemo<AnalyticsView | undefined>(() => {
     const r = rollup();
-    return r ? buildAnalyticsView(r) : undefined;
+    return r ? buildAnalyticsView(r, undefined, leafTable.latest) : undefined;
   });
 
   const scopes = (): AnalyticsScopeOption[] => {

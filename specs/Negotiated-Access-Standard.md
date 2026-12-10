@@ -359,9 +359,10 @@ it); the agent runs the stock command again.
 
 **The request carries no `mode`.** The broker sets each granted entry's mode from its
 policy: a capability whose approval is per call yields `hold` entries (the request
-makes those calls reachable, each still held), and one that is per scope yields
-`allow`. An entry covering actions of different risk tags is split per action by each
-action's default, and the approver may tighten an entry and never loosen it.
+makes those calls reachable, each still held unless the approver chooses the
+session scope, below), and one that is per scope yields `allow`. An entry covering
+actions of different risk tags is split per action by each action's default, and the
+approver may tighten an entry and never loosen it.
 
 **Who may ask, and who decides.** The decision channel is unreachable from the sandbox and
 needs a credential the session never holds. The broker verifies the **requesting
@@ -401,6 +402,19 @@ is the path for:
 - a service on Path B whose request the route map cannot reduce to a resource;
 - a service that cannot narrow a credential (the transition), where the broker holds
   every write of a stock tool and forwards it with the full credential.
+
+> **Editorial clarification of the approved decision DI9 (NS8).**
+> "Exactly once" applies to **the held request being approved**: that request runs
+> once, when the approval comes. When the approver chooses **Approve during
+> session** on a held entry, and the entry's ceiling permits it
+> ([The approver chooses the scope](Department-SaaS-Connectors.md#the-approver-chooses-the-scope)),
+> the approval also issues the per-scope grant, and **later calls on that entry
+> are covered by the grant until it expires or is cancelled, and are not held
+> again**. Where the approver chooses **Approve** (this call), or the ceiling is
+> per call, every later call on the entry is held again and resumed exactly once.
+> This restates the DI9 text; it changes no rule.
+>
+> _Approved 2026-12-03 by ZK (NAS: exactly once applies to the approved request; a session approval covers later calls)._
 
 The exchange is the `428` one of
 [Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors),

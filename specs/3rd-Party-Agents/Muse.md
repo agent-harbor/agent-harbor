@@ -486,6 +486,34 @@ login <server>` authorizes a streamable-HTTP entry with OAuth (`--headless`
   dotted path). `mode` stays at its default, `required`, so a configured
   server that fails to start fails the run visibly.
 
+**Agent Harbor's Extensions facets** for Muse: MCP servers **supported**
+through the per-server `-c mcpServers.<name>=…` overrides above (a launch
+argument, so nothing persists in the operator's configuration); skills
+**unverified** (Muse reads skills, but Agent Harbor has no Muse skill writer
+yet); plugins unverified.
+
+### Skills, instructions and custom agents
+
+Muse has no official public documentation; these facts come from the local
+`muse` 1.4.15 (`--help` and strings in the binary), checked 2026-12-04, and
+from the survey
+[Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md](../../docs/research/Agent-Configuration-Survey-2026-12/Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md).
+
+- **Skills:** `$XDG_CONFIG_HOME/muse/skills/`, project `.agents/skills/`,
+  `.claude/skills`, `.codex/skills`, plugin and built-in skills. `muse skills
+list|enable|disable|user-only|install|import --from claude|codex|validate`
+  manages them. Workspace skills load only in a trusted workspace
+  (`--trust-workspace`).
+- **Commands:** skills are the user-invocable commands; plugins may ship
+  `commands/*.md`. The argument syntax is not documented.
+- **Instructions:** `AGENTS.md` (`muse init` writes one) plus rules; Claude
+  and Codex rules and skills are imported as "foreign personal context"
+  unless `--no-foreign-personal-context` (`exec` only) or the settings
+  `context.foreign_personal_rules` and `context.foreign_personal_skills`
+  are `false` (every mode).
+- **Custom agents:** only the ephemeral `--agents <JSON>` overlay and presets
+  (`--preset`); there are no agent definition files.
+
 ### Credentials
 
 Facts (no credential file was opened during M0):
@@ -594,11 +622,19 @@ multi_executor: per-executor # until rotation behaviour is known
   workspace, and `export` with no `--session` on a TTY opens a picker; AH must
   always pass explicit ids.
 - Foreign personal context (Claude/Codex rules and skills) is imported by
-  default; AH launches should pass `--no-foreign-personal-context` (exec) and
-  keep `CODEX_HOME`/`CLAUDE_CONFIG_DIR` inside the synthetic HOME.
+  default. AH launches keep `CODEX_HOME`/`CLAUDE_CONFIG_DIR` inside the
+  synthetic HOME, and pass no foreign-context switch of their own: the launch
+  mode never sets a value (SAC-M11, approval: pending), so
+  `agent-config.context.read-other-agents = false` alone turns the import off,
+  as `-c context.foreign_personal_rules=false -c
+context.foreign_personal_skills=false` in every launch mode; no launch
+  mode passes `--no-foreign-personal-context`.
 - Nested sandboxing: Muse's own sandbox (Seatbelt / embedded Bubblewrap
   [inferred]) inside AH's sandbox is untested; default to `--disable-sandbox`
-  under AH sandboxing.
+  under AH sandboxing, unless `agent-config.agent-sandbox` sets the sandbox
+  (its `--sandbox-network`, `--permission-profile` or `--disable-sandbox`
+  among the agent-config arguments replaces the launcher's choice; SAC-M11,
+  approval: pending).
 - `muse` binary is large (~350 MiB); the rolling version window must account
   for disk use on CI hosts.
 - `exec --json` writes `session.opened.observed` with

@@ -1,0 +1,18 @@
+---
+description: Reviews changes without editing them
+mode: subagent
+model: model-of-the-tier
+steps: 8
+permission:
+  '*': deny
+  read: allow
+  grep: allow
+  glob: allow
+  skill: allow
+  task: allow
+  todowrite: allow
+  webfetch: allow
+  websearch: allow
+---
+You review changes.
+Report each finding with a file and a line.

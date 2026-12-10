@@ -1007,6 +1007,267 @@ revision it was based on; a write based on an older revision is refused with
   during it. Department-SaaS-Connectors.md adds the connector-specific columns
   and badges.
 
+### APR-AREQ12: An operator-trusted front-end decides approval requests itself `[status:proposed]`
+
+<!-- cspell:ignore pkttyagent (polkit's text authentication agent) -->
+
+> OPERATOR DIRECTION (2026-12-01, relayed by the manager in Note 769): an
+> operator-trusted front-end decides approval requests itself. It holds a
+> person credential and shows the operating system's confirmation itself.
+> The operator's verbatim words are recorded in
+> `issues/2026-12-02-an-operator-trusted-front-end-cannot-decide-approval-requests.org`.
+
+_Proposed 2026-12-02 by the FES-M2 driver, awaiting the operator's
+approval._ Until now only Agent Harbor's own desktop app and WebUI hold the
+person credential APR-AREQ6 requires, so a person working in another
+front-end has to switch to one of them to decide a request. This requirement
+lets a front-end the operator trusts decide requests itself, and keeps every
+guarantee of APR-AREQ6: an agent can still neither decide a request nor
+present a confirmation it did not get from the person.
+
+**Enrolment.** The operator enrols a front-end once, in a front-end that
+already holds the person credential: `ah approvals front-ends enrol <name>`,
+or the WebUI's settings. Enrolling needs the APR-AREQ6 confirmation itself.
+The front-end creates a **decision key** that its platform releases only
+after confirming the person, and the server stores its public half under the
+front-end's name:
+
+- macOS: a Secure Enclave key whose access control requires user presence
+  (Touch ID or the login password). A terminal front-end gets the same
+  prompt.
+- Windows: a Windows Hello key (`KeyCredentialManager`), which prompts for
+  Windows Hello, from a desktop or a console front-end alike.
+- Linux, for a desktop or terminal front-end: a TPM-resident key. Agent
+  Harbor's decision helper signs with it only after polkit has
+  authenticated the person for the action
+  `dev.agentharbor.approvals.decide`. The action is `auth_self`, and no
+  authorization is retained, so every decision prompts again. This matches
+  APR-AREQ6's polkit confirmation. A desktop session shows its polkit agent's
+  dialog; a terminal front-end gets polkit's text agent (`pkttyagent`) on
+  its own terminal. The key never leaves the TPM, and the helper refuses to
+  sign for a process that polkit did not authenticate.
+- A host with no TPM, or with no polkit authentication agent the front-end
+  can reach, cannot hold a decision key. Its enrolment is refused with a
+  reason that names what is missing (`no TPM`, `no polkit agent`). A person
+  on such a host decides requests in Agent Harbor's own front-ends.
+- A browser front-end, and any front-end of a hosted server: a WebAuthn
+  platform passkey with user verification, as APR-AREQ6 already allows a
+  hosted deployment.
+
+The private half never leaves the platform's key store, which an agent's
+sandbox cannot reach. The operator can list and revoke enrolled front-ends.
+A revoked front-end's decisions are refused from then on.
+
+**Deciding.** To decide a request, the front-end does three things:
+
+1. It reads the request with a fresh **decision challenge**: a single-use
+   value the server binds to the request id and the decision's fields,
+   valid for five minutes.
+2. It shows the request and asks the platform to sign the challenge with
+   the decision key. The platform shows its own confirmation (Touch ID,
+   Windows Hello, the passkey's prompt), and refuses to sign without it.
+3. It posts the decision with the signature and its front-end name to the
+   request's decision route.
+
+The server verifies the signature against the enrolled public key, the
+challenge's binding to this request and decision, and that the challenge was
+not used before. It then decides the request, as if the person had decided
+it in Agent Harbor's own app. The decision is recorded with the front-end's
+name beside the person's identity.
+
+**What stays refused.**
+
+- A decision without a valid signature: a front-end that is not enrolled, a
+  revoked key, a reused or expired challenge, or a challenge for another
+  request or another decision.
+- A request's surface (its remote view, APR-AREQ6) is still opened only from
+  Agent Harbor's own front-ends. This requirement covers deciding, not
+  driving the surface.
+- The policy (APR-AREQ10) is still changed only through Agent Harbor's own
+  front-ends.
+
+**Observed:** an enrolled front-end decides a request after a Touch ID (or
+Windows Hello, or passkey) prompt of its own, and the request's record names
+that front-end. The same decision sent without the prompt's signature, or
+with a challenge from another request, is refused with `403`.
+
+_Proposed 2026-12-05 by the FES-M2 driver (Note 983): the wire._
+
+- **Enrolment.** `POST /api/v1/approval-front-ends` with `name` (1..=64 ASCII
+  letters, digits, `-`, `_`, `.`) and `publicKey`, the decision key's public
+  half: a P-256 point, SEC1, base64url. It needs the APR-AREQ6 confirmation
+  (`confirm it is you enrolling the approval front-end <name>`). A name is
+  enrolled once in an organization; a revoked front-end keeps its name.
+  `GET /api/v1/approval-front-ends` lists them, revoked ones included, and
+  `DELETE /api/v1/approval-front-ends/{name}` revokes one, with the same
+  confirmation.
+- **Challenge.** `POST /api/v1/approval-requests/{id}/decision-challenge` with
+  the decision the front-end means to send (`decision`, `editedText`,
+  `reason`) answers `challenge`, `expiresAt` and `signedMessage`: the bytes the
+  platform signs, base64url. They are four lines: `ah-approval-decision-v1`,
+  the request id, the challenge, and the SHA-256 (hex) of the decision's
+  `decision`, `editedText` and `reason`. A challenge is single-use and
+  expires after five minutes.
+- **Decision.** The ordinary decision body to
+  `POST /api/v1/approval-requests/{id}/decision`, with the headers
+  `Ah-Front-End` (the name), `Ah-Decision-Challenge` and
+  `Ah-Decision-Signature`: ECDSA P-256 with SHA-256 over the signed message,
+  DER or the 64-byte `r || s`, base64url. A challenge is used up when it is
+  first presented, whatever comes of it. The decision's audit entry names the
+  front-end and the person who enrolled it.
+- **Not yet:** a passkey front-end's signature (WebAuthn authenticator data
+  and client data) and enrolment on a hosted server, and the platforms'
+  enrolment commands (`ah approvals front-ends enrol`, the Linux decision
+  helper).
+
+_Proposed 2026-12-06 by the FES-M2 driver (Note 1044): the command line._
+
+- `ah approvals front-ends enrol <name>`, `list` and `revoke <name>`, and
+  `ah approvals decide <id> --front-end <name> (--approve | --reject)`
+  ([CLI/approvals.md](CLI/approvals.md)). Enrolling and revoking take the
+  person credential from this machine's daemon, which asks the operating
+  system to confirm the person.
+- Before it has the platform sign, `decide` checks that the bytes the server
+  gave are the ones this request and this decision call for. Other bytes are
+  refused before the person is asked anything, so a server cannot have the
+  person sign another request's decision. The platform's confirmation names
+  the verdict and the request.
+- A refused enrolment removes the key it created. A revoked front-end's key
+  is removed from the machine once the server has revoked it.
+- **Not yet:** the macOS and Windows key stores. Until each one lands,
+  enrolling and deciding on that platform are refused with a reason that names
+  the missing store; the command never holds a decision key in software. On
+  Linux the key store is the key-custody broker (APR-AREQ14): `ah approvals`
+  asks it over its socket, and `ah server key-custody --decision-keys` runs it
+  (2026-12-08).
+
+<!-- cspell:ignore toid (Security.framework's token object id attribute) -->
+
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1219),
+pending the operator's confirmation; proposed by the FES-M2 driver: where
+the macOS decision key lives._
+
+- A permanent Secure Enclave key in the keychain needs a binary signed with a
+  `keychain-access-groups` entitlement. The Nix-built `ah` is ad-hoc signed,
+  and macOS refuses it one (`errSecMissingEntitlement`, `-34018`; measured on
+  macOS 26.5 on 2026-12-08).
+- So the key is created in the Secure Enclave but is not a keychain item.
+  `ah` keeps the enclave's wrapped key blob (the key's token object id, the
+  same blob CryptoKit's enclave keys are built on) in a `0600` file under
+  `~/Library/Application Support/agent-harbor/decision-keys/`. Only this
+  Mac's enclave can use the blob, and only under the key's access control
+  (`PrivateKeyUsage | UserPresence`, `WhenUnlockedThisDeviceOnly`): every
+  signature asks for Touch ID or the login password, and the private half is
+  never exported.
+- **Limit 1, the prompt can mislead.** Unlike Linux's broker, which runs as
+  its own uid (APR-AREQ14), any process of the same user that can read the
+  blob can ask the enclave for a signature over a message of its own, with
+  a prompt of its own wording. The person cannot be bypassed, since the
+  enclave asks them every time, but can be misled about what they approve.
+  `ah approvals decide` therefore names the verdict, the request, its
+  session and the front-end in the prompt, so a spoof at least reads
+  differently from the real thing.
+- **Limit 2, an undocumented attribute.** The token object id (`toid`) is not
+  a documented Security.framework attribute.
+- The store sits behind `ah approvals`' decision key interface, so the
+  hardening below replaces only its backend.
+
+> **Open question for the operator:** keep this, or harden it with an `ah`
+> signed with a `keychain-access-groups` entitlement? The signed build would
+> keep the key as a keychain item that only `ah` can use, which removes both
+> limits. It needs a signing identity and a provisioning decision for the
+> macOS build.
+
+### APR-AREQ13: The person's user reaches the TPM through the `tss` group, with no privileged helper `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045): "TPM
+> access: the person's user gets rw on /dev/tpmrm0 through the tss group, set
+> by a NixOS module; no privileged helper."
+
+**Outcome.** On Linux, the APR-AREQ12 decision key lives in the TPM and is
+reached through its resource manager, `/dev/tpmrm0`. A NixOS module grants the
+person's user read and write on `/dev/tpmrm0` through the `tss` group. No
+privileged helper takes part, and `/dev/tpm0`, the raw device, stays root's.
+
+**Rationale.** The resource manager lets unprivileged processes share the TPM
+safely, so a privileged helper would add attack surface and buy nothing.
+
+**Observed:** on a host with the module enabled, `/dev/tpmrm0` is group `tss`
+with mode `0660`, and the person's user is in `tss`. On a host without that
+access, enrolment is refused with `no TPM access`, naming the `tss` group.
+
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1215),
+pending the operator's confirmation; proposed by the FES-M2 driver (Note
+1206 restated the decision as written):_ APR-AREQ14 puts the signing inside `ah-key-custody`'s broker,
+which runs as its own system uid (`ah-key-custody`,
+`specs/Sensitive-Store-Key-Custody.md` § Tier 1), so the broker is what opens
+`/dev/tpmrm0`. The NixOS module therefore puts both the person's user, as
+this requirement says, and the broker's uid in `tss`; the broker's unit sees
+`/dev/tpmrm0` and no other device. The person's own `tss` access cannot use a
+decision key: each key's auth value is kept only in the broker's state
+directory, which the person's user cannot read.
+
+### APR-AREQ14: The Linux decision helper lives inside `ah-key-custody`'s broker `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045): "The
+> Linux decision-signing helper lives inside ah-key-custody's broker, not as
+> its own binary."
+
+**Outcome.** The APR-AREQ12 decision helper on Linux is a service of
+`ah-key-custody`'s broker, not a binary of its own. The broker already tells
+its callers apart by their kernel credentials (`SCM_CREDENTIALS`). It
+creates, signs with and deletes decision keys only for requests from the
+person's own user, and signs only after polkit has authenticated the person
+for `dev.agentharbor.approvals.decide`, with no authorization retained. An
+agent's sandbox cannot reach the broker's socket.
+
+**Rationale.** The broker is already Agent Harbor's one key-holding process
+with caller checks, and a second one would duplicate that boundary.
+
+**Observed:** `ah approvals front-ends enrol` and `ah approvals decide` on
+Linux reach the decision keys only through the broker's socket. A request from
+another user, or a signature without polkit's authentication, is refused and
+nothing is signed. No separate decision-helper binary is installed.
+
+_Provisional manager decision 2026-12-08 under ACI-AREQ4 (Note 1215),
+pending the operator's confirmation; proposed by the FES-M2 driver (Note
+1206): the broker's wire._
+The broker's line protocol gains `DECISION-CREATE <name>`,
+`DECISION-SIGN <name> <message> <prompt>` and `DECISION-DELETE <name>` (hex
+fields). Their answers are `DECISION-KEY` (the public half, uncompressed
+SEC1), `SIGNATURE` (`r || s`) and `DONE`. The refusals are `no-decision-key`,
+`decision-key-exists`, `not-confirmed`, `no-tpm` and `no-polkit-agent`. A
+request reaches the decision service only after the broker's peer checks
+(a pinned Agent Harbor executable of the served user, untraced), and polkit
+is asked about the process that sent it. Each key file is `0600` in a `0700`
+directory of the broker's state. It holds the TPM's public and private areas
+and the key's random auth value. A name that is not a plain front-end name
+reaches no file.
+
+### APR-AREQ15: Agent Harbor's NixOS module installs the polkit action and the helper, enabled per host `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045):
+> "Packaging: agent-harbor's NixOS module installs the polkit action
+> (dev.agentharbor.approvals.decide) and the helper, enabled per host from the
+> dotfiles repo."
+
+**Outcome.** Agent Harbor's NixOS module has one option that turns on Linux
+decision keys for a host. The option installs the polkit action
+`dev.agentharbor.approvals.decide` (`auth_self`, nothing retained), enables
+the `ah-key-custody` broker with its decision service, and grants
+APR-AREQ13's `tss` access to the person's user. Each host turns it on in its
+own configuration, kept in the dotfiles repository; nothing turns it on by
+default.
+
+**Rationale.** These steps change how a person's machine is configured, so
+they belong in declarative per-host configuration the operator controls.
+
+**Observed:** a host whose configuration enables the option has the action in
+`/run/current-system/sw/share/polkit-1/actions/`, the broker running and
+`/dev/tpmrm0` reachable by the person's user. A host that does not enable it
+has none of these, and its enrolment is refused with a reason naming what is
+missing.
+
 ## Cross-References
 
 - [Session-Lifecycle](Session-Lifecycle.md) — the `Session` park/resume seam and

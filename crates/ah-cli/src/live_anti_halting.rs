@@ -15,7 +15,7 @@
 //!     with a relative evidence directory anchored at the session's working
 //!     tree rather than at wherever the recorder process happens to run;
 //!   * **whose queue** a conclusion goes to, and in which database and
-//!     organization — resolved exactly as `ah agent monitor` and the M4 hook
+//!     organization — resolved exactly as `ah agent notifications` and the M4 hook
 //!     binding resolve them (`agent::monitor::session_database_path`,
 //!     `agent::monitor::authenticated_org`), and published through the
 //!     session-progress channel's class-1 producer
@@ -488,7 +488,7 @@ pub async fn recording_notifier(
 }
 
 /// The session's own notification channel: its queue in the database and
-/// organization its `ah agent monitor` reads — none when the session's server
+/// organization its `ah agent notifications` reads — none when the session's server
 /// said it keeps no queue
 /// ([`ah_notification_routing::agent_session_anti_halting::NOTIFICATION_QUEUE_UNAVAILABLE_ENV`]):
 /// the recorder never falls back to a default database then.

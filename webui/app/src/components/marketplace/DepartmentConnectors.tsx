@@ -369,7 +369,7 @@ function ProposalQueue(props: { list: ListConnectorProposals; decide: DecideConn
           <select
             value={filter()}
             onChange={event => setFilter(event.currentTarget.value as ProposalQueueFilter)}
-            class="rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+            class="rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-ring"
           >
             <For each={PROPOSAL_QUEUE_FILTERS}>
               {option => <option value={option}>{option}</option>}

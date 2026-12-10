@@ -231,7 +231,22 @@ impl TaskExecutor {
         }
         .map_err(ManagedSpawnError::Refused)?;
 
+        // Where the runner writes its manifest, and so what the obligation
+        // records as its `runner_manifest_id` (Agent Session Supervision §4,
+        // operator decision 2026-12-06, requirement 1): this daemon's
+        // per-session default path, which depends on neither its process nor
+        // the per-launch socket directory the runner is given, so a daemon
+        // that restarts finds it through the ledger.
+        #[cfg(target_os = "linux")]
+        let manifest = ah_core::task_manager_wire::runner_manifests_dir().join(
+            ah_core::task_manager_wire::runner_manifest_file_name(&session_id),
+        );
+        #[cfg(not(target_os = "linux"))]
         let manifest = format!("process-launcher:{}", runtime.executable_identity());
+        // The daemon's stable task-manager socket, which a supervised runner
+        // reconnects to (requirement 2).
+        #[cfg(target_os = "linux")]
+        let daemon_socket = self.daemon_task_manager_socket.clone();
         let runner_supervision = self.runner_supervision.clone();
         let ManagedSpawn {
             session: _,
@@ -253,6 +268,10 @@ impl TaskExecutor {
         // consumed launch fence and the `[supervision]` settings, §3.3): the
         // execution's, appended at the spawn and never part of the capsule
         // attested above (`spawn_agent_process_observed_with_runner_args`).
+        // Where the runner runs (`specs/Live-Upgrades.md` § Who starts the
+        // runner): a unit of its own where the daemon may start one, its child
+        // otherwise.
+        let placement = self.runner_placement(&session_id).await;
         let start = |observer: Option<ah_core::agent_executor::SpawnObserver>,
                      runner_args: Vec<String>| async {
             self.agent_executor
@@ -273,6 +292,7 @@ impl TaskExecutor {
                     observer,
                     secrets,
                     runner_args,
+                    placement,
                 )
                 .await
         };
@@ -282,8 +302,19 @@ impl TaskExecutor {
             coordinator
                 .run_attested_spawn_with_identity(attested, |authorization| async move {
                     let (started, root) = tokio::sync::oneshot::channel();
-                    let runner_args =
-                        runner_supervision.runner_args(Some(authorization.execution_epoch()));
+                    // The epoch and the execution id go to the runner's
+                    // manifest, which a daemon that restarts validates the
+                    // reconnecting runner against (Agent Session Supervision
+                    // §4 step 3); the manifest's path and the daemon's socket
+                    // are the decision of 2026-12-06.
+                    let runner_args = runner_supervision.runner_args_for_execution(
+                        &ah_session_supervision::runner_settings::SupervisedRunner {
+                            execution_epoch: authorization.execution_epoch(),
+                            execution_id: &authorization.allocation().execution_id,
+                            runner_manifest: &manifest,
+                            daemon_socket: daemon_socket.as_deref(),
+                        },
+                    );
                     let handle = start(
                         Some(Box::new(move |root| {
                             let _ = started.send(root);
@@ -308,7 +339,7 @@ impl TaskExecutor {
                     let identity = ah_session_supervision::local_process_identity(
                         authorization.allocation(),
                         root.pid,
-                        &manifest,
+                        &manifest.to_string_lossy(),
                     )?;
                     Ok((handle, identity))
                 })
@@ -356,6 +387,94 @@ impl TaskExecutor {
             },
             runtime,
         )
+    }
+
+    /// Where the runner of `session_id` runs (`specs/Live-Upgrades.md` § Who
+    /// starts the runner; Agent Session Supervision §3.2 rule 3).
+    ///
+    /// On Linux, for an executor that starts its runners as units
+    /// (`TaskExecutor::with_runner_units`, the per-user daemon) and with a
+    /// systemd user manager answering, it is a transient user service of its
+    /// own: generation 1, `ah-runner-<session id>-1`, since a launch through
+    /// here adopts no predecessor (a hand-over's runner is started by the
+    /// runner it replaces). Otherwise it is this process's child, as the
+    /// fallback of rule 3 there, and the log says why: no user manager, or a
+    /// session id that cannot be part of a unit's name.
+    pub(super) async fn runner_placement(
+        &self,
+        session_id: &str,
+    ) -> ah_core::agent_executor::RunnerPlacement {
+        use ah_core::agent_executor::{RunnerPlacement, UserUnitRunner};
+        if !self.runner_units || !cfg!(target_os = "linux") {
+            return RunnerPlacement::Child;
+        }
+        #[cfg(unix)]
+        let reachable =
+            tokio::task::spawn_blocking(ah_proc_contain::runner_env::user_manager_reachable)
+                .await
+                .unwrap_or(false);
+        #[cfg(not(unix))]
+        let reachable = false;
+        if !reachable {
+            info!(
+                session_id,
+                "no systemd user manager answers: the runner is started as this daemon's child, \
+                 in its unit, and does not outlive a stop of that unit (Live-Upgrades.md § Who \
+                 starts the runner, rule 3)"
+            );
+            return RunnerPlacement::Child;
+        }
+        let run_dir = ah_core::task_manager_wire::runner_manifests_dir();
+        // A unit runs in the user manager's mount namespace, not this
+        // daemon's: where the daemon is hosted in a sandboxed service (a
+        // private /tmp, a hidden /home), the unit would not find the run
+        // directory its output goes to, or the `ah` it executes, and would
+        // fail before it runs (`status=209/STDOUT`). The runner is then this
+        // daemon's child, which sees what the daemon sees.
+        #[cfg(unix)]
+        {
+            let probe_dir = run_dir.parent().unwrap_or(&run_dir).to_path_buf();
+            let refusal = match std::env::current_exe() {
+                Ok(program) => {
+                    runner_unit_refusal(
+                        move || {
+                            ah_proc_contain::runner_env::user_manager_sees(&probe_dir, &program)
+                        },
+                        RUNNER_UNIT_PROBE_BOUND,
+                    )
+                    .await
+                }
+                Err(error) => Some(format!("this executable's path is unknown: {error}")),
+            };
+            if let Some(why) = refusal {
+                info!(
+                    session_id,
+                    why = %why,
+                    "the systemd user manager does not see this daemon's files: the runner is \
+                     started as this daemon's child, in its unit, and does not outlive a stop \
+                     of that unit (Live-Upgrades.md § Who starts the runner, rule 3)"
+                );
+                return RunnerPlacement::Child;
+            }
+        }
+        match UserUnitRunner::first_runner(session_id, &run_dir) {
+            Some(runner) => {
+                info!(
+                    session_id,
+                    unit = %runner.unit,
+                    "the runner is started as a transient user service of its own"
+                );
+                RunnerPlacement::UserUnit(runner)
+            }
+            None => {
+                warn!(
+                    session_id,
+                    "the session id cannot be part of a unit name: the runner is started as \
+                     this daemon's child, in its unit, and does not outlive a stop of that unit"
+                );
+                RunnerPlacement::Child
+            }
+        }
     }
 
     /// Commit the obligation of a launch that is about to allocate its own
@@ -575,4 +694,92 @@ async fn probe_admission_capability(spawn: &ManagedSpawn) -> Result<AdmissionCap
         );
     }
     Ok(decided)
+}
+
+/// The bound on the whole user-manager probe of `runner_placement`, above the
+/// probe's own ([`ah_proc_contain::runner_env::USER_MANAGER_PROBE_TIMEOUT`],
+/// which stops its unit): a launch never waits longer than this to learn
+/// where its runner goes.
+#[cfg(unix)]
+const RUNNER_UNIT_PROBE_BOUND: std::time::Duration =
+    ah_proc_contain::runner_env::USER_MANAGER_PROBE_TIMEOUT
+        .saturating_add(std::time::Duration::from_secs(2));
+
+/// Run `probe` (a blocking check that the user manager sees this daemon's
+/// files) for at most `bound`; `None` when it passed, otherwise why the
+/// runner must stay this daemon's child: the probe's refusal, a probe that
+/// panicked, or one that did not answer in time.
+#[cfg(unix)]
+async fn runner_unit_refusal<F>(probe: F, bound: std::time::Duration) -> Option<String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    match tokio::time::timeout(bound, tokio::task::spawn_blocking(probe)).await {
+        Ok(Ok(Ok(()))) => None,
+        Ok(Ok(Err(why))) => Some(why),
+        Ok(Err(error)) => Some(format!("the probe did not complete: {error}")),
+        Err(_) => Some(format!(
+            "the probe did not answer within {} s",
+            bound.as_secs_f64()
+        )),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runner_unit_probe_tests {
+    use super::runner_unit_refusal;
+    use std::time::{Duration, Instant};
+
+    /// A probe that passes lets the runner be a unit.
+    #[tokio::test]
+    async fn a_passing_probe_allows_a_unit() {
+        assert_eq!(
+            runner_unit_refusal(|| Ok(()), Duration::from_secs(5)).await,
+            None
+        );
+    }
+
+    /// A probe that refuses keeps the runner the daemon's child, with the
+    /// probe's reason.
+    #[tokio::test]
+    async fn a_failed_probe_keeps_the_runner_a_child() {
+        let why = runner_unit_refusal(
+            || Err("did not find /tmp/x".to_string()),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a refusal");
+        assert_eq!(why, "did not find /tmp/x");
+    }
+
+    /// A probe that does not answer keeps the runner the daemon's child once
+    /// the bound passes, not when the probe ends.
+    #[tokio::test]
+    async fn a_probe_that_does_not_answer_keeps_the_runner_a_child_in_time() {
+        let started = Instant::now();
+        let why = runner_unit_refusal(
+            || {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(())
+            },
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("a refusal");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(why.contains("did not answer"), "{why}");
+    }
+
+    /// A probe that panics keeps the runner the daemon's child.
+    #[tokio::test]
+    async fn a_panicking_probe_keeps_the_runner_a_child() {
+        let why = runner_unit_refusal(|| panic!("probe"), Duration::from_secs(5))
+            .await
+            .expect("a refusal");
+        assert!(why.contains("did not complete"), "{why}");
+    }
 }

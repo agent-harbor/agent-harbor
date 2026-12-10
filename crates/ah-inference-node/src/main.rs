@@ -270,6 +270,7 @@ async fn serve(config: &std::path::Path, external_engines: bool) -> Result<()> {
         )));
         engines_task = tokio::spawn(supervisor::watch_external(
             node.clone(),
+            catalog.clone(),
             statuses.clone(),
             shutdown_rx.clone(),
         ));

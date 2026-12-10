@@ -128,7 +128,7 @@ fn prompt_texts(inputs: &[AgentInput]) -> Vec<String> {
 
 /// test_message_delivered_attributed_to_agent_recipient
 ///
-/// A message to a resource agent reaches it with a `[from: <sender> (agent)]`
+/// A message to a resource agent reaches it with a the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`)
 /// header (via the real `Session::deliver_as` PeerAgent path) and is recorded on
 /// both sessions: the recipient records the attributed delivery + roster join,
 /// and the requester records a cross-agent audit trail.
@@ -163,7 +163,7 @@ async fn test_message_delivered_attributed_to_agent_recipient() {
     let received = prompt_texts(&recipient_agent.recorded_inputs().await);
     assert_eq!(received.len(), 1);
     assert!(
-        received[0].contains("[from: Implementation Agent (agent)]"),
+        received[0].contains("[agent message from Implementation Agent (host not reported) via Agent Harbor, not typed by the operator]"),
         "expected peer-agent attribution header, got: {}",
         received[0]
     );
@@ -271,7 +271,7 @@ async fn test_await_parks_sender_until_reply_or_timeout() {
     assert!(
         received
             .iter()
-            .any(|m| m.contains("[from: Windows Builder (agent)]")
+            .any(|m| m.contains("[agent message from Windows Builder (host not reported) via Agent Harbor, not typed by the operator]")
                 && m.contains("all 42 tests passed")),
         "resumed agent received the attributed reply, got: {received:?}"
     );

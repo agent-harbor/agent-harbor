@@ -584,6 +584,12 @@ pub struct ServerConfig {
     /// Per-role LLM API Proxy configuration for multi-role scenarios.
     #[serde(default)]
     pub roles: Option<HashMap<String, RoleConfig>>,
+    /// `true`: a request whose conversation is identical to one already
+    /// answered (a client's retry after a timeout or a dropped connection) is
+    /// answered with that same response again, without moving the scenario
+    /// cursor (Scenario-Format.md, `server.replayRetries`).
+    #[serde(default)]
+    pub replay_retries: Option<bool>,
 }
 
 /// The placeholder that turns a `promptContains` literal into a PATTERN.
@@ -1324,7 +1330,7 @@ pub enum TimelineEvent {
     /// Cross-Agent and Human Messaging (M3): an agent sends a message to a
     /// recipient (the outbound `ah agent command message` path). When `as` names
     /// a peer/resource agent and `to` is the session under test, this simulates
-    /// an inbound cross-agent message delivered `[from: <sender> (agent)]`.
+    /// an inbound cross-agent message delivered the agent message tag (`[agent message from … via Agent Harbor, not typed by the operator]`).
     AgentMessageSend {
         #[serde(rename = "agentMessageSend")]
         agent_message_send: AgentMessageSendData,
@@ -1660,6 +1666,10 @@ pub enum ResponseElement {
     Error { error: ErrorData },
     #[serde(rename = "agentPlan")]
     AgentPlan { agent_plan: AgentPlanData },
+    /// Hold this response before it is delivered (Scenario-Format.md,
+    /// `hold`). Declared before `usage` so `usage` stays the last variant.
+    #[serde(rename = "hold")]
+    Hold { hold: HoldData },
     /// What this turn COST, as a directive to the mocked provider.
     ///
     /// `TokenUsage` elsewhere in this file describes what the agent is expected
@@ -1789,6 +1799,37 @@ pub struct ToolUseData {
     pub tool_execution: Option<ToolExecution>,
     #[serde(default)]
     pub meta: Option<serde_yaml::Value>,
+    /// `true` sends the call under exactly `tool_name` with exactly `args`,
+    /// with no agent tool-profile mapping and no reconciliation against the
+    /// tools the agent declared (Scenario-Format.md, `agentToolUse`). A
+    /// scenario scripts a model that attempts a tool it was not offered, or a
+    /// third-party tool no profile knows, this way.
+    #[serde(default)]
+    pub verbatim: bool,
+    /// `NAME: REGEX` values a later scripted string reads as
+    /// `${capture:NAME}`: REGEX's first group (or whole match) in the result
+    /// the agent sent back for this call. Requires `tool_call_id`; checked by
+    /// the loader when the scenario is read.
+    #[serde(default)]
+    /// Boxed: `ResponseElement::AgentToolUse` carries this struct inline, and
+    /// the map would otherwise grow every variant of that enum.
+    pub capture: Option<Box<std::collections::BTreeMap<String, String>>>,
+}
+
+/// The capture names a scenario may declare: they are written inside
+/// `${capture:NAME}` placeholders, so they stay plain identifiers.
+pub fn is_capture_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Hold one scripted response for `ms` milliseconds of wall-clock time before
+/// it is delivered (Scenario-Format.md, `llmResponse` element `hold`).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HoldData {
+    pub ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -288,8 +288,9 @@ implementation) and taking the chip fill off the counters:
 [▾ AG workspace ◎ 809 ▤ 430] › title (pie) (priority) … agents | share IDE
 ```
 
-- **TOP-60 Counters in the crumb.** The selected workspace's live issues and
-  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
+- **TOP-60 Counters in the crumb.** The crumb's workspace's live issues and
+  outstanding AREQs (the selected workspace's, or on a workspace's own index
+  pages that workspace's; [Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
   sit after the workspace name (its ▾ leads the label, TOP-65) on every page whose switcher can
   load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
   drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
@@ -441,7 +442,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   glyph, the placeholder "Search specs, tasks, sessions…" at AA, and a
   `⌘K` / `Ctrl K` keycap at 11 px (today 10 px)
   ([TDP-AREQ20](../../WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
-- **TOP-26** Focus: a visible focus ring (2 px brand) — not only a border
+- **TOP-26** Focus: a visible focus ring (3 px `--focus-ring-width` in
+  `--border-active`) — not only a border
   tint; clicking or focusing opens **no** modal or overlay.
 - **TOP-27** As the operator types, a dropdown anchored below the box,
   right-aligned to it, 448 px wide (≤ viewport − 16 px), ≤ 60 vh, shared
@@ -523,6 +525,22 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - **TOP-40 Below 640 px** (phones; not a capture size but must not break):
   workspace name hidden behind its icon, Open in IDE folded into Share or
   hidden, popups span the viewport less 16 px.
+- **TOP-70 Safe areas** (phones; [WebUI-PRD.md WUI-PHONE-AREQ1](../../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)).
+  The bar pads its top by `env(safe-area-inset-top)` and its sides by
+  `env(safe-area-inset-left)` / `env(safe-area-inset-right)`, so the
+  installed app (`viewport-fit=cover`) clears the notch upright and held
+  sideways; the 44 px row keeps its height below the inset. In a browser tab
+  the insets are zero.
+- **TOP-71 Touch targets.** On a coarse pointer each control's hit area is at
+  least `--touch-target` (44 px) square, the drawn icon unchanged, and no two
+  hit areas overlap. Controls that do not fit at that size move into the bar's
+  overflow menu in TOP-40's narrowing order, lowest priority first; they never
+  shrink.
+- **TOP-72 Overlays and the keyboard.** A sidebar overlay (TOP-69) pads its
+  sides and its last row by the safe-area insets like the bar. While the
+  on-screen keyboard is up (`interactive-widget=resizes-content`, or
+  `visualViewport` where that is ignored), the bar stays and the bottom band
+  hides.
 - **TOP-41 Spacing.** 4 px between controls in a group, 8 px between groups
   (left group | crumbs | actions | right toggle); 12 px row padding from
   `sm`. The separator before Share is 16 px tall, `--border-default`.
@@ -578,7 +596,8 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 - **TOP-50** One icon-button state set for every icon button in the bar,
   the crumbs and the status bar (`barIconButtonClass`): rest, hover
   (`--surface-hover` fill, heading glyph), pressed (brand glyph), focus-visible
-  (2 px brand ring), disabled (muted, no hover). The Storybook stand-in's
+  (the focus ring, 3 px `--focus-ring-width` in `--border-active`), disabled
+  (muted, no hover). The Storybook stand-in's
   `CrumbIcon` (rest `text-muted`) must match the page's buttons
   (WHOME-AREQ7: one definition).
 - **TOP-51** Every trigger has `aria-haspopup` and `aria-expanded` and shows

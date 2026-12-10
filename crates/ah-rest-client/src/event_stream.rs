@@ -186,6 +186,8 @@ type ItemStream = Pin<Box<dyn Stream<Item = RestClientResult<SseItem>> + Send>>;
 pub struct EventStream {
     version: Version,
     items: ItemStream,
+    /// What [`Self::holding`] keeps alive for as long as the stream is.
+    held: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl EventStream {
@@ -231,7 +233,18 @@ impl EventStream {
         Self {
             version,
             items: Box::pin(items),
+            held: Vec::new(),
         }
+    }
+
+    /// Keep `value` alive for as long as this stream is, and drop it with the
+    /// stream, however the stream ends: consumed, dropped, or dropped with the
+    /// task that held it. A caller that counts its open streams keeps its
+    /// count's guard here, so no way the stream ends leaves it counted.
+    #[must_use]
+    pub fn holding(mut self, value: impl std::any::Any + Send + Sync) -> Self {
+        self.held.push(Box::new(value));
+        self
     }
 
     /// The HTTP version the server answered with: `HTTP/2` when the stream is

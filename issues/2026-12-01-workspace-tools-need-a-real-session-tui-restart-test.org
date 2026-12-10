@@ -1,0 +1,60 @@
+#+TITLE: The workspace tools are found again after a session TUI restart only in a stand-in test; no session TUI that carries the tools can restart yet
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor @ 0aaae65891 with the =m3-open-tools= working tree (M3 of =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org=), nixos-ci-bare-002, 2026-12-01
+  :area: =crates/ah-tui/src/workspace_tools.rs= (the port), =crates/ah-cli/tests/workspace_tools_e2e.rs= (=e2e_workspace_tool_found_after_tui_restart=)
+  :severity: low (the behaviour is built and shown by a stand-in; the test the spec calls for cannot be written yet)
+  :END:
+
+* Observed
+
+  =specs/TUI-PRD.md= § Task Window and Workspace Tools says the opened pane
+  or window "is marked … so it is found again after the session TUI
+  restarts", and M3 lists =e2e_workspace_tool_found_after_tui_restart=. No
+  session TUI that carries the workspace-tools port can restart while its
+  session runs:
+
+  - the live recorder (=ah <agent>= in a pane, =ah task='s task window) is the
+    only viewer given the port, and it hosts the agent's PTY in its own
+    process, so ending it ends the session (=specs/Live-Upgrades.md= §
+    Process Model Today, and the status table: viewer restart without ending
+    the session works only for =--detach= + =ah session attach=);
+  - =ah session attach=, which can restart, has no workspace-tools port, and
+    reads leader =t= as its own switch (=specs/TUI-Keyboard-Shortcuts.md=).
+
+  On 2026-12-01 the operator decided that M3's test stands in for the restart:
+  a fresh viewer process with a new port
+  (=crates/ah-cli/src/bin/workspace_tools_viewer_probe.rs=), on the same
+  session and the same private tmux server, presses leader =e= and focuses the
+  editor pane the live recorder marked earlier; no second pane opens. That
+  shows rediscovery by marker with no in-memory state, but not a restart of
+  the session TUI itself.
+
+* Expected
+
+  A test in which the session TUI that opened a tool restarts, in the same
+  pane, while its session keeps running, and its key then focuses the tool's
+  marked pane, as TWT-AREQ2 states. That becomes possible once either:
+
+  - the live recorder can restart without ending its session
+    (=specs/Live-Upgrades.md= LU-AREQ2 "Viewer restarts never disrupt a
+    session", and § Target Process Model, where the viewer is a follower,
+    restartable at will); or
+  - =ah session attach= is given the workspace-tools port (which needs a
+    decision on its leader =t=, today the switch).
+
+* Evidence
+
+  - =e2e_workspace_tool_found_after_tui_restart= in
+    =crates/ah-cli/tests/workspace_tools_e2e.rs= and its stand-in probe.
+  - =specs/Live-Upgrades.md= § Process Model Today: "the default =ah <agent>=
+    launch hosts the agent PTY in the viewer process".
+
+* Related
+
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M3
+  - =specs/TUI-PRD.md= § Task Window and Workspace Tools (TWT-AREQ2)
+  - =specs/Live-Upgrades.md= LU-AREQ2

@@ -1,0 +1,50 @@
+#+TITLE: The package repositories move to a release whose macOS or Windows leg failed, so publish cannot run and the release is left half-published
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 42ad31c9663 (agents), =.github/workflows/release.yml=
+  :area: =.github/workflows/release.yml= jobs =build-and-upload-repos= and =publish=
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  =build-and-upload-repos= (channels 4 to 7: APT, YUM, Arch, Alpine) runs
+  when =build-linux=, both Electron Linux builds and =verify-electron-linux=
+  succeeded. =publish= (the GitHub release and channel 3, which the Homebrew
+  staging, the install script deploy and the nixpkgs bump follow) also
+  requires =build-macos=, =stage-homebrew-tap-release-assets= and
+  =build-windows-x64=.
+
+  So a tag whose macOS or Windows x64 leg fails uploads the four package
+  repositories at the new version and then skips =publish=. The repositories
+  serve the new release while every other channel serves the previous one, and
+  =public-channels-gate= fails the run naming each lagging channel. Both legs
+  fail on every recent dry run: release dry runs 46298029534 and 47491209722
+  fail =build-macos= at "Check bundled claude-code-acp (app)"
+  (=2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org=),
+  and 46298029534 fails =build-windows-x64= in the dev environment
+  (=2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=, the
+  2026-11-28 section). A tag pushed now would leave such a half-published
+  release.
+
+  The job's own comment states the intended rule, which its condition does not
+  implement: "the repositories must not move to a release whose publish job
+  cannot run."
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ3: a release is not
+  complete while a public channel lags. The repositories should move only when
+  =publish= will run, so every leg =publish= requires should also gate
+  =build-and-upload-repos= (or both should depend on one job that checks them
+  all). Windows arm64 stays best effort, as =publish= already treats it.
+
+* Notes
+
+  The fix changes which failures stop the package repositories, so it needs a
+  test in the release workflow's contract tests that a failed =build-macos= or
+  =build-windows-x64= skips =build-and-upload-repos=.

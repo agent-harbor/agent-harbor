@@ -279,7 +279,9 @@ its own "Going to waste" line under them, in every state
 - **Perishable surplus.** The largest
   [perishable surplus](Balance-Model.md#perishable-surplus) in amber, with its
   deadline. Quota that resets within 24 hours, and rented executors idle for more
-  than an hour, qualify. _Amended 2026-11-26:_ the line is the first of the
+  than an hour, qualify. _Decided by the operator 2026-11-27:_ "idle for more
+  than an hour" reads the entry's elapsed `idle_hours`, not its
+  `projected_idle_hours`. _Amended 2026-11-26:_ the line is the first of the
   summary's Going to waste list: with no perishable entry, the first entry
   of what the away hours left unused ("Machine capacity unused while you're
   away, about 45 session-hours a night",
@@ -308,7 +310,14 @@ Three rows, each linking to its page:
 - **Accounts.** Accounts in rotation, exhausted ones with their soonest reset,
   and the count needing a login. Links to `agent-harbor://account-limits`.
 - **Work.** Running sessions, ready work, and work waiting on the operator.
-  "On you" links to the inbox.
+  "On you" links to the inbox. _Noted 2026-11-27 (FBAL-M2):_ the two counts
+  can overlap. Nothing yet links a session to the milestone it works on, so
+  a ready milestone that a running session is working on is counted in both
+  ([Balance-Model.md → Backlog supply `B`](Balance-Model.md#backlog-supply-b)).
+  Read running plus ready as an upper bound of the distinct work, not as a
+  sum of separate items. When the server has no source of ready work,
+  `fleet.work.ready` is `null` and the row says ready work is not known, not
+  zero.
 
 ### Remedies
 
@@ -338,6 +347,18 @@ daemon) still govern the popup.
   With no server it computes the balance of this machine alone: compute from
   this host, inference from the local account store, backlog from the local
   workspaces.
+  _Design choices, agent-upgrades 2026-12-07 (the operator may overrule):_
+  - This host's compute stays `unknown` until a host-measures source exists
+    (Fleet-Capacity.md Signal 1; FM8 of the Fleet and Campaign Manager plan).
+  - The local workspaces are the daemon's registered workspaces: the backlog
+    counts the ready work of each of them. Their checkout roots are recorded
+    when `ah workspace enroll` runs inside a checkout (FBAL-M12, decided
+    2026-12-09); until then the backlog with no server is `unknown`.
+  - Aggregating the connected servers' balances is not built yet. FBAL-M10 of
+    the Fleet Balance plan builds it.
+- The routes are `account-limits` data endpoints (decided 2026-12-06), so the
+  Background Process needs the GUI token to read them. It tags these requests
+  as tray traffic ([Auto-Daemonization.md](../Auto-Daemonization.md)).
 - The Background Process subscribes only while the popup is open. It keeps the
   last snapshot in memory, so the popup renders at once from it and then
   updates live. The header shows the snapshot's age when it is older than one

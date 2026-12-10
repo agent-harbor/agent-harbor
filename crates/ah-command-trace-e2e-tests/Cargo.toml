@@ -114,7 +114,7 @@ ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
-# Halt-Discovery H6: the class-1 line of an exhausted overload resume, read
+# Halt-Discovery H7: the class-1 line of an exhausted overload resume, read
 # back from the run's notification queue.
 ah-notification-routing = { workspace = true }
 ah-process-output = { workspace = true }

@@ -102,7 +102,7 @@ Each topic of driving `ah` from an agent lives in exactly one page; the entry fi
 | `Phase-Workflows.md`            | `ah research` / `spec` / `plan` / `implement` versus raw sessions; artifacts, gates, `--loop` modes                             |
 | `Sessions.md`                   | Workspaces; launching a session (empty start, `--non-interactive`, `--detach`, `--role`, launcher choice); the driving commands |
 | `Forking-And-Fan-Out.md`        | Forking from outside (`ah session moment`/`branch`) and from inside (`ah agent command fork`); `ah session children`/`tree`     |
-| `Notifications.md`              | `ah agent monitor`: starting it, event kinds, end of stream, `--since`, trust, slow threshold, answers after compaction         |
+| `Notifications.md`              | `ah agent notifications`: starting it, event kinds, end of stream, `--since`, trust, slow threshold, answers after compaction   |
 | `Confirmed-Issues.md`           | `ah agent issue confirmed`/`withdrawn`/`show`, from inside a session                                                            |
 | `Observing-Runs.md`             | `ah session report` and its signals, logs, `ah review` panes, recordings                                                        |
 | `Liveness-And-Failure-Modes.md` | Progress versus liveness signals; rate-limit, credential and network faults                                                     |
@@ -406,3 +406,17 @@ Self-contained add-on bundles shipped with the standard library:
 | `session-completion.test.ts`            | Tests session exit code handling, output capture, and completion notification.             |
 | `session-double.ts`                     | Test double fixture providing controlled mock LLM responses for Vitest runs.               |
 | `supervisor-launch.test.ts`             | Validates supervisor session parameterization, prompt assembly, and tool gating.           |
+
+---
+
+## 13. World Data (`world-data/`)
+
+Data files describing the world outside Agent Harbor, updated independently of
+Agent Harbor releases (AHLIB-AREQ1). Each file names its schema and schema
+version, and every fact carries its `as-of` date and `source`; Agent Harbor
+refuses and reports a schema version it does not read. The contract is
+[`ah-lib-overview.md` § 5](ah-lib-overview.md#5-world-data-world-data).
+
+| File Path                              | Schema            | Purpose & Contract                                                                                                                                                                                                                                                                   |
+| :------------------------------------- | :---------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `world-data/providers/<provider>.toml` | `provider-models` | One upstream LLM provider's current models with their prices, the models filling each model tier (`fast`, `balanced`, `strongest`) in order of preference, and the catalog's refresh interval. Read by the Shared Agent Configuration's model-tier resolver and the freshness check. |

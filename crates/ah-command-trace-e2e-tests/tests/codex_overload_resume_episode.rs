@@ -113,7 +113,7 @@ struct Recorded {
     resumes: Vec<SessionOverloadResumeEvent>,
     /// `TurnEnded` waits recorded.
     turn_ends: usize,
-    /// The prevented halts the session's events count, by source `kind`,
+    /// The prevented halts the session's events count, by leaf key,
     /// one entry per episode: `ah_analytics::PreventedHaltsDerivation`, the
     /// one rule every surface's count comes from.
     prevented: Vec<&'static str>,
@@ -125,7 +125,9 @@ fn recorded(events: &[SessionEvent]) -> Recorded {
     let derivation = ah_analytics::PreventedHaltsDerivation::new();
     let session = ah_analytics::SessionContext::new("session");
     for event in events {
-        recorded.prevented.extend(derivation.first_sighting(&session, event));
+        recorded
+            .prevented
+            .extend(derivation.first_sighting(&session, event).map(|leaf| leaf.key));
         match event {
             SessionEvent::ProxyOverloadHold(hold) => recorded.holds.push((
                 text(&hold.sequence_id),
@@ -815,12 +817,12 @@ async fn assert_resume_after_recovery(path: ProxyPath) {
         prompt_requests(&run.request_log) >= 1,
         "Codex sent the resumed turn with the prompt; {context}"
     );
-    // H6 D6, Verification bullet 1: the episode is one prevented halt,
+    // H7 D6, Verification bullet 1: the episode is one prevented halt,
     // counted once from the AHR's events by the metric's own rule, and
     // nothing else in the session counts (the hand-offs reached Codex).
     assert_eq!(
         recorded.prevented,
-        vec![ah_analytics::prevented_halts::kind::OVERLOAD_RESUME],
+        vec![ah_analytics::prevented_halts::leaf::PROXY_OVERLOAD_RESUME],
         "the resumed session is counted once: {recorded:?}; {context}"
     );
     run.cleanup();
@@ -937,7 +939,7 @@ async fn assert_turn_hold_cap_restarts_for_the_resumed_turn(path: ProxyPath) {
     );
     assert_eq!(
         recorded.prevented,
-        vec![ah_analytics::prevented_halts::kind::OVERLOAD_RESUME],
+        vec![ah_analytics::prevented_halts::leaf::PROXY_OVERLOAD_RESUME],
         "one prevented halt, the absorbed overload folded into it: {recorded:?}; {context}"
     );
     run.cleanup();
@@ -1024,7 +1026,7 @@ async fn assert_exhausted_wakes_send_no_prompt(path: ProxyPath) {
         "one probe per wake; {context}"
     );
     assert_eq!(prompt_requests(&run.request_log), 0, "no prompt; {context}");
-    // H6 D6, Verification bullet 4: the exhaustion is published as exactly
+    // H7 D6, Verification bullet 4: the exhaustion is published as exactly
     // one class-1 line on the session's notification queue, and the
     // episode prevented no halt.
     let lines = class_one_lines(&run.dir, &run.session_id).await;

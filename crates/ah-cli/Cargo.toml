@@ -264,6 +264,15 @@ path = "src/bin/workspace_link_probe.rs"
 name = "drive_alias_probe"
 path = "src/bin/drive_alias_probe.rs"
 
+# Test helper used by `crates/ah-cli/tests/workspace_tools_e2e.rs`
+# (`e2e_workspace_tool_found_after_tui_restart`): a fresh session-viewer
+# process with a new workspace-tools port for an existing session; and by
+# `crates/ah-cli/tests/split_routine_zellij.rs`, whose `split-tools` mode runs
+# the split routine from a viewer process inside a zellij pane.
+[[bin]]
+name = "workspace_tools_viewer_probe"
+path = "src/bin/workspace_tools_viewer_probe.rs"
+
 # Windows-only test helper used by
 # `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
 #  e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host`. Renames with
@@ -314,6 +323,10 @@ name = "milestone_lint_deployed_version_activation_docs"
 path = "tests/milestone_lint_installed_version_activation_docs.rs"
 
 [features]
+# APR-AREQ14: `ah server key-custody --decision-keys` holds approval
+# front-ends' decision keys in the TPM (ah-key-custody's `tpm` feature, which
+# links the tpm2-tss system libraries; Linux only). The Linux package enables it.
+key-custody-tpm = ["ah-key-custody/tpm"]
 # The attached viewer's `Ctrl+^ F4` program seam (AH_ATTACH_TUI_COMMAND), for
 # the test suite only: a production build ignores the variable.
 attach-tui-seam = []
@@ -531,6 +544,7 @@ ah-ipc = { workspace = true }
 # budget it tightens to (`health::key_custody`).
 ah-key-custody = { workspace = true }
 ah-lib-loader = { workspace = true }
+ah-link-surface = { workspace = true }
 ah-llm-cost = { workspace = true }
 # `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
 ah-llm-traffic = { workspace = true }
@@ -553,7 +567,7 @@ ah-named-starting-points = { workspace = true }
 # path that unlocks the device vault in order to hand credential material to a
 # locally launched agent, and a gate nothing calls is not a gate.
 ah-native-root = { workspace = true }
-# Agent Notification Channel M2: `ah agent monitor` is the stream reader of the
+# Agent Notification Channel M2: `ah agent notifications` is the stream reader of the
 # per-session event queue this crate owns (queue, event shape, and the
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
@@ -605,6 +619,9 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
+# HSS3: `ah search --sessions` parses its query with the session-search
+# language's one parser before it asks the hub.
+ah-search-query = { workspace = true }
 # CRED-AREQ11: every prompt that reads a secret (no echo on a terminal).
 ah-secret-prompt = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
@@ -625,6 +642,9 @@ ah-sudo-broker = { workspace = true }
 ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
 ah-unix-image = { workspace = true }
+# APR-AREQ14: `ah server key-custody` asks polkit about the front-end process
+# (`PolkitPresence::confirm_process`).
+ah-user-presence = { workspace = true }
 # M2 `ah logout` locks the local vault via ah-vault's session lock; `ah login`
 # checks vault presence to decide whether there is anything to lock.
 ah-vault = { workspace = true }
@@ -864,6 +884,7 @@ ah-migrate = { path = "../ah-migrate" }
 # OpenTelemetry M4: in-process OTLP/HTTP and OTLP/gRPC collectors.
 ah-otel = { workspace = true, features = ["test-support"] }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+ah-plugin-protocol = { workspace = true }
 # SDS15 `desktop_snapshot_cli`: the private headless session, fixture scene
 # and fake operator desktop `ah desktop snapshot` is tested in.
 ah-private-desktop = { workspace = true }
@@ -962,6 +983,9 @@ llm-api-proxy = { workspace = true, features = [
   "connector-broker-test-upstream",
 ] }
 mailparse = "0.14"
+# APR-AREQ12 (`tests/approvals_front_ends.rs`): a software decision key stands in
+# for the platform key store.
+p256 = { version = "0.13", features = ["ecdsa"] }
 pbkdf2 = "0.12"
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
@@ -999,6 +1023,10 @@ tui-testing = { workspace = true }
 # documented shapes on loopback for the daemon's real adapters.
 wiremock = "0.6"
 x509-parser = "0.16"
+# SAC-M8 (`tests/agent_config_sac_m8.rs`): Copilot CLI's interactive session
+# sends its model requests `Content-Encoding: zstd`, and the capture keeps the
+# body as sent, so the matrix decodes it to read what the agent sent.
+zstd = { workspace = true }
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on
 # `FsSnapshotsType::AgentHarborFsFuse` that only matters for downstream re-export

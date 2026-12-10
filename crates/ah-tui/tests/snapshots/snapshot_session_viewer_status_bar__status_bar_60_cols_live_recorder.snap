@@ -2,4 +2,4 @@
 source: crates/ah-tui/tests/snapshot_session_viewer_status_bar.rs
 expression: status_row(&narrow_live_recording())
 ---
- ? All shortcuts        3 halts • 5 changes        Ctrl+6 …
+ Ctrl+6 … ? All shortcuts               3 halts • 5 changes

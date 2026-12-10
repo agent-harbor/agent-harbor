@@ -89,18 +89,18 @@ pub(crate) fn spawn_logged(program: &Path, args: &[String], log: &Path) -> tokio
     spawn_logged_with_env(program, args, &[], log)
 }
 
-/// [`spawn_logged`] with `env` set on the process.
+/// [`spawn_logged`] with `env` added to the process's environment.
 pub(crate) fn spawn_logged_with_env(
     program: &Path,
     args: &[String],
-    env: &[(&str, &std::ffi::OsStr)],
+    env: &[(&str, std::ffi::OsString)],
     log: &Path,
 ) -> tokio::process::Child {
     let out = std::fs::File::create(log).expect("create process log");
     let err = out.try_clone().expect("clone process log");
     Command::new(program)
         .args(args)
-        .envs(env.iter().copied())
+        .envs(env.iter().map(|(name, value)| (*name, value)))
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -715,14 +715,26 @@ async fn launch(run: CodexRecordRun, options: CodexRecordOptions) -> Launched {
                 socket.display().to_string(),
             ];
             args.extend(run.proxy_args.iter().cloned());
-            // The recorder reading this socket reads the overload notices
-            // (HD-AREQ6): it declares so to a capture it starts itself
-            // (`AH_NOTIFICATION_OVERLOAD_HOLD`), and this proxy is started
-            // here, outside it, so the declaration is made here.
+            // The recorder declares the notification frames it reads to the
+            // command it records, and a capture launched inside that command
+            // inherits the declaration. This proxy is launched by the test,
+            // outside the recorded command, so the test declares for the
+            // recorder what it reads on this socket: the absorbed-hold reason
+            // (`AH_NOTIFICATION_HOLD_REASON`, Session-Analytics M7 D2) and the
+            // overload notices (`AH_NOTIFICATION_OVERLOAD_HOLD`, HD-AREQ6).
             forwarding_proxy = Some(spawn_logged_with_env(
                 &proxy,
                 &args,
-                &[("AH_NOTIFICATION_OVERLOAD_HOLD", socket.as_os_str())],
+                &[
+                    (
+                        "AH_NOTIFICATION_HOLD_REASON",
+                        socket.clone().into_os_string(),
+                    ),
+                    (
+                        "AH_NOTIFICATION_OVERLOAD_HOLD",
+                        socket.clone().into_os_string(),
+                    ),
+                ],
                 &proxy_log,
             ));
             let proxy_port = wait_for_port(&proxy_log, "listening on port").await;
