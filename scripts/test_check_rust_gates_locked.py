@@ -560,6 +560,96 @@ class RustGateLockingTests(unittest.TestCase):
         found = lock_writing_commands("bash -lc 'cargo.cmd build -p ah-cli\n")
         self.assertEqual([(1, "build")], [(call.line, call.subcommand) for call in found])
 
+    def test_an_unquoted_windows_path_to_cargo_is_seen(self) -> None:
+        r"""`C:\tools\cargo.exe build` is cargo, quoted or not.
+
+        A POSIX lexer reads an unquoted backslash as an escape and consumes it,
+        so the word became `C:toolscargo.exe`, whose basename is not `cargo`, and
+        the call vanished -- while the quoted and forward-slash spellings of the
+        same path were caught. All five rows of the M39 table must agree, and so
+        must the other ways a Windows path to cargo is spelled.
+        """
+
+        for spelling in (
+            r"C:\tools\cargo.exe build",
+            r'"C:\tools\cargo.exe" build',
+            "C:/tools/cargo.exe build",
+            "cargo.cmd build",
+            "dev-bin/cargo.cmd build",
+            r"c:\tools\cargo build",
+            r".\cargo.exe build",
+            r"..\dev-bin\cargo.cmd build",
+            r"dev-bin\cargo.cmd build",
+            r"\\server\share\cargo.exe build",
+            r"FOO=1 C:\tools\cargo.exe build",
+            r"nix develop -c C:\tools\cargo.exe build",
+            r'bash -c "C:\tools\cargo.exe build"',
+            r"echo ok && C:\tools\cargo.exe build",
+        ):
+            with self.subTest(spelling):
+                found = lock_writing_commands(spelling + "\n")
+                self.assertEqual(
+                    [(1, "build")],
+                    [(call.line, call.subcommand) for call in found],
+                    f"{spelling!r} was not recognised as a cargo invocation",
+                )
+
+        # The reported argv keeps the path as written, so a violation names the
+        # program the developer will find in the entry.
+        [call] = cargo_commands("C:\\tools\\cargo.exe build\n")
+        self.assertEqual(call.argv[0], "C:\\tools\\cargo.exe")
+
+    def test_an_unlocked_windows_path_call_fails_the_policy(self) -> None:
+        r"""End to end: an unquoted `C:\…\cargo.exe` hook entry is a violation."""
+
+        errors = validate_policy(
+            config_with("exec cargo clippy --locked --workspace"),
+            CLEAN_JUSTFILE,
+            two_hook_config("just lint-rust", r"C:\tools\cargo.exe run -q -p ah-cli --bin ah -- lint"),
+        )
+        self.assertTrue(
+            any(
+                "additional hook configuration" in error and "cargo run must use --locked" in error
+                for error in errors
+            ),
+            self.failure_context(errors),
+        )
+        errors = validate_policy(
+            config_with("exec cargo clippy --locked --workspace"),
+            CLEAN_JUSTFILE,
+            two_hook_config(
+                "just lint-rust", r"C:\tools\cargo.exe run --locked -q -p ah-cli --bin ah -- lint"
+            ),
+        )
+        self.assertEqual(errors, [], self.failure_context(errors))
+
+    def test_a_backslash_outside_a_windows_path_keeps_its_posix_meaning(self) -> None:
+        r"""Only a Windows-path-shaped *command word* reads `\` as a separator.
+
+        Everywhere else an unquoted `\x` means `x`, exactly as the shell runs
+        it: `ca\rgo` is cargo, `bu\ild` is the subcommand `build`, and a Windows
+        path to cargo in argument position is data, not a command.
+        """
+
+        for spelling, expected in (
+            (r"ca\rgo build", ["build"]),
+            (r"\cargo build", ["build"]),
+            (r"cargo bu\ild -p ah-cli", ["build"]),
+            (r"echo C:\tools\cargo.exe build", []),
+            (r"edit C:\tools\cargo.toml build", []),
+            (r"C:\tools\notcargo.exe build", []),
+            (r"C:\tools\cargo-nextest.exe build", []),
+        ):
+            with self.subTest(spelling):
+                self.assertEqual(
+                    expected,
+                    [call.subcommand for call in lock_writing_commands(spelling + "\n")],
+                )
+
+        # An escaped letter inside the pinning flag is still the pinning flag.
+        [call] = cargo_commands("cargo build --loc\\ked\n")
+        self.assertIn("--locked", call.argv)
+
     def test_a_just_delegation_through_a_windows_shim_is_followed(self) -> None:
         """`dev-bin/just.cmd` exists for the same reason `cargo.cmd` does."""
 

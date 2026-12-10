@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Keep repository-wide Rust gates from rewriting cross-platform lockfiles.
+r"""Keep repository-wide Rust gates from rewriting cross-platform lockfiles.
 
 `Cargo.lock` in this repository is a *cross-platform* resolution: it carries the
 union of the dependency graphs of every supported host target. Any cargo
@@ -58,6 +58,27 @@ after a fixed separator class, which simultaneously
 Tokenising fixes both directions at once: ``cargo`` inside a quoted string is one
 token among many and is never in command position, while a shell wrapper's script
 argument is recursed into deliberately, by name.
+
+Backslashes are the one place where POSIX lexing and a Windows hook entry
+disagree. Unquoted, ``\t`` is an escape whose only effect is to vanish, so a
+POSIX lexer reads ``C:\tools\cargo.exe build`` as the program
+``C:toolscargo.exe`` -- not cargo -- and the call would be invisible while its
+quoted and forward-slash spellings are caught. Such an *inert* escape (a
+backslash before a letter, digit, ``.``, ``_`` or ``-``) is therefore kept
+visible through the lexer, and its meaning is chosen by the word's role:
+
+* a **command word** shaped like a Windows path -- a drive (``C:\``), a dot
+  prefix (``.\``, ``..\``), or a basename carrying an executable suffix
+  (``dev-bin\cargo.cmd``, ``\\server\share\cargo.exe``) -- reads ``\`` as a
+  path separator, so its basename identifies the program;
+* every other word reads it exactly as the shell does: ``ca\rgo`` is ``cargo``,
+  ``cargo bu\ild`` builds, and a Windows path in *argument* position
+  (``echo C:\tools\cargo.exe build``) stays data.
+
+Every meaningful escape -- ``\<newline>``, ``\"``, ``\'``, ``\$``, ``\\``,
+``\ `` -- and everything inside quotes is lexed exactly as before, so the
+malformed-input behaviour (unbalanced quotes, line continuations, suffixed data
+words) is unchanged; the test suite pins both sides.
 
 Recursion is driven by three explicit tables -- :data:`_SHELL_RUNNERS` (a ``-c``
 argument is a shell *string*), :data:`_SCRIPT_FLAG_WRAPPERS` (a named flag whose
@@ -398,6 +419,29 @@ class CargoCall(NamedTuple):
 #: https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/path
 _EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".com", ".ps1")
 
+#: Stands in, between lexing and interpretation, for an unquoted backslash that
+#: POSIX would discard as an inert escape (see the module docstring). A
+#: Unicode private-use code point: shlex keeps it inside the word, and it does
+#: not occur in hook entries or recipe bodies -- one that did would be read as
+#: such a backslash, which only ever makes a Windows-shaped command word more
+#: visible.
+_INERT_ESCAPE = "\ue000"
+
+#: Characters before which an unquoted backslash is an inert escape: POSIX gives
+#: them no special meaning, so `\x` and `x` are the same word to the shell. These
+#: are also the characters Windows path components are made of. Anything else
+#: after a backslash (whitespace, a newline, a quote, `$`, another backslash, an
+#: operator) is a real escape and is left to the lexer.
+#:
+#: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html#tag_18_02_01
+_INERT_ESCAPED_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+)
+
+#: A command word that begins like a Windows path -- a drive (`C:\`) or an
+#: explicit relative prefix (`.\`, `..\`) -- written with marked backslashes.
+_WINDOWS_PATH_PREFIX = re.compile(rf"(?:[A-Za-z]:|\.\.?){_INERT_ESCAPE}")
+
 
 def _program_name(token: str) -> str:
     """Return the executable name a command-position token resolves to.
@@ -415,6 +459,74 @@ def _program_name(token: str) -> str:
         if lowered.endswith(suffix) and len(name) > len(suffix):
             return name[: -len(suffix)]
     return name
+
+
+def _mark_inert_escapes(text: str) -> str:
+    """Replace each unquoted inert-escape backslash in ``text`` by a mark.
+
+    Quote tracking follows POSIX and the lexer: nothing escapes inside single
+    quotes, and inside double quotes a backslash is skipped together with the
+    character after it (so `\"` does not close the string) and is kept
+    literally by the lexer anyway. Outside quotes, a backslash before one of
+    :data:`_INERT_ESCAPED_CHARACTERS` becomes :data:`_INERT_ESCAPE`; any other
+    escape is copied through for the lexer to honour.
+    """
+
+    out: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if quote == "'":
+            if character == "'":
+                quote = None
+            out.append(character)
+            index += 1
+            continue
+        if character == "\\":
+            following = text[index + 1 : index + 2]
+            if quote is None and following and following in _INERT_ESCAPED_CHARACTERS:
+                out.append(_INERT_ESCAPE)
+                index += 1
+                continue
+            out.append(text[index : index + 2])
+            index += 2
+            continue
+        if character == quote:
+            quote = None
+        elif quote is None and character in "\"'":
+            quote = character
+        out.append(character)
+        index += 1
+    return "".join(out)
+
+
+def _shell_value(token: str) -> str:
+    """Return a lexed token's value as the shell sees it: inert escapes vanish."""
+
+    return token.replace(_INERT_ESCAPE, "")
+
+
+def _command_word(token: str) -> str:
+    """Return the program path a command-position token names.
+
+    A token with no inert escape is its own value. One shaped like a Windows
+    path -- see :data:`_WINDOWS_PATH_PREFIX` and :data:`_EXECUTABLE_SUFFIXES` --
+    keeps its backslashes as written, which :func:`_program_name` reads as
+    separators. Any other token gets the POSIX reading, so `ca\\rgo` is still
+    `cargo` and `\\cargo` (the alias bypass) is too.
+    """
+
+    if _INERT_ESCAPE not in token:
+        return token
+    written = token.replace(_INERT_ESCAPE, "\\")
+    basename = written.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    suffixed = any(
+        basename.endswith(suffix) and len(basename) > len(suffix) for suffix in _EXECUTABLE_SUFFIXES
+    )
+    if suffixed or _WINDOWS_PATH_PREFIX.match(token):
+        return written
+    return _shell_value(token)
 
 
 def strip_shell_comment(line: str) -> str:
@@ -598,7 +710,9 @@ def shell_invocations(
         # ("don't") that would otherwise leave the lexer hunting for a closing
         # quote for the rest of the entry.
         buffered.append(strip_shell_comment(raw_line))
-        chunk = "\n".join(buffered)
+        # Inert escapes are marked before lexing so a Windows path survives it;
+        # the marked chunk is also what tokens are located in for line numbers.
+        chunk = _mark_inert_escapes("\n".join(buffered))
         try:
             tokens = _tokenize(chunk)
         except ValueError:
@@ -718,9 +832,16 @@ class _TokenLines:
 def _invocations_from_tokens(
     tokens: list[str], chunk: str, base_line: int, leaf_wrappers: frozenset[str]
 ) -> list[Invocation]:
-    """Walk a token stream, recording every command-position invocation."""
+    """Walk a token stream, recording every command-position invocation.
+
+    ``tokens`` may carry :data:`_INERT_ESCAPE` marks. Every decision is taken on
+    the shell value of a token except the program a command word names, which
+    :func:`_command_word` resolves; a recorded argv is that program word followed
+    by the shell values of its arguments.
+    """
 
     found: list[Invocation] = []
+    values = [_shell_value(token) for token in tokens]
     #: Tokens handed to a nested shell. They are recursed into in full, so the
     #: substitution sweep below must skip them or every finding is reported twice.
     scripts: set[str] = set()
@@ -729,7 +850,7 @@ def _invocations_from_tokens(
     index = 0
     at_command_position = True
     while index < len(tokens):
-        token = tokens[index]
+        token = values[index]
         if token in _COMMAND_SEPARATORS:
             at_command_position = True
             index += 1
@@ -738,7 +859,8 @@ def _invocations_from_tokens(
             index += 1
             continue
 
-        name = _program_name(token)
+        program = _command_word(tokens[index])
+        name = _program_name(program)
         if name in _SHELL_KEYWORDS:
             # Still a command position: `then cargo build` runs cargo.
             index += 1
@@ -754,15 +876,15 @@ def _invocations_from_tokens(
             # tokens. Skip to the closing brace so the command after it is still
             # read as a command.
             index += 1
-            while index < len(tokens) and not tokens[index].endswith("}}"):
+            while index < len(tokens) and not values[index].endswith("}}"):
                 index += 1
             index += 1
             continue
 
         end = index
-        while end < len(tokens) and tokens[end] not in _COMMAND_SEPARATORS:
+        while end < len(tokens) and values[end] not in _COMMAND_SEPARATORS:
             end += 1
-        argv = tokens[index:end]
+        argv = [program, *values[index + 1 : end]]
 
         # Script flags are tested before the argv-wrapper table because
         # `nix-shell` appears in both: `nix-shell --run 'cargo build'` passes a
@@ -798,7 +920,7 @@ def _invocations_from_tokens(
         index = end
         at_command_position = False
 
-    for token in tokens:
+    for token in values:
         if token not in scripts and token not in _COMMAND_SEPARATORS:
             found.extend(_substitution_invocations(token, positions, leaf_wrappers))
     return found
