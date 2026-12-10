@@ -1,7 +1,7 @@
 #+TITLE: Accepting an invitation reads no session, so anyone holding the link enrolls the invited account
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress fixed on platform claude/invitation-auth-session-required-uadml1 (3cc44ca266), pinned by agent-harbor claude/invitation-auth-session-required-uadml1; delete this record when it lands
   :recorded: 2026-12-10
   :observed_in: platform 863cec96bb (2026-12-07), =crates/ah-platform-api/src/invitation_handlers.rs=, =accept_invitation=; read while driving WBG-M8 on agent-harbor (WBG-M8 as landed, d0fa4d47d6)
   :area: =platform/crates/ah-platform-api/src/invitation_handlers.rs= (=accept_invitation=), =platform/crates/ah-platform-api/src/lib.rs= (=auth_router=)
@@ -66,3 +66,134 @@
   re-reads the signed-in address on any refusal and shows the switch state
   when it differs. A typed code would let it show that state without the
   extra read.
+
+* Fix
+
+  Platform =claude/invitation-auth-session-required-uadml1=, commit
+  =3cc44ca266= on =863cec96bb= (the pin =agents= carries). Spec:
+  [[file:../platform/specs/Platform-Commercial.md][platform/specs/Platform-Commercial.md]]
+  § "1.5 Accept Invitation" ("If already have account: sign in and join");
+  [[file:../platform/specs/Platform-Hosted-Front-Door-and-Identity.md][platform/specs/Platform-Hosted-Front-Door-and-Identity.md]]
+  § "Email and Password" ("Email verification before paid plan activation
+  and organization invitations");
+  [[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-46.
+
+  - =accept_invitation= first resolves the caller's session with
+    =authenticate_user=: the =__Host-ah_session= cookie session, whose
+    =X-CSRF-Token= the =csrf_protect= layer of =platform_router= checks, or
+    a bearer access token. It then reads the account's =email= and
+    =email_verified= from =users=, through =UserTableStorage=, which renders
+    the flag for the BOOLEAN column and the INTEGER one. It refuses before
+    the transaction starts, with a typed code in the auth surface's
+    ={error, message}= body (=AcceptRefusal=):
+    - no usable session (none, a bearer that does not validate, a
+      2FA-pending =pre_auth= cookie session, a deleted account): =401
+      sign_in_required=, before the token is looked up;
+    - a session whose email is not the invited address
+      (=is_invited_address=: equal after trimming, folding ASCII case only):
+      =403 invitation_account_mismatch=, naming no account;
+    - the invited address's account, unverified: =403 email_not_verified=.
+    An unknown or expired session cookie never reaches the handler. The CSRF
+    layer refuses it first with =401 unauthorized=, as on every cookie-bound
+    POST.
+  - The member is the session's user id. The =SELECT id FROM users WHERE
+    email = $1= lookup is gone. The "Please create an account first" answer
+    went with it, because sign-up does not carry the token back
+    (=platform/src/auth/SignupPage.tsx= reads only =email=; sign-in keeps
+    =?invite==). The seat-locked transaction is unchanged.
+  - The route stays on =auth_router=, under the public prefix that the front
+    door passes through. Its comment now says the accept is not public.
+
+* Tests
+
+  In =platform/crates/ah-platform-api/tests/team_integration.rs=, on
+  PostgreSQL with forced RLS. Each refusal asserts its status and code, a
+  body that names neither address and does not describe the organization,
+  =accepted_at= still NULL, and every =org_members= row unchanged. The
+  invited account then accepts, which shows the refusal did not burn the
+  invitation.
+
+  - =test_accept_invitation_without_a_session_is_refused_pg=: an anonymous
+    caller; the invited account's =pre_auth= cookie session with its CSRF
+    token (=401 sign_in_required=); the invited account's expired cookie
+    (=401 unauthorized=, from the CSRF layer).
+  - =test_accept_invitation_as_another_account_is_refused_pg=: another
+    verified account, by bearer and by cookie with CSRF.
+  - =test_accept_invitation_with_an_unverified_email_is_refused_pg=.
+  - =test_accept_invitation_as_the_invited_account_joins_as_the_session_user_pg=,
+    the control. The invitation is typed as ="  Invitee-Control@Test.COM "=,
+    the account is =invitee-control@test.com=, and an unverified decoy row
+    holds the invitation's exact string, on the free plan (2 seats). A cookie
+    without its CSRF header gets 403 and writes nothing; with the header the
+    accept returns 200, the member is the session's user, the decoy is not a
+    member, and the organization has 2 members.
+
+  The existing accept callers in =team_integration=,
+  =invite_to_team_integration= and =security_lifecycle_tests= now send the
+  invitee's own session. Unit tests in =invitation_handlers.rs= cover
+  =is_invited_address= (including U+212A KELVIN SIGN) and each refusal's
+  rendering.
+
+* Evidence after the fix
+
+  - Red at base: the tests of =3cc44ca266= over =invitation_handlers.rs= and
+    =lib.rs= of =863cec96bb=. All four new tests fail. The three refusal
+    tests get =200= in place of =401= or =403=, with the organization's id,
+    name and slug and the granted role in the body. In the control, the
+    session's user is not a member, because the decoy found by the
+    invitation's string was enrolled. The 16 other =team_integration= tests
+    pass, as do the 2 =invite_to_team_integration= and the 5
+    =security_lifecycle_tests= tests.
+  - Green at =3cc44ca266=: the four new tests pass.
+  - Mutations of =3cc44ca266=, each run once. Each turns exactly one test red:
+    - (i) a caller without a session is treated as the account found by the
+      invited address: the without-a-session test (=200=, expected =401=);
+    - (ii) any session is accepted: the another-account test (=200=,
+      expected =403=);
+    - (iii) the verified check is skipped: the unverified test (=200=,
+      expected =403=);
+    - (iv) the member is looked up by the invitation's email: the control
+      (the session's user is not a member).
+    Dropping the seat lock (=FOR NO KEY UPDATE=) was also run once, at head
+    and at base. =test_seat_limit_transactional_at_acceptance= stayed green
+    both times. Read from the test, not measured: it spawns its two
+    acceptances on a current-thread runtime over a two-connection pool, and
+    nothing makes them overlap.
+  - Gates at =3cc44ca266=, with an ephemeral PostgreSQL 16 as
+    =DATABASE_URL=:
+    - =cargo test -p ah-platform-api --test invite_to_team_integration=: 2
+      passed.
+    - =cargo test -p ah-platform-api --no-fail-fast= over =--lib= (803
+      passed), =team_integration= (20), =security_lifecycle_tests= (5),
+      =security_tests= (35), =auth_integration= (10), =m1_auth_pg= (15),
+      =m15_two_factor_pg= (10), =m15_sso_pg= (9), =m14a_threat_model= (1),
+      =org_integration= (9), =executor_integration= (9), =m7m8_billing_pg=
+      (9), =m9_usage_pg= (6), =tpwi_m29_pg_skip_gate= (1) and
+      =tpwi_m30_platform_origin_serves_no_surface= (4): all passed.
+      =m0b_schema_security= and =m0d_hosted_cell= failed in that run, with
+      "membership set is not exactly the one expected owner". Their tests
+      share the cluster-global =ah_crypto_executor= role, which nextest
+      serializes (the =shared-pgcrypto-authority= group). Run alone with
+      =--test-threads=1=, they pass: 22 and 3.
+    - =cargo fmt --check -p ah-platform-api=: clean.
+      =cargo clippy -p ah-platform-api -- -D warnings=: clean. The same lint
+      with =--profile test= over the lib and the three changed test targets
+      is clean too.
+
+* Remaining (not fixed here)
+
+  - The WebUI (WBG-M8's half) is unchanged. =createInviteAcceptPageVM.accept=
+    could branch on the typed =error= code and drop the extra
+    =signedInEmail= read: =invitation_account_mismatch= shows the AUTH-46
+    state, =sign_in_required= offers sign-in and keeps the token, and
+    =email_not_verified= asks for verification. Its
+    =setNeedsAccount(/create an account/i …)= has no server text left to
+    match, and neither has the same test in the platform's own
+    =platform/src/auth/InviteAcceptPage.tsx=. No WebUI test mocks a refused
+    accept, so none fails.
+  - =test_seat_limit_transactional_at_acceptance= does not catch a dropped
+    seat lock (see above). A test that holds the =orgs= row lock from a
+    second connection would.
+  - =crates/ah-rest-server/tests/hosted_boot_pg.rs=
+    =rest_server_invitation_accept_waits_for_concurrent_team_writes= was not
+    run here. It already sends the invitee's bearer, for a verified user.
