@@ -134,20 +134,28 @@
    :END:
 
 *** Deliverables
-    - [ ] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
-    - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
+    - [X] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
+    - [X] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
 
 *** Verification
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+      status: passing (2026-12-10, on 712c3a2b7: feed-authors.test.ts 4 passed, flipped from =it.fails= to =it=, with the control and two more cases: a session another account owns, and a display name (the viewer's or =native-session=) without an account id in a shared session; on ed09c8d88 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=)
+
+*** Implementation Details
+    - =humanAuthor= (=feed-items.ts=): a =user_input= with an account id is =self= only when it is the viewer's (=FeedOptions.self.id=), otherwise an =operator=; one with no account id is =self= only while the session has no human participant other than the viewer, otherwise an =operator= named by its =user_name=, or "Unknown" with the initials =?=. =SELF_NAMES= is gone: a display name alone never makes a row =self=.
+    - The feed's participants (=othersTookPart=, computed once per =toFeedItems=): the session's owner (=FeedOptions.owner=, an account id) and the account ids of its user inputs, sub-agent prompts left out. A viewer whose id is unknown matches none of them, so every identified input is then another participant's.
+    - The multi-author story's fixture (=AUTHORS_AND_MODELS=) gives the same roles before and after; a single-user recording, whose inputs carry no account id, stays =self=.
 
 *** Key Source Files
-    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
+    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =othersTookPart=, =FeedOptions.owner=.
+    - webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts - the Verification test, its control and the owner and display-name cases.
 
 *** Outstanding Tasks
-    - [ ] Make the test above pass and change its =it.fails= to =it=.
+    - [X] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] =activity-feed-recordings.test.tsx= and =gui-styles.test.ts= load recorded fixtures through the =ah= binary and did not run in the cloud session that implemented this; they run on the landing host.
+    - [ ] The task page passes neither =self= nor =owner= to the feed (=ActivityFeed.tsx=), so the viewer and the owner are known only where a story or test gives them; wiring the signed-in account and the session's owner is not part of this milestone.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
