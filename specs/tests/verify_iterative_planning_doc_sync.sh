@@ -163,7 +163,8 @@ pass "all linked iterative-planning templates exist on disk"
 # specs/Iterative-Planning-Risks.md R5 puts sub-agent failure inside a
 # planning session on the outer agent. The prompt carries that as an
 # operating principle headed "A failed sub-agent ...", and Phase F carries
-# the incomplete-session report. Markdown wraps sentences across lines, so
+# the incomplete-session report; Phases C and E carry the not-clean rule
+# where the rounds run. Markdown wraps sentences across lines, so
 # each section is flattened to one lower-case line with single spaces
 # before its phrases are matched.
 
@@ -187,8 +188,10 @@ flatten() {
 # Print one line per R5 requirement that outer-agent prompt file $1 does
 # not state; print nothing when it states them all.
 sub_agent_failure_gaps() {
-  local principle phase_f phrase
+  local principle phase_c phase_e phase_f phrase
   principle="$(md_section "$1" '^### [0-9]+[.] A failed sub-agent' | flatten)"
+  phase_c="$(md_section "$1" '^### Phase C' | flatten)"
+  phase_e="$(md_section "$1" '^### Phase E' | flatten)"
   phase_f="$(md_section "$1" '^### Phase F' | flatten)"
   if [[ -z "${principle}" ]]; then
     echo "no operating principle headed 'A failed sub-agent'"
@@ -204,9 +207,13 @@ sub_agent_failure_gaps() {
     [[ "${principle}" == *"${phrase}"* ]] ||
       echo "failed-sub-agent principle does not say: ${phrase}"
   done
-  [[ "${phase_f}" == *'incomplete'* ]] ||
+  [[ "${phase_c}" == *'a round with a failed reviewer is not a clean round'* ]] ||
+    echo "Phase C does not say a round with a failed reviewer is not clean"
+  [[ "${phase_e}" == *'a final review with a failed reviewer has not confirmed the file'* ]] ||
+    echo "Phase E does not say a final review with a failed reviewer has not confirmed the file"
+  [[ "${phase_f}" == *'the summary opens by saying that the session is incomplete'* ]] ||
     echo "Phase F does not report an incomplete session"
-  [[ "${phase_f}" == *'failed reviewer'* ]] ||
+  [[ "${phase_f}" == *'not clean because a failed reviewer did not report'* ]] ||
     echo "Phase F does not name rounds that were not clean because a reviewer failed"
 }
 

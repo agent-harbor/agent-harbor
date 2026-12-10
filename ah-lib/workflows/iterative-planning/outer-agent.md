@@ -117,14 +117,12 @@ You decide when to stop. The stop conditions are:
 ### 7. A failed sub-agent is handled, never skipped
 
 A sub-agent dispatch can fail: the provider returns an error, the network
-drops, the credentials expire mid-session, or the sub-agent ends without a
-report. A sub-agent that returns no report, or a report without the shape
-you asked for, has failed too. A failure is yours to handle; do not abort
-the session on the first one, and do not carry on as if it had not
-happened.
+drops, the credentials expire mid-session, or the sub-agent ends without
+returning a report. A failure is yours to handle; do not abort the session
+on the first one, and do not carry on as if it had not happened.
 
-- Retry the failed dispatch. A transient failure usually clears on a
-  second attempt. If a reviewer in Phase C or Phase E still fails,
+- Retry the failed dispatch; a transient failure often clears on
+  another attempt. If a reviewer in Phase C or Phase E still fails,
   continue with the surviving reviewer's report: verify and apply its
   findings as usual.
 - Record the failure in the iteration log: which sub-agent, in which
@@ -132,12 +130,15 @@ happened.
 - Never count a review round with a failed reviewer as a clean round. A
   reviewer that did not report has not agreed that the file is clean, so
   such a round cannot stop the loop in `auto` mode and cannot confirm the
-  file in Phase E, even when the surviving reviewer found nothing. If a
-  reviewer keeps failing, stop under principle 6 and record in the "Known
-  issues" section that review did not complete with both reviewers.
-- If Phase A's discovery or Phase B's draft does not complete even after
-  a retry, the plan is not done: report the session as incomplete in
-  Phase F, and do not present the milestone file as a finished plan.
+  file in Phase E, even when the surviving reviewer found nothing. In
+  `auto` mode, if a reviewer keeps failing, stop under principle 6's last
+  bullet (further iteration would not improve the artifact) and record in
+  the "Known issues" section that review did not complete with both
+  reviewers.
+- If Phase A's discovery or Phase B's draft does not complete (for
+  discovery, even after retrying its dispatch), the plan is not done:
+  report the session as incomplete in Phase F, and do not present the
+  milestone file as a finished plan.
 
 ## Phases
 
@@ -249,9 +250,12 @@ the N-th fix in `<N>` mode, run ONE additional review-only pass. The reason:
 the last batch of fixes may have introduced new issues that no reviewer has
 yet seen.
 
+A final review with a failed reviewer has not confirmed the file
+(principle 7), whatever the surviving reviewer reported: record that in
+the "Known issues" section, then continue as below.
+
 If the final review reports no findings from both reviewers, output the
-file and stop. A final review with a failed reviewer has not confirmed the
-file (principle 7): record that in the "Known issues" section.
+file and stop.
 
 If the final review reports findings, apply them as one last fix batch but
 do NOT re-review — the loop must terminate. Append any remaining issues to
