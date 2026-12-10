@@ -64,8 +64,11 @@ describe('LeaderboardPageView states', () => {
       readLeaderboard: () =>
         fail ? Promise.reject(new Error('timed out')) : Promise.resolve(coding),
     };
-    const vm = createLeaderboardPageVM(services);
-    render(() => <LeaderboardPageView {...vm} />);
+    let vm!: ReturnType<typeof createLeaderboardPageVM>;
+    render(() => {
+      vm = createLeaderboardPageVM(services);
+      return <LeaderboardPageView {...vm} />;
+    });
     await waitFor(() => expect(bodyRows()).toHaveLength(coding.ratings.length));
     fail = true;
     vm.onRetry();

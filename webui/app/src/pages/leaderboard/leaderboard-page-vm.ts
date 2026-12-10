@@ -73,6 +73,16 @@ function settled(data: LeaderboardData): ReadView {
   };
 }
 
+/** The state of a failed read: the error, over an earlier read's rows if any. */
+function failed(earlier: LeaderboardData | undefined, error: string): ReadView {
+  return {
+    status: 'error',
+    data: earlier,
+    stale: earlier !== undefined && earlier.ratings.length > 0,
+    error,
+  };
+}
+
 export type LeaderboardPageVM = LeaderboardPageViewProps;
 
 export function createLeaderboardPageVM(
@@ -90,6 +100,10 @@ export function createLeaderboardPageVM(
   // shows it while it runs, and keeps it (stale) when it fails. Another
   // filter's rows are never shown in this one's place.
   const lastGood = new Map<string, LeaderboardData>();
+  // Each filter set's failure since its last successful read: while a retry
+  // (or a return to the filter) reads again, the banner and the stale marking
+  // stay, so earlier rows never pass for current ones (ARENA-29).
+  const lastFailure = new Map<string, string>();
   // Only the latest read may settle the view: an answer to filters the user
   // has since left, or that arrives after the page is gone, is dropped.
   let latest = 0;
@@ -101,22 +115,23 @@ export function createLeaderboardPageVM(
     const seq = ++latest;
     const key = filtersKey(filters);
     const earlier = lastGood.get(key);
-    setView(earlier ? settled(earlier) : LOADING);
+    const failure = lastFailure.get(key);
+    if (!earlier) setView(LOADING);
+    else if (failure !== undefined) setView(failed(earlier, failure));
+    else setView(settled(earlier));
     // A service that throws instead of rejecting is a failed read too.
     new Promise<LeaderboardData>(resolve => resolve(services.readLeaderboard(filters))).then(
       data => {
         if (seq !== latest) return;
         lastGood.set(key, data);
+        lastFailure.delete(key);
         setView(settled(data));
       },
       (error: unknown) => {
         if (seq !== latest) return;
-        setView({
-          status: 'error',
-          data: earlier,
-          stale: earlier !== undefined && earlier.ratings.length > 0,
-          error: errorMessage(error),
-        });
+        const message = errorMessage(error);
+        lastFailure.set(key, message);
+        setView(failed(earlier, message));
       },
     );
   }

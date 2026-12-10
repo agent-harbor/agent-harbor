@@ -101,7 +101,10 @@ describe('arena: route and story are the same page', () => {
     );
     // The route opens on all languages; the coding story on Rust.
     const b = await signatureOf(story(leaderboardStories.CodingLeaderboard), rows);
-    const empty = await signatureOf(story(leaderboardStories.EmptyLeaderboard), () => undefined);
+    // The empty story opens loading (skeleton rows); compare its settled empty state.
+    const empty = await signatureOf(story(leaderboardStories.EmptyLeaderboard), () =>
+      expect(screen.getByText('No battles yet')).toBeTruthy(),
+    );
     expect(a.split('\n').length).toBeGreaterThan(5);
     expect(firstDifference(a, b)).toBeNull();
     expect(firstDifference(a, empty)).not.toBeNull();

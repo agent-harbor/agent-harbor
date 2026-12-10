@@ -56,11 +56,9 @@ describe('createLeaderboardPageVM read states', () => {
       expect(vm.status).toBe('loading');
       await settle();
       expect(vm.status).toBe('error');
-      expect(vm.status).not.toBe('empty');
       expect(vm.error).toContain('502 Bad Gateway');
       expect(vm.rows).toEqual([]);
       expect(vm.stale).toBe(false);
-      expect(typeof vm.onRetry).toBe('function');
 
       // Retry reads the same filters again; this time it succeeds.
       vm.onRetry();
@@ -138,6 +136,46 @@ describe('createLeaderboardPageVM read states, further cases', () => {
       await settle();
       expect(vm.category).toBe('coding');
       expect(names(vm.rows)).toEqual(CODING_RATINGS.map(r => r.modelName));
+      dispose();
+    });
+  });
+
+  it('keeps the banner and the stale marking while a retry of a failed filter runs', async () => {
+    await createRoot(async dispose => {
+      let fail = false;
+      let hold: (data: LeaderboardData) => void = () => {};
+      let held = false;
+      const services: LeaderboardServices = {
+        readLeaderboard: () => {
+          if (held) return new Promise(resolve => (hold = resolve));
+          return fail ? Promise.reject(new Error('timed out')) : Promise.resolve(CODING);
+        },
+      };
+      const vm = createLeaderboardPageVM(services);
+      await settle();
+      fail = true;
+      vm.onRetry();
+      await settle();
+      expect(vm.status).toBe('error');
+      expect(vm.stale).toBe(true);
+      // The retry hangs: the earlier rows stay under the banner, still stale.
+      held = true;
+      vm.onRetry();
+      await settle();
+      expect(vm.status).toBe('error');
+      expect(vm.stale).toBe(true);
+      expect(vm.error).toContain('timed out');
+      // Leaving the filter and coming back does not make them current either.
+      vm.onTimeRangeChange('7d');
+      vm.onTimeRangeChange('all');
+      expect(vm.status).toBe('error');
+      expect(vm.stale).toBe(true);
+      // Only a read that succeeds clears the failure.
+      hold(CODING);
+      await settle();
+      expect(vm.status).toBe('ready');
+      expect(vm.stale).toBe(false);
+      expect(vm.error).toBeUndefined();
       dispose();
     });
   });
