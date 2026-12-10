@@ -26,7 +26,7 @@
   |-----------+------+--------+-----------+-------|
   | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
   | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | completed |
-  | H7 | =gpu-server-002= | =overload-resume@anti-halting-mgr= | =~/ah/overload-resume/agent-harbor= | planned |
+  | H7 | =gpu-server-002= | =overload-resume@anti-halting-mgr= | =~/ah/overload-resume/agent-harbor= | completed |
 
 * Milestones
 
@@ -681,7 +681,7 @@
 
 ** H7: A session stopped by a provider overload resumes on its own
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: H1
    :complexity: medium
    :END:
