@@ -418,8 +418,18 @@ async fn cloud_cli_json_outputs() {
     assert_eq!(run.status, 0, "{}", run.stderr);
     assert!(run.stdout.contains("[8] "), "{}", run.stdout);
 
-    // send: one user message; the sequence number and duplicate flag.
-    let args = with(&["send", send_id.as_str(), "-", "--json"]);
+    // send: one user message; the sequence number and duplicate flag. The
+    // session is idle, so `send` would follow its provisioning; this test is
+    // not about that (`launch_past_the_container_limit_is_capacity_refused`
+    // is), so it does not follow.
+    let args = with(&[
+        "send",
+        send_id.as_str(),
+        "-",
+        "--json",
+        "--provision-wait",
+        "0",
+    ]);
     let run = env.run(&refs(&args), Some("please continue"), &mut log).await;
     assert_eq!(run.status, 0, "{}", run.stderr);
     let v = run.json();
@@ -666,6 +676,8 @@ async fn send_refuses_while_an_approval_is_pending() {
                 id.as_str(),
                 "carry on",
                 "--supersede-approval",
+                "--provision-wait",
+                "0",
                 "--json",
                 "--claude-config-dir",
                 dir.as_str(),

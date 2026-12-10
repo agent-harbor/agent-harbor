@@ -1,0 +1,57 @@
+#+TITLE: The cache-boundary fingerprint does not group Anthropic API keys by workspace or Vertex by project, so switching keys is charged as a cold reset
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/Prompt-Caching.md= ("What the audit settles for =upstream_account_fingerprint="); =AccountCredential= resolution in =crates/llm-api-proxy/src/account_cache.rs=; =SessionAccountAffinity= in =crates/ah-domain-types/src/session_account.rs=
+  :END:
+
+* Observed
+
+  Prompt-Caching.md settles the cache boundary the fingerprint stands for:
+  "Anthropic API keys group by *workspace* (=anthropic-workspace-id=),
+  OpenAI API keys by *organization* (=OpenAI-Organization=), Vertex by
+  *project*", and the probe protocol adds that when two accounts share a
+  cache "=upstream_account_fingerprint= must group them".
+
+  The proxy's fingerprint (=account_cache.rs=, the request-credential
+  resolution) is, in order: =chatgpt-account-id=, else the
+  =openai-organization= header, else the launcher's account label, else a
+  hash of the =Authorization= / =x-api-key= value itself. Nothing reads
+  =anthropic-workspace-id= or derives a Vertex project (=grep -rn
+  anthropic-workspace-id crates/= finds nothing). So two Anthropic API keys
+  of one workspace, or two OpenAI keys whose organization is implicit, get
+  different fingerprints, and =AccountCacheTracker= records the switch as
+  =cross_account_cache_cold_reset= although the provider serves the cache
+  across them.
+
+  Separately, =specs/Credentials-Management.md= (Session-to-Account
+  Affinity) has the affinity scorer treat labels sharing a fingerprint as
+  cache-compatible, but the durable =SessionAccountAffinity= record has no
+  fingerprint field; outside =llm-api-proxy= and =ah-llm-cost= nothing
+  carries =upstream_account_fingerprint=.
+
+* Expected
+
+  The fingerprint groups API keys by the boundary the spec names. The
+  workspace id is not a request header, so the grouping needs a source (a
+  response header, the key's admin metadata, or a configured workspace on
+  the credential); the spec should say which. Until then the spec should
+  not present the grouping as settled.
+
+* Evidence
+
+  - =grep -n 'group by \*\*workspace' specs/3rd-Party-Agents/Prompt-Caching.md=
+  - =grep -n -B12 -A30 'chatgpt-account-id' crates/llm-api-proxy/src/account_cache.rs=
+  - Test idea: in the =account_cache.rs= tests, resolve two credentials with
+    different =x-api-key= values configured as one workspace and feed
+    =AccountCacheTracker= A then B; the spec expects no cold reset.
+
+  Severity: medium (false cold-reset charges skew the cost and affinity
+  decisions the audit exists for).
+
+* Related
+
+  - =milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org= (RAR).
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).

@@ -3,6 +3,9 @@
 
 //! Agent start command implementation
 
+use crate::agent::launch_prompt_recorder::{
+    hand_launch_prompt_to_recorder, report_agent_start_to_recorder,
+};
 use crate::agent::launch_wait::LaunchWait;
 use crate::agent::launch_worktree::{GitWorktreeRemovedOnReturn, is_launch_owned_git_worktree};
 use ah_process_output::ReliableOutput;
@@ -1462,76 +1465,6 @@ pub(crate) fn first_turn_without_launch_prompt(composed: &str, typed: &str) -> O
     }
     let front = composed.strip_suffix(typed)?.strip_suffix('\n')?.trim();
     (!front.is_empty()).then(|| front.to_string())
-}
-
-/// How long `ah agent start` waits for its recorder to take the launch
-/// prompt. The recorder answers from its event loop at once.
-pub(crate) const LAUNCH_PROMPT_HANDOFF_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(5);
-
-/// Hand `prompt` to the recorder that owns this launch's terminal (the
-/// `ah agent record` whose IPC socket this process inherited), to type into
-/// the agent as a user message of its own after its first turn
-/// (`specs/Configuration.md` § "The launch prompt of an `assembly` launch").
-/// Sent before the agent starts.
-///
-/// `token` is the one the recorder handed the launch it records
-/// ([`ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV`]). A process that inherited
-/// only the recorder's socket (a launch the agent of an enclosing session
-/// makes of its own) has none, and is not the launch that recorder records.
-///
-/// Returns whether the recorder took it. Without a recorder of this launch
-/// (`--no-record`), or when it refuses or does not answer, the launch keeps
-/// the prompt in the agent's first turn.
-pub(crate) async fn hand_launch_prompt_to_recorder(
-    prompt: &str,
-    recorder_socket: Option<PathBuf>,
-    token: Option<&str>,
-) -> bool {
-    let (Some(socket), Some(token)) = (recorder_socket, token) else {
-        tracing::info!(
-            component = "ah-cli",
-            operation = "launch_prompt",
-            "no recorder owns the agent's terminal for this launch (no recorder socket, or no \
-             token from it), so the launch prompt stays in the agent's first turn, behind the \
-             session preamble"
-        );
-        return false;
-    };
-    let client = ah_recorder::ipc::IpcClient::new(socket.clone());
-    let refused = match tokio::time::timeout(
-        LAUNCH_PROMPT_HANDOFF_TIMEOUT,
-        client.notify_launch_prompt(token, prompt),
-    )
-    .await
-    {
-        Ok(Ok(response)) if response.is_success() => {
-            tracing::info!(
-                component = "ah-cli",
-                operation = "launch_prompt",
-                "the recorder holds the launch prompt; the agent's first turn carries the \
-                 session preamble alone"
-            );
-            return true;
-        }
-        Ok(Ok(response)) => format!(
-            "the recorder refused it: {}",
-            response.error_message().unwrap_or_default()
-        ),
-        Ok(Err(error)) => format!("could not reach the recorder: {error}"),
-        Err(_) => format!(
-            "the recorder did not answer within {:?}",
-            LAUNCH_PROMPT_HANDOFF_TIMEOUT
-        ),
-    };
-    tracing::warn!(
-        component = "ah-cli",
-        operation = "launch_prompt",
-        socket = %socket.display(),
-        reason = %refused,
-        "the launch prompt stays in the agent's first turn, behind the session preamble"
-    );
-    false
 }
 
 /// Every agent `ah agent start` can run locally — for the questions that are
@@ -4552,6 +4485,15 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
 
+    /// The recorder that holds this launch's prompt, to type after the
+    /// agent's first turn ([`hand_launch_prompt_to_recorder`]): its IPC
+    /// socket and the token it handed this launch. Set by `run` when the
+    /// recorder took the prompt, and read when the agent is started
+    /// ([`Self::prepare_agent_command_with_optional_request_capture`]) to
+    /// tell the recorder the prompt's hold starts. Not a flag.
+    #[arg(skip)]
+    pub launch_prompt_recorder: Option<(PathBuf, String)>,
+
     /// The session prompt's notification section (ANC-AREQ4;
     /// [`super::notification_prompt`]) when it could not be delivered at
     /// launch because the launch had no initial turn: it rides the first
@@ -4936,6 +4878,12 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
     // the capture inside the sandbox sends them only where it is declared.
     "AH_NOTIFICATION_USAGE_TIMING",
+    // The same for the capture's overload notices (HD-AREQ6,
+    // `ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`).
+    "AH_NOTIFICATION_OVERLOAD_HOLD",
+    // Its cap on one turn's total overload hold, read by the capture
+    // (HD-AREQ7, `ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV`).
+    "AH_OVERLOAD_MAX_TURN_HOLD_MS",
     // The same declaration for the capture's absorbed-hold reason frames
     // (`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`).
     "AH_NOTIFICATION_HOLD_REASON",
@@ -5885,19 +5833,18 @@ impl AgentStartArgs {
     /// rather than an endpoint of its own.
     fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
         use ah_agents::request_capture::{
-            CaptureLaunch, process_env, provider_endpoint_overridden_in_env,
-            transparent_request_capture_enabled_in_process_env,
+            CaptureLaunch, transparent_request_capture_enabled_in_process_env,
         };
         let capture_is_the_route = self.custom_llm_api_capture_backend(agent_software).is_some();
         let flag_is_set =
             |value: &Option<String>| value.as_deref().is_some_and(|value| !value.trim().is_empty());
-        let endpoint_overridden = (!capture_is_the_route && flag_is_set(&self.llm_api))
-            || flag_is_set(&self.llm_api_proxy_url)
-            || provider_endpoint_overridden_in_env(agent_software, process_env);
+        // An endpoint of the launch's own (`--llm-api`, a base-URL variable)
+        // is captured and forwarded to (HL24); only an Agent Harbor proxy,
+        // which captures itself, leaves the launch unwrapped.
         transparent_request_capture_enabled_in_process_env(CaptureLaunch {
             monitoring_enabled: !self.no_monitoring,
             capture_is_the_route,
-            endpoint_overridden,
+            endpoint_is_agent_harbor_proxy: flag_is_set(&self.llm_api_proxy_url),
         })
     }
 
@@ -6366,6 +6313,9 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
     ) -> anyhow::Result<PreparedAgentCommand> {
+        // Every local launch starts the agent's command once this returns:
+        // the recorder holding the launch prompt starts its hold now.
+        report_agent_start_to_recorder(self.launch_prompt_recorder.as_ref()).await;
         // Remote LLM proxy (milestone M5): the agent runs behind the device
         // relay instead, whatever `--no-monitoring` says. The relay is a
         // wrapper with an `--out-dir` like the capture wrapper, which the
@@ -6574,6 +6524,9 @@ impl AgentStartArgs {
             Some(version) => version,
             None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
         };
+        // HL24: the capture forwards to the launch's own endpoint.
+        let own_endpoint =
+            crate::agent_launchers::launch_own_endpoint(agent_software, prepared.as_std());
         let wrapped = crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
             agent_software,
             child_program,
@@ -6581,6 +6534,7 @@ impl AgentStartArgs {
             &session_id,
             agent_version.as_deref(),
             self.custom_llm_api_capture_backend(agent_software),
+            own_endpoint.as_deref(),
             codex_auth,
             // The Linux sandbox arm runs this command (the wrapper) inside the
             // namespace sandbox, as it does the remote relay above, and the
@@ -10925,6 +10879,10 @@ impl AgentStartArgs {
             .await
             {
                 config.prompt = Some(first_turn);
+                // The prompt's hold starts when the agent does
+                // (`report_agent_start_to_recorder`).
+                self.launch_prompt_recorder =
+                    recorder_socket.clone().zip(launch_prompt_token.clone());
             }
         }
 

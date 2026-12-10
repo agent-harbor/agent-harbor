@@ -262,12 +262,18 @@ pub fn spawn_crash_recovery_loop(
     lease_ttl_secs: i64,
     default_salvage_window: Duration,
     interval: Duration,
+    gate: crate::daemon::replica::SingletonGate,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
+            // FHA-M8 (G5): with peers on the database, one replica at a time
+            // runs crash recovery, under its singleton lease.
+            if gate.held().is_none() {
+                continue;
+            }
             let report = crash_recovery_pass(
                 &pool,
                 &cell_id,

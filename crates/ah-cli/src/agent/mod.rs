@@ -34,6 +34,7 @@ pub mod fs;
 pub mod fuzzy_select;
 pub mod issue;
 pub mod launch_credentials;
+pub(crate) mod launch_prompt_recorder;
 /// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
 /// signal forwarding, exit status and the adopted row's settlement.
 pub(crate) mod launch_wait;

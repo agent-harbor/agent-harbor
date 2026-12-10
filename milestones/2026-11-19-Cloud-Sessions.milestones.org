@@ -261,21 +261,29 @@
    :complexity: medium
    :END:
 
-   Serves CLD-AREQ5, CLD-AREQ6 and CLD-AREQ14 (the `<label>-cloud` full-login label). Executor: =m3:cld-live-login@cloud-mgr=, workspace =~/ah/cld-live-login=. Live steps run on m1-mini by =cloud-accounts@cloud-mgr=.
+   Serves CLD-AREQ5, CLD-AREQ6 and CLD-AREQ14 (the `<label>-cloud` full-login label). Executor: =nixos-ci-bare-003:cld-live-login@cloud-mgr=, workspace =~/ah/fixes/cld-live-login= (moved from m3 on 2026-12-10; m3 builds the macOS binary). Live steps run on m1-mini by =cloud-accounts@cloud-mgr=.
+
+   Notes (2026-12-10): landed on agents in three rounds: 7c692055a888 (the mint's consent origins, reauth-required, the early setup-token refusal, the host-side canary delete, held logins for preflight/launch/watch, the person's consent), 0abed1535a29 (also: the person's sign-in in the same window, cloud.launch.environment seeded as remote.defaultEnvironmentId, onboarding seeded and onboarding_required, capacity_refused at org_container_limit for launch and send, no five_hour window = no 5-hour cap, a repository preflighted on its first launch, --batch-size 1, 512 repositories, floor 0 documented). Design: Claude-Code-Web.md § "Design: live full login, canary and held logins (CLD-M6)". The macOS binary of 0abed1535a29 is on m1-mini at =~/ah/cloud-ops/bin/ah= (sha256 12b5d7fe874e). Live: the canary passed on zk-metacraft-labs-com-cloud with the host-side delete and ran in its ah-cloud environment; the live mint and =live_full_login_lists_sessions= are not run yet (the operator logged the accounts in with =claude auth login= and a person's Authorize click). Live facts behind the design: an imported claude.ai session always lands on =/login?reauth=1=; Authorize needs an hCaptcha attestation, so the consent click is a person's. Open: issues/2026-12-10-ah-cloud-watch-refreshes-a-held-login-only-with-an-account-and-no-config-dir.org, issues/2026-12-10-the-full-login-mints-action-needed-notice-reaches-only-stderr.org; pushes from the =repro branch= workspace fail the pre-push repro check (reprobuild-pm issue 2026-12-06-the-recipe-compile-refuses-libraries-at-the-engines-own-pins-as-another-revision-set), so this work landed from a worktree of the legacy root.
 
 *** Deliverables
-    - [ ] The mint follows the live =claude.com/cai/oauth/authorize= → =claude.ai/oauth/authorize= hop (307): both origins the Claude Code bundle names are consent origins; a =claude.ai/login?reauth=1…= page is never consent.
-    - [ ] A setup-token target account is refused before the browser opens, naming the parallel =<label>-cloud= label.
-    - [ ] The canary: the session pushes =claude/canary-<account>=, the launch host deletes it (CLD-AREQ5); the preflight table's =canary= row matches.
+    - [X] The consent page is handed to a person in the visible window, who clicks Authorize; the mint never clicks it on claude.ai (hCaptcha attestation, not worked around).
+    - [X] The mint follows the live =claude.com/cai/oauth/authorize= → =claude.ai/oauth/authorize= hop (307): both origins the Claude Code bundle names are consent origins; a =claude.ai/login?reauth=1…= page is never consent.
+    - [X] A setup-token target account is refused before the browser opens, naming the parallel =<label>-cloud= label.
+    - [X] The canary: the session pushes =claude/canary-<account>=, the launch host deletes it (CLD-AREQ5); the preflight table's =canary= row matches.
     - [ ] =AccountLogins= materializes the held login under the held lock before each preflight, launch and watch pass (CLD-M3's open deliverable).
+    - [X] Launches run in the account's ah-cloud environment (remote.defaultEnvironmentId), on an onboarded config dir (onboarding_required otherwise), and report the container limit as capacity_refused (launch and send).
+    - [X] Launch is usable as the main path: a repository is preflighted on its first launch, headroom is checked per launch (--batch-size 1), a preflight lists up to 512 repositories, and headroom-floor may be 0 (drain before claim).
     - [ ] A macOS aarch64 binary handed to m1-mini (=~/ah/cloud-ops/bin/ah=); one account minted, materialized, listed and preflighted live.
 
 *** Verification
+    - test_name: full_login_consent_is_handed_to_a_person
+      description: with --consent-by person the driver recognises the consent page and does not click it; the person's approval (played through the simulated provider) completes the mint; --headless is refused with it
+      status: pending
     - test_name: consent_follows_the_claude_com_redirect_to_claude_ai
       description: the mock authorize endpoint answers 307 to a second origin; the consent page is reached and approved there
       status: pending
     - test_name: claude_ai_login_page_after_redirect_is_not_signed_in
-      description: the claude.ai reauth login page after the hop classifies as not signed in (or reauth required), never as consent
+      description: the claude.ai reauth login page after the hop classifies as reauth-required, never as consent
       status: pending
     - test_name: setup_token_target_refused_before_the_browser
       description: no browser process starts for a setup-token target account, and the error names the <label>-cloud remedy
@@ -285,6 +293,21 @@
       status: pending
     - test_name: account_logins_materialize_the_held_login
       description: preflight, launch and watch read a login materialized from the vault under the held lock, refreshed when it expires soon
+      status: pending
+    - test_name: full_login_sign_in_is_handed_to_a_person
+      description: with --consent-by person the mint hands claude.ai's reauth page to the person in the same window, waits for the window to return to consent, then hands over the consent; it clicks neither
+      status: pending
+    - test_name: launch_runs_in_the_configured_environment
+      description: cloud.launch.environment = "ah-cloud" is resolved through the account's environment list and seeded as remote.defaultEnvironmentId before claude --cloud runs; an unknown name refuses (environment_unavailable) before any run
+      status: pending
+    - test_name: a_fresh_config_dir_is_onboarded_and_a_first_run_screen_is_named
+      description: the launcher seeds hasCompletedOnboarding and a theme; a first-run screen ends the run as onboarding_required at once, never a launch timeout
+      status: pending
+    - test_name: launch_past_the_container_limit_is_capacity_refused
+      description: a failed provision with org_container_limit (the captured event) makes the launch refuse as capacity_refused and records the session failed
+      status: pending
+    - test_name: a_repository_is_preflighted_on_its_first_launch
+      description: a launch into a repository the account's fresh, passing preflight did not check runs repo-access for it, records the preflight again with it (age kept) and launches; a repository that fails refuses as repo_access_failed
       status: pending
     - test_name: live_full_login_lists_sessions
       description: on m1-mini, a full login minted for one account lists its cloud sessions with HTTP 200 and passes ah cloud preflight against agent-harbor/ah-cloud-canary (live)
@@ -324,25 +347,32 @@
    Serves CLD-AREQ6 as amended on 2026-12-10. Executor: =m3:cld-mail-login@cloud-mgr=, workspace =~/ah/cld-mail-login=. The source's design goes in Email-Login-Link-Forwarding.md.
 
 *** Deliverables
-    - [ ] An Apple Mail login-mail source: Mail's Envelope Index opened read-only in place (WAL rows included, never copied) and the message's =.emlx=; a missing Full Disk Access is a named failure.
-    - [ ] Every channel matches the recipient (=To:=) and extracts only the =https://claude.ai/magic-link#…= link of the real mail shape (no code fallback).
+    - [x] An Apple Mail login-mail source: Mail's Envelope Index opened read-only in place (WAL rows included, never copied) and the message's =.emlx=; a missing Full Disk Access is a named failure.
+    - [x] Every channel matches the recipient (=To:=) and extracts only the =https://claude.ai/magic-link#…= link of the real mail shape (no code fallback).
     - [ ] =ah credentials relogin= and the mint's reauth step use it on m1-mini.
 
 *** Verification
     - test_name: real_mail_shape_yields_only_the_magic_link
       description: a scrubbed fixture of the real sign-in mail (first URL www.w3.org, tracking links, no code) yields exactly the magic link
-      status: pending
+      file: crates/ah-credentials/tests/login_mail_shape_cld_m8.rs
+      status: passing
     - test_name: mail_to_another_account_is_ignored
       description: a sign-in mail addressed to another account, arriving in the same window, is never used
-      status: pending
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
     - test_name: envelope_index_rows_in_the_wal_are_seen
       description: a real SQLite file in WAL mode with an uncheckpointed row is read without copying it
-      status: pending
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
     - test_name: missing_full_disk_access_is_a_named_failure
       description: without access to Mail's store the source fails with its own error, never "no mail"
-      status: pending
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
     - test_name: live_relogin_via_apple_mail
       description: on m1-mini, one account signs in through its magic link read from Apple Mail and its full login is re-minted (live)
+      status: pending
+    - test_name: live_mail_arrives_for_each_of_28_addresses
+      description: on m1-mini, for each account, a requested sign-in mail is found by `apple-mail-check` on the mail hosts (m1-mini, m4) without spending it, recorded per address in ~/ah/cloud-ops/accounts.md (live)
       status: pending
 
 ** CLD-M9: GitHub connection as zah

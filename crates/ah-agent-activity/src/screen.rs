@@ -26,6 +26,14 @@ pub enum PromptFrame {
     /// The input is a block of `┃` rows whose last row sits on a `╹▀▀▀` edge
     /// (OpenCode); the prompt text is the bar, since the agent draws no glyph.
     BarBlock,
+    /// The composer is a block the agent draws in a background colour alone,
+    /// with no glyph for its edges (Cursor CLI 2026.11.10-731fb78, measured in
+    /// SAC-M8 on 2026-12-10): in the screen's text the input row is the prompt
+    /// after the row's indentation (`  → …`), with the block's blank padding
+    /// row directly above and directly below it, and only the agent's model
+    /// and workspace rows under the block. A slash-command menu points at its
+    /// selected row with the same glyph, between other rows of the menu.
+    Padded,
 }
 
 /// What the visible `screen` text shows.
@@ -67,6 +75,7 @@ pub fn classify_screen(
             boxed_composer_end(&rows, row, glyph)
                 .is_some_and(|end| window_holds(&rows, end, MAX_ROWS_BELOW_EDGE))
         }),
+        PromptFrame::Padded => padded_composer_row(&rows, glyph).is_some(),
         PromptFrame::BarBlock => rows
             .iter()
             .rposition(|row| row.trim_start().starts_with("╹▀"))
@@ -80,9 +89,10 @@ pub fn classify_screen(
 }
 
 /// How many non-blank rows may sit below an input row that has no edge to
-/// follow (codex), or below opencode's edge: the measured idle screens have at
-/// most three (a status line and hints, or opencode's hint row and working
-/// directory), and the stale echo of a submitted message (`❯ say hi`) that a
+/// follow (codex), below opencode's edge, or below Cursor CLI's padded block:
+/// the measured idle screens have at most three (a status line and hints,
+/// opencode's hint row and working directory, or Cursor CLI's model and
+/// workspace rows), and the stale echo of a submitted message (`❯ say hi`) that a
 /// dialog leaves above itself has nine or more rows of dialog below it (Claude
 /// Code's and codex's permission boxes, `tests/fixtures/dialogs/`).
 const MAX_ROWS_BELOW_PROMPT: usize = 4;
@@ -141,7 +151,7 @@ fn ruled_composer_end(rows: &[&str], row: usize, glyph: &str) -> Option<usize> {
 /// A composer in a box: every row from the input row to the closing `╰` row
 /// starts with the box's wall `│` and is no menu row, above it as below. The end
 /// is the row after the `╰` row.
-fn boxed_composer_end(rows: &[&str], row: usize, glyph: &str) -> Option<usize> {
+pub(crate) fn boxed_composer_end(rows: &[&str], row: usize, glyph: &str) -> Option<usize> {
     // The input row is the last pointer row of the box, so a menu's earlier
     // options are above it: the rows over it inside the box must be none either.
     for above in rows[..row].iter().rev().take_while(|r| r.trim_start().starts_with('│')) {
@@ -160,6 +170,29 @@ fn boxed_composer_end(rows: &[&str], row: usize, glyph: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// The input row of a [`PromptFrame::Padded`] composer: the last row that
+/// starts with `glyph` after its indentation, at a word boundary, when it is
+/// the composer's. It is when the rows directly above and below it are blank
+/// (the block's padding, which the screen's text gives as blank rows) and at
+/// most [`MAX_ROWS_BELOW_PROMPT`] non-blank rows follow (the agent's model and
+/// workspace rows). A later row with the glyph (a menu's pointer) decides
+/// against an earlier composer, as in [`last_prompt_row`]; a pointer row has
+/// rows of its menu beside it, and a draft of several rows has text directly
+/// below its first, so neither is read as the input row.
+pub(crate) fn padded_composer_row(rows: &[&str], glyph: &str) -> Option<usize> {
+    let blank = |row: Option<&&str>| row.is_some_and(|row| row.trim().is_empty());
+    let index = rows.iter().rposition(|row| {
+        row.trim_start()
+            .strip_prefix(glyph)
+            .is_some_and(|rest| rest.chars().next().is_none_or(char::is_whitespace))
+    })?;
+    (index > 0
+        && blank(rows.get(index - 1))
+        && blank(rows.get(index + 1))
+        && window_holds(rows, index + 2, MAX_ROWS_BELOW_PROMPT))
+    .then_some(index)
 }
 
 /// The index of the last row that is an input line: starts with the prompt

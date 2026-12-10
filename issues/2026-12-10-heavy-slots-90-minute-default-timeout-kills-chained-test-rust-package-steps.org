@@ -1,0 +1,48 @@
+#+TITLE: heavy-slot's 90-minute default timeout kills chained test-rust-package steps
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: gpu-server-002, agent-harbor =overload-resume= (Halt-Discovery H7 D6b review), 2026-12-09
+  :area: =heavy-slot= (=bin/heavy-slot= in the dotfiles repo, =~/dotfiles/bin/heavy-slot=); agent-harbor's =just test-rust-package= recipes
+  :owner: the dotfiles repository (=github.com/zah/dotfiles=), which owns =heavy-slot=; the recipe side is agent-harbor's
+  :END:
+
+* Observed
+
+  - =heavy-slot= runs each step under =timeout --kill-after=60s 90m= unless
+    =--timeout= is passed (=bin/heavy-slot=, the usage text and
+    =timeout_arg=90m=).
+  - The H7 D6b reviewer ran several =just test-rust-package <pkg>= runs
+    chained in one heavy-slot step (ah-recorder, ah-core, ah-analytics,
+    ah-rest-api-contract). Each run rebuilds the test helper binaries, so the
+    chain passed 90 minutes; =timeout= killed the step during
+    ah-rest-api-contract and it exited 124. The packages that had finished
+    passed; the killed one had to be rerun as its own step.
+  - The only sign is exit 124 at the end of the step's log: heavy-slot
+    prints nothing that names the timeout as the cause, so a reader can take
+    it for a test failure or a hang.
+
+* Expected
+
+  A long but progressing step is the normal case for these recipes on a
+  loaded host, and heavy-slot's own purpose is to admit heavy steps, not to
+  cut them short. A step killed by heavy-slot's timeout should say so
+  plainly, and the default should fit the heavy steps it is used for, or
+  each caller should be told to size =--timeout=.
+
+* Notes
+
+  - Owner: =heavy-slot= is a dotfiles tool, not agent-harbor code; the
+    timeout default and its message belong in the dotfiles repository. This
+    issue is recorded here because the failure shows in agent-harbor's test
+    recipes.
+  - heavy-slot side: print "heavy-slot: step killed after <T> (--timeout)"
+    when =timeout= returns 124 or 137, and consider a longer default or a
+    default derived from the step's learned duration (it already keeps
+    RunQuota statistics per step key).
+  - agent-harbor side: the per-run helper rebuild that makes chained runs
+    slow is
+    [[file:2026-11-24-the-llm-api-proxy-setup-script-recompiles-ah-lib-loader-and-its-dependents-on-every-package-run.org][the setup-script recompile issue]].
+  - Workaround used in H7 (not a fix): one package per heavy-slot step.

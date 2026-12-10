@@ -575,6 +575,72 @@ ENVIRONMENT (hub database)
                               import). The notification routing store
                               and inbox are in the PostgreSQL database.
 
+ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
+  AH_COORDINATION_MODE        `single-node` (the default) or
+                              `db-claimed`. `db-claimed` makes this
+                              server one of several active-active
+                              replicas of one hub on one PostgreSQL
+                              database (FHA-AREQ1) and needs
+                              AH_HUB_POSTGRES_URL. Each replica holds a
+                              node lease (its `server_nodes` row,
+                              renewed in database time every third of
+                              AH_NODE_LEASE_TTL_SECS) and owns the
+                              sessions its executor claims or resumes,
+                              which may be sessions a peer inserted (a
+                              session no executor has claimed yet
+                              belongs to the replica that inserted it).
+                              Every path that makes a session live
+                              (provisioning, running or resuming)
+                              records the replica as its owner in the
+                              same transaction, so no replica ever sees
+                              a live session without its owner. At
+                              start it
+                              reconciles only the sessions it owns, in
+                              both the database and its recordings
+                              directory: a peer's sessions are left
+                              alone.
+                              A restart within the lease keeps the
+                              replica's own sessions running for one
+                              lease lifetime (the reconnect grace)
+                              before reconciling them. A start adopts
+                              the sessions of every replica whose lease
+                              has expired, which includes a node with no
+                              lease row at all; those are reconciled at
+                              once. It also adopts every running,
+                              provisioning or resuming session that has
+                              no owner,
+                              as a single-node hub leaves them after a
+                              cutover to replicas (a single-node server
+                              records no owners), and reconciles those
+                              after one lease lifetime, so a runner that
+                              survived the cutover can reattach. A
+                              session held for the grace is reconciled
+                              only if the replica still owns it when the
+                              grace ends: a peer may have claimed or
+                              resumed it meanwhile. Of
+                              replicas starting together, exactly one
+                              adopts each session. A direct session is
+                              never adopted. Any other value is refused.
+                              A replica upgrades by rolling restart
+                              (FHA-AREQ4), never by in-place hand-over:
+                              a new build started by an in-place exec
+                              in `db-claimed` mode stops before its
+                              first database write, migration, lease or
+                              ownership claim. It fails the hand-over,
+                              and the previous build keeps serving
+                              (approved 2026-12-09 by operator,
+                              relayed by agent-upgrades).
+  AH_NODE_ID                  This replica's id: stable across its
+                              restarts, distinct between replicas.
+                              Required in `db-claimed` mode; a single
+                              node defaults to `<hostname>-<pid>`.
+  AH_DEPLOYMENT_ID            The deployment the replicas form, carried
+                              on its leases and cloud resources.
+                              Required in `db-claimed` mode; a single
+                              node defaults to `ah-local`.
+  AH_NODE_LEASE_TTL_SECS      The node lease's lifetime, at least 3.
+                              Default: 30.
+
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).

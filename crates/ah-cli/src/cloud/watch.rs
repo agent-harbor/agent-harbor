@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use ah_claude_cloud::api::{Session, SortOrder, timestamp_ms};
 use ah_claude_cloud::client::{ApprovalAnswer, DEFAULT_MAX_LIST_PAGES};
+use ah_claude_cloud::login::AccountLogin;
 use ah_claude_cloud::state::{CloudState, DerivedState, EventFacts, PendingAction};
 use ah_claude_cloud::watch::{
     CloudEvent, DEFAULT_SILENT_AFTER_MS, KIND_APPROVAL_ANSWERED, KIND_LIMIT_FOLLOW_UP,
@@ -987,9 +988,60 @@ fn print_events(ctx: &Ctx, events: &[CloudEvent]) -> CmdResult<()> {
 }
 
 /// `ah cloud watch`.
+/// The held login a watch materializes before each pass (spec
+/// Claude-Code-Web.md § "Held logins behind `AccountLogins`"): with
+/// `--account <label>` and no `--claude-config-dir`, when the credential
+/// registry holds a Claude account named `label`. `None` otherwise: the
+/// watch then reads the login it is given, as before.
+async fn held_watch_login(
+    ctx: &Ctx,
+    args: &WatchArgs,
+) -> CmdResult<Option<(super::launch::HeldLogins, String, AccountLogin)>> {
+    let label = match (&args.common.account, &args.common.claude_config_dir) {
+        (Some(label), None) if !label.trim().is_empty() => label.clone(),
+        _ => return Ok(None),
+    };
+    let logins = super::launch::HeldLogins::of(ctx)?;
+    match logins.held(&label).await {
+        Ok(Some(login)) => Ok(Some((logins, label, login))),
+        Ok(None) => Ok(None),
+        Err(e) => Err(CloudCommandFailed::new(
+            "login_missing",
+            e.to_string(),
+            ctx.json,
+        )),
+    }
+}
+
+/// The client of one pass over the held login of `label`, materialized
+/// again (refreshed when it expires within the launch margin), so a long
+/// watch never outlives its access token. A failure is retried at the next
+/// pass.
+async fn held_pass_client(
+    ctx: &Ctx,
+    logins: &super::launch::HeldLogins,
+    label: &str,
+) -> CmdResult<CloudClient> {
+    let unavailable = |why: String| CloudCommandFailed::new("login_unavailable", why, ctx.json);
+    let login = logins
+        .held(label)
+        .await
+        .map_err(|e| unavailable(e.to_string()))?
+        .ok_or_else(|| unavailable(format!("the held login of {label} is gone")))?;
+    super::launch::client_of(ctx, &login).map_err(|e| ctx.fail_cloud(&e))
+}
+
 pub(super) async fn watch(ctx: &Ctx, args: &WatchArgs) -> CmdResult<()> {
     let settings = settings(ctx, args)?;
-    let client = ctx.client(&args.common)?;
+    let held = held_watch_login(ctx, args).await?;
+    let fixed_client = match held {
+        Some(_) => None,
+        None => Some(ctx.client(&args.common)?),
+    };
+    // The first pass uses the login materialized at the start; later passes
+    // materialize again.
+    let mut first_login = held.as_ref().map(|(_, _, login)| login.clone());
+    let held = held.map(|(logins, label, _)| (logins, label));
     let account = ctx.account(&args.common);
     let registry = ctx.registry().await?;
     let sinks = sinks(&settings);
@@ -997,7 +1049,20 @@ pub(super) async fn watch(ctx: &Ctx, args: &WatchArgs) -> CmdResult<()> {
         .await
         .map_err(|e| ctx.fail_registry(&e.into()))?;
     loop {
-        match run_pass(ctx, &client, &registry, &account, &settings).await {
+        let pass = match (&held, &fixed_client) {
+            (Some((logins, label)), _) => match match first_login.take() {
+                Some(login) => {
+                    super::launch::client_of(ctx, &login).map_err(|e| ctx.fail_cloud(&e))
+                }
+                None => held_pass_client(ctx, logins, label).await,
+            } {
+                Ok(client) => run_pass(ctx, &client, &registry, &account, &settings).await,
+                Err(error) => Err(error),
+            },
+            (None, Some(client)) => run_pass(ctx, client, &registry, &account, &settings).await,
+            (None, None) => unreachable!("a watch without a held login has a fixed client"),
+        };
+        match pass {
             Ok(events) => print_events(ctx, &events)?,
             // A login that is gone, or refused as an untrusted device, ends
             // the watcher; anything else is retried at the next pass (a

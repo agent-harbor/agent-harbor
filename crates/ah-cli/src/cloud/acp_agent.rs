@@ -265,8 +265,11 @@ impl ClaudeWeb {
             .ok_or_else(|| ProviderError::not_found("unknown_session", format!("no session {id}")))
     }
 
-    fn client(&self, account: &str) -> Result<CloudClient, ProviderError> {
-        self.launcher.client(&self.ctx, account).map_err(|e| cloud_error(&e))
+    /// The account's client; its held login is materialized (refreshed when
+    /// it is near expiry) on every call, so a long session never outlives
+    /// its access token.
+    async fn client(&self, account: &str) -> Result<CloudClient, ProviderError> {
+        self.launcher.client(&self.ctx, account).await.map_err(|e| cloud_error(&e))
     }
 
     /// Records a read of `session` in the registry, as `ah cloud status`
@@ -496,7 +499,7 @@ impl ClaudeWeb {
         floor: Option<u64>,
         turn: &Turn,
     ) -> Result<TurnEnd, ProviderError> {
-        let client = self.client(&st.account)?;
+        let client = self.client(&st.account).await?;
         let mut active = false;
         let mut idle_reads = 0u32;
         loop {
@@ -594,7 +597,7 @@ impl ProviderBackend for ClaudeWeb {
         }
         let account = self
             .launcher
-            .select_account(&self.ctx, &account, &repos, PROBE_POLL)
+            .select_account(&self.ctx, &account, PROBE_POLL)
             .await
             .map_err(launch_error)?;
         let id = input
@@ -686,7 +689,7 @@ impl ProviderBackend for ClaudeWeb {
             rate_limit: None,
             loaded: true,
         };
-        let client = self.client(&st.account)?;
+        let client = self.client(&st.account).await?;
         // 404 and a lost login fail the load before anything is replayed.
         client.get_session(session_id).await.map_err(|e| cloud_error(&e))?;
         self.read_events(&mut st, &client, session_id, None, turn).await?;
@@ -715,6 +718,7 @@ impl ProviderBackend for ClaudeWeb {
                 let launched = self
                     .launcher
                     .launch(
+                        &self.ctx,
                         &st.account,
                         LaunchSpec {
                             repos: &st.repos,
@@ -746,7 +750,7 @@ impl ProviderBackend for ClaudeWeb {
                 (launched.session_id, None)
             }
             Some(cloud_id) => {
-                let client = self.client(&st.account)?;
+                let client = self.client(&st.account).await?;
                 // A pending approval wins over the new message (spec §
                 // "Pending approvals and new messages"): a message posted
                 // while a request waits supersedes it, and the session may
@@ -794,7 +798,7 @@ impl ProviderBackend for ClaudeWeb {
         let Some((cloud_id, account)) = self.cloud_ids.borrow().get(session_id).cloned() else {
             return;
         };
-        match self.client(&account) {
+        match self.client(&account).await {
             Ok(client) => {
                 if let Err(error) = client.post_interrupt(&cloud_id).await {
                     tracing::warn!(session = %cloud_id, %error, "acp agent: the interrupt was not posted");
@@ -818,7 +822,7 @@ impl ProviderBackend for ClaudeWeb {
                 format!("no launched or loaded session {id}"),
             ));
         };
-        let client = self.client(&account)?;
+        let client = self.client(&account).await?;
         client.archive_session(&cloud_id).await.map_err(|e| cloud_error(&e))?;
         if let Ok(session) = client.get_session(&cloud_id).await {
             let derived = derive_state(&session, &EventFacts::default());

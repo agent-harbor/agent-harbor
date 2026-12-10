@@ -297,6 +297,10 @@ pub struct AgentSessionViewModel {
     /// What the status row says about the last inbox step whose focus
     /// command failed (§ External focus commands).
     navigation_notice: Option<String>,
+    /// What the status row says about a launch prompt the recorder did not
+    /// type (`specs/Configuration.md` § "The launch prompt of an `assembly`
+    /// launch").
+    launch_prompt_notice: Option<String>,
     /// The presentation level (AFP-AREQ4): 0 Summary … 3 Everything.
     verbosity: u8,
     /// The groups the reader expanded, by their first member's index.
@@ -450,6 +454,7 @@ impl AgentSessionViewModel {
             show_shortcut_help: false,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(None),
             navigation_notice: None,
+            launch_prompt_notice: None,
             verbosity: initial_verbosity(),
             expanded_groups: Default::default(),
         }
@@ -542,6 +547,17 @@ impl AgentSessionViewModel {
     /// Set (or clear) the notice of the last inbox step.
     pub fn set_navigation_notice(&mut self, notice: Option<String>) {
         self.navigation_notice = notice;
+    }
+
+    /// The notice of a launch prompt the recorder did not type.
+    pub fn launch_prompt_notice(&self) -> Option<&str> {
+        self.launch_prompt_notice.as_deref()
+    }
+
+    /// Set (or clear) the notice of a launch prompt the recorder did not
+    /// type.
+    pub fn set_launch_prompt_notice(&mut self, notice: Option<String>) {
+        self.launch_prompt_notice = notice;
     }
 
     /// Set the shortcut widgets the status row offers (SVSB-AREQ14).

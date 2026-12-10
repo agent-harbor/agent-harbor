@@ -150,6 +150,13 @@ pub enum LaunchError {
     /// `claude` asked whether to trust the working directory.
     #[error("claude asked whether to trust the working directory {0}")]
     UntrustedDirectory(String),
+    /// `claude` showed a first-run (onboarding) screen: the account's config
+    /// dir has not completed Claude Code's onboarding.
+    #[error(
+        "claude showed its first-run screens in {0} (the config dir has not completed \
+         onboarding); the launcher seeds hasCompletedOnboarding, so another program reset it"
+    )]
+    OnboardingRequired(String),
     /// `claude --cloud` did not end in time; its process group was killed.
     #[error("claude --cloud did not end within {0} seconds")]
     Timeout(u64),
@@ -171,6 +178,7 @@ impl LaunchError {
             Self::Git(_) => "git_failed",
             Self::Io(_) => "launch_failed",
             Self::UntrustedDirectory(_) => "untrusted_directory",
+            Self::OnboardingRequired(_) => "onboarding_required",
             Self::Timeout(_) => "launch_timeout",
             Self::Failed { .. } => "launch_failed",
         }
@@ -360,12 +368,16 @@ pub fn prepare_clone(
     Ok(commit)
 }
 
-/// Marks `clone` trusted in `<config_dir>/.claude.json`
-/// (`projects["<clone>"].hasTrustDialogAccepted = true`), keeping every
-/// other key; the file is rewritten atomically with mode 0600. A file that
-/// is not a JSON object is left alone and reported.
-pub fn seed_trust(config_dir: &Path, clone: &Path) -> Result<(), LaunchError> {
-    let path = config_dir.join(crate::token::ACCOUNT_FILE);
+/// Reads the JSON object at `path` (a missing file is an empty object),
+/// lets `edit` change it, and when it reports a change rewrites the file
+/// atomically with mode 0600, keeping every key it did not touch. A file
+/// that is not a JSON object is left alone and reported.
+fn edit_json_object(
+    config_dir: &Path,
+    file: &str,
+    edit: impl FnOnce(&mut Map<String, Value>) -> Result<bool, LaunchError>,
+) -> Result<(), LaunchError> {
+    let path = config_dir.join(file);
     let mut root: Map<String, Value> = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => map,
@@ -377,42 +389,152 @@ pub fn seed_trust(config_dir: &Path, clone: &Path) -> Result<(), LaunchError> {
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
-        Err(e) => return Err(io("read the account's .claude.json", e)),
+        Err(e) => return Err(io(&format!("read the account's {file}"), e)),
     };
-    let key = clone.to_string_lossy().into_owned();
-    let projects = root.entry("projects").or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(projects) = projects else {
-        return Err(LaunchError::Io(format!(
-            "{}: projects is not an object",
-            path.display()
-        )));
-    };
-    let project = projects.entry(key).or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(project) = project else {
-        return Err(LaunchError::Io(format!(
-            "{}: a project is not an object",
-            path.display()
-        )));
-    };
-    if project.get("hasTrustDialogAccepted") == Some(&Value::Bool(true)) {
+    if !edit(&mut root)? {
         return Ok(());
     }
-    project.insert("hasTrustDialogAccepted".to_owned(), Value::Bool(true));
     let text = serde_json::to_string_pretty(&Value::Object(root))
-        .map_err(|e| LaunchError::Io(format!("serialize .claude.json: {e}")))?;
+        .map_err(|e| LaunchError::Io(format!("serialize {file}: {e}")))?;
     std::fs::create_dir_all(config_dir).map_err(|e| io("create the config dir", e))?;
-    let tmp = config_dir.join(format!(".claude.json.ah-launch-{}", std::process::id()));
+    let tmp = config_dir.join(format!("{file}.ah-launch-{}", std::process::id()));
     {
         let mut options = OpenOptions::new();
         options.create(true).truncate(true).write(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp).map_err(|e| io("write .claude.json", e))?;
-        std::io::Write::write_all(&mut file, text.as_bytes())
-            .map_err(|e| io("write .claude.json", e))?;
-        file.sync_all().map_err(|e| io("write .claude.json", e))?;
+        let mut out = options.open(&tmp).map_err(|e| io(&format!("write {file}"), e))?;
+        std::io::Write::write_all(&mut out, text.as_bytes())
+            .map_err(|e| io(&format!("write {file}"), e))?;
+        out.sync_all().map_err(|e| io(&format!("write {file}"), e))?;
     }
-    std::fs::rename(&tmp, &path).map_err(|e| io("replace .claude.json", e))
+    std::fs::rename(&tmp, &path).map_err(|e| io(&format!("replace {file}"), e))
+}
+
+/// Marks `clone` trusted in `<config_dir>/.claude.json`
+/// (`projects["<clone>"].hasTrustDialogAccepted = true`), keeping every
+/// other key; the file is rewritten atomically with mode 0600. A file that
+/// is not a JSON object is left alone and reported.
+pub fn seed_trust(config_dir: &Path, clone: &Path) -> Result<(), LaunchError> {
+    let path = config_dir.join(crate::token::ACCOUNT_FILE);
+    edit_json_object(config_dir, crate::token::ACCOUNT_FILE, |root| {
+        let key = clone.to_string_lossy().into_owned();
+        let projects = root.entry("projects").or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(projects) = projects else {
+            return Err(LaunchError::Io(format!(
+                "{}: projects is not an object",
+                path.display()
+            )));
+        };
+        let project = projects.entry(key).or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(project) = project else {
+            return Err(LaunchError::Io(format!(
+                "{}: a project is not an object",
+                path.display()
+            )));
+        };
+        if project.get("hasTrustDialogAccepted") == Some(&Value::Bool(true)) {
+            return Ok(false);
+        }
+        project.insert("hasTrustDialogAccepted".to_owned(), Value::Bool(true));
+        Ok(true)
+    })
+}
+
+/// The theme seeded into an account's `.claude.json` when it has none, so
+/// Claude Code's first-run theme picker never shows.
+pub const SEEDED_THEME: &str = "dark";
+
+/// Marks Claude Code's onboarding done in `<config_dir>/.claude.json`
+/// (`hasCompletedOnboarding = true`, and `theme` when it has none), keeping
+/// every other key (atomic, mode 0600). A fresh `CLAUDE_CONFIG_DIR` otherwise
+/// stops `claude --cloud` at its first-run screens (the text-style picker,
+/// then the login and security notes) under the launcher's pty; seen live on
+/// 2026-12-10, where it ran into the launch timeout.
+pub fn seed_onboarding(config_dir: &Path) -> Result<(), LaunchError> {
+    edit_json_object(config_dir, crate::token::ACCOUNT_FILE, |root| {
+        let mut changed = false;
+        if root.get("hasCompletedOnboarding") != Some(&Value::Bool(true)) {
+            root.insert("hasCompletedOnboarding".to_owned(), Value::Bool(true));
+            changed = true;
+        }
+        if !root.get("theme").is_some_and(Value::is_string) {
+            root.insert("theme".to_owned(), Value::String(SEEDED_THEME.to_owned()));
+            changed = true;
+        }
+        Ok(changed)
+    })
+}
+
+/// Claude Code's user settings file in its config dir.
+pub const SETTINGS_FILE: &str = "settings.json";
+
+/// Sets `remote.defaultEnvironmentId` to `environment_id` in
+/// `<config_dir>/settings.json`, keeping every other key (atomic, mode 0600).
+///
+/// Claude Code 2.1.322 starts a `--cloud` session in the environment that
+/// setting names when the account's environment list holds it, and otherwise
+/// in the first `anthropic_cloud` environment of the list, the account's
+/// `Default` (read from the binary on 2026-12-10: `remote.defaultEnvironmentId`,
+/// "Default environment ID to use for cloud sessions", taken from the
+/// policy, flag or user settings). The user settings of a `CLAUDE_CONFIG_DIR`
+/// are this file.
+pub fn seed_default_environment(
+    config_dir: &Path,
+    environment_id: &str,
+) -> Result<(), LaunchError> {
+    let path = config_dir.join(SETTINGS_FILE);
+    edit_json_object(config_dir, SETTINGS_FILE, |root| {
+        let remote = root.entry("remote").or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(remote) = remote else {
+            return Err(LaunchError::Io(format!(
+                "{}: remote is not an object",
+                path.display()
+            )));
+        };
+        if remote.get("defaultEnvironmentId").and_then(Value::as_str) == Some(environment_id) {
+            return Ok(false);
+        }
+        remote.insert(
+            "defaultEnvironmentId".to_owned(),
+            Value::String(environment_id.to_owned()),
+        );
+        Ok(true)
+    })
+}
+
+/// The environment a launch runs in: `wanted` (`cloud.accounts.<label>.environment`
+/// or `cloud.launch.environment`) is an environment id of `environments`, or
+/// the name of exactly one of them. `Err` names why not, listing what the
+/// account has.
+pub fn resolve_environment(
+    wanted: &str,
+    environments: &[crate::client::CloudEnvironment],
+) -> Result<String, String> {
+    if let Some(env) = environments.iter().find(|e| e.id == wanted) {
+        return Ok(env.id.clone());
+    }
+    let named: Vec<&crate::client::CloudEnvironment> =
+        environments.iter().filter(|e| e.name == wanted).collect();
+    let listing = || {
+        environments
+            .iter()
+            .map(|e| format!("{} ({}, {})", e.name, e.id, e.kind))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match named.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => Err(format!(
+            "the account has no cloud environment named or with the id {wanted:?} (it has: {})",
+            listing()
+        )),
+        many => Err(format!(
+            "the account has {} cloud environments named {wanted:?}; name one by its id ({})",
+            many.len(),
+            many.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// The three lines of a `claude --cloud` run.
@@ -489,6 +611,21 @@ pub fn parse_launch_output(output: &str) -> Option<LaunchedSession> {
     })
 }
 
+/// Whether `output` shows one of Claude Code's first-run screens (2.1.322:
+/// "Choose the text style that looks best with your terminal", "Select
+/// login method", "Let's get started", the security notes).
+pub fn shows_onboarding(output: &str) -> bool {
+    let clean = strip_ansi(output).to_lowercase();
+    [
+        "choose the text style",
+        "select login method",
+        "let's get started",
+        "security notes",
+    ]
+    .iter()
+    .any(|marker| clean.contains(marker))
+}
+
 /// Whether `output` shows Claude Code's question to trust the folder.
 pub fn asks_for_trust(output: &str) -> bool {
     let clean = strip_ansi(output).to_lowercase();
@@ -522,11 +659,14 @@ pub struct PtyRun {
     pub timed_out: bool,
     /// It was killed because it asked to trust the directory.
     pub asked_for_trust: bool,
+    /// It was killed because it showed a first-run screen.
+    pub showed_onboarding: bool,
 }
 
 /// Runs `program args…` in a pty of [`PTY_COLS`] × [`PTY_ROWS`] in `cwd`,
 /// with `CLAUDE_CONFIG_DIR=config_dir` and [`REMOVED_ENV`] removed, for at
-/// most `timeout`. The trust question ends the run at once. Blocking: call
+/// most `timeout`. The trust question and a first-run screen end the run at
+/// once. Blocking: call
 /// it from a blocking thread.
 pub fn run_in_pty(
     program: &Path,
@@ -584,12 +724,18 @@ pub fn run_in_pty(
     let mut exit = None;
     let mut timed_out = false;
     let mut asked_for_trust = false;
+    let mut showed_onboarding = false;
     loop {
         while let Ok(chunk) = rx.try_recv() {
             bytes.extend_from_slice(&chunk);
         }
-        if asks_for_trust(&String::from_utf8_lossy(&bytes)) {
+        let seen = String::from_utf8_lossy(&bytes);
+        if asks_for_trust(&seen) {
             asked_for_trust = true;
+        } else if shows_onboarding(&seen) {
+            showed_onboarding = true;
+        }
+        if asked_for_trust || showed_onboarding {
             kill_group(pid);
             let _ = child.wait();
             break;
@@ -632,6 +778,7 @@ pub fn run_in_pty(
         output: String::from_utf8_lossy(&bytes).into_owned(),
         timed_out,
         asked_for_trust,
+        showed_onboarding,
     })
 }
 
@@ -669,6 +816,11 @@ pub fn launch_in_pty(
     if run.asked_for_trust {
         return Err(LaunchError::UntrustedDirectory(clone.display().to_string()));
     }
+    if run.showed_onboarding {
+        return Err(LaunchError::OnboardingRequired(
+            config_dir.display().to_string(),
+        ));
+    }
     if run.timed_out {
         return Err(LaunchError::Timeout(timeout.as_secs()));
     }
@@ -684,6 +836,74 @@ pub fn launch_in_pty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env(id: &str, name: &str, kind: &str) -> crate::client::CloudEnvironment {
+        crate::client::CloudEnvironment {
+            id: id.into(),
+            name: name.into(),
+            kind: kind.into(),
+        }
+    }
+
+    #[test]
+    fn the_environment_is_named_by_id_or_by_one_name() {
+        let envs = [
+            env("env_01Default", "Default", "anthropic_cloud"),
+            env("env_01AhCloud", "ah-cloud", "anthropic_cloud"),
+            env("env_01Twin", "twin", "anthropic_cloud"),
+            env("env_02Twin", "twin", "anthropic_cloud"),
+        ];
+        assert_eq!(
+            resolve_environment("ah-cloud", &envs).unwrap(),
+            "env_01AhCloud"
+        );
+        assert_eq!(
+            resolve_environment("env_01AhCloud", &envs).unwrap(),
+            "env_01AhCloud"
+        );
+        let missing = resolve_environment("ah-cloud-2", &envs).unwrap_err();
+        assert!(
+            missing.contains("no cloud environment") && missing.contains("Default (env_01Default"),
+            "{missing}"
+        );
+        let twins = resolve_environment("twin", &envs).unwrap_err();
+        assert!(
+            twins.contains("env_01Twin") && twins.contains("env_02Twin"),
+            "{twins}"
+        );
+        assert!(resolve_environment("ah-cloud", &[]).is_err());
+    }
+
+    #[test]
+    fn the_default_environment_is_seeded_keeping_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            r#"{"model":"opus","remote":{"other":1,"defaultEnvironmentId":"env_old"}}"#,
+        )
+        .unwrap();
+        seed_default_environment(dir.path(), "env_01AhCloud").unwrap();
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(v["remote"]["defaultEnvironmentId"], "env_01AhCloud");
+        assert_eq!(v["remote"]["other"], 1);
+        assert_eq!(v["model"], "opus");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode =
+                std::fs::metadata(dir.path().join(SETTINGS_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A file that is not an object is left alone.
+        std::fs::write(dir.path().join(SETTINGS_FILE), "[]").unwrap();
+        assert!(seed_default_environment(dir.path(), "env_x").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap(),
+            "[]"
+        );
+    }
 
     #[test]
     fn the_three_lines_are_read_through_ansi_and_carriage_returns() {
