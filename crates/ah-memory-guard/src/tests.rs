@@ -122,12 +122,31 @@ fn the_footprint_is_anonymous_shared_and_swapped_memory() {
     );
 }
 
+/// The probe reads this process's own `/proc/self/status`: memory the test
+/// allocates and touches shows up in the footprint read while it is held.
+///
+/// The spec (`specs/Process-Memory-Bounds.md` § The memory guard, "What it
+/// measures") defines the footprint as `RssAnon` + `RssShmem` + `VmSwap` and
+/// sets no minimum, so the test does not guess how much a test process
+/// holds: a libtest or nextest process running one test can hold a few
+/// hundred KiB (issue of 2026-11-25: 460 KiB on nixos-ci-bare-002). It makes
+/// the measured amount known instead. Every page of the buffer is written,
+/// so all of it is anonymous memory that is resident or swapped, and both
+/// count. The assertion is a floor on one read, not growth between two
+/// reads: other tests run in parallel in this process and may free memory
+/// between reads.
 #[test]
 fn the_probe_measures_this_process() {
+    const HELD: usize = 8 * MIB as usize;
+    // A non-zero fill writes every byte, so every page is touched; a zeroed
+    // allocation could be backed by untouched zero pages that count nothing.
+    let buffer = std::hint::black_box(vec![0xA5_u8; HELD]);
     let footprint = ProcSelfStatus.footprint().expect("this test runs on Linux");
+    // Keep the buffer alive (and its writes observable) until after the read.
+    std::hint::black_box(&buffer);
     assert!(
-        footprint > MIB,
-        "a test process holds more than a megabyte: {footprint}"
+        footprint >= HELD as u64,
+        "the footprint read while {HELD} touched bytes are held is {footprint} bytes"
     );
 }
 
