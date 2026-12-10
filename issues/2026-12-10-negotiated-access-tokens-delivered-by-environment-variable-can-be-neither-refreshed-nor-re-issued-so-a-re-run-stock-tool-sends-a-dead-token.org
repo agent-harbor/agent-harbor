@@ -1,0 +1,120 @@
+#+TITLE: Negotiated-access tokens delivered by environment variable can be neither refreshed nor re-issued, so a re-run stock tool sends a dead token
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text is unchanged between the two; not run)
+  :area: specs/Negotiated-Access-Standard.md (§ Path V, § Path B, § Session grants and access requests, § Decisions NS5); specs/Department-SaaS-Connectors.md (=inject_as=, =[[credential_tiers]]= example)
+  :spec: specs/Negotiated-Access-Standard.md § Path B: a broker-issued credential; § Decisions → NS5
+  :kind: mistake
+  :severity: high
+  :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  - NAS § Path B, step 1: the attenuable token "is placed in the variable
+    or file where the stock tool expects the vendor's credential".
+  - NAS § Path B, "Widening is re-issue": "an approved request makes the
+    broker sign a new token ... and deliver it where the tool reads its
+    credential (decision NS5). The superseded token goes on the broker's
+    revocation list ... Lifetimes are short (minutes to an hour, refreshed
+    by the same delivery) ... A tool that cannot take a new credential
+    while running restarts, or uses a credential helper."
+  - NAS § Path B: an expired or revoked token is =401= with
+    =WWW-Authenticate: Bearer error="invalid_token"=.
+  - NAS § Session grants and access requests: "On =allow= the credential
+    the stock tool uses is re-issued (Path B ...) or replaced (Path V ...);
+    the agent runs the stock command again."
+  - NAS § Decisions, NS5 (/Approved 2026-12-01 by ZK/): "An environment
+    variable or file, with a credential-process helper for tools that
+    support one, so that re-issue and refresh reach a tool that has already
+    started."
+  - NAS § Path V gives "an environment variable such as =GH_TOKEN=" as a
+    placement, and three sentences later: "Path V needs a delivery that can
+    be replaced in a running tool (a file or a helper), because an
+    environment variable cannot be refreshed." DSC repeats the second
+    sentence (§ Path V mitigations), yet its Path V example declares
+    =env = { GH_TOKEN = "{credential}" }=.
+  - DSC's connector manifests deliver credentials through
+    =inject_as = { env = ... }= (e.g. =inject_as = { env = "STRIPE_API_KEY" }=),
+    the channel the planned Path B delivery would reuse.
+
+  An environment variable is fixed in the agent's process when the session
+  launches, and every tool the agent runs later inherits it. Neither a
+  re-issue nor a refresh can reach it, and "restarts" does not help: the
+  restarted tool inherits the same launch-time value. Today's env delivery
+  works only because the value is a static placeholder the broker resolves;
+  a Path B token carries its scope and expires within an hour.
+
+  Trigger: a Stripe connector on Path B delivers token T1 in
+  =STRIPE_API_KEY=. The agent requests =refunds.create=, the operator
+  approves, the broker signs T2 and revokes T1. The agent re-runs the
+  stock command as NAS says; the CLI sends T1 and gets =401 invalid_token=,
+  and from then on reads fail too. With no widening at all, the same
+  happens once T1 expires (at most an hour into the session).
+
+* Expected
+
+  NS5 and NAS § Path B require that re-issue and refresh reach a running
+  tool; NAS § Path V and DSC say an environment variable cannot do that.
+  Both cannot hold for env delivery. Not specified. Proposed (for ZK, since
+  NS2 and NS5 are approved decisions): either (a) an environment variable
+  carries only a stable per-session handle the broker resolves to the
+  session's current grant, with the attenuable token for file and helper
+  delivery; or (b) Paths B and V require file or credential-helper
+  delivery, and tools that read only an environment variable stay on
+  placeholders with per-call holds. Correct NS5's wording, NAS § Path V's
+  =GH_TOKEN= example and DSC's =[[credential_tiers]]= example to match.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agents 6f500b6726,
+  re-read at e7c6710207 (unchanged):
+  - specs/Negotiated-Access-Standard.md lines 211-217 (Path V), 231-233
+    (Path B step 1), 274-281 (re-issue and lifetimes), 303-306 (=401=),
+    352-358 (re-run after =allow=), 573-576 (NS5).
+  - specs/Department-SaaS-Connectors.md lines 168 (=inject_as= env),
+    5858-5859 (placeholder in the variable named by =inject_as=),
+    6756-6761 ("an environment variable cannot be refreshed"), 6808-6813
+    (=env = { GH_TOKEN = "{credential}" }=).
+  - =crates/ah-extensions/src/schema.rs= =InjectTarget= has =Env=, =File= and
+    =Keychain= targets, so file delivery is possible for tools that read a
+    file, but the built-in manifests in DSC use =env=.
+  - Planned tests that assume the re-run succeeds:
+    =test_nas_stock_tool_runs_with_a_negotiated_credential=
+    (milestones/2026-12-01-Negotiated-Access-Standard.milestones.org,
+    status pending) and =test_access_request_reissues_the_credential_after_approval=
+    (Department-SaaS-Connectors milestones).
+  - An independent checker (separate sub-agent, no access to the finder's
+    reasoning) re-read every quote and upheld the finding, with
+    corrections applied here: on Path V the problem is a contradiction
+    (NAS and DSC already say env cannot be refreshed, against NS5 and the
+    =GH_TOKEN= examples); on Path B nothing addresses it; expiry is a
+    stronger trigger than widening; after a Path V widening the failure is
+    the vendor's refusal, not the broker's =401=.
+
+* Related
+
+  - A pending issue from audit ah-top-2 (2026-12-10) covers a different
+    Path V question: which path a non-N3 vendor with real minting takes
+    (Connector-Credential-Matrix vs NAS).
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor. When the NM4 reference broker
+  exists, drive =crates/ah-cli/tests/nas_host.rs= (the planned home of
+  =test_nas_stock_tool_runs_with_a_negotiated_credential=) with a fixture
+  stock CLI that reads its credential only from an environment variable
+  declared through =inject_as = { env = ... }=, on Path B:
+  1. Launch a session, run a pre-approved read: succeeds.
+  2. Request a write scope, approve it, re-run the same command from the
+     same agent process: assert the request carries the superseded token id
+     and the broker answers =401 invalid_token= (shows the re-issue never
+     reached the tool).
+  3. With no widening, set the token lifetime to 5 s, wait past it, re-run
+     a read: assert =401 invalid_token= (shows refresh never reached it).
+  Negative control: the same steps with a file-delivered credential pass.
+  Linux is enough; the claim is about process environment inheritance,
+  which is the same on every platform.

@@ -1,0 +1,79 @@
+#+TITLE: The restricted browser's kiosk lock names the DevTools policy value that leaves DevTools enabled
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text is unchanged between the two; not run)
+  :area: specs/Restricted-Sessions-and-Credential-Isolation.md (§ Restricted ("kiosk") session)
+  :spec: specs/Restricted-Sessions-and-Credential-Isolation.md § Restricted ("kiosk") session
+  :kind: mistake
+  :severity: medium
+  :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  RSCI § Restricted ("kiosk") session: "The restricted browser is
+  additionally *kiosk-locked* so that /no sequence of clicks/keystrokes/
+  can reach a secret: DevTools disabled
+  (=DeveloperToolsAvailability=DisallowedForForceInstalledExtensions=/off),
+  ... This closes the "vision agent opens DevTools and reads
+  =document.cookie=" hole."
+
+  In Chromium's policy definition
+  (=components/policy/resources/templates/policy_definitions/Miscellaneous/DeveloperToolsAvailability.yaml=):
+  value 0 is =DeveloperToolsDisallowedForForceInstalledExtensions= and is
+  the default ("Setting the policy to 0 (the default) means you can access
+  Chrome DevTools and the JavaScript console but not in the context of
+  extensions installed by enterprise policy"); value 2,
+  =DeveloperToolsDisallowed=, is the one that turns DevTools off ("you
+  can't access Chrome DevTools, and you can't inspect website elements").
+  The "/off" suffix names no valid value.
+
+  Trigger: an implementer sets the named value. The restricted agent, which
+  has synthetic key input, presses F12 or Ctrl+Shift+I (or uses
+  context-menu Inspect) on the bank page, opens Application → Cookies,
+  which shows httpOnly cookie values, and reads the session cookie from
+  its next screenshot. Use-vs-extract fails for every Mechanism A profile.
+
+* Expected
+
+  RSCI's own requirement in the same sentence: no click or keystroke
+  sequence reaches a secret, and the DevTools hole is closed. Proposed:
+  specify =DeveloperToolsAvailability= = =2= (=DeveloperToolsDisallowed=),
+  block =devtools://*= in the URL blocklist as well, and have the M2
+  red-team test try the DevTools shortcuts and Inspect on an ordinary page.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agents 6f500b6726,
+  re-read at e7c6710207 (unchanged):
+  - specs/Restricted-Sessions-and-Credential-Isolation.md lines 135-140
+    (the value at 137).
+  - Chromium's policy definition, =DeveloperToolsAvailability.yaml= on
+    Chromium =main=, read by the checker on 2026-12-10.
+  - =rg DeveloperToolsAvailability= over specs/, crates/, docs/, ah-lib/:
+    only RSCI line 137; no code sets the policy yet.
+  - Milestone M2 (=milestones/Restricted-Sessions-and-Credential-Isolation.milestones.org=,
+    read from the object store) says "DevTools disabled"; its pending
+    red-team test =e2e_kiosk_no_clickpath_reveals_cookie= may catch the
+    value if it tries an ordinary page.
+  - An independent checker (separate sub-agent) upheld the finding without
+    corrections; medium, because nothing is built yet.
+
+* Related
+
+  - issues/2026-12-05-ah-browser-scripts-read-httponly-cookie-values-and-set-cookie-headers-of-the-profile.org
+    (open; a different path to the same cookie values).
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor (M2 of the RSCI plan). Launch the
+  M0 guest's Chromium with a managed policy file setting
+  =DeveloperToolsAvailability= to =0=, load an ordinary local page, send
+  F12 and Ctrl+Shift+I through the restricted input RPC, and assert that a
+  DevTools target appears (via the browser's target list, read from the
+  privileged side). Negative control: the same steps with value =2= open no
+  DevTools target. Linux (the M0 guest); the policy behaves the same on
+  macOS and Windows.
