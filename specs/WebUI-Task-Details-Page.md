@@ -1250,7 +1250,13 @@ opened feedback request/question item."
   is a row of its task's page. The page opens for a task with no session: the
   rows and the open form work as above, while the parts that need a session
   are empty or absent. The activity feed is shown empty, and there is no
-  Instructions Card and no terminal.
+  Instructions Card, no terminal, no live-agents pill, no TDP-AREQ26 glyphs
+  and no running-items line; the right sidebar opens on the first of its tabs
+  that has content, as always (RS-AREQ1). The empty feed says why in one line:
+  "No session yet. This task waits for your answer." Once answered, the row
+  goes; when the task then starts a session, the page shows that session as
+  usual. Until then, Next in inbox moves on. The page is the task's own URL;
+  it needs no session id.
 - **Rich agent-written content.** The form renders the request as
   [Agent-Feedback.md](Agent-Feedback.md) specifies: its type and options, and
   the agent-prepared HTML, images and videos from the request's content
@@ -1271,7 +1277,9 @@ opened feedback request/question item."
 - _Observed by:_ a component test that opening a row leaves the feed's and the
   card's bounding boxes unchanged; a component test of the lightbox keys; a
   story per rich-content example; a component test that Next onto a feedback
-  request opens its row and pages the strip to it.
+  request opens its row and pages the strip to it; ☐ a component test that a
+  task with no session renders the rows and the open form, the empty feed's
+  line, and no card, terminal, pill or glyphs.
 - ✓ Amended (operator, 2026-11-19, later; built):
   - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
     strange to me. We describe the feature as "feedback requests", but this is
