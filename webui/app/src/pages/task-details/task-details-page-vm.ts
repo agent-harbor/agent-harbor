@@ -87,7 +87,6 @@ import { useManagerFollowup } from '../../hooks/useManagerFollowup';
 import { useInbox } from '../../contexts/InboxContext';
 import { createReframedQuestionState } from './reframed-question-state';
 import { createComposerTurn } from './composer-turn';
-import type { QueuedInstruction } from '@agent-harbor/webui-shared/lib/queued-instructions';
 import {
   fileInspectionEmptyState,
   sessionFilesErrorText,
@@ -2145,7 +2144,6 @@ export function createTaskDetailsPageVM(
     const text = note ? `${typed}\n\n${note}` : typed;
 
     setPromptSubmissionState('submitting');
-    let queued: QueuedInstruction | undefined;
     try {
       const branchPoint = pendingBranchPoint();
       if (branchPoint) {
@@ -2166,17 +2164,15 @@ export function createTaskDetailsPageVM(
       }
 
       // Sent while the agent works, the instruction waits for its turn to
-      // end (CARD-33): pending in the feed from now, since the stream may
-      // report the agent taking it before the send returns.
-      queued = composerTurn.agentWorking() ? composerTurn.enqueue(text) : undefined;
-      const response = await services.api.promptSession(sessionId, text);
+      // end (CARD-33), pending in the feed until the agent takes it.
+      const response = await composerTurn.send(text, () =>
+        services.api.promptSession(sessionId, text),
+      );
       if (response.accepted) composer.clear();
-      else if (queued) composerTurn.drop(queued.id);
       setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
       window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
     } catch (error) {
       console.error('Failed to submit prompt:', error);
-      if (queued) composerTurn.drop(queued.id);
       setPromptSubmissionState('idle');
     }
   };
@@ -2968,11 +2964,6 @@ export function createTaskDetailsPageVM(
     stopManagerComposing,
     reframed,
     /**
-     * The Instructions Card's send: to the Manager while the column shows its
-     * transcript (TDP-AREQ26: the card follows the pair), else to the
-     * focused session.
-     */
-    /**
      * The composer's "agent working" (CARD-23, CARD-33): the focused
      * session's, while the card sends to it. A pending fork sends to a new
      * session and the Manager's transcript to the Manager, so neither queues.
@@ -2983,6 +2974,11 @@ export function createTaskDetailsPageVM(
       !reframed.managerTranscriptShown(),
     /** Instructions sent while the agent worked, pending in the feed (CARD-33). */
     queuedInstructions: composerTurn.queued,
+    /**
+     * The Instructions Card's send: to the Manager while the column shows its
+     * transcript (TDP-AREQ26: the card follows the pair), else to the
+     * focused session.
+     */
     submitComposer: (text: string) =>
       reframed.managerTranscriptShown()
         ? managerFollowup.submitManagerInstruction(text).then(() => undefined)

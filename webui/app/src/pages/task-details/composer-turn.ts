@@ -29,7 +29,7 @@ export type TurnEventSubscriber = (
 export interface ComposerTurnDeps {
   /** The session whose live stream is read: undefined when none or ended. */
   liveSessionId: Accessor<string | undefined>;
-  /** Its status as the page last read it (REST). */
+  /** Its status as the page last read it (REST), until the stream reports one. */
   status: Accessor<string | undefined>;
   /** Whether REST says it waits for input (`Session.awaiting_input`). */
   restAwaitingInput: Accessor<boolean | undefined>;
@@ -43,29 +43,32 @@ export interface ComposerTurn {
   /** Instructions sent while it worked, oldest first, not yet taken. */
   queued: Accessor<readonly QueuedInstruction[]>;
   /**
-   * Records an instruction as queued, before it is sent: the stream may
-   * report the agent taking it before the send returns.
+   * Sends `text` through `post`. While the agent works the instruction is
+   * queued (CARD-33): pending from before the post, since the stream may
+   * report the agent taking it before the post returns, and dropped when the
+   * server refuses it or the post fails (whose error is passed on).
    */
-  enqueue: (text: string) => QueuedInstruction;
-  /** Drops an instruction the server did not accept. */
-  drop: (id: string) => void;
+  send: <R extends { accepted: boolean }>(text: string, post: () => Promise<R>) => Promise<R>;
 }
 
 /**
- * Binds the composer's turn to the live session. The stream decides whether
- * the agent waits for input once it has said so (a turn-end hook, or the
- * agent working again); until then REST's `awaiting_input` does. A change of
- * session, or its end, clears the queue: the instructions belonged to it.
+ * Binds the composer's turn to the live session. The stream decides the
+ * session's status and whether the agent waits for input once it has said
+ * so (a `status` event; a turn-end hook, or the agent working again); until
+ * then REST's status and `awaiting_input` do. A change of session, or its
+ * end, clears the queue: the instructions belonged to it.
  */
 export function createComposerTurn(deps: ComposerTurnDeps): ComposerTurn {
   // undefined: the stream has not spoken yet, REST's answer stands.
   const [streamAwaiting, setStreamAwaiting] = createSignal<boolean | undefined>(undefined);
+  const [streamStatus, setStreamStatus] = createSignal<string | undefined>(undefined);
   const [queued, setQueued] = createSignal<readonly QueuedInstruction[]>([]);
   let nextId = 0;
 
   createEffect(() => {
     const sessionId = deps.liveSessionId();
     setStreamAwaiting(undefined);
+    setStreamStatus(undefined);
     setQueued([]);
     if (!sessionId) return;
     // Only the session id re-subscribes: whatever the subscription reads is
@@ -75,6 +78,9 @@ export function createComposerTurn(deps: ComposerTurnDeps): ComposerTurn {
         const before = streamAwaiting() ?? untrack(deps.restAwaitingInput) ?? false;
         const after = awaitingInputAfter(before, event);
         if (after !== before || streamAwaiting() !== undefined) setStreamAwaiting(after);
+        if (event.type === 'status' && typeof event.status === 'string') {
+          setStreamStatus(event.status);
+        }
         setQueued(current => queueAfter(current, event));
       }),
     );
@@ -83,17 +89,32 @@ export function createComposerTurn(deps: ComposerTurnDeps): ComposerTurn {
 
   const agentWorking = () =>
     deps.liveSessionId() !== undefined &&
-    agentIsWorking(deps.status(), streamAwaiting() ?? deps.restAwaitingInput() ?? false);
+    agentIsWorking(
+      streamStatus() ?? deps.status(),
+      streamAwaiting() ?? deps.restAwaitingInput() ?? false,
+    );
+
+  const drop = (id: string) => setQueued(current => current.filter(item => item.id !== id));
 
   return {
     agentWorking,
     queued,
-    enqueue: text => {
-      nextId += 1;
-      const item: QueuedInstruction = { id: `queued-${nextId}`, text };
-      setQueued(current => [...current, item]);
-      return item;
+    send: async (text, post) => {
+      let id: string | undefined;
+      if (agentWorking()) {
+        nextId += 1;
+        const item: QueuedInstruction = { id: `queued-${nextId}`, text };
+        id = item.id;
+        setQueued(current => [...current, item]);
+      }
+      try {
+        const response = await post();
+        if (!response.accepted && id) drop(id);
+        return response;
+      } catch (error) {
+        if (id) drop(id);
+        throw error;
+      }
     },
-    drop: id => setQueued(current => current.filter(item => item.id !== id)),
   };
 }

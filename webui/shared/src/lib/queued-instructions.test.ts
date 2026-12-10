@@ -60,6 +60,18 @@ describe('queueAfter', () => {
     ).toEqual(queue.slice(1));
   });
 
+  it("an agent's echo that holds queued texts (merged or wrapped) takes the last one it holds and those before it", () => {
+    expect(
+      queueAfter(queue, {
+        type: 'user_input',
+        content: 'Also update the changelog\n\nThen run the linter',
+      }),
+    ).toEqual([{ id: 'q3', text: 'And commit' }]);
+    expect(
+      queueAfter(queue, { type: 'user_input', content: '[queued] And commit (from the operator)' }),
+    ).toEqual([]);
+  });
+
   it('another message, or any other event, leaves the queue (the same array)', () => {
     expect(queueAfter(queue, { type: 'user_input', content: 'A colleague writes' })).toBe(queue);
     expect(queueAfter(queue, { type: 'user_input' })).toBe(queue);

@@ -723,6 +723,11 @@ describe('ActivityFeed WebUI wrapper', () => {
       `log: ${logPath}`,
     ).toEqual(['QueuedAlso update the changelog', 'QueuedThen commit']);
     expect(rows().every(row => row.hasAttribute('data-pending'))).toBe(true);
+    // One live region announces them, not one per row.
+    expect(
+      document.querySelectorAll('[data-testid="activity-queued-instructions"][role="status"]'),
+    ).toHaveLength(1);
+    expect(rows().some(row => row.hasAttribute('role'))).toBe(false);
     // At the end of the feed: after its last row.
     const lastFeedRow = document.querySelector('[data-testid="command-display"]')!;
     expect(
@@ -738,6 +743,7 @@ describe('ActivityFeed WebUI wrapper', () => {
     ).toEqual(['QueuedThen commit']);
     setQueued([]);
     expect(rows(), `log: ${logPath}`).toHaveLength(0);
+    expect(document.querySelector('[data-testid="activity-queued-instructions"]')).toBeNull();
   });
 
   it.each(['completed', 'failed', 'cancelled', 'stopped'] as const)(

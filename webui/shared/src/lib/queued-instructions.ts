@@ -66,11 +66,17 @@ export interface QueuedInstruction {
 }
 
 /**
- * The queue after `event`. A `user_input` event whose content is a queued
- * instruction's text (compared without surrounding whitespace) means the
- * agent took it; it and every instruction queued before it leave the queue,
- * since the agent receives queued instructions in the order they were sent.
- * Any other event, or a `user_input` that matches none (another participant's
+ * The queue after `event`: which queued instructions the agent took.
+ *
+ * A `user_input` event is the agent's echo of what it received. When its
+ * content is a queued instruction's text (compared without surrounding
+ * whitespace), that one was taken. Otherwise, an echo that holds queued
+ * texts (several queued messages merged into one turn, or one wrapped by the
+ * agent) took the last of them it holds. Either way the taken instruction
+ * and every one queued before it leave the queue, since the agent receives
+ * queued instructions in the order they were sent.
+ *
+ * Any other event, or a `user_input` that holds none (another participant's
  * message), leaves the queue as it is; the same array is returned then, so a
  * signal holding it does not notify.
  */
@@ -80,7 +86,11 @@ export function queueAfter(
 ): readonly QueuedInstruction[] {
   if (event.type !== 'user_input' || queue.length === 0) return queue;
   const content = typeof event.content === 'string' ? event.content.trim() : undefined;
-  if (content === undefined) return queue;
-  const taken = queue.findIndex(item => item.text.trim() === content);
+  if (!content) return queue;
+  let taken = queue.findIndex(item => item.text.trim() === content);
+  for (let index = queue.length - 1; taken < 0 && index >= 0; index -= 1) {
+    const text = queue[index]!.text.trim();
+    if (text.length > 0 && content.includes(text)) taken = index;
+  }
   return taken < 0 ? queue : queue.slice(taken + 1);
 }
