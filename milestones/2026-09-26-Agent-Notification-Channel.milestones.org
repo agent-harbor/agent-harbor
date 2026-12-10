@@ -1386,13 +1386,6 @@
       falsifying_mutation: Dropping the guide pointer from `ah-lib/roles/fragments/session-capabilities-lite.md`: "roles/auditor/lite-prompt.md does not direct its reader to the Notifications guide (ah-lib/skills/agentic-development/Notifications.md)"
       file: crates/ah-prompt-assembly/src/role.rs
 
-* References
-
-  - [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]] — the channel, its sink, the default-deny delivery policy and the per-agent tiers.
-  - [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the router, `Sink` trait, routes, inbox state machine and escalation this builds on.
-  - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] — the escalation ladder and evidence bundle behind class 1.
-  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — lowest-layer-first with non-negotiable higher-layer coverage; the matrix dimensions M4 and M6 extend.
-
 ** M8: A fan-out run is a real parent session
    :PROPERTIES:
    :status: completed
@@ -3778,25 +3771,25 @@
       their reasons.
 
 *** Verification
-    - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
+    - test_name: cargo test -p ah-background-proc --lib test_crash_recovery_reaps_orphaned_taken_over_processes
       description: On Linux (`gpu-server-001`), `reap_orphaned_leases()` reaps both cgroup-contained processes and `setsid()` reparented orphans identified via `/proc/<pid>/environ` `AH_SESSION_ID` and `(pid, start_time)` lease seeds. The scene is what a `SIGKILL`ed recorder leaves: a lease whose owner is provably gone, a taken-over tree whose `setsid()` leaf ignores `SIGTERM`, a descendant that double-forked out to pid 1 carrying the session tag, and — new on Linux — a **second** taken-over tree reachable only through the cgroup the containment tier put it in, none of whose pids is a lease seed and none of whose processes carries the tag, so if `cgroup.kill` does not happen nothing else in the sweep can end it. Untouched: a live process whose pid a dead member recorded with a different start time, and another session's tagged orphan. The cgroup half is asserted only where the host actually delegates a cgroup of its own, probed the way the tier itself finds out (a directory created and removed under `/proc/self/cgroup`'s own); where it does not, the reason is logged and the other two recoveries still are. Beside it the rest of `taken_over_tests` ran for real here for the first time — all 18, where 14 had been failing
       status: passing
       falsifying_mutation: Disabling the cgroup backstop (`reap_cgroups`'s `std::fs::write(&kill, b"1")` replaced by an `Ok(())`): "the lease is reaped", left 0 right 1 — `incomplete: 1`, the cgroup-only tree still running and its directory still there. Separately, disabling the environment tag sweep (`reap_by_session_tag`'s `Ok(Some(value)) => value == session_id` → `false`): "the reparented process tagged with the crashed session must be reaped (pid …, stat=Some(\"S\"))". Separately, dropping the live root from `TreeContainment::members()` on Linux: "the perl tree did not reach three processes: [root's two descendants]", in this test and nine others. The fourth production defect this milestone found — the missing `guard.signal_members(libc::SIGKILL)` in the Linux `terminate()` — is **not** falsifiable here and is pinned by `the_walk_tier_alone_terminates_a_reparented_setsid_grandchild` instead: this test reaps through `lease.rs`'s own sweep, which has always signalled the remembered set itself, and every other termination test goes through `TreeContainment::contain`, whose `cgroup.kill` is an atomic backstop that hides a broken walk on a host that delegates a cgroup
       file: crates/ah-background-proc/src/manager.rs
 
-    - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
+    - test_name: cargo test -p ah-command-trace-server --lib test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
       description: On Linux (`gpu-server-001`), `AntiHaltingMonitor` runs `HangDiagnosticEngine` L0-L3 (`/proc/<pid>/wchan`, `syscall`, `sock_diag`) against `ah-hang-diag-fixtures` and persists a redacted `HangEvidenceBundle`. Each fixture's category is required on this host — `Interactive` 0.99, `DeadlockOrContention` 0.95, `BusyLoop` 0.50 — with the confidence a category reaches keyed to `LinuxStackSampler::can_sample`, the same predicate the engine keys L2's availability to, and the bundle required to record `L2 unavailable` where that predicate is false, so a broken L2 cannot hide behind a restricted host. The bundle is still the engine's and still redacted: no argv token, environment secret or output key survives into it. **Measured, not assumed:** 41 runs of this test on `gpu-server-001` during the review — 10 isolated, 25 isolated under all 24 cores saturated, 6 whole-package — of which 40 pass. The one failure concluded `Unknown` at 0% for `hang_busyloop_cpu` with L0's evidence reading only "No syscall or wchan information available": L0 read neither the process's state, its syscall, its wchan nor its stdin type, although L1 read three descriptors of the same pid a moment later and the other two fixtures in the same run were classified normally. That is a read of `/proc` failing where it should not, not a classification being wrong, and it is **not understood**; it did not reproduce in the 40 runs after it, including 25 with the machine fully loaded and 5 whole-package runs with the L0 evidence instrumented. Filed as `issues/2026-10-21-l0-intermittently-reads-nothing-from-proc-and-the-ladder-concludes-unknown.org`. For scale: the same test fails **6 runs of 6** on `origin/agents` on this host
       status: passing
       falsifying_mutation: Restoring the `stat`-based availability gate (`can_read_stack`'s `fs::read(&path).is_ok()` → `fs::metadata(&path).is_ok()`): "hang_busyloop_cpu: confidence 0.5 is below the documented 0.9" — L2 claims to be available, samples nothing and says nothing about it. Separately, restoring the confident `Unknown` (the `dominant_category == Unknown` branch of `aggregate_thread_classifications` **and** both engine guards — `merge_classifications`'s `Unknown` clause and `should_stop_on`'s category check — removed together, because either one alone masks the other): "hang_busyloop_cpu", left `Unknown` right `BusyLoop`, the ladder having stopped at L1. Each guard is pinned on its own too: `an_agreed_unknown_never_overrides_what_l0_read` (ah-hang-diag) for the L1 half, `a_confident_unknown_does_not_supersede_a_real_reading` and `a_named_reading_supersedes_an_earlier_unknown_however_confident` for the two directions of the merge, and `test_a_confident_unknown_does_not_stop_the_ladder` for the `should_stop_on` category check, which the review added because it had no mutation of its own
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
-    - test_name: the_stuck_command_scenarios_run_live
+    - test_name: cargo test -p acp-client-runs-scenario --test stuck_command_scenarios
       description: M12's recorded stuck-command suite, run on Linux (`cargo test -p acp-client-runs-scenario --test stuck_command_scenarios`): all 14 pass, and **seven** of the eight classifications are asserted here against six on `m4` — `Interactive` 0.95/0.99/1.00, `DeadlockOrContention` 0.95, `BusyLoop` 0.50, `Network` 0.90 and `FileIO` 0.95, the last of which was one of the two `m4` gated. `ResourceWait` is the one that is not, and its gate moved from "macOS cannot tell" to a reason that holds everywhere (`RESOURCE_WAIT_GATE`): a condition-variable wait is a futex wait and a futex says contention, measured `DeadlockOrContention` 0.95 here
       status: passing
       falsifying_mutation: Reverting the wchan map's named-pipe-open branch (`is_fifo_open_wait` removed, so `wait_for_partner` falls through to the generic pipe branch): "stuck_fifo: the live ladder classifies it as the scenario says", left `"Unknown"` right `"FileIO"`. The unit half is `a_fifo_open_with_no_partner_is_file_io`
       file: tests/anti-halting-recorded-harness/src/stuck_commands.rs
 
-    - test_name: test_no_event_while_the_ladder_is_escalating
+    - test_name: cargo test -p ah-notification-routing --test agent_session_anti_halting test_no_event_while_the_ladder_is_escalating
       description: The first of the two `ah-notification-routing` failures this milestone was asked to triage, and a real defect rather than a flake: the monitored `sleep 600` was **concluded stalled at L0**, so the queue got a `stall.concluded` where the test requires an escalation and a deadline extension. A progress-aware diagnosis had no progress check before L1 — L0 takes the first of the two samples a rate needs — and on Linux `sleep`'s `wchan` is a confident `WaitingForEvent`, so the ladder stopped there having never asked whether the command was working. (On `m4` L0 is not confident enough about the same process, which is why the defect was invisible there.) A progress-aware ladder now always reaches L1
       status: passing
       falsifying_mutation: Letting L0's confidence stop a progress-aware ladder again (`should_stop_on(…, !request.progress_aware)` after L0 → `should_stop(…)`): "extension 1: [Published(NotificationEvent { … kind: EventKind(\"stall.concluded\") … \"command pid N in session ses_agent is stalled: waiting for event (poll/epoll/select), concluded at L0 (quick) after 0s\" … })]"
@@ -4145,3 +4138,10 @@
       file: crates/ah-rest-server/tests/
       description: Of three live sessions (one with =ah agent notifications= attached, one on =native-hook= with a verified hook, one on TUI injection only), the diagnostic lists only the third. Telling it to start the channel makes it attach, and it drops off the list.
       status: pending
+
+* References
+
+  - [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]] — the channel, its sink, the default-deny delivery policy and the per-agent tiers.
+  - [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the router, `Sink` trait, routes, inbox state machine and escalation this builds on.
+  - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] — the escalation ladder and evidence bundle behind class 1.
+  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — lowest-layer-first with non-negotiable higher-layer coverage; the matrix dimensions M4 and M6 extend.
