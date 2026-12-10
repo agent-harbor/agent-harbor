@@ -30,9 +30,9 @@ ah claude --print-sandbox-spec
 ```
 
 The output is one line of JSON. With no configuration it shows the `local` profile:
-`"network":{"mode":"none"}`, `"access":"dynamic"` under `"filesystem"` and the resource limits measured on this host. If it
-shows another profile, a `[sandbox]` section in your configuration or an
-`AH_SANDBOX_PROFILE` variable selected it.
+`"network":{"mode":"none"}`, `"access":"dynamic"` under `"filesystem"` and the resource
+limits measured on this host. If it shows another profile, a `[sandbox]` section in your
+configuration or an `AH_SANDBOX_PROFILE` variable selected it.
 
 ### Choose the network posture
 
@@ -40,12 +40,12 @@ On Linux, `ah claude` admits Claude Code's model endpoint through a filtering fi
 under `network = "none"`: `api.anthropic.com`, or the host of `ANTHROPIC_BASE_URL` when you
 set it. Every other host fails to resolve. Pick one of these:
 
-| You want                                  | Launch with                                    |
-| ----------------------------------------- | ---------------------------------------------- |
-| The model endpoint only                   | nothing extra                                  |
-| The model endpoint plus hosts you approve | `--allow-dynamic-domains`                      |
-| The model endpoint plus a fixed list      | a profile with `network = "allowlist"` (below) |
-| Any host                                  | `--allow-network yes`                          |
+| You want                                  | Launch with                         |
+| ----------------------------------------- | ----------------------------------- |
+| The model endpoint only                   | nothing extra                       |
+| The model endpoint plus hosts you approve | `--allow-dynamic-domains` (Linux)   |
+| The model endpoint plus a fixed list      | an allowlist profile, below (Linux) |
+| Any host                                  | `--allow-network yes`               |
 
 For a fixed list, add a profile to `.agents/config.toml` in the repository:
 
@@ -78,7 +78,7 @@ ah claude "summarise the open TODO comments" -- --model sonnet
 
 ### Check the limits
 
-From a shell in the session (or by asking Claude Code to run these), confirm what the
+On Linux, from a shell in the session (or by asking Claude Code to run these), confirm what the
 sandbox allows:
 
 ```bash

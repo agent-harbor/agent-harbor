@@ -20,11 +20,13 @@ A sandboxed process sees your workspace and the tools on your machine in their u
 places, so builds and tests work unchanged. Around that, the sandbox:
 
 - **hides credential stores**: on Linux `~/.ssh`, `~/.gnupg`, `~/.aws`,
-  `~/.config/gcloud`, `~/.kube` and `~/.docker`, the profiles of your web browsers, the
-  local stores of mail and chat clients, and Agent Harbor's own databases, keys and
-  recordings;
-- **keeps the network closed** unless you allow it, and can open it to a list of hosts
-  instead of to everything;
+  `~/.config/gcloud`, `~/.kube` and `~/.docker` (best effort), the profiles of your web
+  browsers, the local stores of mail and chat clients, and Agent Harbor's own databases,
+  keys and recordings. Other credential files, such as `~/.config/gh`, `~/.netrc`,
+  `~/.git-credentials` and `~/.azure`, stay readable unless you hide them. macOS and
+  Windows hide less; see [Platform support](#platform-support);
+- **keeps the network closed** unless you allow it, and on Linux can open it to a list of
+  hosts instead of to everything;
 - **confines processes**: on Linux the sandbox's processes see each other, not yours, and
   debugging stays inside the sandbox;
 - **limits resources** on Linux with a memory ceiling, a process limit and an optional
@@ -34,11 +36,15 @@ places, so builds and tests work unchanged. Around that, the sandbox:
 Agent Harbor's sandbox is its own, built on the operating system's isolation primitives. It
 does not wrap Docker, Bubblewrap or Firejail, and it does not need `sudo` to start.
 
-| Platform | Mechanism                                                                   |
-| -------- | --------------------------------------------------------------------------- |
-| Linux    | user, mount, PID, network and IPC namespaces; cgroups v2; seccomp; nftables |
-| macOS    | Seatbelt sandbox profiles                                                   |
-| Windows  | AppContainer and Job Objects                                                |
+| Platform | Mechanism                                                                           |
+| -------- | ----------------------------------------------------------------------------------- |
+| Linux    | user, mount, PID, network, IPC and UTS namespaces; cgroups v2; nftables             |
+| macOS    | Seatbelt sandbox profiles                                                           |
+| Windows  | Detours interposition hooks inside each sandboxed process, and a session Job Object |
+
+On Windows the hooks run inside the sandboxed processes, and the Job Object sets no
+limits. Treat the Windows sandbox as a guard against mistakes, not a boundary against
+hostile code.
 
 ## Run something in a sandbox
 
@@ -94,14 +100,15 @@ ah claude --sandbox-profile public-intake "triage the new issues"
 A profile's `overrides` setting decides what a flag may change. Under `tighten-only` a
 flag may make the sandbox stricter, never looser, and a widening flag is refused.
 `default-tight` is `tighten-only`, and so is a profile of your own unless it sets
-`overrides = "any"` or extends a profile that does (`local` does). A repository's own configuration can define and select profiles, but it
-cannot use one to switch the sandbox off or to open the network wider than your user and
-system configuration allow.
+`overrides = "any"` or extends a profile that does (`local` does). A repository's own
+configuration can define and select profiles, but it cannot use one to switch the sandbox
+off or to open the network wider than your user and system configuration allow.
 
 ## Filesystem modes
 
-The `mode` setting (`--mode`) decides how much of the host tree the sandbox may change.
-Credential stores and Agent Harbor's own state are hidden in both modes.
+On Linux the `mode` setting (`--mode`) decides how much of the host tree the sandbox may
+change. Credential stores and Agent Harbor's own state are hidden in both modes. On macOS
+and Windows `--mode` has no effect.
 
 | Mode      | The host tree outside the workspace                                                        | Use it for                                              |
 | --------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
@@ -109,26 +116,37 @@ Credential stores and Agent Harbor's own state are hidden in both modes.
 | `dynamic` | Keeps your user's normal file permissions. The default of the `local` profile.             | Your own code, with an agent you supervise              |
 
 The workspace (the whole repository, or the whole multi-repository workspace you launch in)
-is writable in both modes. In `static` mode, give the sandbox another writable path with
-`--mount-rw`, a path whose writes are thrown away at exit with `--overlay`, and hide a
+is writable in both modes. `static` mode also gives the sandbox a private `/dev/shm`;
+`dynamic` mode shares the host's. In `static` mode, give the sandbox another writable path
+with `--mount-rw`, a path whose writes are thrown away at exit with `--overlay`, and hide a
 further path with `--blacklist`. These three apply to `static` mode only: `dynamic` mode
 leaves the host tree to your file permissions, and an agent launch refuses `--blacklist`
-outside `static` mode. On Linux, `host-view = "system"` or `"none"` in a profile also
-narrows what the sandbox can read.
+outside `static` mode. `host-view = "system"` or `"none"` in a profile also narrows what
+the sandbox can read.
 
 ## Network access
 
-By default the sandbox has no outbound network: its processes reach their own loopback
-only. On Linux, an agent launched by Agent Harbor can still reach its own model provider:
-the launcher admits the agent's LLM endpoint through a filtering firewall, and nothing
-else.
+By default the sandbox has no outbound network. What that leaves reachable depends on the
+platform:
 
-| You want                                      | Use                                                                   |
-| --------------------------------------------- | --------------------------------------------------------------------- |
-| No network                                    | the default (`network = "none"`)                                      |
-| A fixed list of hosts (Linux)                 | a profile with `network = "allowlist"` and `egress-allowlist = [...]` |
-| The agent asks for each new host, you approve | `--allow-dynamic-domains` on an agent launch                          |
-| Unrestricted outbound access                  | `--allow-network yes`                                                 |
+- **Linux.** The sandbox has a network namespace of its own and reaches only its own
+  loopback. An agent launch can still reach its model provider: the launcher admits the
+  agent's LLM endpoint through a filtering firewall, and nothing else.
+- **macOS.** Network access is denied except for the loopback ports an agent launch needs:
+  its model endpoint (reached through a relay on the host when the model is remote),
+  Agent Harbor's connector broker and its traffic-capture proxy. `ah sandbox` gets no
+  loopback TCP port.
+- **Windows.** Only loopback connections are allowed, and every port on the host's
+  loopback stays reachable, Agent Harbor's own REST port included. DNS lookups still
+  resolve. A remote model endpoint is not reachable, so an agent there needs
+  `--allow-network yes` or a model served on loopback.
+
+| You want                                 | Use                                                                   |
+| ---------------------------------------- | --------------------------------------------------------------------- |
+| No network                               | the default (`network = "none"`)                                      |
+| A fixed list of hosts (Linux)            | a profile with `network = "allowlist"` and `egress-allowlist = [...]` |
+| The agent asks for each new host (Linux) | `--allow-dynamic-domains` on an agent launch                          |
+| Unrestricted outbound access             | `--allow-network yes`                                                 |
 
 An allowlist entry can be a host name, a `*.suffix` pattern or a CIDR range. Host names are
 resolved inside the sandbox by a filtering DNS resolver, which admits only the listed
@@ -142,19 +160,20 @@ shows the approval flow.
 
 ## Containers and VMs inside the sandbox
 
-The host's Docker socket and the other root-run container and VM daemons are hidden in
-every profile, so a process in the sandbox cannot start a privileged container on your
-host. A runtime that runs as your own user can run inside the sandbox instead, within
-these limits on Linux:
+On Linux the host's Docker sockets are hidden in every profile, so a process in the
+sandbox cannot use your host's Docker daemon to start a privileged container. A runtime
+that runs as your own user can run inside the sandbox instead, within these limits:
 
+- Rootless Podman works under `ah sandbox` only. Agent launches hide `/dev/fuse`, which it
+  needs.
 - The sandbox maps only your own user id. Rootless Podman runs images whose processes stay
   root inside the container; an image whose entrypoint switches to another user fails.
-- The cgroup filesystem is read-only, so a nested runtime runs without cgroup management
-  (`podman run --cgroups=disabled`).
-- QEMU runs with user-mode networking. Today `ah sandbox` keeps the host's `/dev`, so
-  `/dev/kvm` is reachable whenever your user can open it on the host, and so are
-  `/dev/net/tun`, vsock and GPU devices. `--allow-kvm` neither hides nor exposes a device
-  yet: `--allow-kvm no` does not keep a workload from `/dev/kvm`.
+- In `static` mode the cgroup filesystem is read-only, so a nested runtime runs without
+  cgroup management (`podman run --cgroups=disabled`).
+- QEMU runs with user-mode networking. Today `ah sandbox` and agent launches keep the
+  host's `/dev`, so `/dev/kvm` is reachable whenever your user can open it on the host, and
+  so are `/dev/net/tun`, vsock and GPU devices. `--allow-kvm` neither hides nor exposes a
+  device yet: `--allow-kvm no` does not keep a workload from `/dev/kvm`.
 
 [Sandbox troubleshooting](/guides/troubleshooting/sandboxing) covers containerised builds
 and KVM.
@@ -163,24 +182,30 @@ and KVM.
 
 On Linux each sandbox runs in a cgroup of its own, under these limits:
 
-| Limit           | Flag            | Default                              |
-| --------------- | --------------- | ------------------------------------ |
-| Memory ceiling  | `--memory-max`  | 80% of the host's memory             |
-| Memory throttle | `--memory-high` | none                                 |
-| Processes       | `--pids-max`    | 256 per available CPU, at least 1024 |
-| CPU quota       | `--cpu-max`     | none: CPU is shared by weight        |
-| Private `/tmp`  | `--tmpfs-size`  | half of the memory ceiling           |
+| Limit           | Flag            | Default                                                           |
+| --------------- | --------------- | ----------------------------------------------------------------- |
+| Memory ceiling  | `--memory-max`  | 80% of the host's memory, for each sandbox                        |
+| Memory throttle | `--memory-high` | none                                                              |
+| Processes       | `--pids-max`    | 256 per available CPU, at least 1024                              |
+| CPU quota       | `--cpu-max`     | none                                                              |
+| Private `/tmp`  | `--tmpfs-size`  | half of the memory ceiling (`ah sandbox`); 256 MiB (agent launch) |
 
 The defaults are measured on the host the sandbox runs on, so a build that fits on your
-machine is not slowed down by an arbitrary cap. A process that exceeds the memory ceiling
-is killed inside the sandbox; your desktop and editor are not. `--tmpfs-size` applies to
-`ah sandbox`; an agent launch keeps a fixed-size private `/tmp` and refuses the setting.
-The macOS and Windows sandboxes do not apply these limits.
+machine is not slowed down by an arbitrary cap. Each sandbox gets its own ceiling, so
+several sandboxes at once can together use more memory than the host has; set
+`--memory-max` when you run many. A process that exceeds the memory ceiling is killed
+inside the sandbox; your desktop and editor are not. `--tmpfs-size` applies to
+`ah sandbox`; an agent launch keeps its 256 MiB `/tmp` and refuses the setting.
+
+In `static` mode the workload cannot change its own limits. In `dynamic` mode the
+sandbox's cgroup stays writable from inside, so a process that sets out to can raise its
+own limits; use `static` mode for work you do not trust. The macOS and Windows sandboxes
+do not apply these limits.
 
 ## Privileged commands
 
-An agent sometimes needs `sudo` (to install a system package, for example). The sandbox
-does not let a setuid program gain privileges. Instead, the sudo broker runs approved
+An agent sometimes needs `sudo` (to install a system package, for example). On Linux the
+sandbox does not let a setuid program gain privileges. Instead, the sudo broker runs approved
 commands for the agent from a privileged context outside the sandbox, and audits each one:
 
 ```bash
@@ -189,7 +214,7 @@ ah claude --allowed-sudo-commands "apt-get install *" "install the build depende
 
 `--allowed-sudo-commands` names the commands that run without asking; with
 `--allow-dynamic-sudo` the agent can request others through `ah agent request-sudo`, and
-each request waits for your approval.
+each request waits for your approval. The sudo broker runs on Linux and macOS.
 
 ## Running without a sandbox
 
@@ -202,19 +227,31 @@ so the two never disagree silently.
 
 ## Platform support
 
-| Capability                          | Linux | macOS | Windows |
-| ----------------------------------- | ----- | ----- | ------- |
-| Hidden credential paths             | Yes   | Yes   | Yes     |
-| `static` and `dynamic` modes        | Yes   | Yes   | Yes     |
-| No network / unrestricted network   | Yes   | Yes   | Yes     |
-| Host allowlist and domain approvals | Yes   | No    | No      |
-| Memory, process and CPU limits      | Yes   | No    | No      |
-| `host-view` narrowing               | Yes   | No    | No      |
-| `/dev/kvm` for nested VMs           | Yes   | No    | No      |
+| Capability                          | Linux | macOS             | Windows       |
+| ----------------------------------- | ----- | ----------------- | ------------- |
+| Hidden credential paths             | Yes   | `ah sandbox` only | No            |
+| `static` and `dynamic` modes        | Yes   | No                | No            |
+| No network                          | Yes   | Yes               | Loopback only |
+| Unrestricted network                | Yes   | Yes               | Yes           |
+| Host allowlist and domain approvals | Yes   | No                | No            |
+| Memory, process and CPU limits      | Yes   | No                | No            |
+| `host-view` narrowing               | Yes   | No                | No            |
 
-A filesystem, network or nesting setting a platform cannot enforce is refused before
-anything starts, with an error that names it. Two exceptions: the resource limits are not
-applied on macOS and Windows, and `--no-escape` is accepted on Linux without effect.
+macOS `ah sandbox` hides `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.azure`,
+`~/.kube`, `~/.npmrc`, `~/.docker`, the Keychains and Agent Harbor's state. A macOS agent
+launch can read the whole disk except the Keychains and Agent Harbor's state. A Windows
+agent launch hides no file; Windows `ah sandbox` hides at most the paths you name with
+`--blacklist`.
+
+Off Linux, five settings are refused before anything starts, with an error that names the
+setting: `network = "allowlist"`, the `brokered` network, a `host-view` other than `full`,
+a `confinement` profile and `limits.io-max`. The others a platform cannot enforce are accepted
+and have no effect there: the mode, the resource limits, `--allow-kvm`,
+`--allow-containers`, `--debug`, `--allow-dynamic-domains`, `--blacklist` on macOS, and
+`--mmap-exec-policy` everywhere except macOS `ah sandbox`. On Linux the `local` backend
+refuses the values listed in the
+[`ah sandbox` reference](/cli/commands/sandbox#values-a-backend-refuses), and accepts
+`--no-escape` without effect.
 
 ## Next steps
 

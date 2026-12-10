@@ -7,8 +7,9 @@ description: Reference for ah sandbox, the command that runs any program under A
 
 `ah sandbox` runs one command under the same sandbox Agent Harbor gives agents: a
 copy-on-write view of your workspace, hidden credential paths, no network unless
-allowed, and per-run resource limits. Use it to run builds and tests in isolation,
-locally or in CI, and to check what a sandbox allows before you hand it to an agent.
+allowed, and, on Linux, per-run resource limits. Use it to run builds and tests in
+isolation, locally or in CI, and to check what a sandbox allows before you hand it to an
+agent.
 
 This page is the reference. For how the sandbox works and what it protects, read
 [Sandboxing](/features/sandboxing) and the
@@ -38,22 +39,24 @@ would run under with `--print-sandbox-spec`.
 ## Default behaviour
 
 With no selection flag, no `AH_SANDBOX_PROFILE` and no configured `sandbox.profile`,
-`ah sandbox` runs under the built-in `local` profile:
+`ah sandbox` runs under the built-in `local` profile. The table gives the Linux values;
+[Platform support](/features/sandboxing#platform-support) lists what macOS and Windows
+apply.
 
-| Setting              | Value under `local`                                                                          |
-| -------------------- | -------------------------------------------------------------------------------------------- |
-| Sandbox kind         | `local`: the operating system's own sandbox                                                  |
-| Filesystem mode      | `dynamic`                                                                                    |
-| Network              | `none`: loopback only                                                                        |
-| Host view            | `full`: the host tree, with sensitive paths hidden                                           |
-| Rootless containers  | allowed                                                                                      |
-| Nested VMs           | allowed                                                                                      |
-| Devices (`/dev`)     | the host's `/dev`, without `/dev/mem`, `/dev/kmem` and `/dev/port` (see [Devices](#devices)) |
-| Debugging (`ptrace`) | allowed, for processes inside the sandbox                                                    |
-| Memory ceiling       | 80% of the host's memory (2 GiB when it cannot be measured)                                  |
-| Process limit        | 256 per available CPU, at least 1024                                                         |
-| CPU quota            | none (CPU is shared by weight, so an idle core is never held back)                           |
-| Private `/tmp`       | half of the memory ceiling                                                                   |
+| Setting              | Value under `local`                                                          |
+| -------------------- | ---------------------------------------------------------------------------- |
+| Sandbox kind         | `local`: the operating system's own sandbox                                  |
+| Filesystem mode      | `dynamic`                                                                    |
+| Network              | `none`: no outbound network                                                  |
+| Host view            | `full`: the host tree, with sensitive paths hidden                           |
+| Rootless containers  | allowed                                                                      |
+| Nested VMs           | allowed                                                                      |
+| Devices (`/dev`)     | the host's `/dev`, with a few nodes hidden (see [Devices](#devices))         |
+| Debugging (`ptrace`) | allowed, for processes inside the sandbox                                    |
+| Memory ceiling       | 80% of the host's memory for each sandbox (2 GiB when it cannot be measured) |
+| Process limit        | 256 per available CPU, at least 1024                                         |
+| CPU quota            | none                                                                         |
+| Private `/tmp`       | half of the memory ceiling                                                   |
 
 The resource defaults are measured on the host that runs the command, from the CPUs and
 memory available to the launching process.
@@ -98,32 +101,34 @@ override may only make the sandbox stricter; a widening override is refused with
 `<BOOL>` accepts `yes`/`no`, `true`/`false`, `1`/`0` and `y`/`n`. A repeatable flag
 replaces the whole list.
 
-| Flag                           | Type   | Default under `local`                | Description                                                                                                                                    |
-| ------------------------------ | ------ | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--mode <dynamic\|static>`     | enum   | `dynamic`                            | Filesystem mode. `static` makes the host tree read-only outside the workspace. Alias: `--sandbox-mode`.                                        |
-| `--allow-network <BOOL>`       | bool   | `no`                                 | `yes` gives the sandbox unrestricted outbound access; `no` keeps it on loopback.                                                               |
-| `--allow-containers <BOOL>`    | bool   | `yes`                                | Rootless container support (`/dev/fuse`). The host Docker socket is never exposed.                                                             |
-| `--allow-vms <BOOL>`           | bool   | `yes`                                | Nested virtual machines with user-mode networking.                                                                                             |
-| `--allow-kvm <BOOL>`           | bool   | `no`                                 | Declares that the workload needs `/dev/kvm` (Linux). It hides and exposes no device today; see [Devices](#devices). Implies `--allow-vms yes`. |
-| `--debug <BOOL>`               | bool   | `yes`                                | `ptrace` and debuggers, limited to processes inside the sandbox.                                                                               |
-| `--no-escape`                  | flag   | `allow-escape = true`                | Sets `allow-escape = false`, which forbids the supervisor-mediated escape hatch. Accepted on Linux with no effect.                             |
-| `--mmap-exec-policy <POLICY>`  | enum   | `allow`                              | Executable memory mappings: `allow`, `deny-with-allowlist` or `deny`.                                                                          |
-| `--mmap-exec-allow <PATH>`     | path   | none                                 | Repeatable. Files allowed to be mapped executable under `deny-with-allowlist`.                                                                 |
-| `--mount-rw <PATH>`            | path   | none                                 | Repeatable. `static` mode: a host path the sandbox can write; writes persist on the host.                                                      |
-| `--overlay <PATH>`             | path   | none                                 | Repeatable. `static` mode: a host path with a copy-on-write overlay; writes are discarded at exit.                                             |
-| `--blacklist <PATH>`           | path   | none                                 | Repeatable. `static` mode: a path hidden inside the sandbox. Agent launches refuse it in `dynamic` mode.                                       |
-| `--tmpfs-size <SIZE>`          | size   | half of the memory ceiling           | Size of the private `/tmp` (`256m`, `1G`). `0` turns `/tmp` isolation off.                                                                     |
-| `--pids-max <N>`               | number | 256 per available CPU, at least 1024 | Maximum number of processes and threads.                                                                                                       |
-| `--memory-max <SIZE>`          | size   | 80% of host memory                   | Hard memory ceiling. A process that exceeds it is killed by the kernel's OOM handling.                                                         |
-| `--memory-high <SIZE>`         | size   | none                                 | Memory watermark above which the kernel throttles and reclaims.                                                                                |
-| `--cpu-max "<QUOTA> <PERIOD>"` | string | none                                 | CPU quota and period in microseconds. `"400000 100000"` is four CPUs' worth.                                                                   |
+| Flag                           | Type   | Default under `local`                | Description                                                                                                                                     |
+| ------------------------------ | ------ | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--mode <dynamic\|static>`     | enum   | `dynamic`                            | Filesystem mode (Linux; no effect on macOS and Windows). `static` makes the host tree read-only outside the workspace. Alias: `--sandbox-mode`. |
+| `--allow-network <BOOL>`       | bool   | `no`                                 | `yes` gives the sandbox unrestricted outbound access; `no` keeps outbound network closed.                                                       |
+| `--allow-containers <BOOL>`    | bool   | `yes`                                | Rootless container support (`/dev/fuse`, Linux). Agent launches hide `/dev/fuse` whatever its value. The host Docker sockets are never exposed. |
+| `--allow-vms <BOOL>`           | bool   | `yes`                                | Nested virtual machines with user-mode networking.                                                                                              |
+| `--allow-kvm <BOOL>`           | bool   | `no`                                 | Declares that the workload needs `/dev/kvm` (Linux). It hides and exposes no device today; see [Devices](#devices). Implies `--allow-vms yes`.  |
+| `--debug <BOOL>`               | bool   | `yes`                                | `ptrace` and debuggers, limited to processes inside the sandbox.                                                                                |
+| `--no-escape`                  | flag   | `allow-escape = true`                | Sets `allow-escape = false`, which forbids the supervisor-mediated escape hatch. Accepted on Linux with no effect.                              |
+| `--mmap-exec-policy <POLICY>`  | enum   | `allow`                              | Executable memory mappings: `allow`, `deny-with-allowlist` or `deny`.                                                                           |
+| `--mmap-exec-allow <PATH>`     | path   | none                                 | Repeatable. Files allowed to be mapped executable under `deny-with-allowlist`.                                                                  |
+| `--mount-rw <PATH>`            | path   | none                                 | Repeatable. `static` mode: a host path the sandbox can write; writes persist on the host.                                                       |
+| `--overlay <PATH>`             | path   | none                                 | Repeatable. `static` mode: a host path with a copy-on-write overlay; writes are discarded at exit.                                              |
+| `--blacklist <PATH>`           | path   | none                                 | Repeatable. `static` mode: a path hidden inside the sandbox. Agent launches refuse it in `dynamic` mode.                                        |
+| `--tmpfs-size <SIZE>`          | size   | half of the memory ceiling           | Size of the private `/tmp` (`256m`, `1G`). `0` turns `/tmp` isolation off. Agent launches use 256 MiB.                                          |
+| `--pids-max <N>`               | number | 256 per available CPU, at least 1024 | Maximum number of processes and threads.                                                                                                        |
+| `--memory-max <SIZE>`          | size   | 80% of host memory, each sandbox     | Hard memory ceiling. A process that exceeds it is killed by the kernel's OOM handling.                                                          |
+| `--memory-high <SIZE>`         | size   | none                                 | Memory watermark above which the kernel throttles and reclaims.                                                                                 |
+| `--cpu-max "<QUOTA> <PERIOD>"` | string | none                                 | CPU quota and period in microseconds. `"400000 100000"` is four CPUs' worth.                                                                    |
 
 Sizes take `k`, `m` and `g` suffixes.
 
 ### Devices
 
-Today `ah sandbox` keeps the host's `/dev`, without `/dev/mem`, `/dev/kmem` and
-`/dev/port`. Every other device node your user can open on the host stays reachable
+On Linux, `ah sandbox` and agent launches today keep the host's `/dev`, without
+`/dev/mem`, `/dev/kmem` and `/dev/port`; the host's Docker sockets
+(`/var/run/docker.sock`, `/run/docker.sock`) are hidden too, and agent launches also hide
+`/dev/fuse`. Every other device node your user can open on the host stays reachable
 inside the sandbox: `/dev/kvm`, `/dev/net/tun`, vsock devices, GPU render nodes and your
 terminals under `/dev/pts`. `--allow-kvm` does not change this in either direction:
 `--allow-kvm no` does not hide `/dev/kvm`. Do not rely on the sandbox to keep a workload
@@ -131,11 +136,10 @@ away from a device your user can open.
 
 ### Values a backend refuses
 
-A setting the selected backend cannot enforce is refused before anything starts. The
-exceptions are the resource limits, which the macOS and Windows backends do not apply, and
-`--no-escape`, which Linux accepts without effect. The command exits `2` with an error that starts with `sandbox_field_not_enforced`
-and names the field and the value. The refusal applies however the value was set: a flag,
-an `AH_SANDBOX_*` variable, a configuration key or a profile.
+The values below are refused before anything starts. The command exits `2` with an error
+that starts with `sandbox_field_not_enforced` and names the field and the value. The
+refusal applies however the value was set: a flag, an `AH_SANDBOX_*` variable, a
+configuration key or a profile.
 
 On Linux, the `local` backend refuses:
 
@@ -145,8 +149,19 @@ On Linux, the `local` backend refuses:
 - on `ah agent start` and the direct launchers only, a `--tmpfs-size` other than the
   default (`ah sandbox` applies it).
 
-On macOS and Windows, the `local` backend also refuses an egress allowlist and a
-`host-view` other than `full`.
+Linux accepts `--no-escape` without effect.
+
+On macOS and Windows, the `local` backend refuses exactly these:
+
+- `network = "allowlist"` (an egress allowlist) and the `brokered` network;
+- a `host-view` other than `full`;
+- a `confinement` profile;
+- a non-empty `limits.io-max`.
+
+Every other setting is accepted there, and those the platform cannot enforce have no
+effect: `--mode`, the resource limits, `--allow-kvm`, `--allow-containers`, `--debug`,
+`--allow-dynamic-domains`, `--blacklist` on macOS, and `--mmap-exec-policy` except on macOS
+`ah sandbox`.
 
 ## Options of ah sandbox only
 
@@ -178,20 +193,20 @@ escape hatch disabled.
 
 A job refuses, with an error, the options that only make sense for an interactive
 in-process sandbox: `--mode dynamic`, `--allow-vms`, `--debug`, `--mmap-exec-policy`,
-`--mmap-exec-allow`, `--mount-rw`, `--overlay`, `--blacklist`, `--seccomp`, `--agentharborfs-socket`,
-`--branch`, and any profile other than `local`. `--from-snapshot` needs a snapshot
-provider that can branch (AgentHarborFS, ZFS or Btrfs).
+`--mmap-exec-allow`, `--mount-rw`, `--overlay`, `--blacklist`, `--seccomp`,
+`--agentharborfs-socket`, `--branch`, and any profile other than `local`.
+`--from-snapshot` needs a snapshot provider that can branch (AgentHarborFS, ZFS or Btrfs).
 
 ### Compatibility spellings
 
 These older spellings are still accepted. Each prints a warning that names its replacement.
 
-| Accepted                | Use instead                                        |
-| ----------------------- | -------------------------------------------------- |
-| `--type <KIND>`         | `--sandbox-profile <KIND>`                         |
-| `--sandbox-type <KIND>` | `--sandbox-profile <KIND>`                         |
-| `--sandbox none`        | `--no-sandbox`                                     |
-| `--seccomp <BOOL>`      | no effect; dynamic mode (`--mode dynamic`) sets it |
+| Accepted                | Use instead                |
+| ----------------------- | -------------------------- |
+| `--type <KIND>`         | `--sandbox-profile <KIND>` |
+| `--sandbox-type <KIND>` | `--sandbox-profile <KIND>` |
+| `--sandbox none`        | `--no-sandbox`             |
+| `--seccomp <BOOL>`      | no effect                  |
 
 ## Environment variables
 

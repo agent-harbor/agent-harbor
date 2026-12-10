@@ -8,9 +8,9 @@ Detailed reference for Agent Harbor: capabilities, supported agents and terminal
 
 Every agent runs in an isolated environment:
 
-- **Read-only baseline** — Host filesystem is protected
+- **Read-only baseline** — In `static` mode the host filesystem outside the workspace is read-only (Linux)
 - **Copy-on-write overlay** — Changes are captured, never written to your actual files
-- **Sensitive areas shielded** — Credentials directories blocked by default
+- **Sensitive areas shielded** — Credential directories hidden by default on Linux; macOS and Windows hide less
 - **Network isolation** — Egress disabled by default, opt-in when needed
 
 ### Parallel agent execution

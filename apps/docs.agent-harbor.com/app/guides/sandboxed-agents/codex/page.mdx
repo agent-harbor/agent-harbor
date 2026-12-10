@@ -40,12 +40,12 @@ If your Codex sign-in sends requests to a host other than these, Codex reports t
 cannot reach its service. Add that host to an allowlist profile, or launch with
 `--allow-dynamic-domains` and approve it when Codex asks.
 
-| You want                                  | Launch with                                    |
-| ----------------------------------------- | ---------------------------------------------- |
-| The model endpoint only                   | nothing extra                                  |
-| The model endpoint plus hosts you approve | `--allow-dynamic-domains`                      |
-| The model endpoint plus a fixed list      | a profile with `network = "allowlist"` (below) |
-| Any host                                  | `--allow-network yes`                          |
+| You want                                  | Launch with                         |
+| ----------------------------------------- | ----------------------------------- |
+| The model endpoint only                   | nothing extra                       |
+| The model endpoint plus hosts you approve | `--allow-dynamic-domains` (Linux)   |
+| The model endpoint plus a fixed list      | an allowlist profile, below (Linux) |
+| Any host                                  | `--allow-network yes`               |
 
 A fixed list for a Python project, in `.agents/config.toml`:
 
@@ -70,7 +70,7 @@ ah codex "fix the failing test" -- --search
 
 ### Check the limits
 
-From a shell in the session, or by asking Codex to run them:
+On Linux, from a shell in the session, or by asking Codex to run them:
 
 ```bash
 cat /proc/self/cgroup

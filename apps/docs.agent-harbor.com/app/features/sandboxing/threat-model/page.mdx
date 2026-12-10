@@ -43,6 +43,8 @@ that builds the sandbox before the workload's first instruction runs:
 - **Network namespace.** The workload has its own network stack; it cannot bind your ports
   or see your connections (layer 4).
 - **IPC namespace.** System V IPC and POSIX message queues are private.
+- **UTS namespace.** The host name and domain name are the sandbox's own; changing them
+  inside does not change the host's.
 - **No new privileges.** The helper sets `no_new_privs` before it executes the workload, so
   a setuid program such as `sudo` cannot gain privileges inside. If it cannot set it, the
   launch is refused.
@@ -60,21 +62,29 @@ are where your tools expect them. Two rules hold in every mode:
   covered with an empty mount before the workload starts; if one of them cannot be
   hidden, the launch stops. The credential directories `~/.ssh`, `~/.gnupg`, `~/.aws`,
   `~/.config/gcloud`, `~/.kube` and `~/.docker` are covered the same way, on a best-effort
-  basis: a failure to cover one is logged, not fatal. Other credential stores, such as a
-  desktop keyring or another cloud provider's directory, stay readable unless you hide
-  them with `--blacklist` or `blacklist-paths`, which take effect in `static` mode.
-- **Protected configuration.** Agent Harbor's configuration is read-only inside the
-  sandbox, so a workload cannot change the settings of a later launch.
+  basis: a failure to cover one is logged, not fatal. Other credential stores, such as
+  `~/.config/gh`, `~/.netrc`, `~/.git-credentials`, `~/.azure` or a desktop keyring, stay
+  readable unless you hide them with `--blacklist` or `blacklist-paths`, which take effect
+  in `static` mode.
+- **Protected user configuration.** Your user configuration (`config.toml` and
+  `accounts.toml` under `~/.config/agent-harbor`, and a user configuration file you point
+  Agent Harbor at) is read-only inside the sandbox, so a workload cannot widen the
+  settings of a later launch through it. A repository's `.agents/config.toml` stays
+  writable with the rest of the workspace, and the system configuration is protected only
+  by its own file permissions.
 
 The workspace (your repository, or every repository of a multi-repository workspace) is
-writable. `/tmp` is a private, size-limited tmpfs discarded at exit.
+writable. `/tmp` is a private tmpfs discarded at exit: `ah sandbox` sizes it with
+`tmpfs-size` (by default half the memory ceiling), and an agent launch gives it 256 MiB.
+`static` mode gives the sandbox a private `/dev/shm`; in `dynamic` mode `/dev/shm` is the
+host's.
 
 The filesystem **mode** decides the rest of the host tree:
 
-| Mode      | Outside the workspace                                                                                                                              |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `static`  | Read-only, sealed so that a nested user namespace cannot remount it writable. Cache directories get an overlay whose writes are discarded at exit. |
-| `dynamic` | Your user's ordinary file permissions apply. This is the `local` profile's default.                                                                |
+| Mode      | Outside the workspace                                                                                                                                                              |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static`  | Read-only, sealed so that a nested user namespace cannot remount it writable, the cgroup filesystem included. Cache directories get an overlay whose writes are discarded at exit. |
+| `dynamic` | Your user's ordinary file permissions apply, the sandbox's own cgroup included (layer 5). This is the `local` profile's default.                                                   |
 
 Choose `static` (or the `default-tight` profile) for any work you would not run
 unsupervised on your machine. `host-view = "system"` narrows the readable tree further, to
@@ -156,39 +166,78 @@ Every sandbox runs in a fresh cgroup v2 scope that your user's systemd manager d
 Agent Harbor (`Delegate=yes`). If delegation or a requested controller is unavailable, the
 launch is refused before the workload starts; it never runs unconstrained.
 
-| Control           | Setting              | Default                               | Effect                                                         |
-| ----------------- | -------------------- | ------------------------------------- | -------------------------------------------------------------- |
-| `pids.max`        | `limits.pids-max`    | 256 per available CPU, at least 1024  | Stops fork bombs; counts threads, so parallel builds fit.      |
-| `memory.max`      | `limits.memory-max`  | 80% of host memory (2 GiB if unknown) | The kernel kills inside the sandbox, not your desktop.         |
-| `memory.high`     | `limits.memory-high` | none                                  | Throttles and reclaims above the watermark.                    |
-| `memory.swap.max` | (fixed)              | `0`                                   | Swap cannot be used to step around the memory ceiling.         |
-| `cpu.max`         | `limits.cpu-max`     | none                                  | A hard quota, when you want one.                               |
-| `cpu.weight`      | (fixed)              | the scope's default weight            | Sessions share CPU in proportion while idle cores stay usable. |
+| Control           | Setting              | Default                                                | Effect                                                    |
+| ----------------- | -------------------- | ------------------------------------------------------ | --------------------------------------------------------- |
+| `pids.max`        | `limits.pids-max`    | 256 per available CPU, at least 1024                   | Stops fork bombs; counts threads, so parallel builds fit. |
+| `memory.max`      | `limits.memory-max`  | 80% of host memory for each sandbox (2 GiB if unknown) | The kernel kills inside the sandbox, not your desktop.    |
+| `memory.high`     | `limits.memory-high` | none                                                   | Throttles and reclaims above the watermark.               |
+| `memory.swap.max` | (fixed)              | `0`                                                    | Swap cannot be used to step around the memory ceiling.    |
+| `cpu.max`         | `limits.cpu-max`     | none                                                   | A hard quota, when you want one.                          |
 
-The private `/tmp` is charged to the same memory cgroup, so filling it hits `ENOSPC` at
-`tmpfs-size` before it becomes an out-of-memory kill. When the sandbox ends, its cgroup is
-killed as a whole, so no process it started survives it.
+"Host memory" is the smaller of the machine's memory and the memory limit of the cgroup
+that launched the sandbox. Each sandbox gets its own 80%, so several sandboxes at once can
+together use more memory than the host has; set `limits.memory-max` when you run many. The
+sandbox does not set a CPU weight: it competes for CPU like any other process of yours.
+
+The private `/tmp` is charged to the same memory cgroup, so filling it hits `ENOSPC` at its
+size before it becomes an out-of-memory kill. When the sandbox ends, its cgroup is killed
+as a whole, so no process it started survives it.
+
+The limits hold against a workload that cannot write its own cgroup. In `static` mode the
+cgroup filesystem is sealed read-only with the rest of the host tree, so it cannot. In
+`dynamic` mode the sandbox has no cgroup namespace and the cgroup filesystem keeps your
+user's permissions, and the sandbox's cgroup belongs to your user: a process inside can
+raise its own `memory.max` or `pids.max`, or move itself out of the cgroup. In `dynamic`
+mode the limits guard against runaway builds, not against a workload that sets out to
+escape them.
 
 ## What the sandbox does not cover
 
-| Situation                                                          | What to do                                                                                                                                                                                 |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `dynamic` mode leaves your files writable where you can write them | Use `--mode static` or `default-tight` for untrusted work.                                                                                                                                 |
-| `--allow-network yes` opens all outbound traffic                   | Prefer an allowlist profile or `--allow-dynamic-domains`.                                                                                                                                  |
-| Secrets inside the workspace or passed in the environment          | Keep them out, or use [Secret Shielding](/features/secret-shielding).                                                                                                                      |
-| A request you approve                                              | Read the host or command and the agent's reason before you approve.                                                                                                                        |
-| `--no-sandbox`, the `disabled` profile, an agent's own bypass flag | Use them only on a machine that is itself disposable.                                                                                                                                      |
-| Host devices: `ah sandbox` keeps the host's `/dev`                 | `/dev/kvm`, `/dev/net/tun`, vsock, GPU nodes and your `/dev/pts` terminals stay reachable whatever `--allow-kvm` says. Do not run a workload you distrust under a user that can open them. |
-| Kernel vulnerabilities                                             | Keep the kernel patched.                                                                                                                                                                   |
+| Situation                                                                                            | What to do                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dynamic` mode leaves your files writable where you can write them                                   | Use `--mode static` or `default-tight` for untrusted work.                                                                                                                                 |
+| `--allow-network yes` opens all outbound traffic                                                     | Prefer an allowlist profile or `--allow-dynamic-domains`.                                                                                                                                  |
+| Secrets inside the workspace or passed in the environment                                            | Keep them out, or use [Secret Shielding](/features/secret-shielding).                                                                                                                      |
+| A request you approve                                                                                | Read the host or command and the agent's reason before you approve.                                                                                                                        |
+| `--no-sandbox`, the `disabled` profile, an agent's own bypass flag                                   | Use them only on a machine that is itself disposable.                                                                                                                                      |
+| Host devices: `ah sandbox` and agent launches keep the host's `/dev`                                 | `/dev/kvm`, `/dev/net/tun`, vsock, GPU nodes and your `/dev/pts` terminals stay reachable whatever `--allow-kvm` says. Do not run a workload you distrust under a user that can open them. |
+| `dynamic` mode: the workload can rewrite its own cgroup limits                                       | Use `--mode static` or `default-tight` for untrusted work.                                                                                                                                 |
+| Credential files outside the hidden list, such as `~/.config/gh`, `~/.netrc` or `~/.git-credentials` | Hide them with `--blacklist` in `static` mode.                                                                                                                                             |
+| Several sandboxes each get 80% of host memory                                                        | Set `limits.memory-max` when you run many at once.                                                                                                                                         |
+| Kernel vulnerabilities                                                                               | Keep the kernel patched.                                                                                                                                                                   |
 
 ## macOS and Windows
 
-macOS uses Seatbelt profiles and Windows uses AppContainer. Both hide the credential
-paths, apply the filesystem modes, and offer no network or unrestricted network. They do
-not offer the egress allowlist or `host-view` narrowing: a profile that sets one of those
-is refused before launch, with `sandbox_field_not_enforced` and the field's name, rather
-than run with less isolation than it asks for. They do not apply the memory, process and
-CPU limits (layer 5), and domain approvals are Linux-only.
+The layers above describe Linux. The macOS and Windows sandboxes are narrower.
+
+**macOS** uses Seatbelt profiles. `ah sandbox` denies reads of `~/.ssh`, `~/.gnupg`,
+`~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.npmrc`, `~/.docker`, the
+Keychains and Agent Harbor's state. An agent launch denies only the Keychains and Agent
+Harbor's state: the rest of the disk, `~/.ssh` included, stays readable. With no network,
+`ah sandbox` can open no TCP connection, not even on loopback; an agent launch can reach
+its model endpoint (through a relay on the host when the model is remote), and the
+session's connector broker and traffic-capture proxy on loopback.
+
+**Windows** uses Detours interposition hooks inside each sandboxed process, and a session
+Job Object that ends every process of the session with it. The Job Object sets no memory,
+process or CPU limit. On Windows the hooks run inside the sandboxed processes; code that
+makes system calls directly can bypass them, so treat the Windows sandbox as a guard
+against mistakes, not a boundary against hostile code. With no network, the hooks allow
+loopback connections only, but to every port on the host's loopback, Agent Harbor's own
+REST port included, and DNS lookups still resolve. No route is opened to a remote model
+endpoint. An agent launch hides no file; `ah sandbox` hides at most the paths you name
+with `--blacklist`.
+
+On both:
+
+- the `static` and `dynamic` modes have no effect;
+- the memory, process and CPU limits (layer 5) are not applied;
+- domain approvals do not open a host;
+- five settings are refused before launch, with `sandbox_field_not_enforced` and the
+  field's name, rather than run with less isolation than they ask for:
+  `network = "allowlist"`, the `brokered` network, a `host-view` other than `full`, a
+  `confinement` profile and `limits.io-max`. Other Linux-only settings are accepted and
+  have no effect.
 
 ## A posture for untrusted input
 

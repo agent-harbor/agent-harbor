@@ -9,12 +9,14 @@ Agent Harbor provides a comprehensive execution, supervision, and orchestration 
 
 ## Sandboxed Execution
 
-Agents run in isolated environments across Linux, macOS, and Windows where they cannot:
+Agents run in a sandbox on Linux, macOS and Windows. On Linux, by default, they cannot:
 
-- Access sensitive files (SSH keys, cloud credentials, `.env` secrets)
-- Modify your host filesystem outside the workspace overlay
+- Read the common credential directories (SSH, GPG, cloud and Kubernetes keys)
 - Collide on `localhost` ports or kill processes belonging to other concurrent sessions
 - Access the network or run privileged commands without explicit policy or approval
+
+In `static` mode they also cannot modify your host filesystem outside the workspace. The
+macOS and Windows sandboxes are narrower; see the platform table on the Sandboxing page.
 
 Every change is captured in a copy-on-write overlay and can be reviewed before applying.
 
