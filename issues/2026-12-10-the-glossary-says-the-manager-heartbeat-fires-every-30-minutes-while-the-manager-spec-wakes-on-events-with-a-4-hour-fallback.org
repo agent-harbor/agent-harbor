@@ -1,0 +1,65 @@
+#+TITLE: The glossary says the Manager heartbeat fires every 30 minutes, while the Manager spec wakes it on events with a 4-hour fallback
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: specs/Glossary.md (=Heartbeat= entry)
+  :spec: specs/Glossary.md § Memory & Knowledge → Heartbeat; specs/Manager-Agent.md § Heartbeat System → Triggers, § Configuration
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The Glossary defines the Heartbeat as "Triggered automatically by the server
+  on a configurable interval, not by user request" with "Configurable interval
+  (default 30 minutes)".
+
+  The owning spec, Manager-Agent.md § Heartbeat System → Triggers, says the
+  opposite: managers are woken by the events that call for a decision, "A
+  timer is only a fallback", and it names the 30-minute timer as the behaviour
+  it replaced ("In field use, a manager woken every thirty minutes produced a
+  stream of cheap 'no change' turns"). Its trigger table gives the fallback
+  timer as "Every 4 hours", and § Configuration sets
+  =heartbeat_interval_secs = 14400= with the comment "fallback wake only;
+  events wake the manager first". The configuration test in
+  =ah-config-types= parses the same value.
+
+  The Glossary also gives the heartbeat's code as a =HeartbeatPolicy= trait;
+  that is tracked with the other stale code pointers (see Related).
+
+* Expected
+
+  The Glossary entry agrees with its owning spec: the heartbeat is an
+  event-driven wake with a fallback timer whose default is 4 hours
+  (=heartbeat_interval_secs = 14400=), not a 30-minute interval. The spec side
+  is the newer decision; the Glossary is the side to correct.
+
+* Evidence
+
+  At agents 180492580f:
+  - specs/Glossary.md lines 334-337 (Heartbeat: "on a configurable interval",
+    "default 30 minutes").
+  - specs/Manager-Agent.md lines 3314-3317 (events wake, timer only a
+    fallback, thirty-minute field experience), line 3331 (Fallback timer,
+    "Every 4 hours"), line 4644 (=heartbeat_interval_secs = 14400  # fallback
+    wake only=).
+  - crates/ah-config-types/src/lib.rs line 279 (the retained
+    =[manager_agent]= test fixture with =heartbeat_interval_secs = 14400=).
+  - =rg -n 'heartbeat_interval_secs|heartbeat-interval' crates specs=: no
+    30-minute default for the Manager heartbeat anywhere outside the Glossary.
+
+* Related
+
+  - 2026-12-10-the-glossary-names-code-symbols-and-paths-that-do-not-exist
+    (draft, same audit): the =HeartbeatPolicy= code pointer of the same entry.
+
+* Confirmation
+
+  A documentation check: =rg -n 'default 30 minutes' specs/Glossary.md=
+  matches nothing in the Heartbeat entry, and the entry's default equals the
+  Fallback timer row of Manager-Agent.md's trigger table. Negative control:
+  the Manager-Agent.md configuration block still reads 14400.
