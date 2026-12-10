@@ -140,6 +140,7 @@
   | red, Codex login        | bdf9d08af7 (=agents= f358c1fb7f + test) | fails: the operator's exported =auth.json= was removed        |
   | green, Codex login      | c7df2450b8 (6afba9d311 + this fix)      | =codex::= and =acp::=: 132 passed                             |
   | mutation E              | the exported login's home used directly | fails: Codex ran on it (the removal guard kept the login)     |
+  | green, pushed head      | 6a8e51a846                              | =qwen=: 34 passed; =codex::= and =acp::=: 132 passed          |
 
   The two failures of green 4 are older Copilot tests
   (=placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=,
@@ -147,7 +148,7 @@
   to be unset; the container that ran them exports both as proxy
   placeholders. With the two variables unset they pass on the same commit.
 
-  The last row is the fix merged with =agents=, as pushed: the whole
+  The =green, merged= row is the fix merged with =agents=, as pushed: the whole
   =ah-agents= library and 29 of its 30 integration targets
   (=extensions_translation= needs =ah-server=), with =GH_TOKEN= and
   =GITHUB_TOKEN= unset, in 328 s. 24 of the 25 failures fail the same way
@@ -159,6 +160,20 @@
   passes on 1490acc29d alone and with its target run on one thread: the
   tests of that file set and remove =AH_AGENTAPI_PATH= while running in
   parallel.
+
+  The =green, pushed head= row is the branch as pushed, the Codex login fix
+  on top of 6afba9d311: =cargo test -p ah-agents qwen= over the library, its
+  binaries, the same 29 integration targets and the doctests (34 tests pass,
+  none fails), and the =codex::= and =acp::= tests. On the same commit
+  =cargo fmt --check -p ah-agents= passes, and clippy 0.1.97, run as the
+  pre-push hook runs it (=--tests --all-targets --all-features --no-deps=)
+  over every target but =extensions_translation=, reports nothing on a line
+  this change adds. It reports five warnings in lines the change does not
+  touch (=agent_process_group/watchdog.rs:297=, =agy_session/live_state.rs:347=
+  and =:393=, =codex.rs:391= from 1f535d506e, and
+  =session_watchers/recorder_ingest.rs:6984=), which =-D warnings= makes
+  errors, and =cargo clippy -p ah-agents -- -D warnings= stops before
+  =ah-agents=, in the dependency =ah-account-limits= (=clippy::question_mark=).
 
   The tests, in the module of the code they cover:
   - =qwen.rs=: =qwen_refuses_a_link_planted_at_the_qwen_dir_of_a_managed_home=,
