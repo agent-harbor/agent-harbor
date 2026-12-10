@@ -71,12 +71,24 @@ afterEach(() => {
 /**
  * How the stub answers `POST /portal/api-keys` once it has stored the key:
  * `no-answer` drops the connection before any response; `cut-off` sends the
- * 201 head and loses the body; `gateway-timeout` is a proxy's HTML 504.
+ * 201 head and loses the body; `gateway-timeout` is a proxy's HTML 504 and
+ * `bad-gateway` its HTML 502. `server-error` is the server's own 500, which
+ * stores nothing, like `refused`.
  */
-type CreateOutcome = 'answers' | 'no-answer' | 'cut-off' | 'gateway-timeout' | 'refused';
+type CreateOutcome =
+  | 'answers'
+  | 'no-answer'
+  | 'cut-off'
+  | 'gateway-timeout'
+  | 'bad-gateway'
+  | 'server-error'
+  | 'refused';
 
-/** How list reads after a create answer: as usual, failing, or held until released. */
-type ListAfterCreate = 'answers' | 'fails' | 'held';
+/**
+ * How list reads after a create answer: as usual, failing, failing once and
+ * then answering, or held until released.
+ */
+type ListAfterCreate = 'answers' | 'fails' | 'fails-once' | 'held';
 
 interface PortalServerStub {
   /** Every request the client made, as `METHOD /path`. */
@@ -108,6 +120,7 @@ function stubPortalServer(
   let keys = structuredClone(initial);
   let created = false;
   let creates = 0;
+  let failedLists = 0;
   const requests: string[] = [];
   let release = () => {};
   const held = new Promise<void>(resolve => {
@@ -121,7 +134,11 @@ function stubPortalServer(
     log(`request ${line}${init?.body ? ` ${String(init.body)}` : ''}`);
 
     if (method === 'GET' && url.pathname === '/portal/api-keys') {
-      if (created && listAfterCreate === 'fails') {
+      if (
+        created &&
+        (listAfterCreate === 'fails' || (listAfterCreate === 'fails-once' && failedLists === 0))
+      ) {
+        failedLists++;
         log('dropping the list read');
         throw new TypeError('Failed to fetch');
       }
@@ -134,6 +151,9 @@ function stubPortalServer(
       const outcome = plan[Math.min(creates++, plan.length - 1)]!;
       if (outcome === 'refused') {
         return json(400, { error: 'invalid_request', message: 'expires_at is in the past' });
+      }
+      if (outcome === 'server-error') {
+        return json(500, { error: 'internal_error', message: 'The key store is unavailable' });
       }
       const body = JSON.parse(String(init?.body ?? '{}')) as { description?: string };
       const id = `key-${keys.length + 1}`;
@@ -161,6 +181,13 @@ function stubPortalServer(
         return new Response(body, {
           status: 201,
           headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (outcome === 'bad-gateway') {
+        log('answering as a proxy whose upstream gave no valid answer');
+        return new Response('<html><body>502 Bad Gateway</body></html>', {
+          status: 502,
+          headers: { 'Content-Type': 'text/html' },
         });
       }
       if (outcome === 'gateway-timeout') {
@@ -266,6 +293,79 @@ describe('PortalApiKeyManager create (PORT-14)', () => {
       expect(screen.queryByText('API Key Created')).toBeNull();
     });
   }
+
+  // A gateway's 502: it got no valid answer from the server behind it
+  // (RFC 9110 § 15.6.3), which may have created the key.
+  it.fails('a_create_whose_answer_is_lost_bad_gateway_reloads_the_list_and_warns', async () => {
+    const server = stubPortalServer([EXISTING_KEY], 'bad-gateway');
+    mountManager();
+    await screen.findByText('ah_prod_');
+
+    await createKey('Lost answer');
+
+    await waitFor(() => expect(server.listReads()).toBe(2));
+    await screen.findByText('Lost answer');
+    const banner = screen.getByRole('alert');
+    log(`banner: ${banner.textContent ?? ''}`);
+    expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
+    expect(document.getElementById('create-api-key-form')).toBeNull();
+    expect(screen.queryByText('API Key Created')).toBeNull();
+  });
+
+  // The server's own 500 is its answer: nothing was created.
+  it('a_create_the_server_fails_with_500_keeps_the_modal_and_shows_its_reason', async () => {
+    const server = stubPortalServer([EXISTING_KEY], 'server-error');
+    mountManager();
+    await screen.findByText('ah_prod_');
+
+    await createKey('Server error');
+
+    const banner = await screen.findByRole('alert');
+    log(`banner: ${banner.textContent ?? ''}`);
+    expect(banner.textContent).toContain('The key store is unavailable');
+    expect(banner.textContent).not.toContain(MAY_HAVE_BEEN_CREATED);
+    expect(document.getElementById('create-api-key-form')).not.toBeNull();
+    expect(server.listReads()).toBe(1);
+  });
+
+  it.fails(
+    'a_create_with_no_answer_whose_reload_fails_offers_retry_until_the_list_loads',
+    async () => {
+      const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'fails-once');
+      mountManager();
+      await screen.findByText('ah_prod_');
+
+      await createKey('Lost answer');
+
+      // The reload failed: the warning stays, with Retry, and the table shows
+      // its error state instead of the rows read before the create.
+      await waitFor(() =>
+        expect(screen.getByRole('alert').textContent).toContain('The key list did not reload'),
+      );
+      expect(server.listReads()).toBe(2);
+      const banner = screen.getByRole('alert');
+      log(`banner after the failed reload: ${banner.textContent ?? ''}`);
+      expect(banner.textContent).toContain(MAY_HAVE_BEEN_CREATED);
+      const listError = screen.getByTestId('api-keys-list-error');
+      log(`table: ${listError.textContent ?? ''}`);
+      expect(screen.queryByText('ah_prod_')).toBeNull();
+      expect(screen.queryByText('No API keys')).toBeNull();
+
+      fireEvent.click(within(banner).getByRole('button', { name: 'Retry' }));
+
+      // The list loads: its rows are back, the lost key among them, and the
+      // warning stays, since the user must still check the list.
+      await screen.findByText('Lost answer');
+      expect(server.listReads()).toBe(3);
+      expect(screen.getByText('ah_prod_')).toBeTruthy();
+      expect(screen.queryByTestId('api-keys-list-error')).toBeNull();
+      const after = screen.getByRole('alert');
+      log(`banner after Retry: ${after.textContent ?? ''}`);
+      expect(after.textContent).toContain(MAY_HAVE_BEEN_CREATED);
+      expect(after.textContent).not.toContain('did not reload');
+      expect(within(after).queryByRole('button', { name: 'Retry' })).toBeNull();
+    },
+  );
 
   it('a_create_with_no_answer_whose_reload_fails_still_warns', async () => {
     const server = stubPortalServer([EXISTING_KEY], 'no-answer', 'fails');
