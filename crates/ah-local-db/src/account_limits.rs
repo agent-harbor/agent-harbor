@@ -80,9 +80,10 @@
 //! SSE stream subscribes to.
 
 use ah_account_limits::{
-    CollectorOutcome, CredentialFacts, CredentialKindFact, LimitProvider, LimitSource,
-    ObservationId, RefreshUrgencyFact, ResetBasis, SignedInState, VerifyResultFact, WindowKind,
-    WindowObservation, WindowStatus, WindowValues, facts_replace, is_future_skewed, replaces,
+    CollectorOutcome, CredentialFacts, CredentialKindFact, FiveHourLimit, FiveHourMarker,
+    FiveHourReading, FiveHourSignal, LimitProvider, LimitSource, ObservationId, RefreshUrgencyFact,
+    ResetBasis, SignedInState, VerifyResultFact, WindowKind, WindowObservation, WindowStatus,
+    WindowValues, facts_replace, five_hour_limit_state, is_future_skewed, replaces,
 };
 use sqlx::{AnyPool, Row};
 
@@ -815,6 +816,41 @@ pub fn same_window_values(current: &WindowValues, incoming: &WindowValues) -> bo
         && resets_match
         && ah_account_limits::is_probe_source_detail(current.source_detail.as_deref())
             == ah_account_limits::is_probe_source_detail(incoming.source_detail.as_deref())
+}
+
+/// The 5-hour limit of one account from its latest rows `windows` (milestone
+/// AL48): [`five_hour_limit_state`] over its latest `api` and `page` markers
+/// and its account-wide `rolling_5h` row, with that row's source (a header
+/// reading cannot flip an `absent` verdict back unless it is limited). The
+/// same derivation the REST server's account view (`ah-rest-server`
+/// `handlers/account_limits.rs`, `five_hour_limit`) and account selection
+/// (`ah-credentials` `account_limits/snapshot.rs`) apply, so the spend
+/// breaker reads the 5-hour row exactly when every surface serves it.
+fn five_hour_limit_of(windows: &[WindowValues]) -> FiveHourLimit {
+    let marker = |signal: FiveHourSignal| {
+        windows
+            .iter()
+            .filter_map(|window| {
+                FiveHourMarker::of_row(
+                    window.window_kind,
+                    &window.scope,
+                    window.label.as_deref(),
+                    window.observed_at_ms,
+                )
+            })
+            .filter(|(of, _)| *of == signal)
+            .map(|(_, marker)| marker)
+            .max_by_key(|marker| marker.observed_at_ms)
+    };
+    let five_hour_window = windows
+        .iter()
+        .find(|window| window.window_kind == WindowKind::Rolling5h && window.scope.is_empty())
+        .map(FiveHourReading::of_values);
+    five_hour_limit_state(
+        marker(FiveHourSignal::UsageApi),
+        marker(FiveHourSignal::UsagePage),
+        five_hour_window,
+    )
 }
 
 /// Whether `error` is a unique-key violation, the signal of a lost race that
@@ -1945,28 +1981,36 @@ impl<'a> AccountLimitStore<'a> {
     /// ([`ah_account_limits::peak_used_percent`]: a rolled-over window reads
     /// 0). Per-model and per-feature windows, per-minute API windows,
     /// balances, overage and the proxy's load reports are not plan windows of
-    /// the account and are left out. `None` when no such window reports a
-    /// percentage; the caller must not estimate one.
+    /// the account and are left out. So is the `rolling_5h` row of an account
+    /// whose 5-hour limit is `absent` ([`five_hour_limit_of`]): that row is
+    /// superseded, kept in the store but read by nothing
+    /// (`specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour limit",
+    /// AL48), and the weekly window binds alone. `None` when no such window
+    /// reports a percentage; the caller must not estimate one.
     pub async fn subscription_window_used_percent(
         &self,
         org_id: &str,
         account_id: &str,
         now_ms: i64,
     ) -> Result<Option<f64>> {
-        let windows: Vec<WindowValues> = self
+        let latest: Vec<WindowValues> = self
             .latest_windows(org_id, Some(account_id))
             .await?
             .into_iter()
             .map(|row| row.values)
+            .collect();
+        // The marker rows and the 5-hour row are among the account's latest
+        // rows, so the state is derived from the same read.
+        let five_hour_superseded = five_hour_limit_of(&latest).is_absent();
+        let windows: Vec<WindowValues> = latest
+            .into_iter()
             .filter(|window| {
                 window.scope.is_empty()
-                    && matches!(
-                        window.window_kind,
-                        WindowKind::Rolling5h
-                            | WindowKind::Daily
-                            | WindowKind::Weekly
-                            | WindowKind::Monthly
-                    )
+                    && match window.window_kind {
+                        WindowKind::Rolling5h => !five_hour_superseded,
+                        WindowKind::Daily | WindowKind::Weekly | WindowKind::Monthly => true,
+                        _ => false,
+                    }
             })
             .collect();
         Ok(ah_account_limits::peak_used_percent(&windows, now_ms, None))

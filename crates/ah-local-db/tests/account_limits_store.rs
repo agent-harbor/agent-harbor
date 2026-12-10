@@ -939,6 +939,132 @@ async fn test_al48_a_five_hour_limit_marker_flip_reaches_history_on_both_backend
     exercise_five_hour_markers(&mut log, &postgres).await;
 }
 
+/// The spend circuit-breaker's primary window
+/// (`AccountLimitStore::subscription_window_used_percent`) of one account
+/// of a fresh organization of `db` that holds a 95 % account-wide
+/// `rolling_5h` row and a 20 % weekly row observed at `NOW`, then, in order,
+/// `after`'s readings (each with its observation time), read five minutes
+/// after `NOW`.
+async fn primary_window_after(
+    log: &mut TestLog,
+    db: &Database,
+    case: &str,
+    after: Vec<WindowObservation>,
+) -> Option<f64> {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al48-spend");
+    let five_hour = observation(
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        WindowStatus::Warning,
+        Some(95.0),
+        Some(NOW + 2 * HOUR_MS),
+        NOW,
+    );
+    let mut weekly = observation(
+        "claude:work-a",
+        WindowKind::Weekly,
+        WindowStatus::Ok,
+        Some(20.0),
+        Some(NOW + 3 * 24 * HOUR_MS),
+        NOW,
+    );
+    weekly.values.window_seconds = Some(7 * 24 * 3600);
+    for reading in std::iter::once(five_hour).chain(std::iter::once(weekly)).chain(after) {
+        let at = reading.values.observed_at_ms;
+        store
+            .record_observation(&org, &reading, None, at)
+            .await
+            .expect("the reading is stored");
+    }
+    let read = store
+        .subscription_window_used_percent(&org, "claude:work-a", NOW + 5 * MINUTE_MS)
+        .await
+        .expect("the primary window reads");
+    log.record(format!("{case}: primary window {read:?}"));
+    read
+}
+
+/// AL48 (`specs/Account-Limits-Dashboard.md` § "Accounts with no 5-hour
+/// limit"; `specs/Spend-Circuit-Breakers.md` § "Precision and Accounting
+/// Rules", item 3): the spend breaker's primary window reads an account's
+/// account-wide `rolling_5h` row only while its 5-hour limit is not
+/// `absent`. The row of an account whose limit is absent stays in the store
+/// (the headers keep recording it) but is superseded: a 95 % reading there
+/// must not refuse an account whose only binding window, the weekly one, is
+/// at 20 %. The state is the one every surface derives
+/// (`ah_account_limits::five_hour_limit_state`): the controls, a `present`
+/// marker and no marker at all, read the 5-hour row; a non-header 5-hour
+/// reading observed after an `absent` marker flips the state back and is
+/// read again. Regression test for the issue recorded 2026-12-05, "The spend
+/// breaker's primary window reads the superseded five-hour row of an account
+/// with no five-hour limit".
+#[tokio::test]
+async fn test_account_limits_subscription_window_skips_a_superseded_five_hour_row() {
+    let mut log = TestLog::new("account-limits-subscription-window-five-hour-marker");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+
+    // Controls: the 5-hour limit is present, so the 5-hour row binds.
+    let present = primary_window_after(
+        &mut log,
+        &db,
+        "marker present",
+        vec![five_hour_marker("present", NOW + MINUTE_MS)],
+    )
+    .await;
+    assert_eq!(
+        present,
+        Some(95.0),
+        "5-hour marker present: the primary window must read 95 %"
+    );
+    let unmarked = primary_window_after(&mut log, &db, "no marker", Vec::new()).await;
+    assert_eq!(
+        unmarked,
+        Some(95.0),
+        "no 5-hour marker: the primary window must read 95 %"
+    );
+
+    // The case under test: the limit is absent, so the row is superseded.
+    let absent = primary_window_after(
+        &mut log,
+        &db,
+        "marker absent",
+        vec![five_hour_marker("absent", NOW + MINUTE_MS)],
+    )
+    .await;
+    assert_eq!(
+        absent,
+        Some(20.0),
+        "5-hour marker absent: the primary window must read 20 %"
+    );
+
+    // A usage-API 5-hour reading after the absent verdict flips the state
+    // back to present, and the 5-hour row binds again.
+    let mut reappeared = observation(
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        WindowStatus::Warning,
+        Some(96.0),
+        Some(NOW + 2 * HOUR_MS),
+        NOW + 2 * MINUTE_MS,
+    );
+    reappeared.values.source = LimitSource::ProviderApi;
+    reappeared.values.source_detail = Some("/api/oauth/usage".into());
+    let flipped = primary_window_after(
+        &mut log,
+        &db,
+        "marker absent, then a usage-API 5-hour reading",
+        vec![five_hour_marker("absent", NOW + MINUTE_MS), reappeared],
+    )
+    .await;
+    assert_eq!(
+        flipped,
+        Some(96.0),
+        "a 5-hour reading after the absent verdict: the primary window must read 96 %"
+    );
+}
+
 /// AL27: the banked-reset row is stored by the existing schema on both
 /// backends, and a changed count is a new history row even within the
 /// ten-minute deduplication period (`same_window_values` compares
