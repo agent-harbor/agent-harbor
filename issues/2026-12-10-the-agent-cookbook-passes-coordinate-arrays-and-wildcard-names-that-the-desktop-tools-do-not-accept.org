@@ -1,0 +1,78 @@
+#+TITLE: The agent cookbook passes coordinate arrays and wildcard names that the desktop tools do not accept
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Computer-Use/Agent-Cookbook.md, crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs (=desktop_click=, =desktop_scroll=, =desktop_find_elements=), crates/ah-cli/src/use_cmd/desktop/elements.rs (=ElementFilter::matches=)
+  :spec: specs/Computer-Use/Agent-Cookbook.md § Clicking a Named Button (Visual fallback), § Scrolling (Input simulation fallback), § Finding UI Elements (By partial name match)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =desktop_click= requires numeric =x= and =y= (="missing required field: x"= otherwise), and
+    =desktop_scroll= reads optional =x= / =y=. Neither reads =coordinate=. The cookbook's
+    =desktop_click { coordinate: [450, 320] }= is refused. Its
+    =desktop_scroll { coordinate: [400, 300], direction: "down", amount: 3 }= converts with the
+    position dropped. (No MCP path executes =desktop_scroll= today, since GuiAssert refuses it and
+    native only describes it, so the dropped position is latent.) Correction 2026-12-10: the
+    cookbook here follows Computer-Use.md's MCP table, which also says =coordinate=. That
+    table-vs-schema mismatch is filed separately (see Related), and the coordinate half of this
+    record is a duplicate of it.
+  - =desktop_find_elements= / =ah desktop find= match =name= as a case-insensitive substring
+    (=node.name.to_lowercase().contains(&name.to_lowercase())=), and GuiAssert-Substrate.md maps
+    it to =--name-contains --ignore-case= (C13). =*= is a literal, so =name: "Save*"= matches only
+    names that contain the text "save*". The cookbook says it "Matches \"Save\", \"Save As...\",
+    \"Save All\"", and it matches none of them. (Plain ="Save"= would match all three under
+    substring semantics.)
+  - The cookbook's screen-reader examples use =desktop_sr_navigate { command: ... }= and
+    =desktop_sr_get_speech { clear: true }=, which the implementation does not accept or honour.
+    That is recorded in the Related issue and not repeated here.
+
+* Expected
+
+  The cookbook "serves as the basis for the agent skill file shipped with the MCP server — agents
+  are instructed to follow these patterns" (lines 5-7). Its examples should therefore be valid
+  calls of the shipped tools: =desktop_click { x: 450, y: 320 }=,
+  =desktop_scroll { x: 400, y: 300, ... }=, and a name pattern written in the matching rule the
+  tools implement. For parameter names, see the Related issue: Computer-Use.md's MCP table, which
+  owns the tool contract, itself says =coordinate=, so the table and the code have to be
+  reconciled first. The name-matching half stands on its own.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Computer-Use/Agent-Cookbook.md=: lines 5-7, 128-133, 172-174, 342-344.
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=: lines 649-668 (=desktop_click=), 669-679
+    (=desktop_scroll=).
+  - =crates/ah-cli/src/use_cmd/desktop/elements.rs=: lines 181-185 (substring name match).
+  - =specs/Computer-Use/GuiAssert-Substrate.md=: line 165 (=--name-contains --ignore-case=, C13).
+
+* Suggested direction
+
+  Fix the cookbook examples. Accepting a =coordinate= array in the tools as an alias is possible,
+  but it would widen the contract to match a document. If wildcard name matching is wanted,
+  specify it in Computer-Use.md first.
+
+* Related
+
+  - =issues/2026-12-10-the-computer-use-mcp-table-gives-click-and-scroll-a-coordinate-array-and-regions-as-corners-while-the-tool-schemas-take-x-y-and-width-height.org=
+    (the coordinate half: Computer-Use.md's table vs the tool schemas)
+  - =issues/2026-12-10-the-desktop-sr-mcp-tools-take-different-parameters-and-a-smaller-navigation-vocabulary-than-accessibility-testing-specifies.org=
+  - =issues/2026-12-10-desktop-wait-succeeds-at-once-for-any-condition-it-cannot-parse-including-every-condition-the-agent-cookbook-shows.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A doc test that extracts every =Tool:= / =Parameters:= pair from Agent-Cookbook.md and feeds it
+  to =mcp_input_to_request=. Today =desktop_click { coordinate: [450, 320] }= returns
+  =Err("missing required field: x")=. A matching unit test: =ElementFilter= with =name: "Save*"=
+  over a tree containing "Save As..." finds no node. Negative control:
+  =desktop_click { x: 450, y: 320 }= converts, and =name: "Save"= finds the node.

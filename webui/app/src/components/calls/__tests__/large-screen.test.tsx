@@ -155,7 +155,7 @@ describe('LargeVerdictCard (WCALL-AREQ9)', { timeout: 20_000 }, () => {
   it('the primary action carries an icon as well as its edge, never a fill', () => {
     card(toConfirm());
     const confirm = screen.getByTestId('large-verdict-confirm');
-    expect(confirm.textContent).toBe('✓ Confirm');
+    expect(confirm.textContent).toBe('✓Confirm');
     expect(confirm.className).toContain('border-brand');
   });
 

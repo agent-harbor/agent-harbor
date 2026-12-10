@@ -1,0 +1,67 @@
+#+TITLE: ah agent fs branch create prints its branch id as a log line, not the JSON the spec shows, so the documented jq pipeline gets nothing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-cli/src/agent/fs.rs= (=branch_create=, =branch_list=, =list_snapshots=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-CLI.md= (Behavior and Core Mapping; Examples); =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= (Versioning: "A client asks at version 2")
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =branch_create= (=crates/ah-cli/src/agent/fs.rs:784-826@3ea0520f05=) reports
+    success as =tracing::info!(target: "ah-cli", "BRANCH_ID={}\tNAME={}", ...)=
+    (=fs.rs:813-815=). That is a log record on stderr (or in the log file), and
+    =--log-level warn= suppresses it. Nothing is written to stdout, and there is
+    no =--json=. The reply's =parent= is dropped.
+  - =branch_list --json= (=fs.rs:829-890=) emits ={ "id", "name" }= per branch
+    (=fs.rs:851-857=) without =parent=, although the version-1 reply carries it.
+    It asks for the version-1 list (=build_branch_list_request()=, =fs.rs:841=,
+    which is =Request::BranchList(b"1")=), so a server's genesis parent is never
+    requested. Without =--json= the listing is also =tracing::info!= lines.
+  - =list_snapshots= asks at version 2 and falls back
+    (=fs.rs:700-727=), so the two lists disagree.
+
+  Severity: the only machine-readable way to learn a new branch's id from this
+  command is to scrape a log line.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-CLI.md:68-69@3ea0520f05=: "branch create:
+  ... outputs ={ id, name, parent }=". "branch list: ... outputs array of
+  ={ id, name, parent }=". The spec's own example (=:142-143=) is
+  =ah agent fs branch create --mount /mnt/aw --from 01HV... --name task-123 > branch.json=
+  followed by =--branch $(jq -r .id branch.json)=.
+
+  =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md:240-243@3ea0520f05=:
+  "A client asks at version 2; a server that predates it answers the version-1
+  reply or refuses the version, and the client then reports the genesis facts
+  as unknown".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  The flag spellings (=--from=, =--branch=) are filed separately in
+  =issues/2026-12-10-three-specs-give-three-different-ah-agent-fs-branch-and-snapshot-command-surfaces-and-none-matches-the-cli.org=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent fs branch create <snap> --mount <M> > out.json; jq -r .id out.json=
+  fails, because =out.json= is empty and =BRANCH_ID=...= went to stderr.
+
+  Test idea: run the CLI against a FUSE test mount. Assert that stdout of
+  =branch create= parses as JSON with =id=, =name= and =parent=, and that
+  =branch list --json= items carry =parent= (and =parent_branch= from a
+  version-2 server).

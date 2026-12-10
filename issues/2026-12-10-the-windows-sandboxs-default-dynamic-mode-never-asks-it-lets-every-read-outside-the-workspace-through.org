@@ -1,0 +1,77 @@
+#+TITLE: The Windows sandbox's default dynamic mode never asks: it lets every read outside the workspace through
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox.rs (Windows arm of =ah sandbox=); crates/ah-cli/src/agent/start.rs (Windows arm); crates/ah-sandbox-windows/src/supervisor.rs
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md § 1, § 5.4, § 12, § 13, § 17
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =sandbox.mode= defaults to =dynamic= on Windows as everywhere, and § 13
+  calls the Windows default "Secure-Dynamic". But no Windows launch path
+  gates a read. The sandbox interpose DLL consults a supervisor only when
+  =AH_SANDBOX_IPC_PIPE= is set (=dynamic_approval = !ipc_pipe.is_empty()=);
+  neither =ah sandbox= nor the =ah <agent>= sandbox sets it, and neither
+  starts the supervisor of =ah_sandbox_windows::supervisor= (only the
+  library's own =SandboxSession= launcher, which the CLI does not use, names
+  a pipe). With no client, =check_supervisor_access= answers "allow". The
+  AgentHarborFS shim has no approval path at all: outside the workspace a
+  read is a read-only passthrough unless the path is blacklisted. So every
+  read the blacklist does not name succeeds without a prompt, in an
+  interactive session or not, and =dynamic= and =static= behave alike. The
+  supervisor itself says "Interactive: ... (not yet implemented -- falls back
+  to deny)".
+
+* Expected
+
+  § 5.4: "The default mode is *block until approved*." On first access to a
+  non-allowed path the calling thread blocks, the supervisor "consults merged
+  policy and prompts the human if needed", and approval takes effect without
+  a restart. § 12: "Non-interactive sessions default to deny." § 1: "Default
+  to a dynamic read allow-list for filesystem access (block-until-approved)".
+  If gating is not planned for Windows yet, the spec's Implementation Status
+  should say so, as the macOS spec does for Endpoint Security.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-sandbox-interpose-shim/src/config.rs:70-91 (=AH_SANDBOX_IPC_PIPE=,
+    =dynamic_approval=); crates/ah-sandbox-interpose-shim/src/lib.rs:136-147
+    (=check_supervisor_access=: no client → allow).
+  - crates/ah-cli/src/sandbox.rs:3613-3626 and
+    crates/ah-cli/src/agent/start.rs:13039-13056 (the only =AH_SANDBOX_*=
+    variables the launchers set); =rg AH_SANDBOX_IPC_PIPE crates/ah-cli= finds
+    none.
+  - crates/ah-sandbox-windows/src/launcher.rs:198-201 (the library launcher
+    that would name a pipe; unused by =ah-cli=);
+    crates/ah-sandbox-windows/src/supervisor.rs:10-14 (interactive mode not
+    implemented).
+  - specs/Sandboxing/Local-Sandboxing-on-Windows.md:27, 589-612, 1789, 1798.
+
+* Related
+
+  - The claim of the same audit on Sandbox-Spec.md (macOS and Windows accept
+    and ignore a non-default =mode=): this is the default mode, which is
+    accepted and not enforced either.
+  - On macOS the same gate depends on Endpoint Security, which the macOS spec
+    marks as a future milestone.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On Windows x64 with an AgentHarborFS workspace: =ah sandbox --mode dynamic
+  -- cmd /c type %USERPROFILE%\Documents\ah-probe.txt < NUL= (a file outside
+  the workspace and not blacklisted), non-interactive. Check: the read is
+  refused (non-interactive default deny), and an interactive run prompts.
+  Today, by the code, it prints the file. Negative control: the same with the
+  file's directory passed as =--blacklist= is refused today.

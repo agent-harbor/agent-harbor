@@ -50,6 +50,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   On Windows, with the app installed per user and started once, run
   =ah-url-handler register --force= and then =ah-url-handler unregister=, and
   do not start the app in between. Check: =reg query

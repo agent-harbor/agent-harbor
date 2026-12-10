@@ -1,0 +1,52 @@
+#+TITLE: =ah bundle --list= shows each bundle's format, globs and budget but not its size
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/bundle.rs= (=BundleArgs::run_list=)
+  :spec: =specs/CLI/ai-workflow.md= "ah bundle" OPTIONS =--list=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =BundleArgs::run_list= (crates/ah-cli/src/bundle.rs:152-180@0abed1535a)
+  prints a =NAME FORMAT INCLUDE GLOBS= header, then for each bundle its name,
+  format, include globs, a =primer:= line and a =max-tokens:= line when set.
+  It never expands the globs or estimates the pack, so no size (files, bytes
+  or tokens) appears. =run_list= is called before the repository root is
+  even resolved (bundle.rs:110-112), so it has nothing to measure against.
+
+* Expected
+
+  specs/CLI/ai-workflow.md:59@0abed1535a: "=--list= List configured bundles
+  (name, include globs, size) and exit". The Spec-Writing milestone's test
+  description says the same (milestones/Spec-Writing.milestones.org:123:
+  "=ah bundle --list= enumerates every [bundles.*] ... with include globs and
+  computed size").
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. =grep -n "size\|estimate_tokens"
+  crates/ah-cli/src/bundle.rs= shows =estimate_tokens= used only by the
+  budget warnings (bundle.rs:221, 381), not by =run_list=. The unit test
+  =test_bundle_list_shows_configured_bundles= (bundle.rs:671) does not assert
+  a size.
+
+* Related
+
+  - 2026-12-10-ah-bundle-max-tokens-only-warns-and-never-splits-an-oversized-bundle.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Extend =test_bundle_list_shows_configured_bundles= to capture stdout and
+  assert each row carries a size (e.g. an estimated token count) computed
+  from the files the globs match; it fails today.

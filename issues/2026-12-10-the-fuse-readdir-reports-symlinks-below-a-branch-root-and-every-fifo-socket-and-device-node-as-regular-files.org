@@ -1,0 +1,83 @@
+#+TITLE: The FUSE readdir reports symlinks below a branch root, and every FIFO, socket and device node, as regular files (d_type DT_REG)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= (=readdir=, =root_directory_entries=); =crates/agentharborfs-core/src/types.rs= (=DirEntry=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md= (Operation Mapping, =readdir=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =readdir= has four arms that turn core entries into FUSE entries. Three of
+  them map =is_dir= → =Directory=, =is_symlink= → =Symlink=, else
+  =RegularFile= (=adapter.rs:1352-1358@3ea0520f05= for the mount root,
+  =:3837-3843= for a branch root, =:3913-3919= for non-branch paths). The arm
+  that serves every directory *below* a branch root, =ResolvedPath::BranchPath=,
+  has no symlink case:
+
+  #+begin_src rust
+  // crates/agentharborfs-fuse-host/src/adapter.rs:3735-3739
+  let file_type = if entry.is_dir {
+      FileType::Directory
+  } else {
+      FileType::RegularFile
+  };
+  #+end_src
+
+  So =<M>/branches/<id>/sub/link= is listed with =d_type= =DT_REG=; the same link
+  at =<M>/branches/<id>/link= is listed as =DT_LNK=.
+
+  Independently, =DirEntry= carries only =is_dir= and =is_symlink=
+  (=crates/agentharborfs-core/src/types.rs:814-823=). =mknod= creates FIFOs,
+  sockets and device nodes in a branch (=adapter.rs:3353-3436=, =mknod_in_branch=),
+  and every arm lists them as =DT_REG=.
+
+  Severity: tools that trust d_type mis-classify entries on the main path every
+  branch is served through.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md:82-84@3ea0520f05=: "Enumerate
+  =FsCore::readdir(path)=; call =filler= with name, type, inode". The type is
+  the entry's type: =DT_LNK= for a symlink, =DT_FIFO= / =DT_SOCK= / =DT_CHR= /
+  =DT_BLK= for special nodes (or =DT_UNKNOWN=, which makes callers =stat=).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Programs that answer from =d_type= without a =stat= include GNU =find -type=,
+    Python's =os.scandir= (=is_symlink()=, and =os.walk= / =shutil.copytree=
+    built on it), and Rust's =walkdir= / =ignore= (ripgrep, fd): a symlinked
+    directory below a branch root is walked as a file, =fd -t l= misses links,
+    =copytree(symlinks=True)= copies the target instead of the link.
+  - Fix: add the missing =is_symlink= case, and give =DirEntry= the node kind
+    (or report =DT_UNKNOWN= for special nodes) so the FIFO/socket/device case is
+    right in all arms.
+
+* Related
+
+  - Distinct from
+    =issues/2026-11-13-the-linux-fuse-adapter-omits-the-dot-and-dotdot-entries-from-every-directory-listing.org=
+    (missing entries, not wrong types).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  #+begin_src sh
+  B=<M>/branches/<id>
+  mkdir -p $B/d && ln -s target $B/d/link && mkfifo $B/d/fifo
+  python3 -c 'import os,sys; print([(e.name, e.is_symlink(), e.is_file()) for e in os.scandir(sys.argv[1])])' $B/d
+  # today: ("link", False, True) and ("fifo", False, True)
+  find $B/d -type l   # today: prints nothing (find takes -type from d_type)
+  #+end_src
+
+  A FUSE-host test can assert the =d_type= of =readdir(3)= entries for a symlink
+  and a FIFO in a branch subdirectory, the branch root and the mount root.

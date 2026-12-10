@@ -1,0 +1,85 @@
+#+TITLE: The copy-up strategy knobs, the capability records and the Windows ACL-compat mode are specified but do not exist (the ACL-compat flag is accepted and ignored)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/config.rs= (=SecurityPolicy=); =crates/agentharborfs-core/src/vfs.rs=; adapters
+  :spec: =specs/AgentHarborFS/AgentHarborFS.md= (§ Capability negotiation; § Security and Access Control; § Platform Notes); =specs/AgentHarborFS/AgentHarborFS-Permissions.md= (§ Configuration; § Unlink, Rename, and Open Semantics "Windows compatibility differences")
+  :kind: gap
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =copyup.mode_strategy= and =copyup.acl_strategy=: no such
+    configuration exists anywhere in the workspace. =rg -n "mode_strategy|acl_strategy" crates/=
+    finds nothing. Copy-up always takes the lower mode bits and gives the
+    copy to the caller (=crates/agentharborfs-core/src/vfs.rs:2883-2886=,
+    see issues/2026-12-10-a-read-only-open-of-a-lower-only-file-through-a-branch-copies-it-up-into-the-branch-and-re-owns-it-to-the-reader.org).
+    There is no umask or fixed-mode policy, and no ACL policy (see also a
+    security record held until its fix lands).
+  - Capability negotiation: no =cap.backstore= / =cap.fd_forwarding= record
+    is detected, recorded or consulted. =rg "fd_forwarding|cap\.backstore"
+    crates/= finds nothing. The only "Capability negotiation" in the
+    daemons is the remote-mode handshake check
+    (=crates/agentharborfs-daemon/src/daemon.rs:4883-4900=).
+  - =security.enable_windows_acl_compat=: the field exists, documented as
+    "Enable Windows ACL compatibility bridge (future)"
+    (=crates/agentharborfs-core/src/config.rs:864-865@3ea0520f05=). It is
+    written in two JSON literals (=agentharborfs-fuse/src/main.rs:359=,
+    =agentharborfs-fuse-host/src/main.rs:387=) and read nowhere. Share-mode
+    admission (=FsCore::share_mode_conflicts=) runs whatever its value. No
+    Security Descriptor is synthesized on copy-up.
+  - The same =SecurityPolicy= documents =enforce_posix_permissions= as
+    "(future)" (=config.rs:858=), but it is fully implemented. The comments
+    are stale both ways.
+
+  Severity: documented policy knobs that either have no implementation or are
+  accepted and silently ignored. Nothing ships that relies on them.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md:186-191@3ea0520f05=: "At mount
+    time AgentHarborFS detects and records:
+    =cap.backstore={none|hostfs|ramdisk(native-snapshots|none)}=
+    =cap.fd_forwarding={off|shim|shim+reparse(win)}= Adapters consult these
+    to choose optimal paths".
+  - =AgentHarborFS.md:266-269=: "Policy can alter:
+    =copyup.mode_strategy={clone|clone&umask|fixed}=,
+    =copyup.acl_strategy={clone|drop|map-basic}=".
+  - =AgentHarborFS.md:281=: on Windows, copy-up synthesizes a Security
+    Descriptor from lower, "or map[s] to POSIX bits when
+    =enable_windows_acl_compat=false=".
+  - =specs/AgentHarborFS/AgentHarborFS-Permissions.md:15-16=, =:78-80=: with
+    =enable_windows_acl_compat = true=, "Deletion of open files may be
+    blocked by share/deny semantics ... Where share flags are in conflict,
+    operations fail with AccessDenied". With =false=, POSIX semantics.
+
+  None of these is marked planned or future in the specs.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Spec side, most likely: mark these as future work, or delete them,
+    and fix the =SecurityPolicy= doc comments. Keeping
+    =enable_windows_acl_compat= as a config field that does nothing invites
+    someone to rely on it.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - =rg -n "mode_strategy|acl_strategy|fd_forwarding|cap\.backstore" crates/=
+    → no hits.
+  - Core test: two =FsConfig=s differing only in
+    =security.enable_windows_acl_compat=. Open =/f= with =share: vec![]=
+    and then =unlink= it. The spec makes the =true= case refuse
+    (=AccessDenied=). Today both behave identically.

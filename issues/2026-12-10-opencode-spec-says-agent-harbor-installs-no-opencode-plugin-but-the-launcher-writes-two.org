@@ -1,0 +1,48 @@
+#+TITLE: OpenCode.md says Agent Harbor installs no OpenCode plugin, but the launcher writes a snapshot plugin and a turn-hook plugin
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/opencode.rs= (=OpenCode::install_snapshot_plugin=), =crates/ah-agents/src/notification_capability/tui.rs= (=TurnHookFormat::OpenCode=, =opencode_plugin=)
+  :spec: =specs/3rd-Party-Agents/OpenCode.md= § Support for custom hooks; § Live-upgrade declaration (=turn_end_report=)
+  :severity: low -- stale statement about our own integration; misleads anyone auditing what AH writes into a workspace
+  :classification: DIFFERS
+  :END:
+
+* Observed
+  - =opencode.rs:751-757@0abed1535a=: when =config.snapshot_cmd= is set the
+    launcher calls =install_snapshot_plugin=, which writes
+    =<workspace>/.opencode/plugin/ah-snapshot.ts= (=opencode.rs:516,576@0abed1535a=),
+    a plugin on ="tool.execute.after"= that runs the snapshot command with
+    =--label shim-tool-result-<tool>:<callID>= -- the Time Travel FS snapshot hook.
+  - =notification_capability/tui.rs:259-261@0abed1535a=: =TurnHookFormat::OpenCode=
+    writes =$HOME/.config/opencode/plugin/agent-harbor-turns.js= (=opencode_plugin=),
+    following the root session's =session.status=; selected by
+    =capability.rs:652@0abed1535a= (=TuiTurnSignal::Install(TurnHookFormat::OpenCode)=).
+
+* Expected
+  =specs/3rd-Party-Agents/OpenCode.md:109@0abed1535a=: "Agent Harbor's Time
+  Travel integration does not install an OpenCode plugin; custom agents ... and
+  server mode ... remain the other extension points."
+  The same spec's =OpenCode.md:634@0abed1535a= (live-upgrade =turn_end_report=)
+  says "the root =session.status= idle event, read by the AH plugin", so the
+  spec also contradicts itself.
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n 'install_snapshot_plugin|ah-snapshot.ts' crates/ah-agents/src/opencode.rs=
+  - =rg -n 'TurnHookFormat::OpenCode|agent-harbor-turns' crates/ah-agents/src/notification_capability/=
+  - =specs/evidence/live-upgrades-lu-m5/turn-end-hooks.md= (opencode row: plugin measured firing)
+  - =git blame -L 109,111 specs/3rd-Party-Agents/OpenCode.md= -> 35af7a8d36 (2026-12-05)
+
+* Reproduction / test idea
+  Doc fix: rewrite § Support for custom hooks to list both plugins, their paths
+  (=.opencode/plugin/ah-snapshot.ts=, =~/.config/opencode/plugin/agent-harbor-turns.js=)
+  and events. Existing tests already show the behaviour:
+  =crates/ah-agent-activity/tests/probe_agents_setup.rs= (reads the turns plugin).
+
+* Related
+  - =specs/Live-Upgrades.md=, =specs/evidence/live-upgrades-lu-m5/turn-end-hooks.md=
+  - Same pattern for Goose.md:116 (same area, separate draft)

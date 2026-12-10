@@ -1,0 +1,88 @@
+#+TITLE: The Linux sandbox spec lists --no-debug, --static, --rw and --ro-bind toggles that ah sandbox does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox_selection.rs (=SandboxOverrideArgs=); crates/ah-cli/src/sandbox.rs (=SandboxRunArgs=); crates/sbx-helper/src/main.rs (=Args=)
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 13 CLI & configuration defaults, § 5.4.1 (Read‑only binds; Path classes nested in a hidden path), § 6 Process & debugging requirements; specs/CLI/sandbox.md (shared override flags)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  § 13 lists the Linux toggles as =--no-debug=, =--allow-network=,
+  =--allow-containers <yes|no>=, =--allow-kvm <yes|no>=,
+  =--allow-nested-sandbox <yes|no>=, =--static=, =--rw <path>=,
+  =--overlay <path>=, =--blacklist <path>=, =--ro-bind <src> <dest>=,
+  =--tmpfs-size=, =--memory-max=, =--memory-high=. Four of them exist on no
+  =ah= command:
+
+  - =--no-debug=: =ah sandbox= and =ah agent start= take =--debug <BOOL>=,
+    and § 6 and § 13 themselves refuse =--debug no= (exit 2,
+    =sandbox_field_not_enforced=). § 6 still says "Option to disable debugging
+    globally (=--no-debug=) or per session" in the bullet that then refuses it.
+  - =--static=: the flag is =--mode static= (alias =--sandbox-mode=).
+  - =--rw <path>=: the flag is =--mount-rw <PATH>=.
+  - =--ro-bind <src> <dest>=: no =ah= command has it. § 5.4.1 "Read‑only
+    binds" also names a configuration key =readonly-bind-mounts=, which no
+    configuration type defines; =readonly_bind_mounts= is an internal field
+    of =sandbox_fs::FilesystemConfig=. The only CLI that sets it is the
+    helper binary =sbx-helper= (=--ro-bind=, with =--static-mode= and
+    =--rw-dir=).
+
+  § 5.4.1's path-class table also lists =--mount-ro <PATH>= beside
+  =--mount-rw= and =--blacklist=; =ah sandbox= has no =--mount-ro= (only
+  =ah agent start= has it, and the REST =ro-paths=).
+
+  specs/CLI/sandbox.md, which § 26 makes authoritative for the flags, lists
+  =--mode=, =--debug <BOOL>=, =--mount-rw= and no =--ro-bind= or
+  =--mount-ro=, which matches the CLI.
+
+* Expected
+
+  One set of flag names. § 26: "the CLI command syntax, flags, exit codes,
+  and environment variables are formally specified in
+  =specs/CLI/sandbox.md=." § 13 and § 5.4.1 should name those flags (=--mode
+  static=, =--mount-rw=, =--debug <BOOL>=), and either drop =--ro-bind= /
+  =readonly-bind-mounts= or say that only =sbx-helper= (and the sandbox-core
+  API) offers them. § 6 should not offer a =--no-debug= it refuses.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:176-179, 191, 443-448, 591,
+    1267-1275.
+  - specs/CLI/sandbox.md:94-110.
+  - crates/ah-cli/src/sandbox_selection.rs:154-222 (=SandboxOverrideArgs=:
+    =--mode=, =--debug=, =--mount-rw=, no =--ro-bind=, =--rw=, =--static=,
+    =--no-debug=).
+  - crates/ah-cli/src/sandbox.rs:1312-1440 (=SandboxRunArgs=: no
+    =--mount-ro=).
+  - crates/ah-cli/src/agent/start.rs:4245 (=--mount-ro= on =ah agent start=).
+  - crates/ah-config-types/src/sandbox.rs (no =readonly-bind-mounts= key).
+  - crates/sbx-helper/src/main.rs:73-85 (=--ro-bind=).
+
+* Related
+
+  - The cli-c audit's server.md findings of 2026-12-10 (server.md's =ah
+    sandbox= section documents other flags that contradict
+    specs/CLI/sandbox.md).
+  - issues/2026-12-10-the-macos-and-windows-sandbox-specs-list-ah-sandbox-flags-that-neither-the-cli-nor-sandbox-md-has.org
+    (the same defect in the macOS and Windows specs' § 13).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah sandbox --help= (and =ah agent start --help=) lists none of =--static=,
+  =--rw=, =--no-debug= or =--ro-bind=; =ah sandbox --help= lists no
+  =--mount-ro=. Negative control: both list =--mode=, =--mount-rw= and
+  =--debug=, and =ah sandbox --mode static --mount-rw /tmp/x -- true= is
+  accepted. After the fix, a docs check that extracts the flags of § 13 and
+  § 5.4.1 and looks each up in =ah sandbox --help= passes.

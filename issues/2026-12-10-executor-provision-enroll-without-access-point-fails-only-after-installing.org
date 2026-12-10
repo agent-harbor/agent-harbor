@@ -1,0 +1,63 @@
+#+TITLE: =ah executor provision --enroll= without =--access-point= is refused only after Agent Harbor and ZFS/Btrfs have been installed on the remote host
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/executor/provision.rs= (=ProvisionArgs=, =provision=)
+  :spec: =specs/CLI/executor.md= § "ah executor provision", =--enroll= / =--access-point=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The clap constraint points the other way: =--access-point= requires
+  =--enroll=, and =--enroll= requires nothing:
+
+  #+begin_src rust
+  #[arg(long)]
+  pub enroll: bool,
+  ...
+  #[arg(long, requires = "enroll")]
+  pub access_point: Option<String>,
+  #+end_src
+
+  (crates/ah-cli/src/executor/provision.rs:1129-1137@0abed1535a). The missing
+  access point is detected in =provision= at step 5
+  (provision.rs:1269-1274@0abed1535a), after =detect_remote_os=,
+  =install_agent_harbor= and the optional =setup_zfs= / =setup_btrfs= have
+  already run on the remote machine (=sudo apt-get install …= etc.).
+
+* Expected
+
+  specs/CLI/executor.md:218-221@0abed1535a:
+
+  #+begin_quote
+  --enroll                    Enroll the machine as an executor after provisioning.
+                              Requires --access-point.
+  --access-point <URL>        Access point URL for executor enrollment.
+                              Required when --enroll is specified.
+  #+end_quote
+
+  A usage error is refused at parse time, before the remote host is touched.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading.
+
+* Related
+
+  - 2026-12-10-executor-provision-enroll-runs-an-invalid-enroll-command-and-reports-success.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ProvisionArgs::try_parse_from(["provision", "--host", "h", "--enroll"])=
+  must fail; today it parses. Fix: =#[arg(long, requires = "access_point")]=
+  on =enroll=.

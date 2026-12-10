@@ -1,0 +1,64 @@
+#+TITLE: Review-bench's index says the planning agent applied most non-negotiable labels, but the requirement cards say the operator stated them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Adversarial-Review-Measurement.md (non-negotiable labels paragraph); specs/Review-Bench/Requirements.md RVB-AREQ15; specs/Code-Review-Agents/Reviewer-Coordination.md RVB-AREQ11, RVB-AREQ13; specs/Code-Review-Agents/Review-Plans.md RVB-AREQ16
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The index (Adversarial-Review-Measurement.md:207-216) says of the six
+  non-negotiable labels: "The operator stated RVB-AREQ2's explicitly, in item
+  11. The planning agent applied the other labels from the operator's brief,
+  and they await the developer's confirmation in final approval."
+
+  Four requirement cards attribute the label to the operator directly:
+  - RVB-AREQ15 (Requirements.md:208-210): "a *non-negotiable constraint* stated
+    by the operator".
+  - RVB-AREQ11 (Reviewer-Coordination.md:23): "*Non-negotiable constraint*,
+    stated by the operator."
+  - RVB-AREQ13 (Reviewer-Coordination.md:49-50): "a *non-negotiable constraint*
+    stated by the operator".
+  - RVB-AREQ16 (Review-Plans.md:27-29): "a *non-negotiable constraint* stated by
+    the operator".
+  RVB-AREQ1 (Requirements.md:30-31) says "from the operator's brief", which
+  agrees with the index.
+
+* Expected
+
+  The cards should say what the index says: the label was applied by the
+  planning agent and awaits confirmation. This matters because
+  Manager-Agent.md:913-915, :928 says an agent never changes operator-stated
+  requirements. As written, the four cards lock labels that the index says are
+  still unconfirmed.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Adversarial-Review-Measurement.md:207-216.
+  - specs/Review-Bench/Requirements.md:30-31, :208-210.
+  - specs/Code-Review-Agents/Reviewer-Coordination.md:21-24, :46-51.
+  - specs/Code-Review-Agents/Review-Plans.md:25-30.
+  - specs/Manager-Agent.md:913-915, :928.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =rg -n 'non-negotiable' specs/Review-Bench specs/Code-Review-Agents
+  specs/Adversarial-Review-Measurement.md= gives every attribution. Each
+  card except AREQ2's should match the index.

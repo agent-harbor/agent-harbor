@@ -1,0 +1,88 @@
+#+TITLE: The Backing-Storage-Lifecycle configuration keys are read by nothing, and its resource-pool and archival lifecycles never run
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/config.rs= (=AgentHarborFsConfig=, =BackingStorageConfig=, =ResourcePoolConfig=, =ArchivalConfig=); =crates/agentharborfs/src/pool.rs=; =crates/ah-fs-snapshots/src/agentharborfs.rs= (=preserve_owned_fskit_mounts_in_pool=); =crates/agentharborfs-core/src/archive.rs= (=export_branch_archive=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md= (§1 Configuration Model, §3 Resource Pooling, §4 FSKit teardown, §5 Branch Data Archival, §6 Configuration Summary)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - *Configuration.* The §6 tables =[agentharborfs.backing_storage]=,
+    =[agentharborfs.resource_pool]= and =[agentharborfs.archival]= exist only as
+    Rust types (=crates/agentharborfs-core/src/config.rs:1200-1250@3ea0520f05=).
+    =git grep= at the tip finds =memory_budget_bytes=, =kernel_assisted_io=,
+    =pool_populate_on_launch= and =pruning_policy= nowhere outside
+    =agentharborfs-core= (=config.rs=, =archive.rs=). No configuration loader
+    reads =AgentHarborFsConfig=. The only consumer of =ResourcePoolConfig= is
+    =ResourcePool::try_default=, which uses the built-in defaults. The
+    configuration schema =specs/Schemas/config.schema.json= has no
+    =agentharborfs= table, and its root is closed (=additionalProperties: false=).
+    The TOML that §6 documents is therefore an unknown key to the
+    configuration loader.
+  - *Spill-over.* =memory_budget_bytes= is read by nothing.
+    =milestones/AgentHarborFS/Adapter-Thinning.milestones.org= (open deliverable,
+    line 411) already records that "spilling to disk ... is not implemented".
+  - *Resource pool (§3).* Nothing populates the pool on launch or boot, and
+    nothing acquires from it: =ResourcePool::acquire=, =deficit= and
+    =cleanup_stale= have no caller outside =pool.rs=. The one producer, the
+    FSKit cleanup path, is switched off. =preserve_owned_fskit_mounts_in_pool()=
+    returns =false=, with the comment "Keep this disabled until acquisition and
+    stale cleanup are implemented end to end"
+    (=crates/ah-fs-snapshots/src/agentharborfs.rs:4235-4245@3ea0520f05=).
+  - *Archival (§5).* =export_branch_archive= (=crates/agentharborfs-core/src/archive.rs:97=)
+    has no caller outside its own tests. No branch is archived "before branch
+    resources are discarded", and there is no import path.
+  - *Teardown (§4).* There is no =ah agent fs unmount= (=AgentHarborFsCommands=,
+    =crates/ah-cli/src/agent/fs.rs:240-262=). The explicit FSKit teardown is
+    =ah system unmount-fskit= (=crates/ah-cli/src/system.rs:84=).
+
+  Severity: nothing breaks, but the documented configuration is not part of the
+  configuration surface (the closed schema has no such table), and the spec
+  reads as a description of the running system.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md@3ea0520f05=:
+  - =:38-46=: per-branch settings "can be specified at branch creation time and
+    may have system-wide defaults";
+  - =:271-278=: "When the Agent Harbor TUI, the =ah= REST server, or
+    =ah agent start= launches, it checks the pool size ... When a branch is
+    created, it acquires a ready-to-use resource from the pool";
+  - =:316=: teardown on "Explicit =ah agent fs unmount= command";
+  - =:345=: "Before branch resources are discarded, branch data is written to a
+    portable archival format";
+  - =:378-410=: the TOML keys as "System-Wide Defaults".
+
+  Only §1 marks a gap ("Current State ... This must change", =:30-32=) and §7
+  ("Not yet covered"). §3, §5 and §6 carry no status. Open Questions 1-3
+  (=§8=) show the design is unsettled.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Proposed: add an implementation-status note to §3, §5 and §6 (planned, not
+  wired). Name =ah system unmount-fskit= in §4. Either mark the §6 keys as not yet part of the
+  configuration surface, or add them to the schema once something reads them. The two config-related
+  findings in =Adapter-Thinning= stay as recorded there.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Put =[agentharborfs.backing_storage] memory_budget_bytes = 0= in the user
+  configuration. Expected today: the schema refuses it as an unknown table
+  (not run). In any case, nothing would read it.
+  =rg -n 'pool\.acquire|export_branch_archive' crates --glob '!**/tests/**'= finds
+  only the definitions.

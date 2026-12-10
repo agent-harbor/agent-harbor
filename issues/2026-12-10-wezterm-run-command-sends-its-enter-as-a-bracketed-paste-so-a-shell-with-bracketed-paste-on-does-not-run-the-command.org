@@ -1,0 +1,66 @@
+#+TITLE: WezTerm =run_command= sends its Enter as a bracketed paste, so a shell with bracketed paste on does not run the command
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs (=run_command=)
+  :spec: =specs/Terminal-Multiplexers/WezTerm.md= § Launching Commands in Each Pane, § Scripting Interactive Answers (Send Keys), § Cross-Platform Notes
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =run_command= (=crates/ah-mux/src/wezterm.rs:751-816@6f500b6726=) sends the command with
+  =wezterm cli send-text --no-paste= (:762-770), then the carriage return with
+  =wezterm cli send-text --pane-id <pane> "\r"= without =--no-paste= (:787-795), "as per spec".
+  WezTerm's =send-text= help (strings in the =wezterm= binary): "Send text to a pane as though it
+  were pasted. If bracketed paste mode is enabled in the pane, then the text will be sent as a
+  bracketed paste"; =--no-paste=: "Send the text directly, rather than as a bracketed paste".
+  bash's readline (=enable-bracketed-paste=, on by default) inserts a paste "into the editing
+  buffer as a single string ... it prevents readline from executing any editing commands bound to
+  key sequences appearing in the pasted text" (=bash(1)=); zsh and fish do the same. Once the
+  shell shows its prompt, the carriage return becomes a line break inside the command line and
+  the command is not run. It runs only when the return reaches the pane before the shell turned
+  bracketed paste on, that is, when the shell starts slower than =open_tab='s =list= and
+  =set-tab-title= calls take (:564-575).
+
+  A failed Enter is only logged (:805-811) and =run_command= returns =Ok=. =run_command='s one
+  production caller is WezTerm =open_window= (:570-575), so this decides whether every WezTerm
+  window's command runs. =test_run_command_and_send_text= (:2060-2101) checks only that the calls
+  return =Ok=, not that the command ran.
+
+  Impact: Every command a WezTerm window is opened with goes through =run_command=; whether it runs
+  depends on the shell enabling bracketed paste after the Enter arrives, so with a quickly starting
+  shell it is left unexecuted on the command line.
+
+* Expected
+  The page contradicts itself, and the code follows the wrong half:
+  - =specs/Terminal-Multiplexers/WezTerm.md:182@6f500b6726=: "=wezterm cli send-text --no-paste --pane-id <id> 'command && echo done' && wezterm cli send-text --pane-id <id> "\r"=" (the return as a paste);
+  - :198 =--no-paste= "simulates typing"; :202 avoid paste mode and "rely on simulated typing to
+    preserve bracketed paste disable semantics"; :268 "disable automatic paste mode by always
+    using =--no-paste=".
+  The return must reach the shell as a typed key (=--no-paste=), so the command runs whatever the
+  shell's bracketed-paste state; the page's :182 example should say so.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  Inferred from code reading and the =send-text= and =bash(1)= texts quoted above, not executed.
+  - =sed -n 751,816p crates/ah-mux/src/wezterm.rs=
+  - =sed -n 182p specs/Terminal-Multiplexers/WezTerm.md=; =sed -n 196,202p ...=; =sed -n 268p ...=
+  - =man bash= (=enable-bracketed-paste=)
+
+* Related
+  - =issues/2026-12-10-wezterm-open-window-types-its-command-into-the-default-shell-and-drops-the-windows-environment.org=
+    (why =open_window= depends on =run_command= at all)
+
+* Confirmation
+  Not yet confirmed.
+
+  Against the private mux server of the WezTerm tests: open a tab running =bash --norc -i=, wait for
+  its prompt, then =run_command(pane, "touch <file>")=: today the file is not created and =wezterm
+  cli get-text= shows the command still on the prompt line. With =--no-paste= on the return, the
+  file appears. Make the test assert the side effect, not =is_ok()=.
