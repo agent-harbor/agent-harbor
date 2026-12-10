@@ -1,0 +1,51 @@
+#+TITLE: The MITM judges percent-encoded and slash variants of an inference path as not inference
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor branch claude/mitm-dot-segment-inference-path @ c74f893ee (by reading the code; nothing was run)
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=request_path=, =is_known_llm_inference_endpoint=, =is_known_llm_backend_support_endpoint=)
+  :spec: =specs/Active-Proxy.md= § "Transformation ordering with secret shielding"; =specs/Spend-Circuit-Breakers.md= § "Boundary 1"
+  :END:
+
+* Observed
+
+  The fix for =issues/2026-11-15-the-mitm-judges-an-inference-endpoint-on-the-raw-target-so-a-dot-segment-path-skips-shielding.org=
+  (deleted with that fix) judges a request on the path of the URL it is
+  forwarded to, with dot segments (also =%2e=) resolved and trailing
+  slashes dropped. It does not canonicalise anything else, and the URL
+  parser forwards these spellings unchanged, so they are judged not
+  inference:
+
+  - empty segments: =/v1//messages=
+  - percent-encoded letters (unreserved escapes): =/v1/%6dessages=
+  - an encoded slash or colon: =/v1%2Fmessages=, =/v1/models/g%3AgenerateContent=
+  - path parameters: =/v1/messages;x=
+  - case: =/V1/messages=
+
+  The landing review of that fix raised the last four as well.
+
+  Each one bypasses secret shielding, spend-gate admission and settlement,
+  the LLM span and the =LlmApiCall= event wherever a provider's front end
+  normalises it to an inference path: merging slashes, decoding =%2F=,
+  =%3A= or unreserved escapes, dropping =;= parameters, or matching
+  without regard to case. Claude Code and Codex do not send such targets;
+  a process in the sandbox that speaks to the MITM directly can.
+
+* Expected
+
+  Whether a request is inference is decided so that anything a provider
+  may treat as an inference path lands on the shielded and gated side.
+
+* Suggested fix
+
+  Be conservative: either judge a classification-only canonical form of
+  the forwarded path (decode unreserved escapes plus =%2F= and =%3A=,
+  collapse =//=, drop =;= parameters, compare ASCII case-insensitively),
+  or treat any target whose path does not normalise cleanly (it holds a
+  =%= escape, =//=, =;= or upper-case letters where the endpoint table has
+  none) as inference. Keep the forwarded URL unchanged. Add a test for
+  each spelling above that sends a shielded secret over HTTP/1.1 and
+  HTTP/2 and asserts the provider receives the placeholder, and that a
+  zero-cap spend gate refuses the turn.

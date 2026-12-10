@@ -1,0 +1,44 @@
+#+TITLE: The MITM's monitor-bootstrap, note and collection-mode stages judge the raw request target
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor branch claude/mitm-dot-segment-inference-path @ c74f893ee (by reading the code; nothing was run)
+  :area: =crates/llm-api-proxy/src/mitm.rs= (=apply_monitor_bootstrap=, =apply_note_stage=, =collection_refusal=); =crates/llm-api-proxy/src/monitor_bootstrap.rs= (=messages_endpoint=); =crates/llm-api-proxy/src/manager_feed_poc.rs=
+  :END:
+
+* Observed
+
+  Since the fix for the 2026-11-15 dot-segment issue, the MITM decides
+  whether a request is inference on the path of the URL it forwards
+  (=upstream_url_for_request=). Three later stages of the same request
+  still read the raw =request.target= (HTTP/1.1) or =:path= (HTTP/2)
+  with their own matchers:
+
+  - =apply_monitor_bootstrap=: =normalize_prefix_poc=,
+    =manager_feed_poc::feed_wire= and =monitor_bootstrap::messages_endpoint=;
+    the last two split at =?= and trim trailing slashes but resolve no dot
+    segments;
+  - =apply_note_stage=: =notes::note_endpoint(method, target)=;
+  - =collection_refusal=: =guard.allows(origin_host, method, target)=.
+
+  So for =POST /v1/messages/.=, =/v1/./messages= or =https:/v1/messages=
+  (HTTP/1.1), these stages can decide differently from the shield and the
+  spend gate on the same request. For example, a request forwarded to
+  =/v1/messages= may skip the notification bootstrap or the note
+  fold-out, or pass or fail the collection-mode guard, by its spelling.
+  None of these is the shield or the spend gate, but the collection-mode
+  guard is a refusal boundary.
+
+* Expected
+
+  Every stage that decides by endpoint decides on the path the provider
+  receives, the one =upstream_url_for_request= returns.
+
+* Suggested fix
+
+  Pass =upstream_url.path()= (or its path and query) to these stages
+  instead of the raw target, as the Responses overload check now does.
+  Add HTTP/1.1 and HTTP/2 tests with the dot-segment and scheme-only
+  spellings of =/v1/messages= for each stage.
