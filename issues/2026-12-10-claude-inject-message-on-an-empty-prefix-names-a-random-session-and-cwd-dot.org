@@ -1,0 +1,46 @@
+#+TITLE: A Claude fork at the first event writes its injected turn under a random session id and cwd ".", not the fork's
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ the Claude Code writer); =inject_message= in =crates/ah-agents/src/claude_code/session_writer.rs=; =SessionForker::fork_session_in_place= in =crates/ah-core/src/session_forker.rs=
+  :END:
+
+* Observed
+
+  The spec: "Every entry carries the session id and working directory of
+  the session being written." =ClaudeCodeSessionWriter::inject_message=
+  takes both from the last existing entry. With no entries it falls back to
+  =Uuid::new_v4()= and the cwd ="."= ("An empty session has no context to
+  continue: a fresh one").
+
+  An empty prefix reaches it when =fork_session_in_place= forks at event
+  index 0 (it injects every queued turn), and when a snapshot fork at index
+  0 has two or more queued turns (all but the last are injected). The
+  entries then name neither the fork's session id (the file's stem) nor its
+  working directory, and Claude Code finds sessions by the directory's
+  slug.
+
+* Expected
+
+  The injected entry carries the fork's session id and cwd, which the
+  forker knows (it allocated them, step 3). =inject_message= has no way to
+  receive them today; the trait method takes only the content and the
+  message.
+
+* Evidence
+
+  - =grep -n -A30 'fn inject_message' crates/ah-agents/src/claude_code/session_writer.rs=
+  - Test idea: =fork_session_in_place(timeline, 0, ["hi"], ClaudeCode, …)=,
+    then parse the written JSONL and assert the entry's =sessionId= equals
+    =fork_session_id= and =cwd= equals the working directory (today: a
+    different UUID and =".").
+
+  Severity: low (narrow trigger; the in-place path has no production caller
+  yet).
+
+* Related
+
+  - =2026-12-10-the-forking-spec-appends-every-injected-message-as-a-user-turn-time-travel-makes-the-last-the-prompt.org=
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
