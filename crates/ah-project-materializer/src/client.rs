@@ -16,12 +16,15 @@
 //! afterwards. `resolve` and `materialize` run confined too
 //! ([`Confinement::Fetch`]): in the session sandbox with only the cache, or
 //! only the staging directory, writable, the network only with
-//! `network.fetch`, and the credential broker's socket as the only source of
-//! credentials. Unconfined ([`Confinement::Direct`]), as WA2 ran them, they
+//! `network.fetch` and then through the client's [`EgressGuard`], which
+//! refuses link-local and cloud instance-metadata destinations (see
+//! [`crate::egress`]), and the credential broker's socket as the only source
+//! of credentials. Unconfined ([`Confinement::Direct`]), as WA2 ran them, they
 //! are plain child processes in their own process group, started in the
 //! preparer-owned cache or the staging directory. Either way a timeout, a
 //! cancellation or the materializer's exit kills everything it started.
 
+use crate::egress::EgressGuard;
 use crate::error::{ProjectMaterializerError as Error, Result};
 use crate::protocol::{Operation, PROTOCOL_VERSION, Request, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::registry::ProjectMaterializerDescriptor;
@@ -93,7 +96,10 @@ pub struct FetchSandbox {
     /// `/dev/shm`, which the sandbox replaces with private mounts.
     pub readable: Vec<PathBuf>,
     /// Share the host network (`network.fetch` granted); otherwise the
-    /// sandbox has a private network with only loopback.
+    /// sandbox has a private network with only loopback. Shared, the
+    /// fetch's HTTP(S) connections go through the client's [`EgressGuard`],
+    /// which keeps them from link-local and cloud instance-metadata
+    /// addresses: the host network reaches those as well.
     pub network: bool,
     /// Extra environment (the credential broker's Git configuration).
     pub env: Vec<(String, String)>,
@@ -243,6 +249,7 @@ pub struct ProjectMaterializerClient {
     descriptor: ProjectMaterializerDescriptor,
     program: PathBuf,
     timeouts: Timeouts,
+    egress: EgressGuard,
 }
 
 impl ProjectMaterializerClient {
@@ -266,6 +273,7 @@ impl ProjectMaterializerClient {
             descriptor,
             program,
             timeouts: Timeouts::default(),
+            egress: EgressGuard::new(),
         })
     }
 
@@ -273,6 +281,20 @@ impl ProjectMaterializerClient {
     pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
         self.timeouts = timeouts;
         self
+    }
+
+    /// Send a confined fetch's network connections through `egress` (its
+    /// resolver and connector) instead of the default guard, which resolves
+    /// through the system and connects directly.
+    pub fn with_egress(mut self, egress: EgressGuard) -> Self {
+        self.egress = egress;
+        self
+    }
+
+    /// The guard a confined fetch with the network goes through; its
+    /// [`EgressGuard::refusals`] are the connections it refused.
+    pub fn egress(&self) -> &EgressGuard {
+        &self.egress
     }
 
     /// The descriptor.
@@ -376,6 +398,7 @@ impl ProjectMaterializerClient {
                     operation,
                     self.timeouts.fetch,
                     cancel,
+                    &self.egress,
                 )
                 .await
             }
@@ -687,7 +710,15 @@ pub const SANDBOX_PRIVATE_DIRS: &[&str] = &["/tmp", "/dev/shm"];
 /// see. A cancellation drops the sandboxed child, which kills the sandbox
 /// (its PID namespace takes every process the materializer started); so does
 /// the materializer's own exit.
+///
+/// With the host network, `egress` runs for the length of the operation and
+/// the materializer's Git and libcurl-based tools are pointed at it, so their
+/// connections — a redirect's and a submodule's included — are refused when
+/// they would reach a link-local or instance-metadata address
+/// ([`crate::egress`]). The host network reaches those, and nothing else in
+/// the sandbox keeps a fetch from them.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)] // one call site; each is a distinct input
 async fn run_fetch_sandboxed(
     program: &Path,
     args: &[String],
@@ -696,6 +727,7 @@ async fn run_fetch_sandboxed(
     operation: Operation,
     timeout: Duration,
     cancel: Option<&CancelToken>,
+    egress: &EgressGuard,
 ) -> Result<RawOutput> {
     use sandbox_core::{SessionCommand, SessionNetwork, SessionSandbox, SessionSandboxConfig};
     let sandbox_error = |message: String| Error::Sandbox { operation, message };
@@ -740,6 +772,24 @@ async fn run_fetch_sandboxed(
         .and_then(|sandbox| sandbox.with_endpoint_dirs(spec.endpoint_dirs.clone()))
         .map_err(|e| sandbox_error(e.to_string()))?;
     let request_file = request_file(request).map_err(sandbox_error)?;
+    // Started before the materializer and dropped when this returns (after
+    // the sandbox is gone, or on a cancellation), which ends every connection
+    // it relays.
+    let guarded = if spec.network {
+        Some(
+            egress
+                .start()
+                .await
+                .map_err(|e| sandbox_error(format!("cannot start the egress guard: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let mut environment = spec.env.clone();
+    if let Some(guarded) = &guarded {
+        environment.extend(guarded.environment());
+        crate::credentials::append_git_config(&mut environment, &guarded.git_config());
+    }
 
     let mut argv = vec![program.display().to_string()];
     argv.extend(args.iter().cloned());
@@ -756,8 +806,8 @@ async fn run_fetch_sandboxed(
     if let Some(path) = std::env::var_os("PATH") {
         command = command.env("PATH", path.to_string_lossy().into_owned());
     }
-    for (key, value) in &spec.env {
-        command = command.env(key.clone(), value.clone());
+    for (key, value) in environment {
+        command = command.env(key, value);
     }
     let child = sandbox
         .process_manager(&command)
@@ -796,6 +846,7 @@ async fn run_fetch_sandboxed(
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)] // the Linux signature
 async fn run_fetch_sandboxed(
     _program: &Path,
     _args: &[String],
@@ -804,6 +855,7 @@ async fn run_fetch_sandboxed(
     operation: Operation,
     _timeout: Duration,
     _cancel: Option<&CancelToken>,
+    _egress: &EgressGuard,
 ) -> Result<RawOutput> {
     Err(Error::Sandbox {
         operation,
@@ -874,6 +926,7 @@ mod tests {
             Operation::Resolve,
             Duration::from_secs(5),
             None,
+            &EgressGuard::new(),
         )
         .await
         .expect_err("refused");
@@ -881,5 +934,175 @@ mod tests {
             matches!(&error, Error::Sandbox { message, .. } if message.contains("/tmp is private")),
             "{error}"
         );
+    }
+
+    /// Whether this host can create the sandbox's namespaces; records a
+    /// tracked skip when it cannot (as the WA2 and WA5 end-to-end tests do).
+    fn sandbox_available() -> bool {
+        use std::os::unix::process::CommandExt as _;
+        let flags = libc::CLONE_NEWUSER
+            | libc::CLONE_NEWNS
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC;
+        let mut probe = std::process::Command::new("sh");
+        probe.args(["-c", "exit 0"]);
+        // SAFETY: only the unshare(2) syscall runs in the forked child
+        // before exec.
+        unsafe {
+            probe.pre_exec(move || {
+                if libc::unshare(flags) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        match probe.status() {
+            Ok(status) if status.success() => true,
+            other => {
+                let reason = format!("host cannot create unprivileged user namespaces: {other:?}");
+                ci_skip_tracker::record_skipped_test(
+                    &ci_skip_tracker::current_test_name(),
+                    &reason,
+                );
+                false
+            }
+        }
+    }
+
+    /// A confined fetch granted the network reaches it only through the
+    /// metadata guard. The materializer here is a script that runs the
+    /// sandbox's own Git, configured by nothing but what the client passes:
+    /// an ordinary fetch works (the control), while a fetch of a host that
+    /// resolves to `169.254.169.254`, and a redirect to one, are refused, and
+    /// the stand-in metadata service is never asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_networked_fetch_cannot_reach_the_metadata_service() {
+        use crate::egress::test_support::{
+            METADATA_CANARY, REPOSITORY_COMMIT, RoutingConnector, TableResolver, TestHttpServer,
+        };
+        use crate::egress::{EgressConnector, blocked_destination};
+        use crate::registry::DescriptorOrigin;
+        use std::io::Write as _;
+
+        if !sandbox_available() {
+            return;
+        }
+        let server = TestHttpServer::start().await;
+        let connector = Arc::new(RoutingConnector::to(server.address));
+        let guard = EgressGuard::new()
+            .with_resolver(Arc::new(TableResolver::standard()))
+            .with_connector(Arc::clone(&connector) as Arc<dyn EgressConnector>);
+        let script = r#"
+for case in control=http://public.test/repo.git \
+            metadata=http://metadata6.test/latest/meta-data/ \
+            redirect=http://public.test/redirect.git; do
+  name=${case%%=*}
+  url=${case#*=}
+  if out=$(git -c http.followRedirects=true ls-remote "$url" 2>&1); then
+    echo "$name: ok: $out"
+  else
+    echo "$name: failed: $out"
+  fi
+done
+"#;
+        let descriptor = ProjectMaterializerDescriptor {
+            id: "metadata-probe".to_string(),
+            argv: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+            protocol_version: PROTOCOL_VERSION,
+            config: None,
+            required_capabilities: Vec::new(),
+            origin: DescriptorOrigin::Builtin,
+        };
+        let client = ProjectMaterializerClient::new(descriptor)
+            .expect("client")
+            .with_egress(guard.clone());
+        let writable = tempfile::tempdir().expect("writable");
+        let spec = FetchSandbox {
+            writable: writable.path().to_path_buf(),
+            readable: Vec::new(),
+            network: true,
+            env: Vec::new(),
+            endpoint_dirs: Vec::new(),
+        };
+
+        let raw = client
+            .invoke_raw(
+                Operation::Resolve,
+                &serde_json::json!({}),
+                &Confinement::Fetch(spec),
+                None,
+            )
+            .await
+            .expect("the sandboxed probe runs");
+
+        let stdout = String::from_utf8_lossy(&raw.stdout).into_owned();
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-project-materializer-metadata-{}.log",
+            std::process::id()
+        ));
+        if let Ok(mut log) = std::fs::File::create(&log_path) {
+            let _ = writeln!(
+                log,
+                "status: {}\nstdout:\n{stdout}\nstderr:\n{}\nrefusals: {:?}\nattempts: {:?}\nrequests: {:?}",
+                raw.status,
+                raw.stderr_excerpt(),
+                guard.refusals(),
+                connector.attempts(),
+                server.requests()
+            );
+        }
+        let log = log_path.display();
+        let line = |name: &str| {
+            stdout
+                .lines()
+                .find(|line| line.starts_with(&format!("{name}: ")))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(
+            line("control").starts_with("control: ok:")
+                && line("control").contains(REPOSITORY_COMMIT),
+            "the control fetch failed (log: {log})"
+        );
+        assert!(
+            line("metadata").starts_with("metadata: failed:"),
+            "log: {log}"
+        );
+        assert!(
+            line("redirect").starts_with("redirect: failed:"),
+            "log: {log}"
+        );
+        assert!(
+            !stdout.contains(METADATA_CANARY),
+            "the metadata service answered (log: {log})"
+        );
+        assert!(
+            !server.requests().iter().any(|request| request.contains("/latest/meta-data/")),
+            "log: {log}"
+        );
+        assert!(
+            connector
+                .attempts()
+                .iter()
+                .all(|attempt| blocked_destination(attempt.ip()).is_none()),
+            "log: {log}"
+        );
+        // The direct fetch names `metadata6.test` (`fd00:ec2::254`), the
+        // redirect `metadata.test` (`169.254.169.254`): each was refused by
+        // the guard, and nothing else was.
+        let refused: std::collections::BTreeSet<String> =
+            guard.refusals().iter().map(|r| r.destination.clone()).collect();
+        assert_eq!(
+            refused,
+            ["metadata.test:80", "metadata6.test:80"]
+                .map(String::from)
+                .into_iter()
+                .collect(),
+            "the direct fetch and the redirect are refused by the guard (log: {log})"
+        );
+        let _ = std::fs::remove_file(&log_path);
     }
 }

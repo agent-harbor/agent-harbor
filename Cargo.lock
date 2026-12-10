@@ -3995,7 +3995,9 @@ name = "ah-project-materializer"
 version = "0.6.19"
 dependencies = [
  "ah-config-types",
+ "ah-outbound-address",
  "ah-process-output",
+ "ci-skip-tracker",
  "clap",
  "config-core",
  "dunce",

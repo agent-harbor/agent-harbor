@@ -17,6 +17,9 @@ path = "src/bin/ah-materializer-conformance.rs"
 
 [dependencies]
 ah-config-types = { workspace = true }
+# The resolver a confined fetch's egress guard looks host names up through
+# (`src/egress.rs`).
+ah-outbound-address = { workspace = true }
 ah-process-output = { workspace = true }
 clap = { workspace = true }
 config-core = { workspace = true }
@@ -33,6 +36,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+ci-skip-tracker = { workspace = true }
 proptest = "1.6"
 
 # `describe` and `plan` run in the Linux session sandbox (no network,

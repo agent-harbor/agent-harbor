@@ -27,6 +27,7 @@ pub mod client;
 pub mod conformance;
 pub mod credential_store;
 pub mod credentials;
+pub mod egress;
 pub mod error;
 pub mod invocation;
 pub mod preparer;
@@ -43,6 +44,7 @@ pub use credential_store::DirectoryCredentialSource;
 pub use credentials::{
     CredentialGrant, CredentialRelease, CredentialSource, RepositoryCredential, ResolveScope,
 };
+pub use egress::{EgressGuard, EgressRefusal};
 pub use error::ProjectMaterializerError;
 pub use invocation::InvocationKey;
 pub use preparer::{

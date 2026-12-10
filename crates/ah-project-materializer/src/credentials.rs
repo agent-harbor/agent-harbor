@@ -350,12 +350,34 @@ impl Drop for CredentialBroker {
 /// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` entries
 /// for `pairs`.
 pub fn git_config_environment(pairs: &[(&str, String)]) -> Vec<(String, String)> {
-    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), pairs.len().to_string())];
-    for (index, (key, value)) in pairs.iter().enumerate() {
-        env.push((format!("GIT_CONFIG_KEY_{index}"), (*key).to_string()));
-        env.push((format!("GIT_CONFIG_VALUE_{index}"), value.clone()));
-    }
+    let mut env = Vec::new();
+    append_git_config(&mut env, pairs);
     env
+}
+
+/// Add `pairs` to the Git configuration `env` already passes (the entries
+/// [`git_config_environment`] makes), numbered after the existing ones. Git
+/// reads one `GIT_CONFIG_COUNT`, so a second, separately numbered set would
+/// hide the first (<https://git-scm.com/docs/git-config#ENVIRONMENT>).
+pub fn append_git_config(env: &mut Vec<(String, String)>, pairs: &[(&str, String)]) {
+    let start = match env.iter().position(|(key, _)| key == "GIT_CONFIG_COUNT") {
+        Some(index) => env.remove(index).1.parse::<usize>().unwrap_or(0),
+        None => 0,
+    };
+    for (offset, (key, value)) in pairs.iter().enumerate() {
+        env.push((
+            format!("GIT_CONFIG_KEY_{}", start + offset),
+            (*key).to_string(),
+        ));
+        env.push((
+            format!("GIT_CONFIG_VALUE_{}", start + offset),
+            value.clone(),
+        ));
+    }
+    env.push((
+        "GIT_CONFIG_COUNT".to_string(),
+        (start + pairs.len()).to_string(),
+    ));
 }
 
 #[cfg(unix)]
