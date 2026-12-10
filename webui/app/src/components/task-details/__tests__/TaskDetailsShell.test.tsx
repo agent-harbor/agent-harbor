@@ -374,19 +374,39 @@ describe('TaskDetailsShell', () => {
       expect(files.style.width).toBe('100%');
     });
 
-    describe('narrow windows (shell-layout.ts, WUI-SH-12)', () => {
-      /** jsdom lays nothing out: every element reports this width (the shell's, on mount). */
-      function shellWidth(px: number) {
-        Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
-          configurable: true,
-          get: () => px,
-        });
-      }
-      afterEach(() => {
-        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
-        document.documentElement.style.overflow = '';
+    /** jsdom lays nothing out: every element reports this width (the shell's, on mount). */
+    function shellWidth(px: number) {
+      Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+        configurable: true,
+        get: () => px,
       });
+    }
+    /** A ResizeObserver the test drives: `resize(px)` is the window narrowing or widening. */
+    function drivenWidth(px: number) {
+      shellWidth(px);
+      const observers: (() => void)[] = [];
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(callback: () => void) {
+            observers.push(callback);
+          }
+          observe() {}
+          disconnect() {}
+        },
+      );
+      return (next: number) => {
+        shellWidth(next);
+        for (const notify of observers) notify();
+      };
+    }
+    afterEach(() => {
+      delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      document.documentElement.style.overflow = '';
+      vi.unstubAllGlobals();
+    });
 
+    describe('narrow windows (shell-layout.ts, WUI-SH-12)', () => {
       function renderNarrow(px: number, initial: { left: boolean; right: boolean }) {
         shellWidth(px);
         const [left, setLeft] = createSignal(initial.left);
@@ -489,27 +509,6 @@ describe('TaskDetailsShell', () => {
       });
 
       describe("the width hides sidebars, the user's choice stays (createShownSidebars)", () => {
-        /** A ResizeObserver the test drives: `resize(px)` is the window narrowing or widening. */
-        function drivenWidth(px: number) {
-          shellWidth(px);
-          const observers: (() => void)[] = [];
-          vi.stubGlobal(
-            'ResizeObserver',
-            class {
-              constructor(callback: () => void) {
-                observers.push(callback);
-              }
-              observe() {}
-              disconnect() {}
-            },
-          );
-          return (next: number) => {
-            shellWidth(next);
-            for (const notify of observers) notify();
-          };
-        }
-        afterEach(() => vi.unstubAllGlobals());
-
         function renderChosen(px: number, chosen: { left: boolean; right: boolean }) {
           const resize = drivenWidth(px);
           const [leftWant, setLeftWant] = createSignal(chosen.left);
@@ -625,6 +624,144 @@ describe('TaskDetailsShell', () => {
         fireEvent.keyDown(files, { key: 'Tab', shiftKey: true });
         expect(document.activeElement).toBe(last);
         rects.mockRestore();
+      });
+    });
+
+    describe('the default proportions per size (task-details.md § 3.1, TDP-18)', () => {
+      /**
+       * The task page's wiring at a shell `px` wide, with no saved widths:
+       * both sidebars the user's choice (`createShownSidebars`), the right
+       * one's toggle in the top bar.
+       */
+      function renderPage(px: number) {
+        const resize = drivenWidth(px);
+        const [leftWant, setLeftWant] = createSignal(true);
+        const [rightWant, setRightWant] = createSignal(true);
+        const sidebars = createShownSidebars([leftWant, setLeftWant], [rightWant, setRightWant]);
+        let width = px;
+        render(() => (
+          <>
+            <TaskDetailsSidebarToggleButton
+              side="right"
+              active={sidebars.right.shown()}
+              onClick={() => sidebars.right.set(v => !v)}
+            />
+            <TaskDetailsShell
+              resizable
+              layout={
+                new TaskDetailsLayoutVM({
+                  initialTaskListVisible: sidebars.left.shown(),
+                  initialFilesVisible: sidebars.right.shown(),
+                })
+              }
+              onSidebarHide={sidebars.onSidebarHide}
+              onSidebarsFit={sidebars.onSidebarsFit}
+              taskList={<div>Task history</div>}
+              center={<div>Agent activity</div>}
+              files={<div>Changed files</div>}
+            />
+          </>
+        ));
+        /**
+         * The three columns as drawn: jsdom lays nothing out, so the centre is
+         * what the sidebars beside it and their 4 px handles leave of the
+         * shell (a sidebar over the centre takes none of it).
+         */
+        const columns = () => {
+          const drawn = (el: HTMLElement | null) => (el ? Number.parseFloat(el.style.width) : 0);
+          const leftPanel = screen.queryByTestId('task-details-task-list-panel');
+          const rightPanel = screen.queryByTestId('task-details-files-panel');
+          const overCentre = rightPanel?.dataset['overCentre'] !== undefined;
+          const handles = screen.queryAllByRole('separator').length * 4;
+          const left = drawn(leftPanel);
+          const right = drawn(rightPanel);
+          return {
+            left,
+            right,
+            overCentre,
+            centre: width - left - handles - (overCentre ? 0 : right),
+          };
+        };
+        const toggle = () => screen.getByTestId('task-details-right-sidebar-toggle');
+        return {
+          columns,
+          toggle,
+          sidebars,
+          rightWant,
+          resize: (next: number) => {
+            width = next;
+            resize(next);
+          },
+        };
+      }
+
+      it.fails('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
+        const { columns, toggle, sidebars, rightWant } = renderPage(900);
+        // Opens collapsed, its toggle visible and not pressed; the user's
+        // choice (open) is kept for a wider window.
+        expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+        expect(toggle().getAttribute('aria-pressed')).toBe('false');
+        expect(sidebars.right.shown()).toBe(false);
+        expect(rightWant()).toBe(true);
+        expect(columns().centre).toBeGreaterThanOrEqual(360);
+        // Opened, it takes what the centre leaves above its 360 px minimum.
+        fireEvent.click(toggle());
+        expect(screen.getByTestId('task-details-files-panel')).toBeTruthy();
+        const open = columns();
+        expect(open.right).toBeGreaterThanOrEqual(220);
+        expect(open.centre).toBeGreaterThanOrEqual(360);
+        expect(open.overCentre).toBe(false);
+      });
+
+      it('at 1280 both sidebars open and the centre and the right sidebar split evenly', () => {
+        const { columns, toggle } = renderPage(1280);
+        expect(toggle().getAttribute('aria-pressed')).toBe('true');
+        const { left, right, centre } = columns();
+        expect(left).toBe(288);
+        expect(right).toBeGreaterThanOrEqual(220);
+        expect(Math.abs(centre - right)).toBeLessThanOrEqual(1);
+      });
+
+      it.fails(
+        'opened where the centre leaves it under 220 px, the right sidebar overlays the centre',
+        () => {
+          // 840: the centre beside the left sidebar (288) and two handles keeps
+          // 360 and leaves 840 - 288 - 8 - 360 = 184 < 220 for the right one.
+          const { columns, toggle } = renderPage(840);
+          expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+          fireEvent.click(toggle());
+          const open = columns();
+          expect(open.overCentre).toBe(true);
+          expect(open.right).toBe(220);
+          // The left sidebar keeps its width and the centre its room under the
+          // right one; the right one has no resize handle of its own.
+          expect(open.left).toBe(288);
+          expect(open.centre).toBeGreaterThanOrEqual(360);
+          expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
+          expect(screen.getByTestId('task-details-files-panel').getAttribute('role')).toBeNull();
+        },
+      );
+
+      it.fails(
+        'widening the window to where the even split fits shows the right sidebar the width hid',
+        () => {
+          const { columns, toggle, resize } = renderPage(900);
+          expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+          resize(1280);
+          expect(toggle().getAttribute('aria-pressed')).toBe('true');
+          const { right, centre } = columns();
+          expect(Math.abs(centre - right)).toBeLessThanOrEqual(1);
+        },
+      );
+
+      it.fails('a right sidebar the user closed stays closed when the window widens', () => {
+        const { toggle, resize, sidebars, rightWant } = renderPage(900);
+        fireEvent.click(toggle());
+        fireEvent.click(toggle());
+        expect(rightWant()).toBe(false);
+        resize(1280);
+        expect(sidebars.right.shown()).toBe(false);
+        expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
       });
     });
 
