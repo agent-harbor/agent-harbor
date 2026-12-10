@@ -2539,7 +2539,15 @@ relays every trace notification to it, so no bridge shadows another.
   - **Agent Harbor's own hooks** — the notification hook (`ah agent notification-hook`), the
     snapshot hook (`ah agent fs snapshot`) and the compaction observer (its command starts with
     `OBSERVER_HOOK_PREFIX`), which Agent Harbor installs into Claude Code, Codex and Gemini CLI and
-    those run through a shell;
+    those run through a shell, and the notification channel (`ah agent notifications`, or its
+    alias `ah agent monitor`), which the agent runs as a background command and which waits by
+    design. A word for each is in the shell's command string. For the channel, the
+    program has to start a command, and it may also be in the argument of an `eval`,
+    which is how Claude Code's tools wrap every command
+    (`… && eval '<command>' < /dev/null && pwd -P …`). So the shell is recognised at its start,
+    from its parent's spawn report,
+    even when the shell itself runs untraced (`/bin/zsh` on macOS has no drop-in replacement)
+    and the channel it starts is never reported;
   - **Claude Code's harness shells** — Claude Code tags itself `AI_AGENT=claude-code_<v>_harness`
     and replaces the tag with `…_agent` for its Bash tool's shells, so its hooks, status line,
     shell-environment snapshot, probes and helper shells carry `…_harness` (an agent started from
