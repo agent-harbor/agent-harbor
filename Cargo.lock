@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "agent-activity-integration"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-command-trace-e2e-tests",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "agent-browser-profiles"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "regex",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "agent-browser-profiles-utils"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-browser-profiles",
  "ah-foreign-helper",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-client",
  "agentharborfs-concurrency-stress-tests",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-backstore-macos"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "ah-process-output",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-cas"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "blake3",
  "dirs 5.0.1",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-client"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-daemon",
  "agentharborfs-proto",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-concurrency-stress-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs",
  "agentharborfs-client",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-control-cli"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-proto",
  "anyhow",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-core"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-proto",
  "ah-process-output",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-daemon"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-backstore-macos",
  "agentharborfs-client",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-daemon-backstore-integration"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-client",
  "agentharborfs-core",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-e2e-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs",
  "agentharborfs-client",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-ffi"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-fskit-bridge"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-ffi",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-fskit-host"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-ffi",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-fskit-sys"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "cc",
  "libc",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-fskit-unified"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-ffi",
  "agentharborfs-fskit-bridge",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-fuse"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-fuse-host",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-fuse-host"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-fuse-stress"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "blake3",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-interpose-shim"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-client",
  "agentharborfs-core",
@@ -765,11 +765,11 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-interpose-shim32-detect"
-version = "0.6.19"
+version = "0.6.27"
 
 [[package]]
 name = "agentharborfs-microbench"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "anyhow",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-proto"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-test-helper"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "serde",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "agentharborfs-winfsp-host"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "ah-access-pointd"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "ah-account-limits"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-breakage-report",
  "ah-cred-test-server",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "ah-account-limits-hub"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-account-limits",
  "ah-config-types",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "ah-acp-bridge"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-client-protocol",
  "ah-core",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "ah-active-proxy"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-active-proxy",
  "ah-config-types",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "ah-active-proxy-bench"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "futures",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "ah-agent-activity"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-credentials",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "ah-agents"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "aes-gcm",
  "agent-client-protocol",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "ah-ampa-manifest"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "semver 1.0.28",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "ah-ampa-placement"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-ampa-manifest",
  "ah-domain-types",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "ah-ampa-ui-adapter-sdk"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-ampa-manifest",
  "ah-automation-pacing",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "ah-analytics"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-analytics",
  "ah-badge-attribution",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "ah-approval-surface"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-approval-surface",
  "ah-process-output",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "ah-areq-ledger"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "ah-authenticator"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-notification-routing",
  "ah-vault-crypto",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "ah-automation-pacing"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "ah-automation-sessions"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "libc",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "ah-background"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "ah-background-proc"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-ipc",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "ah-badge-attribution"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-git-remote-identity",
  "ah-proc-contain",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "ah-bot-manager"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "aes-gcm",
  "ah-local-db",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "ah-breakage-report"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-account-limits",
  "ah-config-types",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "ah-browser-detect"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-foreign-helper",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cache-algebra"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "ah-claude-cloud"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cli"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "aes",
  "age",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "ah-client-api"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-rest-api-contract",
  "async-trait",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cloud-adapter-noop"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cloud-adapter-proto",
  "serde",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cloud-adapter-proto"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cloud-bootstrap",
  "ah-process-output",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cloud-bootstrap"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "axum 0.7.9",
@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cloud-vm"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cloud-bootstrap",
  "ah-domain-types",
@@ -1882,11 +1882,11 @@ dependencies = [
 
 [[package]]
 name = "ah-cmdtrace-allowlist"
-version = "0.6.19"
+version = "0.6.27"
 
 [[package]]
 name = "ah-command-relay"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-command-trace-proto",
  "ah-proc-contain",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-client"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-command-trace-proto",
  "ah-ipc",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-e2e-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-analytics",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-proto"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-server"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-background-proc",
  "ah-badge-attribution",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-shim"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-command-trace-client",
  "ah-command-trace-proto",
@@ -2039,18 +2039,18 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-shim-static"
-version = "0.6.19"
+version = "0.6.27"
 
 [[package]]
 name = "ah-composer-complete"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "nucleo-matcher",
 ]
 
 [[package]]
 name = "ah-config-types"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-sandbox",
@@ -2068,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "ah-connectivity"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-executor-control-proto",
@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "ah-container-runtime"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-proc-contain",
  "ah-process-output",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "ah-context-channel"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-ipc",
  "ah-rest-api-contract",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "ah-core"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-browser-profiles",
  "ah-bot-manager",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cred-test-server"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -2230,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "ah-credential-broker"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-active-proxy",
  "ah-config-types",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "ah-credentials"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "aes-gcm",
  "ah-account-limits",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "ah-credentials-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-credentials",
  "chrono",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "ah-db-migrations"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "hex",
  "sha2 0.10.9",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "ah-delegated-agent-session"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "ah-delegated-agent-workspace"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "async-trait",
@@ -2374,11 +2374,11 @@ dependencies = [
 
 [[package]]
 name = "ah-desktop-focus"
-version = "0.6.19"
+version = "0.6.27"
 
 [[package]]
 name = "ah-desktop-guiassert"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ci-skip-tracker",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "ah-devcontainer"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-container-runtime",
  "ah-process-output",
@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "ah-device-id"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "blake3",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "ah-domain-types"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-automation-pacing",
  "ah-lib-loader",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "ah-egress-broker"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-sudo-broker",
  "sandbox-proto",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "ah-endpoint-broker"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-endpoint-broker",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "ah-enroll-config"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "fs2",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "ah-es-observer"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "ah-execution-profiles"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-credentials",
@@ -2551,7 +2551,7 @@ dependencies = [
 
 [[package]]
 name = "ah-executor-control-proto"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "ah-executor-features"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "ah-extensions"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-browser-profiles",
  "ah-active-proxy",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "ah-file-ref"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-lib-loader",
  "ah-local-db",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fleet-balance"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-rest-api-contract",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fleet-orchestrator"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-followerd",
@@ -2675,7 +2675,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fleetctl"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-access-pointd",
  "ah-config-types",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "ah-followerd"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "ah-foreign-helper"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-foreign-sqlite",
  "ah-process-output",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "ah-foreign-sqlite"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-foreign-sqlite",
  "libc",
@@ -2756,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fs-snapshots"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs",
  "agentharborfs-client",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fs-snapshots-daemon"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "ah-core",
@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fs-snapshots-traits"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "anyhow",
@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "ah-git-materializer"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cache-algebra",
  "ah-config-types",
@@ -2881,11 +2881,11 @@ dependencies = [
 
 [[package]]
 name = "ah-git-remote-identity"
-version = "0.6.19"
+version = "0.6.27"
 
 [[package]]
 name = "ah-hang-diag"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-hang-diag-fixtures",
  "ah-proc-inspect",
@@ -2903,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "ah-hang-diag-fixtures"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-test-paths",
  "libc",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "ah-harness-containers"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-access-pointd",
  "ah-container-runtime",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "ah-harness-local"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-access-pointd",
  "ah-domain-types",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "ah-history-adapters"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -3014,14 +3014,14 @@ dependencies = [
 
 [[package]]
 name = "ah-hosted-catalog"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "ah-hub-loadgen"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-recorder",
  "ah-rest-api-contract",
@@ -3037,7 +3037,7 @@ dependencies = [
 
 [[package]]
 name = "ah-hub-metrics"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "tokio",
  "tracing",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "ah-identifiers"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-identifiers",
  "ahash",
@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "ah-identity-provider"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3080,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "ah-image-credential-guard"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "ah-inbox"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-llm-cost",
@@ -3107,7 +3107,7 @@ dependencies = [
 
 [[package]]
 name = "ah-inference-node"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-voice",
  "anyhow",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "ah-intents"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-link-surface",
@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "ah-ipc"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "tempfile",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "ah-iwa-executor"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-iwa-executor",
  "ah-native-root",
@@ -3167,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "ah-key-custody"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "core-foundation 0.10.1",
@@ -3192,7 +3192,7 @@ dependencies = [
 
 [[package]]
 name = "ah-lib-loader"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "rust-embed",
  "tempfile",
@@ -3202,14 +3202,14 @@ dependencies = [
 
 [[package]]
 name = "ah-link-surface"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ah-llm-cost"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-account-limits",
  "ah-credentials",
@@ -3228,7 +3228,7 @@ dependencies = [
 
 [[package]]
 name = "ah-llm-oneshot"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-domain-types",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "ah-llm-traffic"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-credentials",
  "ah-llm-cost",
@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "ah-llm-usage"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-llm-cost",
@@ -3274,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "ah-local-db"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-account-limits",
  "ah-activation-store",
@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "ah-logging"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-hub-metrics",
@@ -3351,7 +3351,7 @@ dependencies = [
 
 [[package]]
 name = "ah-loop-detector"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -3360,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "ah-m0-hosted-cell-check"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-auth",
  "ah-cli",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "ah-m15-substrate"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-vm",
  "serial_test",
@@ -3394,7 +3394,7 @@ dependencies = [
 
 [[package]]
 name = "ah-m16-redteam-check"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-auth",
  "ah-billing",
@@ -3414,7 +3414,7 @@ dependencies = [
 
 [[package]]
 name = "ah-m5-failover-check"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-local-db",
  "anyhow",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "ah-m8-faults-check"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cli",
  "ah-cloud-bootstrap",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "ah-macos-install-check"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-fs-snapshots-traits",
  "chrono",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "ah-macos-keychain"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -3462,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "ah-macos-launcher"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-logging",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "ah-manager-agent"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mcp-connector"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cli",
  "ah-extensions",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mcp-egress"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-mcp-egress",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "ah-memory-guard"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "tracing",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "ah-migrate"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-hosted-catalog",
  "ah-local-db",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mixed-version-check"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-connectivity",
  "anyhow",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "ah-msi-guard"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-windows-updater",
  "windows-sys 0.60.2",
@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mutagen-sync"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-proc-contain",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mux"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
@@ -3645,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mux-ah"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-mux-core",
  "ah-proc-contain",
@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mux-core"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "schemars 0.8.22",
@@ -3676,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "ah-named-starting-points"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cache-algebra",
  "ah-cloud-bootstrap",
@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "ah-native-root"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-native-root",
  "ah-process-output",
@@ -3716,7 +3716,7 @@ dependencies = [
 
 [[package]]
 name = "ah-native-root-gate-probe"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-native-root",
  "ah-vault",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "ah-notification-routing"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "aes-gcm",
  "ah-command-trace-server",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "ah-org-context"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "ah-os-attention"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "async-trait",
  "core-foundation 0.10.1",
@@ -3794,7 +3794,7 @@ dependencies = [
 
 [[package]]
 name = "ah-otel"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -3821,7 +3821,7 @@ dependencies = [
 
 [[package]]
 name = "ah-outbound-address"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "serial_test",
  "url",
@@ -3829,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "ah-output-guard"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "serde",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "ah-passthrough-protocol"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-rest-api-contract",
@@ -3899,7 +3899,7 @@ dependencies = [
 
 [[package]]
 name = "ah-plugin-host"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-proc-contain",
@@ -3922,7 +3922,7 @@ dependencies = [
 
 [[package]]
 name = "ah-plugin-protocol"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-analytics",
  "ah-config-types",
@@ -3943,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "ah-private-desktop"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-desktop-guiassert",
  "ah-process-output",
@@ -3954,7 +3954,7 @@ dependencies = [
 
 [[package]]
 name = "ah-proc-contain"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "ci-skip-tracker",
@@ -3975,7 +3975,7 @@ dependencies = [
 
 [[package]]
 name = "ah-proc-inspect"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "serde",
@@ -3985,14 +3985,14 @@ dependencies = [
 
 [[package]]
 name = "ah-process-output"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "ah-project-materializer"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-process-output",
@@ -4016,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "ah-prompt-assembly"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-extensions",
@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "ah-proxy-ca-custody"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-macos-keychain",
  "ah-proc-contain",
@@ -4055,7 +4055,7 @@ dependencies = [
 
 [[package]]
 name = "ah-recorder"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-analytics",
  "ah-command-trace-client",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "ah-recovery-capability"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "semver 1.0.28",
@@ -4114,7 +4114,7 @@ dependencies = [
 
 [[package]]
 name = "ah-remote-build"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-mutagen-sync",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "ah-remote-exec"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-proc-contain",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "ah-remote-holder"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-vault-crypto",
  "getrandom 0.3.4",
@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "ah-remote-session"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-client",
  "agentharborfs-proto",
@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "ah-remote-session-daemon"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-client",
  "agentharborfs-core",
@@ -4219,7 +4219,7 @@ dependencies = [
 
 [[package]]
 name = "ah-repo"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "async-trait",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "ah-repository-fetcher"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-git-remote-identity",
  "ah-local-db",
@@ -4292,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "ah-reprobuild-cache"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cache-algebra",
  "ah-cloud-bootstrap",
@@ -4314,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "ah-reprobuild-materializer"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cache-algebra",
  "ah-git-materializer",
@@ -4344,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-api-contract"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-client"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-client-api",
  "ah-domain-types",
@@ -4409,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-client-mock"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-client-api",
  "ah-rest-api-contract",
@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-mock-client"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-server"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-browser-profiles",
  "agent-client-protocol",
@@ -4655,7 +4655,7 @@ dependencies = [
 
 [[package]]
 name = "ah-running-agent"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -4675,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "ah-safety-harness"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-command-trace-proto",
  "ah-command-trace-server",
@@ -4691,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "ah-domain-types",
@@ -4713,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox-interpose-shim"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-sandbox-supervisor-proto",
  "ah-win-image",
@@ -4728,7 +4728,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox-macos"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "anyhow",
@@ -4740,7 +4740,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox-supervisor-proto"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "serde",
  "serde_json",
@@ -4748,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox-windows"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-proc-contain",
  "ah-sandbox",
@@ -4768,7 +4768,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox-windows-e2e-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "ah-sandbox-supervisor-proto",
@@ -4784,7 +4784,7 @@ dependencies = [
 
 [[package]]
 name = "ah-scenario-format"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "pretty_assertions",
@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "ah-scheduled-tasks-parser"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "chrono",
@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "ah-scheduled-tasks-runtime"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
@@ -4840,7 +4840,7 @@ dependencies = [
 
 [[package]]
 name = "ah-scheduled-tasks-tools"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
@@ -4861,7 +4861,7 @@ dependencies = [
 
 [[package]]
 name = "ah-screen-activity"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-desktop-guiassert",
  "ah-private-desktop",
@@ -4880,7 +4880,7 @@ dependencies = [
 
 [[package]]
 name = "ah-screen-archive"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-desktop-guiassert",
@@ -4901,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "ah-screen-capture-bench"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-desktop-guiassert",
  "ah-private-desktop",
@@ -4921,7 +4921,7 @@ dependencies = [
 
 [[package]]
 name = "ah-search-query"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "serde",
@@ -4930,7 +4930,7 @@ dependencies = [
 
 [[package]]
 name = "ah-secret-prompt"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "nix 0.30.1",
@@ -4964,7 +4964,7 @@ dependencies = [
 
 [[package]]
 name = "ah-server"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-activation-store",
  "ah-agent-activity",
@@ -5030,7 +5030,7 @@ dependencies = [
 
 [[package]]
 name = "ah-session-subset"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-execution-profiles",
@@ -5049,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "ah-session-supervision"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-activation-store",
  "ah-background-proc",
@@ -5082,7 +5082,7 @@ dependencies = [
 
 [[package]]
 name = "ah-snapshot-service"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots",
@@ -5102,7 +5102,7 @@ dependencies = [
 
 [[package]]
 name = "ah-source-snapshot"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "anyhow",
@@ -5113,7 +5113,7 @@ dependencies = [
 
 [[package]]
 name = "ah-spend-gate"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-llm-cost",
@@ -5127,7 +5127,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sqlite-engine-bench"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "hex",
  "libsqlite3-sys",
@@ -5136,7 +5136,7 @@ dependencies = [
 
 [[package]]
 name = "ah-ssh-bridge"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-remote-exec",
@@ -5152,7 +5152,7 @@ dependencies = [
 
 [[package]]
 name = "ah-stall-detector"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "serde",
@@ -5162,7 +5162,7 @@ dependencies = [
 
 [[package]]
 name = "ah-starting-point"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs-core",
  "ah-cloud-vm",
@@ -5193,7 +5193,7 @@ dependencies = [
 
 [[package]]
 name = "ah-static-inject"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
@@ -5210,7 +5210,7 @@ dependencies = [
 
 [[package]]
 name = "ah-subscriptions"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "serde",
@@ -5219,7 +5219,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sudo-broker"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-fs-snapshots-daemon",
@@ -5245,7 +5245,7 @@ dependencies = [
 
 [[package]]
 name = "ah-test-paths"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "tempfile",
@@ -5253,7 +5253,7 @@ dependencies = [
 
 [[package]]
 name = "ah-test-private-daemon"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-logging",
  "ah-process-output",
@@ -5265,7 +5265,7 @@ dependencies = [
 
 [[package]]
 name = "ah-test-process-tree"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-proc-contain",
  "ah-process-output",
@@ -5276,7 +5276,7 @@ dependencies = [
 
 [[package]]
 name = "ah-test-scenarios"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-rest-api-contract",
  "anyhow",
@@ -5287,7 +5287,7 @@ dependencies = [
 
 [[package]]
 name = "ah-third-party-sinks"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "sha2 0.10.9",
@@ -5296,14 +5296,14 @@ dependencies = [
 
 [[package]]
 name = "ah-transparency-log"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "ah-tui"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -5425,7 +5425,7 @@ dependencies = [
 
 [[package]]
 name = "ah-tui-multiplexer"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -5446,14 +5446,14 @@ dependencies = [
 
 [[package]]
 name = "ah-unix-image"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "ah-url-handler"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "core-foundation 0.10.1",
@@ -5468,7 +5468,7 @@ dependencies = [
 
 [[package]]
 name = "ah-user-presence"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "async-trait",
  "block2 0.6.2",
@@ -5485,7 +5485,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vault"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-proc-contain",
  "ah-process-output",
@@ -5508,7 +5508,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vault-crypto"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5547,7 +5547,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vault-sync-client"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-rest-client",
  "ah-vault",
@@ -5568,7 +5568,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vcs-activity"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-badge-attribution",
  "ah-config-types",
@@ -5594,7 +5594,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vm"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cloud-bootstrap",
  "ah-proc-contain",
@@ -5620,7 +5620,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vm-computer-use"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "cc",
  "cipher",
@@ -5631,7 +5631,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vm-lifecycle"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-cloud-adapter-proto",
  "ah-local-db",
@@ -5648,7 +5648,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vm-provision"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
@@ -5672,7 +5672,7 @@ dependencies = [
 
 [[package]]
 name = "ah-vm-recipe"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-proc-contain",
  "ah-process-output",
@@ -5737,25 +5737,25 @@ dependencies = [
 
 [[package]]
 name = "ah-win-device-map"
-version = "0.6.19"
+version = "0.6.27"
 
 [[package]]
 name = "ah-win-image"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "ah-win-short-names"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "windows-sys 0.60.2",
 ]
 
 [[package]]
 name = "ah-windows-updater"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "serde",
@@ -5766,7 +5766,7 @@ dependencies = [
 
 [[package]]
 name = "ah-workflows"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "ah-repo",
@@ -5781,7 +5781,7 @@ dependencies = [
 
 [[package]]
 name = "ah-workspace-delta"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
@@ -5803,7 +5803,7 @@ dependencies = [
 
 [[package]]
 name = "ah-workspace-template"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "ah-core",
@@ -5823,7 +5823,7 @@ dependencies = [
 
 [[package]]
 name = "ah-world-data"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-lib-loader",
  "serde",
@@ -6086,7 +6086,7 @@ dependencies = [
 
 [[package]]
 name = "anti-halting-recorded-harness"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-command-relay",
  "ah-command-trace-proto",
@@ -7611,7 +7611,7 @@ dependencies = [
 
 [[package]]
 name = "browser-credentials-migration"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "aes",
  "ah-authenticator",
@@ -7890,7 +7890,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-test-catalog"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
@@ -8040,7 +8040,7 @@ dependencies = [
 
 [[package]]
 name = "cgroup-enforcement-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "libc",
@@ -8110,7 +8110,7 @@ dependencies = [
 
 [[package]]
 name = "ci-skip-tracker"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "once_cell",
  "tracing",
@@ -8248,7 +8248,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-automation-core"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-browser-profiles",
  "chrono",
@@ -8263,7 +8263,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-providers"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "chrono",
  "cloud-automation-core",
@@ -8463,7 +8463,7 @@ dependencies = [
 
 [[package]]
 name = "config-core"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-config-types",
  "anyhow",
@@ -8596,7 +8596,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "container-enforcement"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "anyhow",
@@ -9291,7 +9291,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "debugging-enforcement"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -9732,7 +9732,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e-auto-propagation-shim"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ctor 0.2.9",
  "libc",
@@ -9741,7 +9741,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-call-real-shim"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ctor 0.2.9",
  "libc",
@@ -9750,7 +9750,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-shim-a"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ctor 0.2.9",
  "libc",
@@ -9759,7 +9759,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-shim-b"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ctor 0.2.9",
  "libc",
@@ -9768,7 +9768,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-stackable-hooks"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "ah-test-paths",
@@ -9781,7 +9781,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-stackable-hooks-b"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ctor 0.2.9",
  "libc",
@@ -10225,7 +10225,7 @@ dependencies = [
 
 [[package]]
 name = "exec-image-compat"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "tempfile",
@@ -10478,7 +10478,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-e2e"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-fleet-orchestrator",
@@ -10772,7 +10772,7 @@ dependencies = [
 
 [[package]]
 name = "fs-snapshots-test-harness"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agentharborfs",
  "agentharborfs-daemon",
@@ -12502,7 +12502,7 @@ dependencies = [
 
 [[package]]
 name = "ide-e2e-retarget-probe"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-sandbox-windows",
  "anyhow",
@@ -13440,7 +13440,7 @@ dependencies = [
 
 [[package]]
 name = "launcher-commands-e2e"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-core",
@@ -13525,7 +13525,7 @@ dependencies = [
 
 [[package]]
 name = "libah-expected-events-notifier"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -13776,7 +13776,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llm-api-proxy"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-account-limits",
  "ah-active-proxy",
@@ -13894,7 +13894,7 @@ checksum = "953f07c43838f8e6f9758cab68bf5bed85465e7587ebe0b823f1bcd81978ad3a"
 
 [[package]]
 name = "loop-driver-poc"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-config-types",
@@ -14269,7 +14269,7 @@ dependencies = [
 
 [[package]]
 name = "mock-agent"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -14304,7 +14304,7 @@ dependencies = [
 
 [[package]]
 name = "mock-session-viewer"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "crossterm 0.28.1",
  "ratatui 0.29.0",
@@ -14313,7 +14313,7 @@ dependencies = [
 
 [[package]]
 name = "mock-tui-dashboard"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -14514,7 +14514,7 @@ dependencies = [
 
 [[package]]
 name = "native-tui-mode"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-command-trace-e2e-tests",
@@ -14579,7 +14579,7 @@ dependencies = [
 
 [[package]]
 name = "network-enforcement-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "anyhow",
@@ -15779,7 +15779,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "overlay-enforcement-tests"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "serde",
@@ -18013,7 +18013,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-cgroups"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "serde",
@@ -18026,7 +18026,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-core"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
@@ -18054,7 +18054,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-devices"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "nix 0.27.1",
  "serde",
@@ -18066,7 +18066,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-fs"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "libc",
@@ -18081,7 +18081,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-integration"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "ah-sandbox-macos",
@@ -18100,7 +18100,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-landlock"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "libc",
  "tempfile",
@@ -18108,7 +18108,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-net"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "anyhow",
  "nix 0.30.1",
@@ -18122,7 +18122,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-proto"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -18135,7 +18135,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-seccomp"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "anyhow",
@@ -18154,7 +18154,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-third-party-profile"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "ah-sandbox",
@@ -18166,7 +18166,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-helper"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-logging",
  "ah-process-output",
@@ -18630,7 +18630,7 @@ dependencies = [
 
 [[package]]
 name = "session-browser"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-agents",
  "ah-core",
@@ -19509,7 +19509,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stackable-hooks"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "cc",
  "ctor 0.2.9",
@@ -19623,7 +19623,7 @@ dependencies = [
 
 [[package]]
 name = "stuck-binaries"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-hang-diag-fixtures",
  "libc",
@@ -20775,7 +20775,7 @@ dependencies = [
 
 [[package]]
 name = "tui-testing"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "anyhow",
@@ -21464,7 +21464,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vm-enforcement"
-version = "0.6.19"
+version = "0.6.27"
 dependencies = [
  "ah-process-output",
  "anyhow",
