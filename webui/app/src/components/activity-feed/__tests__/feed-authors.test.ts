@@ -95,6 +95,52 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows[2]!.author.name).toBe(SELF.name);
   });
 
+  it('counts a person who resumed the session as a participant', () => {
+    const rows = humanRows([
+      userInput(0, 'Run the tests', { user_id: SELF.id, user_name: SELF.name }),
+      {
+        type: 'session_resumed',
+        deliverer: 'human',
+        participant_id: ALICE.user_id,
+        timestamp: T0 + 5000,
+      },
+      userInput(6, 'Use the staging database'),
+    ]);
+    expect(rows.map(row => [row.author.role, row.author.name])).toEqual([
+      ['self', 'You'],
+      ['operator', 'Unknown'],
+    ]);
+  });
+
+  it("gives a sub-agent's own input the sub-agent, never an operator, in a shared session", () => {
+    const SUB = 'call-sub-explore';
+    const events = [
+      userInput(0, 'Use the staging database', ALICE),
+      {
+        type: 'tool_use',
+        tool_name: 'Task',
+        tool_args: {
+          description: 'Find call sites',
+          prompt: 'Find the call sites',
+          subagent_type: 'Explore',
+        },
+        tool_execution_id: SUB,
+        status: 'started',
+        timestamp: T0 + 1000,
+      },
+      userInput(400, 'A follow-up the sub-agent was handed', {
+        user_name: 'native-session',
+        parent_tool_use_id: SUB,
+      }),
+    ];
+    const authors: string[] = [];
+    walkItems(toFeedItems(events, DEFAULT_VERBOSITY, { self: SELF }), item => {
+      if (item.author.role === 'operator' || item.author.role === 'self')
+        authors.push(`${item.author.role}:${item.author.name}`);
+    });
+    expect(authors).toEqual(['operator:Alice Moreau']);
+  });
+
   it("counts the session's owner as a participant", () => {
     // Another person owns the session: an unattributed input is not the viewer's.
     const shared = humanRows([userInput(0, 'Run the tests')], ALICE.user_id);

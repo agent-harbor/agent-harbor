@@ -1044,15 +1044,24 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
-/** The account ids of the session's human participants (FST-1). */
+/**
+ * The account ids of the session's human participants (FST-1): its owner,
+ * the authors of its own user inputs (a sub-agent's inputs are not a
+ * person's), and whoever resumed it.
+ */
 function sessionParticipants(events: readonly AnyEvent[], owner: string | undefined): Set<string> {
   const out = new Set<string>();
   const ownerId = (owner ?? '').trim();
   if (ownerId) out.add(ownerId);
   for (const event of events) {
-    if (str(event['type']) !== 'user_input') continue;
-    const userId = str(event['user_id']).trim();
-    if (userId) out.add(userId);
+    const type = str(event['type']);
+    const id =
+      type === 'user_input' && !subagentCallOf(event)
+        ? str(event['user_id']).trim()
+        : type === 'session_resumed'
+          ? str(event['participant_id']).trim()
+          : '';
+    if (id) out.add(id);
   }
   return out;
 }
@@ -1222,10 +1231,11 @@ function authorOf(row: ActivityRow, ctx: Context, children: FeedItem[]): FeedAut
     return AGENT;
   }
   const event = ctx.events[row.primary]!;
-  if (row.category === 'user') return humanAuthor(event, ctx);
   if (row.category === 'subagent') return subagentAuthorOf(callIdOf(event), ctx);
+  // A sub-agent's rows and members are the sub-agent's, its inputs too (FST-1).
   const call = subagentCallOf(event);
   if (call) return subagentAuthorOf(call, ctx);
+  if (row.category === 'user') return humanAuthor(event, ctx);
   if (row.category === 'other' && SYSTEM_TYPES.has(str(event['type']))) return SYSTEM;
   return AGENT;
 }
