@@ -496,7 +496,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     width() -
     (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0) -
     (props.layout.isFilesVisible ? HANDLE_PX : 0);
-  const right = () => rightDragged() ?? Math.max(MIN_SIDEBAR, Math.floor(shared() / 2));
+  const right = () => Math.max(MIN_SIDEBAR, rightDragged() ?? Math.floor(shared() / 2));
   onMount(() => {
     if (!root) return;
     // A dragged quiet scrollbar stays shown when the pointer leaves its area.
@@ -558,7 +558,9 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     if (props.expanded) return;
     // A drag of either sidebar ends the even split: the right one keeps the
     // width it is drawn at from then on.
-    if (rightDragged() === null) setRight(fitted().right);
+    // A right sidebar not drawn beside the centre (hidden, or overlaying it)
+    // keeps the width it would open at, never the 0 px it takes now.
+    if (rightDragged() === null) setRight(fitted().right > 0 ? fitted().right : right());
     setDragging(true);
     // From the width as drawn, which a narrow shell fits below the dragged one.
     raw = (raw ?? fitted()[side]) + (side === 'left' ? dx : -dx);

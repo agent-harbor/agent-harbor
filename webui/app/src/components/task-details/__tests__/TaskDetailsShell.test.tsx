@@ -677,6 +677,39 @@ describe('TaskDetailsShell', () => {
           expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
         });
 
+        it('widening past the even split shows the right sidebar the 900 px rule hid, nothing saved', () => {
+          const { resize, sidebars, saved } = renderChosen(900, { left: true, right: true }, true);
+          expect(sidebars.right.shown()).toBe(false);
+          resize(1280);
+          expect(sidebars.right.shown()).toBe(true);
+          expect(saved).toEqual([]);
+        });
+
+        it('a left drag while the right sidebar is collapsed leaves it a real width to open at', () => {
+          const { sidebars } = renderChosen(900, { left: true, right: true }, true);
+          fireEvent.keyDown(screen.getByTestId('task-details-left-resize-handle'), {
+            key: 'ArrowLeft',
+          });
+          sidebars.right.set(v => !v);
+          const open = drawn(900);
+          expect(open.right).toBeGreaterThanOrEqual(220);
+          expect(open.centre).toBeGreaterThanOrEqual(360);
+        });
+
+        it('a left drag while the right sidebar overlays the centre leaves it a real width beside it', () => {
+          const { resize, sidebars } = renderChosen(860, { left: true, right: true }, true);
+          sidebars.right.set(v => !v);
+          const handle = screen.getByTestId('task-details-left-resize-handle');
+          fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+          fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+          // 240 + 4 + 360 + 4 + 220 = 828: the right sidebar fits beside the centre again.
+          const files = screen.getByTestId('task-details-files-panel');
+          expect(files.dataset['overlaysCentre']).toBeUndefined();
+          expect(Number.parseFloat(files.style.width)).toBeGreaterThanOrEqual(220);
+          resize(1600);
+          expect(Number.parseFloat(files.style.width)).toBeGreaterThanOrEqual(220);
+        });
+
         it('a shell without the task page rule opens both sidebars at 900, narrowed to fit', () => {
           const { sidebars } = renderChosen(900, { left: true, right: true });
           expect(sidebars.right.shown()).toBe(true);
