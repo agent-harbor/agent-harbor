@@ -1261,6 +1261,9 @@ mod platform {
         gid: u32,
         log_config: &LogConfig,
     ) -> Result<SupervisedInterposeChild, InterposeError> {
+        // A root supervisor starts the daemon as the session user; see
+        // `SessionIdentity`.
+        let identity = SessionIdentity::for_spawn(uid, gid)?;
         let mut cmd = Command::new(binary);
         configure_owned_process(&mut cmd);
         cmd.arg(&runtime.socket_path).arg("--lower-dir").arg(repo_root);
@@ -1276,6 +1279,16 @@ mod platform {
                         view.display()
                     ))
                 })?;
+                #[cfg(target_os = "linux")]
+                if let Some(identity) = &identity {
+                    give_mount_point_to(&view, identity.uid, identity.gid).map_err(|e| {
+                        InterposeError::Spawn(format!(
+                            "cannot give the branch view mount point {} to uid {}: {e}",
+                            view.display(),
+                            identity.uid
+                        ))
+                    })?;
+                }
                 cmd.arg("--backstore-mode")
                     .arg("Persistent")
                     .arg("--backstore-root")
@@ -1307,8 +1320,16 @@ mod platform {
             .arg(log_config.level());
 
         if log_config.to_file() {
-            // Pass the log directory
-            cmd.arg("--log-dir").arg(log_config.dir());
+            // A daemon started as the session user cannot write the
+            // supervisor's log directory, so its log goes to the session's
+            // runtime directory, which the user owns and where the status
+            // reports it (`InterposeRuntimePaths::log_path`).
+            let log_dir = if identity.is_some() {
+                runtime.root.as_path()
+            } else {
+                log_config.dir()
+            };
+            cmd.arg("--log-dir").arg(log_dir);
             // Pass the filename for agentharborfs-daemon
             cmd.arg("--log-file").arg("agentharborfs-daemon.log");
         }
@@ -1317,11 +1338,22 @@ mod platform {
         cmd.stdout(std::process::Stdio::inherit());
         cmd.stderr(std::process::Stdio::inherit());
 
+        if let Some(identity) = identity.clone() {
+            // SAFETY: `apply` allocates nothing and calls only
+            // async-signal-safe functions (setgroups, setgid, setuid), as a
+            // closure that runs between fork and exec must.
+            unsafe {
+                cmd.pre_exec(move || identity.apply());
+            }
+        }
+
         info!(
             repo = %repo_root.display(),
             socket = %runtime.socket_path.display(),
             backstore = %runtime.backstore_root.display(),
             binary = %binary.display(),
+            run_as_uid = identity.as_ref().map(|identity| identity.uid),
+            run_as_gid = identity.as_ref().map(|identity| identity.gid),
             "spawning agentharborfs-daemon via supervisor",
         );
 
@@ -1484,6 +1516,211 @@ mod platform {
             std::fs::set_permissions(path, perms)?;
         }
         Ok(())
+    }
+
+    /// The identity a root supervisor starts a session's
+    /// `agentharborfs-daemon` with: the session user's uid and gid and the
+    /// supplementary groups `initgroups(3)` gives that user
+    /// (`specs/Sandboxing/Privileged-Daemon.md`, `MountAgentHarborFsInterpose`:
+    /// "runs `agentharborfs-daemon` as the identity").
+    ///
+    /// The daemon opens host files for the session's interposed processes
+    /// and passes them the descriptors, so the kernel must check those opens
+    /// against the session user, not root
+    /// (`issues/2026-12-10-the-per-session-agentharborfs-daemon-runs-as-root-so-an-interposed-process-opens-host-files-with-roots-rights.org`).
+    ///
+    /// This is the fail-closed sequence of `privilege_drop::ChildIdentity`
+    /// (task `ahsec-fsdaemon-drop-supplementary-groups`, which drops the
+    /// groups of the snapshots daemon's other children): the groups are
+    /// resolved in the parent, and the child calls `setgroups`, `setgid` and
+    /// `setuid` in that order, each checked, before `exec`. Fold this into
+    /// that helper once both have landed.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SessionIdentity {
+        uid: libc::uid_t,
+        gid: libc::gid_t,
+        groups: Vec<libc::gid_t>,
+    }
+
+    impl SessionIdentity {
+        /// The identity to start the session's daemon with, or `None` when
+        /// the supervisor is not root: it cannot change identity, and the
+        /// daemon then runs as the supervisor's own user (the identity the
+        /// request names was authorized against the caller upstream).
+        fn for_spawn(uid: u32, gid: u32) -> Result<Option<Self>, InterposeError> {
+            // SAFETY: geteuid(2) has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                return Ok(None);
+            }
+            let groups = supplementary_groups(uid, gid).map_err(|error| {
+                InterposeError::Spawn(format!(
+                    "cannot resolve the supplementary groups of uid {uid}: {error}"
+                ))
+            })?;
+            Ok(Some(Self { uid, gid, groups }))
+        }
+
+        /// Takes this identity. It runs in the forked child before `exec`,
+        /// so it allocates nothing and makes only async-signal-safe calls.
+        /// Any failure fails the spawn: the daemon never runs with an
+        /// identity other than this one.
+        fn apply(&self) -> io::Result<()> {
+            // SAFETY: the pointer and length describe a live slice that the
+            // kernel only reads; setgid(2) and setuid(2) take plain ids.
+            unsafe {
+                if libc::setgroups(self.groups.len() as _, self.groups.as_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setgid(self.gid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setuid(self.uid) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // With the uid dropped, root must be out of reach.
+                if self.uid != 0 && libc::setuid(0) == 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The supplementary groups `initgroups(3)` gives `uid` with primary
+    /// group `gid`: `getgrouplist(3)` of the user's name (which lists `gid`
+    /// first), capped at the kernel's `NGROUPS_MAX` as `initgroups` caps it.
+    /// A uid that names no user gets no supplementary groups.
+    fn supplementary_groups(uid: u32, gid: u32) -> io::Result<Vec<libc::gid_t>> {
+        let Some(name) = user_name(uid)? else {
+            return Ok(Vec::new());
+        };
+        let mut groups = group_list(&name, gid)?;
+        // SAFETY: sysconf(3) has no preconditions.
+        let max = unsafe { libc::sysconf(libc::_SC_NGROUPS_MAX) };
+        if max > 0 && groups.len() > max as usize {
+            groups.truncate(max as usize);
+        }
+        Ok(groups)
+    }
+
+    /// The login name of `uid` in the user database, or `None` when no entry
+    /// names it.
+    fn user_name(uid: u32) -> io::Result<Option<CString>> {
+        let mut buf = vec![0 as libc::c_char; 1024];
+        loop {
+            // SAFETY: an all-zero passwd is a valid out-parameter.
+            let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut found: *mut libc::passwd = std::ptr::null_mut();
+            // SAFETY: every pointer refers to live storage of the size passed.
+            let rc = unsafe {
+                libc::getpwuid_r(uid, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found)
+            };
+            if rc == libc::ERANGE && buf.len() < (1 << 20) {
+                let doubled = buf.len() * 2;
+                buf.resize(doubled, 0);
+                continue;
+            }
+            // getpwuid_r(3): "not found" is 0 with no entry, and some
+            // systems report it as ENOENT or ESRCH.
+            if found.is_null() && matches!(rc, 0 | libc::ENOENT | libc::ESRCH) {
+                return Ok(None);
+            }
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            // SAFETY: on success pw_name points to a NUL-terminated string in
+            // `buf`, which is still alive here.
+            return Ok(Some(
+                unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_owned(),
+            ));
+        }
+    }
+
+    /// `getgrouplist(3)` of `name` with primary group `gid`, retried with a
+    /// larger list until every group fits.
+    fn group_list(name: &std::ffi::CStr, gid: libc::gid_t) -> io::Result<Vec<libc::gid_t>> {
+        let mut capacity: libc::c_int = 64;
+        loop {
+            let mut groups: Vec<libc::gid_t> = vec![0; capacity as usize];
+            let mut count = capacity;
+            // SAFETY: `groups` holds `count` entries and `name` is
+            // NUL-terminated.
+            let rc = unsafe { getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut count) };
+            if rc >= 0 {
+                groups.truncate(count.clamp(0, capacity) as usize);
+                return Ok(groups);
+            }
+            // glibc reports the size it needs in `count`; macOS does not, so
+            // grow geometrically there.
+            let next = if count > capacity {
+                count
+            } else {
+                capacity.saturating_mul(2)
+            };
+            if next > 65_536 {
+                return Err(io::Error::other(format!(
+                    "getgrouplist({}) wants more than 65536 groups",
+                    name.to_string_lossy()
+                )));
+            }
+            capacity = next;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn getgrouplist(
+        name: *const libc::c_char,
+        gid: libc::gid_t,
+        groups: *mut libc::gid_t,
+        count: *mut libc::c_int,
+    ) -> libc::c_int {
+        // SAFETY: forwarded from the caller.
+        unsafe { libc::getgrouplist(name, gid, groups, count) }
+    }
+
+    /// macOS declares the group arguments as `int`, the same size as `gid_t`.
+    #[cfg(target_os = "macos")]
+    unsafe fn getgrouplist(
+        name: *const libc::c_char,
+        gid: libc::gid_t,
+        groups: *mut libc::gid_t,
+        count: *mut libc::c_int,
+    ) -> libc::c_int {
+        // SAFETY: forwarded from the caller; gid_t and int have one size.
+        unsafe { libc::getgrouplist(name, gid as libc::c_int, groups.cast(), count) }
+    }
+
+    /// Gives the branch view's mount point to `uid`:`gid`, so the daemon
+    /// started as that user can mount over it (`fusermount3` wants write
+    /// access to the mount point). The directory sits in the session user's
+    /// runtime directory, so it is opened without following a symbolic link
+    /// and changed through the descriptor: a link planted in its place
+    /// cannot redirect root's change of owner.
+    #[cfg(target_os = "linux")]
+    fn give_mount_point_to(view: &Path, uid: u32, gid: u32) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let c_view = CString::new(view.as_os_str().as_bytes())?;
+        // SAFETY: c_view is NUL-terminated; the descriptor is closed below.
+        let fd = unsafe {
+            libc::open(
+                c_view.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is the open directory above.
+        let result = unsafe {
+            if libc::fchown(fd, uid, gid) != 0 || libc::fchmod(fd, 0o755) != 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        // SAFETY: fd is owned here and closed once.
+        unsafe { libc::close(fd) };
+        result
     }
 
     #[cfg(test)]
@@ -2324,6 +2561,331 @@ while true; do sleep 1; done
                 first_backstores.is_empty() && candidate_backstores.is_empty(),
                 "unmount retained an interpose backstore; {failure_context}"
             );
+        }
+
+        /// A root supervisor starts each session's `agentharborfs-daemon`
+        /// as the session user, with that user's groups, so every host open
+        /// the daemon makes for the session's processes is checked by the
+        /// kernel against the user's rights, not root's
+        /// (`specs/Sandboxing/Privileged-Daemon.md`, `MountAgentHarborFsInterpose`:
+        /// "runs `agentharborfs-daemon` as the identity";
+        /// `issues/2026-12-10-the-per-session-agentharborfs-daemon-runs-as-root-so-an-interposed-process-opens-host-files-with-roots-rights.org`).
+        ///
+        /// The stub daemon these tests start records, before it reports
+        /// ready, what it can open, and the tests read its credentials from
+        /// `/proc`. Red before the fix: it ran as root (`Uid: 0 0 0 0`) and
+        /// opened a root-only file.
+        ///
+        /// Each test needs a root supervisor (the test process): a supervisor
+        /// that is not root starts every daemon as itself and has no identity
+        /// to drop. Run as another user, each says so and checks nothing.
+        #[cfg(target_os = "linux")]
+        mod session_user_identity {
+            use super::*;
+            use ah_process_output::ReliableOutput;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            /// The identity the tests start a session for.
+            struct SessionUser {
+                uid: u32,
+                gid: u32,
+                /// The supplementary groups `initgroups(3)` gives the user,
+                /// sorted: what the daemon's `Groups:` line must list.
+                groups: Vec<u32>,
+            }
+
+            /// `nobody` when the host has it, else a uid no user database
+            /// entry names (which gets no supplementary groups). The groups
+            /// come from `id -G`, independently of the code under test.
+            fn session_user() -> SessionUser {
+                let id = |args: &[&str]| -> Option<String> {
+                    let output =
+                        std::process::Command::new("id").args(args).reliable_output().ok()?;
+                    output
+                        .status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+                };
+                let parse = |text: String| -> Option<Vec<u32>> {
+                    text.split_whitespace().map(|n| n.parse().ok()).collect()
+                };
+                if let (Some(uid), Some(gid), Some(groups)) = (
+                    id(&["-u", "nobody"]).and_then(|s| s.parse().ok()),
+                    id(&["-g", "nobody"]).and_then(|s| s.parse().ok()),
+                    id(&["-G", "nobody"]).and_then(parse),
+                ) {
+                    if uid != 0 {
+                        let mut groups: Vec<u32> = groups;
+                        groups.sort_unstable();
+                        groups.dedup();
+                        return SessionUser { uid, gid, groups };
+                    }
+                }
+                let uid = (2_718_000..2_728_000)
+                    .find(|uid| id(&["-nu", &uid.to_string()]).is_none())
+                    .expect("a uid without a user among 10000 candidates");
+                SessionUser {
+                    uid,
+                    gid: uid,
+                    groups: Vec::new(),
+                }
+            }
+
+            /// Whether the test process is root; when it is not, the test's
+            /// log says the test checked nothing.
+            fn supervisor_is_root(test: &str) -> bool {
+                // SAFETY: geteuid(2) has no preconditions and cannot fail.
+                let root = unsafe { libc::geteuid() } == 0;
+                if !root {
+                    std::fs::write(
+                        unique_test_log(test),
+                        "needs a root supervisor (the test process); not checked\n",
+                    )
+                    .expect("write the test log");
+                }
+                root
+            }
+
+            fn chmod(path: &Path, mode: u32) {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                    .unwrap_or_else(|e| panic!("chmod {:o} {}: {e}", mode, path.display()));
+            }
+
+            /// A stub `agentharborfs-daemon` that, before it reports ready,
+            /// tries to read each of `probes` and writes one line per probe
+            /// (`open <path>: ok`, or the error) to
+            /// `<backstore root>/probe-report.txt`.
+            fn make_probe_stub(dir: &Path, probes: &[PathBuf]) -> PathBuf {
+                let mut script = String::from(
+                    r#"#!/usr/bin/env bash
+set -u
+socket="$1"
+shift
+backstore_root=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --backstore-root) backstore_root="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+{
+  :
+"#,
+                );
+                for probe in probes {
+                    let path = probe.display();
+                    script.push_str(&format!(
+                        "  if err=$(cat -- '{path}' 2>&1 >/dev/null); then echo 'open {path}: ok'; \
+                         else echo \"open {path}: $err\"; fi\n"
+                    ));
+                }
+                script.push_str(
+                    r#"} > "$backstore_root/probe-report.txt"
+mkdir -p "$(dirname "$socket")"
+touch "$socket"
+trap 'rm -f "$socket"; exit 0' SIGTERM SIGINT
+while true; do sleep 1; done
+"#,
+                );
+                let stub = dir.join("agentharborfs-daemon");
+                std::fs::write(&stub, script).unwrap();
+                chmod(&stub, 0o755);
+                stub
+            }
+
+            /// The started session's status and its stub's probe report.
+            struct ProbedSession {
+                manager: AgentHarborFsInterposeManager,
+                status: AgentHarborFsInterposeStatusData,
+                report: String,
+                _dirs: Vec<tempfile::TempDir>,
+            }
+
+            /// Start a session for `user` whose daemon is the probe stub.
+            /// Every directory the stub needs is traversable by `user`.
+            async fn start_probed_session(
+                user: &SessionUser,
+                repo: tempfile::TempDir,
+                probe_dirs: Vec<tempfile::TempDir>,
+                probes: &[PathBuf],
+                log: &Path,
+            ) -> ProbedSession {
+                let stub_dir = tempdir().unwrap();
+                let runtime_dir = tempdir().unwrap();
+                for dir in [stub_dir.path(), runtime_dir.path(), repo.path()] {
+                    chmod(dir, 0o755);
+                }
+                let stub = make_probe_stub(stub_dir.path(), probes);
+                let _bin = ScopedEnv::set("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
+                let request = AgentHarborFsInterposeMountRequest {
+                    repo_root: repo.path().to_string_lossy().into_owned().into_bytes(),
+                    uid: user.uid,
+                    gid: user.gid,
+                    mount_timeout_ms: 10_000,
+                };
+                let manager = AgentHarborFsInterposeManager::new();
+                let status = manager
+                    .mount(
+                        request,
+                        Some(hints_for(runtime_dir.path())),
+                        "info",
+                        false,
+                        Path::new("/tmp"),
+                        "session-user-identity",
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("mount failed: {e}; log={}", log.display()));
+                let backstore =
+                    PathBuf::from(String::from_utf8_lossy(&status.backstore_root).into_owned());
+                let report = std::fs::read_to_string(backstore.join("probe-report.txt"))
+                    .unwrap_or_else(|e| panic!("no probe report: {e}; log={}", log.display()));
+                std::fs::write(log, format!("status={status:?}\nreport:\n{report}"))
+                    .expect("write the test log");
+                let mut dirs = vec![stub_dir, runtime_dir, repo];
+                dirs.extend(probe_dirs);
+                ProbedSession {
+                    manager,
+                    status,
+                    report,
+                    _dirs: dirs,
+                }
+            }
+
+            fn probe_line<'a>(report: &'a str, path: &Path) -> &'a str {
+                let prefix = format!("open {}: ", path.display());
+                report
+                    .lines()
+                    .find_map(|line| line.strip_prefix(prefix.as_str()))
+                    .unwrap_or_else(|| panic!("no probe of {} in:\n{report}", path.display()))
+            }
+
+            /// (a) The daemon's real, effective, saved and filesystem uid
+            /// and gid are the session user's, and its supplementary groups
+            /// are the user's, not the supervisor's.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_root_supervisor_starts_the_interpose_daemon_as_the_session_user() {
+                const TEST: &str =
+                    "a_root_supervisor_starts_the_interpose_daemon_as_the_session_user";
+                if !supervisor_is_root(TEST) {
+                    return;
+                }
+                let _lock = GUARD.lock().await;
+                let log = unique_test_log(TEST);
+                let user = session_user();
+                let session =
+                    start_probed_session(&user, tempdir().unwrap(), Vec::new(), &[], &log).await;
+
+                let proc_status =
+                    std::fs::read_to_string(format!("/proc/{}/status", session.status.pid))
+                        .unwrap_or_else(|e| {
+                            panic!("read /proc/{}/status: {e}", session.status.pid)
+                        });
+                let field = |name: &str| -> Vec<u32> {
+                    proc_status
+                        .lines()
+                        .find_map(|line| line.strip_prefix(name))
+                        .unwrap_or_else(|| panic!("no {name} in /proc status"))
+                        .split_whitespace()
+                        .map(|n| n.parse().expect("numeric id"))
+                        .collect()
+                };
+                let (uids, gids) = (field("Uid:"), field("Gid:"));
+                let mut groups = field("Groups:");
+                groups.sort_unstable();
+                session.manager.unmount().await.expect("unmounted");
+
+                let detail = format!(
+                    "uid={} gid={} groups={:?}; daemon Uid:{uids:?} Gid:{gids:?} Groups:{groups:?}; log={}",
+                    user.uid,
+                    user.gid,
+                    user.groups,
+                    log.display()
+                );
+                assert_eq!(uids, vec![user.uid; 4], "daemon uids: {detail}");
+                assert_eq!(gids, vec![user.gid; 4], "daemon gids: {detail}");
+                assert_eq!(groups, user.groups, "daemon supplementary groups: {detail}");
+            }
+
+            /// (b) A host file only root may read, and `/etc/shadow`, cannot
+            /// be opened by the session's daemon: the open fails with
+            /// `EACCES` ("Permission denied"), which is what `fd_open` then
+            /// returns to the interposed process.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn the_interpose_daemon_cannot_open_a_host_file_the_session_user_cannot() {
+                const TEST: &str =
+                    "the_interpose_daemon_cannot_open_a_host_file_the_session_user_cannot";
+                if !supervisor_is_root(TEST) {
+                    return;
+                }
+                let _lock = GUARD.lock().await;
+                let log = unique_test_log(TEST);
+                let user = session_user();
+                let host = tempdir().unwrap();
+                chmod(host.path(), 0o755);
+                let root_only = host.path().join("root-only.txt");
+                std::fs::write(&root_only, b"root only\n").unwrap();
+                chmod(&root_only, 0o600);
+                let mut probes = vec![root_only.clone()];
+                let shadow = PathBuf::from("/etc/shadow");
+                let shadow_is_private = std::fs::metadata(&shadow)
+                    .is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o004 == 0);
+                if shadow_is_private {
+                    probes.push(shadow.clone());
+                }
+                let session =
+                    start_probed_session(&user, tempdir().unwrap(), vec![host], &probes, &log)
+                        .await;
+                session.manager.unmount().await.expect("unmounted");
+
+                for probe in &probes {
+                    let outcome = probe_line(&session.report, probe);
+                    assert!(
+                        outcome.contains("Permission denied"),
+                        "the daemon for uid {} opened {}: {outcome:?}; log={}",
+                        user.uid,
+                        probe.display(),
+                        log.display()
+                    );
+                }
+            }
+
+            /// (c) Control: the daemon still opens what the session user may:
+            /// the user's own private file in the workspace and a
+            /// world-readable host file outside it.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn the_interpose_daemon_still_opens_what_the_session_user_may() {
+                const TEST: &str = "the_interpose_daemon_still_opens_what_the_session_user_may";
+                if !supervisor_is_root(TEST) {
+                    return;
+                }
+                let _lock = GUARD.lock().await;
+                let log = unique_test_log(TEST);
+                let user = session_user();
+                let repo = tempdir().unwrap();
+                let own = repo.path().join("own.txt");
+                std::fs::write(&own, b"the user's own file\n").unwrap();
+                chmod(&own, 0o600);
+                std::os::unix::fs::chown(&own, Some(user.uid), Some(user.gid)).unwrap();
+                let host = tempdir().unwrap();
+                chmod(host.path(), 0o755);
+                let world_readable = host.path().join("world-readable.txt");
+                std::fs::write(&world_readable, b"anyone may read this\n").unwrap();
+                chmod(&world_readable, 0o644);
+                let probes = vec![own.clone(), world_readable.clone()];
+                let session = start_probed_session(&user, repo, vec![host], &probes, &log).await;
+                session.manager.unmount().await.expect("unmounted");
+
+                for probe in &probes {
+                    assert_eq!(
+                        probe_line(&session.report, probe),
+                        "ok",
+                        "the daemon for uid {} could not open {}; log={}",
+                        user.uid,
+                        probe.display(),
+                        log.display()
+                    );
+                }
+            }
         }
     }
 }

@@ -1,0 +1,113 @@
+#+TITLE: The per-session agentharborfs-daemon runs as root, so an interposed process opens host files with root's rights
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-10
+  :resolved: 2026-12-10
+  :observed_in: agent-harbor agents b52caa772 (reproduced as root in a Linux container with an unprivileged user, through the snapshots daemon's interpose mount)
+  :area: crates/ah-fs-snapshots-daemon/src/interpose_manager.rs (spawn_agentharborfs_daemon), crates/agentharborfs-core/src/vfs.rs (FsCore::fd_open, outside-workspace arm)
+  :severity: high (any session user reads root-only host files and writes into root-owned carve-outs on a host running the privileged daemon)
+  :END:
+
+* Observed
+
+  ~spawn_agentharborfs_daemon~ started each session's ~agentharborfs-daemon~
+  with the snapshots daemon's own identity. Under the privileged (root)
+  daemon it ran as root; the session's uid and gid reached it only as
+  ~--owner-uid~ / ~--owner-gid~ arguments.
+
+  The daemon opens host paths outside the workspace for the interposed
+  process and passes it the descriptor over ~SCM_RIGHTS~: ~FsCore::fd_open~
+  opened ~ReadOnlyPassthrough~ paths with ~File::open~ and
+  ~WritableCarveout~ paths with ~OpenOptions~, with no check of the caller's
+  rights. The shim forwards every such open except the ones it fast-paths
+  (~/nix/store~, ~/proc~, ~/sys~, ~/etc/static~, ~/etc/resolv.conf~, a few
+  ~/dev~ nodes, and ~/tmp~, ~/var/tmp~, ~/dev/shm~), so the kernel checked
+  root's rights for every other host open of every session.
+
+  Reproduced at b52caa772 (2026-12-10T19:07Z), as root, with a user
+  ~ahfs-test~ (uid and gid 30033): the root ~ah-fs-snapshots-daemon~ took
+  ~daemonctl interpose mount~ from ~ahfs-test~ and started the session
+  daemon with ~Uid: 0 0 0 0~, ~Gid: 0 0 0 0~ and no groups. Through the
+  shim, as ~ahfs-test~:
+  - ~cat /etc/shadow~ exited 0 and printed the file (1396 bytes);
+  - ~sh -c 'echo pwned > /dev/ahfs-repro-created'~ exited 0 and created the
+    file in the root-owned ~/dev~ (a default Linux writable carve-out),
+    owned by ~ahfs-test~.
+  Without the shim both failed with "Permission denied". Through the shim
+  the user's own workspace file and ~/etc/passwd~ read as expected.
+
+* Expected
+
+  ~specs/Sandboxing/Privileged-Daemon.md~, ~MountAgentHarborFsInterpose~:
+  the daemon "chowns the runtime directory and runs ~agentharborfs-daemon~
+  as the identity". A session's processes reach the host with their own
+  rights, never with the daemon's.
+
+* Fix and test
+
+  - ~interpose_manager.rs~: a root supervisor starts the session daemon as
+    the session user (~SessionIdentity~). The supplementary groups
+    (~getgrouplist~ of the user, none for a uid with no user entry) are
+    resolved in the parent; a ~pre_exec~ closure calls ~setgroups~,
+    ~setgid~, ~setuid~, each checked, and checks that ~setuid(0)~ then
+    fails. Any failure fails the spawn. The branch view mount point is
+    given to the user through an ~O_NOFOLLOW~ descriptor (~fusermount3~
+    needs write access to it), and a file log goes to the session's runtime
+    directory, which the user owns and where the status reports it. A
+    supervisor that is not root starts the daemon as itself, as before.
+    The sequence is the one task ~ahsec-fsdaemon-drop-supplementary-groups~
+    adds as ~privilege_drop::ChildIdentity~ (not on ~agents~ yet); fold one
+    into the other when both have landed.
+  - ~agentharborfs-core~ (defence in depth): ~fd_open~ makes its host opens
+    outside the workspace (passthrough, carve-out exists-check and open,
+    overlay-backed cache host reads) with the caller's identity
+    (~caller_credentials::open_as_caller~). On Linux, when the daemon has
+    root's rights and the caller is not root, the calling thread's
+    filesystem uid and gid and its groups (raw ~setgroups~, which is
+    per-thread) switch to the caller's around the open and back after it;
+    a switch that cannot be made refuses the open with ~EACCES~, and a
+    restore that fails aborts the process. macOS keeps no per-thread
+    filesystem identity; there the daemon's own identity is the control.
+  - Tests, red at b52caa772 and green with the fix:
+    - ~interpose_manager::platform::tests::session_user_identity~ (Linux,
+      root): the daemon runs with the session user's uid, gid and groups
+      (~/proc/<pid>/status~); it cannot open a root-only file or
+      ~/etc/shadow~ ("Permission denied"); it still opens the user's own
+      workspace file and a world-readable host file.
+    - ~agentharborfs-core~ ~tests::host_open_credentials~ (Linux): ~fd_open~
+      for uid 65534 fails with ~EACCES~ on a root-only file and
+      ~/etc/shadow~ and on a create in a root-owned carve-out (no file
+      left); still opens a world-readable file, the caller's workspace
+      file, and creates in the caller's own carve-out; the thread's
+      identity is restored.
+
+* Related
+
+  - ~issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org~
+    (resolved): which identity a request may name. This record is about
+    the daemon not taking that identity.
+  - ~issues/2026-12-10-the-root-snapshot-daemon-drops-uid-and-gid-but-not-supplementary-groups-so-its-children-keep-the-daemons-groups.org~
+    (branch ~audit/collect-1210-3~): the FUSE host's groups.
+
+* Open questions
+
+  - Without ~allow_other~ (added only for a root mounter), the dropped
+    daemon's branch view is reachable only by processes whose uid and gid
+    match the session's: an agent run with the workspace's group as its
+    primary group, or a root launcher, cannot traverse it.
+  - The spec takes a principal's groups from ~SO_PEERGROUPS~ (Privileged
+    Daemon § per-principal datasets); this uses ~getgrouplist~ of the
+    requested uid, as the FUSE host and the groups task do.
+  - Pre-existing, not fixed here: the root supervisor chowns a
+    caller-supplied ~runtime_dir~ hint to the caller and then writes and
+    chowns files inside it by path, following symbolic links
+    (~persist_status~, ~set_owner_mode~ on the socket). That looks like a
+    root escalation of its own and needs a record.
+  - ~fd_open~'s registered caller groups are ~[gid]~ from ~SO_PEERCRED~;
+    a root daemon's per-thread switch therefore drops the caller's other
+    supplementary groups (stricter, not looser). Other host-path
+    operations (stat, readdir, readlink outside the workspace) still run
+    with the daemon's identity; with the daemon started as the session
+    user that identity is the user's.

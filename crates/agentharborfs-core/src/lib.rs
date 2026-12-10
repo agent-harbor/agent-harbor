@@ -22,6 +22,8 @@ pub use types::*;
 // Core implementation modules
 pub mod archive;
 pub mod bump_allocator;
+#[cfg(unix)]
+pub(crate) mod caller_credentials;
 pub(crate) mod casefold;
 pub mod copy_up_stats;
 pub mod device_allocator;
