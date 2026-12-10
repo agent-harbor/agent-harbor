@@ -1,0 +1,54 @@
+#+TITLE: Delegated-agent =audit_log_level= is never applied when writing, and past retention =Summary= rows are rewritten in place instead of reaped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-local-db/src/delegated_agents.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =prune_audit_log_for_retention= (=delegated_agents.rs:1972@3f2dea326c=)
+  deletes expired =FullTrace=/=Detailed= rows but UPDATEs =Summary= rows'
+  payload to ={"redacted":true}= and keeps them forever. No write path
+  consults =audit_log_level=, so within retention =Summary= keeps full
+  content.
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= point 42 (:1538-1540@3f2dea326c):
+  "Audit-log entries past =audit_retention_days= are reaped daily;
+  =FullTrace= retains full content, =Summary= redacts to event metadata
+  only"; and :751-752 "append-only; neither the agent nor the operator can
+  rewrite past entries". Milestone F.13 describes the code's behaviour as
+  intended, so spec and milestone disagree; the spec should decide.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DAL-5 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Two tests in =crates/ah-delegated-agent-session/tests/quota_gate_integration.rs=
+  (where the F.13 retention tests live). First: a =Summary= agent with
+  retention 1 day and a 10-day-old audit row; after
+  =prune_audit_log_for_retention= assert that the row no longer exists. It
+  fails today: the row is kept with its payload rewritten. Second: append
+  an outbound event with body text to a =Summary= agent and assert that
+  the stored payload holds event metadata only. It fails today: the full
+  payload is stored. Control: a =FullTrace= agent keeps the full payload
+  within retention and loses the row past it.

@@ -1,0 +1,58 @@
+#+TITLE: Email-Login-Link-Forwarding's Playbook CLI section still calls =--mode agent-interactive= planned, though it is implemented
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Email-Login-Link-Forwarding.md, crates/ah-cli/src/credentials/email_forwarding.rs
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Email-Login-Link-Forwarding.md:332-333@3f2dea326c= (§ 4): "=--mode auto=
+  ... and =--mode agent-interactive= stay planned."
+  =EmailForwardingCommands::Setup= (=email_forwarding.rs:1255=) dispatches
+  =AgentInteractive= to =run_agent_interactive_command=; only =auto= is
+  refused ("not implemented yet (CM5)"). The same spec says it is
+  implemented in the status table (Tier 2 ◐, T2A/T2B), § 5 and § CLI
+  (:2724). Also stale: the =--mode= clap doc (=email_forwarding.rs:730=)
+  says "=manual= or =playbook=", and the overview (:132) omits the
+  implemented =imap-read=.
+
+  Severity: low. The audit's verdict: contradicts.
+
+* Expected
+
+  § 4 says only =auto= is planned; the clap doc lists the modes that
+  exist.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item ELF-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate the spec half: it is two passages of the
+  same document that disagree (§ 4 against the status table, § 5 and
+  § CLI). It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited text and code at the current tip, and
+  closed by the edit to the document.
+
+  The clap half has a test: =ah credentials email-forwarding setup --help=
+  describes =--mode= with every mode the value enum accepts, including
+  =agent-interactive=. It fails today ("=manual= or =playbook=") and
+  passes when the doc comment is corrected. Control:
+  =--mode agent-interactive= is accepted by the parser today.
