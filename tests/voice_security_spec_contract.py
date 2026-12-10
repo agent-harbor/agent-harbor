@@ -830,9 +830,16 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "P2.notification-permission",
         PHONE,
-        "**The notification is visible.** The Device Owner grants the app `POST_NOTIFICATIONS` "
-        "(`setPermissionGrantState`)",
-        "the app holds POST_NOTIFICATIONS, so its notification is not hidden",
+        "**The notification is visible.** The app's manifest declares `POST_NOTIFICATIONS` "
+        '(`<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>`), and the '
+        "Device Owner grants it (`setPermissionGrantState`)",
+        "the app declares and holds POST_NOTIFICATIONS, so its notification is not hidden",
+    ),
+    Rule(
+        "P2.grant-needs-declaration",
+        PHONE,
+        "which it can do only for a permission the manifest declares.",
+        "the spec says why the manifest must declare the permission",
     ),
     Rule(
         "P2.lock-task-features",
@@ -874,8 +881,22 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "P2.criterion-policy",
         PHONE,
-        'The mutation that restores "start the service, then turn the screen off" fails it.',
-        "the JVM policy test is proven by the mutation that restores screen-off listening",
+        'The mutation that restores "start the service, then turn the screen off" fails it, and so '
+        "does removing the declaration.",
+        "the JVM policy test is proven by the mutations that restore screen-off listening and drop "
+        "the declaration",
+    ),
+    Rule(
+        "P2.criterion-manifest",
+        PHONE,
+        "provisioning: the app's manifest declares `POST_NOTIFICATIONS` and it is granted;",
+        "P2c checks the manifest's declaration and the grant on each phone model",
+    ),
+    Rule(
+        "P2.criterion-policy-manifest",
+        PHONE,
+        "grant, and the app's merged manifest declares `POST_NOTIFICATIONS`.",
+        "P2d checks the merged manifest's declaration on the JVM",
     ),
     Rule(
         "P2.apps-indicator-whenever-capturing",
@@ -1326,10 +1347,28 @@ MUTATIONS: tuple[Mutation, ...] = (
         'adds to "The screen is off unless needed"',
     ),
     Mutation(
+        "p2-manifest-undeclared",
+        PHONE,
+        "The app's manifest declares `POST_NOTIFICATIONS`",
+        "The app requests `POST_NOTIFICATIONS` at run time",
+    ),
+    Mutation(
+        "p2c-manifest-unchecked",
+        PHONE,
+        "provisioning: the app's manifest declares `POST_NOTIFICATIONS` and it is granted;",
+        "provisioning: `POST_NOTIFICATIONS` is granted;",
+    ),
+    Mutation(
+        "p2d-manifest-unchecked",
+        PHONE,
+        "grant, and the app's merged manifest declares `POST_NOTIFICATIONS`.",
+        "grant.",
+    ),
+    Mutation(
         "p2-notification-permission-dropped",
         PHONE,
-        "The Device Owner grants the app `POST_NOTIFICATIONS`",
-        "The app does without `POST_NOTIFICATIONS`",
+        "and the Device Owner grants it (`setPermissionGrantState`)",
+        "and the app does without it",
     ),
     Mutation(
         "p2-power-menu-only",
@@ -1347,7 +1386,8 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         "p2-policy-mutation-dropped",
         PHONE,
-        'The mutation that restores "start the service, then turn the screen off" fails it.',
+        'The mutation that restores "start the service, then turn the screen off" fails it, and so '
+        "does removing the declaration.",
         "",
     ),
     Mutation(

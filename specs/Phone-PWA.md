@@ -305,12 +305,12 @@ privacy finding #139b
 ([record](../issues/2026-12-10-the-android-terminal-listens-with-its-screen-off-and-no-listening-indicator-which-voice-apps-forbids.org)).
 The terminal listens with its screen off and shows no indicator. Home
 turns the screen off seconds after it starts the microphone service, and Lock Task keeps only the
-power menu, which hides the status bar's notification icons. The app also does not hold
-`POST_NOTIFICATIONS`, and without it Android 13 and later list a foreground service's notification
-in the Task Manager only, not in the notification drawer. Nobody in the room can tell that the
-phone listens. [Voice Apps → Voice Endpoints](Voice-Apps.md#voice-endpoints) forbids that: a
-device with a screen shows a persistent listening mark, and no audio is captured without a visible
-indicator. So the terminal never listens without one:
+power menu, which hides the status bar's notification icons. The app also neither declares nor
+holds `POST_NOTIFICATIONS`, and without it Android 13 and later list a foreground service's
+notification in the Task Manager only, not in the notification drawer. Nobody in the room can tell
+that the phone listens. [Voice Apps → Voice Endpoints](Voice-Apps.md#voice-endpoints) forbids
+that: a device with a screen shows a persistent listening mark, and no audio is captured without a
+visible indicator. So the terminal never listens without one:
 
 - **No screen-off listening.** The service captures only while the display is on and Home shows
   its listening mark. When the display goes off anyway (the power button, a system timeout, Home
@@ -328,9 +328,11 @@ indicator. So the terminal never listens without one:
   OLED panel does not burn in. It is the nearest thing to a dark screen that still shows the mark.
   `[voice.terminals] screen_off_secs` no longer applies while it listens. The phone stays on its
   charger, as before.
-- **The notification is visible.** The Device Owner grants the app `POST_NOTIFICATIONS`
-  (`setPermissionGrantState`), and Lock Task keeps the status bar's system icons and notification
-  icons (`LOCK_TASK_FEATURE_SYSTEM_INFO`, and `LOCK_TASK_FEATURE_NOTIFICATIONS`, which needs
+- **The notification is visible.** The app's manifest declares `POST_NOTIFICATIONS`
+  (`<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>`), and the Device Owner
+  grants it (`setPermissionGrantState`), which it can do only for a permission the manifest
+  declares. Lock Task keeps the status bar's system icons and notification icons
+  (`LOCK_TASK_FEATURE_SYSTEM_INFO`, and `LOCK_TASK_FEATURE_NOTIFICATIONS`, which needs
   `LOCK_TASK_FEATURE_HOME`; Home is the app itself, so the Home button stays in it). Android's own
   microphone indicator and the service's ongoing "Listening" notification then show above Home.
   Posted by a device policy controller, the notification stays non-dismissable on Android 14.
@@ -360,13 +362,14 @@ them; P2c checks both on each phone model.
   the service, every sample in which the service captures has the display on and Home in front
   with its listening mark.
 - **P2c, the notification is visible.** On each phone model used as a terminal, after
-  provisioning: `POST_NOTIFICATIONS` is granted; the Lock Task features include system info,
-  notifications and Home; and while the service captures, its notification is among the active
-  notifications and both it and Android's microphone indicator show in the status bar (a UI
-  Automator check of the screen).
+  provisioning: the app's manifest declares `POST_NOTIFICATIONS` and it is granted; the Lock Task
+  features include system info, notifications and Home; and while the service captures, its
+  notification is among the active notifications and both it and Android's microphone indicator
+  show in the status bar (a UI Automator check of the screen).
 - **P2d, the policy without a phone.** The terminal's policy, tested on the JVM, never turns the
   screen off while capture is enabled and holds the three Lock Task features and the permission
-  grant. The mutation that restores "start the service, then turn the screen off" fails it.
+  grant, and the app's merged manifest declares `POST_NOTIFICATIONS`. The mutation that restores
+  "start the service, then turn the screen off" fails it, and so does removing the declaration.
 
 The questions left to the owner (the screen, which reverses the operator's approved request, and
 the two inferred Android points) are listed in
