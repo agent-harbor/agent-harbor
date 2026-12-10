@@ -11,7 +11,7 @@
  * renders this same View (ARENA §8: no story-only copy).
  */
 
-import { For, Match, Show, Switch, type JSX } from 'solid-js';
+import { For, Match, Show, Switch, onCleanup, type JSX } from 'solid-js';
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
 import { SignInMessage } from '@agent-harbor/webui-shared/components/sign-in/SignInParts';
 import { getCategoryLabel } from '@agent-harbor/webui-shared/viewmodel/arena-vm';
@@ -205,11 +205,18 @@ function SkeletonRows(): JSX.Element {
 }
 
 export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Element {
+  // The page heading takes the focus when the error banner leaves while its
+  // Retry button holds it, so a keyboard operator is not dropped to <body>.
+  let heading: HTMLHeadingElement | undefined;
   return (
     <div class="flex h-full min-h-0 flex-col bg-surface-page">
       {/* Header with category tabs */}
       <div class="border-b border-bdr px-gutter-page">
-        <h2 class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary">
+        <h2
+          ref={heading}
+          tabIndex={-1}
+          class="pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-secondary"
+        >
           Leaderboard
         </h2>
         <nav class="flex gap-1" aria-label="Leaderboard category tabs" role="tablist">
@@ -271,31 +278,44 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
       {/* The table scrolls inside the page; the footer stays below it. */}
       <div class="min-h-0 flex-1 overflow-auto px-gutter-page py-4">
         <Show when={props.status === 'error'}>
-          <div class="mb-3 max-w-[1200px]">
-            <SignInMessage
-              tone="error"
-              testId="leaderboard-error"
-              title="The leaderboard could not be loaded"
-            >
-              <p>
-                {props.stale
-                  ? `The rows below are from the last read (${props.lastUpdated || 'time unknown'}). `
-                  : ''}
-                The request failed: {props.error}
-              </p>
-              {/* Busy, not disabled, while the retry runs: it keeps the focus. */}
-              <button
-                type="button"
-                class="btn btn-secondary mt-2"
-                aria-disabled={props.retrying ? 'true' : undefined}
-                aria-busy={props.retrying ? 'true' : undefined}
-                onClick={() => props.onRetry()}
-                data-testid="leaderboard-retry"
-              >
-                {props.retrying ? 'Retrying…' : 'Retry'}
-              </button>
-            </SignInMessage>
-          </div>
+          {(() => {
+            let retry: HTMLButtonElement | undefined;
+            onCleanup(() => {
+              if (!retry?.contains(document.activeElement)) return;
+              // After the banner's removal; skipped when the whole page left.
+              queueMicrotask(() => {
+                if (heading?.isConnected) heading.focus();
+              });
+            });
+            return (
+              <div class="mb-3 max-w-[1200px]">
+                <SignInMessage
+                  tone="error"
+                  testId="leaderboard-error"
+                  title="The leaderboard could not be loaded"
+                >
+                  <p>
+                    {props.stale
+                      ? `The rows below are from the last read (${props.lastUpdated || 'time unknown'}). `
+                      : ''}
+                    The request failed: {props.error}
+                  </p>
+                  {/* Busy, not disabled, while the retry runs: it keeps the focus. */}
+                  <button
+                    ref={retry}
+                    type="button"
+                    class="btn btn-secondary mt-2"
+                    aria-disabled={props.retrying ? 'true' : undefined}
+                    aria-busy={props.retrying ? 'true' : undefined}
+                    onClick={() => props.onRetry()}
+                    data-testid="leaderboard-retry"
+                  >
+                    {props.retrying ? 'Retrying…' : 'Retry'}
+                  </button>
+                </SignInMessage>
+              </div>
+            );
+          })()}
         </Show>
         <Switch>
           <Match when={props.status === 'empty'}>

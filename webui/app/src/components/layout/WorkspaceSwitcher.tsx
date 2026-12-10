@@ -279,7 +279,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         </span>
       </button>
 
-      {/* The current workspace's counters in the crumb (TOP-60), after the
+      {/* The shown workspace's counters in the crumb (TOP-60), after the
           name. Hidden on a phone with the name. */}
       <Show when={countsShown()}>
         <span

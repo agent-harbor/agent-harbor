@@ -88,6 +88,8 @@ describe('LeaderboardPageView', () => {
     await screen.findByText(CODING_RATINGS[0]!.modelName);
     expect(screen.queryByTestId('leaderboard-error'), log).toBeNull();
     expect(screen.getAllByRole('row'), log).toHaveLength(CODING_RATINGS.length + 1);
+    // The focused Retry left with the banner: the focus moves to the page heading.
+    expect(document.activeElement, log).toBe(screen.getByRole('heading', { name: 'Leaderboard' }));
 
     // A failed later read keeps the rows under the banner, marked stale with their time.
     fail = true;

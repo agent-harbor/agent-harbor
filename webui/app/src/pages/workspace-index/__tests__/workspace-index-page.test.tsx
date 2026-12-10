@@ -446,11 +446,15 @@ describe('the crumb of a workspace index page (WSIX-AREQ8, WSI-47)', () => {
   });
 
   it("the selected workspace's page names it (control)", async () => {
+    const log = `log: ${writeTestLog(
+      'workspace-index-crumb-control',
+      [`selected=${A.id}; page=${A.id}`, 'expected=the crumb and the popup name A'].join('\n'),
+    )}`;
     renderCrumbPage(A.id);
-    expect(crumbName()).toBe(A.name);
+    expect(crumbName(), log).toBe(A.name);
     await waitFor(() =>
-      expect(crumbIssues().getAttribute('href')).toBe(`/workspaces/${A.id}/issues`),
+      expect(crumbIssues().getAttribute('href'), log).toBe(`/workspaces/${A.id}/issues`),
     );
-    expect(popupCurrent()).toContain(A.name);
+    expect(popupCurrent(), log).toContain(A.name);
   });
 });
