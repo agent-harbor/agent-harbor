@@ -176,6 +176,7 @@ pub mod notification_capability;
 pub mod oauth_key_exchange;
 pub mod one_shot;
 pub mod os_keyring;
+pub mod overload_timing;
 pub mod passthrough_args;
 pub(crate) mod paths;
 pub mod pending_request;
