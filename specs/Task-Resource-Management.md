@@ -752,8 +752,8 @@ snapshot.
   terminated → launch replacement.
 
   **Which instance is the stale one (substrate birth identity).** _Operator
-  decision 2026-12-09; this text is pending the operator's review of this
-  edit._ This is an authoritative requirement for every substrate STONITH:
+  decision 2026-12-09; this text approved by the operator on 2026-12-09._
+  This is an authoritative requirement for every substrate STONITH:
   - **Outcome.** The stale instance is the one under the lease's recorded id
     that carries the stale lease's own R3 owning-lease tag (`ah-lease-id`).
     The terminate acts only on that instance, and the confirmation that the
@@ -767,7 +767,7 @@ snapshot.
     re-reads the instance's tag immediately before the delete and again after
     it, and records both readings with the outcome; the window that remains is
     accepted by the operator's decision of 2026-12-09.
-  - **Untagged instance.** _Proposal, pending the operator's decision:_ an
+  - **Untagged instance.** _Approved by the operator on 2026-12-09:_ an
     instance created before R3 tagging carries no owning-lease tag, so it can
     be neither confirmed as the stale one nor told apart from a newcomer. The
     fence does not terminate it and does not count the stale instance absent

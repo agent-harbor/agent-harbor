@@ -807,8 +807,8 @@ The details below were settled in implementing these requirements (M4 P3,
   the runner exits; one whose last report never reached a daemon stays, as
   evidence only (next paragraph). _Amendments (M4 P3 review, 2026-11-25): the
   encoded name, the single-report case and the undelivered spool._
-  **What the spool is for.** _Operator decision 2026-12-09; this text is
-  pending the operator's review of this edit._ The spool covers only the
+  **What the spool is for.** _Operator decision 2026-12-09; this text
+  approved by the operator on 2026-12-09._ The spool covers only the
   daemon's absences while the runner is alive: a runner that is still running
   when a daemon comes back delivers its kept report through Replay. It is not
   the path by which the end record of a runner that has exited reaches the
