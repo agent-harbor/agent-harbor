@@ -136,7 +136,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 34] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -178,6 +178,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 33] = [
     ("person_passkeys", "INSERT,SELECT,UPDATE", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
+    ("voice_call_records", "INSERT,SELECT,UPDATE", ""),
 ];
 
 /// Connections of the real-hosted badge service pool

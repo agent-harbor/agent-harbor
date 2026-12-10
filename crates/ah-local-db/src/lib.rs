@@ -123,6 +123,7 @@ mod test_log;
 pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
+pub mod voice_call_records;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -439,6 +440,7 @@ pub use approval_front_ends::{
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
+pub use voice_call_records::{CallRecordStore, MAX_CALL_RECORDS_PER_READ, StoredCallRecord};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{

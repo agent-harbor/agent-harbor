@@ -412,6 +412,14 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 ///   on the request login like the operation progress driver's writes. A
 ///   snapshot is never rewritten and goes only with its organization, so the
 ///   request role gets SELECT and INSERT only. Its text key has no sequence.
+/// * `voice_call_records`: the hub's call records (Voice-Channel.md
+///   "Records"; migration `20261209180000_voice_call_records`). `CallRecordStore`
+///   writes a call request's or urgent call's record whole on each change
+///   (`INSERT … ON CONFLICT DO UPDATE`, keeping the newer write) and the call
+///   history reads it, each in the owning org's signed tenant transaction.
+///   Only request traffic records or reads a call, and a record goes only
+///   with its organization, so the request role gets SELECT, INSERT and
+///   UPDATE and no worker holds any authority. Its text key has no sequence.
 /// * `manager_session_installers`: the installer of each Manager session
 ///   (Manager-Agent.md FM-AREQ52, FM23 step 5; migration
 ///   `20261206001000_manager_session_installers`).
@@ -522,7 +530,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 34] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 35] = [
     ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -563,6 +571,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 34] = [
     ("person_passkeys", "SELECT, INSERT, UPDATE"),
     ("policy_decision_log", "SELECT, INSERT"),
     ("session_prompt_snapshots", "SELECT, INSERT"),
+    ("voice_call_records", "SELECT, INSERT, UPDATE"),
 ];
 
 /// `task_operations`: the durable operations of a task (Graph-Workflows.md,
