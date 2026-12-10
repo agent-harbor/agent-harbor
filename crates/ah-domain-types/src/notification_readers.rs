@@ -39,6 +39,12 @@ pub const MONITOR_DELIVERED_READER: &str = "monitor-delivered";
 pub const TUI_INJECT_FLOORS: [&str; 3] =
     [MONITOR_DELIVERED_READER, PROXY_INJECT_READER, HOOK_READER];
 
+/// What the idle backstop's batch skips (ANC-AREQ7, "Every channel has an
+/// idle backstop"): what the Active Proxy note or the hook delivered, which
+/// reached the agent. Not the monitor's deliveries: a monitor whose harness
+/// cannot wake the agent writes them where an idle agent does not read.
+pub const TUI_BACKSTOP_FLOORS: [&str; 2] = [PROXY_INJECT_READER, HOOK_READER];
+
 /// What the Active Proxy note's batch skips: the session's own monitor's
 /// deliveries and TUI injection's, for the same reason.
 pub const PROXY_INJECT_FLOORS: [&str; 2] = [MONITOR_DELIVERED_READER, TUI_INJECT_READER];
