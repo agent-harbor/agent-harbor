@@ -247,6 +247,36 @@ describe('workspace index page', () => {
     expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
   });
 
+  it.fails('a_truncated_issue_list_shows_the_index_limit', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listIssues: async id => ({ ...(await api.listIssues(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    // WSI-13: the count says the list is the index's first 5,000 files.
+    expect(screen.getByTestId('workspace-index-count').textContent).toBe(
+      `${rows().length} of the first 5,000 indexed`,
+    );
+    const notice = screen.getByTestId('workspace-index-truncated');
+    expect(notice.textContent).toMatch(/other files are not indexed/);
+    expect(notice.textContent).toMatch(/no filter can find them/);
+    // Under the toolbar, above the cards.
+    const toolbar = screen.getByTestId('workspace-index-filter-input').closest('fieldset')!;
+    expect(toolbar.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(
+      notice.compareDocumentPosition(screen.getByTestId('workspace-index-list')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('an untruncated list shows N of M and no index-limit notice', async () => {
+    renderPage('issues');
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ issues$/);
+    expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
+  });
+
   it('wsi_42_shows_card_skeletons_and_no_count_while_loading', async () => {
     renderPageWith({
       ...standInWorkspaceIndexApi(),
