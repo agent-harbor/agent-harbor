@@ -166,8 +166,9 @@ pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LIVE_SCROLLBACK_LINES, LineIndex, ProgramCursor,
-    REPLAY_SCROLLBACK_LINES, SavedMainScreen, ScreenLineIndex, TermFeatures, TerminalState,
+    ColumnIndex, InMemoryLineIndex, LIVE_SCROLLBACK_LINES, LineIndex, MAX_SCROLLBACK_CELLS,
+    ProgramCursor, REPLAY_SCROLLBACK_LINES, SCROLLBACK_CELLS_ENV, SavedMainScreen, ScreenLineIndex,
+    TermFeatures, TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 

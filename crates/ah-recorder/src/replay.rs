@@ -275,6 +275,21 @@ pub fn create_branch_points<P: AsRef<Path>>(
     ))
 }
 
+/// The widest the terminal of `replay` gets: its first width or any width a
+/// resize gives it. A replay sizes its scrollback for it, since vt100 keeps
+/// each scrollback line at the width it had and cannot shorten its scrollback
+/// later (`TerminalState::new_with_scrollback`).
+fn widest_cols(replay: &ReplayResult) -> u16 {
+    replay
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            crate::AhrEvent::Resize { cols, .. } => Some(*cols),
+            _ => None,
+        })
+        .fold(replay.initial_cols, u16::max)
+}
+
 /// Scrollback held while replaying a recording for branch points: the replay
 /// cap, so every moment of a long session is printed next to its own line
 /// (specs/ah-agent-record.md section 7.7).
@@ -297,7 +312,10 @@ fn branch_points_from_replay(
     let mut terminal_state = crate::TerminalState::new_with_scrollback(
         recording_terminal_rows,
         recording_terminal_cols, // Use the same height as recording to get identical scrolling
-        scrollback,
+        crate::terminal_state::scrollback_lines_within_cells(
+            scrollback,
+            widest_cols(replay_result),
+        ),
     );
 
     for event in &replay_result.events {
@@ -381,8 +399,14 @@ pub struct TerminalMoment {
 /// exchange").
 pub fn terminal_state_at(replay: &ReplayResult, until_ts_ns: Option<u64>) -> TerminalMoment {
     let (mut cols, mut rows) = (replay.initial_cols, replay.initial_rows);
-    let mut state =
-        crate::TerminalState::new_with_scrollback(rows, cols, crate::REPLAY_SCROLLBACK_LINES);
+    let mut state = crate::TerminalState::new_with_scrollback(
+        rows,
+        cols,
+        crate::terminal_state::scrollback_lines_within_cells(
+            crate::REPLAY_SCROLLBACK_LINES,
+            widest_cols(replay),
+        ),
+    );
     let past = |ts_ns: u64| until_ts_ns.is_some_and(|until| ts_ns > until);
     for event in &replay.events {
         // The replay stops at the first record later than the moment, as the

@@ -128,6 +128,7 @@ fn run_case(case: &str, dir: &Path) -> String {
         "recording_copies_over_budget" => recording_copies_refused(dir),
         "recording_block_over_default_budget" => recording_block_over_default_refused(dir),
         "snapshot_budget_apart_from_recording" => snapshot_budget_apart(dir),
+        "wide_resize_scrollback_in_cells" => wide_scrollback_held_in_cells(dir),
         "valid" => valid_ahr_parses(dir),
         other => panic!("no crafted AHR case named {other:?}"),
     }
@@ -428,6 +429,18 @@ fn format_crafted_recording_under_the_budget_but_over_it_with_its_copies_is_refu
 #[test]
 fn format_crafted_recording_block_over_the_default_budget_is_refused_before_decoding() {
     in_child("recording_block_over_default_budget");
+}
+
+/// A resize to 4096 columns and many lines: replay scrollback is held to its
+/// cell cap (set to 4 M cells here), so its heap stays bounded at any width.
+/// Falsified by capping scrollback in lines only.
+#[test]
+fn format_crafted_wide_resize_scrollback_is_capped_in_cells() {
+    let cells = SCROLLBACK_CASE_CELLS.to_string();
+    in_child_with(
+        "wide_resize_scrollback_in_cells",
+        &[("AH_AHR_SCROLLBACK_CELLS", cells.as_str())],
+    );
 }
 
 /// An AgentHarborFS snapshot export or import has its own budget, which the
@@ -1395,6 +1408,49 @@ fn snapshot_budget_apart(dir: &Path) -> String {
         "seven blobs of 1 MiB, each charged twice, fit 16 MiB, and the eighth does not"
     );
     format!("export(2 MiB)=Ok import=Ok(2 blobs) {recording} export#{written}=OverBudget")
+}
+
+// ---------------------------------------------------------------------------
+// Replay scrollback, capped in cells
+// ---------------------------------------------------------------------------
+
+/// The scrollback cell cap in the scrollback case: 4 M cells, 976 lines of
+/// 4096 columns (128 MiB of vt100 cells).
+const SCROLLBACK_CASE_CELLS: usize = 4_000_000;
+
+/// The most the heap may grow while the scrollback case replays: the capped
+/// scrollback, the screen of 4096 x 256 cells (32 MiB) and its alternate,
+/// and room for the text lines replay keeps. Rows of 4096 cells for each of
+/// the case's 4000 lines would take 500 MiB.
+const SCROLLBACK_CASE_HEAP: usize = 256 << 20;
+
+/// A recording that resizes to 4096 x 256 (within the size limits) and then
+/// prints 4000 empty lines. Each replay that keeps scrollback holds it to the
+/// cell cap, not to its cap in lines: its heap stays within
+/// [`SCROLLBACK_CASE_HEAP`].
+fn wide_scrollback_held_in_cells(dir: &Path) -> String {
+    let mut segment = resize_record(4096, 256);
+    segment.extend_from_slice(&record_bytes(&Record::Data(RecData::new(
+        1_200,
+        0,
+        b"\n".repeat(4000),
+    ))));
+    let path = write_file(dir, "wide.ahr", &block(&segment, 2));
+    let branch_points = within_heap("create_branch_points", SCROLLBACK_CASE_HEAP, || {
+        ah_recorder::create_branch_points(&path, None)
+    })
+    .expect("the recording replays");
+    let replay = replay_ahr_file(&path).expect("the recording reads");
+    let moment = within_heap("terminal_state_at", SCROLLBACK_CASE_HEAP, || {
+        ah_recorder::terminal_state_at(&replay, None)
+    });
+    assert_eq!(
+        (moment.cols, moment.rows),
+        (4096, 256),
+        "the replay took the size"
+    );
+    drop((branch_points, moment));
+    "create_branch_points=Ok terminal_state_at=Ok".to_string()
 }
 
 // ---------------------------------------------------------------------------

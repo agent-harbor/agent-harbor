@@ -608,6 +608,37 @@ pub const LIVE_SCROLLBACK_LINES: usize = 10_000;
 /// as in the live recorder.
 pub const REPLAY_SCROLLBACK_LINES: usize = 1_000_000;
 
+/// The most cells (lines times columns) a terminal's scrollback holds,
+/// unless [`SCROLLBACK_CELLS_ENV`] sets another: 80,000,000, which is
+/// [`REPLAY_SCROLLBACK_LINES`] lines of 80 columns (specs/ah-agent-record.md
+/// §5.1.4).
+///
+/// vt100 keeps each scrollback line as a row of the terminal's width, 32 bytes
+/// a cell, so a cap in lines alone lets a recording that resizes to 4096
+/// columns make a replay hold a million rows of 4096 cells (128 GiB). Held to
+/// 80 M cells, scrollback costs at most about 2.4 GiB at any width. An
+/// 80-column replay keeps the million lines it held before. A grid of the
+/// viewers' widest (1000 columns) keeps 80,000 lines, and one of the widest
+/// size a recording may state (4096 columns) keeps 19,531. The live
+/// recorder's [`LIVE_SCROLLBACK_LINES`] fit under the cap at every width.
+pub const MAX_SCROLLBACK_CELLS: usize = 80_000_000;
+
+/// The environment variable that sets the scrollback cell cap of the
+/// terminals a process creates, as a decimal cell count, in place of
+/// [`MAX_SCROLLBACK_CELLS`].
+pub const SCROLLBACK_CELLS_ENV: &str = "AH_AHR_SCROLLBACK_CELLS";
+
+/// The scrollback lines a terminal at most `widest_cols` columns wide holds:
+/// `lines`, or fewer when `lines` rows of that width would pass the cell cap
+/// ([`MAX_SCROLLBACK_CELLS`]).
+pub fn scrollback_lines_within_cells(lines: usize, widest_cols: u16) -> usize {
+    let cells = std::env::var(SCROLLBACK_CELLS_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_SCROLLBACK_CELLS);
+    lines.min(cells / usize::from(widest_cols.max(1)))
+}
+
 impl TerminalState {
     /// Create a new TerminalState with the given dimensions, holding
     /// [`LIVE_SCROLLBACK_LINES`] lines above the screen.
@@ -615,8 +646,14 @@ impl TerminalState {
         TerminalState::new_with_scrollback(rows, cols, LIVE_SCROLLBACK_LINES)
     }
 
-    /// Create a new TerminalState with the given dimensions and scrollback
+    /// Create a new TerminalState with the given dimensions and at most
+    /// `scrollback` lines of scrollback, fewer when that many lines of `cols`
+    /// columns would pass the cell cap ([`scrollback_lines_within_cells`]).
+    /// A caller that widens the terminal later passes its widest width to
+    /// [`scrollback_lines_within_cells`] first: vt100 cannot shorten its
+    /// scrollback after it is created.
     pub fn new_with_scrollback(rows: u16, cols: u16, scrollback: usize) -> Self {
+        let scrollback = scrollback_lines_within_cells(scrollback, cols);
         let term_features = std::sync::Arc::new(std::sync::Mutex::new(TermFeatures::default()));
         let callbacks = TermCallbacks {
             feats: term_features.clone(),
