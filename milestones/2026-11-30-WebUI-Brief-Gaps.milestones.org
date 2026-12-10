@@ -59,14 +59,18 @@
     - test_name: expanding_a_three_thousand_call_group_keeps_the_dom_bounded
       description: A session of 3,000 consecutive tool calls with no prose, Compact style, the group expanded; the rendered member rows stay under the same bound as the top-level window. Control: the same session collapsed renders one group row.
       file: webui/app/src/components/task-details/__tests__/activity-feed.test.tsx
-      status: passing 2026-12-10 418250427b (failed first on e9149f48e5: "expected 3000 to be less than 80"); it also scrolls 40,000 px into the group and checks the members there render, still bounded, and that the expanded header keeps focus
+      status: passing 2026-12-10 4483fd9290 (failed first on e9149f48e5: "expected 3000 to be less than 80"); it also checks that the expanded header keeps focus right after the expand, and scrolls 40,000 px into the group to check that the members there render, still bounded
+    - test_name: an expanded group's window follows where its members sit in the scroller
+      file: webui/app/src/components/task-details/__tests__/activity-feed.test.tsx
+      description: The same 3,000-call group with the layout stubbed: a 600 px scroller and the members' list 1,000 px into its content. After a 40,000 px scroll the window starts at member 1382 ((40,000 - 1,000 - 300 overscan) / 28) and that member renders, so the window is measured from the list's own place, not from the top of the content.
+      status: passing 2026-12-10 4483fd9290 (with =listTop= forced to 0 it failed: "expected '1417' to be '1382'")
     - test_name: an unfolded Executive turn's entries are windowed too (FST-B-55)
       file: webui/app/src/components/task-details/__tests__/activity-feed.test.tsx
-      description: One turn of 2,000 calls broken by a thought every 10 (about 400 Compact entries), Executive, unfolded: the rendered entries stay under the same bound.
-      status: passing 2026-12-10 418250427b (failed first on e9149f48e5: "expected 400 to be less than 80")
+      description: One turn of 2,000 calls broken by a thought every 10 (about 400 Compact entries), Executive, unfolded: the rendered entries stay under the same bound, and the list is over the windowing threshold. Folded, the turn builds no entries and adds no scroll listener to the feed's scroller; unfolded it adds one, and folding removes it.
+      status: passing 2026-12-10 4483fd9290 (failed first on e9149f48e5: "expected 400 to be less than 80"; with the entries built while folded, as on 418250427b: "expected 5 to be 6")
 
 *** Implementation Details
-    =WindowedRowList= stands at the four places a row's children render (an open group's members, a hidden run, sub-agent steps, an unfolded Executive turn). From the top-level threshold (=VIRTUAL_FROM=, 150 visible children) and with the feed's scroller on the row context (=Ctx.scroller=), it gives the children their own =createRowVirtualizer= against that scroller (estimate 28 px, one Compact line), two spacers and a scroll listener; the virtualizer measures the list's offset inside the scroller, so the nested window composes with the top-level one, which sees the parent as one tall row. Below the threshold the DOM is the same as before (no wrapper); above it the wrapper inherits its parent's =display= and =flex-direction=.
+    =WindowedRowList= stands at the four places a row's children render (an open group's members, a hidden run, sub-agent steps, an unfolded Executive turn). From the top-level threshold (=VIRTUAL_FROM=, 150 visible children) and with the feed's scroller on the row context (=Ctx.scroller=), it gives the children their own =createRowVirtualizer= against that scroller (estimate 28 px, one Compact line), two spacers and a scroll listener; the virtualizer measures the list's offset inside the scroller, so the nested window composes with the top-level one, which sees the parent as one tall row. Below the threshold the DOM is the same as before (no wrapper); above it the wrapper inherits its parent's =display= and =flex-direction=. An Executive turn builds its entries only while unfolded, so a folded turn holds no rows and no scroll listener; expansion inside it lives in the context and survives a fold.
 
 *** Key Source Files
     - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =WindowedRowList=, =Ctx.scroller=.
@@ -74,7 +78,8 @@
 
 *** Outstanding Tasks
     - [x] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
-    - [ ] Not run in the cloud VM (fleet host): the =LongSession*= Storybook measurement of FST-B-55 in a browser (scroll frames with a 3,000-call group open) and =activity-feed-recordings.test.tsx= (its recorded fixture needs =ah=).
+    - [ ] Not run in the cloud VM (fleet host): the =LongSession*= Storybook measurement of FST-B-55 in a browser (scroll frames with a 3,000-call group open) and =activity-feed-recordings.test.tsx= (its recorded fixture needs =ah=). Only that measurement covers a nested window under a top-level list that is itself windowed (more than 150 top-level rows) in a real layout; the jsdom test stubs the geometry.
+    - [ ] Left as they are (the review of 418250427b): a list that grows past 150 while open swaps to the windowed list and recreates its rows, so focus inside a member is lost at that moment; the window follows scrolls, not a change of the scroller's height without one (as at the top level); several open groups just under 150 members each can still put a few hundred rows in the DOM.
 
 ** WBG-M3: API keys show Expired, and a lost create answer sends the user to the list
    :PROPERTIES:
@@ -95,15 +100,25 @@
       file: webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx
       description: Active, expired and revoked keys: only the active row has Revoke; the expired row shows Expired and has the revoked row's treatment (its class and =data-dimmed=). Beside it, "a create the server refuses keeps the modal open with the server's message".
       status: passing 2026-12-10 b77c7b059c (failed first on 4cc66aa68a: the expired row kept its Revoke)
+    - test_name: a create answered with a gateway's 5xx is handled as one with no answer
+      file: webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx
+      description: The stub stores the key, then a gateway answers 504: the modal closes, the list reloads with the new key and the banner warns. Beside it the refused create (422) keeps the modal.
+      status: passing 2026-12-10 82fff83aa5 (on b77c7b059c's component it failed: "expected 1 to be 2", the 504 was taken as a refusal)
+    - test_name: a lost create whose reload fails too says the list could not be reloaded
+      file: webui/app/src/components/portal/__tests__/PortalApiKeyManager.test.tsx
+      description: The create loses its answer and the reload fails with a network error: the banner says the key may have been created and the list could not be reloaded, the table keeps the keys from before, and the form is closed.
+      status: passing 2026-12-10 82fff83aa5 (on b77c7b059c's component the banner pointed at the stale list)
 
 *** Implementation Details
-    A key is revocable only while it can still authenticate (=is_active= and not expired); any other row gets the revoked row's treatment and =data-dimmed=. =handleCreateKey= tells a refusal the server answered (=PortalApiError=: the modal stays, with its message) from no answer (any other error: a network error, a timeout, an unreadable answer): then it clears and closes the form, fetches the list again and sets the banner =KEY_MAY_HAVE_BEEN_CREATED= after the reload.
+    A key is revocable only while it can still authenticate (=is_active= and not expired); any other row gets the revoked row's treatment and =data-dimmed=. =handleCreateKey= tells a refusal the server answered (a 4xx =PortalApiError=: the modal stays, with its message) from a create that may have made the key (any other error: a network error, an unreadable answer, or a 5xx such as a gateway's timeout): then it clears and closes the form, fetches the list again and, after the reload, sets the banner =KEY_MAY_HAVE_BEEN_CREATED=, or =KEY_MAY_HAVE_BEEN_CREATED_LIST_STALE= when the reload failed too. The tests stub =console.error= and each writes its own log file.
 
 *** Key Source Files
     - webui/app/src/components/portal/PortalApiKeyManager.tsx - =handleCreateKey=, the status cell.
 
 *** Outstanding Tasks
     - [x] Write the test above first; it fails on today's code, which shows the error message and does not reload the list.
+    - [ ] Decisions for the spec (PORT-14 names "a network error or a timeout"): a 5xx is handled as a create that may have made the key; when the reload after it fails, the banner reads "The key may have been created, and the list could not be reloaded. Reload the page and revoke any key you did not get."
+    - [ ] Not done here (the review of b77c7b059c): the portal client (=services/portal/api.ts=) parses the body before it checks the status, so a 4xx with a non-JSON body (a proxy's HTML page) is taken as a lost answer and warns; and it sets no request timeout, so a create that hangs shows "Creating..." until the browser gives up.
     - [ ] Not done here (outside this milestone's deliverables): the rest of PORT-11's table (SET-31 padding, =--text-secondary= headers, dot-and-word statuses) and PORT-12's dimming by =--text-secondary= rather than a row background; the expired row shares whatever the revoked row has.
 
 ** WBG-M4: An answered question's row names the person who answered
@@ -175,32 +190,41 @@
    :END:
 
 *** Deliverables
-    - [X] =.af[data-dimmed]= (=webui/shared/src/components/activity-feed/activity-feed.css=) draws the row's text in =--text-muted= and fades only its marks, avatars, rails and card fills to 45 %, instead of =opacity: 0.45= on the whole row ([[file:../specs/Design-System/WebUI/activity-feed.md][activity-feed.md]] FEED-40).
+    - [x] =.af[data-dimmed]= (=webui/shared/src/components/activity-feed/activity-feed.css=) draws the row's text in =--text-muted= and fades only its marks, avatars, rails and card fills to 45 %, instead of =opacity: 0.45= on the whole row ([[file:../specs/Design-System/WebUI/activity-feed.md][activity-feed.md]] FEED-40).
 
 *** Verification
     - test_name: keeps every text token at 3:1 on the page in every theme
       file: webui/app/src/__tests__/theme-contrast.test.ts
       description: For every theme, the text of a dimmed row (each text token, or the dimmed rule's own colour, at the rule's opacity over =--surface-page=) is at least 3:1 on the page. Control: the file's other tests hold the undimmed tokens to 4.5:1.
-      status: passing 2026-12-10 on 35a1a1af89 (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/__tests__/theme-contrast.test.ts=, 106/106; now an =it=). Red first on a23216f90c, the =it.fails= flipped to =it= over the old rule: 26 token/theme pairs under 3:1 (light primary 2.92, daylight primary 2.75, solar-light primary 2.55, dusk primary 2.77; secondary or muted text in every theme).
-    - test_name: draws every text token of the row in --text-muted and fades only its graphics
+      status: passing 2026-12-10 9079830b5b (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/__tests__/theme-contrast.test.ts=, 107/107; now an =it=). Red first on a23216f90c, the =it.fails= flipped to =it= over the old rule: 26 token/theme pairs under 3:1 (light primary 2.92, daylight primary 2.75, solar-light primary 2.55, dusk primary 2.77; secondary or muted text in every theme).
+    - test_name: draws all of a dimmed row's text in --text-muted, over every other colour rule
       file: webui/app/src/__tests__/theme-contrast.test.ts
-      description: The 3:1 check reads the dimmed rule's own colour, which holds only when the row's text draws in it. The rule for the row's children (=.af[data-dimmed] > *=) sets each text token other than =--text-muted= to =var(--text-muted)=, and the only =.af[data-dimmed]= rule that sets =opacity= is the one for marks, avatars and dots.
-      status: passing 2026-12-10 on 35a1a1af89 (same run).
+      description: The 3:1 check reads the dimmed rule's own colour, which holds only when all of the row's text draws in it. Across every feed style sheet, a rule sets =color: var(--text-muted) !important= on everything in a dimmed row but its marks and avatars, on a production card marked =[data-card-type][data-dimmed]=, and on everything in that card but its avatar.
+      status: passing 2026-12-10 9079830b5b (on 35a1a1af89's style sheet it failed: "expected [] to deeply equal ArrayContaining", no such rule)
+    - test_name: fades only the graphics of a dimmed row, and its fills and guides to 45 %
+      file: webui/app/src/__tests__/theme-contrast.test.ts
+      description: Every =opacity= under a =[data-dimmed]= selector in the feed's sheets is 0.45 and lands on a mark, an avatar or a dot. Every token the feed declares on =[data-activity-feed]= or =.af-feed= as a mix of a text token with transparent, and each token that aliases one, is redeclared in =.af[data-dimmed] > *= as an =--af-dim-*= token mixed at 45 % of it on the outermost dimmed row.
+      status: passing 2026-12-10 9079830b5b (on 35a1a1af89's style sheet it failed: "--af-hover in the row: expected undefined to be defined"; the pipeline panel's tokens were not redeclared either)
+    - test_name: applies dimmed styling when isDimmed is true
+      file: webui/app/src/components/task-details/__tests__/ActivityCard.test.tsx, HarnessActivityCards.test.tsx (sub-agent, delegation, orchestration), cards/__tests__/PlanCard.test.tsx
+      description: A dimmed card carries =data-dimmed= and no =opacity-*= class (these tests asserted =opacity-50= before, the fade FEED-40 forbids). Control: an undimmed card has no =data-dimmed=.
+      status: passing 2026-12-10 9079830b5b (on 35a1a1af89's card all five failed)
 
 *** Implementation Details
-    - =.af[data-dimmed]= sets =color: var(--text-muted)= and no =opacity=. Its children (=.af[data-dimmed] > *=) point =--text-primary=, =--text-secondary=, =--text-heading=, =--question-fg= and the feed's tokens mixed from them (=--af-work-fg=, =--af-output=, =--af-d-label-fg=, =--af-d-muted-fg=) at =--text-muted=, so Tailwind's =text-*= classes and the feed's own rules draw muted text alike.
-    - Marks, avatars and status dots fade with =opacity: 0.45= (=.af[data-dimmed] :is(.af-mark, [data-avatar], .af-dot)=).
-    - Fills, edges and guides fade to 45 % of their strength: the outermost dimmed row (=.af[data-dimmed]:not(.af[data-dimmed] .af)=) mixes =--af-dim-*= from the inherited =--af-surface=, =--af-surface-2=, =--af-edge=, =--af-guide=, =--question-bg= and =--question-edge= (a custom property cannot read its own inherited value), and its children take them under the feed's names, the =--af-d-*= detail surfaces included. A nested dimmed row inherits the outer row's mixes, so nothing fades twice. A bubble's author-coloured fill and edge are redeclared at 3.6 % and 14.4 % (45 % of 8 % and 32 %).
-    - Status-coloured words (=--status-*-text=, an =exit N=) and links (=--brand-primary=) keep their colours; the spec names the row's text, and those tokens hold 4.5:1 on their own.
+    - =.af[data-dimmed]= sets =color: var(--text-muted)= and no =opacity=. One rule sets =color: var(--text-muted) !important= on everything in the row but its marks and avatars (=:not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)=), and on a production card drawn as a row (=[data-card-type][data-dimmed]= and everything in it but its avatar). =!important= because the state overrides every colour rule inside the row: Tailwind's =text-*= utilities (their =--color-*= aliases resolve at =:root=), the feed's tokens resolved at =[data-activity-feed]= (row times, detail values, line numbers), syntax and status colours, and inline styles.
+    - Marks, avatars and status dots fade with =opacity: 0.45=.
+    - Fills, edges and guides fade to 45 % of their strength: the outermost dimmed row (=.af[data-dimmed]:not(.af[data-dimmed] .af)=) mixes =--af-dim-*= from the inherited =--af-surface=, =--af-surface-2=, =--af-edge=, =--af-hover=, =--af-guide=, the pipeline panel's =--af-pipe-panel-bg=, =--af-pipe-panel-edge= and =--af-pipe-hover=, and =--question-bg=, =--question-edge= and =--question-border= (a custom property cannot read its own inherited value); its children take them under the feed's names, the =--af-d-*= detail surfaces included. A nested dimmed row inherits the outer row's mixes, so nothing fades twice. The completion's hairline, drawn on the row itself, uses the faded edge. A bubble's author-coloured fill and edge are redeclared at 3.6 % and 14.4 % (45 % of 8 % and 32 %), a reply bubble's edge at 12.6 %; a question's bubble keeps the question's faded tokens.
+    - =ActivityCard= (the agent-question, plan, sub-agent and delegation cards the feed draws as rows) sets =data-dimmed= when dimmed instead of =opacity-50 grayscale-[30%]=, gives its avatar disc =data-avatar=, and draws its tint and edge at 45 % (=bg-surface-hover/9=, =border-bdr-interactive/45=).
 
 *** Key Source Files
     - webui/shared/src/components/activity-feed/activity-feed.css - =.af[data-dimmed]=.
     - webui/app/src/__tests__/theme-contrast.test.ts - the theme token contrast checks.
+    - webui/shared/src/components/task-details/ActivityCard.tsx - a dimmed card's =data-dimmed=, avatar and frame.
 
 *** Outstanding Tasks
-    - [X] Make the test above pass and change its =it.fails= to =it=.
+    - [x] Make the test above pass and change its =it.fails= to =it=.
     - [ ] Fleet only, not run here: the FEED-40 story captures (=components-taskdetails-activityfeed--*= with a pending fork) and the WebUI Playwright suites, to see the dimmed rows in each theme.
-    - [ ] Decision for the spec: whether status-coloured words and links in a dimmed row also draw in =--text-muted= (FEED-40 says "their text"); today they keep their colours.
+    - [ ] Decision for the spec: FEED-40 says "their text is drawn in =--text-muted="; status words, links, syntax colours and a mention's author colour draw in it too, so a dimmed row keeps colour only in its marks, avatars, dots and fills (each faded).
 
 ** WBG-M8: An invitation opened under another account says so
    :PROPERTIES:
