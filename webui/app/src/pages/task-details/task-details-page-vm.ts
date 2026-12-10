@@ -1935,9 +1935,16 @@ export function createTaskDetailsPageVM(
     );
   });
 
-  /** The viewer (FST-1): the feed's "You"; none on a hub that identifies no one. */
-  const feedViewer = (): { id?: string; name?: string } | undefined =>
-    services.platform.viewer?.() ?? undefined;
+  /**
+   * The viewer (FST-1): the feed's "You"; none on a hub that identifies no
+   * one. By user id alone: the feed's own rows would otherwise also match a
+   * human input by its display name, and another operator of the same name
+   * is not the viewer (WBG-M6).
+   */
+  const feedViewer = (): { id: string } | undefined => {
+    const id = services.platform.viewer?.()?.id;
+    return id ? { id } : undefined;
+  };
 
   const recentSessionEvents = createMemo((): SessionEvent[] => {
     const currentTask = task();

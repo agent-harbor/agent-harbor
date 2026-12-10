@@ -172,7 +172,7 @@ describe('FB-20: the feed row of an answered question', () => {
     expect(own.textContent, `log: ${logPath}`).not.toContain(VIEWER_A.id);
   });
 
-  it('shows the answerer’s comment, and a long answer stays on its line', async () => {
+  it('shows the answerer’s comment, and sets a long answer to truncate (layout itself is the story’s)', async () => {
     const logPath = writeTestLog(
       'answered-question-row-comment-and-long-answer',
       'a text answer of 400 characters with a comment; expected: truncated, the comment shown',
@@ -200,12 +200,19 @@ describe('FB-20: the feed row of an answered question', () => {
     );
   });
 
-  it('dims an answered row past the pending fork with the rows there', async () => {
+  it('dims an answered row past the pending fork, keeps it dimmed across rebuilds, and puts the composer before it', async () => {
     const logPath = writeTestLog(
       'answered-question-row-dimmed-past-fork',
-      'three calls, an answer between the second and third; fork after the first, then the third',
+      [
+        'three calls (10:00:01, :02, :03); an answer at 10:00:02.500',
+        'fork after the first call: answer dimmed; the rows rebuilt: still dimmed',
+        'fork after the second call: the composer stands before the answer, which is dimmed',
+        'fork after the third call: the answer is before the fork, not dimmed',
+      ].join('\n'),
     );
     const [forkCardId, setForkCardId] = createSignal<string | null>(null);
+    const answer = () => answeredRequest(OPERATOR_B, { updatedAt: '2026-12-10T10:00:02.500Z' });
+    const [answered, setAnswered] = createSignal([answer()]);
     const call = (command: string, second: number) =>
       ({
         type: 'tool_execution',
@@ -224,8 +231,9 @@ describe('FB-20: the feed row of an answered question', () => {
         verbosity={2}
         onBranch={() => {}}
         forkCardId={forkCardId()}
+        onForkSlot={() => {}}
         self={VIEWER_A}
-        answeredQuestions={[answeredRequest(OPERATOR_B, { updatedAt: '2026-12-10T10:00:02.500Z' })]}
+        answeredQuestions={answered()}
       />
     ));
     let ids: string[] = [];
@@ -237,13 +245,65 @@ describe('FB-20: the feed row of an answered question', () => {
       expect(answeredRows(), `log: ${logPath}`).toHaveLength(1);
     });
     const dimmed = () => answeredRows()[0]!.closest('[data-dimmed]') !== null;
+    const slot = () => document.querySelector<HTMLElement>('[data-testid="fork-composer-slot"]');
     expect(dimmed(), `log: ${logPath}`).toBe(false);
+
     // Forked after the first call: the answer (after the second) is past it.
     setForkCardId(ids[0]!);
     await waitFor(() => expect(dimmed(), `log: ${logPath}`).toBe(true));
+    // The rows rebuilt (a refetch of the requests): still dimmed.
+    setAnswered([answer()]);
+    await waitFor(() => expect(answeredRows(), `log: ${logPath}`).toHaveLength(1));
+    expect(dimmed(), `log: ${logPath}`).toBe(true);
+
+    // Forked after the second call: the answer is the first row past it, so
+    // the composer's slot stands before it, not after it.
+    setForkCardId(ids[1]!);
+    await waitFor(() => expect(slot(), `log: ${logPath}`).not.toBeNull());
+    expect(dimmed(), `log: ${logPath}`).toBe(true);
+    expect(
+      slot()!.compareDocumentPosition(answeredRows()[0]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      `log: ${logPath}`,
+    ).toBeTruthy();
+    expect(
+      document.querySelectorAll('[data-testid="fork-composer-slot"]'),
+      `log: ${logPath}`,
+    ).toHaveLength(1);
+
     // Forked after the third call: the answer comes before the fork.
     setForkCardId(ids[2]!);
     await waitFor(() => expect(dimmed(), `log: ${logPath}`).toBe(false));
     appendTestLog(logPath, [`card ids=${ids.join(',')}`, ...renderedRows()]);
+  });
+
+  it('turns the viewer’s own answer into You once the viewer is known', async () => {
+    const logPath = writeTestLog(
+      'answered-question-row-late-viewer',
+      'the viewer identity arrives after the feedback list; expected: the row becomes You',
+    );
+    const [self, setSelf] = createSignal<{ id?: string; name?: string } | undefined>(undefined);
+    render(() => (
+      <ActivityFeed
+        sessionId={SESSION}
+        sessionStatus="completed"
+        initialEvents={SESSION_EVENTS}
+        initialEventsOwnerSessionId={SESSION}
+        subscribeToSessionEvents={vi.fn(() => () => {})}
+        self={self()}
+        answeredQuestions={[answeredRequest(VIEWER_A.id)]}
+      />
+    ));
+    await waitFor(() => expect(answeredRows(), `log: ${logPath}`).toHaveLength(1));
+    appendTestLog(logPath, ['before the viewer is known:', ...renderedRows()]);
+    expect(answeredRows()[0]!.getAttribute('data-author'), `log: ${logPath}`).toBe('operator');
+    setSelf({ id: VIEWER_A.id });
+    await waitFor(() =>
+      expect(answeredRows()[0]!.getAttribute('data-author'), `log: ${logPath}`).toBe('self'),
+    );
+    appendTestLog(logPath, ['after:', ...renderedRows()]);
+    expect(
+      answeredRows()[0]!.querySelector('[data-answered-by]')?.textContent,
+      `log: ${logPath}`,
+    ).toBe('You');
   });
 });

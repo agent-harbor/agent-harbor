@@ -47,6 +47,7 @@ import {
 import { BranchInsertionPoint } from '@agent-harbor/webui-shared/components/task-details/BranchInsertionPoint';
 import type { OpenFileLinkHandler } from '@agent-harbor/webui-shared/components/task-details/LinkifiedText';
 import {
+  newestItemId,
   toFeedItems,
   type FeedItem,
 } from '@agent-harbor/webui-shared/lib/activity-feed/feed-items';
@@ -684,7 +685,16 @@ export function ActivityFeed(props: ActivityFeedProps) {
     if (item.kind === 'group' || item.kind === 'hidden' || item.kind === 'summary')
       return undefined;
     const answeredRow = untrack(() => answered().rows.get(item.id));
-    if (answeredRow) return <AnsweredQuestionRow row={answeredRow} item={item} />;
+    // The row follows its model (a viewer known only later turns it into
+    // "You"): the view keeps a row whose signature did not change.
+    if (answeredRow)
+      return (
+        <AnsweredQuestionRow
+          row={answered().rows.get(item.id) ?? answeredRow}
+          item={item}
+          newest={newestItemId(items()) === item.id}
+        />
+      );
     const card = untrack(() => cardOf(item));
     if (!card) return undefined;
     if (!CARD_ROW_TYPES.has(card.type)) return undefined;
@@ -776,11 +786,34 @@ export function ActivityFeed(props: ActivityFeedProps) {
     const index = cardIndexById().get(card.id) ?? -1;
     return index > 0 ? index : undefined;
   };
-  /** The top-level row the slot stands before: kept rendered by the virtual list. */
+  /**
+   * Whether an answered row (FB-20), which has no card, is past the pending
+   * fork: answered after the fork's card (its event's time), or at an
+   * unknown time (such a row is placed last). By time, not by its place in
+   * the list, so it holds for the fork card inside a group and across the
+   * rebuilds that give the row a new item object.
+   */
+  const answeredPastFork = (id: string): boolean => {
+    const fork = forkIndex();
+    if (fork === null) return false;
+    const card = timeline().cards[fork];
+    const row = answered().rows.get(id);
+    if (!card || !row) return false;
+    return row.atMs === 0 || row.atMs > card.timestamp.getTime();
+  };
+  /**
+   * The top-level row the slot stands before (kept rendered by the virtual
+   * list): the first row past the fork, the next card's or an answered
+   * row's, so nothing past the fork is drawn above the composer.
+   */
   const forkRowId = createMemo(() => {
     const fork = forkIndex();
     if (fork === null || !props.onForkSlot) return undefined;
-    return items().find(item => cardPosition(item) === fork + 1)?.id;
+    return items().find(
+      item =>
+        cardPosition(item) === fork + 1 ||
+        (answered().rows.has(item.id) && answeredPastFork(item.id)),
+    )?.id;
   });
   const forkTime = () => {
     const fork = forkIndex();
@@ -854,11 +887,19 @@ export function ActivityFeed(props: ActivityFeedProps) {
 
   const beforeRow = (item: FeedItem): JSX.Element => {
     if (props.readOnly || !props.onBranch) return null;
+    const id = item.id;
+    const isForkPoint = createMemo(() => props.onForkSlot !== undefined && forkRowId() === id);
+    // An answered row is no branch point (no moment of the session stands
+    // behind it), but the fork's composer stands before it when it is the
+    // first row past the fork.
+    if (untrack(() => answered().rows.has(id)))
+      return (
+        <Show when={isForkPoint()}>
+          <ForkComposerSlot at={untrack(forkTime)} />
+        </Show>
+      );
     const position = cardPosition(item);
     if (position === undefined) return null;
-    const isForkPoint = createMemo(
-      () => props.onForkSlot !== undefined && forkIndex() === position - 1,
-    );
     return (
       <Show
         when={isForkPoint()}
@@ -869,23 +910,10 @@ export function ActivityFeed(props: ActivityFeedProps) {
     );
   };
   const isDimmed = (item: FeedItem) => {
-    if (answered().rows.has(item.id)) return answeredRowDimmed(item);
+    // An answered row past the pending fork is dimmed with the rows there.
+    if (answered().rows.has(item.id)) return answeredPastFork(item.id);
     const card = cardOf(item);
     return card !== undefined && isDimmedCard(card.id);
-  };
-  /**
-   * An answered row (FB-20) has no card of its own: it is past the pending
-   * fork, and dimmed with the rows there, when the nearest row before it with
-   * a card is the fork's own card or one past it.
-   */
-  const answeredRowDimmed = (item: FeedItem): boolean => {
-    if (!props.forkCardId) return false;
-    const list = items();
-    for (let index = list.indexOf(item) - 1; index >= 0; index--) {
-      const card = cardOf(list[index]!);
-      if (card) return card.id === props.forkCardId || isDimmedCard(card.id);
-    }
-    return false;
   };
 
   // Following the bottom (the operator, 2026-11-19): only the user's scroll up

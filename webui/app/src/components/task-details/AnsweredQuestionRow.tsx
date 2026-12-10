@@ -26,6 +26,8 @@ export interface AnsweredQuestionRowProps {
   row: AnsweredQuestionRowModel;
   /** The feed item standing for the row: its time and the time's tooltip. */
   item: Pick<FeedItem, 'timeLabel' | 'timeTitle' | 'startMs'>;
+  /** The feed's newest row: its time always shows (FST-21). */
+  newest?: boolean;
 }
 
 export function AnsweredQuestionRow(props: AnsweredQuestionRowProps): JSX.Element {
@@ -60,7 +62,7 @@ export function AnsweredQuestionRow(props: AnsweredQuestionRowProps): JSX.Elemen
           {props.row.request.question}
         </span>
         <span class="ml-auto shrink-0 pl-2">
-          <FeedTime item={props.item} short />
+          <FeedTime item={props.item} newest={props.newest ?? false} short />
         </span>
       </div>
       <div class="flex h-6 min-w-0 items-center gap-1.5" classList={{ 'pl-6': person() }}>
