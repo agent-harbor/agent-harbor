@@ -34,6 +34,8 @@
    | CLD-M12 queue, supervisor, all-account watch | unassigned (after M6, M10/M11) | | M6, M10, M11 |
    | CLD-M13/M14 cloud and web sessions as ACP agents | nixos-ci-bare-002:cld-acp@cloud-mgr | ~/ah/fixes/cld-acp | M2, M3 |
    | live onboarding of the 28 accounts (operational) | m1-mini:cloud-accounts@cloud-mgr | ~/ah/cloud-ops (m1-mini) | none |
+   | CLD-M15 launching through the operator's browser | unassigned (cloud-drain@cloud-mgr runs the scripted version on m1-mini) | | M2 |
+   | CLD-M16 autonomous answers for waiting sessions | unassigned (arch:cloud-answer@cloud-mgr runs the procedure for the 2026-12-10 campaign) | | M12, M13 |
 
 * Milestones
 
@@ -525,4 +527,55 @@
 *** Verification
     - test_name: webui_provider_acp_prompt_round_trip
       description: an ACP client prompts the first WebUI provider through the adapter and receives its answer as session/update (recorded page fixtures)
+      status: pending
+
+** CLD-M15: Launching through the operator's own browser
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M2
+   :complexity: large
+   :END:
+
+   Serves CLD-AREQ22. Executor: unassigned. Until it lands, cloud-drain@cloud-mgr runs the scripted version on m1-mini (=~/ah/cloud-ops/scripts/chrome.py=, =drain_launch.py=, =flows/cloud-launch.md=, =flows/cloud-environment.md=).
+
+*** Deliverables
+    - [ ] A launcher that drives the operator's own browser profile through the browser's script interface: one dedicated window per account, the claude.ai/code composer (environment, repository, model, permission mode, prompt, send), the =ah-cloud= environment's creation and read-back.
+    - [ ] A focus guard: no window raised while the operator is signing in; a recent-sign-in request is handed to the operator and the write retried after.
+    - [ ] Reads of session state and events through the automation profiles' web session, feeding the registry of CLD-M2.
+
+*** Verification
+    - test_name: browser_launcher_touches_only_its_own_window
+      description: against a recorded claude.ai/code composer in a test browser, the launcher creates the session in its own window and leaves every other window and tab unchanged
+      status: pending
+    - test_name: focus_guard_holds_launches_during_a_sign_in
+      description: while the sign-in guard is set, no window is raised and no launch is sent; launches resume after it clears
+      status: pending
+    - test_name: live_launch_in_ah_cloud_environment
+      description: on m1-mini, a queued task is launched in an account's ah-cloud environment and confirmed running through the read API (live)
+      status: pending
+
+** CLD-M16: Waiting sessions are driven autonomously
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M12, CLD-M13
+   :complexity: large
+   :END:
+
+   Serves CLD-AREQ23. Executor: unassigned. For the 2026-12-10 campaign, arch:cloud-answer@cloud-mgr runs the procedure by hand (m1-mini =~/ah/cloud-ops/briefs/cloud-answer.md=, its log =answers.log=).
+
+*** Deliverables
+    - [ ] One list of waiting sessions across every account, compared across the API listing, the watcher and the web reads; a session missing from one source is reported as a detection defect.
+    - [ ] An answerer, run as an ACP-driven manager agent (CLD-M13), that reads the session's question, its task and the governing spec at a recorded revision. It answers spec-settled questions by quotation, researches the others (specs, codebase, web), and sends the answer with its reasons and sources.
+    - [ ] Product decisions are recorded as proposed for the owner; the session continues on its own branch, and the landing step holds that branch until the owner decides.
+    - [ ] An answer log: session, question, answer, kind (spec-settled, researched, proposed decision, continue, blocked) and basis.
+
+*** Verification
+    - test_name: waiting_session_answered_within_window
+      description: in a scenario with a cloud session that asks a question its governing spec settles, the answerer sends the quoted answer within the window, and the log records the spec path and revision
+      status: pending
+    - test_name: detection_sources_disagree_reported
+      description: a waiting session that the watcher lists and the API listing omits is reported as a detection defect, not dropped
+      status: pending
+    - test_name: product_decision_proposed_not_decided
+      description: a question classed as a product decision yields a proposed-decision record and a continue message, never a final decision, and the branch is held at landing
       status: pending

@@ -389,9 +389,12 @@ the login is replaced, `ah_credentials::claude_full_relogin::relogin` (`ah crede
 1. signs the account's managed browser profile in to claude.ai again through the email magic-link
    channel ([Email-Login-Link-Forwarding.md § Claude Email-Login Driver
    (CM5)](Email-Login-Link-Forwarding.md#claude-email-login-driver-cm5)), when the consent mint
-   reports `NotSignedIn`. The channel is the account's login mailbox fed by the sender-scoped
-   forwarding rule of the one Gmail account the operator dedicates to Agent Harbor; no TOTP seed and
-   no password is used (CLD-AREQ6);
+   reports `NotSignedIn`, or with `force_sign_in` when it reports `ReauthRequired` (the authorize
+   page sent a profile that looks signed in to `/login?reauth=1`). The channel is the account's
+   sign-in mail read from Apple Mail on the browser host
+   ([Email-Login-Link-Forwarding.md § Apple Mail read
+   (CLD-M8)](Email-Login-Link-Forwarding.md#apple-mail-read-cld-m8)); a host without Mail.app uses
+   the login mailbox or the IMAP read. No TOTP seed and no password is used (CLD-AREQ6);
 2. runs the full-login consent mint in that profile, with the account check of step 5 enforced
    against the account the stored login records (the operator's `--expect-account-fingerprint`
    only when it records none, and refused when it names another account, before any browser

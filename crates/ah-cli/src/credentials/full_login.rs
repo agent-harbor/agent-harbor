@@ -17,9 +17,9 @@
 //!   profile's Chromium directory;
 //! * the email sign-in: the CM5 email-login driver in its headed window over
 //!   the same profile ([`super::email_login::run_login`]), taking the mail
-//!   from the account's login channel (the login mailbox fed by the
-//!   sender-scoped forwarding of the operator's dedicated Gmail account, or
-//!   the IMAP-read inbox), then recording the signed-in origin as
+//!   from the account's login channel (Apple Mail on a Mac whose Mail.app
+//!   syncs the sign-in mail, else the login mailbox or the IMAP-read inbox),
+//!   then recording the signed-in origin as
 //!   `ah credentials email-forwarding login` does.
 //!
 //! Nothing here prints a token, a code, an address or a uuid.
@@ -71,9 +71,12 @@ pub struct ReloginArgs {
 /// driver in another browser ([`ProfileReloginDriver::with_sign_in`]).
 #[async_trait::async_trait]
 pub trait EmailSignIn: Send {
-    /// Sign the profile in through the email channel.
-    async fn sign_in(&mut self)
-    -> Result<std::result::Result<ClaudeLoginReport, ClaudeLoginError>>;
+    /// Sign the profile in through the email channel; `force`: even when it
+    /// looks signed in ([`ReloginDriver::sign_in`]).
+    async fn sign_in(
+        &mut self,
+        force: bool,
+    ) -> Result<std::result::Result<ClaudeLoginReport, ClaudeLoginError>>;
 }
 
 /// The production [`EmailSignIn`]: the headed email-login window over the
@@ -89,12 +92,15 @@ struct WindowSignIn<'a> {
 impl EmailSignIn for WindowSignIn<'_> {
     async fn sign_in(
         &mut self,
+        force: bool,
     ) -> Result<std::result::Result<ClaudeLoginReport, ClaudeLoginError>> {
+        let mut args = self.args.clone();
+        args.force_sign_in |= force;
         let (_, outcome) = super::email_login::sign_in_account(
             self.config,
             &self.credentials_config,
             &self.account,
-            &self.args,
+            &args,
         )
         .await?;
         Ok(outcome)
@@ -151,8 +157,8 @@ impl ReloginDriver for ProfileReloginDriver<'_> {
         minted
     }
 
-    async fn sign_in(&mut self) -> std::result::Result<SignInOutcome, SignInFailure> {
-        match self.sign_in.sign_in().await {
+    async fn sign_in(&mut self, force: bool) -> std::result::Result<SignInOutcome, SignInFailure> {
+        match self.sign_in.sign_in(force).await {
             Ok(Ok(report)) => Ok(match report.outcome {
                 LoginOutcome::SignedIn => SignInOutcome::SignedIn,
                 LoginOutcome::AlreadySignedIn => SignInOutcome::AlreadySignedIn,
