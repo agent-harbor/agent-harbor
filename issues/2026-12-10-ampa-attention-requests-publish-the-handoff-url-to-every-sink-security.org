@@ -1,0 +1,284 @@
+#+TITLE: An AMPA attention request publishes the adapter's handoff URL, which drives the bot's signed-in account, to every sink and every read (security)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-notification-routing/src/request_attention.rs, crates/ah-ampa-ui-adapter-sdk/src/lib.rs, crates/ah-ampa-ui-adapter-sdk/tests/sdk_integration.rs, specs/Agent-Messaging-and-Presence-Adapters.md, specs/Notification-Routing.md
+  :kind: design
+  :severity: medium
+  :source: security task "ampa handoff url secret", 2026-12-10, checked by the landing review fleet-review-1 of claude/ampa-handoff-bearer-secrets-sbhup4 (its finding 1)
+  :class: security
+  :END:
+
+* Observed
+
+  Found by reading the code and the specifications at =f358c1fb7f=
+  (=agents=). Nothing was run.
+
+  1. The AMPA bridge copies the adapter's view URL into the notification.
+     =crates/ah-notification-routing/src/request_attention.rs=,
+     =build_ampa_new_notification= (lines 721-735):
+
+     #+begin_src rust
+     let mut extras = serde_json::Map::new();
+     extras.insert(
+         "attention_kind".to_string(),
+         serde_json::Value::String(opts.kind.as_extras_str().to_string()),
+     );
+     if let Some(url) = &opts.visual_handoff_url {
+         extras.insert(
+             "visual_handoff_url".to_string(),
+             serde_json::Value::String(url.clone()),
+         );
+     }
+     #+end_src
+
+     Those are the only two keys it writes. It never writes
+     =answer_by = "person"=, so the notification is not person-answered.
+     =ampa_request_human_attention= (line 800) publishes what it builds.
+
+  2. Nothing downstream redacts it. =notification_for_sink=
+     (=crates/ah-notification-routing/src/person_answer.rs=, line 224)
+     hands every sink the notification unchanged unless it is
+     person-answered:
+
+     #+begin_src rust
+     if sink_id == crate::sinks::WEBUI_INBOX_SINK_ID || !requires_person_answer(notification) {
+         return std::borrow::Cow::Borrowed(notification);
+     }
+     #+end_src
+
+     The chat-session sink then renders the URL as a link
+     (=sinks/chat_session.rs=, lines 343-345: "Open the visual handoff to
+     continue: " followed by =[{url}]({url})=), the email sink puts it in
+     the mail's text (=sinks/email.rs=, line 415), and a webhook posts the
+     whole notification. The redaction of notification reads that
+     =specs/Notification-Routing.md= § "Person-answered notifications"
+     describes ("=GET /notifications[/{id}]= replaces the URL with a
+     placeholder, and drops the proof, for a caller without the person's
+     credential") acts on person-answered notifications only, so every read
+     returns this URL to any caller.
+
+  3. Both AMPA kinds take that path. =to_ampa_notification_kind= (lines
+     706-714) maps =AttentionKind::AccountFlagged= to
+     =NotificationKind::AmpaAccountFlagged= and every other kind to
+     =AmpaAttention=, and both go through the same builder. Its doc comment
+     says that operators "routinely route it through escalated sinks
+     (paging, SMS)".
+
+  4. The adapter SDK forwards to the bridge, and a test pins the URL in
+     place. =UiAdapter::request_human_attention=
+     (=crates/ah-ampa-ui-adapter-sdk/src/lib.rs=, lines 546-575) calls
+     =ampa_request_human_attention=. The SDK's integration test
+     =sdk_integration_publishes_attention_with_real_router=
+     (=crates/ah-ampa-ui-adapter-sdk/tests/sdk_integration.rs=, lines
+     157-164) asserts the leak as intended behaviour:
+
+     #+begin_src rust
+     // The visual_handoff_url is preserved verbatim from the opts.
+     let url = n
+         .payload
+         .extras
+         .get("visual_handoff_url")
+         .and_then(|v| v.as_str())
+         .expect("visual_handoff_url present");
+     assert_eq!(url, "https://host.example/screencast/mastodon-1");
+     #+end_src
+
+  5. The desktop wrapper does the same for a desktop session's view.
+     =desktop_request_human_attention= (=request_attention.rs=, line 583)
+     resolves the URL from the caller or from its =DesktopHandoffUrlResolver=
+     and publishes it with =answer_by_person: false= (line 608).
+     =specs/Computer-Use/Computer-Use.md= § "Human-attention handoff API"
+     (line 1080) describes that delivery: "When the configured Notification
+     Routing sink supports interactive viewport handoff (WebUI inbox, Slack
+     with a button to open the RustDesk web client, chat message with a
+     URL), the user can open the desktop session directly".
+
+  6. The approved specifications ask for it. =specs/Notification-Routing.md=
+     (line 1205), on =visual_handoff_url=: "Sinks that support interactive
+     viewports embed the URL." No AMPA or UI-automation text makes an AMPA
+     request person-answered.
+
+  The URL is the live view (CDP screencast, RustDesk or VNC) of the session
+  the adapter's primitive drives, signed in as the bot's account, so anyone
+  who reads any sink the request reaches, or any read of it, can take over
+  that account.
+
+  Reach. No caller in use reaches the leak at =f358c1fb7f=: the SDK's
+  =request_human_attention= is the only caller of
+  =ampa_request_human_attention= outside tests; =ah-cli= imports only
+  primitive types from the SDK (=BrowserPrimitive=, =Primitive=, in
+  =src/credentials/refresh.rs= and =src/credentials/refresh_adapter.rs=);
+  nothing in =crates/= handles =inbound/human_attention= (the method's name
+  appears only in doc comments); and =desktop_request_human_attention= has
+  no caller outside its own module's tests. =HumanAttentionAuthenticator=
+  (=crates/ah-authenticator/src/human.rs=, line 161) passes
+  =visual_handoff_url: None=.
+
+* Expected
+
+  Not specified. Proposed: =specs/Agent-Messaging-and-Presence-Adapters.md=
+  § 10.7 "Handoff URLs are bearer secrets" (=[status:proposed]=, on the
+  branch =claude/ampa-handoff-bearer-secrets-sbhup4=, not approved). The
+  host takes the view URL out of the request before it publishes it (HS1),
+  every sink and every read gets a placeholder (HS7), and no log carries
+  the URL (HS8). The person takes over only through a single-use handoff
+  link that the host mints for them on an authenticated channel, bound to
+  their credential and refused 60 seconds after it is minted (HS3 to HS6).
+  Until the host can attest an adapter's view, it keeps none (HS10): it
+  drops the URL, and every delivery says that take-over is unavailable.
+
+  The approved specifications already treat an equivalent URL as a secret.
+  =specs/Browser-Automation/Browser-Command.md= § "Handing the page to a
+  person" keeps a browser handoff's view behind a 256-bit token and the
+  daemon's proxy, and =specs/Notification-Routing.md= § "Person-answered
+  notifications" keeps that URL from every sink but the signed-in inbox.
+  Nothing explains why the view of an AMPA adapter, which drives the bot's
+  signed-in account, gets neither protection.
+
+* Evidence
+
+  Inferred from reading agent-harbor =f358c1fb7f= (=agents=): the code and
+  the specification lines quoted above. Nothing was run.
+
+  The finding comes from the security task of 2026-12-10, which proposed
+  AMPA § 10.7 on =claude/ampa-handoff-bearer-secrets-sbhup4= (=c11d252ca3=).
+  The landing review fleet-review-1 re-read the same code at =f358c1fb7f=,
+  searched for callers in use, and upheld it as its finding 1, which asked
+  for this record. The quotes above were re-read at =f358c1fb7f= when this
+  record was written; the SDK test's assertion is at line 164, one line
+  further than the review cited.
+
+  Severity is =medium=, not =high=: the consequence is a takeover of the
+  bot's signed-in account, but no path in use reaches it (see Reach above,
+  and the related record that no AMPA host exists). It becomes =high= on the
+  day a host handles =inbound/human_attention=, or a caller passes a
+  resolver to =desktop_request_human_attention=.
+
+  Searched =issues/= at =f358c1fb7f= for =visual_handoff_url=,
+  =human_attention=, =AmpaAttention=, =AmpaAccountFlagged=,
+  =notification_for_sink= and =answer_by_person=, and the records deleted
+  since 2026-09-01 whose names mention a handoff, AMPA or attention: none
+  records this defect. Related, different: the two records under
+  * Related.
+
+* Suggested direction
+
+  Implement § 10.7 before any host handles =inbound/human_attention=. Until
+  an attestation mechanism is approved, that means HS10: the bridge never
+  writes =visual_handoff_url= into the notification, audits the drop by the
+  URL's SHA-256 prefix, and gives every sink and read the take-over
+  unavailable notice. The SDK test of Observed 4 then asserts the URL's
+  absence instead of its presence. For the desktop wrapper, publishing
+  person-answered (=answer_by_person: true=), as the browser handoff does,
+  closes the sink leak; whether § 10.7's rules extend to it is decision 8
+  below.
+
+* Related
+
+  - [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][Agent-Messaging-and-Presence-Adapters.md]]
+    § 10.7 (proposed) and § 5.2 (=inbound/human_attention=).
+  - [[file:../specs/Notification-Routing.md][Notification-Routing.md]]
+    § "Handoff URLs of AMPA requests" (proposed) and § "Person-answered
+    notifications".
+  - [[file:../specs/UI-Automation-Adapter-Authoring.md][UI-Automation-Adapter-Authoring.md]]
+    § 2 (the human bootstrap) and § 6 (login-expired handoff).
+  - [[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]]
+    § "Human-attention handoff API".
+  - [[file:../specs/Browser-Automation/Browser-Command.md][Browser-Command.md]]
+    § "Handing the page to a person" (=raised_by_host=, the daemon's proxy).
+  - =issues/2026-11-30-no-ampa-host-process-manager-exists-or-is-planned-so-nothing-keeps-a-third-party-adapter-to-one-tenant-or-off-the-none-sandbox.org=:
+    no AMPA host exists, which is why no path in use reaches this leak.
+  - =issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org=
+    (closed by =3d0bf018b0=; in git history): the same class of defect for
+    browser handoffs, a view that the raiser chooses. The =raised_by_host=
+    attestation that HS1 asks for came in its follow-up =b18ba6f9ad=.
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  A test in =crates/ah-notification-routing/tests/ampa_request_attention_integration.rs=,
+  built on the harness of
+  =sinks_other_than_the_inbox_never_receive_the_view_url=
+  (=tests/request_attention_integration.rs=, line 727): a real router with
+  the WebUI inbox sink and a =ChatSessionSink= over
+  =TestChatSessionDispatch=, routes for both, and a recording webhook
+  receiver. It publishes through =ampa_request_human_attention= with
+  =visual_handoff_url= = =https://view.invalid/t/<32 random hex digits>=,
+  once with =AttentionKind::LoginExpired= and once with
+  =AttentionKind::AccountFlagged=.
+  - Assertion 1 (Observed 1 and 3): for both kinds, the stored notification
+    has no =answer_by= key and carries the URL in
+    =payload.extras.visual_handoff_url=.
+  - Assertion 2 (Observed 2): the message the chat-session dispatch
+    received, the email sink's rendered text and the webhook's body each
+    contain the random token. Today each is expected to.
+  - Assertion 3 (Observed 2, reads): in =ah-rest-server='s notification
+    route tests, =GET /api/v1/notifications/{id}= without the person's
+    credential returns the token.
+  - Assertion 4 (Observed 5): =desktop_request_human_attention= with a
+    resolver that returns the URL delivers the token to the chat-session
+    sink.
+  - Control: the same harness publishing through =request_human_attention=
+    with =answer_by_person: true= delivers no token to the chat session,
+    which is what =sinks_other_than_the_inbox_never_receive_the_view_url=
+    asserts today. A harness that never renders URLs therefore cannot pass
+    for a fix.
+
+  Each comparison is an exact substring search for the random token. One
+  platform is enough: the behaviour is in platform-independent routing code.
+  The SDK test of Observed 4 asserts the opposite of the fix, so the fix
+  inverts it in the same change.
+
+* Decision needed
+
+  The fix waits for the operator's approval of § 10.7. These are the
+  decisions that section leaves to the operator. Questions 1 to 8 are open;
+  question 9 is decided.
+
+  1. OPEN. Is a 60-second link TTL right? It matches the existing one-time
+     view ticket, and a link is minted only when the person clicks
+     take-over in the inbox.
+  2. OPEN. Multi-tenant deployments: following today's browser-handoff
+     rule, a deployment with no person credential keeps no view, so it
+     offers no AMPA handoff. Should hosted deployments define one, and whom
+     is an AMPA request addressed to there?
+  3. OPEN. View attestation: the adapter launches its own primitive (the
+     browser or desktop session it drives). How does that primitive
+     register its view under an attestation the adapter can't forge? And
+     how is a view on a VM or another executor reached? Until this is
+     decided, § 10.7's HS10 keeps no AMPA view: the host drops the URL,
+     every delivery and read says that take-over is unavailable,
+     =ah adapter inspect= says why, no setting publishes the URL instead,
+     and the operator signs a UI-automation install's profile in through a
+     =--headed= instance before the bootstrap. One candidate mechanism is
+     to have the daemon start the adapter's primitive as it starts a
+     browser helper for a sandboxed session, with a key given to that
+     helper alone, so that =raised_by_host= attests its view as it does
+     today; it is a suggestion, not part of the proposal.
+  4. OPEN. A redemption with the wrong credential spends the link. This
+     fails closed, but someone holding a leaked link can force the person
+     to mint a new one. Keep it?
+  5. OPEN. A link opens only with the exact credential that minted it, so
+     the desktop app can't hand it to the system browser. Is that too
+     strict, or should any of the person's credentials work?
+  6. OPEN. Because the request is person-answered, a 2FA code typed into
+     chat or email is refused whenever the request carries a view. Accept
+     that, or split code-only requests from take-over requests? While
+     HS10 holds, no request carries a view, so a code typed into chat or
+     email is accepted, as for any request without one.
+  7. OPEN. Add an AMPA message for an adapter to withdraw a request it no
+     longer needs? Today only the end of its session or expiry closes one.
+  8. OPEN. Should the same rules cover the other handoffs that are not
+     person-answered (=ah desktop='s path, =HumanAttentionAuthenticator=)?
+     Should the browser handoff's loopback URL in the inbox move to links
+     too?
+  9. DECIDED (cloud-mgr, 2026-12-10: wire it). Wire the docs check into a
+     =just= recipe and the lint job? =just check-ampa-handoff-doc= runs
+     =tests/ampa_handoff_secret_doc_contract.py= and then its mutation
+     control, and the lint job of =.github/workflows/ci.yml= runs that
+     recipe.
