@@ -1163,7 +1163,8 @@ enroll`, `join_vault`, `vault_fingerprint` and `device_name`; every
   `[enrollment]` key and `network.quic-handshake-timeout`;
   `cloud.public-address` and `cloud.aws`; every `[fleet-balance]` key; every
   `[credentials.account-limits]` key; the `[inbox]` ordering keys (not
-  `default-priority`); the `[supervision]` runner keys (not `launch`). The
+  `default-priority`); the `[supervision]` runner keys and
+  `retain-one-off-keys` (not `launch`). The
   complete table is
   [configuration-keys-inventory.md § Key scopes](configuration-keys-inventory.md#key-scopes).
   `llm-proxy.allow-plain-http` is `task`: every launch through a remote
@@ -2755,7 +2756,7 @@ checked: a misspelled one applies to no agent.
 
 ### `[supervision]` Section
 
-Agent Session Supervision's launch and runner keys
+Agent Session Supervision's launch, runner and key-retention keys
 ([Agent-Session-Supervision.md §3.2 and §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports);
 operator decision 2026-11-26: every knob of §3.3 is a configuration key).
 Each key declares its scope, as the per-key scopes require (CKS-AREQ2; the
@@ -2771,17 +2772,19 @@ report-spool-dir = "/run/user/1000/ah/spool"   # default: beside the runner mani
 heartbeat-interval = "5s"
 stale-after = "15s"               # default: three heartbeat intervals
 report-spool-retention = "7d"
+retain-one-off-keys = true        # hold a one-off provider key in the vault for recovery
 ```
 
-| Key                                  | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                           |
-| ------------------------------------ | ------------------------- | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `supervision.launch`                 | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere. |
-| `supervision.report-spool`           | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                |
-| `supervision.report-spool-max-bytes` | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                    |
-| `supervision.report-spool-dir`       | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                 |
-| `supervision.heartbeat-interval`     | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                      |
-| `supervision.stale-after`            | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                              |
-| `supervision.report-spool-retention` | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                    |
+| Key                                  | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                                                                                          |
+| ------------------------------------ | ------------------------- | ------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                 | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere.                                                                |
+| `supervision.report-spool`           | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                                                                               |
+| `supervision.report-spool-max-bytes` | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                                                                                   |
+| `supervision.report-spool-dir`       | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                                                                                |
+| `supervision.heartbeat-interval`     | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                                                                                     |
+| `supervision.stale-after`            | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                                                                                             |
+| `supervision.report-spool-retention` | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                                                                                   |
+| `supervision.retain-one-off-keys`    | boolean, `true`           | `host` | none                               | The permit to hold a launch's one-off provider key in the vault for the session's recovery (Agent-Session-Supervision.md §3.1 rule 3; operator decision 2026-12-10). Off, or on a device with no vault, the launch keeps no key and warns that the session cannot recover unattended. |
 
 The `host` keys are read by the daemon, once, when it starts, from the host's
 own layers (system, managed and user files), never a workspace, repository or
@@ -2794,6 +2797,15 @@ here) as from a workspace, database or repository layer (approval: pending). A v
 logged by key and its default kept. The execution epoch a runner reports is
 not a key: the daemon passes it as `ah agent record --execution-epoch`, from
 the launch fence it consumed.
+
+`supervision.retain-one-off-keys` is read by the daemon when it admits a
+launch that carries a one-off key. An administrator switches retention off
+for the host by pinning the key `false` in the system or managed file
+(`enforced = ["supervision.retain-one-off-keys"]`,
+[Non-overridable pins](#non-overridable-pins-generalized)); a user value
+cannot then turn it back on. _Operator decision 2026-12-10 (boolean, default
+on, admin-pinnable); the `host` scope, no flag and no environment variable
+follow this section's rule for `host` keys (pending the operator's review)._
 
 `supervision.launch` is `task`-scoped: a workspace may turn it on for its
 own launches. It changes how a launch is started, not what it may do: the

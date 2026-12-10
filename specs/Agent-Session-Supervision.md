@@ -407,19 +407,49 @@ so no adapter invents its own:
    vault as an entry associated with the session, and the capsule records the
    variable name and a `vault://` reference to the entry, never the value,
    because §3 allows a secret to be stored only as a reference. Recovery of
-   the session reads the entry through the reference. The entry is deleted
-   automatically when the session is cleaned up, so no key outlives its
-   session. A launch with a one-off key is refused, before anything starts,
-   when the vault is locked; the error asks the owner to unlock it. Retaining
-   a one-off key for recovery needs its own permit, separate from the checks
-   that govern the launch, which an organisation can switch off. When the
-   permit is off, the launch proceeds without retention and prints a warning
-   that the session cannot recover unattended; its recovery then reports the
-   missing-credential cause below. When the
+   the session reads the entry through the reference. _Operator decisions
+   2026-12-10 (this wording pending the operator's review):_
+   - **Deletion.** The entry is deleted when the session's obligation becomes
+     terminal (SS-2) or the session is removed, so no key outlives its
+     session. A REST status of `Failed` or `Cancelled` does not delete it: a
+     session that looks failed may still hold an open obligation (SS-3), and
+     its recovery needs the key.
+   - **A key from the environment.** A provider key the user has already
+     exported in the launching environment, one of the variables listed in
+     [Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)
+     item 2 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and the others named
+     there), is carried to the daemon by a supervised launch and held in the
+     vault under this rule like an explicit key. This settles, for provider
+     keys, the §3.2 amendment of 2026-12-03 ("a setting the launch resolves
+     from its environment ... is not dropped silently"). Whether that list's
+     subscription tokens (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`)
+     and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) count as provider keys
+     here is open (milestone M4, Outstanding Tasks).
+   - **The permit.** Retaining a one-off key for recovery needs its own
+     permit, separate from the checks that govern the launch: the
+     configuration key `supervision.retain-one-off-keys`
+     ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)),
+     on by default, which an administrator can pin off. When the permit is
+     off, the launch proceeds without retention and warns that the session
+     cannot recover unattended; its recovery then reports the
+     missing-credential cause below.
+   - **No vault.** On a device with no vault the launch proceeds without
+     retention, as with the permit off, and warns that the session cannot
+     recover unattended: on stderr for the CLI, in the task-creation response
+     for REST ([REST-Service/API.md § Create Task / Session: a one-off provider key](REST-Service/API.md#create-task--session-a-one-off-provider-key)).
+
+   A launch with a one-off key is refused, before anything starts, when the
+   vault is locked; the error asks the owner to unlock it. _Manager decision
+   2026-12-10, pending the operator's review:_ the daemon checks the vault
+   before the task row is written, so a refused creation leaves no task,
+   session, obligation, workspace or process; over REST the refusal is
+   `423 Locked` with the error code `vault-locked` and the unlock message in
+   its body. When the
    entry is gone or cannot be read, recovery reports the
    missing-credential cause of SS-3: it does not guess a value, and it does
    not reuse another key, such as the credential of a different account. The
    obligation stays open, and the owner can supply the key again.
+
 4. **Order.** The adapter commits the obligation and capsule (for a launch that
    allocates its own workspace, the obligation first and the final capsule once
    the workspace exists: rule 7) and pins the runtime payload; commits the
@@ -510,6 +540,17 @@ so no adapter invents its own:
    development/source runtime. A process with an installed marker and an
    incomplete installation (a loaded runtime root and no activation store, or an
    activation store with no usable runtime) launches nothing.
+
+**Account.** _Manager decision 2026-12-10, pending the operator's review._
+The daemon resolves the session's account at admission, whether the launch
+named it (`--account`, or `settings.account` over REST) or the selection
+chose it, and pins it as an `AccountCredentialReference` bound to the
+account's creation (`ah-credentials`). It passes the pinned reference to the
+runner; nothing after admission resolves the account again. An account
+replaced or recreated since, and a locked or malformed account registry,
+refuse the launch before any allocation. A supervised direct launch can name
+an account once the request carries `--account`, which §3.2 "The CLI" still
+refuses (milestone M4, deliverable 2).
 
 ### 3.2 The daemon launches supervised sessions
 
@@ -652,7 +693,9 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   treated as `ambiguous`: only the codes listed above as starting nothing
   may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
   resolves from its environment and configuration as well as from a flag is
-  not dropped silently either, since the daemon's task sees neither. A grant
+  not dropped silently either, since the daemon's task sees neither. A
+  provider key exported in the environment is carried and held in the vault
+  (§3.1 rule 3, operator decision 2026-12-10). A grant
   to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
   before anything starts, as `--auto-answer` does (the review found it was
   dropped, so the session ran without the question automation the launch
