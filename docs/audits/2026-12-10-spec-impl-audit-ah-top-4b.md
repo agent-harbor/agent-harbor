@@ -14,7 +14,7 @@ Only DIFFERS / MISSING / CONTRADICTS (and UNSPECIFIED that matters) are listed b
 |---|---|---|---|---|
 | specs/Glossary.md | 1197 | pending | | |
 | specs/Graph-Workflows.md | 1623 | done | 44 / 4 / 4 / 1 / 1 | see findings |
-| specs/Halt-Discovery.md | 730 | pending | | |
+| specs/Halt-Discovery.md | 730 | done | 37 / 3 / 3 / 0 / 1 | see findings |
 | specs/Halt-Mechanisms.md | 231 | done | 49 / 0 / 0 / 0 / 0 | none |
 | specs/Handling-AH-URL-Scheme.md | 1113 | pending | | |
 | specs/Hard-Credential-Enrollment-and-Transfer.md | 577 | done | 27 / 1 / 1 / 1 / 2 | see findings |
