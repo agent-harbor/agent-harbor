@@ -6,6 +6,7 @@
 //! Provides audio recording, transcription, and domain error correction.
 //! See `specs/Voice-Channel.md` for the full specification.
 
+pub mod ambient_commit;
 pub mod artifacts;
 pub mod backend;
 pub mod benchmark;
@@ -44,6 +45,12 @@ pub mod tts;
 pub mod vad;
 pub mod whisper_local;
 
+pub use ambient_commit::{
+    AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AmbientCommitGate, AmbientCommitRefusal,
+    AmbientConfirmation, AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError,
+    ConfirmedAmbientCommit, PendingAmbientCommit, ReadBackNonce, ReadBackPlaybackError,
+    is_confirm_utterance,
+};
 pub use artifacts::{VoiceArtifactKind, VoiceArtifactRecord, VoiceArtifactStore};
 pub use backend::{
     AsrBackend, AsrCapabilities, AsrStreamEvent, AsrStreamOptions, AsrStreamTranscriptEvent,

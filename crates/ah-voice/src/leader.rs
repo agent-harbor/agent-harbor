@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Leader phrase parsing for always-on voice prompts.
+//!
+//! This is a parser, not a gate. An accepted leader phrase says only that an
+//! utterance was addressed to Agent Harbor; it never implies a commit. What an
+//! always-on listener hears is ambient input, which a call, a visitor, a video
+//! or a recording can produce as well as the user, so the command text it
+//! yields commits nothing until it has been read back and confirmed through
+//! [`crate::ambient_commit`].
 
 /// Configures the spoken prefix accepted by the voice command path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +52,9 @@ pub struct LeaderPhraseResult {
 
 impl LeaderPhraseResult {
     /// Return whether the utterance matched and produced non-empty command text.
+    ///
+    /// Accepted means addressed to Agent Harbor, not confirmed: see
+    /// [`strip_leader_phrase`].
     pub fn accepted(&self) -> bool {
         self.command.is_some() && self.reject_reason.is_none()
     }
@@ -91,6 +101,12 @@ const MAX_FILLER_WORDS: usize = 2;
 /// whitespace between them ignored, and a word of five or more letters may
 /// differ by one edit, so transcription variants such as "Harbour" or a
 /// dropped letter still match.
+///
+/// The command it returns is what the speaker asked for, never permission to
+/// do it: this function never implies a commit. A command heard by an
+/// always-on listener goes to [`crate::ambient_commit::AmbientCommitGate::propose`],
+/// and only the [`crate::ambient_commit::ConfirmedAmbientCommit`] that a
+/// confirmation of its read-back yields may create a task.
 pub fn strip_leader_phrase(input: &str, config: &LeaderPhraseConfig) -> LeaderPhraseResult {
     let leader: Vec<&str> = words_of(&config.leader).collect();
     let suffix: Vec<&str> = words_of(&config.suffix).collect();
