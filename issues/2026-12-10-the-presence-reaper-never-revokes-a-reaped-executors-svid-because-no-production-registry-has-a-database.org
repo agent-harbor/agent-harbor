@@ -1,0 +1,105 @@
+#+TITLE: The presence reaper never revokes a reaped executor's SVID, because no production registry has a database
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-rest-server/src/executor_presence.rs, crates/ah-rest-server/src/dependencies.rs, crates/ah-cli/src/agent/access_point.rs, crates/ah-cli/src/daemon/runtime.rs
+  :kind: divergence
+  :severity: low
+  :source: tm-ah-hub, threat-model audit, 2026-12-10
+  :class: security
+  :spec: specs/Executor-Enrollment.md §6.7.1 (=Reaped=), §6.7.2
+  :END:
+
+* Observed
+
+  The reaper's revocation is guarded by =if let Some(db) = &self.db=
+  (=executor_presence.rs:1347-1353@f358c1fb7f=, the =Reaped= branch, calling
+  =revoke_reaped_executor_svids=). The field's doc comment says it is
+  "=None= in pure-FSM tests; set in production" (=:772-775=), but:
+
+  - =ExecutorPresenceRegistry::new= sets =db: None= (=:800-809=);
+  - =with_database= (=:1005-1008=) has no caller outside the test suite
+    (=tests/executor_presence_state_machine.rs=);
+  - every production registry is built with =new=:
+    =crates/ah-rest-server/src/dependencies.rs:6715@f358c1fb7f=,
+    =crates/ah-cli/src/agent/access_point.rs:2874= and =:3330=,
+    =crates/ah-cli/src/daemon/runtime.rs:6191=.
+
+  So reaping an executor never revokes its SVID. In addition, the access
+  point forgets a presence row when its connection drops, so the Lost →
+  Reaped path rarely runs at all. Executor SVIDs have no expiry unless the
+  deployment sets a lifetime. An executor that disappears therefore keeps a
+  usable identity until an admin runs =revoke_executor=. That identity is the
+  connection the hub sends work and credential grants to. Whoever holds a
+  reaped executor's SVID key keeps it usable: a stale process resurfacing on
+  the original host, a cloned disk image, or a thief of the identity files.
+
+  Severity: low. A control the spec states is in force does not run; a
+  copied or stolen executor SVID stays usable after its executor is reaped,
+  until an admin revokes it; SVIDs do not expire by default.
+
+* Expected
+
+  - =specs/Executor-Enrollment.md:2428-2433@f358c1fb7f= (§6.7.1 =Reaped=):
+    "The reaped executor's SVID is revoked so a stale process resurfacing on
+    the original host can't re-attach as the same identity."
+  - =specs/Executor-Enrollment.md:2467-2469= (§6.7.1, "Duplicate-identity
+    (incarnation) fencing"): "Combined with SVID revocation on =Reaped=, this
+    guarantees an SVID authorizes at most one live executor at a time."
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was run.
+
+  The files and lines above; they are unchanged at the current
+  origin/agents. The registry constructions were found by searching the
+  crates for =ExecutorPresenceRegistry::new= and =with_database=; the other
+  callers of =new= are tests or test harnesses. A second, independent reader
+  re-read them and confirmed that no production construction attaches a
+  database.
+
+* Suggested direction
+
+  Do not just wire =with_database= into the production registries; the
+  order of the fix matters.
+  The fix of all three is in a held security change; fix this record only
+  as part of that change, never on its own.
+
+  - Presence rows can be created by any organization member through the REST
+    heartbeat route, with a =vm_id= taken from the request body (the
+    heartbeat-route record under Related). The reaper revokes by the row's
+    =vm_id=, so that route would steer the revocation.
+  - A security record held until its fix lands must also be fixed first.
+
+  Fix those two first. Then make the reaper revoke by the serial of the
+  connection that registered the row, not by a free-text =vm_id=, and
+  attach the database in production.
+
+* Related
+
+  - =issues/2026-12-10-any-organization-member-can-register-and-refresh-presence-for-any-executor-id-through-the-heartbeat-route.org=
+    (must be fixed before this one).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Two tests in =crates/ah-rest-server=, asserting the expected behaviour (they
+  fail today and pass once fixed):
+
+  - A wiring test: the registry that =dependencies.rs= builds for a server
+    with a database (and the ones =access_point.rs= and =daemon/runtime.rs=
+    build) carries that database, so the =Reaped= branch reaches
+    =revoke_reaped_executor_svids=.
+  - An end-to-end presence test (beside
+    =tests/executor_presence_state_machine.rs=): enroll executor =E= through
+    the production construction path, let its row go Lost and then Reaped,
+    and assert that =E='s issued SVID row is revoked and that =E='s serial is
+    refused at its next =Hello=.
+
+  Control: an executor that reattaches within =reattach_window= is not
+  reaped and keeps a valid SVID; and an executor of another organization
+  under the same =vm_id= keeps its SVID when =E= is reaped.
