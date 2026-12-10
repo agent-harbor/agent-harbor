@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved -- the Glossary's Workspace Index names =ah spec bootstrap-index= and the seed's =[WORKSPACE-INDEX-DELTA]= hunks; only the live =ah agent notifications= delivery stays planned
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: crates/ah-cli/src/spec/bootstrap_index.rs (=bootstrap_index=); crates/ah-cli/src/spec.rs

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved -- the Glossary's Execution Strategy and Long-Horizon-Task-Execution.md § Loop State name the files the loop driver writes (=task-config.json=, =startup-decision.json=, =loop-state.json=, =loop-state-log.jsonl=) and place the selected strategy in =loop-state.json=
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: packages/loop-driver/src/dump/recorder.ts (=recordTaskConfig=, =recordStartupDecision=, =recordLoopState=)

@@ -1,3 +1,5 @@
+<!-- cspell:ignore webauthn -->
+
 # Glossary
 
 This glossary defines **canonical terminology** for Agent Harbor. Use these terms in
@@ -38,9 +40,16 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Terminal Outcome**
 
-- **Definition**: _How_ a unit of work ended — succeeded, failed, or cancelled.
+- **Definition**: _How_ a unit of work ended — succeeded, failed, cancelled,
+  stopped or interrupted. `stopped` and `interrupted` are the dormant ends: the
+  session can be resumed with its context (`ah session resume <id>`), and a
+  roll-up (a run, a fan-out's tally, a parent's outcome) counts them as
+  `cancelled`
+  ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 3).
 - **Code**: `TerminalOutcome` (`crates/ah-notification-routing/src/agent_session_producers.rs`),
-  read from a status by `TerminalOutcome::from_status`.
+  read from a status by `TerminalOutcome::from_status`; `TerminalOutcome::resumable`
+  marks the dormant two, and `TerminalOutcome::folded` gives a roll-up's word.
 - **Notes**: A strict **subset** of the terminal statuses. `finished` and
   `reclaimed` are terminal and carry no outcome, so `from_status` answers `None`
   for both; a caller that needs the verdict reads the run's report, and a caller
@@ -52,7 +61,7 @@ refer to the canonical term and include the legacy name in parentheses.
   released — a sub-session whose agent has exited while its workspace is still
   held.
 - **Code**: `SessionStatus::Finished`; written by
-  `ReviewRunSessions::reviewer_work_ended`.
+  `RunSessions::reviewer_work_ended` (`crates/ah-cli/src/run_sessions.rs`).
 - **Notes**: Terminal, so monitors leave on it; **not** released, so in-use
   guards (`ah_local_db`'s `starting_point_in_use` and the tombstone claims
   beside it) must still count it. Not the same thing as the `session.finished`
@@ -303,7 +312,7 @@ refer to the canonical term and include the legacy name in parentheses.
 **Enabled Practice**
 
 - **Definition**: A development convention a user opts into, delivered as an **Extension** that declares `categories = ["practice"]`. It may contribute prompt fragments, owned schedules and persistent agents, and may fill an exclusive slot such as `branching-model`.
-- **Code**: Planned; enabled with `extensions.<name>.enabled`. No code yet.
+- **Code**: An Extension of the registered `practice` category (`REGISTERED_CATEGORIES`, `crates/ah-extensions/src/schema.rs`), enabled with `extensions.<name>.enabled`. The built-in practices are under `ah-lib/extensions/` (the default-enabled `spec-driven-development`, and opt-in ones such as `feature-branches`), loaded by `BuiltinCatalog` (`crates/ah-extensions/src/builtin.rs`). Planned: practice-owned schedules and persistent agents (EP5 and EP11 of `milestones/2026-10-06-Enabled-Practices.milestones.org`).
 - **Notes**: See [Enabled-Practices.md](Enabled-Practices.md). Not a skill (a capability an agent may invoke) and not a separate configuration namespace.
 
 ## Memory & Knowledge
@@ -332,9 +341,9 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Heartbeat**
 
-- **Definition**: A periodic, proactive invocation of the Manager Agent to check on in-progress tasks, surface issues, and suggest actions. Triggered automatically by the server on a configurable interval, not by user request.
-- **Code**: `HeartbeatPolicy` trait.
-- **Notes**: Configurable interval (default 30 minutes). Can also be triggered by task completion, error thresholds, or idle detection. `ah manager heartbeat` provides on-demand triggering for scripting and debugging.
+- **Definition**: A proactive invocation of the Manager Agent to check on in-progress tasks, surface issues, and suggest actions, not made by user request. The events that call for a decision wake the manager (a question asked, a session finished, feedback received, an error threshold and the others of [Manager-Agent.md → Triggers](Manager-Agent.md#triggers)); a timer is only a fallback.
+- **Code**: `ManagerHeartbeatRunner` (`packages/loop-driver/src/manager-heartbeat.ts`), the heartbeat decision the `SMART` strategy runs after each implementation session (`packages/loop-driver/src/strategies/smart-loop.ts`). Planned (`HeartbeatPolicy`, Manager-Agent.md).
+- **Notes**: The fallback timer wakes a manager after 4 hours without another wake (`heartbeat_interval_secs = 14400`, [Manager-Agent.md → Configuration](Manager-Agent.md#configuration)). `ah manager heartbeat` provides on-demand triggering for scripting and debugging.
 
 **Dreaming Session**
 
@@ -374,13 +383,13 @@ refer to the canonical term and include the legacy name in parentheses.
 **Workspace Index**
 
 - **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent notifications` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
-- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent notifications`.
+- **Code**: Generated by `ah spec bootstrap-index` (`crates/ah-cli/src/spec/bootstrap_index.rs`). Each spawned Manager's seed carries it, with its edits since the baseline as `[WORKSPACE-INDEX-DELTA]` hunks (`crates/ah-manager-agent/src/seed.rs`). Planned: delivering its edits live into `@fleet-manager` / `@campaign-manager:<name>` through `ah agent notifications` (`workspace_index.delta`).
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
 
 **Manager Journal**
 
 - **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where spawned Manager sessions record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, appended to every spawned Manager session's seed in a fixed order, and moved out of the seed by age at a zero-compaction rolling restart, which shifts the seed's baseline (`FM-AREQ22`..`FM-AREQ26`; operator decision, 2026-11-13).
-- **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint`.
+- **Code**: Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/`, validated by `ah lint` (the `manager-journal-entry` rule set: `ah_domain_types::manager_journal` against `ah-lib/specs/manager-journal.schema.toml`) and read into the seed by `crates/ah-manager-agent/src/seed_source.rs`.
 - **Notes**: See [Manager-Agent.md](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
 
 ## Communication
@@ -388,8 +397,8 @@ refer to the canonical term and include the legacy name in parentheses.
 **Communication Channel**
 
 - **Definition**: An abstract interface for delivering messages between Agent Harbor and users. Each channel implements `send()`, `receive()`, and `subscribe()` with declared capabilities (rich content, real-time, threading).
-- **Code**: `CommunicationChannel` trait.
-- **Notes**: See [Communication-Channels.md](Communication-Channels.md). Built-in channels: CLI, WebUI, REST API. Future: Slack, email, voice.
+- **Code**: `CommunicationChannel` trait (`crates/ah-core/src/communication.rs`).
+- **Notes**: See [Communication-Channels.md](Communication-Channels.md). Built-in channels: CLI, WebUI, REST API, the launcher and the tray (`CliChannel`, `WebUiChannel`, `RestApiChannel`, `LauncherChannel`, `TrayChannel`). Slack, email and Telegram are channels too (`SlackChannel`, `EmailChannel`, `TelegramChannel` in `ah-core`), and so is voice (the **Voice Channel**, `VoiceChannel` in `ah-voice`).
 
 **Voice Channel**
 
@@ -507,7 +516,7 @@ agentic` sits inside.
 **Execution Strategy**
 
 - **Definition**: The approach the Start-Up Agent / Manager Agent selects for a task. One of: ONE-OFF (single session), PLANNING (milestone-driven iteration), RESEARCH (web search then plan), CUSTOM LOOP (specialized iteration), or SPEC_WRITING (generate specs then plan).
-- **Code**: Stored in `.ah/loop-state/loop-config.json`, not in the database.
+- **Code**: Not in the database: in the files the **Loop Driver** writes to its dump directory under `.ah/loop-state/` (`packages/loop-driver/src/dump/recorder.ts`). The Start-Up Agent's decision is `startup-decision.json` (`StartupDecision`), the selected strategy is `strategy` in `loop-state.json` (`LoopState`), and a strategy forced instead of the Start-Up Agent's choice is `forceStrategy` in `task-config.json`.
 
 **Loop Driver**
 
@@ -539,7 +548,7 @@ agentic` sits inside.
 **Sandbox Kind**
 
 - **Definition**: The backend that hosts an execution: `disabled`, `local` (the platform's native sandbox), `devcontainer` or `vm`.
-- **Code**: `sandbox_type: String` in `ah-cli` today; `SandboxBackend` in `ah-domain-types` (planned).
+- **Code**: `SandboxKind`, and `SandboxBackend` (a kind with its backend-specific fields), in `ah_domain_types::sandbox` (`crates/ah-domain-types/src/sandbox.rs`).
 - **Notes**: Not a sandbox profile, though each kind has a built-in profile of the same name. The executor capability field `sandbox_profiles` carries kind names. No kind wraps an external sandbox tool. See [Sandbox-Profiles.md](Sandbox-Profiles.md#sandbox-kinds).
 
 **Sandbox Profile**
@@ -557,7 +566,7 @@ agentic` sits inside.
 **Sandbox Spec**
 
 - **Definition**: The resolved, validated description one execution runs under, produced from flags, configuration and a profile. The only sandbox input backends and the execution core accept.
-- **Code**: `SandboxSpec` in `ah-domain-types` (planned).
+- **Code**: `SandboxSpec` in `ah_domain_types::sandbox` (`crates/ah-domain-types/src/sandbox.rs`), resolved by `ah_config_types::sandbox_profiles::resolve_sandbox_spec`; every launching command reduces its flags to one through `crates/ah-cli/src/sandbox_selection.rs`.
 - **Notes**: See [Sandbox Spec](Sandboxing/Sandbox-Spec.md).
 
 **Confinement Profile**
@@ -768,7 +777,7 @@ and key commitment" / "Two-Secret Key Derivation".
   (`InboundAddress`).
 - **Code**: `EnrollFactor` (`crates/ah-credentials/src/enrollment.rs`),
   `VaultTwoFactorStore` (`crates/ah-credentials/src/two_factor.rs`),
-  `SoftTokenCredential` (`crates/ah-authenticator/src/soft_token.rs`),
+  `SoftTokenCredential` (`crates/ah-authenticator/src/webauthn_soft.rs`),
   `InboundAddress` (`crates/ah-credentials/src/email_link.rs`).
 - **Notes**: Strictly optional (`LoginAutonomy::StoredFactors`). Because compromise
   of a hard credential can lead to account takeover rather than bounded inference
@@ -833,8 +842,11 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   working resources — workspaces, dashboards, the repository catalog, and
   sessions — and to which executors are made available. Team membership
   determines access. A team belongs to exactly one organization.
-- **Code**: `teams` / `team_members` (planned — see
-  [Organizations-and-Teams.md](Organizations-and-Teams.md)). Distinct from
+- **Code**: The `teams` / `team_members` tables (the genesis migration,
+  `crates/ah-local-db/migrations/20260921000001_genesis.up.sql` and its
+  `postgres/` twin) and the team membership store
+  `crates/ah-local-db/src/team_members.rs`; see
+  [Organizations-and-Teams.md](Organizations-and-Teams.md). Distinct from
   `vault_team_members` (a credential-vault key directory) and from the
   org-member manager currently mislabeled "team".
 - **Notes**: `team_id` is an ownership **sub-scope** on team-owned resources,
@@ -947,7 +959,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   capabilities) together with the executors that satisfy it and the ready work
   that needs it. Balance is computed per pool, because work that needs macOS
   cannot use idle Linux executors.
-- **Code**: Planned. No code yet.
+- **Code**: `RequirementClass` and its `pool_id` (`crates/ah-fleet-balance/src/pools.rs`); each pool's `PoolBalance` (`ah_rest_api_contract::fleet_balance`) in the snapshot that `GET /api/v1/fleet/balance` serves.
 - **Notes**: See [Balance-Model.md → Capacity pools](Fleet-Balance/Balance-Model.md#capacity-pools).
   Work without requirements is in the pool `any`.
 
@@ -956,7 +968,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Definition**: The unit of the balance: the number of agent sessions a
   resource could keep running for the balance horizon (default 5 hours),
   counting those already running.
-- **Code**: Planned. No code yet.
+- **Code**: The unit of `Supplies` (`crates/ah-fleet-balance/src/state.rs`) and of every supply `BalanceModel::snapshot` (`ah-fleet-balance`) reports.
 - **Notes**: See [Balance-Model.md → The common unit](Fleet-Balance/Balance-Model.md#the-common-unit).
   Not a concurrency limit and not a session count.
 
@@ -965,7 +977,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Definition**: The one of inference, compute, backlog and operator capacity
   whose sustainable sessions are fewest in a pool, and which therefore sets the
   pool's throughput. (Operator capacity proposed 2026-11-24.)
-- **Code**: Planned. No code yet.
+- **Code**: `binding_resources` and `Resource` (`crates/ah-fleet-balance/src/state.rs`); a pool's `state` in the snapshot names it.
 - **Notes**: See [Balance-Model.md → Binding resource and state](Fleet-Balance/Balance-Model.md#binding-resource-and-state).
   Distinct from the **bottleneck** named by Fleet-Capacity's backlog-pressure
   signal, which the balance model generalizes.
@@ -974,7 +986,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 
 - **Definition**: A pool's binding resource together with its size: the
   sustainable sessions it would have to grow by before the next resource binds.
-- **Code**: Planned. No code yet.
+- **Code**: `deficit_sessions` (`crates/ah-fleet-balance/src/state.rs`), reported as a pool's `deficit_sessions` in the snapshot.
 - **Notes**: See [Balance-Model.md → Deficits](Fleet-Balance/Balance-Model.md#deficits).
   A backlog deficit means too little ready work, not too much.
 
@@ -982,7 +994,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 
 - **Definition**: Capacity whose value is lost if it goes unused: quota that
   resets unused, and rented executors that idle.
-- **Code**: Planned. No code yet.
+- **Code**: `PerishableSurplus` (`ah_rest_api_contract::fleet_balance`), listed by `BalanceModel::snapshot` from `inference::quota_resetting_unused` and the rented executors left idle (`crates/ah-fleet-balance/src/balance.rs`).
 - **Notes**: See [Balance-Model.md → Perishable surplus](Fleet-Balance/Balance-Model.md#perishable-surplus).
   Idle owned machines are slack, not perishable surplus.
 
@@ -1045,7 +1057,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   more compute and give it back: their situation, the options they consider,
   how they read Agent Harbor's measurements, and which steps agents and people
   take. Acquisition reviews follow it.
-- **Code**: Planned. Configured by `fleet.compute-acquisition.guide-path`.
+- **Code**: The REST server reads it from `fleet.compute-acquisition.guide-path` (`compute_acquisition_guide`, `crates/ah-rest-server/src/config.rs`) and prepares compute orders from it (`POST /api/v1/compute-orders`, `crates/ah-rest-server/src/compute_orders.rs`).
 - **Notes**: Written with the ah-lib guide
   [Acquiring-Compute.md](../ah-lib/guides/Acquiring-Compute.md) and its template.
   Agent Harbor defines the measurements, not the decision rule.
@@ -1130,7 +1142,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   operator can keep supplied with answers, approvals, reviews and decisions
   over the balance horizon, in sustainable sessions. Measured primarily by
   the operator's response latency and the time sessions wait on them.
-- **Code**: Planned. No code yet.
+- **Code**: `operator_supply` and `OperatorSupply` (`crates/ah-fleet-balance/src/operator.rs`) compute it as `O` from `OperatorInput`. Planned: a source of the operator signals; until one exists the server's `UnmeasuredOperator` reports the verdict `unknown`.
 - **Notes**: Proposed 2026-11-24. See [Operator-Capacity.md](Fleet-Balance/Operator-Capacity.md)
   and [Balance-Model.md → Operator supply](Fleet-Balance/Balance-Model.md#operator-supply-o).
   It describes a workload against a person's time, not the person.
@@ -1141,7 +1153,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   own activity: handling time, time in surfaces, input volume and estimated
   reading (viewport or gaze). Collected on the operator's own machine and
   shared beyond it only by their own choice.
-- **Code**: Planned. No code yet.
+- **Code**: `AttentionSignals` (`crates/ah-fleet-balance/src/inputs.rs`), the input the balance model computes `a` and `A_present` from. Planned: collecting them; the server passes `AttentionSignals::None` (`UnmeasuredOperator`).
 - **Notes**: See [Operator-Capacity.md → Privacy and consent](Fleet-Balance/Operator-Capacity.md#privacy-and-consent).
   Response latency and waiting are not attention signals: they are derived
   from session states the server already keeps.

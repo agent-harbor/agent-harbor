@@ -72,10 +72,15 @@ The TypeScript layer is **higher-level execution logic** that orchestrates agent
 
 - **Start-Up Agent**: Analyzes the incoming task and selects an execution strategy (ONE-OFF, PLANNING, RESEARCH, CUSTOM LOOP, or SPEC_WRITING). For custom strategies, it can modify the loop driver implementation itself.
 
-- **Loop State**: Strategy-specific state (current iteration, phase, custom configuration) is managed by the TypeScript code in **files**, not in the database. The loop driver is given a directory (typically `.ah/loop-state/`) where it can write:
-  - `loop-config.json`: Strategy selection and custom loop configuration
-  - `loop-state.json`: Current iteration, phase, and progress markers
+- **Loop State**: Strategy-specific state (current iteration, phase, custom configuration) is managed by the TypeScript code in **files**, not in the database. The loop driver is given a directory (`--dump`; `ah task` passes `.ah/loop-state/`) and writes each run's files to a dump directory of its own inside it (`createDumpPath`, `packages/loop-driver/src/dump/recorder.ts`):
+  - `task-config.json`: The loop configuration (`LoopConfig`), including custom loop configuration (`customLoop`) and a strategy forced instead of the Start-Up Agent's choice (`forceStrategy`)
+  - `startup-decision.json`: The Start-Up Agent's strategy selection and its reasoning (`StartupDecision`)
+  - `loop-state.json`: The selected strategy (`strategy`), current iteration, phase, and progress markers (`LoopState`)
+  - `loop-state-log.jsonl`: The state machine's phase transitions
+  - `recovery-metadata.json`: What `LoopDriver.recover` reads back, written when the loop pauses
   - Custom files for strategy-specific needs
+
+  Beside these, the dump records the REST API and SSE traffic (`api-traffic/`), each session's prompt, transcript and result (`sessions/`), status-file snapshots, feedback requests and a `SUMMARY.md`.
 
 - **Flexibility**: Since the TypeScript layer can be customized per task, the JSON/filesystem approach offers full flexibility. Different execution strategies can maintain different state shapes without schema changes.
 

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: resolved -- the Glossary's Terminal Outcome lists all five outcomes, =stopped= and =interrupted= as the resumable dormant ends (decision 3)
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
   :area: crates/ah-notification-routing/src/agent_session_producers.rs (=TerminalOutcome=, =TerminalOutcome::from_status=)
