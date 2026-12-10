@@ -272,6 +272,7 @@
     - [ ] The canary: the session pushes =claude/canary-<account>=, the launch host deletes it (CLD-AREQ5); the preflight table's =canary= row matches.
     - [ ] =AccountLogins= materializes the held login under the held lock before each preflight, launch and watch pass (CLD-M3's open deliverable).
     - [ ] Launches run in the account's ah-cloud environment (remote.defaultEnvironmentId), on an onboarded config dir (onboarding_required otherwise), and report the container limit as capacity_refused (launch and send).
+    - [ ] Launch is usable as the main path: a repository is preflighted on its first launch, headroom is checked per launch (--batch-size 1), a preflight lists up to 512 repositories, and headroom-floor may be 0 (drain before claim).
     - [ ] A macOS aarch64 binary handed to m1-mini (=~/ah/cloud-ops/bin/ah=); one account minted, materialized, listed and preflighted live.
 
 *** Verification
@@ -304,6 +305,9 @@
       status: pending
     - test_name: launch_past_the_container_limit_is_capacity_refused
       description: a failed provision with org_container_limit (the captured event) makes the launch refuse as capacity_refused and records the session failed
+      status: pending
+    - test_name: a_repository_is_preflighted_on_its_first_launch
+      description: a launch into a repository the account's fresh, passing preflight did not check runs repo-access for it, records the preflight again with it (age kept) and launches; a repository that fails refuses as repo_access_failed
       status: pending
     - test_name: live_full_login_lists_sessions
       description: on m1-mini, a full login minted for one account lists its cloud sessions with HTTP 200 and passes ah cloud preflight against agent-harbor/ah-cloud-canary (live)
