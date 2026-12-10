@@ -181,8 +181,13 @@ Baseline requirements:
 - `local`: the platform's native sandbox. On Linux this is `sandbox-core` (user,
   mount, PID, network and IPC namespaces, cgroups v2, seccomp, dynamic file
   access control; see [Local-Sandboxing-on-Linux](Sandboxing/Local-Sandboxing-on-Linux.md)).
-  macOS uses Seatbelt and Windows uses AppContainer plus Job Objects
+  macOS uses Seatbelt. Windows uses Detours interposition hooks inside each sandboxed
+  process plus a session Job Object, with AppContainer as the hardened mode (not yet
+  selectable; [issue](../issues/2026-12-10-the-windows-sandboxs-appcontainer-mode-cannot-be-selected-because-sandbox-mode-is-an-alias-of-mode.org))
   ([macOS](Sandboxing/Local-Sandboxing-on-macOS.md), [Windows](Sandboxing/Local-Sandboxing-on-Windows.md)).
+
+  approval: pending (agent-proposed: the Windows mechanism as the code builds it at `agents` @ 3f2dea326c)
+
 - `devcontainer`: an OCI dev container (Docker or Podman), with an image.
   A session fork can target a new container of this kind
   ([Devcontainer-Forking.md](Devcontainer-Forking.md)).

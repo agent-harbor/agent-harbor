@@ -4,12 +4,14 @@
 
 ## Implementation Status
 
-- Status: Implemented (`✓`)
-- Dual-mode architecture (interpose Detours hooks & AppContainer): `✓` ([`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
+- Status: Partly implemented (`🚧`)
+- Dual-mode architecture (interpose Detours hooks & AppContainer): `🚧` ([`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows)). Interpose mode runs; AppContainer mode cannot be selected ([issue](../../issues/2026-12-10-the-windows-sandboxs-appcontainer-mode-cannot-be-selected-because-sandbox-mode-is-an-alias-of-mode.org)).
 - WinFsp Filesystem Provider: `✓` ([`crates/agentharborfs-winfsp-host`](../../crates/agentharborfs-winfsp-host))
-- Job Object Resource Governance: `✓` ([`crates/ah-sandbox-windows/src/job.rs`](../../crates/ah-sandbox-windows/src/job.rs))
+- Job Object Resource Governance: `🚧` ([`crates/ah-sandbox-windows/src/job_object.rs`](../../crates/ah-sandbox-windows/src/job_object.rs)). The session Job Object ends the session's processes together and sets no process, memory or CPU limit ([issue](../../issues/2026-12-10-the-windows-sandbox-session-job-object-sets-no-process-memory-or-cpu-limit.org)).
 - Path Policy & Blacklisting: `✓` ([`crates/ah-sandbox-windows/src/cache_paths.rs`](../../crates/ah-sandbox-windows/src/cache_paths.rs), [`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
+
+approval: pending (agent-proposed: the overall status and the dual-mode and Job Object rows match the code at `agents` @ 3f2dea326c)
 
 ---
 
