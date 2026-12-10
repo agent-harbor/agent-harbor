@@ -134,20 +134,34 @@
    :END:
 
 *** Deliverables
-    - [ ] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
-    - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
+    - [X] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
+    - [X] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
 
 *** Verification
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+      status: passing 2026-12-10 on 7d5ec23343, as =it= (=yarn workspace ah-webui-ssr-sidecar run test:run src/components/activity-feed/__tests__/feed-authors.test.ts=: 10 of 10). Flipped to =it= over the previous =humanAuthor= (5d6b75d5e1) it failed as the =it.fails= recorded: roles =[self, operator, self]=, expected =[self, operator, operator]=.
+
+*** Implementation Details
+    - =humanAuthor= makes a user input =self= only when its =user_id= is the viewer's (=FeedOptions.self.id=); an input with no =user_id= is =self= only while =Context.otherHuman= is false. Otherwise the row is an =operator= named by its =user_name=, or "Unknown" with the initials =?= (=UNKNOWN_HUMAN=). =SELF_NAMES= and the display-name match are gone.
+    - =Context.otherHuman= is computed once in =toFeedItems=: the session's human participants (=humanParticipants=: the =user_id= of every =user_input=, the =participant_id= of every =session_resumed=, plus =FeedOptions.owner= when given) include an id other than the viewer's (ids compared trimmed). With no viewer id (no page passes =self= today), any account id is another participant.
+    - A =user= row whose event belongs to a sub-agent call (=parent_tool_use_id=) is the sub-agent's (=authorOf=), never a human's: a sub-agent follow-up the sub-agent merge does not absorb would otherwise be an operator named =native-session= in a shared session.
+    - =FeedOptions.owner= and the app's =ActivityFeed= prop =owner= carry the session owner's account id. No page passes it yet: the session the WebUI reads (=Session= in js-libs/rest-client) has no owner field (see Outstanding Tasks).
+    - The authors-and-models story fixture renders the same authors before and after (checked with and without its viewer).
+    - Tests added beside the named one (=feed-authors.test.ts=, 10 in all): a session another account owns, one the viewer owns, an unattributed input with a user name in a shared session, a display name equal to the viewer's on another account, a resumer as a participant, no viewer account, the viewer's id across spaces, and a sub-agent input in a shared session. Each fix's tests failed before it (08c294659f: four of six on 5d6b75d5e1; 7d5ec23343: three of the four new ones on 419fd3225f).
+    - Reviewed in the cloud session; its findings (resumer, sub-agent inputs, untrimmed id) are fixed in 7d5ec23343.
 
 *** Key Source Files
-    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
+    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =humanParticipants=, =FeedOptions.owner=, =Context.otherHuman=.
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the =owner= prop, passed to =toFeedItems=.
+    - webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts - the authorship tests.
 
 *** Outstanding Tasks
-    - [ ] Make the test above pass and change its =it.fails= to =it=.
+    - [X] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] Decision for the owner: where does the WebUI learn a session's owner and its viewer? The session API's =Session= has no owner field and no page passes =owner= or =self= to =ActivityFeed= (=SharedSessionView= accepts =participants= with =role: 'owner'=, which =SharedSessionPageView= does not pass). Until a page passes them, a follower of another account's session whose events carry no account ids still sees the owner's unattributed inputs as "You".
+    - [ ] Not changed (WBG-M4's code): an answered question's =answeredBy= is set by a =session_resumed= participant and then overwritten by the next user input's author; with the resumer now a participant, an unattributed answering input reads Unknown rather than the resumer.
+    - [ ] Not run in the cloud session: =src/components/activity-feed/__tests__/gui-styles.test.ts= and =pipe-bytes.test.tsx=, whose recorded fixtures need =ah= from the dev shell; the Storybook captures of the multi-author stories. They run on the fleet host at landing.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
@@ -156,20 +170,41 @@
    :END:
 
 *** Deliverables
-    - [ ] =.af[data-dimmed]= (=webui/shared/src/components/activity-feed/activity-feed.css=) draws the row's text in =--text-muted= and fades only its marks, avatars, rails and card fills to 45 %, instead of =opacity: 0.45= on the whole row ([[file:../specs/Design-System/WebUI/activity-feed.md][activity-feed.md]] FEED-40).
+    - [X] =.af[data-dimmed]= (=webui/shared/src/components/activity-feed/activity-feed.css=) draws the row's text in =--text-muted= and fades only its marks, avatars, rails and card fills to 45 %, instead of =opacity: 0.45= on the whole row ([[file:../specs/Design-System/WebUI/activity-feed.md][activity-feed.md]] FEED-40).
 
 *** Verification
     - test_name: keeps every text token at 3:1 on the page in every theme
       file: webui/app/src/__tests__/theme-contrast.test.ts
       description: For every theme, the text of a dimmed row (each text token, or the dimmed rule's own colour, at the rule's opacity over =--surface-page=) is at least 3:1 on the page. Control: the file's other tests hold the undimmed tokens to 4.5:1.
-      status: failing (expected): committed as =it.fails= in the describe "dimmed fork rows (FEED-40)"; on 2026-12-01 the body failed with 26 token/theme pairs under 3:1 (light primary 2.92, daylight primary 2.75, solar-light primary 2.55, dusk primary 2.77; secondary or muted text in every theme). The fix flips it to =it=.
+      status: passing 2026-12-10 on 4be9179cbd, as =it= in the describe "dimmed fork rows (FEED-40)" (=yarn workspace ah-webui-ssr-sidecar run test:run src/__tests__/theme-contrast.test.ts=: 105 of 105; first passing on 5d6b75d5e1). Before the fix, flipped to =it= on =agents= 0bd84ae1f, it failed with the same 26 token/theme pairs under 3:1 the =it.fails= recorded on 2026-12-01 (light primary 2.92, daylight 2.75, solar-light 2.55, dusk 2.77; secondary or muted text in every theme).
+    - test_name: keeps an answered question’s unchosen choice and a low-priority plan entry at full strength
+      file: webui/app/src/components/activity-feed/__tests__/dimmed-row-opacity.test.tsx
+      description: A dimmed row with the feed's stylesheet loaded holds an answered question's choices and a PlanCard with a low-priority entry; no text outside a mark inherits an opacity below 1, so =--text-muted= keeps its 4.5:1. Control: a disabled choice outside a dimmed row keeps its 0.75.
+      status: passing 2026-12-10 on 4be9179cbd (2 of 2). On 86186e4b0a's stylesheet it failed: "Unchosen option", the low-priority entry and its "○" at 0.75 (3.22:1 in the light theme).
+
+*** Implementation Details
+    - =.af[data-dimmed]= sets =color: var(--text-muted)= and no =opacity=; a descendant rule forces every text in the row (inline author colours, links, status words, highlighted code) to =--text-muted= with =!important=, except inside marks.
+    - Fills, edges and guide rails fade by token swap: =[data-activity-feed]= computes a faded variant (=--af-dimmed-*=, at =--af-dimmed-fade=, 0.45) of each fill and edge token a row or a page card draws with: the feed's own (=--af-surface=, =--af-surface-2=, =--af-edge=, =--af-guide=, the stage panel's =--af-pipe-panel-bg= and =-edge=), the theme's (=--surface-hover=, =--surface-inset=, =--surface-overlay=, =--border-default=, =--border-subtle=, =--border-interactive=, =--brand-light=, =--question-bg=, =--question-border=, =--question-chip-bg=, =--diff-add-bg=, =--diff-del-bg=, =--output-error-bg=) and Tailwind's status tints (=--color-status-{error,success,waiting,warning}-bg=). The dimmed row swaps them in, re-points the =--af-d-*= aliases and Tailwind's plain aliases (=--color-surface-hover=, =--color-bdr=, ...) at the swapped tokens. Computed once at the feed's root, a dimmed row nested in a dimmed row fades once.
+    - Literal tints scale by =--af-fill= (1 by default, the fade in a dimmed row): the author-tinted bubbles, the stage chips (stage-panel.css), inline code (markdown.css), the code gutter (=--af-code-rule=) and a sub-agent's drill-down tint (a lane colour). A choice's chosen or recommended edge fades by its own rule. The hover fill (=--af-hover=), the open option (=--question-bg-open=) and the command line's tints (=--cmd-inlay-bg=, =--cmd-stop-bg=, =--cmd-stop-border=) are swapped too.
+    - Tailwind's solid colours (=--color-brand-primary=, =--color-status-*= including =-waiting-fill=, =--color-question-edge=) are faded the same way and swapped in, so a page card's =bg-status-success/15=, =bg-brand-primary/5=, a status dot, the radio dot and the plan's progress fill fade once. The row's text is =--text-muted= whatever colour they give it. Inside a mark they are swapped back (and =--color-bdr-interactive= with them, from =--af-raw-border-interactive=), so a mark fades once, by its opacity.
+    - The faded mixes are =in oklab=: =in oklch= drops the hue of a near-grey token mixed with =transparent= in Chromium and tints it warm.
+    - Marks and avatars (=.af-mark=, =.af-lead=, =.af-pipe-note-dot=, the question label's mark, and a page card's =[data-mark]=: the question's waiting dot, an option's check disc, the delegation card's progress fill) keep their colours, glyphs included, and take the fade as their own =opacity=.
+    - No text in the row fades by an opacity of its own: an answered question's other choices (=.af-choice:disabled=, 0.75) and a low-priority plan entry (=opacity-75=) are at 1 in a dimmed row, since 0.75 of =--text-muted= is 3.22:1 in the light theme.
+    - A page card (=ActivityCard=, =[data-testid='activity-card']=) dims itself with =opacity-50 grayscale-[30%]= where it stands alone; inside a dimmed feed row that whole-card fade is cancelled and its fills fade through the swapped tokens.
+    - Reviewed twice in the cloud session. The first review's findings (page-card fills, the chosen check muted on its disc, fills outside the swapped tokens) are fixed in c903dbc7c0; the second's (Tailwind opacity-modifier tints and unmarked marks at full strength, the unchosen disc faded twice, text faded by =opacity: 0.75=, the oklch hue shift, the hover fill and code gutter) in 4be9179cbd, checked in Chromium in all 11 themes against c903dbc7c0: each of those tints at 45 % of its alpha, both option discs at full colour and opacity 0.45, no text below opacity 1, and no computed difference outside dimmed rows. Checked in Chromium on hand-built pages over the feed, stage and Markdown CSS: row opacity 1; text =--text-muted=; marks 0.45 with their colours; bubble, strip, card field, status tint, inline code and stage chip alphas at 45 % of the undimmed ones; a nested dimmed row equal to its parent; undimmed rows unchanged.
+    - Not changed: hover in a dimmed row restores no text colour (the text stays muted); a disabled detail action keeps its own =opacity= (=.af-d-action:disabled=), which WCAG exempts; a plan entry's =bg-surface-page/30= (the page's own colour) is not faded.
 
 *** Key Source Files
-    - webui/shared/src/components/activity-feed/activity-feed.css - =.af[data-dimmed]=.
-    - webui/app/src/__tests__/theme-contrast.test.ts - the theme token contrast checks.
+    - webui/shared/src/components/activity-feed/activity-feed.css - =.af[data-dimmed]= and its descendant rules; the faded tokens in =[data-activity-feed]=; =--af-fill= in the bubbles.
+    - webui/shared/src/components/activity-feed/stage-panel.css, webui/shared/src/components/markdown/markdown.css - =--af-fill= in the stage chips and inline code.
+    - webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx - =data-mark= on the waiting dot and an option's check disc.
+    - webui/shared/src/components/task-details/HarnessActivityCards.tsx - =data-mark= on the delegation card's progress fill.
+    - webui/app/src/__tests__/theme-contrast.test.ts - the theme token contrast checks; the dimmed rows' test is =it=.
+    - webui/app/src/components/activity-feed/__tests__/dimmed-row-opacity.test.tsx - no text in a dimmed row inherits an opacity below 1.
 
 *** Outstanding Tasks
-    - [ ] Make the test above pass and change its =it.fails= to =it=.
+    - [X] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] Not run in the cloud session: the Storybook captures that show dimmed rows (=pages-taskdetails--card-fork-mode=, =--card-fork-stuck-top=, =--card-fork-stuck-bottom=) and =src/pages/__tests__/task-details-fork.test.tsx=, whose fixture needs =ah= from the dev shell; they run on the fleet host at landing.
 
 ** WBG-M8: An invitation opened under another account says so
    :PROPERTIES:
@@ -249,18 +284,29 @@
    :END:
 
 *** Deliverables
-    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+    - [X] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
 
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
+      file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
-      status: pending
+      status: passing 2026-12-10 on cb0ba4b886 (=yarn workspace ah-webui-ssr-sidecar run test:run src/pages/workspace-index=: 19 of 19, with WBG-M14's crumb tests; first passing on ec0c33108e, and with the review's AREQ-count fix on 86186e4b0a). Written first, it failed on 08c294659f: ='45 of 60 issues'= for a truncated answer; its control passed.
+
+*** Implementation Details
+    - =createWorkspaceIndexPageVM= exposes =truncated()=, the current tab's loaded list =truncated= flag, and =INDEX_FILE_LIMIT= (5,000, Agentic-Issue-Tracking.md § The Daemon's In-Memory Index).
+    - A truncated issue answer's count reads =N of the first 5,000 indexed=, the noun after it as before (screen-reader only below 1024 px). A truncated AREQ answer keeps =N of M AREQs=: the limit counts spec files, and an AREQ is a card in one, so "the first 5,000 AREQs" would be false (see Outstanding Tasks). On either tab a one-line notice under the toolbar (=workspace-index-truncated=, =role="note"=, 12 px in =--text-secondary= per WSI-63) says the workspace's other issue or spec files are not indexed, so no filter can find them. Neither shows while the list loads or failed.
+    - Tests beside the named one: its control (=a_complete_issue_list_shows_its_total_and_no_index_notice=) and the AREQ tab (=a_truncated_areq_list_keeps_its_total_and_names_spec_files_in_its_notice=).
+    - Reviewed in the cloud session; the AREQ count and the notice's wording are fixed in a follow-up commit.
 
 *** Key Source Files
-    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=) and the notices.
+    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=, or of the first 5,000 indexed) and the notices.
+    - webui/app/src/pages/workspace-index/workspace-index-page-vm.ts - =truncated()=, =INDEX_FILE_LIMIT=.
+    - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the page tests.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's page.
+    - [X] Write the test above first; it fails on today's page.
+    - [ ] Decision for the owner: what does the AREQ tab's count say when the spec index is truncated? WSI-13's example (=809 of the first 5,000 indexed=) is the issue tab's; this change keeps =N of M AREQs= there and lets the notice name the spec files.
+    - [ ] Check on the fleet host: the =Truncated= story (stories/pages/WorkspaceIndex.stories.tsx) now shows the notice; at phone width the longer issue count (=N of the first 5,000 indexed=) may not fit the toolbar's first row beside the tabs and the sort (the =NarrowPhone= story is not truncated). Not rendered here.
 
 ** WBG-M12: At 900 px the task page opens with the right sidebar collapsed
    :PROPERTIES:
@@ -269,20 +315,29 @@
    :END:
 
 *** Deliverables
-    - [ ] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
+    - [X] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
 
 *** Verification
     - test_name: the_task_page_opens_with_the_right_sidebar_collapsed_at_900
       file: webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx
       description: The shell at 900 px with no saved widths starts with the right sidebar collapsed and the centre at least 360 px; opening it gives a right sidebar of at least 220 px and a centre of at least 360 px. Control: at 1280 px both are open and the centre and right sidebar are equal within 1 px.
-      status: pending
+      status: passing 2026-12-10 on 419fd3225f (=yarn workspace ah-webui-ssr-sidecar run test:run src/components/task-details/__tests__/TaskDetailsShell.test.tsx=: 33 of 33). Written first, it failed on c903dbc7c0: =onSidebarHide= was never called with =('right', 'layout')=, the shell opening the right sidebar.
+
+*** Implementation Details
+    - =TaskDetailsShell= gains =rightOpensCollapsed=. On mount, with it set, the right sidebar shown, no dragged width, the sidebars beside the centre (=sidebarPresentation= is =side-by-side=) and =floor(shared / 2) < 360= (=shared=: the shell less the left sidebar and the handles), the resizable shell calls =onSidebarHide('right', 'layout')=: a layout hide that keeps the user's saved choice. The toggle opens it, and the rule does not run again.
+    - Opened, the right sidebar already took what the centre leaves above 360 px (=fitSidebarWidths= narrows the even split, at 900 to 244 px), down to 220 px; below 808 px the shell shows one sidebar at a time and below 584 px a full-screen overlay (=shell-layout.ts=), so no new overlay was needed.
+    - =TaskDetailsPageView= sets the prop. The home page and the browse pages on the same shell do not: the workspace index shows both sidebars at 900 (workspace-index.md WSI-56).
+    - Tests beside the named one: its control at 1280 (both open, centre and right within 1 px) and 900 without the prop (both beside the centre).
 
 *** Key Source Files
-    - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths and the excess rule.
+    - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths, the excess rule (=fitSidebarWidths=) and =rightOpensCollapsed=.
+    - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - sets =rightOpensCollapsed=.
+    - webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx - the shell's width tests.
     - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [X] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+    - [ ] Not run in the cloud session: the task page's Storybook captures at 900 px (=pages-taskdetails--*=), which now open with the right sidebar collapsed; they run on the fleet host.
 
 ** WBG-M13: A queued instruction can be sent with the pointer while the agent works
    :PROPERTIES:
@@ -314,22 +369,34 @@
    :END:
 
 *** Deliverables
-    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
-    - [ ] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
+    - [X] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [X] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
 
 *** Verification
     - test_name: a_workspace_index_page_names_its_own_workspace_in_the_crumb
       file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Selected workspace A; the page for workspace B renders; the crumb's workspace item names B and its counters are B's, the switcher's selected workspace is still A, and the counters link to B's pages. Variants: the page opened in a fresh tab (no prior selection change), after Back from B to A's page, and with B's index answering 404. Control: the page for the selected workspace A names A.
-      status: pending
+      status: passing 2026-12-10 on cb0ba4b886 (=yarn vitest run src/pages/workspace-index/__tests__/workspace-index-page.test.tsx=: 19 of 19), as four tests in the describe "the crumb names the page’s own workspace": =a_workspace_index_page_names_its_own_workspace_in_the_crumb= (the page opened fresh on B), =the_crumb_follows_the_page_back_to_the_selected_workspace_and_forward_again=, =a_page_whose_index_answers_404_names_its_workspace_and_keeps_the_selection= and the control =the_page_for_the_selected_workspace_names_it_control=. Before the fix, on 86186e4b0a, the first three failed with the crumb reading "Workspace: Client Projects" (the selected A) and the control passed.
+
+*** Implementation Details
+    - =resolveWorkspaces(services, fallbackName, shownId)= returns =shown= beside =current=: the listed workspace with the page's id, or one named by that id when the list does not hold it (the live switcher lists none), and =current= without a page id.
+    - =WorkspaceSwitcher= takes =crumbWorkspace=: the trigger's name, initials, tooltip, accessible name, counters and their links follow it, and its counts are asked for again when it changes. The popup's current row and the "pick another" comparison still use =currentWorkspace=.
+    - =PageWorkspaceSwitcher= and =PageTitleCrumbs= take =workspaceId=, =BrowsePageFrame= passes its own =workspaceId= through, and =WorkspaceIndexPageView= gives it =vm.workspaceId()=. The inbox and notes pages pass none and keep the selected workspace.
+    - Nothing on the page changes the selection: a counter link only closes the popup, and the route reads =:id= without touching the switcher (checked by grep; the tests assert that =onSwitch= is never called).
+    - The index stories (=WorkspaceIndex.stories.tsx=) had made the page's workspace the selected one to get the right crumb; they now keep the default selection (agent-harbor), so =NotHosted= names Client Projects in the crumb with agent-harbor as the popup's current row (WSI-47).
 
 *** Key Source Files
     - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the crumbs from =shell.workspaceSwitcher=.
     - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageTitleCrumbs=.
     - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - passes the page's workspace.
+    - webui/app/src/components/layout/WorkspaceSwitcher.tsx - =crumbWorkspace=, the trigger's workspace apart from the current one.
+    - webui/app/src/viewmodel/workspace-switcher-services.ts - =resolveWorkspaces= returns =shown=.
+    - webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx - the crumb's tests.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+    - [X] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+    - [ ] Decision for the owner: on B's page, picking the selected workspace A in the popup does nothing (A is already current), so the crumb keeps naming B. Should it go to A's index, or to the home page?
+    - [ ] Not run in the cloud session: the Storybook captures of the index stories (=pages-workspaceindex--*=), on the fleet host at landing.
 
 ** WBG-M15: The status bar holds no page chip but the inbox strip
    :PROPERTIES:
