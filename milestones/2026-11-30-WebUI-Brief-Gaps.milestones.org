@@ -168,20 +168,37 @@
    :END:
 
 *** Deliverables
-    - [ ] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
-    - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
+    - [x] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
+    - [x] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
 
 *** Verification
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+      status: passing 2026-12-10 7cae86b202 (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/components/activity-feed/__tests__/feed-authors.test.ts=, 6/6; now an =it=). Red first on 6b064060c5 with =it.fails= flipped: roles =[self, operator, self]=, expected =[self, operator, operator]=.
+    - test_name: is not the viewer when the session's owner is another account; is named by its user name in a shared session; a placeholder name names nobody; a display name never makes a row the viewer's; the viewer's account id makes a row the viewer's whatever its name
+      file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
+      description: An owner other than the viewer makes an unattributed input an =operator= (control: the viewer as owner, =self=); in a shared session an input with only a user name is that operator, one with ="native-session"= or ="you"= is Unknown, the Unknown rows share one colour apart from the named operators'; the viewer's display name with no or another account id is an =operator=; the viewer's account id is =self= whatever the name.
+      status: passing 2026-12-10 7cae86b202 (same run)
+    - test_name: passes the session's owner to the feed: an unattributed input is not the viewer's (FST-1)
+      file: webui/app/src/components/task-details/__tests__/ActivityFeed.test.tsx
+      description: =ActivityFeed= with =self= and =owner=: an unattributed input's row is =data-author="operator"= when another account owns the session, =self= when the viewer does.
+      status: passing 2026-12-10 7cae86b202 (27/27 in the file)
+
+*** Implementation Details
+    - =humanAuthor= decides by account id only: the viewer's id is =self=, another id an =operator=; with no id, =self= only while =hasOtherHuman= is false. =hasOtherHuman= reads the owner (=FeedOptions.owner=) and the =user_id= of every =user_input=; with no viewer id, every such account is another participant. It is computed once per =toFeedItems= call (=Context.otherHuman=).
+    - The recorders' placeholder names (=PLACEHOLDER_NAMES=, formerly =SELF_NAMES=: empty, ="you"=, ="native-session"=) name nobody: such an input in a shared session is "Unknown", initials =?=, all Unknown rows under one colour key (=:unknown=).
+    - =ActivityFeed= passes its new =owner= prop to =toFeedItems= beside =self=.
+    - On the synthetic authors fixture (=stories/fixtures/synthetic/authors-and-models.ts=) the self, operator and answered-by authors are the same before and after (checked with a throwaway probe; =gui-styles.test.ts= itself needs =ah= here).
 
 *** Key Source Files
-    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
+    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =hasOtherHuman=, =PLACEHOLDER_NAMES=, =FeedOptions.owner=.
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the =self= and =owner= props.
 
 *** Outstanding Tasks
-    - [ ] Make the test above pass and change its =it.fails= to =it=.
+    - [x] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] No page passes =self= or =owner= to =ActivityFeed= yet: the WebUI's session data carries no owner account id and the task page does not hand the feed the signed-in account. Until it does, every =user_input= with an account id is an =operator= row and an unattributed one is =self= only in a session whose inputs carry no account id. Wiring both needs the session's owner in the REST session model (a spec and API decision).
+    - [ ] Not run here (=ah= not on PATH): =gui-styles.test.ts= and =pipe-bytes.test.tsx= (their imports load an =ah-recording:= fixture), and the recorded fixtures' stories.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
