@@ -494,7 +494,9 @@ test suite, vendored under `third_party/aws-sig-v4-test-suite/`.
 `RunInstances` carries these optional parameters
 ([RunInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html))
 when they are set, and none of them otherwise, so the account's
-defaults apply. They come from the host's `[cloud.aws]` configuration
+defaults apply. The instance metadata options are the exception: every
+launch sends them, and an unset `require-imdsv2` requires IMDSv2 (below).
+They come from the host's `[cloud.aws]` configuration
 ([Configuration.md](Configuration.md)), overlaid field by field with the
 launch's own options; a launch's requested disk size is the root volume
 size when its options name none. A launch's own options are the
@@ -514,9 +516,31 @@ outbox is not yet specified.
 | `iam-instance-profile`                         | `IamInstanceProfile.Arn` for an ARN, else `IamInstanceProfile.Name`                                                                                                                                    |
 | `root-volume-size-gb`, `root-volume-encrypted` | `BlockDeviceMapping.1` on the AMI's root device (`DescribeImages` `rootDeviceName`): `Ebs.VolumeSize`, `Ebs.Encrypted`                                                                                 |
 | `architecture`                                 | no `RunInstances` parameter; it is the architecture of the base image the launcher looks up ([Base image lookup](#base-image-lookup))                                                                  |
-| `require-imdsv2`                               | `MetadataOptions.HttpTokens` = `required` or `optional`, `MetadataOptions.HttpEndpoint=enabled`                                                                                                        |
+| `require-imdsv2`                               | always: `MetadataOptions.HttpEndpoint=enabled`; `MetadataOptions.HttpTokens=required` (IMDSv2) with `MetadataOptions.HttpPutResponseHopLimit=1`, unless `false`: then `HttpTokens=optional`            |
 | `associate-public-ip`                          | `NetworkInterface.1.AssociatePublicIpAddress`; the subnet and security groups then move onto that interface (`NetworkInterface.1.SubnetId`, `NetworkInterface.1.SecurityGroupId.N`), as EC2 requires   |
 | `plain-base-ah-binary`                         | no `RunInstances` parameter; the static `ah` a session on the plain base image is given over SSH ([Running a session on a plain base instance](#running-a-session-on-a-plain-base-instance-cva-areq3)) |
+
+**IMDSv2 by default.** A session's `UserData` carries its enrollment token,
+and an instance whose metadata service allows IMDSv1 hands it to any
+unauthenticated request, an SSRF-forged `GET` included
+([Cloud-VM-Bootstrap-Wire.md §3](Cloud-VM-Bootstrap-Wire.md#3-per-platform-wire-mapping),
+AWS row: "IMDSv2 token required (set as instance metadata option)";
+[Cloud-VM-Adapter-Protocol.md](Cloud-VM-Adapter-Protocol.md) §3.2.3, "IMDSv1 AWS").
+So a launch requires IMDSv2 unless `require-imdsv2 = false` opts out
+explicitly; leaving the key unset is not an opt-out, and an opted-out launch
+is logged as a warning. The hop limit of 1 gives an IMDSv2 token only to a
+process in the instance's own network namespace, not to a container behind
+a bridge network (one hop more), so such a container cannot read the
+`UserData` either; it is the
+one-click launchers' value ([One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md))
+and EC2's own default for an AMI without `ImdsSupport: v2.0` (whose default
+is 2). The options are sent explicitly because a launch's own values
+override both the AMI's and the account's IMDS defaults
+([instance metadata options](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html),
+[IMDS for new instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html)).
+The bootstrap renderer's AWS row records the same requirement
+(`imds_token_required_at_launch` in `crates/ah-cloud-bootstrap/src/platforms.rs`),
+and the adapter takes its default from it.
 
 An unknown `[cloud.aws]` key or a value of the wrong type is an error
 naming the key: an instance is never launched with a parameter silently

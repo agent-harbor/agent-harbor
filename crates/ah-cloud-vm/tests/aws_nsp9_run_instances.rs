@@ -19,7 +19,9 @@
 //! Vacuity guards: the recorded `RunInstances` request is asserted present,
 //! parsed and populated; each describe test asserts the describe call was
 //! made. Negative controls: a default launch carries none of the optional
-//! parameters; a describe response without `ipAddress` yields no public IP.
+//! parameters, only the instance metadata options, which require IMDSv2 when
+//! nothing names them (`specs/Cloud-VM-Adapters.md` § "Launch parameters");
+//! a describe response without `ipAddress` yields no public IP.
 //! Falsifying mutations (performed by hand during NSP9): omitting `KeyName`
 //! turns the parameter test red; answering `get_vm` from a cached empty
 //! value turns the describe test red. Passing `terminate_on_guest_shutdown:
@@ -218,14 +220,15 @@ fn assert_signed_with_token(req: &CapturedRequest, base_url: &str) {
     );
 }
 
-/// The optional `RunInstances` parameters (field names or prefixes).
+/// The optional `RunInstances` parameters (field names or prefixes). The
+/// instance metadata options (`MetadataOptions.`) are not among them: every
+/// launch sends them, IMDSv2 unless `require-imdsv2 = false`.
 const OPTIONAL_PREFIXES: &[&str] = &[
     "SubnetId",
     "SecurityGroupId.",
     "KeyName",
     "IamInstanceProfile.",
     "BlockDeviceMapping.",
-    "MetadataOptions.",
     "NetworkInterface.",
 ];
 
@@ -335,6 +338,7 @@ fn e2e_nsp9_run_instances_request_carries_every_parameter() {
     assert_eq!(get("BlockDeviceMapping.1.Ebs.Encrypted"), Some("true"));
     assert_eq!(get("MetadataOptions.HttpTokens"), Some("required"));
     assert_eq!(get("MetadataOptions.HttpEndpoint"), Some("enabled"));
+    assert_eq!(get("MetadataOptions.HttpPutResponseHopLimit"), Some("1"));
     assert_eq!(get("ClientToken"), Some("op-token-nsp9"));
     // Tags: Name, ah-vm-id, then the lease tags in key order.
     let tag_pairs: BTreeMap<&str, &str> = (1..=4)
@@ -400,6 +404,8 @@ fn e2e_nsp9_run_instances_request_carries_every_parameter() {
     );
     assert_eq!(get("BlockDeviceMapping.1.Ebs.VolumeSize"), Some("64"));
     assert_eq!(get("MetadataOptions.HttpTokens"), Some("optional"));
+    assert_eq!(get("MetadataOptions.HttpEndpoint"), Some("enabled"));
+    assert_eq!(get("MetadataOptions.HttpPutResponseHopLimit"), None);
 
     // ---- Negative control: a default launch carries none of them. ----
     let server = start_ec2("<DescribeInstancesResponse/>");
@@ -433,6 +439,22 @@ fn e2e_nsp9_run_instances_request_carries_every_parameter() {
     assert!(
         optional.is_empty(),
         "a default launch sets no optional parameter: {optional:?}"
+    );
+    // ... but it requires IMDSv2: `require-imdsv2` is unset, which is not an
+    // opt-out (the `UserData` carries the enrollment token).
+    let metadata: BTreeMap<&str, &str> = run
+        .iter()
+        .filter(|(k, _)| k.starts_with("MetadataOptions."))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        metadata,
+        BTreeMap::from([
+            ("MetadataOptions.HttpEndpoint", "enabled"),
+            ("MetadataOptions.HttpPutResponseHopLimit", "1"),
+            ("MetadataOptions.HttpTokens", "required"),
+        ]),
+        "a default launch requires IMDSv2"
     );
 }
 

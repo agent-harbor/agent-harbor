@@ -24,7 +24,8 @@
 //! - Sets the `RunInstances` launch parameters (subnet, security groups, key
 //!   pair, IAM instance profile, root volume size and encryption, instance
 //!   type, IMDSv2, public IP) from [`AwsEc2Config::launch`] overlaid with
-//!   per-launch [`AwsLaunchOptions`].
+//!   per-launch [`AwsLaunchOptions`]. Every launch requires IMDSv2 unless the
+//!   operator opts out explicitly (`require-imdsv2 = false`).
 //! - Reads instance state, public IP and architecture back from
 //!   `DescribeInstances` on every `get_vm` / `list_vms`.
 //! - Resolves credentials through [`crate::aws_credentials`] (environment,
@@ -84,7 +85,7 @@ use std::time::Duration;
 
 use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod, Platform,
-    RenderContext,
+    RenderContext, spec_for,
 };
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -152,7 +153,9 @@ impl CloudCredentials for AwsCredentials {
 /// The optional `RunInstances` parameters. [`AwsEc2Config::launch`] holds the
 /// configured defaults (`[cloud.aws]`); a launch overlays its own with
 /// [`AwsLaunchOptions::overlay`]. Every field left unset is left out of the
-/// request, so EC2's (and the account's) defaults apply.
+/// request, so EC2's (and the account's) defaults apply, except
+/// [`Self::require_imdsv2`]: the instance metadata options are sent on every
+/// launch, and unset requires IMDSv2.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AwsLaunchOptions {
     /// `InstanceType`.
@@ -175,8 +178,14 @@ pub struct AwsLaunchOptions {
     /// The CPU architecture (`x86_64`, `arm64`) the base image is resolved
     /// for. `RunInstances` has no architecture parameter: the AMI decides it.
     pub architecture: Option<String>,
-    /// `MetadataOptions.HttpTokens` = `required` (true) or `optional`
-    /// (false).
+    /// IMDSv2 (`require-imdsv2`). Every launch sends
+    /// `MetadataOptions.HttpEndpoint=enabled` and, when this is unset or
+    /// `true`, `MetadataOptions.HttpTokens=required` with
+    /// `MetadataOptions.HttpPutResponseHopLimit=1`. Only an explicit `false`,
+    /// the operator's opt-out, sends `HttpTokens=optional`: IMDSv1, which
+    /// hands the `UserData` (a session's enrollment token included) to any
+    /// unauthenticated request to the instance metadata service
+    /// (`specs/Cloud-VM-Adapters.md` § "Launch parameters").
     pub require_imdsv2: Option<bool>,
     /// `NetworkInterface.1.AssociatePublicIpAddress`.
     pub associate_public_ip: Option<bool>,
@@ -2618,6 +2627,17 @@ impl AwsEc2Orchestrator {
     }
 }
 
+/// The IMDSv2 token's hop limit (`MetadataOptions.HttpPutResponseHopLimit`)
+/// of a launch that requires IMDSv2. With 1 a token reaches a process in the
+/// instance's own network namespace but not a container behind a bridge
+/// network (one hop more), so such a container cannot read the `UserData`
+/// either. It is the one-click launchers' value
+/// (`specs/One-Click-Cloud-Launchers.md`, AWS) and EC2's default for an AMI
+/// without `ImdsSupport: v2.0` (2 with it); AWS suggests 2 only where a
+/// container must reach the metadata service
+/// (<https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-new-instances.html>).
+const AWS_IMDS_PUT_RESPONSE_HOP_LIMIT: u8 = 1;
+
 /// The `RunInstances` parameters for the optional launch settings, in the
 /// EC2 Query API's form-field spelling
 /// (<https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html>).
@@ -2629,6 +2649,10 @@ impl AwsEc2Orchestrator {
 ///
 /// `root_delete_on_termination` (every contract launch) states
 /// `Ebs.DeleteOnTermination=true` on the root volume's mapping.
+///
+/// The instance metadata options are not optional: every launch sends them,
+/// requiring IMDSv2 unless [`AwsLaunchOptions::require_imdsv2`] is an
+/// explicit `false`.
 fn launch_parameters(
     launch: &AwsLaunchOptions,
     root_volume_size_gb: Option<u32>,
@@ -2705,12 +2729,34 @@ fn launch_parameters(
             );
         }
     }
-    if let Some(required) = launch.require_imdsv2 {
-        push("MetadataOptions.HttpEndpoint".into(), "enabled".into());
+    // The instance metadata options, on every launch (the AWS row of
+    // `Cloud-VM-Bootstrap-Wire.md` §3: "IMDSv2 token required (set as
+    // instance metadata option)"). The `UserData` carries the enrollment
+    // token, and an instance with IMDSv1 enabled hands it to any
+    // unauthenticated request, an SSRF-forged `GET` included, so IMDSv2 is
+    // required unless the operator opted out explicitly. The default is the
+    // bootstrap renderer's AWS row, whose "not IMDS-leakable" capability
+    // rests on it. A launch's own values override the AMI's `ImdsSupport`
+    // and the account's IMDS defaults
+    // (<https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html>),
+    // so neither can weaken them.
+    let imdsv2 = launch
+        .require_imdsv2
+        .unwrap_or(spec_for(Platform::Aws).imds_token_required_at_launch);
+    push("MetadataOptions.HttpEndpoint".into(), "enabled".into());
+    if imdsv2 {
+        push("MetadataOptions.HttpTokens".into(), "required".into());
         push(
-            "MetadataOptions.HttpTokens".into(),
-            if required { "required" } else { "optional" }.into(),
+            "MetadataOptions.HttpPutResponseHopLimit".into(),
+            AWS_IMDS_PUT_RESPONSE_HOP_LIMIT.to_string(),
         );
+    } else {
+        tracing::warn!(
+            "this AWS launch allows IMDSv1 (require-imdsv2 = false): the instance metadata \
+             service hands its UserData, the enrollment token included, to any \
+             unauthenticated request"
+        );
+        push("MetadataOptions.HttpTokens".into(), "optional".into());
     }
     Ok(params)
 }
@@ -3564,5 +3610,99 @@ mod tests {
             Some("2026-06-01T09:00:00.000Z"),
             "created_at must come from <launchTime>"
         );
+    }
+
+    /// The instance metadata options every AWS launch is built with
+    /// (`specs/Cloud-VM-Adapters.md` § "Launch parameters"; the AWS row of
+    /// `specs/Cloud-VM-Bootstrap-Wire.md` §3: "IMDSv2 token required (set as
+    /// instance metadata option)"). A session's `UserData` carries its
+    /// enrollment token, and an instance with IMDSv1 enabled hands it to any
+    /// unauthenticated request, an SSRF-forged `GET` included. So a launch
+    /// that names no IMDS setting, neither in `[cloud.aws]` nor in its own
+    /// options, requires IMDSv2 with a hop limit of 1, and so does
+    /// `require-imdsv2 = true`. Control: only an explicit `false`, from the
+    /// configuration or from the launch, still produces `HttpTokens=optional`
+    /// (IMDSv1), with no hop limit. The builder is called directly; no
+    /// request is made.
+    ///
+    /// Falsifying mutation (run once, 2026-12-10): sending the options only
+    /// when `require_imdsv2` is set, as before, turns this test red.
+    #[test]
+    fn launch_parameters_require_imdsv2_unless_explicitly_opted_out() {
+        // The `MetadataOptions.*` parameters a launch with `launch` sends.
+        fn metadata_options(launch: &AwsLaunchOptions) -> BTreeMap<String, String> {
+            launch_parameters(launch, None, false, None)
+                .expect("launch parameters")
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("MetadataOptions."))
+                .collect()
+        }
+        fn options(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        }
+        fn config(table: serde_json::Value) -> AwsLaunchOptions {
+            AwsLaunchOptions::from_config_table(&table).expect("a valid [cloud.aws] table")
+        }
+        let imdsv2 = options(&[
+            ("MetadataOptions.HttpEndpoint", "enabled"),
+            ("MetadataOptions.HttpPutResponseHopLimit", "1"),
+            ("MetadataOptions.HttpTokens", "required"),
+        ]);
+        let imdsv1 = options(&[
+            ("MetadataOptions.HttpEndpoint", "enabled"),
+            ("MetadataOptions.HttpTokens", "optional"),
+        ]);
+
+        // No IMDS setting anywhere: the options of a default launch are the
+        // IMDSv2 ones and nothing else is sent.
+        let none = AwsLaunchOptions::default();
+        assert_eq!(none.require_imdsv2, None);
+        let sent = launch_parameters(&none, None, false, None).expect("launch parameters");
+        let sent_map: BTreeMap<String, String> = sent.iter().cloned().collect();
+        assert_eq!(
+            sent_map.len(),
+            sent.len(),
+            "a parameter sent twice: {sent:?}"
+        );
+        assert_eq!(
+            sent_map, imdsv2,
+            "a launch with no settings sends exactly the IMDSv2 options"
+        );
+        // A `[cloud.aws]` table without the key, overlaid with a launch that
+        // does not name it either (the daemon's session launch).
+        let unset = config(serde_json::json!({ "instance-type": "t3.small" }));
+        assert_eq!(
+            unset.require_imdsv2, None,
+            "the table names no IMDS setting"
+        );
+        assert_eq!(
+            metadata_options(&unset.overlay(&AwsLaunchOptions::default())),
+            imdsv2,
+            "no IMDS setting requires IMDSv2"
+        );
+        // Asking for it explicitly changes nothing.
+        let required = config(serde_json::json!({ "require-imdsv2": true }));
+        assert_eq!(metadata_options(&required), imdsv2);
+
+        // Control: the explicit opt-out, from the configuration...
+        let opted_out = config(serde_json::json!({ "require-imdsv2": false }));
+        assert_eq!(
+            metadata_options(&opted_out.overlay(&AwsLaunchOptions::default())),
+            imdsv1,
+            "require-imdsv2 = false still launches with IMDSv1"
+        );
+        // ...or from the launch's own options, over a configuration that
+        // names none; and a launch that asks for IMDSv2 over a configured
+        // opt-out gets it.
+        let launch_opt_out = AwsLaunchOptions {
+            require_imdsv2: Some(false),
+            ..AwsLaunchOptions::default()
+        };
+        assert_eq!(metadata_options(&unset.overlay(&launch_opt_out)), imdsv1);
+        let launch_opt_in = AwsLaunchOptions {
+            require_imdsv2: Some(true),
+            ..AwsLaunchOptions::default()
+        };
+        assert_eq!(metadata_options(&opted_out.overlay(&launch_opt_in)), imdsv2);
     }
 }
