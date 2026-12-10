@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
@@ -15,6 +19,15 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+
+/** A unique log file for one test; its path goes in the assertion messages. */
+function writeTestLog(name: string, lines: string[]): string {
+  const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
+  mkdirSync(logDir, { recursive: true });
+  const path = resolve(logDir, `task-details-shell-${name}-${Date.now()}-${randomUUID()}.log`);
+  writeFileSync(path, `${lines.join('\n')}\n`);
+  return `log: ${path}`;
+}
 
 describe('TaskDetailsShell', () => {
   afterEach(() => {
@@ -594,6 +607,66 @@ describe('TaskDetailsShell', () => {
           expect(sidebars.left.shown()).toBe(true);
           expect(sidebars.right.shown()).toBe(true);
           expect(saved.filter(entry => entry.endsWith(':false'))).toEqual([]);
+        });
+
+        /** The drawn widths: each shown sidebar's `style.width` and the centre's remainder. */
+        function widths(shell: number) {
+          const px = (id: string) => {
+            const el = screen.queryByTestId(id);
+            return el ? Number.parseFloat(el.style.width) : 0;
+          };
+          const left = px('task-details-task-list-panel');
+          const files = screen.queryByTestId('task-details-files-panel');
+          const over = files?.hasAttribute('data-over-centre') ?? false;
+          const right = px('task-details-files-panel');
+          const handles = screen.queryAllByRole('separator').length * 4;
+          return { left, right, over, centre: shell - left - (over ? 0 : right) - handles };
+        }
+
+        it('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
+          const log = writeTestLog('right-collapsed-at-900', [
+            'shell=900 px, both sidebars chosen, no dragged widths; then 850 px; control 1280 px',
+            'expected=the right starts collapsed, opens beside a 360 px centre, overlays it below 220 px; at 1280 an even split',
+          ]);
+          const { resize, sidebars, saved } = renderChosen(900, { left: true, right: true });
+          // The even split would leave the centre under 360 px: the right starts collapsed.
+          expect(sidebars.right.shown(), log).toBe(false);
+          expect(sidebars.left.shown(), log).toBe(true);
+          expect(widths(900).centre, log).toBeGreaterThanOrEqual(360);
+          // Opened, it takes what the centre leaves above 360 px.
+          sidebars.right.set(v => !v);
+          const open = widths(900);
+          expect(open.over, log).toBe(false);
+          expect(open.right, log).toBeGreaterThanOrEqual(220);
+          expect(open.centre, log).toBeGreaterThanOrEqual(360);
+          expect(open.left, log).toBe(288);
+          // Narrower, under 220 px beside the centre: it overlays the centre, the left untouched.
+          resize(850);
+          const over = widths(850);
+          expect(over.over, log).toBe(true);
+          expect(over.right, log).toBe(220);
+          expect(over.left, log).toBe(288);
+          expect(over.centre, log).toBeGreaterThanOrEqual(360);
+          // Widened, it sits beside the centre again; only the user's opening was saved.
+          resize(1280);
+          expect(widths(1280).over, log).toBe(false);
+          expect(saved, log).toEqual(['right:true']);
+        });
+
+        it('at 1280 px opens both sidebars, the centre and the right sidebar equal (control)', () => {
+          const { sidebars } = renderChosen(1280, { left: true, right: true });
+          expect([sidebars.left.shown(), sidebars.right.shown()]).toEqual([true, true]);
+          const { right, centre, over } = widths(1280);
+          expect(over).toBe(false);
+          expect(Math.abs(right - centre)).toBeLessThanOrEqual(1);
+        });
+
+        it('a window widened past the crowded width shows the right sidebar the width hid', () => {
+          const { resize, sidebars, saved } = renderChosen(900, { left: true, right: true });
+          expect(sidebars.right.shown()).toBe(false);
+          resize(1280);
+          expect(sidebars.right.shown()).toBe(true);
+          expect(saved).toEqual([]);
         });
 
         it("a toggle while the width hides a sidebar shows it, and the user's close is saved", () => {
