@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run; cited files unchanged at e7c67102079b)
+  :observed_in: agent-harbor @ 85225edc199b
   :area: =webui/app/pwa/sw.js= (push handler, =retract=); =crates/ah-notification-routing/src/sinks/push/mod.rs= (retraction)
   :spec: specs/Phone-PWA.md § Push, § Service Worker; specs/Notification-Routing.md § Retraction, § Per-Sink Configuration Reference → Push
   :kind: mistake
@@ -14,7 +14,9 @@
 
 * Observed
 
-  Found by reading specs, code and vendor documentation; nothing was run.
+  Found by reading specs, code and vendor documentation; nothing was run. The
+  code is built: the service worker's retract branch and the push sink's
+  retraction (=sinks/push/mod.rs=, =retract=) are both on =agents=.
 
   - specs/Phone-PWA.md § Service Worker (line 116): "**Push:** shows each push
     ([Push](#push)), and closes a shown notification on a retract."
@@ -25,9 +27,9 @@
     notification id, "so a push service replaces an undelivered notification or
     call with its retract." (1551-1552): "Retraction sends =kind: \"retract\"=
     with the same =tag=; the service worker closes the notification it showed."
-  - webui/app/pwa/sw.js:105-107 states the constraint the spec ignores: "Chrome
+  - webui/app/pwa/sw.js:106-108 states the constraint the spec ignores: "Chrome
     requires every push to show a notification (=userVisibleOnly=)". Its retract
-    branch (151-156) closes the matching notifications and returns without
+    branch (151-157) closes the matching notifications and returns without
     showing anything.
 
   The subscription is made with =userVisibleOnly: true=. WebKit documents that a
@@ -55,14 +57,17 @@
 
 * Evidence
 
-  Inferred from reading at agents 85225edc199b; nothing was run.
+  Inferred from reading at agents 85225edc199b; nothing was run. The cited
+  files are unchanged at e7c67102079b.
   - specs/Phone-PWA.md:116, 148-149; specs/Notification-Routing.md:616-618, 700, 1541-1546, 1551-1552.
-  - webui/app/pwa/sw.js:105-107, 151-156; crates/ah-notification-routing/src/sinks/push/mod.rs:50, 54.
+  - webui/app/pwa/sw.js:106-108, 151-157; webui/app/src/lib/push/browser-push.ts:79
+    (=userVisibleOnly: true=); crates/ah-notification-routing/src/sinks/push/mod.rs:50, 54,
+    407-447 (=retract=).
   - Vendor sources: https://webkit.org/blog/12945/meet-web-push/,
     https://webkit.org/blog/16535/meet-declarative-web-push/, WebKit bug 236863,
     Chromium =push_messaging_notification_manager.cc=.
-  - An independent checker (a separate sub-agent) re-read every quote at the
-    tip and the vendor sources, and upheld the finding as written. It added that
+  - An independent reader re-read every quote at the tip and the vendor
+    sources, and upheld the finding as written. It added that
     the =Topic= replacement is stated intent, not a possibility, and narrowed the
     Chrome trigger to "no visible notification or window and budget spent".
 
@@ -75,14 +80,20 @@
 
 * Confirmation
 
-  Not yet confirmed. Owning repository: agent-harbor. On a real iPhone with the
-  PWA installed and closed (iOS 16.4+), send one =call= push, then four =retract=
-  pushes for it (or for four calls), then one plain =notification= push.
-  Assertions: the plain notification never appears;
-  =registration.pushManager.getSubscription()= on the next launch returns null or
-  a different endpoint; the hub still lists the old subscription as live. On
-  Android Chrome, assert that retracting the only visible notification while the
-  app is closed eventually yields Chrome's generic notification. Negative
-  control: the same sequence with retracts that show a replacement notification
-  keeps the subscription. This needs a real-device test (not CI); record the
-  device, OS and browser versions.
+  Not yet confirmed. Owning repository: agent-harbor. This needs a
+  real-device test (not CI), kept as a compatibility probe; record the device,
+  OS and browser versions.
+
+  On a real iPhone with the PWA installed and closed (iOS 16.4+), send one
+  =call= push, then four =retract= pushes for it (or for four calls), then one
+  plain =notification= push. Assertions (the expected behaviour): the plain
+  notification appears; =registration.pushManager.getSubscription()= on the
+  next launch returns the same endpoint; the hub's subscription row and the
+  phone's subscription agree. Today, by the reading above, the plain
+  notification does not appear and the subscription is gone while the hub
+  still lists it. On Android Chrome, with the app closed, retract the only
+  visible notification several times. Assertion: Chrome never shows its
+  generic "This site has been updated in the background" notification.
+  Control, which passes today: the same sequence with five plain
+  =notification= pushes in place of the call and its retracts (each shows a
+  notification) keeps the subscription, and the last push appears.

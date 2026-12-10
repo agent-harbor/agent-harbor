@@ -2,19 +2,22 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run; cited files unchanged at e7c67102079b)
+  :observed_in: agent-harbor @ 85225edc199b
   :area: voice pipeline Stage 2 (domain correction, strategy 4 and the correction log); voice-app child audiences (not yet implemented)
   :spec: specs/Voice-Apps.md § Child audiences (rules b, c); specs/Voice-Transcription.md § Strategy 4 live, § The correction log, § Configuration; specs/One-Shot-LLM-Calls.md § Goals
   :kind: contradiction
   :severity: medium
   :source: review-review-ah-p2, spec deep review of Voice-Apps and Voice-Transcription, 2026-12-10
+  :class: security
   :END:
 
 * Observed
 
-  Found by reading specs; nothing was run.
+  Found by reading specs; nothing was run. Both sides are planned: no code
+  implements child audiences, strategy 4 or the correction log (see
+  * Evidence).
 
   - specs/Voice-Transcription.md (19-20): domain correction is a stage that
     "Every voice surface and every call uses". Strategy 4 (176-177) is "a one-shot
@@ -40,40 +43,74 @@
 
 * Expected
 
-  An operator decision; an agent proposes only. Proposed: Voice-Apps' child rules
-  name Stage 2. Strategy 4 either counts as a session backend under the =home=
-  residency check or is off for child sessions, and the correction log is not
-  written for child sessions. Voice-Transcription states the same exception
-  where it says every surface uses Stage 2.
+  An operator decision; an agent proposes only (* Decision needed). Proposed:
+  Voice-Apps' child rules name Stage 2. Strategy 4 either counts as a session
+  backend under the =home= residency check or is off for child sessions, and
+  the correction log is not written for child sessions. Voice-Transcription
+  states the same exception where it says every surface uses Stage 2.
 
 * Evidence
 
-  Inferred from reading at agents 85225edc199b; nothing was run.
+  Inferred from reading at agents 85225edc199b; nothing was run. The cited
+  files are unchanged at e7c67102079b.
   - specs/Voice-Transcription.md:19-20, 148-153, 176-177, 205-206, 214-222, 409;
     specs/One-Shot-LLM-Calls.md:48; specs/Voice-Channel.md:243-245;
     specs/Voice-Apps.md:188-190, 640-644, 646-650.
-  - An independent checker (a separate sub-agent) re-read every quote at the
-    tip and upheld the finding with corrections, which are applied here. The cite
-    for the =real= verdict was corrected (186 → 188-190). The on-disk part holds
-    even with strategy 4 off, whenever strategies 1-3 make any correction. The
-    one-shot launch is request-captured by default (One-Shot-LLM-Calls.md:87-88;
+  - Code status at e7c67102079b: none of the three is built.
+    =git grep -n -E 'child_audience|contextual_pass|voice-corrections' -- crates webui apps=
+    finds only a doc comment naming the purpose =voice.contextual_pass=
+    (crates/ah-llm-oneshot/src/request.rs:54). The CLI's Stage 2 today is a
+    lightweight pass with an empty vocabulary (crates/ah-cli/src/task.rs:3215).
+    No hosted or live path carries a child session's speech.
+  - An independent reader re-read every quote at the tip and upheld the
+    finding with corrections, which are applied here. The cite for the =real=
+    verdict was corrected (186 → 188-190). The on-disk part holds even with
+    strategy 4 off, whenever strategies 1-3 make any correction. The one-shot
+    launch is request-captured by default (One-Shot-LLM-Calls.md:87-88;
     LLM-Request-Capture.md:348). The only partial mitigation is VA-I7's planned
-    home residency for "every model endpoint" (milestones/2026-11-27-Voice-Apps.milestones.org:430,
-    435). If that counts the strategy-4 model, a child session on default
-    settings never starts, and nothing names the leg to fix. VA-I7 never mentions
-    the log. Severity: the consequence is high, but no path is in use until the
-    VA-X3 pilot.
+    home residency for "every model endpoint"
+    (milestones/2026-11-27-Voice-Apps.milestones.org:430, 435). If that counts
+    the strategy-4 model, a child session on default settings never starts, and
+    nothing names the leg to fix. VA-I7 never mentions the log. Severity: the
+    consequence is high, but no path is in use until the VA-X3 pilot.
 
 * Related
 
-  None found in =issues/=.
+  - issues/2026-11-27-a-production-hub-session-has-no-specified-way-to-reach-a-home-gpu-voice-cascade-that-must-stay-local.org
+    (the same "child audio stays home" rule, for the hosted hub's path to the
+    cascade; a different leg).
 
 * Confirmation
 
-  Not yet confirmed. Owning repository: agent-harbor. Extend VA-I7's planned
-  =child_audience_enforcement_integration= test with default =[voice.correction]=:
-  run a child-audience session with a fixture utterance that strategies 1-3
-  correct. Assertions: no one-shot launch with purpose =voice.contextual_pass=
-  (no request-capture directory, no usage record); no new record under
-  =voice-corrections/=. Negative control: the same utterance in an adult session
+  Not yet confirmed. Owning repository: agent-harbor. The contradiction
+  between the two specs was upheld by the independent reader named under
+  * Evidence; no program check of the text can tell whether a spec exempts
+  child sessions, so none is proposed. Neither side is built, so no behaviour
+  test can run today.
+
+  Once child audiences and Stage 2 are built, extend VA-I7's planned
+  =child_audience_enforcement_integration= test with default
+  =[voice.correction]=: run a child-audience session with a fixture utterance
+  that strategies 1-3 correct. Assertions (the expected behaviour, under
+  either answer below): no utterance text reaches a model endpoint that is
+  not on a =home=-tagged executor (no one-shot launch with purpose
+  =voice.contextual_pass= to such an endpoint, so no request-capture
+  directory and no usage record for it); no new record under
+  =voice-corrections/=. Control: the same utterance in an adult session
   produces both. Exact checks on the directories and the usage table.
+
+* Decision needed
+
+  Does Stage 2 run in a child voice-app session, and where?
+
+  1. *Strategy 4 is off and the log is not written for child sessions
+     (proposed).* Voice-Apps § Child audiences rule c names Stage 2;
+     Voice-Transcription § Strategy 4 live and § The correction log state
+     the exception. Code: the child profile disables both.
+  2. *Strategy 4 counts as a session backend under rule b.* It runs only on
+     a =home= executor and refuses the session otherwise; the log is still
+     not written (rule c). Changes rule b's list and VA-I7's residency check.
+
+  The order of authority does not settle it: Voice-Transcription's strategy 4
+  and log (approved 2026-12-07) are later than the child rules (2026-11-27),
+  but neither names child sessions.

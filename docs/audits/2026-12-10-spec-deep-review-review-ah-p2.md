@@ -1,57 +1,69 @@
 # Spec deep review: review-ah-p2 (voice input, eye tracking, phone PWA), 2026-12-10
 
-Session `gpu-server-002:review-ah-p2@audit-mgr`. Reviewed at `origin/agents` =
+<!-- cspell:ignore пансион mishearings WebAPK visionOS unresolvable grepped rechecked -->
+
+Session `review-ah-p2@audit-mgr`. Reviewed at `origin/agents` =
 `85225edc199bd793ca6ec6db4e1463d5612666dd` (cited `@85225edc199b`). Before filing, the
 reviewed specs and cited code were rechecked at `e7c67102079b`: none had changed. Method:
-`~/dotfiles/docs/spec-review-improvement-loop.md` steps 3-4 in light mode. Two Opus finder
-sub-agents read the specs and the specs and code they depend on. Two further Opus checkers
-re-read every cited quote at the tip, without the finders' reasoning, and kept, corrected or
-rejected each finding. Only `rg` over the tip tree and `git show`/`git grep` at the tip were used;
-nothing was built or run. De-duplicated against `issues/` and the audit-claim ledger (area
+[`ah-lib/guides/Provisional-Issues.md`](../../ah-lib/guides/Provisional-Issues.md) § "Check it
+before you file it", in light mode. Two finder sub-agents read the specs and the specs and code
+they depend on. Two independent readers re-read every cited quote at the tip, without the
+finders' reasoning, and kept, corrected or rejected each finding. Only `rg` over the tip tree
+and `git show`/`git grep` at the tip were used; nothing was built or run. De-duplicated against `issues/` and the audit-claim ledger (area
 `review-review-ah-p2`). No spec was edited.
 
 ## Specs reviewed
 
 A finding that involves several specs is listed under each of them.
 
-| Spec | Front matter | Filed (numbers below) | Deferred (ids below) |
-|---|---|---|---|
-| specs/Voice-Activation.md | Draft | 3, 5, 6 | V10, V4, V5, V9 |
-| specs/Voice-Apps.md | Draft | 3, 4, 5 | V3, V5, V9, V7, V8 |
-| specs/Voice-Transcription.md | Draft | 4 | V10, P6 |
-| specs/Voice-Dictation-Intents.md | Draft | 6 | V4, P9 |
-| specs/Voice-Read-Back.md | Draft | 5 | V4 |
-| specs/Eye-Tracking.md | Draft | none | P6, P4, P5, P7, P9 |
-| specs/Phone-PWA.md | Draft (parts approved; PHN-M1/M2/M4 shipped) | 1, 2, 3 | P4, P8, P10 |
+| Spec                             | Front matter                                 | Filed (numbers below) | Deferred (ids below) |
+| -------------------------------- | -------------------------------------------- | --------------------- | -------------------- |
+| specs/Voice-Activation.md        | Draft                                        | 3, 5, 6               | V10, V4, V5, V9      |
+| specs/Voice-Apps.md              | Draft                                        | 3, 4, 5               | V3, V5, V9, V7, V8   |
+| specs/Voice-Transcription.md     | Draft                                        | 4                     | V10, P6              |
+| specs/Voice-Dictation-Intents.md | Draft                                        | 6                     | V4, P9               |
+| specs/Voice-Read-Back.md         | Draft                                        | 5                     | V4                   |
+| specs/Eye-Tracking.md            | Draft                                        | none                  | P6, P4, P5, P7, P9   |
+| specs/Phone-PWA.md               | Draft (parts approved; PHN-M1/M2/M4 shipped) | 1, 2, 3               | P4, P8, P10          |
 
-The checkers upheld all 20 candidates, 11 of them with corrections (narrowed triggers, moved
-cites, lower severity). Six are filed (the per-audit cap); the other 14 are deferred, ranked below.
+The independent readers upheld all 20 candidates, 11 of them with corrections (narrowed
+triggers, moved cites, lower severity). Six are filed (the per-audit cap); the other 14 are deferred, ranked below.
+
+Four filed records carry `:class: security`: 3, 4, 5 and 6. Records 4 and 5 describe planned
+behaviour that no code implements yet. Records 3 and 6 describe built code on the user's own
+devices (the Android terminal app, and the desktop launcher's always-on path, which is off by
+default). None describes a hosted server or a credential path. Records 2, 3, 4 and 5
+wait on an operator decision (`* Decision needed`).
 
 ## Filed (provisional)
 
 1. **high, mistake.** [A retract push shows no notification, so WebKit revokes the phone's push
    subscription](../../issues/2026-12-10-a-retract-push-shows-no-notification-so-webkit-revokes-the-phones-push-subscription.org).
-   Phone-PWA § Push, Notification-Routing § Retraction; `webui/app/pwa/sw.js`.
+   Phone-PWA § Push, Notification-Routing § Retraction; `webui/app/pwa/sw.js`. Built.
 2. **medium, contradiction.** [On a single-user daemon the PWA files its push subscription under
    operator, while calls address local-user](../../issues/2026-12-10-on-a-single-user-daemon-the-pwa-files-its-push-subscription-under-operator-while-calls-address-local-user.org).
-   Both rules approved (2026-12-03 vs 2026-12-02); both built.
+   Both rules approved (2026-12-03 vs 2026-12-02); both built. Awaits a decision on the id.
 3. **medium, contradiction.** [The Android terminal listens with its screen off and no listening
    indicator](../../issues/2026-12-10-the-android-terminal-listens-with-its-screen-off-and-no-listening-indicator-which-voice-apps-forbids.org).
    Phone-PWA screen-off rule vs Voice-Apps / Voice-Activation indicator rule; `apps/android-terminal`.
+   Built; captured audio is discarded today. Security/privacy class; awaits a decision.
 4. **medium, contradiction.** [A child voice-app session's speech reaches the hosted correction
    model and the on-disk correction log](../../issues/2026-12-10-a-child-voice-app-sessions-speech-reaches-the-hosted-correction-model-and-the-on-disk-correction-log.org).
-   Voice-Apps child rules b/c vs Voice-Transcription strategy 4 and correction log.
-5. **medium, contradiction.** [auto_submit and go-ahead-now phrases let an ambient desk wake commit
+   Voice-Apps child rules b/c vs Voice-Transcription strategy 4 and correction log. Planned on
+   both sides; no code. Security/privacy class; awaits a decision.
+5. **medium, contradiction.** [`auto_submit` and go-ahead-now phrases let an ambient desk wake commit
    without waiting for OK](../../issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org).
-   Security-relevant (unauthenticated voice commits input to a session); reported to audit-mgr.
+   Security class (unauthenticated voice could commit input to a session); reported to audit-mgr.
+   Planned; no code implements the read-back or `auto_submit`. Awaits a decision.
 6. **medium, contradiction.** [The launcher hands an always-on wake to a CLI path that creates a
    task with no read-back](../../issues/2026-12-10-the-launcher-hands-an-always-on-wake-to-a-cli-path-that-creates-a-task-with-no-read-back.org).
    Slint-Tier1-Launcher-PRD handoff vs Voice-Activation / Read-Back / Dictation-Intents;
-   `crates/ah-background/src/audio.rs`.
+   `crates/ah-background/src/audio.rs`. Built, off by default. Security class (ambient speech
+   starts agent work with no OK).
 
-## Deferred (confirmed by the checker, not filed; ranked)
+## Deferred (upheld by an independent reader, not filed; ranked)
 
-Each was upheld by the checker; line numbers are at `85225edc199b`.
+Each was upheld by an independent reader; line numbers are at `85225edc199b`.
 
 1. **V10, medium, design.** Say-it-check mishearings ("however", "I will") become global
    dictionary variants of the name (Voice-Activation.md:612-617), which Stage 2 applies to every
@@ -64,7 +76,7 @@ Each was upheld by the checker; line numbers are at `85225edc199b`.
    757-758), and it clashes with the vault meaning (Platform-Login-and-Credential-Sync.md:449-450).
 3. **V4, medium, contradiction.** No defined end for an always-on utterance. `[voice.desktop]` has
    no silence key. Read-Back says no silence ends a dictation (Voice-Read-Back.md:81-85, 282), while
-   Voice-Channel.md:1229, 1243 says dictation uses a 2000 ms `silence_timeout_ms`. The code uses
+   Voice-Channel.md:1218, 1229, 1243 says dictation uses a 2000 ms `silence_timeout_ms`. The code uses
    1500 ms (`crates/ah-background/src/audio.rs:41`).
 4. **V5, medium, design.** Desk presence uses Notification Routing's "at the screen", which needs a
    visible Agent Harbor client with recent input, and ah-background is never a screen
@@ -93,7 +105,7 @@ Each was upheld by the checker; line numbers are at `85225edc199b`.
    relies on that owner, as do Eye-Tracking's webcam source and A.13's camera presence.
 10. **P5, low, gap.** Gaze `ref` grammar (hunk id, report paragraph, `ui:<id>`, `gazeContext.page`)
     is defined nowhere (Eye-Tracking.md:81-82, 191, 220-233), and one unresolvable ref refuses the
-    whole transcription. The checker rejected the "contradicts degrade gracefully" part: that
+    whole transcription. The independent reader rejected the "contradicts degrade gracefully" part: that
     line is a proposed hardware-adaptation goal.
 11. **P7, low, gap.** Gaze during calls: no route carries gaze in a call, and nothing gives the
     front-end the turn span that the privacy rule needs (Eye-Tracking.md:35-36, 267-269, 309-311;

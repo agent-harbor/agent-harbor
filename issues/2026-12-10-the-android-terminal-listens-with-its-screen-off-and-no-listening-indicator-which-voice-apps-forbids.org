@@ -2,19 +2,22 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: provisional (awaiting decision)
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run; cited files unchanged at e7c67102079b)
+  :observed_in: agent-harbor @ 85225edc199b
   :area: =apps/android-terminal= (=Core.kt= device policy, =HomeActivity.kt=, =DevicePolicyApplier.kt=, =MicService.kt=)
   :spec: specs/Phone-PWA.md § The Terminal App (screen off); specs/Voice-Apps.md § Voice endpoints (the indicator), § Recovery; specs/Voice-Activation.md § Goals
   :kind: contradiction
   :severity: medium
   :source: review-review-ah-p2, spec deep review of Phone-PWA and Voice-Apps, 2026-12-10
+  :class: security
   :END:
 
 * Observed
 
-  Found by reading specs and code; nothing was run.
+  Found by reading specs and code; nothing was run. The screen-off capture is
+  built (=apps/android-terminal=); the trigger pipeline and pairing that would
+  use the audio are not, so nothing captured is stored or sent today.
 
   - specs/Phone-PWA.md (267-277, /Approved 2026-12-01 by ZK/): "*The screen is
     off unless needed.* The microphone service keeps capturing with the screen
@@ -36,25 +39,26 @@
   listening indicator". The Phone plan records 2 h 57 min of screen-off capture
   as a success (milestones/2026-11-27-Agent-Harbor-Phone.milestones.org:256). In
   the app, =Core.kt:75-77= sets =stayOnWhilePluggedIn = false=, and Home turns the
-  screen off through =DevicePolicyApplier= (=lockNow=). Lock Task with only
+  screen off through =DevicePolicyApplier= (=lockNow=) 3 s after it starts the
+  microphone service (=HomeActivity.kt:54-58=). Lock Task with only
   =GLOBAL_ACTIONS= hides =MicService='s foreground notification.
 
 * Expected
 
-  An operator decision; an agent proposes only. Proposed: Phone-PWA states how
+  An operator decision; an agent proposes only (* Decision needed). Proposed: Phone-PWA states how
   the screen-off terminal meets the indicator rule: a dim, burn-in-safe listening
   mark, or a periodic soft tone, whenever the microphone service captures.
   Otherwise Voice-Apps adds an explicit, disclosed exception for screen-off phones.
 
 * Evidence
 
-  Inferred from reading at agents 85225edc199b; nothing was run.
+  Inferred from reading at agents 85225edc199b; nothing was run. The cited
+  files are unchanged at e7c67102079b.
   - specs/Phone-PWA.md:267-277; specs/Voice-Apps.md:407, 416-419, 421-425, 459-460; specs/Voice-Activation.md:33.
   - apps/android-terminal/core/src/main/kotlin/com/agentharbor/terminal/core/Core.kt:70-78;
-    apps/android-terminal/app/src/main/kotlin/com/agentharbor/terminal/HomeActivity.kt,
-    DevicePolicyApplier.kt, MicService.kt.
-  - An independent checker (a separate sub-agent) re-read the quotes at the tip
-    and upheld the finding with corrections, which are applied here. One cite was
+    apps/android-terminal/app/src/main/kotlin/com/agentharbor/terminal/HomeActivity.kt:53-69,
+    DevicePolicyApplier.kt:28-30, MicService.kt:29-40, 63-71.
+  - An independent reader re-read the quotes at the tip and upheld the finding with corrections, which are applied here. One cite was
     corrected (Voice-Apps 470 → 407 and 421-425). "No indicator" is narrowed to
     "none visible while the screen is off", which is nearly always. Today's
     mitigation: =MicService= reads audio into memory and discards it, so nothing
@@ -68,10 +72,33 @@
 * Confirmation
 
   Not yet confirmed. Owning repository: agent-harbor, =apps/android-terminal=.
-  A unit test of the device-policy and service state in =core=: whenever the
-  microphone service is capturing, an indicator (screen mark, LED or tone
-  schedule) is active. Today it fails: the plan turns the screen off after 15 s,
-  and nothing else is scheduled. On a device or emulator: start the terminal,
-  wait past =screen_off_secs=, and check that the microphone is in use
-  (=dumpsys audio= shows the recording client) while the screen is off and no tone
-  plays. Negative control: during a deliberate wake, Home shows "Listening".
+  The contradiction was upheld by the independent reader named under
+  * Evidence. The two specs conflict on exactly the behaviour a test would
+  assert, so the test waits for the decision below.
+
+  Under the proposed answer: a unit test of the device-policy and service
+  state in =core= (beside =CoreTest.kt=): whenever =BootPolicy= starts or
+  keeps the microphone service, an indicator (a screen mark, an LED or a tone
+  schedule) is active. Assertion (the expected behaviour): for every
+  =HomeAction= that leaves capture running with the screen off, the plan
+  carries an active indicator. Today, by the reading above, it carries none.
+  On a device or emulator: start the terminal, wait past
+  =[voice.terminals] screen_off_secs=, and assert that while =dumpsys audio=
+  shows the recording client, the indicator is present (the mark is lit or
+  the tone plays on its schedule). Control, which passes today: during a
+  deliberate wake, Home shows "Listening".
+
+* Decision needed
+
+  How does a screen-off phone terminal meet the endpoint indicator rule?
+
+  1. *A dim, burn-in-safe listening mark, or a periodic soft tone, whenever
+     the microphone service captures (proposed).* Phone-PWA § The Terminal App
+     says so; =DevicePolicyPlan= and Home gain it.
+  2. *An explicit, disclosed exception for screen-off phones.* Voice-Apps
+     § Voice endpoints and Voice-Activation § Goals state the exception and
+     what replaces the indicator for people in the room.
+
+  The order of authority does not settle it: Phone-PWA's screen-off rule
+  (approved 2026-12-01) is later than D9 (2026-11-27), but it does not
+  mention the indicator, and Voice-Activation's goal is unqualified.

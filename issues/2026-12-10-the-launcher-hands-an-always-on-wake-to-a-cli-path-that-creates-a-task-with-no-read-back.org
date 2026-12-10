@@ -4,17 +4,21 @@
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents @ 85225edc199b (spec deep review, read, not run; cited files unchanged at e7c67102079b)
+  :observed_in: agent-harbor @ 85225edc199b
   :area: =crates/ah-background/src/audio.rs= (always-on handoff); =crates/ah-cli/src/task.rs= (=--voice-prompt-file=, =--voice-required-leader=)
   :spec: specs/Slint-Tier1-Launcher-PRD.md § Always-on (handoff, overlay states); specs/Voice-Activation.md § Surfaces, § Always-On Listening; specs/CLI/task.md § Input Handling; specs/Voice-Dictation-Intents.md § What OK Commits
   :kind: contradiction
   :severity: medium
   :source: review-review-ah-p2, spec deep review of Voice-Activation, 2026-12-10
+  :class: security
   :END:
 
 * Observed
 
-  Found by reading specs and code; nothing was run.
+  Found by reading specs and code; nothing was run. The always-on handoff is
+  built in the desktop launcher's background process and is off by default
+  (=always_on_enabled: false=, =audio.rs:63=; turned on by the
+  =background.always-on-voice= setting or =AH_BACKGROUND_ALWAYS_ON_AUDIO=).
 
   - specs/Slint-Tier1-Launcher-PRD.md (177-181): the remainder "is read back in
     the active audio overlay … before it is sent; the user's OK sends it". But
@@ -45,8 +49,14 @@
 
 * Expected
 
-  Not specified. Proposed: specify the always-on handoff as transcription
-  without creation, as hold-to-talk has (=--print-voice-prompt=, or the REST
+  Voice-Read-Back § Goals (25-27): "Nothing from voice input is committed
+  without the user's OK on its read-back". Voice-Activation.md:94 and the
+  PRD's own § Always-on (177-181) say the same of an always-on utterance, and
+  Voice-Dictation-Intents.md:158 saves a task from a wake as a draft. Only the
+  handoff sentence (209-211) and the overlay states disagree.
+
+  Proposed fix: specify the always-on handoff as transcription without
+  creation, as hold-to-talk has (=--print-voice-prompt=, or the REST
   =readBack: true= pipeline with its answer and confirm routes). The overlay
   holds the read-back and the presence decision, and the commit follows
   Voice-Dictation-Intents (a draft for a task). Drop "creates a task" from the
@@ -54,34 +64,45 @@
 
 * Evidence
 
-  Inferred from reading at agents 85225edc199b; nothing was run.
+  Inferred from reading at agents 85225edc199b; nothing was run. The cited
+  files are unchanged at e7c67102079b.
   - specs/Slint-Tier1-Launcher-PRD.md:139-146, 175-181, 205-213, 239-240;
     specs/Voice-Activation.md:76-98, 112-116; specs/CLI/task.md:782;
     specs/Voice-Dictation-Intents.md:41, 158.
   - crates/ah-background/src/audio.rs:294-311, 767-770; crates/ah-cli/src/task.rs
-    (=voice_required_leader= at 488, 3087; no read-back code).
-  - An independent checker (a separate sub-agent) re-read every quote at the
-    tip and upheld the finding with corrections, which are applied here. The
-    defect is the task-creating handoff with no non-terminal split, not the CLI's
-    terminal read-back as such. The PRD's overlay read-back (177-181) and the
-    REST =readBack= routes (REST-Service/API.md:7482-7484) exist but are not
-    wired to always-on. That the desk is a hub-arbitrated endpoint comes from the
-    Voice-Apps plan, not the spec text. VUC-W1
-    (milestones/2026-11-21-Voice-Use-Cases.milestones.org:1013) lists the routing
-    but not this conflict.
+    (=voice_required_leader= at 488, 3087; no read-back code). Its test
+    =voice_prompt_file_transcript_is_launched_task_content_with_mock_manager=
+    (5219) asserts that a =--voice-prompt-file= run with a leader launches a
+    session whose prompt is the transcript.
+  - An independent reader re-read every quote at the tip and upheld the finding
+    with corrections, which are applied here. The defect is the task-creating
+    handoff with no non-terminal split, not the CLI's terminal read-back as
+    such. The PRD's overlay read-back (177-181) and the REST read-back routes
+    (REST-Service/API.md:7482-7484) are specified but not built: =git grep -n
+    'voice/readbacks' -- crates webui/app/src= finds nothing at e7c67102079b.
+    That the desk is a hub-arbitrated endpoint comes from the Voice-Apps plan,
+    not the spec text. VUC-W1
+    (milestones/2026-11-21-Voice-Use-Cases.milestones.org:1013) lists the
+    routing but not this conflict.
 
 * Related
 
   - issues/2026-11-25-voice-input-has-no-path-from-the-users-microphone-to-an-ah-tui-or-ah-task-reached-over-ssh-and-tmux.org
     (a different voice-input gap).
-  - The finding about =auto_submit= on ambient desk wakes, filed the same day.
+  - issues/2026-12-10-auto-submit-and-go-ahead-now-phrases-let-an-ambient-desk-wake-commit-without-waiting-for-ok.org
+    (the planned read-back's own bypass for ambient wakes).
+  - issues/2026-11-03-voice-channel-names-voice-desktop-always-on-keys-the-background-process-never-reads-and-the-leader-is-never-read-from-config.org
+    (the same always-on path's configuration keys; a different defect).
 
 * Confirmation
 
   Not yet confirmed. Owning repository: agent-harbor, an integration test of
   =ah-background='s audio entry with a fake =ah= binary recorder, or the real
   CLI against a test daemon. Feed a fixture WAV that opens with the leader name
-  through the always-on path and give no answer. Assertions: no task, session or
-  draft exists before an OK; the overlay reaches an awaiting-OK state. Today the
-  CLI is run at once and a task is created (=Sent=). Negative control: the
-  hold-to-talk path with =--print-voice-prompt= creates nothing.
+  through the always-on path and give no answer. Assertions (the expected
+  behaviour): no task, session or draft exists before an OK; the overlay
+  reaches an awaiting-OK state. Today, by the reading above, the CLI is run at
+  once, a task is created and the overlay reports =Sent=. Control, which
+  passes today: the hold-to-talk path with =--print-voice-prompt= creates
+  nothing. The test demonstrates a trust-boundary weakness (ambient speech
+  starts agent work), so it stays out of any public repository until fixed.
