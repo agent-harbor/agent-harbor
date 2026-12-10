@@ -782,6 +782,23 @@ pub trait PeerChannels: Send + Sync {
         request_id: &str,
         body: AttachBody,
     ) -> Result<bool, ChannelError>;
+    /// Relay `request` to `session_id` through the replica holding
+    /// `device_id`'s stream. That replica applies its own relay window and
+    /// keeps the late answer ([`DaemonChannels::request_prompt_relayed_here`]),
+    /// so the caller here is answered as a caller there would be:
+    /// [`PromptRelay::Relayed`] past the window, the answer within it.
+    async fn forward_prompt_relayed(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<PromptRelay, ChannelError>;
+    /// Send a `prompt_delivery` this replica published to every peer whose
+    /// node lease is live. It returns at once: the sends run in the
+    /// background, each bounded, none retried, so no answer and no local
+    /// publication waits for a peer.
+    fn fan_out_prompt_delivery(&self, delivery: &PublishedPromptDelivery);
     /// A stream opened here: record this replica as holding it.
     fn stream_opened(&self, org_id: &str, device_id: &str, generation: u64);
     /// A stream that was still the newest of its daemon here ended.
@@ -903,7 +920,7 @@ impl Drop for ChannelGuard {
                 }
             }
             for delivery in unanswered {
-                let _ = channels.prompt_deliveries.send(delivery);
+                channels.publish_prompt_delivery(delivery);
             }
             // FHA-M9 (G2): after the registry's lock is released.
             if closed {
@@ -1266,6 +1283,11 @@ impl DaemonChannels {
     /// published as `origin_no_answer`. The caller sets
     /// `request.operation_id`; without one the prompt is waited for as
     /// [`Self::request_prompt`] waits.
+    ///
+    /// On a replica of several, a prompt for a daemon whose stream another
+    /// replica holds is relayed by that replica, under its own relay window
+    /// ([`PeerChannels::forward_prompt_relayed`]): a caller is answered alike
+    /// on every replica (FHA-M9 G2).
     pub async fn request_prompt_relayed(
         &self,
         org_id: &str,
@@ -1273,12 +1295,66 @@ impl DaemonChannels {
         session_id: &str,
         request: SessionPromptRequest,
     ) -> Result<PromptRelay, ChannelError> {
+        self.request_prompt_relayed_inner(org_id, device_id, session_id, request, true)
+            .await
+    }
+
+    /// A peer's forwarded relayed prompt, served on this replica's own stream
+    /// only and never forwarded again: a retry of a prompt whose late answer
+    /// this replica keeps is answered with it, as the session's own prompt
+    /// route answers a local retry; otherwise the prompt is relayed under this
+    /// replica's relay window.
+    pub async fn request_prompt_relayed_here(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<PromptRelay, ChannelError> {
+        if let Some(operation_id) = request.operation_id.as_deref() {
+            if let Some(answer) = self.recorded_prompt_answer(org_id, session_id, operation_id) {
+                return Ok(PromptRelay::Answered(answer));
+            }
+        }
+        self.request_prompt_relayed_inner(org_id, device_id, session_id, request, false)
+            .await
+    }
+
+    async fn request_prompt_relayed_inner(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+        may_forward: bool,
+    ) -> Result<PromptRelay, ChannelError> {
         let Some(operation_id) = request.operation_id.clone() else {
-            return self
-                .request_prompt(org_id, device_id, session_id, request)
+            let build = |id| DaemonChannelRequest::Prompt {
+                id,
+                session_id: session_id.to_string(),
+                request,
+                sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
+            };
+            return match self
+                .request_json_waiting(org_id, device_id, build, None, may_forward)
                 .await
-                .map(PromptRelay::Answered);
+            {
+                Ok(answer) => Ok(PromptRelay::Answered(
+                    answer.expect("a request without a relay window waits for its answer"),
+                )),
+                Err(failed) => {
+                    log_request_failed(device_id, &failed);
+                    Err(failed.error)
+                }
+            };
         };
+        // Forwarded whole, so the holder relays it under its own window and
+        // keeps its late answer; never through `request_json_waiting`'s
+        // forward, which waits for the answer.
+        let forwardable = may_forward
+            .then(|| self.peers.get().cloned())
+            .flatten()
+            .map(|peers| (peers, request.clone()));
         let outcome = self
             .request_json_waiting(
                 org_id,
@@ -1290,16 +1366,32 @@ impl DaemonChannels {
                     sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
                 },
                 Some((PROMPT_RELAY_WAIT, operation_id)),
-                true,
+                false,
             )
             .await;
         match outcome {
             Ok(Some(answer)) => Ok(PromptRelay::Answered(answer)),
             Ok(None) => Ok(PromptRelay::Relayed),
-            Err(failed) => {
-                log_request_failed(device_id, &failed);
-                Err(failed.error)
-            }
+            Err(failed) => match (failed.error.clone(), forwardable) {
+                (ChannelError::OriginUnreachable, Some((peers, request))) => {
+                    let forwarded =
+                        peers.forward_prompt_relayed(org_id, device_id, session_id, request).await;
+                    if let Err(error) = &forwarded {
+                        log_request_failed(
+                            device_id,
+                            &FailedRequest {
+                                error: error.clone(),
+                                ..failed
+                            },
+                        );
+                    }
+                    forwarded
+                }
+                _ => {
+                    log_request_failed(device_id, &failed);
+                    Err(failed.error)
+                }
+            },
         }
     }
 
@@ -1355,7 +1447,7 @@ impl DaemonChannels {
                 }
             }
         }
-        let _ = self.prompt_deliveries.send(PublishedPromptDelivery {
+        self.publish_prompt_delivery(PublishedPromptDelivery {
             org_id: org_id.to_string(),
             delivery: ah_rest_api_contract::PromptDeliveryEvent {
                 session_id: session_id.to_string(),
@@ -1366,6 +1458,25 @@ impl DaemonChannels {
                 prompt_status: Some(prompt_status.to_string()),
             },
         });
+    }
+
+    /// Publish a relayed prompt's outcome on this replica's session event
+    /// streams and, on a replica of several, to its live peers, which publish
+    /// it on theirs (FHA-M9 G2): a client follows a session on whichever
+    /// replica it reached. The peers' copies are best-effort, as the frame is
+    /// (it is never replayed; a retry under the same operation id recovers).
+    fn publish_prompt_delivery(&self, published: PublishedPromptDelivery) {
+        let _ = self.prompt_deliveries.send(published.clone());
+        if let Some(peers) = self.peers.get() {
+            peers.fan_out_prompt_delivery(&published);
+        }
+    }
+
+    /// A peer's `prompt_delivery`, sent by the replica that relayed the
+    /// prompt: published on this replica's session event streams only and
+    /// never sent on, so two replicas can never pass a frame back and forth.
+    pub fn publish_peer_prompt_delivery(&self, published: PublishedPromptDelivery) {
+        let _ = self.prompt_deliveries.send(published);
     }
 
     /// Relayed prompts' outcomes as they come, for the sessions' event
@@ -1752,7 +1863,7 @@ impl DaemonChannels {
                 let unanswered = inner.linger(id.clone(), now);
                 drop(inner);
                 for delivery in unanswered {
-                    let _ = self.prompt_deliveries.send(delivery);
+                    self.publish_prompt_delivery(delivery);
                 }
                 if relayed {
                     Ok(None)
@@ -1974,7 +2085,7 @@ impl DaemonChannels {
                 );
                 drop(inner);
                 log_late_reply(device_id, id, &facts, answer.status, Some(&operation_id));
-                let _ = self.prompt_deliveries.send(PublishedPromptDelivery {
+                self.publish_prompt_delivery(PublishedPromptDelivery {
                     org_id: org_id.to_string(),
                     delivery: ah_rest_api_contract::PromptDeliveryEvent {
                         session_id: facts.session_id,

@@ -366,6 +366,32 @@ mod tests {
         assert!(nodes.lease_is_live("n", 7200).await.unwrap());
     }
 
+    /// Fails if the live peers include the asking node, a node whose lease
+    /// expired, or a node with no endpoint, or leave out a live one.
+    #[tokio::test]
+    async fn the_live_peers_are_the_other_nodes_with_a_live_lease_and_an_endpoint() {
+        let db = owners_db().await;
+        let nodes = ServerNodeStore::new(db.pool());
+        nodes.register("me", "v", "https://me").await.unwrap();
+        nodes.register("b", "v", "https://b").await.unwrap();
+        nodes.register("a", "v", "https://a").await.unwrap();
+        nodes.register("gone", "v", "https://gone").await.unwrap();
+        nodes.register("no-endpoint", "v", "").await.unwrap();
+        let hour_ago = db_now_plus(db.pool(), -3600).await.unwrap();
+        sqlx::query("UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = 'gone'")
+            .bind(&hour_ago)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            nodes.live_peer_endpoints("me", 30).await.unwrap(),
+            vec![
+                ("a".to_string(), "https://a".to_string()),
+                ("b".to_string(), "https://b".to_string()),
+            ]
+        );
+    }
+
     /// Fails if an owner that renews its lease after the candidates were read
     /// still loses its session (the fence must re-check the lease).
     #[tokio::test]

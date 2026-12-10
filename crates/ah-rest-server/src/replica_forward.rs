@@ -37,13 +37,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_local_db::{AnyPool, DaemonChannelStore, ServerNodeStore};
-use ah_rest_api_contract::DaemonDiffAnswer;
+use ah_rest_api_contract::{DaemonDiffAnswer, SessionPromptRequest};
 use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use ah_connectivity::control_messages::{AttachSessionTerminal, ControlMessage};
 use axum::body::Body;
@@ -54,7 +54,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::daemon_channel::{
     AttachBody, AttachDelivery, AttachInput, AttachRefusal, ChannelError, DaemonChannelRequest,
-    DaemonChannels, DirectAttachment, PeerChannels,
+    DaemonChannels, DirectAttachment, PROMPT_RELAY_WAIT, PeerChannels, PromptRelay,
+    PublishedPromptDelivery,
 };
 use crate::state::AppState;
 
@@ -83,6 +84,27 @@ const REQUEST_ID_HEADER: &str = "x-ah-request-id";
 /// How much longer than the daemon's own answer timeout a forwarded request
 /// may take: the hop and the serving replica's bookkeeping.
 const FORWARD_SLACK: Duration = Duration::from_secs(5);
+
+/// A peer's relayed prompt, relayed by the replica holding the daemon's
+/// stream under that replica's relay window.
+pub const FORWARD_PROMPT_PATH: &str = "/internal/v1/daemon-channel/prompt";
+/// A `prompt_delivery` frame the replica that relayed a prompt sends its
+/// live peers, which publish it on their session event streams only.
+pub const FORWARD_PROMPT_DELIVERY_PATH: &str = "/internal/v1/daemon-channel/prompt-delivery";
+
+/// The longest a forwarded relayed prompt may take: the holder answers by the
+/// end of its relay window, [`PROMPT_RELAY_WAIT`] (5 s), at the latest, plus
+/// [`FORWARD_SLACK`] (5 s) for the hop and its bookkeeping: 10 s. Above the
+/// window, so a slow origin comes back `Relayed`, as it would to a caller on
+/// the holder, rather than failing here.
+const FORWARD_PROMPT_TIMEOUT: Duration =
+    Duration::from_secs(PROMPT_RELAY_WAIT.as_secs() + FORWARD_SLACK.as_secs());
+
+/// How long one peer may take to take a `prompt_delivery` frame, by default
+/// ([`ReplicaPeers::with_prompt_delivery_peer_timeout`] sets another). A peer
+/// that is slower, or dead, loses only its own copy of the frame: the send is
+/// not retried, and nothing else waits for it.
+pub const PROMPT_DELIVERY_PEER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The mutual-TLS material of a replica's internal endpoint: the server side
 /// of its listener, which requires a client certificate the deployment's CA
@@ -206,6 +228,50 @@ pub struct ForwardedAnswer {
     pub answer: DaemonDiffAnswer,
 }
 
+/// A relayed prompt a replica without the daemon's stream forwards to the
+/// one holding it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPrompt {
+    pub org_id: String,
+    pub device_id: String,
+    pub session_id: String,
+    pub request: SessionPromptRequest,
+}
+
+/// What the holding replica did with a forwarded relayed prompt.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum ForwardPromptOutcome {
+    /// The origin answered within the holder's relay window, or the holder
+    /// keeps its late answer to this operation.
+    Answered {
+        answer: DaemonDiffAnswer,
+    },
+    /// Not answered within the window: the holder keeps and publishes the
+    /// answer when it comes.
+    Relayed,
+    /// The holder no longer has the stream.
+    NotHere,
+    NoAnswer,
+    Malformed {
+        reason: String,
+    },
+    /// The session is not that device's in that organization.
+    Refused,
+}
+
+/// A `prompt_delivery` frame, as the replica that relayed the prompt sends it
+/// to a peer: exactly the frame's fields and its organization, and the node
+/// that sent it. A peer publishes it locally and never sends it on.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPromptDelivery {
+    pub origin_node: String,
+    pub org_id: String,
+    pub delivery: ah_rest_api_contract::PromptDeliveryEvent,
+}
+
 /// Whether the awaiting replica took a forwarded answer.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +286,8 @@ pub struct ReplicaPeers {
     pool: AnyPool,
     client: reqwest::Client,
     node_lease_ttl_secs: i64,
+    /// How long one peer may take to take a `prompt_delivery` frame.
+    prompt_delivery_peer_timeout: Duration,
 }
 
 impl ReplicaPeers {
@@ -229,11 +297,32 @@ impl ReplicaPeers {
         client: reqwest::Client,
         node_lease_ttl_secs: i64,
     ) -> Arc<Self> {
+        Self::with_prompt_delivery_peer_timeout(
+            node_id,
+            pool,
+            client,
+            node_lease_ttl_secs,
+            PROMPT_DELIVERY_PEER_TIMEOUT,
+        )
+    }
+
+    /// [`Self::new`], with each peer given `prompt_delivery_peer_timeout` to
+    /// take a `prompt_delivery` frame instead of
+    /// [`PROMPT_DELIVERY_PEER_TIMEOUT`]: a test that tells a peer's own
+    /// timeout from scheduler delay on a loaded host sets a long one.
+    pub fn with_prompt_delivery_peer_timeout(
+        node_id: String,
+        pool: AnyPool,
+        client: reqwest::Client,
+        node_lease_ttl_secs: i64,
+        prompt_delivery_peer_timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             node_id,
             pool,
             client,
             node_lease_ttl_secs,
+            prompt_delivery_peer_timeout,
         })
     }
 
@@ -488,6 +577,137 @@ impl PeerChannels for ReplicaPeers {
         Err(ChannelError::OriginUnreachable)
     }
 
+    async fn forward_prompt_relayed(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<PromptRelay, ChannelError> {
+        let mut tried: Option<String> = None;
+        // At most two tries, as for a JSON request: the second only when the
+        // stream moved to another replica between the read of its row and
+        // the forward.
+        for _ in 0..2 {
+            let holder = self.holder(org_id, device_id).await.map_err(|error| {
+                warn!(component = "daemon-channel", %error, "finding a daemon's replica failed");
+                ChannelError::OriginUnreachable
+            })?;
+            let Some((node, endpoint)) = holder else {
+                return Err(ChannelError::OriginUnreachable);
+            };
+            if tried.as_deref() == Some(node.as_str()) {
+                return Err(ChannelError::OriginUnreachable);
+            }
+            let response = self
+                .client
+                .post(format!(
+                    "{}{FORWARD_PROMPT_PATH}",
+                    endpoint.trim_end_matches('/')
+                ))
+                .timeout(FORWARD_PROMPT_TIMEOUT)
+                .json(&ForwardedPrompt {
+                    org_id: org_id.to_string(),
+                    device_id: device_id.to_string(),
+                    session_id: session_id.to_string(),
+                    request: request.clone(),
+                })
+                .send()
+                .await
+                .map_err(|error| {
+                    warn!(
+                        component = "daemon-channel",
+                        origin_device_id = %device_id,
+                        %error,
+                        "forwarding a relayed prompt to its replica failed"
+                    );
+                    ChannelError::OriginUnreachable
+                })?;
+            if !response.status().is_success() {
+                return Err(ChannelError::OriginUnreachable);
+            }
+            match response.json::<ForwardPromptOutcome>().await.map_err(|error| {
+                ChannelError::Malformed(format!("the holding replica's answer: {error}"))
+            })? {
+                ForwardPromptOutcome::Answered { answer } => {
+                    return Ok(PromptRelay::Answered(answer));
+                }
+                ForwardPromptOutcome::Relayed => return Ok(PromptRelay::Relayed),
+                ForwardPromptOutcome::NoAnswer => return Err(ChannelError::NoAnswer),
+                ForwardPromptOutcome::Malformed { reason } => {
+                    return Err(ChannelError::Malformed(reason));
+                }
+                ForwardPromptOutcome::Refused => return Err(ChannelError::OriginUnreachable),
+                ForwardPromptOutcome::NotHere => tried = Some(node),
+            }
+        }
+        Err(ChannelError::OriginUnreachable)
+    }
+
+    fn fan_out_prompt_delivery(&self, delivery: &PublishedPromptDelivery) {
+        // A frame published while no runtime runs (a stream dropped at
+        // shutdown) is not sent: nothing would wait for it anyway.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (pool, client, node, ttl, peer_timeout) = (
+            self.pool.clone(),
+            self.client.clone(),
+            self.node_id.clone(),
+            self.node_lease_ttl_secs,
+            self.prompt_delivery_peer_timeout,
+        );
+        let frame = ForwardedPromptDelivery {
+            origin_node: node.clone(),
+            org_id: delivery.org_id.clone(),
+            delivery: delivery.delivery.clone(),
+        };
+        runtime.spawn(async move {
+            let peers = match ServerNodeStore::new(&pool).live_peer_endpoints(&node, ttl).await {
+                Ok(peers) => peers,
+                Err(error) => {
+                    debug!(
+                        component = "daemon-channel",
+                        %error,
+                        "reading the live peers failed; this prompt_delivery stays on this replica"
+                    );
+                    return;
+                }
+            };
+            let frame = Arc::new(frame);
+            // One task per peer: a slow or dead peer costs only its own copy.
+            for (peer, endpoint) in peers {
+                let (client, frame) = (client.clone(), frame.clone());
+                tokio::spawn(async move {
+                    let sent = client
+                        .post(format!(
+                            "{}{FORWARD_PROMPT_DELIVERY_PATH}",
+                            endpoint.trim_end_matches('/')
+                        ))
+                        .timeout(peer_timeout)
+                        .json(&*frame)
+                        .send()
+                        .await;
+                    match sent {
+                        Ok(response) if response.status().is_success() => {}
+                        Ok(response) => debug!(
+                            component = "daemon-channel",
+                            peer_node = %peer,
+                            status = %response.status(),
+                            "a peer refused a prompt_delivery; its subscribers miss this frame"
+                        ),
+                        Err(error) => debug!(
+                            component = "daemon-channel",
+                            peer_node = %peer,
+                            %error,
+                            "a peer did not take a prompt_delivery; its subscribers miss this frame"
+                        ),
+                    }
+                });
+            }
+        });
+    }
+
     async fn forward_answer(
         &self,
         node: &str,
@@ -661,6 +881,11 @@ pub fn internal_router(
     Router::new()
         .route(FORWARD_REQUEST_PATH, post(serve_forwarded_request))
         .route(FORWARD_ANSWER_PATH, post(serve_forwarded_answer))
+        .route(FORWARD_PROMPT_PATH, post(serve_forwarded_prompt))
+        .route(
+            FORWARD_PROMPT_DELIVERY_PATH,
+            post(serve_forwarded_prompt_delivery),
+        )
         .route(FORWARD_ATTACH_PATH, post(serve_forwarded_attach))
         .route(
             FORWARD_ATTACH_INPUT_PATH,
@@ -723,6 +948,70 @@ async fn serve_forwarded_request(
             Err(ChannelError::Malformed(reason)) => ForwardOutcome::Malformed { reason },
         },
     )
+}
+
+/// A peer's relayed prompt for a daemon whose stream this replica holds:
+/// relayed here, under this replica's relay window, with the same scoping as
+/// a forwarded request.
+async fn serve_forwarded_prompt(
+    State(state): State<AppState>,
+    Json(forwarded): Json<ForwardedPrompt>,
+) -> Json<ForwardPromptOutcome> {
+    let ForwardedPrompt {
+        org_id,
+        device_id,
+        session_id,
+        request,
+    } = forwarded;
+    match crate::handlers::direct_sessions::direct_session_in_org(&state, &org_id, &session_id)
+        .await
+    {
+        Ok(Some(row)) if row.origin_device_id == device_id => {}
+        Ok(_) => {
+            warn!(
+                component = "daemon-channel",
+                origin_device_id = %device_id,
+                session_id,
+                "a forwarded prompt names a session that is not this device's; refused"
+            );
+            return Json(ForwardPromptOutcome::Refused);
+        }
+        Err(error) => {
+            warn!(component = "daemon-channel", %error, "checking a forwarded prompt failed");
+            return Json(ForwardPromptOutcome::Refused);
+        }
+    }
+    Json(
+        match state
+            .daemon_channels
+            .request_prompt_relayed_here(&org_id, &device_id, &session_id, request)
+            .await
+        {
+            Ok(PromptRelay::Answered(answer)) => ForwardPromptOutcome::Answered { answer },
+            Ok(PromptRelay::Relayed) => ForwardPromptOutcome::Relayed,
+            Err(ChannelError::OriginUnreachable) => ForwardPromptOutcome::NotHere,
+            Err(ChannelError::NoAnswer) => ForwardPromptOutcome::NoAnswer,
+            Err(ChannelError::Malformed(reason)) => ForwardPromptOutcome::Malformed { reason },
+        },
+    )
+}
+
+/// A `prompt_delivery` frame the replica that relayed a prompt sent: published
+/// on this replica's session event streams, whose per-session filter hands it
+/// only to that session's subscribers, and never sent on.
+async fn serve_forwarded_prompt_delivery(
+    State(state): State<AppState>,
+    Json(forwarded): Json<ForwardedPromptDelivery>,
+) -> StatusCode {
+    let ForwardedPromptDelivery {
+        origin_node: _,
+        org_id,
+        delivery,
+    } = forwarded;
+    state
+        .daemon_channels
+        .publish_peer_prompt_delivery(PublishedPromptDelivery { org_id, delivery });
+    StatusCode::NO_CONTENT
 }
 
 /// A daemon's answer a peer received for a request this replica awaits.
