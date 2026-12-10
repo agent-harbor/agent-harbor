@@ -351,7 +351,7 @@ impl Drop for CredentialBroker {
 /// for `pairs`.
 pub fn git_config_environment(pairs: &[(&str, String)]) -> Vec<(String, String)> {
     let mut env = Vec::new();
-    append_git_config(&mut env, pairs);
+    push_git_config(&mut env, 0, pairs);
     env
 }
 
@@ -359,11 +359,38 @@ pub fn git_config_environment(pairs: &[(&str, String)]) -> Vec<(String, String)>
 /// [`git_config_environment`] makes), numbered after the existing ones. Git
 /// reads one `GIT_CONFIG_COUNT`, so a second, separately numbered set would
 /// hide the first (<https://git-scm.com/docs/git-config#ENVIRONMENT>).
-pub fn append_git_config(env: &mut Vec<(String, String)>, pairs: &[(&str, String)]) {
-    let start = match env.iter().position(|(key, _)| key == "GIT_CONFIG_COUNT") {
-        Some(index) => env.remove(index).1.parse::<usize>().unwrap_or(0),
+///
+/// `env` is applied in order, so its last `GIT_CONFIG_COUNT` is the one Git
+/// would see: the numbering continues from it, and every count before it is
+/// dropped, so exactly one remains.
+///
+/// # Errors
+///
+/// When that count is not a number (or the new one would overflow). It is
+/// refused rather than guessed at: numbering from zero would overwrite the
+/// entries already there, the broker's credential helper among them.
+pub fn append_git_config(
+    env: &mut Vec<(String, String)>,
+    pairs: &[(&str, String)],
+) -> Result<(), String> {
+    let start = match env.iter().rev().find(|(key, _)| key == GIT_CONFIG_COUNT) {
+        Some((_, count)) => count
+            .parse::<usize>()
+            .ok()
+            .filter(|start| start.checked_add(pairs.len()).is_some())
+            .ok_or_else(|| format!("{GIT_CONFIG_COUNT} is not a usable count: {count:?}"))?,
         None => 0,
     };
+    env.retain(|(key, _)| key != GIT_CONFIG_COUNT);
+    push_git_config(env, start, pairs);
+    Ok(())
+}
+
+/// The variable that says how many `GIT_CONFIG_KEY_<n>` entries Git reads.
+const GIT_CONFIG_COUNT: &str = "GIT_CONFIG_COUNT";
+
+/// Push `pairs` as entries `start..`, and the count that covers them.
+fn push_git_config(env: &mut Vec<(String, String)>, start: usize, pairs: &[(&str, String)]) {
     for (offset, (key, value)) in pairs.iter().enumerate() {
         env.push((
             format!("GIT_CONFIG_KEY_{}", start + offset),
@@ -375,7 +402,7 @@ pub fn append_git_config(env: &mut Vec<(String, String)>, pairs: &[(&str, String
         ));
     }
     env.push((
-        "GIT_CONFIG_COUNT".to_string(),
+        GIT_CONFIG_COUNT.to_string(),
         (start + pairs.len()).to_string(),
     ));
 }
@@ -415,6 +442,84 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a process started with `env` sees: a later entry for a variable
+    /// replaces an earlier one, as `Command::env` applies them.
+    fn effective(env: &[(String, String)]) -> BTreeMap<String, String> {
+        env.iter().cloned().collect()
+    }
+
+    /// The egress guard's entries follow the broker's: Git sees both sets,
+    /// under one count.
+    #[test]
+    fn appended_git_config_follows_the_existing_entries() {
+        let mut env = git_config_environment(&[
+            ("credential.helper", "!broker".to_string()),
+            ("credential.useHttpPath", "true".to_string()),
+        ]);
+        env.push(("PATH".to_string(), "/usr/bin".to_string()));
+        append_git_config(
+            &mut env,
+            &[("http.proxy", "socks5h://127.0.0.1:9".to_string())],
+        )
+        .expect("append");
+        let seen = effective(&env);
+        assert_eq!(seen["GIT_CONFIG_COUNT"], "3");
+        assert_eq!(seen["GIT_CONFIG_KEY_0"], "credential.helper");
+        assert_eq!(seen["GIT_CONFIG_VALUE_0"], "!broker");
+        assert_eq!(seen["GIT_CONFIG_KEY_1"], "credential.useHttpPath");
+        assert_eq!(seen["GIT_CONFIG_KEY_2"], "http.proxy");
+        assert_eq!(seen["GIT_CONFIG_VALUE_2"], "socks5h://127.0.0.1:9");
+        assert_eq!(seen["PATH"], "/usr/bin");
+        assert_eq!(
+            env.iter().filter(|(key, _)| key == "GIT_CONFIG_COUNT").count(),
+            1
+        );
+    }
+
+    /// Of several counts the last is the one Git sees, so the numbering
+    /// continues from it and only one count is left.
+    #[test]
+    fn appended_git_config_continues_the_last_count() {
+        let mut env: Vec<(String, String)> = [
+            ("GIT_CONFIG_COUNT", "5"),
+            ("GIT_CONFIG_KEY_0", "user.name"),
+            ("GIT_CONFIG_VALUE_0", "probe"),
+            ("GIT_CONFIG_COUNT", "1"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .into();
+        append_git_config(&mut env, &[("http.proxy", "p".to_string())]).expect("append");
+        let seen = effective(&env);
+        assert_eq!(seen["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(seen["GIT_CONFIG_KEY_0"], "user.name");
+        assert_eq!(seen["GIT_CONFIG_KEY_1"], "http.proxy");
+        assert_eq!(
+            env.iter().filter(|(key, _)| key == "GIT_CONFIG_COUNT").count(),
+            1
+        );
+    }
+
+    /// A count that is not a number is refused, and nothing is changed:
+    /// numbering from zero would overwrite the entries already there.
+    #[test]
+    fn a_git_config_count_that_is_not_a_number_is_refused() {
+        for count in ["two", "", "-1", &usize::MAX.to_string()] {
+            let mut env = vec![
+                ("GIT_CONFIG_COUNT".to_string(), count.to_string()),
+                (
+                    "GIT_CONFIG_KEY_0".to_string(),
+                    "credential.helper".to_string(),
+                ),
+            ];
+            let before = env.clone();
+            assert!(
+                append_git_config(&mut env, &[("http.proxy", "p".to_string())]).is_err(),
+                "{count:?}"
+            );
+            assert_eq!(env, before, "{count:?}");
+        }
+    }
 
     #[derive(Debug)]
     struct Table(BTreeMap<String, RepositoryCredential>);

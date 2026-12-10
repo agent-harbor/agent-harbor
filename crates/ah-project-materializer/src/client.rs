@@ -788,7 +788,9 @@ async fn run_fetch_sandboxed(
     let mut environment = spec.env.clone();
     if let Some(guarded) = &guarded {
         environment.extend(guarded.environment());
-        crate::credentials::append_git_config(&mut environment, &guarded.git_config());
+        crate::credentials::append_git_config(&mut environment, &guarded.git_config()).map_err(
+            |e| sandbox_error(format!("cannot point the fetch at the egress guard: {e}")),
+        )?;
     }
 
     let mut argv = vec![program.display().to_string()];
@@ -974,8 +976,10 @@ mod tests {
 
     /// A confined fetch granted the network reaches it only through the
     /// metadata guard. The materializer here is a script that runs the
-    /// sandbox's own Git, configured by nothing but what the client passes:
-    /// an ordinary fetch works (the control), while a fetch of a host that
+    /// sandbox's own Git, configured by nothing but what the client passes
+    /// (with Git configuration of its own, as the credential broker passes
+    /// it, which must survive the guard's being added to it): an ordinary
+    /// fetch works (the control), while a fetch of a host that
     /// resolves to `169.254.169.254`, and a redirect to one, are refused, and
     /// the stand-in metadata service is never asked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -996,6 +1000,7 @@ mod tests {
             .with_resolver(Arc::new(TableResolver::standard()))
             .with_connector(Arc::clone(&connector) as Arc<dyn EgressConnector>);
         let script = r#"
+echo "broker: $(git config user.name)"
 for case in control=http://public.test/repo.git \
             metadata=http://metadata6.test/latest/meta-data/ \
             redirect=http://public.test/redirect.git; do
@@ -1024,7 +1029,12 @@ done
             writable: writable.path().to_path_buf(),
             readable: Vec::new(),
             network: true,
-            env: Vec::new(),
+            // Git configuration as the credential broker passes it: the
+            // guard's entries are added to it, not over it.
+            env: crate::credentials::git_config_environment(&[(
+                "user.name",
+                "broker-entry".to_string(),
+            )]),
             endpoint_dirs: Vec::new(),
         };
 
@@ -1062,6 +1072,11 @@ done
                 .unwrap_or_default()
                 .to_string()
         };
+        assert_eq!(
+            line("broker"),
+            "broker: broker-entry",
+            "the broker's Git configuration was lost (log: {log})"
+        );
         assert!(
             line("control").starts_with("control: ok:")
                 && line("control").contains(REPOSITORY_COMMIT),

@@ -468,7 +468,14 @@ impl GuardedEgress {
 
     /// The Git configuration that sends Git's HTTP(S) connections, and its
     /// submodules', through the proxy. Passed in the command scope, it
-    /// outranks every configuration file.
+    /// outranks `http.proxy` in every configuration file, but not two more
+    /// specific settings a repository's own configuration could hold: an
+    /// `http.<url>.proxy` matching the URL (the most specific match wins,
+    /// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-httplturlgt>)
+    /// and a `remote.<name>.proxy`. An empty one of either would turn the
+    /// proxy off, and Git's own setting overrides the proxy environment.
+    /// Only the materializer writes the configuration of the repositories it
+    /// fetches into, and it writes neither.
     pub fn git_config(&self) -> Vec<(&'static str, String)> {
         vec![("http.proxy", self.proxy_url())]
     }
@@ -679,8 +686,9 @@ pub(crate) mod test_support {
 
     /// A commit ID the test repository advertises.
     pub(crate) const REPOSITORY_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-    /// What the stand-in for a metadata service answers with: it must never
-    /// reach a fetch.
+    /// The name of the ref the stand-in for a metadata service advertises,
+    /// so a Git client that reaches it prints it: it must never reach a
+    /// fetch.
     pub(crate) const METADATA_CANARY: &str = "metadata-canary-AKIAFAKECREDENTIAL";
     /// The redirect the test server answers `/redirect.git` with: to the
     /// metadata service, named by a host that resolves to it.
@@ -688,6 +696,9 @@ pub(crate) mod test_support {
     /// The address `public.test` resolves to (TEST-NET-1: never routed, so a
     /// leak past the routing connector could not reach anything real).
     pub(crate) const PUBLIC_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    /// The first byte of a TLS connection: a handshake record
+    /// (<https://www.rfc-editor.org/rfc/rfc8446#section-5.1>).
+    const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
     /// Resolves names from a table and records every lookup.
     pub(crate) struct TableResolver {
@@ -831,8 +842,10 @@ pub(crate) mod test_support {
 
     /// A local HTTP server: Git's dumb protocol for `/repo.git`, a redirect
     /// to the metadata service for `/redirect.git`, and the metadata
-    /// service's stand-in for `/latest/meta-data/`. It records the request
-    /// lines it served.
+    /// service's stand-in for `/latest/meta-data/`, which advertises the
+    /// [`METADATA_CANARY`] ref. It records the request lines it served, and
+    /// closes a TLS connection at once, so an `https` fetch it is routed to
+    /// fails instead of waiting.
     pub(crate) struct TestHttpServer {
         pub(crate) address: SocketAddr,
         requests: Arc<Mutex<Vec<String>>>,
@@ -879,6 +892,10 @@ pub(crate) mod test_support {
                 return Ok(());
             }
             head.push(byte[0]);
+            if head == [TLS_HANDSHAKE_RECORD] {
+                // A TLS ClientHello: this server speaks plain HTTP only.
+                return Ok(());
+            }
         }
         let head = String::from_utf8_lossy(&head);
         let request_line = head.lines().next().unwrap_or_default().to_string();
@@ -903,7 +920,11 @@ pub(crate) mod test_support {
                 String::new(),
             )
         } else if path.starts_with("/latest/meta-data/") {
-            ("200 OK", String::new(), format!("{METADATA_CANARY}\n"))
+            (
+                "200 OK",
+                String::new(),
+                format!("{REPOSITORY_COMMIT}\trefs/heads/{METADATA_CANARY}\n"),
+            )
         } else {
             ("404 Not Found", String::new(), String::new())
         };
@@ -1148,6 +1169,43 @@ mod metadata_tests {
         assert_eq!(reply[1], REPLY_COMMAND_NOT_SUPPORTED);
         assert!(resolver.lookups().is_empty());
         assert!(connector.attempts().is_empty());
+    }
+
+    /// An `https` URL goes through the guard as an `http` one does: its
+    /// destination is judged before any TLS, so the metadata address is
+    /// refused, and an allowed host is connected to through the guard (the
+    /// TLS handshake with the plain-HTTP test server then fails).
+    #[tokio::test]
+    async fn an_https_fetch_of_the_metadata_address_is_refused() {
+        let server = TestHttpServer::start().await;
+        let (guard, connector) = guard_to(Arc::new(TableResolver::standard()), server.address);
+        let egress = guard.start().await.expect("start");
+
+        let (ok, output) =
+            ls_remote_through(&egress, "https://metadata.test/latest/meta-data/").await;
+        assert!(!ok, "the https fetch must fail:\n{output}");
+        assert!(!output.contains(METADATA_CANARY), "{output}");
+        let refused: Vec<(String, IpAddr)> =
+            guard.refusals().iter().map(|r| (r.destination.clone(), r.address)).collect();
+        assert_eq!(
+            refused,
+            vec![("metadata.test:443".to_string(), METADATA_V4)],
+            "{output}"
+        );
+        assert!(connector.attempts().is_empty(), "{output}");
+
+        let (ok, output) = ls_remote_through(&egress, "https://public.test/repo.git").await;
+        assert!(!ok, "the test server does not speak TLS:\n{output}");
+        assert_eq!(
+            connector.attempts(),
+            vec![SocketAddr::new(PUBLIC_ADDRESS, 443)],
+            "the allowed https host is reached through the guard:\n{output}"
+        );
+        assert_eq!(guard.refusals().len(), 1, "{output}");
+        assert!(
+            !server.requests().iter().any(|request| request.contains("/latest/meta-data/")),
+            "{output}"
+        );
     }
 
     /// A fetch cannot make the guard hold more than [`MAX_CONNECTIONS`]
