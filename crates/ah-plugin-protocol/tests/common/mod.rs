@@ -192,3 +192,41 @@ pub fn all_golden_names() -> Vec<String> {
     names.sort();
     names
 }
+
+/// The one break the compatibility checker finds in the recorded v1 history.
+///
+/// Protocol 1.1 typed the entries of the manifest's `contributes.slots`, a
+/// property 1.0 left free-form: since 1.1 a slot's `id` and `location` are
+/// strings and its `scope` is a `TenancyScope`, so a 1.0 `hello` carrying
+/// `slots: [{ "id": 7 }]` is rejected. Every recorded minor from 1.1 on keeps
+/// that shape, and each recorded schema is pinned by the SHA-256 its baseline
+/// carried, so the finding cannot go away. It was invisible until the checker
+/// walked each method's `params` (issue of 2026-11-13, the compatibility
+/// checker misses a constraint a minor adds under a free-form property).
+/// Pinned whole, so any other break over 1.0, or any further constraint on
+/// a slot entry, still fails [`assert_additive`].
+pub const SLOT_TYPING_OVER_1_0: &str = "`PluginManifest.contributes.slots` was added with constraints where the baseline left `PluginManifest.contributes` free-form: `PluginManifest.contributes.slots[]` gained `items` where the baseline had none: `PluginManifest.contributes.slots[].id` was added with constraints where the baseline left `PluginManifest.contributes.slots[]` free-form: `PluginManifest.contributes.slots[].id` gained `type` \"string\" where the baseline had none; `PluginManifest.contributes.slots[].location` was added with constraints where the baseline left `PluginManifest.contributes.slots[]` free-form: `PluginManifest.contributes.slots[].location` gained `type` \"string\" where the baseline had none; `PluginManifest.contributes.slots[].scope` was added with constraints where the baseline left `PluginManifest.contributes.slots[]` free-form: `PluginManifest.contributes.slots[].scope` gained `type` \"string\" where the baseline had none; `PluginManifest.contributes.slots[].scope` gained an `enum` [\"shared\",\"tenant\"] where the baseline admitted any value";
+
+/// Asserts that a minor is additive over the recorded `baseline_protocol`:
+/// the checker finds no break, except over 1.0, where it must find exactly
+/// [`SLOT_TYPING_OVER_1_0`] and nothing else.
+pub fn assert_additive(
+    step: &str,
+    baseline_protocol: &str,
+    verdict: &ah_plugin_protocol::conformance::Compatibility,
+) {
+    use ah_plugin_protocol::conformance::{BreakKind, BreakingChange, Compatibility};
+    let expected = if baseline_protocol == "1.0" {
+        Compatibility::Breaking(vec![BreakingChange {
+            location: "PluginManifest.contributes.slots".to_string(),
+            kind: BreakKind::AddedTypedProperty,
+            detail: SLOT_TYPING_OVER_1_0.to_string(),
+        }])
+    } else {
+        Compatibility::Compatible
+    };
+    assert_eq!(
+        verdict, &expected,
+        "protocol {step} must be additive (over 1.0: but for the recorded slot typing)"
+    );
+}

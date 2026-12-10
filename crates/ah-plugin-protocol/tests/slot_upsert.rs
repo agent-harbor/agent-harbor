@@ -16,7 +16,7 @@
 
 mod common;
 
-use ah_plugin_protocol::conformance::{self, Compatibility, check_compatibility};
+use ah_plugin_protocol::conformance::{self, check_compatibility};
 use ah_plugin_protocol::messages::{HelloParams, Message, SlotUpsertParams, negotiate};
 use ah_plugin_protocol::schema;
 use ah_plugin_protocol::slot::{
@@ -153,7 +153,9 @@ fn goldens_1_0() -> BTreeMap<String, serde_json::Value> {
 
 /// Protocol 1.1 is an additive minor of the frozen 1.0 contract: the kit's
 /// compatibility checker finds no break between the recorded 1.0 schema and
-/// the current one, and every 1.0 golden still validates. The recorded 1.0
+/// the current one but the typing of slot entries 1.1 recorded
+/// (`common::SLOT_TYPING_OVER_1_0`), and every 1.0 golden still validates.
+/// The recorded 1.0
 /// schema is pinned by the SHA-256 the 1.0 baseline carried, so it is the
 /// schema that was frozen, not a later copy.
 #[test]
@@ -166,11 +168,12 @@ fn protocol_1_1_is_an_additive_minor_of_1_0() {
     );
     let schema_1_0: serde_json::Value = serde_json::from_str(&text).unwrap();
     let verdict = check_compatibility(&schema_1_0, &goldens_1_0(), &schema::schema_value());
-    assert_eq!(verdict, Compatibility::Compatible, "{verdict:?}");
+    common::assert_additive("1.1 and later over 1.0", "1.0", &verdict);
 
     // 1.0 left a manifest's `contributes` free-form, so a 1.0 plugin's `hello`
-    // may carry slots of any shape; each still validates under 1.1. The
-    // checker compares only `$defs` it had in 1.0, so this is checked here.
+    // may carry slots of any shape; each of these still validates under 1.1.
+    // A slot entry whose `id`, `location` or `scope` is not a string (or not a
+    // `TenancyScope`) does not: that is the slot typing the checker reports.
     let validator_1_0 = jsonschema::validator_for(&schema_1_0).unwrap();
     for slots in [
         json!([{ "id": "ci-badge" }]),
@@ -187,6 +190,17 @@ fn protocol_1_1_is_an_additive_minor_of_1_0() {
             "rejected by 1.1 and later: {slots}"
         );
     }
+    let mut hello = common::load_golden("hello_slots");
+    hello["params"]["protocol"] = json!("1.0");
+    hello["params"]["plugins"][0]["contributes"]["slots"] = json!([{ "id": 7 }]);
+    assert!(
+        validator_1_0.is_valid(&hello),
+        "a numeric slot id is valid in 1.0"
+    );
+    assert!(
+        schema::validate(&hello).is_err(),
+        "and rejected by 1.1 and later"
+    );
 
     // Negative control: the same check flags a 1.1 that added a required
     // field to `panel/web/frame`, so the verdict above is not a rubber stamp.

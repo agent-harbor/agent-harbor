@@ -221,9 +221,15 @@ back-compatibility promise.
   `plugin-protocol-1.<minor>.schema.json`, each schema pinned by the SHA-256 its
   baseline carried), and the conformance kit checks with its own compatibility
   checker that each recorded minor is additive over the ones before it and the
-  current contract over all of them. The schema requires no field of a slot contribution: `1.0` left
+  current contract over all of them, with one recorded exception over `1.0`
+  (below). The schema requires no field of a slot contribution: `1.0` left
   `contributes` free-form, so a `1.0` manifest's slots, which carried no
-  `location`, stay valid; a slot without one targets no location.
+  `location`, stay valid; a slot without one targets no location. `1.1` did
+  type a slot entry's fields (`id` and `location` are strings, `scope` a
+  `TenancyScope`), so a `1.0` manifest whose slot entry carried another type
+  there is rejected from `1.1` on. Every recorded minor from `1.1` keeps that
+  typing and each is pinned, so the checker reports it over `1.0` and the kit's
+  tests pin that one finding whole: any other break over `1.0` still fails.
 - The four **extension-point contracts** — `panel`, `inbox-item`,
   `activity-feed`, `slot`.
 - The two promoted **service interfaces** — `forge.provider@1` and
@@ -250,6 +256,15 @@ The same kit ships a **compatibility checker** that classifies a candidate
 contract against the baseline as _additive_ (a legal new minor) or _breaking_ (a
 required major bump), and a **host mock + plugin mock** so authors can validate
 their producer packets against a pinned contract version with no running core.
+The checker walks the candidate beside the baseline from the root and from each
+method's `params`, following `$ref`s, then every baseline definition. A
+candidate is breaking when it rejects a packet the baseline accepted: it removes
+a definition or a listed property, retypes one, adds a `required` field, adds a
+`type` or `items` where the baseline had none, adds a property with constraints
+of its own under an object the baseline left free-form (one with no
+`properties`), or narrows an `enum`. A new optional property on an object that
+already listed its properties, a new definition and a new method are additive.
+It also re-validates every baseline golden packet against the candidate.
 
 ## Concepts
 

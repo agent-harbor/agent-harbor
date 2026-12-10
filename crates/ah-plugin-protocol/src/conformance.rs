@@ -31,7 +31,7 @@ use crate::schema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
@@ -211,6 +211,19 @@ pub enum BreakKind {
     /// A pinned baseline golden packet no longer validates under the candidate
     /// schema — the strongest, end-to-end signal of a broken producer contract.
     GoldenRejected,
+    /// A `type` where the baseline had none: values of any other type that the
+    /// baseline accepted are now rejected.
+    AddedType,
+    /// A property with constraints of its own under an object the baseline left
+    /// free-form (no `properties`): any value of that name the baseline
+    /// accepted may now be rejected.
+    AddedTypedProperty,
+    /// `items` with constraints where the baseline had none: arrays whose
+    /// elements the baseline accepted may now be rejected.
+    AddedItems,
+    /// An `enum` (or `const`) that drops a value the baseline allowed, or one
+    /// where the baseline had none.
+    NarrowedEnum,
 }
 
 /// A single breaking-change finding.
@@ -249,26 +262,321 @@ impl Compatibility {
     }
 }
 
-fn defs(schema: &Value) -> BTreeMap<String, Value> {
-    schema
-        .get("$defs")
-        .and_then(Value::as_object)
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
-}
-
-fn required_set(def: &Value) -> Vec<String> {
-    def.get("required")
+fn required_set(node: &Value) -> Vec<String> {
+    node.get("required")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
         .unwrap_or_default()
 }
 
-fn properties(def: &Value) -> BTreeMap<String, Value> {
-    def.get("properties")
-        .and_then(Value::as_object)
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
+/// The values a node admits through `enum` or `const` (`const: x` is
+/// `enum: [x]`), or `None` when it admits any value.
+fn admitted_values(node: &Value) -> Option<Vec<Value>> {
+    if let Some(values) = node.get("enum").and_then(Value::as_array) {
+        return Some(values.clone());
+    }
+    node.get("const").map(|v| vec![v.clone()])
+}
+
+/// The `params` schema each method's `if`/`then` branch of the root `allOf`
+/// selects, keyed by method, with the JSON pointer of that schema.
+fn method_params(schema: &Value) -> BTreeMap<String, (String, &Value)> {
+    let mut methods = BTreeMap::new();
+    for (i, branch) in
+        schema.get("allOf").and_then(Value::as_array).into_iter().flatten().enumerate()
+    {
+        let method = branch.pointer("/if/properties/method/const").and_then(Value::as_str);
+        let params = branch.pointer("/then/properties/params");
+        if let (Some(method), Some(params)) = (method, params) {
+            methods.insert(
+                method.to_string(),
+                (format!("#/allOf/{i}/then/properties/params"), params),
+            );
+        }
+    }
+    methods
+}
+
+/// A schema node reached by the walk: the node, its JSON pointer (the identity
+/// the walk uses to stop at cycles) and, when a `$ref` led to it, the name of
+/// the `$defs` entry it is.
+struct Node<'a> {
+    value: &'a Value,
+    pointer: String,
+    def: Option<&'a str>,
+}
+
+/// Follows local `$ref`s (`#/...`, JSON Pointer per RFC 6901) from `value` to
+/// the schema they name. A chain longer than the bound, or a reference this
+/// schema does not hold, leaves the node as it is: the walk then sees no
+/// constraint there, and the candidate's compile step reports a dangling one.
+/// Keywords beside a `$ref` are not merged; the protocol schema has none.
+fn resolve<'a>(schema: &'a Value, mut value: &'a Value, pointer: &str) -> Node<'a> {
+    let mut pointer = pointer.to_string();
+    let mut def = None;
+    for _ in 0..32 {
+        let Some(target) = value.get("$ref").and_then(Value::as_str) else {
+            break;
+        };
+        let Some(resolved) = target.strip_prefix('#').and_then(|p| schema.pointer(p)) else {
+            break;
+        };
+        def = target.strip_prefix("#/$defs/").filter(|name| !name.contains('/'));
+        value = resolved;
+        pointer = target.to_string();
+    }
+    Node {
+        value,
+        pointer,
+        def,
+    }
+}
+
+/// The structural half of [`check_compatibility`]: walks the candidate schema
+/// beside the baseline and records each constraint the candidate adds at a
+/// point where the baseline had none, so a packet the baseline accepted may now
+/// be rejected (`specs/Plugin-Framework.md` § V1 Contract Freeze).
+struct Walk<'a> {
+    base: &'a Value,
+    cand: &'a Value,
+    /// Node pairs already compared, by pointer, so each shared definition is
+    /// compared once and a recursive one terminates.
+    visited: BTreeSet<(String, String)>,
+    /// Candidate nodes being expanded under a free-form baseline point, so a
+    /// recursive definition reached from there terminates.
+    expanding: BTreeSet<String>,
+    findings: Vec<BreakingChange>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(base: &'a Value, cand: &'a Value) -> Self {
+        Self {
+            base,
+            cand,
+            visited: BTreeSet::new(),
+            expanding: BTreeSet::new(),
+            findings: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, location: &str, kind: BreakKind, detail: String) {
+        self.findings.push(BreakingChange {
+            location: location.to_string(),
+            kind,
+            detail,
+        });
+    }
+
+    /// Runs `compare` into a fresh finding list and returns what it found,
+    /// leaving the walk's own findings as they were.
+    fn collect(&mut self, compare: impl FnOnce(&mut Self)) -> Vec<BreakingChange> {
+        let outer = std::mem::take(&mut self.findings);
+        compare(self);
+        std::mem::replace(&mut self.findings, outer)
+    }
+
+    /// Records one finding of `kind` at `location` that sums up `inner`, the
+    /// constraints found below it, when there are any.
+    fn push_summary(
+        &mut self,
+        location: &str,
+        kind: BreakKind,
+        what: &str,
+        inner: Vec<BreakingChange>,
+    ) {
+        if inner.is_empty() {
+            return;
+        }
+        let details: Vec<String> = inner.into_iter().map(|c| c.detail).collect();
+        self.push(
+            location,
+            kind,
+            format!("`{location}` {what}: {}", details.join("; ")),
+        );
+    }
+
+    /// Compares the candidate node at `cand` with the baseline node at `base`,
+    /// `None` when the baseline put no constraint at that point (a property of
+    /// a free-form object, the elements of an array with no `items`).
+    /// `location` names the point in findings: a `$defs` name when both sides
+    /// are the same definition, otherwise the path from the last such name.
+    fn compare(
+        &mut self,
+        base: Option<(&'a Value, &str)>,
+        cand: (&'a Value, &str),
+        location: String,
+    ) {
+        let c = resolve(self.cand, cand.0, cand.1);
+        let b = base.map(|(value, pointer)| resolve(self.base, value, pointer));
+        // A boolean candidate: `true` admits everything; `false`, which admits
+        // nothing, is not compared here (the protocol schema has none) and is
+        // left to the golden re-validation.
+        if !c.value.is_object() {
+            return;
+        }
+        let b = match b {
+            Some(b) if b.value.is_object() => Some(b),
+            // A baseline `false` admitted nothing, so nothing can break.
+            Some(b) if b.value == &Value::Bool(false) => return,
+            _ => None,
+        };
+        let location = match (b.as_ref().and_then(|b| b.def), c.def) {
+            (Some(bd), Some(cd)) if bd == cd => cd.to_string(),
+            _ => location,
+        };
+        match b {
+            Some(b) => {
+                if !self.visited.insert((b.pointer.clone(), c.pointer.clone())) {
+                    return;
+                }
+                self.compare_nodes(Some(b.value), c.value, &b.pointer, &c.pointer, &location);
+            }
+            None => {
+                if !self.expanding.insert(c.pointer.clone()) {
+                    return;
+                }
+                self.compare_nodes(None, c.value, "", &c.pointer, &location);
+                self.expanding.remove(&c.pointer);
+            }
+        }
+    }
+
+    fn compare_nodes(
+        &mut self,
+        b: Option<&'a Value>,
+        c: &'a Value,
+        bp: &str,
+        cp: &str,
+        location: &str,
+    ) {
+        // `type`: one where the baseline had none rejects every other type; a
+        // changed or dropped one retypes the field for producers and consumers.
+        let bt = b.and_then(|b| b.get("type"));
+        match (bt, c.get("type")) {
+            (None, Some(ct)) => self.push(
+                location,
+                BreakKind::AddedType,
+                format!("`{location}` gained `type` {ct} where the baseline had none"),
+            ),
+            (Some(bt), ct) if Some(bt) != ct => self.push(
+                location,
+                BreakKind::ChangedPropertyType,
+                format!("property `{location}` type changed {bt:?} → {ct:?}"),
+            ),
+            _ => {}
+        }
+
+        // `enum` / `const`: a value the baseline admitted must stay admitted.
+        if let Some(cv) = admitted_values(c) {
+            match b.and_then(admitted_values) {
+                None => self.push(
+                    location,
+                    BreakKind::NarrowedEnum,
+                    format!(
+                        "`{location}` gained an `enum` {} where the baseline admitted any value",
+                        Value::Array(cv)
+                    ),
+                ),
+                Some(bv) => {
+                    let dropped: Vec<Value> = bv.into_iter().filter(|v| !cv.contains(v)).collect();
+                    if !dropped.is_empty() {
+                        self.push(
+                            location,
+                            BreakKind::NarrowedEnum,
+                            format!(
+                                "`{location}` enum no longer admits {}",
+                                Value::Array(dropped)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // `required`: old producers omit a field that was optional.
+        let base_required = b.map(required_set).unwrap_or_default();
+        for req in required_set(c) {
+            if !base_required.contains(&req) {
+                self.push(
+                    location,
+                    BreakKind::NewRequiredField,
+                    format!("`{location}.{req}` became required"),
+                );
+            }
+        }
+
+        // `properties`.
+        let cand_props = c.get("properties").and_then(Value::as_object);
+        match b.and_then(|b| b.get("properties")).and_then(Value::as_object) {
+            // The baseline listed its fields: each must survive and stay
+            // compatible; a new one is an optional field, which is additive.
+            Some(base_props) => {
+                for (prop, base_prop) in base_props {
+                    let at = format!("{location}.{prop}");
+                    match cand_props.and_then(|props| props.get(prop)) {
+                        None => self.push(
+                            location,
+                            BreakKind::RemovedProperty,
+                            format!("property `{at}` was removed"),
+                        ),
+                        Some(cand_prop) => self.compare(
+                            Some((base_prop, &format!("{bp}/properties/{prop}"))),
+                            (cand_prop, &format!("{cp}/properties/{prop}")),
+                            at,
+                        ),
+                    }
+                }
+            }
+            // The baseline left this object free-form: a property it now
+            // constrains may reject a value the baseline accepted. Unknown
+            // properties were checked against `additionalProperties`, if any.
+            None => {
+                let base_extra = b.and_then(|b| b.get("additionalProperties"));
+                if base_extra == Some(&Value::Bool(false)) {
+                    // The baseline rejected every property it did not list.
+                } else {
+                    let base_extra = base_extra.filter(|v| v.is_object());
+                    for (prop, cand_prop) in cand_props.into_iter().flatten() {
+                        let at = format!("{location}.{prop}");
+                        let cpp = format!("{cp}/properties/{prop}");
+                        let bap = format!("{bp}/additionalProperties");
+                        let inner = self.collect(|w| {
+                            w.compare(
+                                base_extra.map(|v| (v, bap.as_str())),
+                                (cand_prop, &cpp),
+                                at.clone(),
+                            )
+                        });
+                        let what = format!(
+                            "was added with constraints where the baseline left `{location}` free-form"
+                        );
+                        self.push_summary(&at, BreakKind::AddedTypedProperty, &what, inner);
+                    }
+                }
+            }
+        }
+
+        // `items`.
+        if let Some(cand_items) = c.get("items") {
+            let at = format!("{location}[]");
+            let cip = format!("{cp}/items");
+            match b.and_then(|b| b.get("items")) {
+                Some(base_items) => {
+                    let bip = format!("{bp}/items");
+                    self.compare(Some((base_items, &bip)), (cand_items, &cip), at);
+                }
+                None => {
+                    let inner = self.collect(|w| w.compare(None, (cand_items, &cip), at.clone()));
+                    self.push_summary(
+                        &at,
+                        BreakKind::AddedItems,
+                        "gained `items` where the baseline had none",
+                        inner,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Compare a candidate contract (its schema) against a frozen baseline (schema +
@@ -277,11 +585,22 @@ fn properties(def: &Value) -> BTreeMap<String, Value> {
 ///
 /// Two independent, genuine signals are combined:
 ///
-/// - **Structural schema diff.** Adding a new required field, removing a field or
-///   whole definition, or retyping a field are all breaking (an existing
-///   producer's packets stop validating, or an existing consumer loses a field it
-///   reads). Adding a new optional field, a new definition, or a new method is
-///   additive — *not* flagged.
+/// - **Structural walk.** The candidate is walked beside the baseline from the
+///   root and from each method's `params`, following `$ref`s, and then over every
+///   baseline `$defs` entry, so a constraint the candidate adds below a property
+///   the baseline left free-form, or inside a definition only the candidate
+///   references, is found. Breaking: removing a definition or a listed property,
+///   retyping one, a new `required` field, a `type` or `items` where the baseline
+///   had none ([`BreakKind::AddedType`], [`BreakKind::AddedItems`]), a property
+///   with constraints of its own under an object the baseline left free-form (no
+///   `properties`: [`BreakKind::AddedTypedProperty`]) and a narrowed `enum` or
+///   `const` ([`BreakKind::NarrowedEnum`]) — an existing producer's packets stop
+///   validating, or an existing consumer loses a field it reads. Additive, *not*
+///   flagged: a new optional field on an object that already listed its fields,
+///   a widened `enum`, a new definition, a new method
+///   (`specs/Plugin-Framework.md` § V1 Contract Freeze). Other keywords
+///   (`minimum`, `maxLength`, `additionalProperties`, `pattern`, …) are not
+///   compared; the golden re-validation below is the backstop for them.
 /// - **Golden re-validation.** Every pinned baseline golden packet (a real
 ///   producer packet from the frozen version) must still validate under the
 ///   candidate schema. A rejected golden is a proven break.
@@ -292,58 +611,48 @@ pub fn check_compatibility(
 ) -> Compatibility {
     let mut findings = Vec::new();
 
-    // --- Structural $defs diff ------------------------------------------------
-    let base_defs = defs(baseline_schema);
-    let cand_defs = defs(candidate_schema);
-
-    for (name, base_def) in &base_defs {
-        let Some(cand_def) = cand_defs.get(name) else {
-            findings.push(BreakingChange {
-                location: name.clone(),
-                kind: BreakKind::RemovedDefinition,
-                detail: format!("definition `{name}` was removed"),
-            });
-            continue;
-        };
-
-        // A field that becomes required breaks old producers that omit it.
-        let base_required = required_set(base_def);
-        for req in required_set(cand_def) {
-            if !base_required.contains(&req) {
-                findings.push(BreakingChange {
-                    location: name.clone(),
-                    kind: BreakKind::NewRequiredField,
-                    detail: format!("`{name}.{req}` became required"),
-                });
-            }
-        }
-
-        // Removed or retyped properties break existing consumers/producers.
-        let base_props = properties(base_def);
-        let cand_props = properties(cand_def);
-        for (prop, base_prop) in &base_props {
-            match cand_props.get(prop) {
-                None => findings.push(BreakingChange {
-                    location: name.clone(),
-                    kind: BreakKind::RemovedProperty,
-                    detail: format!("property `{name}.{prop}` was removed"),
-                }),
-                Some(cand_prop) => {
-                    let base_ty = base_prop.get("type");
-                    let cand_ty = cand_prop.get("type");
-                    if base_ty.is_some() && base_ty != cand_ty {
-                        findings.push(BreakingChange {
-                            location: name.clone(),
-                            kind: BreakKind::ChangedPropertyType,
-                            detail: format!(
-                                "property `{name}.{prop}` type changed {base_ty:?} → {cand_ty:?}"
-                            ),
-                        });
-                    }
-                }
-            }
+    // --- Structural walk ---------------------------------------------------
+    // From the root and each method's `params` first, so a constraint the
+    // candidate adds below a point the baseline left free-form, or inside a
+    // definition that only the candidate references, is found; then every
+    // baseline definition, so one no method reaches is still compared. Each
+    // node pair is compared once.
+    let mut walk = Walk::new(baseline_schema, candidate_schema);
+    walk.compare(
+        Some((baseline_schema, "#")),
+        (candidate_schema, "#"),
+        "<root>".to_string(),
+    );
+    let cand_methods = method_params(candidate_schema);
+    for (method, (base_ptr, base_params)) in method_params(baseline_schema) {
+        // A method the candidate dropped leaves its params unconstrained.
+        if let Some((cand_ptr, cand_params)) = cand_methods.get(&method) {
+            walk.compare(
+                Some((base_params, &base_ptr)),
+                (cand_params, cand_ptr),
+                format!("{method}.params"),
+            );
         }
     }
+    let empty = serde_json::Map::new();
+    let cand_defs = candidate_schema.get("$defs").and_then(Value::as_object).unwrap_or(&empty);
+    let base_defs = baseline_schema.get("$defs").and_then(Value::as_object).unwrap_or(&empty);
+    for (name, base_def) in base_defs {
+        let pointer = format!("#/$defs/{name}");
+        match cand_defs.get(name) {
+            None => walk.push(
+                name,
+                BreakKind::RemovedDefinition,
+                format!("definition `{name}` was removed"),
+            ),
+            Some(cand_def) => walk.compare(
+                Some((base_def, &pointer)),
+                (cand_def, &pointer),
+                name.clone(),
+            ),
+        }
+    }
+    findings.extend(walk.findings);
 
     // --- Golden re-validation -------------------------------------------------
     // A frozen producer packet that no longer validates is a proven break.

@@ -19,6 +19,8 @@
 //! - marketplace install enforces protocol/interface version compatibility and
 //!   records the plugin's requested capability grants.
 
+mod common;
+
 use ah_plugin_protocol::capabilities::{
     CallContext, Capability, CapabilityBroker, CapabilityError, ScopeKind, TenantId,
 };
@@ -239,12 +241,8 @@ fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
         ("1.2 over 1.0", &schema_1_0, &goldens_1_0, &current_schema),
     ] {
         let verdict = check_compatibility(baseline_schema, baseline_goldens, candidate);
-        assert_eq!(
-            verdict,
-            Compatibility::Compatible,
-            "protocol {step} must be additive: {:?}",
-            verdict.changes()
-        );
+        let baseline_protocol = step.rsplit(' ').next().unwrap();
+        common::assert_additive(step, baseline_protocol, &verdict);
     }
 
     // The 1.2 goldens are exactly the `span` and options ones: each `span` one
@@ -399,12 +397,7 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
             &goldens_of(frozen, &all_goldens),
             &current_schema,
         );
-        assert_eq!(
-            verdict,
-            Compatibility::Compatible,
-            "protocol {step} must be additive: {:?}",
-            verdict.changes()
-        );
+        common::assert_additive(step, &frozen.protocol, &verdict);
     }
 
     // The 1.3 goldens: the query, an answer and a refusal.
@@ -543,12 +536,10 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
     for (frozen, schema) in &recorded {
         let verdict =
             check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
-        assert_eq!(
-            verdict,
-            Compatibility::Compatible,
-            "protocol 1.4 over {} must be additive: {:?}",
-            frozen.protocol,
-            verdict.changes()
+        common::assert_additive(
+            &format!("1.4 over {}", frozen.protocol),
+            &frozen.protocol,
+            &verdict,
         );
     }
 
@@ -678,12 +669,10 @@ fn test_minor_1_5_is_additive_over_every_recorded_minor() {
     for (frozen, schema) in &recorded {
         let verdict =
             check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
-        assert_eq!(
-            verdict,
-            Compatibility::Compatible,
-            "protocol 1.5 over {} must be additive: {:?}",
-            frozen.protocol,
-            verdict.changes()
+        common::assert_additive(
+            &format!("1.5 over {}", frozen.protocol),
+            &frozen.protocol,
+            &verdict,
         );
     }
 
@@ -805,12 +794,10 @@ fn test_minor_1_6_is_additive_over_every_recorded_minor() {
     for (frozen, schema) in &recorded {
         let verdict =
             check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
-        assert_eq!(
-            verdict,
-            Compatibility::Compatible,
-            "protocol 1.6 over {} must be additive: {:?}",
-            frozen.protocol,
-            verdict.changes()
+        common::assert_additive(
+            &format!("1.6 over {}", frozen.protocol),
+            &frozen.protocol,
+            &verdict,
         );
     }
 
@@ -955,12 +942,10 @@ fn test_minor_1_7_is_additive_over_every_recorded_minor() {
     for (frozen, schema) in &recorded {
         let verdict =
             check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
-        assert_eq!(
-            verdict,
-            Compatibility::Compatible,
-            "protocol 1.7 over {} must be additive: {:?}",
-            frozen.protocol,
-            verdict.changes()
+        common::assert_additive(
+            &format!("1.7 over {}", frozen.protocol),
+            &frozen.protocol,
+            &verdict,
         );
     }
 
@@ -1103,12 +1088,10 @@ fn test_minor_1_8_is_additive_over_every_recorded_minor() {
     for (frozen, schema) in &recorded {
         let verdict =
             check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
-        assert_eq!(
-            verdict,
-            Compatibility::Compatible,
-            "protocol 1.8 over {} must be additive: {:?}",
-            frozen.protocol,
-            verdict.changes()
+        common::assert_additive(
+            &format!("1.8 over {}", frozen.protocol),
+            &frozen.protocol,
+            &verdict,
         );
     }
 
