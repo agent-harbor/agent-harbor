@@ -45,11 +45,11 @@ const FOCUS_REPORTING_MODE: u16 = 1004;
 /// The most parameters of one control sequence the focus scan reads: `vte`'s
 /// own limit (`MAX_PARAMS` in `vte` 0.15, `src/params.rs`,
 /// <https://github.com/alacritty/vte/blob/v0.15.0/src/params.rs>), the parser
-/// [`vt100`] runs. Past it `vte` reads nothing more of the sequence (its
-/// `ignoring` flag: neither the separators nor the digits of the parameters
-/// that follow) and dispatches the parameters it kept, which `vt100` applies;
-/// the scan does the same, so the modes it sees set are the ones the modelled
-/// terminal applied.
+/// [`vt100`] runs. Past it `vte` reads no more parameters of the sequence (its
+/// `ignoring` flag: neither the separators nor the digits of those that
+/// follow) and at the final byte dispatches the parameters it kept, which
+/// `vt100` applies; the scan does the same, so the modes it sees set are the
+/// ones the modelled terminal applied.
 const MAX_PARAMS: usize = 32;
 
 /// The text of a modelled screen read at one look: as
@@ -681,6 +681,8 @@ mod tests {
             for chunks in 1..=PARAMETER_BYTES / CHUNK {
                 scan.scan(&separators);
                 let held = params_read(&scan);
+                // A literal, not `MAX_PARAMS`, so that the test compiles and
+                // fails against a scan without the limit; 32 is `vte`'s.
                 assert!(
                     held <= 32,
                     "after {} bytes of parameters the scan has taken in {held} of them; \
