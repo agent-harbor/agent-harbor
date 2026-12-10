@@ -6883,6 +6883,13 @@ fn send_prompt_acks(
         PROMPT_ACK_UNCONFIRMED, PromptDeliveryAckPayload,
     };
     for ack in tui_injection.take_prompt_acks() {
+        // The launch's own prompt is no operation of the server's: its
+        // answer is this recording's to log (`specs/Configuration.md` § "The
+        // launch prompt of an `assembly` launch").
+        if ack.operation_id == crate::notification_inject::LAUNCH_PROMPT_OPERATION_ID {
+            log_launch_prompt_outcome(&ack.outcome);
+            continue;
+        }
         let Some(link) = link else {
             continue;
         };
@@ -6902,6 +6909,34 @@ fn send_prompt_acks(
                 detail: detail.into_bytes(),
             },
         ));
+    }
+}
+
+/// Log what became of the launch prompt the recorder typed into the agent
+/// ([`crate::notification_inject::TuiInjectionHost::enqueue_launch_prompt`]).
+/// A prompt that was never typed, or whose submit is not confirmed, is a
+/// warning: the person who launched the session has to type it again.
+fn log_launch_prompt_outcome(outcome: &crate::notification_inject::PromptOutcome) {
+    use crate::notification_inject::PromptOutcome;
+    match outcome {
+        PromptOutcome::Delivered | PromptOutcome::Processed | PromptOutcome::Unconfirmed => info!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            ?outcome,
+            "the launch prompt was typed into the agent as a user message of its own"
+        ),
+        PromptOutcome::NotDelivered(reason) => warn!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            %reason,
+            "the launch prompt was not typed into the agent; it has to be typed again"
+        ),
+        PromptOutcome::Ambiguous(reason) => warn!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            %reason,
+            "the launch prompt was pasted into the agent, and its submit is not confirmed"
+        ),
     }
 }
 
@@ -7081,6 +7116,83 @@ mod composer_on_screen_tests {
         assert_eq!(
             composer_on_screen_text(claude, &screen(&empty, &empty)),
             ComposerOnScreen::Empty
+        );
+    }
+
+    /// Grok's boxed composer as the gate reads it after the folder-trust
+    /// dialog was answered and the preamble's turn ended (the SAC-M8 Grok run
+    /// of 2026-12-10, `issues/2026-12-09-a-key-that-answers-an-agents-startup-dialog-holds-the-typed-launch-prompt.org`):
+    /// empty, though the preamble's echo above it starts with the prompt
+    /// glyph, so the dialog's `y` the composer model still counts holds
+    /// nothing; and text in the box holds the gate.
+    #[test]
+    fn grok_s_boxed_composer_reads_empty_after_the_first_turn() {
+        let grok = ah_agent_activity::declaration_for("grok").expect("grok");
+        let wall = "─".repeat(60);
+        let top = format!("  ╭{wall}╮");
+        let bottom = format!("  ╰{wall}╯");
+        let after_turn = |input: &str| {
+            let input = format!("  │ {input:<59}│");
+            [
+                "     ❯ # Agent Harbor Environment System Instructions (Lite)",
+                "     Ready.",
+                "",
+                "     Worked for 0.7s",
+                top.as_str(),
+                input.as_str(),
+                bottom.as_str(),
+                "  Shift+Tab:mode  │  Ctrl+x:shortcuts",
+            ]
+            .join("\n")
+        };
+        let empty = after_turn("❯");
+        assert_eq!(
+            composer_on_screen_text(grok, &screen(&[&empty], &[&empty])),
+            ComposerOnScreen::Empty
+        );
+        let typed = after_turn("❯ y");
+        assert_eq!(
+            composer_on_screen_text(grok, &screen(&[&typed], &[&typed])),
+            ComposerOnScreen::Text
+        );
+    }
+
+    /// Cursor CLI 2026.11.10-731fb78's composer as the gate reads it, on the
+    /// screens the SAC-M8 harness captured after its workspace-trust dialog
+    /// was answered `a` and the preamble's turn ended (2026-12-10; the
+    /// fixtures of `ah-agent-activity`): the placeholder `Add a follow-up` is
+    /// an empty composer, so the dialog's `a` the composer model still counts
+    /// holds nothing; a typed line holds the gate; the slash-command menu
+    /// and the dialog itself cannot be read, so the model's count stands.
+    /// The undimmed text is the plain text here: Cursor CLI's draft is read
+    /// from the screen's text alone (`DraftSource::ScreenPlaceholder`).
+    #[test]
+    fn cursor_s_padded_composer_reads_empty_after_the_first_turn() {
+        let cursor = ah_agent_activity::declaration_for_software("cursor-cli").expect("cursor");
+        let read = |fixture: &str| composer_on_screen_text(cursor, &screen(&[fixture], &[fixture]));
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/idle-prompts/cursor-after-turn.screen"
+            )),
+            ComposerOnScreen::Empty
+        );
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/drafts/cursor-draft1.screen"
+            )),
+            ComposerOnScreen::Text
+        );
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/idle-prompts/cursor-slash-menu.screen"
+            )),
+            ComposerOnScreen::Unknown
+        );
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/dialogs/cursor-trust.screen"
+            )),
+            ComposerOnScreen::Unknown
         );
     }
 }
@@ -9978,6 +10090,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             "the passthrough recorder hosts no TUI injection; queued events stay queued".into(),
                         ));
                     }
+                    Some(ah_recorder::ipc::IpcCommand::LaunchPrompt { response_tx, .. }) => {
+                        // Nothing here can type at the agent's prompt
+                        // boundary: refused, so the launch keeps the prompt
+                        // in the agent's first turn.
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the passthrough recorder types no launch prompt".into(),
+                        ));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::LaunchPromptAgentStarted { response_tx, .. }) => {
+                        // It held no launch prompt (above), so there is no
+                        // hold to start.
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the passthrough recorder holds no launch prompt".into(),
+                        ));
+                    }
                     Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
                         // A deep-research brief of this session
                         // (Public-Telemetry-Badges), under the recorder's own
@@ -11397,6 +11524,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Set up IPC server for snapshot notifications (always needed for UI interaction)
     let (scoped_ipc_socket, socket_path, ipc_server, mut ipc_rx) =
         setup_recorder_ipc_socket(current_byte_offset.clone()).await?;
+    // The token the launch this recorder wraps presents with its launch
+    // prompt (`ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV`): handed to the
+    // child through the environment, which `ah agent start` removes before
+    // the agent starts, so only that launch can have a prompt typed.
+    let launch_prompt_token = uuid::Uuid::new_v4().simple().to_string();
+    env::set_var(
+        ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV,
+        &launch_prompt_token,
+    );
 
     info!("IPC server started, socket: {:?}", socket_path);
     debug!(
@@ -12600,6 +12736,34 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             None
         }
     };
+
+    // A recorded launch fed from a pipe gives the agent that pipe itself
+    // (specs/CLI/direct-launchers.md § "One-shot launches fail fast"): a
+    // caller such as a warm one-shot session writes its questions there.
+    // portable-pty would close it on the way to the PTY child, so it is
+    // offered on a private socket the supervisor takes it from
+    // (`ah_proc_contain::stdin_handoff`). A `--non-interactive` launch keeps
+    // its closed stdin, and a terminal, `/dev/null` or a file is not handed
+    // over: the agent keeps the terminal as its input, as before.
+    #[cfg(unix)]
+    if !args.non_interactive {
+        use std::os::fd::AsFd as _;
+        let stdin = std::io::stdin();
+        if ah_proc_contain::stdin_handoff::is_a_stream_from_a_caller(stdin.as_fd()) {
+            let address = ah_proc_contain::stdin_handoff::offer(stdin.as_fd())
+                .context("offer the recorded launch's piped standard input to its agent")?;
+            match address.to_str() {
+                Some(address) => pty_config.env_vars.push((
+                    ah_proc_contain::stdin_handoff::STDIN_HANDOFF_ENV.to_owned(),
+                    address.to_owned(),
+                )),
+                None => anyhow::bail!(
+                    "the recorded launch's standard input socket path is not UTF-8: {}",
+                    address.display()
+                ),
+            }
+        }
+    }
 
     // The baseline of the session cgroup is taken, and recorded, before the
     // agent starts; the PTY child joins the cgroup before it executes.
@@ -13900,6 +14064,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // Answers for delivered prompts go up the control link as soon as
         // any arm of the previous pass produced them.
         send_prompt_acks(&mut tui_injection, control_link.as_ref());
+        // A launch prompt that was not typed says so on the session's status
+        // row (`specs/Configuration.md` § "The launch prompt of an
+        // `assembly` launch"), until the person submits something.
+        if let Some((switchable, _, _)) = viewer_setup.as_mut() {
+            if switchable.set_launch_prompt_notice(tui_injection.launch_prompt_notice()) {
+                needs_redraw = true;
+            }
+        }
         // Operator input held while a prompt's submit was confirmed, when a
         // turn start confirmed it.
         let released = tui_injection.take_released_input();
@@ -16256,6 +16428,35 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             };
                             let _ = response_tx.send(response);
                         }
+                            Some(ah_recorder::ipc::IpcCommand::LaunchPrompt { token, text, response_tx }) => {
+                                // The launch's own prompt (`ah agent start`,
+                                // before the agent starts): typed at the
+                                // boundary after the agent's first turn, by the
+                                // delivered-prompt arm of this loop. Only from
+                                // the launch this recorder handed its token to.
+                                let taken = tui_injection.enqueue_launch_prompt(&launch_prompt_token, &token, text);
+                                let response = match taken {
+                                    Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                    Err(reason) => {
+                                        warn!(component = "ah-tui", operation = "launch_prompt", %reason, "refused a launch prompt");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::LaunchPromptAgentStarted { token, response_tx }) => {
+                                // The launch that handed over the launch
+                                // prompt starts the agent: the prompt's hold
+                                // bound starts now, not at the hand-over.
+                                let response = match tui_injection.launch_prompt_agent_started(&launch_prompt_token, &token, std::time::Instant::now()) {
+                                    Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                    Err(reason) => {
+                                        warn!(component = "ah-tui", operation = "launch_prompt", %reason, "refused the agent's start report");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
                             Some(ah_recorder::ipc::IpcCommand::Gate { report, response_tx }) => {
                                 // A report from the gate link (`gate`), sent
                                 // on to the daemon like every session event.

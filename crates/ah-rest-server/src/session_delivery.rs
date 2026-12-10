@@ -1310,6 +1310,16 @@ async fn project_finalized_operation_locked(
     session_store
         .clear_persisted_delivery_publications(&operation.operation_id)
         .await;
+    // The message reached its agent: a session's origin tells the hub that
+    // relayed it (`direct_upstream`), once, after the checkpoint.
+    if operation.prompt_status() != ah_local_db::PromptStatus::Accepted {
+        session_store.notify_prompt_status(crate::models::PromptStatusChange {
+            org_id: operation.org_id.clone(),
+            session_id: operation.session_id.clone(),
+            operation_id: operation.operation_id.clone(),
+            prompt_status: operation.prompt_status(),
+        });
+    }
     Ok(())
 }
 
@@ -2579,6 +2589,50 @@ pub async fn deliver_to_session_as(
     .map(|(outcome, _newly_finalized)| outcome)
 }
 
+/// [`deliver_to_session_as`] for a message whose sender the server
+/// authenticated as a session by its own capability token (ANC-AREQ7): it is
+/// attributed to that session, and the operation's identity records the
+/// sender (`fromSession`), which the channel route reads to carry the words
+/// inline (`crate::inbound_messages::channel_sender`).
+pub async fn deliver_to_session_from_session(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    session_id: &str,
+    liveness_status: SessionStatus,
+    message: &str,
+    sender: &crate::session_sender::SenderIdentity,
+) -> ServerResult<SessionDeliveryOutcome> {
+    let from = sender.participant();
+    let deliverer = SessionDeliverer::System;
+    let completion = SessionDeliveryCompletion::Direct;
+    let key =
+        session_delivery_idempotency_key(message, deliverer, Some(&from), &completion, "user")?;
+    let mut identity: serde_json::Value = serde_json::from_str(&key)
+        .map_err(|error| ServerError::Internal(format!("read delivery identity: {error}")))?;
+    identity["fromSession"] = sender.recorded();
+    let key = serde_json::to_string(&identity)
+        .map_err(|error| ServerError::Internal(format!("serialize delivery identity: {error}")))?;
+    deliver_to_session_as_inner(
+        session_store,
+        controller,
+        DurableDeliveryRequest {
+            lifecycle: None,
+            session_id,
+            liveness_status,
+            message,
+            deliverer,
+            from: Some(from),
+            context_events: Vec::new(),
+            completion,
+            operation_id_override: None,
+            idempotency_key_override: Some(key),
+            history_actor: "user",
+        },
+    )
+    .await
+    .map(|(outcome, _newly_finalized)| outcome)
+}
+
 /// REST prompt variant with a caller-visible idempotency key. The key is
 /// reserved before transport and lets the HTTP surface report the exact
 /// durable state, including an ambiguous outcome that requires reconciliation.
@@ -2748,10 +2802,16 @@ async fn deliver_to_session_as_inner(
         })?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
-    // A budget pause is released by an approval alone: a message would
-    // resume the session into a turn its spend gate refuses again.
+    // While a cap blocks it, a budget pause is released by an approval
+    // alone: a message would resume the session into a turn its spend gate
+    // refuses again. (The prompt route releases a pause no cap blocks before
+    // it delivers: `crate::budget_release::admit_continuation`.)
     if current_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if current_status != liveness_status {
         tracing::debug!(
@@ -2900,10 +2960,15 @@ pub async fn resume_session_continuation(
     session_id: &str,
     liveness_status: SessionStatus,
 ) -> ServerResult<bool> {
-    // A budget pause is resumed by an approval, which raises the ceiling
-    // first; a plain resume would start a turn the spend gate refuses.
+    // While a cap blocks it, a budget pause is resumed by an approval, which
+    // raises the ceiling first; a plain resume would start a turn the spend
+    // gate refuses.
     if liveness_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if matches!(
         liveness_status.liveness(),
@@ -2919,8 +2984,16 @@ pub async fn resume_session_continuation(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    // While a cap blocks it, a budget pause is resumed by an approval, which
+    // raises the ceiling first; a plain resume would start a turn the spend
+    // gate refuses. (The resume route releases a pause no cap blocks first:
+    // `crate::budget_release::admit_continuation`.)
     if current.session.status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     let org_id = current
         .session
@@ -3128,10 +3201,14 @@ pub async fn deliver_manager_decision(
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
     let current_status = current.session.status.clone();
-    // As for any delivery: only a budget approval resumes a budget pause,
-    // and the Manager never decides one.
+    // As for any delivery: while a cap blocks it, only a budget approval
+    // resumes a budget pause, and the Manager never decides one.
     if current_status == SessionStatus::PausedByBudget {
-        return Err(crate::budget_approval::paused_by_budget_refusal(session_id));
+        return Err(crate::budget_approval::paused_by_budget_refusal_on_record(
+            session_store.as_ref(),
+            session_id,
+        )
+        .await);
     }
     if current_status != liveness_status {
         tracing::debug!(
@@ -3754,6 +3831,9 @@ mod tests {
     #[serial_test::parallel(env)]
     async fn a_live_session_without_a_consumer_is_delivered_by_its_recorder_at_the_boundary() {
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let mut changes = store
+            .subscribe_prompt_status_changes()
+            .expect("the database store announces prompt status changes");
         let controller = Arc::new(DeliveryRecordingController::boundary_recorder(
             crate::boundary_prompts::BoundaryOutcome::Delivered,
         ));
@@ -3786,6 +3866,17 @@ mod tests {
         assert_eq!(
             operation.prompt_status(),
             ah_local_db::PromptStatus::Delivered
+        );
+        // Announced once its finalization is checkpointed, for an origin to
+        // tell the hub that relayed it (part 2 of the async prompt route).
+        assert_eq!(
+            changes.try_recv().expect("the delivery is announced"),
+            crate::models::PromptStatusChange {
+                org_id: operation.org_id.clone(),
+                session_id: session_id.clone(),
+                operation_id: operation.operation_id.clone(),
+                prompt_status: ah_local_db::PromptStatus::Delivered,
+            }
         );
 
         // The recorder then saw the turn start: processed, once.

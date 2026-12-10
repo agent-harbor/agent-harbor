@@ -2157,8 +2157,12 @@ ah credentials email-forwarding setup <ACCOUNT> --mode imap-read --accept-whole-
   `BODY.PEEK[]`, so no flag changes. It never runs `SEARCH ALL`, never fetches a message the search
   did not return, never stores, moves or deletes, and never lists other folders. Each fetched
   message then passes the same checks as forwarded mail: whole-body DKIM and DMARC alignment
-  (`ah-bot-manager`'s `dkim` and `dmarc` modules), the sender allowlist, the subject shape and the
-  window, and is correlated to the pending login and consumed once. Raw buffers are wiped.
+  (`ah-bot-manager`'s `dkim` and `dmarc` modules), the sender allowlist, the recipient, the subject
+  shape and the window, and is correlated to the pending login and consumed once. The recipient
+  rule: a mailbox may receive several accounts' sign-in mail, so the driver's inbox is scoped to the
+  account's own address (`ImapLoginLinkInbox::with_recipient`, which the CLI always sets), and a
+  message counts only when its `To:` names that address and the DKIM signature that authenticated
+  it covers `To:` (`h=`); otherwise it is refused as `wrong_recipient`. Raw buffers are wiped.
   `ah-bot-manager`'s session gains a read-only `examine` and a `search_uids(criteria)`; its existing
   unseen-poll surface is not used.
 - **Audit.** Each read records the account, the folders, the number of matches and of fetched
@@ -2172,6 +2176,157 @@ ah credentials email-forwarding setup <ACCOUNT> --mode imap-read --accept-whole-
   bug in the search would read mail it should not; providers may lock an account that logs in
   often (the inbox connects once per pending login); some providers require 2FA before they issue
   app passwords; OAuth (`XOAUTH2`) is not supported in M23 (operator decision 9).
+
+#### Apple Mail read (CLD-M8)
+
+Serves: CLD-AREQ6 ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md)).
+
+On the Macs whose Mail.app already syncs the mailboxes the accounts' sign-in mail reaches, the
+email-login driver reads the sign-in mail from Mail's own store. Those Macs are the host that
+holds the browser profiles, or another fleet Mac. On 2026-12-10 the mail of
+`zk@metacraft-labs.com` and `zahary@agent-harbor.com` reached m4's Mail.app (its Metacraft Labs,
+Gmail and Blocksense accounts) within 2–3 seconds, and m1-mini's Gmail lacked those addresses. Nothing is forwarded and no IMAP password is held. Like the IMAP read, this
+**reads a whole mailbox and is not least privilege**: a process with the access it needs can read
+every message Mail holds. The operator accepted this when choosing the source (CLD-AREQ6).
+`AppleMailLoginLinkInbox` (`crates/ah-cli/src/credentials/email_forwarding_apple_mail.rs`)
+implements `LoginMailChannel`, beside `ImapLoginLinkInbox`.
+
+**Mail hosts.** One login polls a list of mail hosts, given by `--mail-host <HOST>` (repeatable or
+comma-separated; `AH_APPLE_MAIL_HOSTS`). The default is `local` alone.
+
+- **`local`.** This host, read by the `ah` process itself (`LocalMailHost`). On m1-mini that
+  process runs in the GUI session, which has Full Disk Access where an ssh session does not.
+- **Any other name.** A fleet Mac reached by ssh (`RemoteMailHost`:
+  `ssh -o BatchMode=yes <host> /bin/sh -s`, with a fixed script on stdin). On that Mac the script
+  finds the user's store, queries its Envelope Index with the system `sqlite3` (`-readonly`, a
+  `file:` URI with `mode=ro`, a 5-second busy timeout), and prints the matching rows as JSON. A
+  second call prints the chosen `.emlx`. Mail nudges and source requests are `osascript` calls
+  there. Every value in the query is an integer, or a quoted literal with no control characters;
+  every argument is shell-quoted. Nothing is copied to or kept on either side, and nothing is
+  written to that Mac.
+- **Host failures.** Each host is proven readable when the CLI opens the channel and when a login
+  opens. A host that cannot be read is reported by its named failure (`full-disk-access-missing`,
+  `no-apple-mail-store`, `mail-host-unreachable`) and left out of that login. The login is
+  refused only when no host can be read, and the refusal names each host's failure. A host whose
+  read fails during a take is skipped for that take (reported once). The take fails as
+  unavailable only when every host failed, and the driver retries within its window.
+- **Full Disk Access on a remote host.** The remote host's ssh session needs Full Disk Access on
+  that Mac: System Settings > General > Sharing > Remote Login, "Allow full disk access for remote
+  users". m4 has it, and m1-mini does not.
+
+**Channel choice.** `--channel apple-mail` names it, and so does any `--mail-host`. Under `--channel auto` (the default of
+`ah credentials email-forwarding login`, `ah credentials relogin` and
+`ah credentials materialize --relogin`) it comes **first** on macOS whenever `~/Library/Mail`
+exists, unless `--server` names a login mailbox. Then come the login mailbox and the IMAP read,
+which remain the channels of hosts without Mail.app. The inbox is scoped to the account's address
+(`--account-email`, else the profile's login expectation), which the driver needs anyway.
+
+**Mail's store.** These are the facts the reader relies on, sampled on m1-mini (macOS 26.5,
+`~/Library/Mail/V10`, 2026-12-10):
+
+- **The Envelope Index.** `~/Library/Mail/V<n>/MailData/Envelope Index` is SQLite in WAL mode (the
+  reader takes the highest `V<n>` that has one). It has these tables:
+  - `messages` (`ROWID`, `sender` → `addresses`, `subject` → `subjects`, `date_received` in Unix
+    seconds, `mailbox` → `mailboxes`, `deleted`);
+  - `addresses` (`address`, `COLLATE NOCASE`);
+  - `recipients` (`message`, `address`, `type`: 0 is `To:`, 1 is `Cc:`);
+  - `mailboxes` (`url`, `imap://<account uuid>/<percent-encoded mailbox path>`).
+- **Message files.** A message's file is
+  `V<n>/<account uuid>/<seg>.mbox/…/<seg>.mbox/<store uuid>/Data/<shard>/Messages/<ROWID>.emlx`,
+  or `.partial.emlx`. Each segment of the mailbox path becomes one `.mbox` directory. The shard is
+  the digits of `ROWID / 1000`, last digit first, one directory each (ROWID 763155 → `3/6/7`;
+  below 1000, none: `Data/Messages/`).
+- **The `.emlx` format.** An `.emlx` holds the message's length in bytes on its first line, then
+  the RFC 5322 message with `LF` line ends, then Mail's property list.
+- **Spam.** Mail indexes the messages of Gmail's `[Gmail]/Spam` but does not download their
+  bodies, so those have no `.emlx`. Since 2026-11-11 Gmail files every Claude sign-in mail on
+  m1-mini as spam.
+
+**Reading.** Every read is read-only and in place:
+
+- **The index.** It is opened read-only, in place: a `file:` URI with `mode=ro`
+  (`SQLITE_OPEN_READ_ONLY`), with a 5-second busy timeout. It is **never** opened `immutable=1`,
+  which ignores the write-ahead log and so misses the newest rows
+  (<https://www.sqlite.org/uri.html#uriimmutable>). It is **never copied**: it is over a gigabyte,
+  and leaked copies have filled disks.
+- **Message files.** `.emlx` files are read with plain reads, at most 16 MB each.
+- **No writes.** Nothing is ever written, moved, flagged or deleted in Mail's store.
+
+**The read of a pending login.** A login is opened with a login sender profile (forwarding
+confirmations are refused) and lives at most 900 seconds:
+
+1. **Open.** Prove the store readable: list its root and open the index file. Note the
+   **baseline**, the messages that already match (step 2) when the login opens; they are never
+   its mail.
+2. **Query.** Each take asks the index for messages that meet all of these conditions:
+   - not deleted;
+   - received at or after the login's opening, less the 60-second clock skew;
+   - their `sender` address is in one of the profile's sender domains;
+   - they have a `To:` recipient (`type` 0) equal to the account's address.
+
+   It takes them newest first, at most 10. The index is a **pre-filter only**: it chooses which
+   messages to read and is trusted for nothing else.
+
+3. **Body.** Read the message's `.emlx`. When Mail has indexed a message without its body, the
+   inbox asks Mail for it once by AppleScript (`source of` the message whose `id` is the ROWID, in
+   the mailbox of the account whose `id` is the URL's UUID). Mail then fetches it from the server,
+   and the source is used in memory only. A message that still has no body is reported once, as a
+   warning (`mark Claude's sign-in mail as not spam, or let Mail download it`), and skipped.
+4. **Decide.** Make the message's line ends `CRLF` (a DKIM signature covers the wire form, RFC 6376
+   §3.4), then authenticate it: whole-body DKIM and DMARC alignment with `ah-bot-manager`'s
+   authenticator, as for forwarded mail. Then apply the login mailboxes' acceptance rules
+   (`accept_for_request`): the sender allowlist, the recipient (a `To:` the authenticating
+   signature covers must name the account), the subject shape, and the window of arrival (Mail's
+   `date_received`). Last, apply the sender's link shape (§ "Per-Provider Login Email Survey"). A
+   transient DNS failure is retried at the next take; any other refusal marks the message decided.
+5. **Take.** The first message accepted ends the login: the link is returned, the message is marked
+   decided, and the login is spent (**single use**).
+
+**Mail delays.** Mail fetches on its own schedule. A waiting login asks it to check for new mail
+(`tell application "Mail" to check for new mail`) at the first take and then at most every 60
+seconds. Each AppleScript call is bounded (45 seconds) and abandoned on timeout. A busy Mail
+(seen on m1-mini at load 25–65, when every AppleEvent timed out) delays the mail but fails
+nothing. The driver's window and its one resend still bound the run.
+
+**Full Disk Access.** macOS keeps `~/Library/Mail` from every process without Full Disk Access:
+every read fails with `EPERM`, `Operation not permitted`. That covers an `ssh` session (unless the
+operator allowed full disk access for remote users), a launchd agent, and a terminal not on the
+list. To grant it, open System Settings > Privacy & Security > Full Disk Access and add the
+program that starts `ah`: the terminal app, or the launchd agent's executable. The program must
+then be started again.
+
+A host without it is reported as `full-disk-access-missing`, and the message names the host, the
+store path and the remedy. When no listed host can be read, the run fails **before a window
+opens** with each host's failure. The CLI checks this when it opens the channel, and the inbox
+again when a login opens (`LoginMailChannelError::Rejected`). A permission refusal anywhere in the
+user's own Mail store is classified as missing Full Disk Access; it is never reported as "no mail".
+`no-apple-mail-store` (no `V<n>` with an index), `mail-host-unreachable` (ssh failed or timed out)
+and `envelope-index-unreadable` (busy, or an unexpected schema) are the other failures. AppleScript calls also need the Automation permission
+for Mail, which macOS asks for once.
+
+**Never logged.** The account's address, subjects, bodies, links and message paths are never
+logged. Reports carry the account, the baseline size and the outcome.
+
+**Tests.** The hermetic tests are in `crates/ah-cli/tests/apple_mail_login_cld_m8.rs`, over a real
+WAL-mode index and real `.emlx` files carrying real DKIM signatures:
+
+- `envelope_index_rows_in_the_wal_are_seen`;
+- `mail_to_another_account_is_ignored`;
+- `mail_indexed_before_the_login_is_its_baseline`;
+- `indexed_mail_without_a_body_is_asked_of_mail_once`;
+- `missing_full_disk_access_is_a_named_failure`;
+- `one_login_polls_every_mail_host`;
+- `a_remote_host_applies_the_recipient_and_the_baseline`;
+- `a_host_without_full_disk_access_is_named_and_left_out`.
+
+The remote-host tests run the production remote script under a local `/bin/sh` with the test
+store's `HOME`. Only the ssh connection is left out.
+
+The shared extraction is tested in `crates/ah-credentials/tests/login_mail_shape_cld_m8.rs`, over
+the scrubbed real mail: `real_mail_shape_yields_only_the_magic_link`,
+`mail_addressed_to_another_account_is_refused_by_correlation` and
+`codes_come_from_visible_text_only`. The live checks `live_relogin_via_apple_mail` and
+`live_mail_arrives_for_each_of_28_addresses` run on m1-mini.
 
 #### Operator decisions (fallbacks)
 
@@ -2322,11 +2477,44 @@ controls:
 
 Confirmed sender domains and message mechanics consumed by `EmailLinkAuthenticator`:
 
-| Provider               | Authenticated Sender Domain(s)               | Payload Shape & Cross-Device Behavior                                                                                                                                                                                                                        |
-| ---------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Anthropic / Claude** | `mail.anthropic.com` (via SendGrid DKIM/SPF) | Magic link + 6-digit verification code. Clicking the magic link in a _different_ browser context than the one that requested sign-in yields a verification code to enter on the requesting page; `EmailLinkAuthenticator` handles both link and code shapes. |
-| **OpenAI / ChatGPT**   | `tm.openai.com`, `openai.com`                | 6-digit one-time verification code sent on new-device or risk-based step-up challenges.                                                                                                                                                                      |
-| **Cursor**             | `cursor.sh`, `cursor.com`                    | Email magic-link or 6-digit OTP when signing in without a password or from a new device.                                                                                                                                                                     |
+| Provider               | Authenticated Sender Domain(s)               | Payload Shape & Cross-Device Behavior                                                                                                                                                                                                |
+| ---------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Anthropic / Claude** | `mail.anthropic.com` (via SendGrid DKIM/SPF) | Magic link only, no code (sampled 2026-10-20). See the row below the table. Clicking the magic link in a _different_ browser context than the one that requested sign-in yields a verification code to enter on the requesting page. |
+| **OpenAI / ChatGPT**   | `tm.openai.com`, `openai.com`                | 6-digit one-time verification code sent on new-device or risk-based step-up challenges.                                                                                                                                              |
+| **Cursor**             | `cursor.sh`, `cursor.com`                    | Email magic-link or 6-digit OTP when signing in without a password or from a new device.                                                                                                                                             |
+
+**Claude's sign-in mail** (sampled 2026-10-20 on m1-mini; a scrubbed copy is the fixture
+`crates/ah-credentials/tests/fixtures/claude-sign-in-mail-2026-10-20.scrubbed.eml`):
+
+- **Envelope.** The subject is `Your secure link to Claude is here | <timestamp>`, from
+  `no-reply-<token>@mail.anthropic.com`. It is DKIM-signed `d=mail.anthropic.com` with `h=`
+  covering `to`.
+- **Body.** One quoted-printable `text/html` part whose first URL is the `www.w3.org` XHTML
+  namespace. It holds exactly one `https://claude.ai/magic-link#<32-character token>:<base64 of
+the address>`, beside font, image and seven SendGrid click-tracking links
+  (`url8792.mail.anthropic.com/ls/click`).
+- **No code.** The only six-digit runs are CSS colours.
+- **Which body is read.** A mail's body is its `text/plain` part when it has one, else its
+  `text/html` part as written (`parse_inbound_email`). It is never a text rendering of the HTML,
+  which drops every `href`, the magic link included.
+
+**Sender link shapes.** A sender with a sampled shape has a **link shape** on its built-in profile
+(`LoginSenderProfile::link_shape`; `claude`: the path `/magic-link`). Every channel keys it by the
+DKIM-authenticated domain (`link_shape_for_sender_domain`), so the rule holds however the mail
+arrived. From such a sender, extraction behaves as follows:
+
+- **The link.** It takes the one distinct URL whose path is the shape's, carries no userinfo and
+  has a host (`&amp;` undone). Two different links of the shape make the mail ambiguous, and
+  neither is used (`no_link`).
+- **No code beside it.** It takes no code beside that link.
+- **The origin.** The origin is not part of the shape. The consumer that opens the link checks it
+  against the site it signs in to (the Claude driver's `link-off-origin`).
+
+From any other sender it takes the first URL. A code, from any sender and only where no shaped
+link was found, comes from the mail's **visible text**: `<head>`, `<style>` and `<script>`
+content and tags are removed, and a digit run glued to `#` is not a code. This replaces the
+earlier rule, which took the first URL of every mail (`www.w3.org` for Claude's, then
+`link-off-origin`) and a "code" from any six-to-eight-digit run, the mail's CSS colours included.
 
 ## Production Login-Mailbox Entry Point
 
@@ -2689,8 +2877,9 @@ Claude shows a human check. It is the "live Claude flow" that calls the `LoginMa
 the consumer of the IMAP-read inbox ([§ 6](#6-fallbacks-cm5)), and the trigger of `--probe-trigger
 driver` ([§ 5](#5-tier-2-interactive-setup-agent-contract-cm5), operator decision 3). It drives
 the shape the [Per-Provider Login Email Survey](#per-provider-login-email-survey) records for
-Anthropic: the mail carries a magic link and a 6-digit code, and a link opened in a browser context
-other than the requesting one yields a code to enter on the requesting page.
+Anthropic: the mail carries a magic link and no code, and a link opened in a browser context
+other than the requesting one yields a code to enter on the requesting page. A code-only mail is
+still handled (the mock provider sends one).
 
 ### Inputs
 
@@ -2701,11 +2890,15 @@ other than the requesting one yields a code to enter on the requesting page.
 - **The address Claude mails**: `--account-email`, else the profile's login expectation
   (`loginExpectations[].username`) for the sign-in origin (`no-account-email`). It is never logged,
   printed or reported.
-- **The email channel**: `--channel login-mailbox` (`RestLoginMailChannel` on the server the
-  account's mailbox was set up on), `--channel imap-read` (the verified `ImapLoginLinkInbox`), or
-  `auto` (the default): the login mailbox when the account has one, else the IMAP-read factor when
-  it has one, else `no-email-channel`. An IMAP-read channel still pending verification is refused
-  (`channel-refused`).
+- **The email channel**: `--channel apple-mail` (`AppleMailLoginLinkInbox`,
+  [§ Apple Mail read (CLD-M8)](#apple-mail-read-cld-m8)), `--channel login-mailbox`
+  (`RestLoginMailChannel` on the server the account's mailbox was set up on), `--channel
+imap-read` (the verified `ImapLoginLinkInbox`, scoped to the account's address), or `auto` (the
+  default). Under `auto`, Apple Mail comes first on a Mac with `~/Library/Mail`, unless `--server`
+  names a login mailbox. Next comes the login mailbox when the account has one, then the IMAP-read
+  factor when it has one, else the run fails with `no-email-channel`. An IMAP-read channel still
+  pending verification is refused (`channel-refused`). An Apple Mail store the process may not
+  read is refused with `full-disk-access-missing`.
 - **The sign-in site**: `https://claude.ai` (sign-in page `/login`, signed-in page `/new`).
   `--sign-in-url <URL>` names another `https` origin, which becomes the only origin the window
   loads and the only one a mailed link may be on. Loopback is refused there: a loopback mock is a
@@ -2725,7 +2918,10 @@ or no window, and falls through to its interactive path.
 ### Flow
 
 1. **Already signed in.** Load the signed-in page. If the signed-in check (step 6) passes, stop with
-   `already-signed-in`. Nothing is requested or opened.
+   `already-signed-in`. Nothing is requested or opened. With `force_sign_in` (`--force-sign-in`),
+   this step is skipped and step 3 loads the re-authentication page `/login?reauth=1` instead of
+   `/login`. A re-login sets it when the consent mint reports `ReauthRequired`: the authorize page
+   sent a profile that looks signed in to that page, so its signed-in home proves nothing.
 2. **Open.** Open a pending login on the channel with the `claude` sender profile
    (`LoginMailChannel::open`, default window 300 seconds, 60 to 900), **before** the mail is
    requested, so that the mail the request triggers correlates.
@@ -2758,8 +2954,14 @@ or no window, and falls through to its interactive path.
      reads a page, only on the site's origin, and a page that left it fails
      `sign-in-page-unexpected`. (In production the Electron host also refuses actions and loads off
      the window's origins; the driver's check does not depend on it.) A page headed "This link has expired" fails
-     `link-rejected`. A page that is the provider's answer to another browser context ("Use this
-     code to sign in") is the cross-context case: take the mail's code, else the 6-digit code in
+     `link-rejected`. claude.ai answers every magic link, even in the requesting browser, with a code
+     page: the heading "Use verification code to continue", the text "Enter this verification code
+     where you first tried to sign in", the code, "Copy code", and a **"Sign in here instead"**
+     control (sampled live 2026-12-10). When that control is shown (as a button or a link), the
+     driver presses it; that signs this browser in (`link-then-sign-in-here`), and no code is typed.
+     Without it, the code page is the cross-context case below. A page that is the provider's answer to another browser context ("Use this
+     code to sign in", or "Use verification code to continue" without the control) is the
+     cross-context case: take the mail's code, else the 6-digit code in
      one of that page's headings, load the sign-in page again (which, for the pending sign-in,
      shows the code entry), enter it, and press "Verify" (`link-then-code`). Without any code it
      fails `code-unavailable`.
@@ -2804,7 +3006,7 @@ The account's address, the login address and its token, the link, the code, cook
 markup are never logged. Errors carry a failure code, the step and labels or paths, never a URL's
 query or fragment, and no browser message from loading the link. The `--json` report carries
 `account`, `outcome` (`signed-in` | `already-signed-in`), `shape` (`link` | `code` |
-`link-then-code`), `nonce`, `senderDomain`, `attempts`, `stepUps`, `signedInPath`, `channel` and
+`link-then-code` | `link-then-sign-in-here`), `nonce`, `senderDomain`, `attempts`, `stepUps`, `signedInPath`, `channel` and
 `browserProfile`. The link and the code are wiped from memory after use, and
 `ResolvedLink` and `ClaudeLoginOptions` print redacted in `Debug`.
 
@@ -2815,7 +3017,8 @@ query or fragment, and no browser message from loading the link. The `--json` re
 `sign-in-page-unexpected`, `step-up-required`, `step-up-timed-out`, `no-login-mail`,
 `pending-login-gone`, `no-login-mailbox`, `channel-refused`, `mailbox-unavailable`,
 `link-off-origin`, `link-rejected`, `code-unavailable`, `code-rejected`, `not-signed-in`,
-`browser-failed`.
+`browser-failed`. The Apple Mail channel adds `full-disk-access-missing`, `no-apple-mail-store`,
+`mail-host-unreachable` and `envelope-index-unreadable` ([§ Apple Mail read (CLD-M8)](#apple-mail-read-cld-m8)).
 
 ### Reading Claude's pages
 
@@ -2832,14 +3035,16 @@ around.
 
 ```text
 ah credentials email-forwarding login <ACCOUNT> [--browser-profile <NAME>]
-    [--account-email <EMAIL>] [--channel <auto|login-mailbox|imap-read>]
+    [--account-email <EMAIL>] [--channel <auto|login-mailbox|imap-read|apple-mail>]
     [--window-seconds <N>] [--attempts <N>] [--step-up-timeout-seconds <N>]
-    [--sign-in-url <URL>] [--vault-passphrase <P>] [--server <NAME|URL>] [--json]
+    [--sign-in-url <URL>] [--vault-passphrase <P>] [--server <NAME|URL>]
+    [--mail-host <local|HOST>]... [--force-sign-in] [--json]
 ```
 
 Every refusal comes before a window opens or a login is opened: a non-Claude account, a missing
-profile, address or channel, `--server` with `--channel imap-read`, `--vault-passphrase` without
-it, a non-`https` or loopback `--sign-in-url`, and out-of-range numbers. On success it prints one
+profile, address or channel, `--server` with `--channel imap-read` or `apple-mail`,
+`--vault-passphrase` without `imap-read`, an Apple Mail store the process may not read
+(`full-disk-access-missing`), a non-`https` or loopback `--sign-in-url`, and out-of-range numbers. On success it prints one
 line, or the JSON report with `"action": "login"`. On failure it exits non-zero with the message
 and code, and `--json` prints `{"action": "login-failed", "error": <code>, …}`. The command lives
 in the `email-forwarding` group because it is that channel's consumer. `ah credentials reauth`
@@ -2896,6 +3101,8 @@ header.
   `test_claude_email_login_refuses_spoofed_mail`,
   `test_claude_email_login_superseded_pending_login`,
   `test_claude_email_login_step_up_pauses_for_human_check`,
+  `test_claude_email_login_sign_in_here_on_the_link_code_page` (the mock's
+  `LinkContext::CodePageWithSignInHere`, claude.ai's live shape),
   `test_claude_email_login_never_logs_secrets`,
   `test_probe_trigger_driver_requests_sign_in_mail` and
   `test_real_chromium_claude_email_login_end_to_end`. The orchestrator step is covered by

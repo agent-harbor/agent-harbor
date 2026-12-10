@@ -718,7 +718,13 @@ async fn resume_paused_on(
         ))
         .await
         {
-            Ok((_, _, in_force)) => in_force,
+            Ok(Some((_, _, in_force))) => in_force,
+            // No current cap of the window: the approval still resumes the
+            // session below, and its event reports the trip's ceiling raised
+            // by this top-up (a session no cap blocks is also released by
+            // the next pass, `crate::budget_release`; of the two, one
+            // resumes it).
+            Ok(None) => paused.pause.limit_value.saturating_add(*delta),
             Err(error) => {
                 tracing::warn!(session_id = %session.id, %error, "the raised ceiling of a budget-paused session could not be read");
                 paused.pause.limit_value.saturating_add(*delta)

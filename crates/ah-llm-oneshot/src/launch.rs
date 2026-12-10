@@ -247,6 +247,33 @@ mod tests {
         OneShotTable::load(&ah_lib_loader::AhLib::embedded()).expect("the shipped table")
     }
 
+    /// The Codex and Gemini CLI rows as measured through `ah`, kept out of the
+    /// shipped table until the launcher can leave out the user's instruction
+    /// files (`ah-lib/agent-config/one-shot.toml`).
+    const MEASURED_ROWS: &str = r#"
+[[agent]]
+agent = "codex"
+min-version = "0.167.1"
+answer-args = ["--json"]
+schema-option = "--output-schema"
+schema-form = "file"
+tools-off-args = ["--sandbox", "read-only"]
+extra-args = ["--ephemeral", "--skip-git-repo-check"]
+output = "codex-jsonl"
+
+[[agent]]
+agent = "gemini"
+min-version = "0.68.0"
+answer-args = ["--output-format", "json"]
+approval-mode = "plan"
+env = { GEMINI_CLI_TRUST_WORKSPACE = "true" }
+output = "gemini-json"
+"#;
+
+    fn measured() -> OneShotTable {
+        OneShotTable::parse(MEASURED_ROWS).expect("the measured rows")
+    }
+
     fn strings(args: &[OsString]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
     }
@@ -291,6 +318,7 @@ mod tests {
                 "--tools",
                 "",
                 "--no-session-persistence",
+                "--safe-mode",
             ]
         );
         assert_eq!(
@@ -304,7 +332,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn codex_gets_its_schema_as_a_file_in_the_working_directory() {
-        let table = table();
+        let table = measured();
         let row = table.row("codex", "0.167.1").expect("codex");
         let schema = AnswerSchema::new(serde_json::json!({"type": "string"})).expect("schema");
         let plan = plan(
@@ -347,7 +375,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn gemini_gets_its_approval_mode_from_a_config_layer() {
-        let table = table();
+        let table = measured();
         let row = table.row("gemini", "0.68.0").expect("gemini");
         let launcher = Launcher {
             ah_program: PathBuf::from("ah"),

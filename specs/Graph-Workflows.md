@@ -177,8 +177,15 @@ const result = await sdk.waitOperation(operation);
   execution gets the SDK token bound to its own operation, GW4, so a graph it
   starts — directly or through operations it creates, which inherit its
   nested-workflow path — is bounded by the run that invoked it; what that
-  token can do is in [Workflow runs](#workflow-runs)), sandboxed through `ah sandbox` whenever the
-  task's sessions are and refused when that is impossible; passes input as
+  token can do is in [Workflow runs](#workflow-runs)), under the sandbox the task's agents run
+  under: through `ah sandbox`, with the run's private directory writable and
+  the user session's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` given to
+  the launcher (it takes its delegated cgroup scope from the user's service
+  manager), and refused when that is impossible. A task with no sandbox request runs its
+  agents under the launcher's default profile, `local`, and so its operations;
+  only a task asking for none (`sandbox.profile = "disabled"`, or a launch
+  envelope with the sandbox off) runs them on the host (_Approved 2026-12-02
+  by ZK (align operation_execution with the agent's sandbox in SBP-M4?)._); passes input as
   `AH_OPERATION_INPUT` and takes the result only from the JSON file
   `AH_OPERATION_OUTPUT` names; and enforces `timeoutSeconds`. Exiting 0 is not
   success on its own: the result is checked at the boundary (missing:
@@ -471,8 +478,9 @@ the same containment, lease and ambiguity rules as a server's own executor.
   against the digest; its own registration's program against the pinned
   digest), and runs the program exactly as a server's executor does: a fresh
   environment, a private home and run directory, `AH_OPERATION_INPUT` and
-  `AH_OPERATION_OUTPUT`, `ah sandbox` when the task is sandboxed and refused
-  when it cannot be, the timeout enforced. It answers with the outcome
+  `AH_OPERATION_OUTPUT`, `ah sandbox` under the sandbox the task's agents
+  run under (the host only for a task asking for none) and refused when it
+  cannot be, the timeout enforced. It answers with the outcome
   (`exited` with the parsed result, `failed`, `timed_out`, `output_invalid`,
   `asset_mismatch`, `not_started`, or `cancelled`) and the tails of stdout and
   stderr, which are recorded on the session as log data only. The command is

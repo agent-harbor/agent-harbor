@@ -843,7 +843,18 @@ impl Session {
             attribution_framing_marker(&from),
             now,
         ));
-        let framed = format!("{prefix}{}", render_attributed_message(&from, message));
+        let mut framed = format!("{prefix}{}", render_attributed_message(&from, message));
+        // Another agent's message opens with its tag line whatever context
+        // the host adds ahead of it, so a turn it starts is never read as the
+        // operator's own (ANC-AREQ7, "The fallback mimics the fleet tooling").
+        // The tag also stays right above the words, where
+        // `attributed_message_body` finds them.
+        if !prefix.is_empty()
+            && from.kind == ah_rest_api_contract::ParticipantKind::PeerAgent
+            && from.trust == ah_rest_api_contract::ParticipantTrust::Trusted
+        {
+            framed = format!("{}\n{framed}", from.attribution_header());
+        }
 
         let deliverer = from.deliverer();
         self.route_delivery(&framed, deliverer, Some(&from)).await

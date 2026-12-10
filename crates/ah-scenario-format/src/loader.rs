@@ -259,13 +259,65 @@ fn validate_modern_timeline_shape(doc: &Value, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Check one `agentToolUse`'s `capture` (Scenario-Format.md): it needs a
+/// `toolCallId` (the capture reads that call's result), every name is a plain
+/// identifier declared once across the scenario, and every pattern compiles.
+fn validate_tool_use_captures(
+    tool: &crate::model::ToolUseData,
+    seen: &mut std::collections::HashSet<String>,
+    path: &Path,
+) -> Result<()> {
+    let Some(capture) = &tool.capture else {
+        return Ok(());
+    };
+    if tool.tool_call_id.as_deref().is_none_or(str::is_empty) {
+        return Err(ScenarioError::Validation(format!(
+            "Scenario {:?}: agentToolUse {:?} declares `capture` without a `toolCallId`; a capture \
+             reads the result of the call with that id",
+            path, tool.tool_name
+        )));
+    }
+    for (name, pattern) in capture.iter() {
+        if !crate::model::is_capture_name(name) {
+            return Err(ScenarioError::Validation(format!(
+                "Scenario {:?}: capture name {:?} is not an identifier ([A-Za-z_][A-Za-z0-9_]*)",
+                path, name
+            )));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(ScenarioError::Validation(format!(
+                "Scenario {:?}: capture {:?} is declared more than once",
+                path, name
+            )));
+        }
+        if let Err(error) = regex::Regex::new(pattern) {
+            return Err(ScenarioError::Validation(format!(
+                "Scenario {:?}: capture {:?} has an invalid regex {:?}: {}",
+                path, name, pattern, error
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_timeline(scenario: &Scenario, path: &Path) -> Result<()> {
     let mut timeline_ms: u64 = 0;
+    let mut captures = std::collections::HashSet::new();
     for tagged in &scenario.timeline {
         match &tagged.event {
+            crate::model::TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                validate_tool_use_captures(agent_tool_use, &mut captures, path)?;
+            }
             crate::model::TimelineEvent::LlmResponse { llm_response, .. } => {
                 for element in llm_response {
                     match element {
+                        crate::model::ResponseElement::Hold { hold } if hold.ms == 0 => {
+                            return Err(ScenarioError::Validation(format!(
+                                "Scenario {:?} has an llmResponse `hold` of 0 ms; a hold names a \
+                                 positive number of milliseconds",
+                                path
+                            )));
+                        }
                         crate::model::ResponseElement::Think { think } => {
                             ensure_monotonic("think", think.iter().map(|s| s.relative_time), path)?;
                         }
@@ -277,6 +329,7 @@ fn validate_timeline(scenario: &Scenario, path: &Path) -> Result<()> {
                             )?;
                         }
                         crate::model::ResponseElement::AgentToolUse { agent_tool_use } => {
+                            validate_tool_use_captures(agent_tool_use, &mut captures, path)?;
                             if let Some(progress) = &agent_tool_use.progress {
                                 ensure_monotonic(
                                     "progress",

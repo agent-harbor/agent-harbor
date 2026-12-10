@@ -1373,6 +1373,22 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         None
     }
 
+    /// Tell the subscribers of [`Self::subscribe_prompt_status_changes`] that
+    /// a delivered message got further into its agent. The default tells
+    /// nobody.
+    fn notify_prompt_status(&self, _change: PromptStatusChange) {}
+
+    /// The prompt status changes of this server's deliveries as they happen:
+    /// how a session's origin learns that a prompt a hub relayed to it was
+    /// delivered or processed after it answered (`specs/REST-Service/API.md`
+    /// § Send Prompt to Existing Session, "A direct session"). `None` for a
+    /// store with no deliveries.
+    fn subscribe_prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PromptStatusChange>> {
+        None
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
     /// Create sessions with an authoritative owning-team sub-scope.
     ///
@@ -2073,6 +2089,20 @@ pub trait SessionEventObserver: Send + Sync {
 /// another database principal over the same runtime state notifies them too.
 #[derive(Clone, Default)]
 pub struct SessionEventObservers(Arc<std::sync::RwLock<Vec<Arc<dyn SessionEventObserver>>>>);
+
+/// A delivery operation's message got further into its agent
+/// ([`SessionStore::notify_prompt_status`]): it was delivered, or processed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptStatusChange {
+    pub org_id: String,
+    pub session_id: String,
+    pub operation_id: String,
+    pub prompt_status: ah_local_db::PromptStatus,
+}
+
+/// How many prompt status changes a slow subscriber may fall behind by before
+/// it skips some ([`SessionStore::subscribe_prompt_status_changes`]).
+const PROMPT_STATUS_CHANGES_KEPT: usize = 1024;
 
 impl SessionEventObservers {
     /// Tell `observer` of every later event.
@@ -3040,6 +3070,9 @@ pub struct DatabaseSessionStore {
     /// Told of every published event ([`SessionStore::add_event_observer`]);
     /// shared with the stores built over the same runtime state.
     event_observers: SessionEventObservers,
+    /// [`SessionStore::notify_prompt_status`]'s subscribers; shared with the
+    /// stores built over the same runtime state, as the observers are.
+    prompt_status_changes: tokio::sync::broadcast::Sender<PromptStatusChange>,
     /// Federated-Remote-Daemon M2: every lifecycle change this store makes,
     /// for `GET /api/v1/session-lifecycle/events` ([`SessionStore::session_lifecycle`]).
     lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
@@ -3376,6 +3409,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            prompt_status_changes: tokio::sync::broadcast::channel(PROMPT_STATUS_CHANGES_KEPT).0,
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
@@ -3444,6 +3478,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             event_observers: SessionEventObservers::default(),
+            prompt_status_changes: tokio::sync::broadcast::channel(PROMPT_STATUS_CHANGES_KEPT).0,
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
@@ -3489,6 +3524,7 @@ impl DatabaseSessionStore {
             event_append_locks: Arc::clone(&self.event_append_locks),
             delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
             event_observers: self.event_observers.clone(),
+            prompt_status_changes: self.prompt_status_changes.clone(),
             lifecycle: self.lifecycle.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
             active_sessions: Arc::clone(&self.active_sessions),
@@ -6215,6 +6251,17 @@ impl SessionStore for DatabaseSessionStore {
                 false
             }
         }
+    }
+
+    fn notify_prompt_status(&self, change: PromptStatusChange) {
+        // No subscriber is the usual case on a server no hub relays to.
+        let _ = self.prompt_status_changes.send(change);
+    }
+
+    fn subscribe_prompt_status_changes(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<PromptStatusChange>> {
+        Some(self.prompt_status_changes.subscribe())
     }
 
     async fn session_message_reached_agent(

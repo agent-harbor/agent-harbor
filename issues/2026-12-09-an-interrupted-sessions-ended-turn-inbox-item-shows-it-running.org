@@ -1,0 +1,38 @@
+#+TITLE: An interrupted session's ended-turn inbox item shows it running while the list and the detail show it interrupted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor 6ab7e5aae3 (agents as merged at ea0ca6a862, plus a shutdown-only change), gpu-server-001, =cargo nextest run -p ah-rest-server --lib -E 'test(test_ni_od5_a_stopped_or_interrupted)'=; fails on every run, with and without the 2026-12-09 registration change
+  :area: =crates/ah-rest-server/src/inbox.rs= (the ended-turn item's session), =crates/ah-rest-server/src/handlers/sessions_tests.rs= (=test_ni_od5_a_stopped_or_interrupted_session_waits_or_shows_its_status_in_every_channel=)
+  :spec: =specs/Session-Activity-States.md= (a stopped or interrupted session waits or shows its status in every channel, NI-OD5)
+  :END:
+
+* Observed
+
+  The test registers sessions, uploads their events, lets the host "die"
+  (=mark_running_sessions_interrupted_returning_ids=) and reads each
+  session in every channel. For =turn-ended-host-died= the list and the
+  detail agree (=interrupted=, =waiting_on_operator=, awaiting input),
+  but the inbox's ended-turn item carries the session as =Running=:
+
+  #+begin_example
+  turn-ended-host-died: list awaiting=true state=Some("waiting_on_operator");
+  detail status="interrupted" awaiting=true state="waiting_on_operator" liveness="dormant";
+  inbox=Some((EndedTurn, Running))
+  left: Running  right: Interrupted   (sessions_tests.rs:5530)
+  #+end_example
+
+* Expected
+
+  NI-OD5: every channel shows the same status for the session; the inbox
+  item's session is the session as the list and the detail show it.
+
+* Notes
+
+  Found while running the 0.6.26 burst fix's regression set; the failure
+  reproduces on the baseline without that change, so it is older. Not
+  investigated further: the inbox item's session presumably comes from a
+  projection the start-up marking does not reach (the roster or the
+  item's stored session), not from the session row.

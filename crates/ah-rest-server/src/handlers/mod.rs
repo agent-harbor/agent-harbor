@@ -125,6 +125,7 @@ pub mod sandbox_jobs;
 pub mod scheduled_tasks;
 pub mod sdk;
 pub mod semantic_search;
+pub mod session_commands;
 pub mod sessions;
 pub mod sharing;
 pub mod slack_oauth;

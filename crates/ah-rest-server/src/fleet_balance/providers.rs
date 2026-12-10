@@ -16,9 +16,12 @@
 //!   checkout has no source: the provider returns `None`, and the snapshot
 //!   reports the backlog as unknown (Balance-Model.md § Backlog supply `B`).
 //! * **The operator signals** (`specs/Fleet-Balance/Operator-Capacity.md`):
-//!   not measured; [`UnmeasuredOperator`] reports the verdict `unknown`, so
-//!   the model reports the priors, no operator supply, and
-//!   `unknown.operator = 1`.
+//!   not measured; [`UnmeasuredOperator`] reports the verdict `unknown` with
+//!   no source present, so the model reports the priors, no operator supply,
+//!   and `unknown.operator = 1`, and reads each pool's state from the other
+//!   supplies (Balance-Model.md, Binding resource and state, design choice
+//!   of agent-upgrades 2026-12-07). A real source sets `source_present`, and
+//!   its `unknown` verdict then makes the pools `unknown` again.
 //!
 //! Each provider is a trait so the signal's implementation, when it exists,
 //! replaces the production impl without touching the aggregator, and so the
@@ -111,6 +114,10 @@ impl OperatorSignalsProvider for UnmeasuredOperator {
 /// fields say "nothing observed".
 pub fn unknown_operator() -> OperatorInput {
     OperatorInput {
+        // No source measures the operator yet (module docs): its `unknown`
+        // verdict is reported under `unknown.operator` and leaves the pool
+        // states alone (`ah_fleet_balance::inputs::OperatorInput::source_present`).
+        source_present: false,
         verdict: OperatorVerdict::Unknown,
         observed_present_hours: 0.0,
         attention: AttentionSignals::None,
