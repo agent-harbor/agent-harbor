@@ -1021,6 +1021,13 @@ impl ToolsListFilter {
         }
     }
 
+    /// Forgets what the wrapped server's last list allowed, if the filter has one.
+    fn forget_wrapped(&self) {
+        if let Some(wrapped) = &self.wrapped {
+            wrapped.forget();
+        }
+    }
+
     /// This filter for a wrapped upstream MCP server.
     fn with_wrapped_state(mut self, wrapped: Arc<WrappedTools>) -> Self {
         self.wrapped = Some(wrapped);
@@ -1157,6 +1164,7 @@ impl ToolsListFilter {
                 for key in batch.iter().filter_map(answered_key) {
                     if let Some(id) = state.take_pending(&key) {
                         answers_a_list = true;
+                        self.forget_wrapped();
                         replies.push(withheld(
                             &id,
                             "the connector answered it inside a batch, which the gateway does \
@@ -1182,7 +1190,12 @@ impl ToolsListFilter {
     /// own error answer is relayed as written (it lists nothing). Anything
     /// else is replaced by an error.
     fn filter_answer(&self, text: &str, id: &Value) -> String {
-        self.filtered(text).unwrap_or_else(|why| withheld(id, &why))
+        self.filtered(text).unwrap_or_else(|why| {
+            // A list withheld here was never judged, and the agent never saw
+            // it: the allowed set of an earlier list must not outlive it.
+            self.forget_wrapped();
+            withheld(id, &why)
+        })
     }
 
     fn filtered(&self, text: &str) -> std::result::Result<String, String> {

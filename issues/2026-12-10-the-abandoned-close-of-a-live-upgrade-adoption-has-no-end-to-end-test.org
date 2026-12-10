@@ -1,0 +1,44 @@
+#+TITLE: The abandoned close of a live-upgrade adoption has no end-to-end test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =ee4e5fc29204= (Halt-Discovery H7 D6b)
+  :area: =crates/ah-recorder/src/overload_resume/adoption.rs=, =crates/ah-tui/src/record/overload_resume_adoption.rs=, the live-upgrade runner adoption (=runner_adopt=)
+  :END:
+
+* Observed
+
+  - When a runner adopts a session in a live upgrade, the adopting recorder
+    reads the AHR file it continues and closes every overload-resume episode
+    still open there as =abandoned= (H7 D6b).
+  - Its tests are unit tests only: the pure rule
+    (=ah_recorder::overload_resume::adoption::abandoned_episodes=), reading a
+    real AHR file (=abandoned_in_recording=), and the recorder's wrapper in
+    =ah-tui=. The D6b review checked by reading the code that the scan runs
+    after =runner_adopt::apply=, which refuses while the predecessor is alive
+    and not final, so it never closes an episode a live driver owns.
+  - No test drives a real live upgrade with an episode open: nothing shows
+    the adopting recorder actually runs the scan on the continued file, or
+    that the ordering against the predecessor holds end to end.
+
+* Expected
+
+  [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] § "Stop", "An
+  episode nothing will close is =abandoned=": the recorder that takes the
+  recording over closes each episode opened there and not closed, and the
+  episode is not resumed across the hand-over. The guides in
+  =ah-lib/guides/Testing-Architecture.md= ask for that behaviour to be proven
+  across the real process boundary, not only in its pure rule.
+
+* Notes
+
+  - Likely test: an e2e cell beside
+    =crates/ah-command-trace-e2e-tests/tests/codex_overload_resume_episode.rs=
+    that opens an episode (a turn the proxy hands back), triggers a live
+    upgrade of the runner, and asserts the continued AHR file ends the
+    episode with exactly one =abandoned= close and that the new recorder opens
+    a fresh episode only at the turn's next stop.
+  - Negative control: the same run without the upgrade keeps the episode
+    open.
