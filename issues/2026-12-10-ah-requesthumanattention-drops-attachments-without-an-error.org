@@ -1,0 +1,50 @@
+#+TITLE: ah.requestHumanAttention drops attachments without an error
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =electron-app/src/main/automation-rpc.ts= (=createAhGlobal=: =requestHumanAttention=), =crates/ah-cli/src/browser_handoff.rs= (=HandoffParams::parse=)
+  :spec: specs/Browser-Automation/README.md § =requestHumanAttention= (host bridge); Browser-Command.md § The injected =ah= global
+  :kind: DIFFERS
+  :severity: low (a script that attaches evidence for the person gets no error and the person never sees it)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected
+
+  =specs/Browser-Automation/README.md:408-418@e6e2e741a2=, § =requestHumanAttention= (host bridge):
+
+  #+begin_src typescript
+  interface RequestHumanAttentionOptions {
+    kind: 'two_factor' | 'captcha' | 'login_expired' | 'attention';
+    title: string;
+    body?: string;
+    body_format?: 'text' | 'markdown' | 'html';
+    attachments?: Attachment[];
+    ...
+  }
+  #+end_src
+
+  =specs/Browser-Automation/Browser-Command.md:463@e6e2e741a2= types the =ah= global's
+  =requestHumanAttention(opts: RequestHumanAttentionOptions)= with that interface.
+
+* Observed
+
+  The Electron host forwards only an allow-list of the script's options to =ah browser=:
+  =kind=, =title=, =body=, =body_format=, =expect_response=, =response_schema=, =urgency=,
+  =expires_in_secs= (=electron-app/src/main/automation-rpc.ts:3690-3703@e6e2e741a2=). =attachments=
+  is not in it, so it is dropped before the request is raised, and =HandoffParams::parse=
+  (=crates/ah-cli/src/browser_handoff.rs:259-340@e6e2e741a2=) reads no attachments either. The
+  script's call succeeds; neither an =INVALID_ARGUMENT= nor a warning reports the loss.
+
+* Reproduction / confirmation test
+
+  - Repository: agent-harbor. Platform: Linux with the Electron host and a running daemon store.
+  - Script: =await ah.requestHumanAttention({kind:'attention', title:'t', expect_response:false,
+    attachments:[{name:'shot.png', mime_type:'image/png', data:'<base64>'}]})=; read the raised
+    request (=ah inbox list --kind browser_handoff --json=).
+  - Expected by the spec: the request carries the attachment (or the call rejects with
+    =INVALID_ARGUMENT= naming the unsupported option). Expected today: no attachment and no error.
+  - Test home: =crates/ah-cli/tests/browser_handoff.rs=.

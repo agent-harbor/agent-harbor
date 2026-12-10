@@ -1,0 +1,61 @@
+#+TITLE: The Browser-Automation README requires a real browser for every provider's login, but Agent-Browser-Profiles and the code keep ChatGPT, Claude and Grok in Electron
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test; waits on an owner decision
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec and code reading; not run). The cited paths are unchanged at 644311274d.
+  :area: =specs/Browser-Automation/README.md= § Session Acquisition and Browser Strategy, § Provider Re-authentication Automation, § Electron Profile Model; =specs/Agent-Browsers/Agent-Browser-Profiles.md= § Login Acquisition Workflow; =crates/ah-cli/src/login_acquisition/mod.rs= (=classify_provider=, =browser_for_class=); =crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs= (=LoginService::login_browser=)
+  :spec: specs/Browser-Automation/README.md:121-125, :310-314, :509-513; specs/Agent-Browsers/Agent-Browser-Profiles.md:418-423
+  :kind: CONTRADICTS (and DIFFERS from the README side)
+  :severity: medium (decides where three providers' interactive login runs; the README calls the current behaviour forbidden)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-browsers
+  :END:
+
+* Expected (the two statements that cannot both hold)
+
+  =specs/Browser-Automation/README.md:121-125@e6e2e741a2=, § Session Acquisition and Browser
+  Strategy, item 2 (marked =[normative]=): "When nothing is importable, Agent Harbor walks the user
+  through login in a browser it can drive. For every provider this MUST be a *real, non-Electron
+  browser* (the user's installed Chrome/Chromium, resolved at runtime via the browser-detection
+  module below), never the Electron host". Repeated at :310-314, § Provider Re-authentication
+  Automation: "*Interactive login is never in the Electron host.* Every provider performs the
+  /interactive login/ in a *real, non-Electron browser* [...]".
+
+  =specs/Agent-Browsers/Agent-Browser-Profiles.md:418-423@e6e2e741a2=, § Login Acquisition
+  Workflow, step 4: "For *OAuth-gated providers* this MUST be a *real, non-Electron browser* —
+  Google blocks embedded frameworks; other providers' native flows may use the Electron host. In
+  the current Linux M4 implementation, the provider-class registry routes *Gemini* to the real
+  Chromium path and keeps =chatgpt=, =claude=, and =grok= on the Electron-hosted path."
+
+  The README also contradicts itself: :509-513, § Electron Profile Model, makes "dedicated
+  provider-auth =BrowserWindow= instances [...] the primary onboarding and re-auth surface".
+
+* Observed
+
+  The code follows Agent-Browser-Profiles: =classify_provider= maps ChatGPT, Claude and Grok to
+  =ProviderLoginClass::EmbeddedOk= and Gemini to =OAuthGated=
+  (=crates/ah-cli/src/login_acquisition/mod.rs:768-775@e6e2e741a2=), and =browser_for_class=
+  maps =EmbeddedOk= to =InteractiveBrowser::EmbeddedAutomation= (:777-782), used for the login
+  acquisition at :620. =ah desktop login-session= does the same per service
+  (=LoginService::login_browser=, =crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs:102-109@e6e2e741a2=);
+  only a =--url= target uses real Chromium (:166-171).
+
+* Confirmation
+
+  - Documentation check: after the owner's decision, exactly one rule is stated in both documents
+    (and README § Electron Profile Model agrees with it).
+  - If the README rule stands, a unit test in =crates/ah-cli/src/login_acquisition/tests.rs=:
+    =browser_for_class(classify_provider(s)) == InteractiveBrowser::RealBrowser= for every
+    =ChatService=; it fails today for ChatGPT, Claude and Grok. Any OS.
+
+* Owner decision
+
+  Do ChatGPT, Claude and Grok log in through the Electron host (Agent-Browser-Profiles, the code)
+  or through a real system Chromium (README, and =specs/Interactive-Login-Requests.md=, which is
+  outside this audit's scope)?
+
+* Related
+
+  - =issues/2026-11-18-sites-detect-and-block-the-electron-automation-browser-under-playwright.org=
+    (why Electron logins get challenged).
