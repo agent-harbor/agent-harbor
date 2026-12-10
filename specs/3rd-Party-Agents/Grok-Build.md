@@ -125,7 +125,7 @@ is Claude-shaped: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
 
 | Scope         | Path                                    | Trust required                   |
 | ------------- | --------------------------------------- | -------------------------------- |
-| Global        | `~/.grok/hooks/*.json`                  | No                               |
+| Global        | `~/.grok/hooks/*.json`                  | Yes from 1.0.77 (no in 1.0.52)   |
 | Project       | `<project>/.grok/hooks/*.json`          | Yes (`--trust` / `/hooks-trust`) |
 | Claude compat | `~/.claude/settings.json` hooks section | Configurable                     |
 | Cursor compat | `~/.cursor/hooks.json`                  | Configurable                     |
@@ -151,7 +151,7 @@ is Claude-shaped: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
 }
 ```
 
-**Notes:** Project hooks require folder trust (`GROK_FOLDER_TRUST` / `[folder_trust]`). Hook failures are fail-open except explicit `deny` from `PreToolUse`. Full schema in `~/.grok/docs/user-guide/10-hooks.md`.
+**Notes:** Project hooks require folder trust (`GROK_FOLDER_TRUST` / `[folder_trust]`). From 1.0.77 (its bundled `10-hooks.md`, "Hook Locations"; observed 2026-12-09 in SAC-M8) a folder that is not trusted holds back the user's own hooks too (`~/.grok/hooks/`, `~/.grok/config.toml`, `~/.claude/settings.json`, `~/.cursor/hooks.json`): an interactive launch in a folder not in `~/.grok/trusted_folders.toml` opens the folder-trust dialog first ("Do you trust the contents of this directory?", `Yes, proceed  y`), and Agent Harbor's turn-boundary hooks fire only once it is answered. The store is one `[folders."<path>"]` table per folder (`trusted = true`, `decided_at = <epoch seconds>`) (☐ pending approval, SAC-M8, 2026-12-09). Hook failures are fail-open except explicit `deny` from `PreToolUse`. Full schema in `~/.grok/docs/user-guide/10-hooks.md`.
 
 ---
 
