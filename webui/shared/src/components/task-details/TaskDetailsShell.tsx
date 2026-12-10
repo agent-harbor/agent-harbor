@@ -493,18 +493,37 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     // A dragged quiet scrollbar stays shown when the pointer leaves its area.
     onCleanup(trackScrollbarActivity(root));
     setRootWidth(root.clientWidth || 1440);
+    collapseRightIfCramped();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => setRootWidth(root?.clientWidth || 1440));
     observer.observe(root);
     onCleanup(() => observer.disconnect());
   });
+  // TDP-18 and the 900 px row of task-details.md § 3.1: the room the right
+  // sidebar has beside a centre at its minimum, with the left sidebar as
+  // dragged (or its default) and the handles.
+  const leftPart = () => (props.layout.isTaskListVisible ? left() + HANDLE_PX : 0);
+  const rightRoom = () => width() - leftPart() - HANDLE_PX - MIN_CENTER;
+  /** Whether an even split of that room leaves the centre its minimum. */
+  const evenSplitFits = () => width() - leftPart() - HANDLE_PX >= 2 * MIN_CENTER;
+  /**
+   * Where the room is under the right sidebar's minimum (but both sidebars
+   * still sit beside the centre: `side-by-side`), the opened right sidebar
+   * overlays the centre at its minimum width instead of narrowing the left
+   * sidebar or the centre.
+   */
+  const rightOverlaysCentre = () =>
+    props.layout.isFilesVisible &&
+    !props.expanded &&
+    presentation() === 'side-by-side' &&
+    rightRoom() < MIN_SIDEBAR;
   const fitted = () =>
     fitSidebarWidths({
       width: width(),
       left: left(),
       right: right(),
       leftVisible: props.layout.isTaskListVisible,
-      rightVisible: props.layout.isFilesVisible,
+      rightVisible: props.layout.isFilesVisible && !rightOverlaysCentre(),
     });
   // The centre's minimum with the resize handles beside it (as fitSidebarWidths).
   const centreFloor = () =>
@@ -576,6 +595,27 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
         if (left && right) hide(untrack(lastShown) === 'left' ? 'right' : 'left');
       },
     ),
+  );
+  // TDP-18 / task-details.md § 3.1: below the width at which the even split
+  // leaves the centre its 360 px minimum (288 + 4 + 2 × 360 + 4 = 1,016 px
+  // with the default left sidebar), the page opens with the right sidebar
+  // hidden for the width, its toggle visible; the user's choice is kept, and
+  // widening past that width shows it again (`onSidebarsFit`). Only at the
+  // opening: a sidebar the user then opens stays open.
+  let rightCollapsedForRoom = false;
+  function collapseRightIfCramped() {
+    if (rightDragged() !== null || props.expanded) return;
+    if (presentation() !== 'side-by-side') return;
+    if (!props.layout.isFilesVisible || evenSplitFits()) return;
+    rightCollapsedForRoom = true;
+    props.onSidebarHide?.('right', 'layout');
+  }
+  createEffect(
+    on(evenSplitFits, fits => {
+      if (!fits || !rightCollapsedForRoom) return;
+      rightCollapsedForRoom = false;
+      if (!untrack(() => props.layout.isFilesVisible)) props.onSidebarsFit?.();
+    }),
   );
   /** The sidebar shown as the full-screen overlay, if any. */
   const overlaySide = (): 'left' | 'right' | null => {
@@ -654,6 +694,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   });
   const sideStyle = (side: 'left' | 'right'): JSX.CSSProperties => {
     if (overlayMode()) return {};
+    if (side === 'right' && rightOverlaysCentre()) return { width: `${MIN_SIDEBAR}px` };
     const full = props.expanded === side;
     const hidden = props.expanded !== null && props.expanded !== undefined && !full;
     return {
@@ -670,6 +711,8 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   const asideClass = (side: 'left' | 'right') => {
     if (overlaySide() === side) return 'absolute inset-0 z-30 flex';
     if (overlayMode()) return 'hidden';
+    if (side === 'right' && rightOverlaysCentre())
+      return 'absolute inset-y-0 right-0 z-20 flex border-l border-bdr shadow-lg';
     return 'flex flex-none';
   };
   // Shown as the overlay, the sidebar is a modal dialog named after it.
@@ -733,7 +776,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       </section>
 
       <Show when={props.layout.isFilesVisible}>
-        <Show when={handles()}>
+        <Show when={handles() && !rightOverlaysCentre()}>
           <ResizeHandle
             side="right"
             value={right()}
@@ -749,6 +792,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
           class={`@container ${asideClass('right')} min-w-0 flex-col overflow-hidden bg-surface-section`}
           style={sideStyle('right')}
           data-testid="task-details-files-panel"
+          data-overlays-centre={rightOverlaysCentre() ? '' : undefined}
           onKeyDown={e => trapFocus('right', e)}
           role={isOverlay('right') ? 'dialog' : undefined}
           aria-modal={isOverlay('right') ? 'true' : undefined}

@@ -627,7 +627,7 @@ describe('TaskDetailsShell', () => {
         // TDP-18 and the 900 px row of task-details.md § 3.1: where the even
         // split would leave the centre under 360 px, the page opens with the
         // right sidebar collapsed; opened, it takes what the centre leaves.
-        it.fails('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
+        it('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
           const { sidebars, saved, rightWant } = renderChosen(900, { left: true, right: true });
           expect(screen.getByTestId('task-details-shell').dataset['sidebars']).toBe('side-by-side');
           expect(sidebars.left.shown()).toBe(true);
@@ -654,22 +654,19 @@ describe('TaskDetailsShell', () => {
           expect(Math.abs(open.centre - open.right)).toBeLessThanOrEqual(1);
         });
 
-        it.fails(
-          'opened where the centre would leave it under 220 px, the right sidebar overlays the centre',
-          () => {
-            // 288 + 4 + 360 + 4 + 220 = 876: at 860 the right sidebar does not fit beside the centre.
-            const { sidebars } = renderChosen(860, { left: true, right: true });
-            expect(sidebars.right.shown()).toBe(false);
-            sidebars.right.set(v => !v);
-            const files = screen.getByTestId('task-details-files-panel');
-            expect(files.dataset['overlaysCentre']).toBe('');
-            expect(files.className).toMatch(/\babsolute\b/);
-            expect(Number.parseFloat(files.style.width)).toBeGreaterThanOrEqual(220);
-            // The left sidebar and the centre keep their widths under it.
-            expect(drawn(860).left).toBe(288);
-            expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
-          },
-        );
+        it('opened where the centre would leave it under 220 px, the right sidebar overlays the centre', () => {
+          // 288 + 4 + 360 + 4 + 220 = 876: at 860 the right sidebar does not fit beside the centre.
+          const { sidebars } = renderChosen(860, { left: true, right: true });
+          expect(sidebars.right.shown()).toBe(false);
+          sidebars.right.set(v => !v);
+          const files = screen.getByTestId('task-details-files-panel');
+          expect(files.dataset['overlaysCentre']).toBe('');
+          expect(files.className).toMatch(/\babsolute\b/);
+          expect(Number.parseFloat(files.style.width)).toBeGreaterThanOrEqual(220);
+          // The left sidebar and the centre keep their widths under it.
+          expect(drawn(860).left).toBe(288);
+          expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
+        });
       });
 
       it('keeps the focus inside the overlay (Tab and Shift+Tab wrap)', () => {
