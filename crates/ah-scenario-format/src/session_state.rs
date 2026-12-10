@@ -129,6 +129,10 @@ pub enum TranscriptEntry {
     /// Claude Code's `<synthetic>` message in place of the model's answer (an
     /// API error such as a rate limit): the turn ends, and no `Stop` follows.
     ApiError {},
+    /// Claude Code's `system` `turn_duration` line, written when a turn is
+    /// over (after its `Stop` hooks ran, or after the `Stop` hook block cap
+    /// overrode a blocking hook, when no further `Stop` follows).
+    TurnDuration {},
     /// The result of a pending tool call, recording that the operator
     /// interrupted it.
     ToolResultInterrupted {
@@ -420,6 +424,10 @@ impl ClaudeTranscript {
                 "message": { "role": "assistant", "model": "<synthetic>", "stop_reason": "stop_sequence", "content": [
                     { "type": "text", "text": "API Error: rate limit reached" }
                 ]},
+            })],
+            TranscriptEntry::TurnDuration {} => vec![json!({
+                "type": "system", "subtype": "turn_duration", "isSidechain": sidechain,
+                "isMeta": false, "timestamp": timestamp, "durationMs": 2203, "messageCount": 5,
             })],
             TranscriptEntry::ToolResultInterrupted { tool_use_id } => vec![json!({
                 "type": "user", "isSidechain": sidechain, "timestamp": timestamp,

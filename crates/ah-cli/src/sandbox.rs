@@ -11,11 +11,15 @@
 //!
 //! See `specs/CLI/sandbox.md` and `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specifications.
 
-use crate::SubcommandOverrides;
 use crate::agent::launch_worktree::GitWorktreeRemovedOnReturn;
 use crate::tui::FsSnapshotsType;
 use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
-use ah_config_types::sandbox_defaults::{SandboxHostCapacity, resolve_sandbox_config_for_host};
+// Only the Linux sandbox resolves its resource defaults against the host;
+// the unit tests lower settings against a fixed host on every platform.
+#[cfg(any(target_os = "linux", test))]
+use ah_config_types::sandbox_defaults::SandboxHostCapacity;
+#[cfg(target_os = "linux")]
+use ah_config_types::sandbox_defaults::resolve_sandbox_config_for_host;
 use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
@@ -46,10 +50,6 @@ use std::path::{Path, PathBuf};
 const DELEGATED_SCOPE_ENV: &str = "AH_INTERNAL_CGROUP_DELEGATED_SCOPE";
 #[cfg(target_os = "linux")]
 const CGROUP_SUPERVISOR: &str = "ah-supervisor";
-
-fn default_allow_kvm() -> bool {
-    cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
-}
 
 /// The `AH_FS_SNAPSHOTS_DAEMON_SOCKET` the macOS interpose sandbox pins for
 /// the sandboxed process, given the value it `inherited` and this process's
@@ -415,6 +415,35 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
 #[cfg(target_os = "linux")]
 pub(crate) fn relaunches_into_delegated_scope() -> bool {
     std::env::var_os(DELEGATED_SCOPE_ENV).is_none()
+        && !matches!(in_place_delegated_root(), Ok(Some(_)))
+}
+
+/// The delegated root this process may use where it runs, without a scope of
+/// its own: the cgroup-namespace root an outer sandbox that allows nesting
+/// delegated to it (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.3).
+///
+/// - `Ok(Some(root))`: use it in place; no user manager is involved.
+/// - `Ok(None)`: nothing is delegated here; ask the user manager.
+/// - `Err`: refuse the launch. Either the delegation is marked but unusable
+///   (fail closed: never fall back to the user manager), or this process runs
+///   in an Agent Harbor sandbox that does not allow nesting, where the user
+///   manager is hidden and the cgroupfs read-only, so the only useful answer
+///   is which flag its creator has to pass.
+#[cfg(target_os = "linux")]
+fn in_place_delegated_root() -> Result<Option<PathBuf>> {
+    use sandbox_core::nested_cgroups;
+    match nested_cgroups::detect_in_place_root() {
+        Ok(Some(root)) => Ok(Some(root)),
+        Ok(None) => {
+            if nested_cgroups::inside_sandbox_without_delegation(
+                std::env::var_os("container").as_deref(),
+            ) {
+                return Err(anyhow::anyhow!(nested_cgroups::NOT_OPTED_IN_MESSAGE));
+            }
+            Ok(None)
+        }
+        Err(refusal) => Err(anyhow::Error::new(refusal)),
+    }
 }
 
 /// What [`acquire_delegated_scope`] did.
@@ -504,6 +533,8 @@ pub(crate) fn acquire_delegated_scope(
     >,
     handover: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<DelegatedScope> {
+    // The relaunched invocation (marker set) is checked first: a relaunch is
+    // never redirected to an in-place delegation.
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -512,6 +543,15 @@ pub(crate) fn acquire_delegated_scope(
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
         None => {
+            // Inside a sandbox that allows nesting, the delegated subtree is
+            // used where it is (§31.3); it needs no relaunch and no handover.
+            if let Some(root) = in_place_delegated_root()? {
+                tracing::info!(
+                    root = %root.display(),
+                    "using the cgroup subtree delegated by the enclosing sandbox"
+                );
+                return Ok(DelegatedScope::Entered(root));
+            }
             return relaunch_in_delegated_scope(early, handover).map(DelegatedScope::Relaunched);
         }
     };
@@ -539,6 +579,10 @@ pub(crate) fn acquire_delegated_scope(
 /// process's `ah-supervisor` leaf, which is what the marker check accepts.
 #[cfg(target_os = "linux")]
 pub(crate) fn hand_delegated_scope_to_rerun(root: &Path) -> Result<()> {
+    // An in-place delegation keeps no state: the re-run detects it again.
+    if matches!(in_place_delegated_root(), Ok(Some(ref in_place)) if in_place == root) {
+        return Ok(());
+    }
     let leaf = root.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
         anyhow::anyhow!("delegated cgroup root {} has no scope name", root.display())
     })?;
@@ -1268,123 +1312,43 @@ enum FsProviderArg {
 #[derive(Args, Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct SandboxRunArgs {
-    /// Sandbox type (currently only 'local' is supported)
-    #[arg(long = "type", default_value = "local")]
+    /// Deprecated: use --sandbox-profile <KIND>
+    #[arg(long = "type", value_name = "KIND")]
     #[serde(skip)]
-    pub sandbox_type: String,
+    pub deprecated_type: Option<String>,
 
-    /// Sandbox mode: 'dynamic' (interactive read allow-list) or 'static' (RO with blacklists)
-    #[arg(long, value_enum)]
+    /// The selection flags every launching command shares
+    /// (`crate::sandbox_selection`).
+    #[command(flatten)]
+    #[serde(skip)]
+    pub selection: crate::sandbox_selection::SandboxSelectionArgs,
+
+    /// The override flags every launching command shares.
+    #[command(flatten)]
+    #[serde(skip)]
+    pub overrides: crate::sandbox_selection::SandboxOverrideArgs,
+
+    /// Let the workload start its own `ah sandbox` (Linux, default: no). The
+    /// sandbox delegates a cgroup subtree below its own limits, in a cgroup
+    /// namespace of its own; only the creator of this sandbox can allow it
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31). Not one of the
+    /// shared override flags: no other launching command offers nesting.
+    #[arg(long = "allow-nested-sandbox", value_name = "BOOL")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<SandboxModeArg>,
+    pub allow_nested_sandbox: Option<String>,
 
-    /// Allow internet access via slirp4netns
-    #[arg(long = "allow-network", value_name = "BOOL")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[allow(unused)]
-    pub allow_network: Option<String>,
-
-    /// Enable container device access (/dev/fuse, storage dirs)
-    #[arg(long = "allow-containers", value_name = "BOOL")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[allow(unused)]
-    pub allow_containers: Option<String>,
-
-    /// Permit nested VM workloads inside the sandbox
-    #[arg(long = "allow-vms", value_name = "BOOL")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[allow(unused)]
-    pub allow_vms: Option<String>,
-
-    /// Enable KVM device access for VMs (/dev/kvm)
-    #[arg(long = "allow-kvm", value_name = "BOOL")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[allow(unused)]
-    pub allow_kvm: Option<String>,
-
-    /// Enable dynamic filesystem access control
+    /// Accepted for compatibility and has no effect: seccomp-based file access
+    /// gating is the dynamic mode (`--mode dynamic`), which enables it
+    /// (`specs/Sandboxing/Sandbox-Spec.md` § The type).
     #[arg(long = "seccomp", value_name = "BOOL")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[allow(unused)]
+    #[serde(skip)]
     pub seccomp: Option<String>,
-
-    /// Enable debugging operations in sandbox (default: enabled)
-    #[arg(long = "debug", value_name = "BOOL")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[allow(unused)]
-    pub debug: Option<String>,
-
-    /// Policy for executable mmaps (file-map-executable)
-    #[arg(long = "mmap-exec-policy", value_enum)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mmap_exec_policy: Option<MmapExecPolicyArg>,
-
-    /// Allowlist entries for mmap when policy is deny-with-allowlist
-    #[arg(long = "mmap-exec-allow", value_name = "PATH")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub mmap_exec_allow: Vec<PathBuf>,
-
-    /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G")
-    #[arg(long = "tmpfs-size")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tmpfs_size: Option<String>,
-
-    /// Maximum PIDs allowed in sandbox (for fork-bomb protection)
-    #[arg(long = "pids-max")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pids_max: Option<u32>,
-
-    /// Maximum memory limit (e.g., "2G", "4096m")
-    #[arg(long = "memory-max")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_max: Option<String>,
-
-    /// Memory high watermark (triggers reclaim, e.g., "1G")
-    #[arg(long = "memory-high")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_high: Option<String>,
-
-    /// CPU quota and period (e.g., "400000 100000" for four CPUs' worth; no quota by default)
-    #[arg(long = "cpu-max")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpu_max: Option<String>,
-
-    /// Additional writable paths to bind mount
-    #[arg(long = "mount-rw", value_name = "PATH")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[allow(unused)]
-    pub mount_rw: Vec<PathBuf>,
-
-    /// Paths to promote to copy-on-write overlays
-    #[arg(long = "overlay", value_name = "PATH")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[allow(unused)]
-    pub overlay: Vec<PathBuf>,
-
-    /// Paths to block/hide in static mode
-    #[arg(long = "blacklist", value_name = "PATH")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[allow(unused)]
-    pub blacklist: Vec<PathBuf>,
 
     /// Path to existing AgentHarborFS daemon socket (reuses existing daemon)
     #[arg(long = "agentharborfs-socket", value_name = "PATH")]
     #[serde(skip)]
     #[allow(unused)]
     pub agentharborfs_socket: Option<PathBuf>,
-
-    /// Disable the supervisor-mediated escape hatch (M22).
-    ///
-    /// By default, sandboxed processes can request to escape the sandbox
-    /// via the supervisor protocol (subject to authentication). This flag
-    /// explicitly disables that capability for the session, ensuring no
-    /// escape is possible even through the supervisor.
-    ///
-    /// This is useful for CI environments or automated pipelines where
-    /// no interactive escalation should be allowed.
-    #[arg(long = "no-escape")]
-    #[serde(skip)]
-    pub no_escape: bool,
 
     /// Reuse an existing AgentHarborFS branch instead of creating a new one.
     /// This allows files to persist across sandbox invocations.
@@ -1513,267 +1477,104 @@ impl From<SandboxModeArg> for SandboxMode {
     }
 }
 
-impl SubcommandOverrides for SandboxRunArgs {
-    fn config_path(&self) -> &'static str {
-        "sandbox"
-    }
-
-    fn to_config_json(&self) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-
-        if let Some(mode) = &self.mode {
-            map.insert(
-                "mode".to_string(),
-                serde_json::to_value(mode).unwrap_or_default(),
-            );
-        }
-
-        if let Some(allow_network) = &self.allow_network {
-            if let Ok(val) = parse_bool_flag(allow_network) {
-                map.insert("allow-network".to_string(), serde_json::Value::Bool(val));
-            }
-        }
-
-        if let Some(allow_containers) = &self.allow_containers {
-            if let Ok(val) = parse_bool_flag(allow_containers) {
-                map.insert("containers".to_string(), serde_json::Value::Bool(val));
-            }
-        }
-
-        if let Some(allow_vms) = &self.allow_vms {
-            if let Ok(val) = parse_bool_flag(allow_vms) {
-                map.insert("vm".to_string(), serde_json::Value::Bool(val));
-            }
-        }
-
-        if let Some(allow_kvm) = &self.allow_kvm {
-            if let Ok(val) = parse_bool_flag(allow_kvm) {
-                map.insert("allow-kvm".to_string(), serde_json::Value::Bool(val));
-            }
-        }
-
-        if let Some(debug) = &self.debug {
-            if let Ok(val) = parse_bool_flag(debug) {
-                map.insert("debug".to_string(), serde_json::Value::Bool(val));
-            }
-        }
-
-        if let Some(policy) = &self.mmap_exec_policy {
-            map.insert(
-                "mmap-exec-policy".to_string(),
-                serde_json::to_value(policy).unwrap_or_default(),
-            );
-        }
-
-        if !self.mmap_exec_allow.is_empty() {
-            let paths: Vec<String> =
-                self.mmap_exec_allow.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            map.insert(
-                "mmap-exec-allowlist".to_string(),
-                serde_json::Value::Array(
-                    paths.into_iter().map(serde_json::Value::String).collect(),
-                ),
-            );
-        }
-
-        // --no-escape explicitly disables the escape hatch for this session
-        if self.no_escape {
-            map.insert("allow-escape".to_string(), serde_json::Value::Bool(false));
-        }
-
-        if let Some(tmpfs_size) = &self.tmpfs_size {
-            map.insert(
-                "tmpfs-size".to_string(),
-                serde_json::Value::String(tmpfs_size.clone()),
-            );
-        }
-
-        if !self.mount_rw.is_empty() {
-            let paths: Vec<String> =
-                self.mount_rw.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            map.insert("rw-paths".to_string(), serde_json::to_value(paths).unwrap());
-        }
-
-        if !self.overlay.is_empty() {
-            let paths: Vec<String> =
-                self.overlay.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            map.insert(
-                "overlay-paths".to_string(),
-                serde_json::to_value(paths).unwrap(),
-            );
-        }
-
-        if !self.blacklist.is_empty() {
-            let paths: Vec<String> =
-                self.blacklist.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            map.insert(
-                "blacklist-paths".to_string(),
-                serde_json::to_value(paths).unwrap(),
-            );
-        }
-
-        // Handle limits as a nested structure
-        let mut limits = serde_json::Map::new();
-        if let Some(pids_max) = self.pids_max {
-            limits.insert(
-                "pids-max".to_string(),
-                serde_json::Value::Number(pids_max.into()),
-            );
-        }
-        if let Some(memory_max) = &self.memory_max {
-            limits.insert(
-                "memory-max".to_string(),
-                serde_json::Value::String(memory_max.clone()),
-            );
-        }
-        if let Some(memory_high) = &self.memory_high {
-            limits.insert(
-                "memory-high".to_string(),
-                serde_json::Value::String(memory_high.clone()),
-            );
-        }
-        if let Some(cpu_max) = &self.cpu_max {
-            limits.insert(
-                "cpu-max".to_string(),
-                serde_json::Value::String(cpu_max.clone()),
-            );
-        }
-        if !limits.is_empty() {
-            map.insert("limits".to_string(), serde_json::Value::Object(limits));
-        }
-
-        serde_json::Value::Object(map)
-    }
-}
-
 impl SandboxRunArgs {
-    /// Build effective configuration by merging CLI args over config file settings.
-    ///
-    /// CLI arguments take precedence over config file values. Default values are
-    /// applied last for any unspecified options.
-    fn build_effective_config(&self, config: Option<&SandboxConfig>) -> SandboxConfig {
-        use ah_config_types::sandbox::SandboxLimits;
-
-        // Start with config file values or defaults
-        let mut effective = config.cloned().unwrap_or_default();
-
-        // Override with CLI arguments (only if explicitly provided)
-        if let Some(mode) = self.mode {
-            effective.mode = Some(mode.into());
+    /// `--allow-nested-sandbox`, refused off Linux
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.1). There is
+    /// deliberately no configuration key for it: only the creator of a
+    /// sandbox decides, per launch.
+    pub(crate) fn allow_nested_sandbox(&self) -> Result<bool> {
+        let allowed = self
+            .allow_nested_sandbox
+            .as_deref()
+            .map(parse_bool_flag)
+            .transpose()
+            .context("invalid --allow-nested-sandbox value")?
+            .unwrap_or(false);
+        if allowed && !cfg!(target_os = "linux") {
+            anyhow::bail!(
+                "--allow-nested-sandbox yes is supported only on Linux: nested sandboxes \
+                 rely on cgroup v2 delegation with a cgroup namespace"
+            );
         }
-
-        if let Some(ref allow_network) = self.allow_network {
-            if let Ok(val) = parse_bool_flag(allow_network) {
-                effective.allow_network = Some(val);
-            }
-        }
-
-        if let Some(ref allow_containers) = self.allow_containers {
-            if let Ok(val) = parse_bool_flag(allow_containers) {
-                effective.containers = Some(val);
-            }
-        }
-
-        if let Some(ref allow_vms) = self.allow_vms {
-            if let Ok(val) = parse_bool_flag(allow_vms) {
-                effective.vm = Some(val);
-            }
-        }
-
-        if let Some(ref allow_kvm) = self.allow_kvm {
-            if let Ok(val) = parse_bool_flag(allow_kvm) {
-                effective.allow_kvm = Some(val);
-                if val {
-                    effective.vm = Some(true);
-                }
-            }
-        }
-        if effective.allow_kvm.is_none() && effective.effective_vm() {
-            let allow_kvm = default_allow_kvm();
-            effective.allow_kvm = Some(allow_kvm);
-            if allow_kvm {
-                effective.vm = Some(true);
-            }
-        }
-
-        if let Some(ref debug) = self.debug {
-            if let Ok(val) = parse_bool_flag(debug) {
-                effective.debug = Some(val);
-            }
-        }
-
-        // --no-escape explicitly disables the escape hatch for this session (M22)
-        if self.no_escape {
-            effective.allow_escape = Some(false);
-        }
-
-        if let Some(policy) = self.mmap_exec_policy {
-            effective.mmap_exec_policy = Some(policy.into());
-        }
-
-        if !self.mmap_exec_allow.is_empty() {
-            effective.mmap_exec_allowlist =
-                self.mmap_exec_allow.iter().map(|p| p.to_string_lossy().to_string()).collect();
-        }
-
-        if let Some(ref tmpfs_size) = self.tmpfs_size {
-            effective.tmpfs_size = Some(tmpfs_size.clone());
-        }
-
-        // Merge path lists (CLI paths append/replace config paths)
-        if !self.mount_rw.is_empty() {
-            effective.rw_paths =
-                self.mount_rw.iter().map(|p| p.to_string_lossy().to_string()).collect();
-        }
-
-        if !self.overlay.is_empty() {
-            effective.overlay_paths =
-                self.overlay.iter().map(|p| p.to_string_lossy().to_string()).collect();
-        }
-
-        if !self.blacklist.is_empty() {
-            effective.blacklist_paths =
-                self.blacklist.iter().map(|p| p.to_string_lossy().to_string()).collect();
-        }
-
-        // Merge limits
-        let mut limits = effective.limits.clone().unwrap_or_default();
-        if let Some(pids_max) = self.pids_max {
-            limits.pids_max = Some(pids_max);
-        }
-        if let Some(ref memory_max) = self.memory_max {
-            limits.memory_max = Some(memory_max.clone());
-        }
-        if let Some(ref memory_high) = self.memory_high {
-            limits.memory_high = Some(memory_high.clone());
-        }
-        if let Some(ref cpu_max) = self.cpu_max {
-            limits.cpu_max = Some(cpu_max.clone());
-        }
-
-        // Only set limits if any were specified
-        if limits != SandboxLimits::default()
-            || self.pids_max.is_some()
-            || self.memory_max.is_some()
-            || self.memory_high.is_some()
-            || self.cpu_max.is_some()
-        {
-            effective.limits = Some(limits);
-        }
-
-        effective
+        Ok(allowed)
     }
 
-    /// The effective configuration ([`Self::build_effective_config`]) with every
-    /// unset resource key resolved against `capacity`, through the same
-    /// function every launch path uses
-    /// ([`ah_config_types::sandbox_defaults::resolve_sandbox_config_for_host`]).
-    fn resolved_config(
+    /// The deprecated `--type` alias as an extra selection.
+    fn extra_selections(&self) -> Vec<crate::sandbox_selection::ExtraSelection> {
+        self.deprecated_type
+            .iter()
+            .map(|kind| crate::sandbox_selection::ExtraSelection::deprecated_type(kind))
+            .collect()
+    }
+
+    /// The spec this invocation runs under: the shared selection and override
+    /// flags (and the deprecated `--type`) reduced against `config`
+    /// (`crate::sandbox_selection::resolve_invocation`).
+    ///
+    /// # Errors
+    ///
+    /// The selection or resolution is refused (exit code 2).
+    pub fn resolve_spec(
         &self,
-        config: Option<&SandboxConfig>,
-        capacity: &SandboxHostCapacity,
-    ) -> SandboxConfig {
-        resolve_sandbox_config_for_host(self.build_effective_config(config), capacity)
+        config: &ah_config_types::sandbox_profiles::EffectiveConfig,
+    ) -> std::result::Result<
+        crate::sandbox_selection::ResolvedSandbox,
+        crate::sandbox_selection::SandboxSelectionRefused,
+    > {
+        let extra = self.extra_selections();
+        crate::sandbox_selection::resolve_invocation(
+            crate::sandbox_selection::SandboxInvocation {
+                selection: &self.selection,
+                overrides: &self.overrides,
+                extra: &extra,
+                extra_overrides: &[],
+                default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
+            },
+            config,
+            &crate::sandbox_selection::process_env,
+        )
+    }
+
+    /// The named profile, when the flags name one (`--type` included). Sandbox
+    /// jobs run only the `local` substrate (`crate::sandbox_jobs`).
+    pub fn named_profiles(&self) -> Vec<String> {
+        let selection = &self.selection;
+        let mut names: Vec<String> = [
+            selection.sandbox_profile.clone(),
+            selection.sandbox.clone().filter(|name| !name.is_empty()),
+            selection.sandbox_type.clone(),
+            self.deprecated_type.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if selection.no_sandbox {
+            names.push(crate::sandbox_selection::DISABLED_PROFILE.to_string());
+        }
+        names
+    }
+
+    /// The spec admitted by its backend, as this invocation's launchers
+    /// consume it (`crate::sandbox_selection::admit_sandbox`): the
+    /// `[sandbox]` settings and, on Linux, the `local` lowering. `ah sandbox`
+    /// runs only the `local` kind (`specs/CLI/sandbox.md`, SBP-M11 for the
+    /// others), so another kind is refused naming the field.
+    fn admitted_config(
+        resolved: &crate::sandbox_selection::ResolvedSandbox,
+    ) -> std::result::Result<
+        crate::sandbox_selection::AdmittedSandbox,
+        crate::sandbox_selection::SandboxSelectionRefused,
+    > {
+        crate::sandbox_selection::refuse_other_kinds(
+            &resolved.spec,
+            &[ah_domain_types::sandbox::SandboxKind::Local],
+            "ah sandbox runs only the local kind until SBP-M11",
+        )?;
+        crate::sandbox_selection::admit_sandbox(
+            &resolved.spec,
+            &crate::sandbox_selection::sensitive_data_paths(),
+            crate::sandbox_selection::LinuxLocalLaunchPath::Sandbox,
+        )
     }
 
     /// Execute the sandbox run command with merged configuration.
@@ -1782,10 +1583,21 @@ impl SandboxRunArgs {
     pub async fn run(
         self,
         fs_snapshots: Option<FsSnapshotsType>,
-        config: Option<&SandboxConfig>,
+        config: &ah_config_types::sandbox_profiles::EffectiveConfig,
     ) -> Result<()> {
+        // One reduction, before any side effect: the flags, the environment
+        // and the configuration to one spec (`crate::sandbox_selection`).
+        let resolved = self.resolve_spec(config)?;
+        if self.selection.print_sandbox_spec {
+            return crate::sandbox_selection::print_spec(&resolved.spec);
+        }
         let mut fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let phase_clock = std::time::Instant::now();
+        // Read before anything is acquired: a refused value must cost
+        // nothing (§31.1).
+        let allow_nested_sandbox = self.allow_nested_sandbox()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = allow_nested_sandbox;
         tracing::info!(
             target: "ah::sandbox::phases",
             phase = "start",
@@ -1793,9 +1605,15 @@ impl SandboxRunArgs {
             "Sandbox run starting"
         );
 
-        // Build effective configuration by merging CLI args with config file
-        // settings, then resolve the resource keys nobody set against this host.
-        let effective_config = self.resolved_config(config, &SandboxHostCapacity::detect());
+        // The spec admitted by the local backend and lowered onto what the
+        // launchers below consume; every resource key is already resolved
+        // against this host.
+        let admitted = Self::admitted_config(&resolved)?;
+        let effective_config = admitted.settings.clone();
+        #[cfg(target_os = "linux")]
+        let lowering = admitted.linux_local.clone().ok_or_else(|| {
+            anyhow::anyhow!("the local backend admitted the spec without its Linux lowering")
+        })?;
 
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1805,10 +1623,7 @@ impl SandboxRunArgs {
         // limit flags. Delegation happens before preparing a writable
         // workspace, ensuring failure is closed and side-effect free.
         #[cfg(target_os = "linux")]
-        let cgroup_config = cgroup_config_for_limits(
-            acquire_delegated_cgroup_root()?,
-            &effective_config.effective_limits(),
-        )?;
+        let cgroup_config = lowering.cgroup_config(acquire_delegated_cgroup_root()?);
 
         // Before starting another sandbox, end any of this user's sandboxes
         // whose launcher died without taking them along (a pre-fix `ah` or
@@ -1827,7 +1642,6 @@ impl SandboxRunArgs {
         crate::extensions_resolve::prewarm_builtin_extensions();
 
         let SandboxRunArgs {
-            sandbox_type,
             agentharborfs_socket,
             branch_id,
             command,
@@ -1948,12 +1762,6 @@ impl SandboxRunArgs {
             // snapshotting makes `prepare_writable_workspace` return the branch
             // path in-place with a no-op cleanup token.
             fs_snapshots = FsSnapshotsType::Disable;
-        }
-
-        if sandbox_type != "local" {
-            return Err(anyhow::anyhow!(
-                "Only 'local' sandbox type is currently supported"
-            ));
         }
 
         // Extract effective values from merged configuration
@@ -2605,12 +2413,26 @@ impl SandboxRunArgs {
 
             // SDS7: `ah sandbox run` grants no data source, so every configured
             // directory source is hidden from what it runs.
-            let data_source_hidden = crate::agent::data_source_grant::directory_exposure(
+            let mut data_source_hidden = crate::agent::data_source_grant::directory_exposure(
                 &crate::data_access_cmd::configured_data_access_policy(),
                 &[],
                 &[],
             )?
             .hidden;
+            // The spec's host view: what is outside it is hidden in every
+            // posture, as Agent Harbor's own state is. The working directory,
+            // the writable and overlay paths and the endpoint directories the
+            // launch carries in stay.
+            let mut host_view_keep = vec![sandbox_working_dir.clone()];
+            host_view_keep.extend(mount_rw.iter().cloned());
+            host_view_keep.extend(ipc_endpoint_dirs.iter().cloned());
+            data_source_hidden.extend(
+                lowering.host_view_hidden_paths(&host_view_keep).map_err(anyhow::Error::msg)?,
+            );
+            // The spec's egress: an allowlist is an uplink behind the
+            // deny-by-default firewall; `ah sandbox` runs no egress broker, so
+            // a brokered sandbox has no route out.
+            let egress = lowering.egress(false).map_err(anyhow::Error::msg)?;
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -2636,6 +2458,7 @@ impl SandboxRunArgs {
                     .as_deref()
                     .and_then(Path::parent)
                     .filter(|dir| dir.is_absolute()),
+                allow_nested_sandbox,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -2687,21 +2510,22 @@ impl SandboxRunArgs {
                     env: env_vars,
                     tmpfs_size: Some(tmpfs_size.clone()),
                     net_isolation: true,
-                    allow_internet: allow_network,
+                    allow_internet: egress.allow_internet,
                     agentharborfs_overlay: agentharborfs_overlay_config,
                     agentharborfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
-                    // `ah sandbox` does not derive an Extras egress
-                    // allowlist; egress posture is applied by the agent-launch
-                    // path (EX8). Empty ⇒ no per-host egress filter here.
+                    // The spec's allowlist (no Extension posture applies to
+                    // `ah sandbox`): its hosts through the filtering resolver,
+                    // its address ranges below.
                     egress_allowlist_ips: Vec::new(),
-                    egress_allowlist_hosts: Vec::new(),
+                    egress_allowlist_hosts: egress.hosts.clone(),
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
                     resolver_control_fd: None,
                 }
             })
+            .with_egress_allowlist_networks(egress.networks.clone())
             // This process is the sandbox's stand-in: `SIGHUP`/`SIGINT`/
             // `SIGTERM` are passed on to the sandbox so this process survives
             // them and still tears the workspace down below, and the sandbox
@@ -3285,10 +3109,8 @@ impl SandboxRunArgs {
                     // SSH keys and config
                     launcher_config = launcher_config
                         .deny_read(home_path.join(".ssh").to_string_lossy().to_string());
-                    // macOS keychain
-                    launcher_config = launcher_config.deny_read(
-                        home_path.join("Library/Keychains").to_string_lossy().to_string(),
-                    );
+                    // The Keychains are denied by `configure_macos_launcher`
+                    // for every profile (SDS-AREQ16).
                     // GPG keys
                     launcher_config = launcher_config
                         .deny_read(home_path.join(".gnupg").to_string_lossy().to_string());
@@ -5409,6 +5231,10 @@ pub struct SandboxArgs<'a> {
     /// (`sandbox_core::Sandbox::with_agent_harbor_daemon_dir`). `None`
     /// resolves it from this process's environment.
     pub agent_harbor_daemon_dir: Option<&'a Path>,
+    /// Let the workload start its own `ah sandbox`: delegate a cgroup subtree
+    /// below the sandbox's limits (`--allow-nested-sandbox`,
+    /// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31).
+    pub allow_nested_sandbox: bool,
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -5468,7 +5294,7 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
 /// session and its own reader. A nested `ah agent start` uses whichever its
 /// session needs — the hook's for an agent with a verified hook, the note's for
 /// a transparent-capture proxy running in here with an agent of the
-/// `proxy-inject` tier, the monitor's for the agent's own `ah agent monitor`,
+/// `proxy-inject` tier, the monitor's for the agent's own `ah agent notifications`,
 /// which records its presence and deliveries through it so the note never
 /// delivers what it streams — and the others stay idle; none can drain another
 /// session's queue or act as another reader.
@@ -5723,6 +5549,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     let _ = (args.seccomp, args.seccomp_debug);
 
     sandbox = sandbox.with_cgroups(args.cgroup);
+    if args.allow_nested_sandbox {
+        sandbox = sandbox.allowing_nested_sandboxes();
+    }
 
     // If allow_network is true, configure network manager for internet access via slirp4netns
     // If false (default), network is isolated (loopback only)
@@ -5876,25 +5705,27 @@ pub fn create_sandbox_from_args(
         &[],
         &[],
         acquire_delegated_cgroup_root()?,
+        // The deprecated entry point has no spec: every resource key takes its
+        // host-relative default.
+        &resolve_sandbox_config_for_host(SandboxConfig::default(), &SandboxHostCapacity::detect()),
         SandboxMode::Dynamic,
         None,
     )
 }
 
-/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox: the
-/// `[sandbox]` defaults resolved against `capacity`, through the same function
-/// every launch path uses. `ah agent start` does not read `[sandbox]` limits
-/// from configuration yet (Sandbox Profiles SBP-M3 moves it onto the resolved
-/// `SandboxSpec`), so every resource key takes its host-relative default.
+/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox, from
+/// `resources`: the `[sandbox]` settings its resolved spec lowers to
+/// (`crate::sandbox_selection::lower_to_sandbox_config`), whose resource keys
+/// are already resolved against the host.
 #[cfg(target_os = "linux")]
-fn host_default_resources(
+fn launch_resources(
     delegated_cgroup_root: PathBuf,
-    capacity: &SandboxHostCapacity,
+    resources: &SandboxConfig,
 ) -> Result<(CgroupConfig, String)> {
-    let resolved = resolve_sandbox_config_for_host(SandboxConfig::default(), capacity);
-    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resolved.effective_limits())?;
-    let tmpfs_size = resolved
+    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resources.effective_limits())?;
+    let tmpfs_size = resources
         .tmpfs_size
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
     Ok((cgroup, tmpfs_size))
 }
@@ -5923,11 +5754,11 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     data_source_read_only: &[PathBuf],
     blacklist: &[PathBuf],
     delegated_cgroup_root: PathBuf,
+    resources: &SandboxConfig,
     mode: SandboxMode,
     agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
-    let (cgroup, tmpfs_size) =
-        host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
+    let (cgroup, tmpfs_size) = launch_resources(delegated_cgroup_root, resources)?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -5961,6 +5792,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         data_source_hidden,
         data_source_read_only,
         agent_harbor_daemon_dir,
+        allow_nested_sandbox: false,
     })
 }
 
@@ -6045,6 +5877,41 @@ fn running_daemon_rest_port() -> Option<u16> {
     pid.rest.map(|rest| rest.port).filter(|port| *port != 0)
 }
 
+/// The Keychains directories of the user this process runs as, as Seatbelt
+/// must name them ([`seatbelt_path_forms`]): the account's home from the
+/// password database, and `HOME` when that is another directory.
+///
+/// The account's home comes first because the Keychain belongs to the
+/// account, not to `HOME`: `ah agent start` may run with an isolated `HOME`
+/// (its tests do), and a deny of that `HOME`'s Keychains would leave the
+/// real ones readable. `HOME`'s is kept as well, since the Keychain client
+/// resolves `~/Library/Keychains` through it.
+#[cfg(target_os = "macos")]
+pub(crate) fn user_keychain_directories() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    match nix::unistd::User::from_uid(nix::unistd::getuid()) {
+        Ok(Some(user)) if user.dir.is_absolute() => homes.push(user.dir),
+        other => tracing::warn!(
+            result = ?other.map(|user| user.map(|user| user.dir)),
+            "no home for this account in the password database; the sandbox denies only HOME's Keychains"
+        ),
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if home.is_absolute() && !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for home in homes {
+        for form in seatbelt_path_forms(&home.join("Library").join("Keychains")) {
+            if !out.contains(&form) {
+                out.push(form);
+            }
+        }
+    }
+    out
+}
+
 /// Configure a macOS launcher with standard sandbox rules.
 ///
 /// # Arguments
@@ -6078,7 +5945,11 @@ pub fn configure_macos_launcher(
         .harden_process(true)
         .mmap_exec_policy(mmap_exec_policy)
         // Needed for AF_UNIX socket metadata access used by the interpose daemon handshake.
-        .allow_file_map();
+        .allow_file_map()
+        // MACSB-AREQ5: the workload inherits this process's standard
+        // streams, and with them its terminal; without this an interactive
+        // agent cannot set raw mode, and its terminal echoes what is typed.
+        .allow_inherited_terminal();
 
     if let Some(root) = root {
         let root_string = root.to_string_lossy().to_string();
@@ -6170,6 +6041,17 @@ pub fn configure_macos_launcher(
         // sandboxed workload legitimately writes there — the agent's managed
         // HOME, the session's capture output — is granted by its exact path
         // by the arm that launches it.
+    }
+
+    // The user's Keychains (SDS-AREQ16, `specs/Sensitive-Data-Sources.md`):
+    // the daemon key and the other Agent Harbor secrets are items of the
+    // file-based login Keychain, which a workload could otherwise read
+    // through `security` or `ah` itself under the `allow_read("/")` above
+    // (measured 2026-12-01: an `ah agent start` workload with the network
+    // allowed read a throw-away item). Denying the directory refuses the
+    // Keychain client the file, whichever Mach services the profile allows.
+    for keychains in user_keychain_directories() {
+        config = config.deny_read(keychains.to_string_lossy().into_owned());
     }
 
     // Add Nix store allowance if it exists (needed for dev environments)
@@ -7266,6 +7148,8 @@ fn external_pty_relay_recorder_config(
         // A relay serves no agent upgrade: it has no runner to fence.
         input_gate: None,
         handover: None,
+        // A relay spawns no agent, so there is no session cgroup to join.
+        session_cgroup_join: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command
@@ -9850,26 +9734,12 @@ mod tests {
 
     fn sandbox_run_args_for_test() -> SandboxRunArgs {
         SandboxRunArgs {
-            sandbox_type: "local".to_string(),
-            mode: None,
-            allow_network: None,
-            allow_containers: None,
-            allow_vms: None,
-            allow_kvm: None,
+            deprecated_type: None,
+            selection: Default::default(),
+            overrides: Default::default(),
+            allow_nested_sandbox: None,
             seccomp: None,
-            debug: None,
-            mmap_exec_policy: None,
-            mmap_exec_allow: Vec::new(),
-            tmpfs_size: None,
-            pids_max: None,
-            memory_max: None,
-            memory_high: None,
-            cpu_max: None,
-            mount_rw: Vec::new(),
-            overlay: Vec::new(),
-            blacklist: Vec::new(),
             agentharborfs_socket: None,
-            no_escape: false,
             branch_id: None,
             via_daemon: false,
             detach: false,
@@ -9883,6 +9753,30 @@ mod tests {
             notification_drain_database: None,
             command: vec!["true".to_string()],
         }
+    }
+
+    /// The `[sandbox]` settings `args` lowers to on `host`, against `config`
+    /// and no environment.
+    fn lowered_for_test(
+        args: &SandboxRunArgs,
+        config: &ah_config_types::sandbox_profiles::EffectiveConfig,
+        host: SandboxHostCapacity,
+    ) -> SandboxConfig {
+        let extra = args.extra_selections();
+        let resolved = crate::sandbox_selection::resolve_invocation_on(
+            crate::sandbox_selection::SandboxInvocation {
+                selection: &args.selection,
+                overrides: &args.overrides,
+                extra: &extra,
+                extra_overrides: &[],
+                default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
+            },
+            config,
+            &|_| None,
+            host,
+        )
+        .expect("resolves");
+        SandboxRunArgs::admitted_config(&resolved).expect("lowers").settings
     }
 
     /// The delegated-scope relaunch passes ah's own argv through
@@ -10432,9 +10326,9 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
-    fn sandbox_run_defaults_enable_containers_and_host_kvm_policy() {
+    fn sandbox_run_defaults_enable_containers_and_leave_kvm_off() {
         let args = sandbox_run_args_for_test();
-        let effective = args.build_effective_config(None);
+        let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
         assert!(
             effective.effective_containers(),
@@ -10444,18 +10338,10 @@ mod tests {
             effective.effective_vm(),
             "CLI sandbox defaults should allow VM workloads"
         );
-        assert_eq!(
-            effective.allow_kvm,
-            Some(default_allow_kvm()),
-            "KVM default should be resolved from host capability at CLI run time"
-        );
-        if default_allow_kvm() {
-            assert_eq!(
-                effective.vm,
-                Some(true),
-                "default KVM access must materialize vm=true so validation accepts the config"
-            );
-        }
+        // `allow-kvm` defaults to false (`specs/Configuration.md` § Sandbox
+        // configuration): /dev/kvm is exposed only when asked for, whatever
+        // the host has.
+        assert_eq!(effective.allow_kvm, Some(false));
         effective.validate().expect("default sandbox CLI config should validate");
     }
 
@@ -10463,30 +10349,15 @@ mod tests {
     #[serial_test::parallel(env)]
     fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
         let mut args = sandbox_run_args_for_test();
-        args.allow_containers = Some("no".to_string());
-        args.allow_vms = Some("no".to_string());
-        args.allow_kvm = Some("no".to_string());
+        args.overrides.allow_containers = Some(false);
+        args.overrides.allow_vms = Some(false);
+        args.overrides.allow_kvm = Some(false);
 
-        let effective = args.build_effective_config(None);
+        let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
         assert_eq!(effective.containers, Some(false));
         assert_eq!(effective.vm, Some(false));
         assert_eq!(effective.allow_kvm, Some(false));
-    }
-
-    #[test]
-    #[serial_test::parallel(env)]
-    fn sandbox_run_explicit_allow_vms_false_prevents_default_kvm() {
-        let mut args = sandbox_run_args_for_test();
-        args.allow_vms = Some("no".to_string());
-
-        let effective = args.build_effective_config(None);
-
-        assert_eq!(effective.vm, Some(false));
-        assert_eq!(
-            effective.allow_kvm, None,
-            "--allow-vms no should not inherit host KVM defaults"
-        );
         effective.validate().expect("explicit VM disable should validate");
     }
 
@@ -10494,10 +10365,10 @@ mod tests {
     #[serial_test::parallel(env)]
     fn sandbox_run_allow_kvm_implies_allow_vms() {
         let mut args = sandbox_run_args_for_test();
-        args.allow_vms = Some("no".to_string());
-        args.allow_kvm = Some("yes".to_string());
+        args.overrides.allow_vms = Some(false);
+        args.overrides.allow_kvm = Some(true);
 
-        let effective = args.build_effective_config(None);
+        let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
         assert_eq!(
             effective.vm,
@@ -10505,6 +10376,7 @@ mod tests {
             "--allow-kvm yes should imply VM workloads are allowed"
         );
         assert_eq!(effective.allow_kvm, Some(true));
+        effective.validate().expect("kvm with implied vm validates");
     }
 
     #[test]
@@ -10518,7 +10390,7 @@ mod tests {
 
         let wrapper = Wrapper::parse_from(["cmd", "--allow-vms", "no", "--", "true"]);
 
-        assert_eq!(wrapper.args.allow_vms.as_deref(), Some("no"));
+        assert_eq!(wrapper.args.overrides.allow_vms, Some(false));
         assert_eq!(wrapper.args.command, vec!["true".to_string()]);
     }
 
@@ -10867,9 +10739,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn agent_start_sandbox_gets_host_relative_resource_defaults() {
-        let (cgroup, tmpfs_size) =
-            host_default_resources(PathBuf::from("/delegated"), &incident_host())
-                .expect("resolve agent sandbox resources");
+        let args = sandbox_run_args_for_test();
+        let resources = lowered_for_test(&args, &Default::default(), incident_host());
+        let (cgroup, tmpfs_size) = launch_resources(PathBuf::from("/delegated"), &resources)
+            .expect("resolve agent sandbox resources");
         let memory_max = (128u64 << 30) * 8 / 10;
         assert_eq!(cgroup.cpu.max, None, "no cpu.max quota by default");
         assert_eq!(cgroup.memory.max, Some(memory_max));
@@ -10879,46 +10752,36 @@ mod tests {
         assert_eq!(tmpfs_size, (memory_max / 2).to_string());
     }
 
-    /// `ah sandbox run` resolves the same defaults, and explicit values — from
-    /// the configuration file or from flags — win over them.
+    /// Explicit values — from the configuration file or from flags — win over
+    /// the host-relative defaults, on the one path both CLI launchers share.
     #[cfg(target_os = "linux")]
     #[test]
     #[serial_test::parallel(env)]
     fn sandbox_run_resolves_host_defaults_and_keeps_explicit_values() {
-        let args = sandbox_run_args_for_test();
-        let resolved = args.resolved_config(None, &incident_host());
-        resolved.validate().expect("resolved defaults validate");
-        let cgroup =
-            cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
-                .expect("translate resolved limits");
-        let (agent_cgroup, agent_tmpfs) =
-            host_default_resources(PathBuf::from("/delegated"), &incident_host())
-                .expect("resolve agent sandbox resources");
-        assert_eq!(
-            cgroup, agent_cgroup,
-            "both CLI launch paths share one default policy"
-        );
-        assert_eq!(resolved.tmpfs_size.as_deref(), Some(agent_tmpfs.as_str()));
-
-        let file = SandboxConfig {
-            tmpfs_size: Some("1g".to_string()),
-            limits: Some(ah_config_types::sandbox::SandboxLimits {
-                cpu_max: Some("400000 100000".to_string()),
-                pids_max: Some(4096),
-                ..Default::default()
-            }),
-            ..SandboxConfig::default()
-        };
+        use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+        use ah_config_types::sandbox_profiles::{ConfigLayerView, EffectiveConfig};
+        let file = EffectiveConfig::new(vec![ConfigLayerView {
+            scope: ScopeRef::new("user", ConfigScopeTier::InvokingUser),
+            origin: None,
+            document: serde_json::json!({"sandbox": {
+                "tmpfs-size": "1g",
+                "limits": {"cpu-max": "400000 100000", "pids-max": 4096},
+            }}),
+        }]);
         let mut args = sandbox_run_args_for_test();
-        args.memory_max = Some("8g".to_string());
-        let resolved = args.resolved_config(Some(&file), &incident_host());
+        args.overrides.memory_max = Some("8g".to_string());
+        let resolved = lowered_for_test(&args, &file, incident_host());
+        resolved.validate().expect("resolved values validate");
         let cgroup =
             cgroup_config_for_limits(PathBuf::from("/delegated"), &resolved.effective_limits())
                 .expect("translate explicit limits");
         assert_eq!(cgroup.cpu.max.as_deref(), Some("400000 100000"));
         assert_eq!(cgroup.pids.max, Some(4096));
         assert_eq!(cgroup.memory.max, Some(8 << 30));
-        assert_eq!(resolved.tmpfs_size.as_deref(), Some("1g"));
+        assert_eq!(
+            resolved.tmpfs_size.as_deref(),
+            Some((1u64 << 30).to_string().as_str())
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -11574,6 +11437,72 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    mod user_keychains {
+        //! SDS-AREQ16 (`specs/Sensitive-Data-Sources.md`): no macOS sandbox
+        //! profile lets a workload reach the user's Keychains, where the
+        //! daemon key lives. The kernel-enforced measurement is the ignored
+        //! `a_keychain_item_is_out_of_a_sandboxed_workloads_reach` in
+        //! `tests/macos_sandbox_agent_harbor_state.rs`; this checks the
+        //! profile both launchers build from, without touching a Keychain.
+        use super::*;
+        use crate::test_env::{EnvSnapshot, TestUserProfile};
+
+        /// `configure_macos_launcher` denies reading the Keychains directory
+        /// of the account the process runs as (from the password database)
+        /// and of `HOME` when that is another directory, as `ah agent start`
+        /// runs with an isolated `HOME` in tests and could with one in use.
+        ///
+        /// Ablation: drop the Keychain denial from `configure_macos_launcher`
+        /// and neither directory is denied.
+        ///
+        /// @tag sandbox
+        /// @tag sds3
+        /// @tag security
+        /// @spec specs/Sensitive-Data-Sources.md
+        #[test]
+        #[serial_test::serial(env)]
+        fn every_macos_profile_denies_the_users_keychains() {
+            let _env = EnvSnapshot::take();
+            let _profile = TestUserProfile::enter();
+            let isolated = tempfile::tempdir().expect("isolated home");
+            let isolated = isolated.path().canonicalize().expect("canonical home");
+            std::env::set_var("HOME", &isolated);
+            let account_home = nix::unistd::User::from_uid(nix::unistd::getuid())
+                .expect("password database")
+                .expect("an entry for this account")
+                .dir;
+            assert_ne!(
+                account_home, isolated,
+                "the isolated HOME must differ from the account's"
+            );
+
+            let config = configure_macos_launcher(
+                vec!["/usr/bin/true".to_owned()],
+                true,
+                None,
+                None,
+                &[],
+                ah_macos_launcher::MmapExecPolicy::Allow,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            for home in [&account_home, &isolated] {
+                let keychains = home.join("Library").join("Keychains");
+                for form in seatbelt_path_forms(&keychains) {
+                    let form = form.to_string_lossy().into_owned();
+                    assert!(
+                        config.deny_read.contains(&form),
+                        "{form} is not denied; the profile denies {:#?}",
+                        config.deny_read
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     mod library_logs {
         //! MACSB-AREQ3 (`specs/Sandboxing/Local-Sandboxing-on-macOS.md`):
         //! `~/Library/Logs` stays readable and writable in the macOS default
@@ -12199,6 +12128,7 @@ exit 0"#;
             data_source_hidden: &[],
             data_source_read_only: &[],
             agent_harbor_daemon_dir: Some(&run_root),
+            allow_nested_sandbox: false,
         })
         .expect("ah sandbox run builds its sandbox");
         let first = assert_proposal_dir(&run_root, "ah sandbox run");
@@ -12219,6 +12149,10 @@ exit 0"#;
             &[],
             &[],
             cgroup_root,
+            &resolve_sandbox_config_for_host(
+                SandboxConfig::default(),
+                &SandboxHostCapacity::detect(),
+            ),
             SandboxMode::Dynamic,
             Some(&start_root),
         )
@@ -12260,6 +12194,10 @@ exit 0"#;
             std::slice::from_ref(&own),
             std::slice::from_ref(&hidden),
             cgroup_root,
+            &resolve_sandbox_config_for_host(
+                SandboxConfig::default(),
+                &SandboxHostCapacity::detect(),
+            ),
             SandboxMode::Static,
             Some(&scratch.path().join("state")),
         )

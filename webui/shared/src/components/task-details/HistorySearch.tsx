@@ -26,7 +26,15 @@
  */
 
 import { Present } from '../common/Present';
-import { For, Show, createMemo, createSignal, createUniqueId, type JSX } from 'solid-js';
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  type JSX,
+} from 'solid-js';
 
 import {
   applyHistoryCompletion,
@@ -70,6 +78,15 @@ export interface HistorySearchProps {
   noAdvanced?: boolean;
   /** The input element, for a view that focuses it from a key (`/`). */
   inputRef?: (input: HTMLInputElement) => void;
+  /**
+   * `sidebar` (the default): the sidebars' 32 px box. `bar`: the top bar's
+   * 28 px box (the bar's one control height, TOP-67), for its search box.
+   */
+  density?: 'sidebar' | 'bar';
+  /** Told whenever the completion popup opens or closes (a box that drops its own list under it). */
+  onPopupChange?: (open: boolean) => void;
+  /** The input's `aria-keyshortcuts` (the keys that focus it). */
+  ariaKeyShortcuts?: string;
 }
 
 /** A term as the mirror draws it (any language's). */
@@ -136,6 +153,10 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   const popupOpen = () =>
     focused() && popupWanted() && (completion().items.length > 0 || shownError() !== null);
   const activeItem = () => completion().items[activeIndex()];
+  createEffect(() => props.onPopupChange?.(popupOpen()));
+  // The text's padding: the mirror and the input must have the same, so the
+  // chips stay under the caret.
+  const padding = () => (props.density === 'bar' ? 'py-[3px] pr-8 pl-2.5' : 'py-1.5 pr-8 pl-2.5');
 
   /** Re-reads caret and scroll position from the input. */
   const syncFromInput = () => {
@@ -213,11 +234,13 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
       <div class="relative">
         {/* The one sidebar input (WUI-HF-5, RSB-7): the input fill and the >= 3:1
             interactive boundary, the brand edge on focus. */}
-        <div class={`relative ${SIDEBAR_INPUT_FRAME}`}>
+        <div
+          class={`relative ${props.density === 'bar' ? 'input h-auto rounded-md p-0' : SIDEBAR_INPUT_FRAME}`}
+        >
           {/* Mirror layer: draws the chips and underlines under the input's caret. */}
           <div
             aria-hidden="true"
-            class="pointer-events-none absolute inset-0 overflow-hidden border border-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 whitespace-pre text-primary"
+            class={`pointer-events-none absolute inset-0 overflow-hidden border border-transparent ${padding()} font-mono text-xs leading-5 whitespace-pre text-primary`}
             data-history-search-mirror
           >
             <span class="inline-block" style={{ transform: `translateX(${-scrollLeft()}px)` }}>
@@ -284,12 +307,13 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
               popupOpen() && activeItem() ? `${listboxId}-${activeIndex()}` : undefined
             }
             aria-label={props.inputLabel ?? 'Search coding and chat history'}
+            aria-keyshortcuts={props.ariaKeyShortcuts}
             autocomplete="off"
             spellcheck={false}
             value={props.value}
             placeholder={props.placeholder ?? 'Search or filter… Type ? for help'}
             data-testid={props.inputTestId ?? 'sidebar-session-search-input'}
-            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-manrope placeholder:text-text-muted focus:outline-none"
+            class={`relative w-full rounded-lg border border-transparent bg-transparent ${padding()} font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-manrope placeholder:text-text-muted focus:outline-none`}
             onInput={event => {
               props.onChange(event.currentTarget.value);
               setPopupWanted(true);
@@ -319,7 +343,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
               type="button"
               // Open: a brand glyph on a brand tint with a 1 px edge; the 2 px
               // brand ring is the keyboard focus only (no browser ring).
-              class={`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand ${
+              class={`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-ring ${
                 panelOpen()
                   ? 'border-bdr-interactive bg-brand/10 text-brand'
                   : 'border-transparent text-muted hover:bg-surface-hover hover:text-primary'

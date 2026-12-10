@@ -171,12 +171,25 @@ const CODEX_SESSION_FLAGS_SOURCE: &str = r"C:\<session-flags>\config.toml";
 /// `--dangerously-bypass-hook-trust`, which would also run any hook a
 /// repository ships, unreviewed.
 pub fn codex_hook_trust_hash(event_key_label: &str, command: &str) -> String {
+    codex_hook_trust_hash_with_timeout(event_key_label, command, CODEX_HOOK_DEFAULT_TIMEOUT_SECS)
+}
+
+/// [`codex_hook_trust_hash`] for a handler whose entry names its own
+/// `timeout` (seconds): Codex hashes the timeout it runs the handler with,
+/// so a handler written with `timeout = N` is trusted only by the hash of
+/// `N` (measured with Codex CLI 0.167.1 through the session-flags layer,
+/// SAC-M5).
+pub fn codex_hook_trust_hash_with_timeout(
+    event_key_label: &str,
+    command: &str,
+    timeout_secs: u64,
+) -> String {
     // The canonical JSON, keys sorted at every level.
     let identity = format!(
         r#"{{"event_name":{},"hooks":[{{"async":false,"command":{},"timeout":{},"type":"command"}}]}}"#,
         json!(event_key_label),
         json!(command),
-        CODEX_HOOK_DEFAULT_TIMEOUT_SECS,
+        timeout_secs,
     );
     let digest = Sha256::digest(identity.as_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -195,6 +208,9 @@ pub struct CodexHookEntry {
     pub label: &'static str,
     /// The shell command the hook runs.
     pub command: String,
+    /// The handler's `timeout` in seconds, written into the entry and its
+    /// trust hash; `None` leaves Codex's default (600 s), unwritten.
+    pub timeout_secs: Option<u32>,
 }
 
 /// The compaction observer's hook entries.
@@ -206,6 +222,7 @@ fn compaction_hook_entries(launch: &CompactionLaunch) -> Vec<CodexHookEntry> {
             event,
             label,
             command: command.clone(),
+            timeout_secs: None,
         })
         .collect()
 }
@@ -245,11 +262,15 @@ pub fn codex_hooks_override(entries: &[CodexHookEntry]) -> Option<String> {
         .map(|(event, groups)| {
             let groups = groups
                 .iter()
-                .map(|entry| {
-                    format!(
+                .map(|entry| match entry.timeout_secs {
+                    None => format!(
                         "{{hooks=[{{type=\"command\",command={}}}]}}",
                         literal(&entry.command)
-                    )
+                    ),
+                    Some(timeout) => format!(
+                        "{{hooks=[{{type=\"command\",command={},timeout={timeout}}}]}}",
+                        literal(&entry.command)
+                    ),
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -267,7 +288,11 @@ pub fn codex_hooks_override(entries: &[CodexHookEntry]) -> Option<String> {
                         "{CODEX_SESSION_FLAGS_SOURCE}:{}:{group_index}:0",
                         entry.label
                     )),
-                    literal(&codex_hook_trust_hash(entry.label, &entry.command)),
+                    literal(&codex_hook_trust_hash_with_timeout(
+                        entry.label,
+                        &entry.command,
+                        entry.timeout_secs.map_or(CODEX_HOOK_DEFAULT_TIMEOUT_SECS, u64::from),
+                    )),
                 )
             })
         })
@@ -413,11 +438,13 @@ mod tests {
                 event: "PostToolUse",
                 label: "post_tool_use",
                 command: "notify a".to_string(),
+                timeout_secs: None,
             },
             CodexHookEntry {
                 event: "PostToolUse",
                 label: "post_tool_use",
                 command: "notify b".to_string(),
+                timeout_secs: None,
             },
         ];
         let overrides = codex_launch_overrides(Some(&launch), &extra);

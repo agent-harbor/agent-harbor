@@ -839,7 +839,11 @@ async fn e2e_gateway_reads_the_session_policy_logs_reads_and_fails_closed() {
     assert_eq!(record["session"], "session-e2e");
     assert_eq!(record["extension"], "stripe-finance");
     assert_eq!(record["tool"], "stripe.balance.get");
-    assert_eq!(record["capability"], "payments.read");
+    // Its tool capability (Department SaaS Connectors § "Capability sets").
+    assert_eq!(
+        record["capability"],
+        "payments.read.stripe_finance.stripe_balance_get"
+    );
     assert_eq!(record["tier"], "read_only");
     assert_eq!(record["context"], "session");
     assert_eq!(record["effect"], "unattended");
@@ -986,6 +990,8 @@ async fn the_gateway_refuses_to_start_without_a_connector_policy() {
             "connector-gateway",
             "--extension",
             "no-such-connector",
+            "--session",
+            "session-e2e",
             "--",
         ])
         .arg("true")
@@ -1006,6 +1012,73 @@ async fn the_gateway_refuses_to_start_without_a_connector_policy() {
         "{}",
         text(&output)
     );
+}
+
+/// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+/// session", item 2: the gateway refuses to start without a non-blank
+/// `--session`. It exits with an error naming the connector before it starts
+/// the connector's server, so nothing can be forwarded: the stand-in server,
+/// which records every start, never runs. Omitting the flag, an empty value
+/// and a blank one are each refused.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[test]
+fn the_gateway_refuses_to_start_without_a_session_naming_the_connector() {
+    let env = env("the_gateway_refuses_to_start_without_a_session_naming_the_connector");
+    let started = env.scripts.path().join("started.log");
+    let server = env.scripts.path().join("recording-server.sh");
+    write_script(
+        &server,
+        "#!/bin/sh\nprintf 'started\\n' >> \"$SERVER_LOG\"\ncat >/dev/null\n",
+    );
+    for session in [None, Some(""), Some("   ")] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+        command.args([
+            "extensions",
+            "connector-gateway",
+            "--extension",
+            "stripe-finance",
+        ]);
+        if let Some(session) = session {
+            command.args(["--session", session]);
+        }
+        let output = command
+            // Never reached: the refusal comes first. Naming a server keeps
+            // the gateway from starting a daemon in the test home.
+            .args(["--server", "http://127.0.0.1:9", "--"])
+            .arg(&server)
+            .env("SERVER_LOG", &started)
+            .env("HOME", &env.home)
+            .env("AH_HOME", &env.home)
+            .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
+            .env("AH_DAEMON_PID_FILE", pid_file(&env))
+            .env("XDG_CONFIG_HOME", env.home.join(".config"))
+            .env("XDG_RUNTIME_DIR", &env.home)
+            .env_remove("AH_SESSION_ID")
+            .stdin(std::process::Stdio::null())
+            .reliable_output()
+            .expect("run ah");
+        env.record(
+            &format!(
+                "ah extensions connector-gateway --extension stripe-finance, session {session:?}"
+            ),
+            &output,
+        );
+        assert!(!output.status.success(), "{session:?}: {}", text(&output));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("stripe-finance") && stderr.contains("--session"),
+            "{session:?}: the refusal names the connector and the flag: {}",
+            text(&output)
+        );
+        assert!(
+            !started.exists(),
+            "{session:?}: the connector's server never started: {}",
+            std::fs::read_to_string(&started).unwrap_or_default()
+        );
+    }
 }
 
 /// A stand-in connector server for the decision-S tests: it appends
@@ -1085,6 +1158,7 @@ impl InstalledAh {
         );
         let output = std::process::Command::new(self.bin.join("ah"))
             .args(["extensions", "connector-gateway", "--extension", extension])
+            .args(["--session", "session-decision-s"])
             // Nothing is held, so the server is never reached; naming one keeps
             // the gateway from starting a daemon in the test home.
             .args(["--server", "http://127.0.0.1:9", "--"])

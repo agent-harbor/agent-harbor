@@ -215,14 +215,12 @@ export const LoopConfigSchema = z.object({
   /**
    * Operator's explicit sandbox choice.
    *
-   * When `true`, task requests omit the `sandbox` field entirely. Per the REST
-   * contract + executor semantics (`crates/ah-core/src/agent_executor.rs`),
-   * launcher/ACP agents are launched with `--no-sandbox` by default and only
-   * enable the sandbox when an explicit `sandbox` config is present. Omitting
-   * `sandbox` is therefore the canonical "no sandbox" representation the
-   * contract accepts (there is no `disabled` profile / mode in the schema).
+   * When `true`, task requests carry `sandbox: { profile: 'disabled' }`, the
+   * REST contract's explicit "no sandbox": a request with no `sandbox` runs
+   * its agents under the launcher's default profile, `local`
+   * (`specs/REST-Service/API.md`, `sandbox`).
    *
-   * Defaults to `false` (leave sandbox handling to the daemon defaults).
+   * Defaults to `false` (the request omits `sandbox`; the default applies).
    */
   noSandbox: z.boolean().default(false),
 

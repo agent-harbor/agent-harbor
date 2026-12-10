@@ -551,9 +551,13 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
-    /// SDS5: the address of the daemon's token-only session listener, when
-    /// the embedding daemon binds one (`BoundServer::with_session_listener`).
-    /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
+    /// SDS5: the address of the token-only session listener, when the
+    /// embedder binds and serves it itself (`ah daemon` through
+    /// `BoundServer::with_session_listener`, `ah acp` through
+    /// `Server::spawn_session_listener`). Launched sessions are told it as
+    /// `AH_DAEMON_SESSION_URL`. `None` makes a server whose executor launches
+    /// sessions bind its own on loopback and serve it from `Server::bind`
+    /// (`crate::data_auth::SessionListenerSlot`).
     pub session_listener_addr: Option<SocketAddr>,
 
     /// Where to serve `GET /metrics` (Prometheus text format), on a listener
@@ -576,6 +580,13 @@ pub struct ServerConfig {
     /// [`Self::with_single_owner_postgres`]; never inferred from a URL, so a
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
+
+    /// This hub replica's node id when the hub runs as one of several
+    /// replicas on one database (`specs/Durable-Execution-State-and-HA.md`
+    /// § 10, FHA-M8): every session this server inserts is recorded as owned
+    /// by it (`ah_local_db::SessionOwnerStore`), so a peer's restart leaves
+    /// it alone. `None` on a single-node server, which owns every session.
+    pub replica_node_id: Option<String>,
 
     /// Enable CORS headers for development
     pub enable_cors: bool,
@@ -627,6 +638,12 @@ pub struct ServerConfig {
 
     /// Rate limiting configuration
     pub rate_limit: RateLimitConfig,
+
+    /// The per-host limits of the two session-import routes
+    /// (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
+    /// routes"). Not read from the TOML file: the defaults are the decided
+    /// limits, and tests lower them to keep their windows short.
+    pub session_import_rate_limit: SessionImportRateLimitConfig,
 
     /// Agent Client Protocol gateway configuration
     pub acp: AcpConfig,
@@ -736,6 +753,12 @@ pub struct ServerConfig {
     /// daemon's credential registry (`credential_registry`), when it has one;
     /// without either, no payment is ever filled.
     pub payment_methods: Option<crate::payment_methods::SharedPaymentMethods>,
+    /// The history vault the hub opens the chat bundles it is sent with
+    /// (HSS6, HSS-AREQ10: the hub is a device of the vault;
+    /// [`crate::handlers::chat_history_import`]). `None` uses the vault of
+    /// the daemon's credential registry (`credential_registry`), when it has
+    /// one; without either, the chat-history import answers `503 no-vault`.
+    pub chat_history_vault: Option<crate::handlers::chat_history_import::SharedChatHistoryVault>,
     /// Where the secret-free facts of the sealed service credentials are read
     /// for `GET /api/v1/extensions/{name}/credential-status`
     /// ([`crate::service_credential_status`], operator decision R). `None`
@@ -945,6 +968,15 @@ pub struct ServerConfig {
     /// `conversation-stickiness-secs` (`specs/Manager-Agent.md` FM-AREQ25,
     /// FM-AREQ27). The default is one fresh fork per event.
     pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
+
+    /// The evaluation scheduler's `manager.acting-lifetime` and
+    /// `manager.acting-bias` (`specs/Configuration.md` → `[manager]`
+    /// Section), applied to the installed Manager's setup when the scheduler
+    /// starts. `None` by default, and when the host sets neither: the
+    /// setup's own defaults (1 h, 0.5) apply. Boxed: every byte this struct
+    /// gains is copied into each unoptimized `Router::layer` frame of the
+    /// server's middleware stack (FM25 S3's stack note).
+    pub manager_schedule: Option<Box<crate::evaluation_scheduler::ManagerScheduleSettings>>,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1290,6 +1322,16 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the budget-pause worker passes over the sessions paused by
+    /// budget (`specs/Spend-Circuit-Breakers.md` § "Graceful Pause, Smart
+    /// Inbox Escalation, and Resumption Flow"): each pass releases every
+    /// session no cap blocks any more (§ "Release when no cap blocks";
+    /// `crate::budget_release`) and then retires the idle agent processes
+    /// whose grace period has run out (`crate::budget_pause`). The first
+    /// pass runs when the server starts. A window that rolls over or a
+    /// policy change is acted on by the next pass.
+    pub budget_pause_poll_interval: std::time::Duration,
+
     /// The non-global hosts and networks a multi-tenant server's repository
     /// state fetcher, which the workspace feed consumes, may fetch from
     /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
@@ -1367,6 +1409,19 @@ pub struct ServerConfig {
     /// the token.
     pub llm_proxy_allow_plain_http: bool,
 
+    /// `[llm-proxy] persist-usage`: commit each usage record the remote proxy
+    /// posts (`POST /api/v1/llm-proxy/usage`) as a database row before
+    /// answering the post, so a hub restart, or a session no recorder reads,
+    /// loses none (`specs/LLM-Request-Capture.md` LRC-AREQ7). `false` by
+    /// default: the records are kept in memory only (LRC-AREQ1).
+    pub llm_proxy_persist_usage: bool,
+
+    /// `[llm-proxy] usage-retention-days`: with
+    /// [`Self::llm_proxy_persist_usage`] on, how many days a stored usage
+    /// record is kept after it was written (LRC-AREQ7, "A retention bound").
+    /// [`DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS`] by default.
+    pub llm_proxy_usage_retention_days: std::num::NonZeroU32,
+
     /// How often the usage-summary stream
     /// (`GET /api/v1/sessions/{id}/usage-summary/stream`) sends a
     /// `: keep-alive` comment while it has nothing else to send, so a quiet
@@ -1420,6 +1475,15 @@ pub struct ServerConfig {
     /// the database: the operation is retried if repeating it is safe, and
     /// blocked as an ambiguous effect otherwise.
     pub operation_execution_lease: std::time::Duration,
+
+    /// How recently a remote proxy of an organization must have polled for
+    /// context asks for the hub to count it as polling
+    /// ([`crate::context_asks::ContextAskBroker::proxy_polling`]): past it a
+    /// viewer's context breakdown is `503 holder_unreachable` at once instead
+    /// of waiting out an ask no one will take. Defaults to
+    /// [`crate::context_asks::POLLER_FRESH`]; tests that stop a proxy set it
+    /// short so the refusal comes within seconds.
+    pub context_poller_fresh: std::time::Duration,
 
     /// The workflow commands and integration actions operations may invoke,
     /// and the wait-event buffer's limits (`[operations]`; see
@@ -1703,6 +1767,7 @@ impl Default for ServerConfig {
             metrics_listen: None,
             database_path,
             single_owner_postgres: false,
+            replica_node_id: None,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,
@@ -1714,6 +1779,7 @@ impl Default for ServerConfig {
             hub_mountinfo_path: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
+            session_import_rate_limit: SessionImportRateLimitConfig::default(),
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
             starting_point: None,
@@ -1727,6 +1793,7 @@ impl Default for ServerConfig {
             endpoint_credentials: None,
             session_credentials: None,
             payment_methods: None,
+            chat_history_vault: None,
             service_credential_facts: None,
             compute_acquisition_guide: None,
             history_store_reader: None,
@@ -1762,6 +1829,7 @@ impl Default for ServerConfig {
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
             manager_event_forks: Default::default(),
+            manager_schedule: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1830,6 +1898,7 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            budget_pause_poll_interval: crate::budget_pause::BUDGET_PAUSE_POLL_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -1837,11 +1906,14 @@ impl Default for ServerConfig {
             vcs_activity_telemetry: None,
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
+            llm_proxy_persist_usage: false,
+            llm_proxy_usage_retention_days: DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             voice_call: VoiceCallServerConfig::default(),
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
+            context_poller_fresh: crate::context_asks::POLLER_FRESH,
             operations: crate::operation_registry::OperationsConfig::default(),
             recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
@@ -2300,8 +2372,17 @@ pub async fn resolve_org_context_in_workspace(
     };
     let paths = config_core::paths::discover_paths(workspace_root);
     let resolved = resolve_session_config(db, &selectors, &paths, None).await?;
+    org_context_from_configuration(&resolved.json)
+}
 
-    match resolved.json.get("org") {
+/// The org context of a merged configuration document (CFG4): its `org`
+/// subtree deserialized and lowered, `None` when it has no `[org]` sections,
+/// and an error when they are malformed (see
+/// [`resolve_session_org_context`] for what callers do with each).
+pub fn org_context_from_configuration(
+    configuration: &serde_json::Value,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    match configuration.get("org") {
         Some(value) if !value.is_null() => {
             let cfg: ah_config_types::org::OrgConfig = serde_json::from_value(value.clone())
                 .map_err(|e| anyhow::anyhow!("malformed [org] configuration sections: {e}"))?;
@@ -2607,6 +2688,15 @@ pub struct RateLimitConfig {
 
     /// Burst size
     pub burst_size: u64,
+
+    /// Messages one session may send as itself per minute
+    /// (`specs/REST-Service/API.md` § Send Prompt, "A session as the
+    /// sender"); TOML `rate_limit.session_messages_per_minute`.
+    pub session_messages_per_minute: u32,
+
+    /// Messages from sessions one target session takes per minute; TOML
+    /// `rate_limit.session_messages_per_target_per_minute`.
+    pub session_messages_per_target_per_minute: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -2614,6 +2704,60 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 60,
             burst_size: 10,
+            session_messages_per_minute: crate::session_sender::DEFAULT_MESSAGES_PER_MINUTE,
+            session_messages_per_target_per_minute:
+                crate::session_sender::DEFAULT_MESSAGES_PER_TARGET_PER_MINUTE,
+        }
+    }
+}
+
+/// The per-host request limits of `POST /api/v1/sessions/import/held` and
+/// `POST /api/v1/sessions/import` (`specs/Fleet-Session-Archive.md` §3,
+/// "Request limits of the import routes";
+/// [`crate::middleware::session_import_rate_limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionImportRateLimitConfig {
+    /// Held lookups (up to 500 keys each) one device, or one token's
+    /// executor, may make per [`Self::window`]. Default 12.
+    pub held_per_window: u32,
+    /// Registrations (one session each) one device, or one token's executor,
+    /// may make per [`Self::window`]. Default 120.
+    pub register_per_window: u32,
+    /// Held lookups all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential (tokens are not
+    /// counted). Default 60.
+    pub held_backstop_per_window: u32,
+    /// Registrations all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential. Default 600.
+    pub register_backstop_per_window: u32,
+    /// The sliding window every limit counts over. Default one minute.
+    pub window: std::time::Duration,
+    /// The clock the limits read. The system clock; a test passes
+    /// [`crate::middleware::rate_limit::LimiterClock::manual`] to cross a window without waiting.
+    pub clock: crate::middleware::rate_limit::LimiterClock,
+}
+
+/// The decided limit of the held lookup, per device or token and minute.
+pub const SESSION_IMPORT_HELD_PER_MINUTE: u32 = 12;
+
+/// The decided limit of the registration, per device or token and minute.
+pub const SESSION_IMPORT_REGISTER_PER_MINUTE: u32 = 120;
+
+/// The decided backstop of the held lookup, per tenant and minute.
+pub const SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE: u32 = 60;
+
+/// The decided backstop of the registration, per tenant and minute.
+pub const SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE: u32 = 600;
+
+impl Default for SessionImportRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            held_per_window: SESSION_IMPORT_HELD_PER_MINUTE,
+            register_per_window: SESSION_IMPORT_REGISTER_PER_MINUTE,
+            held_backstop_per_window: SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE,
+            register_backstop_per_window: SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE,
+            window: std::time::Duration::from_secs(60),
+            clock: crate::middleware::rate_limit::LimiterClock::system(),
         }
     }
 }
@@ -2744,6 +2888,11 @@ pub fn responsibility_bindings_from_toml(
     Ok(out)
 }
 
+/// `[llm-proxy] usage-retention-days` when unset: a stored usage record is
+/// kept 30 days (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
+pub const DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(30).expect("30 is not zero");
+
 /// `[llm-proxy]` section of the server's TOML config
 /// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2752,6 +2901,13 @@ pub struct TomlLlmProxyConfig {
     /// `allow-plain-http` ([`ServerConfig::llm_proxy_allow_plain_http`]).
     #[serde(rename = "allow-plain-http")]
     pub allow_plain_http: Option<bool>,
+    /// `persist-usage` ([`ServerConfig::llm_proxy_persist_usage`]).
+    #[serde(rename = "persist-usage")]
+    pub persist_usage: Option<bool>,
+    /// `usage-retention-days` ([`ServerConfig::llm_proxy_usage_retention_days`]);
+    /// at least 1, so `0` fails the load.
+    #[serde(rename = "usage-retention-days")]
+    pub usage_retention_days: Option<std::num::NonZeroU32>,
 }
 
 impl TomlLlmProxyConfig {
@@ -2765,6 +2921,8 @@ impl TomlLlmProxyConfig {
     pub fn from_ah_config(section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>) -> Self {
         Self {
             allow_plain_http: section.map(|section| section.allow_plain_http),
+            persist_usage: section.map(|section| section.persist_usage),
+            usage_retention_days: section.and_then(|section| section.usage_retention_days),
         }
     }
 }
@@ -3137,6 +3295,12 @@ pub struct TomlRateLimitConfig {
 
     /// Burst size
     pub burst_size: Option<u64>,
+
+    /// [`RateLimitConfig::session_messages_per_minute`].
+    pub session_messages_per_minute: Option<u32>,
+
+    /// [`RateLimitConfig::session_messages_per_target_per_minute`].
+    pub session_messages_per_target_per_minute: Option<u32>,
 }
 
 /// Platform section of TOML config
@@ -3227,6 +3391,12 @@ impl ServerConfig {
     pub fn apply_llm_proxy_section(&mut self, section: &TomlLlmProxyConfig) {
         if let Some(allow) = section.allow_plain_http {
             self.llm_proxy_allow_plain_http = allow;
+        }
+        if let Some(persist) = section.persist_usage {
+            self.llm_proxy_persist_usage = persist;
+        }
+        if let Some(days) = section.usage_retention_days {
+            self.llm_proxy_usage_retention_days = days;
         }
     }
 
@@ -3618,6 +3788,14 @@ impl ServerConfig {
 
         if let Some(burst) = toml.rate_limit.burst_size {
             config.rate_limit.burst_size = burst;
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_minute {
+            config.rate_limit.session_messages_per_minute = bound.max(1);
+        }
+
+        if let Some(bound) = toml.rate_limit.session_messages_per_target_per_minute {
+            config.rate_limit.session_messages_per_target_per_minute = bound.max(1);
         }
 
         // Merge platform config
@@ -4143,6 +4321,51 @@ mod toml_tests {
             ServerConfig::default().load_toml_file(path.to_str().unwrap()).is_err(),
             "a misspelled key fails the load"
         );
+    }
+
+    /// LRC-AREQ7: `[llm-proxy] persist-usage` is off and
+    /// `usage-retention-days` is 30 by default; both are read from the
+    /// server's TOML file under exactly these names, and a retention of `0`
+    /// fails the load.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_load_toml_llm_proxy_usage_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let path_str = path.to_str().unwrap();
+        let defaults = ServerConfig::default();
+        assert!(!defaults.llm_proxy_persist_usage);
+        assert_eq!(defaults.llm_proxy_usage_retention_days.get(), 30);
+
+        std::fs::write(
+            &path,
+            "[llm-proxy]\npersist-usage = true\nusage-retention-days = 7\n",
+        )
+        .unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(loaded.llm_proxy_usage_retention_days.get(), 7);
+
+        std::fs::write(&path, "[llm-proxy]\npersist-usage = true\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(
+            loaded.llm_proxy_usage_retention_days.get(),
+            30,
+            "unset retention keeps the default"
+        );
+
+        for refused in [
+            "[llm-proxy]\nusage-retention-days = 0\n",
+            "[llm-proxy]\npersist_usage = true\n",
+            "[llm-proxy]\npersist-usage = 1\n",
+        ] {
+            std::fs::write(&path, refused).unwrap();
+            assert!(
+                ServerConfig::default().load_toml_file(path_str).is_err(),
+                "refused: {refused}"
+            );
+        }
     }
 
     #[test]

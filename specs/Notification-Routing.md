@@ -1,7 +1,7 @@
 ---
 title: Notification Routing
 status: Draft
-last_updated: 2026-11-27
+last_updated: 2026-12-07
 ---
 
 # Notification Routing
@@ -282,6 +282,15 @@ pub enum ResponsePayload {
 pub enum DraftDecision { Approve, Reject, EditAndApprove }
 ```
 
+**A bare `Acknowledge` is not an answer.**
+🚧 ([gap](../issues/2026-12-07-respond-accepts-a-bare-acknowledge-as-the-answer-to-a-notification-that-expects-a-response.org)) On a notification with `expect_response=true`,
+`/respond` refuses an `Acknowledge` payload (`400`) and records nothing: the
+notification stays `awaiting_response`, its deliveries keep their state, and its
+failover goes on. This holds for every `kind`, with or without a
+`response_schema`, so no consumer reads `Acknowledge` as an approval. A
+responder that has seen the notification and does not answer it calls
+`/acknowledge` ([Notifications](#notifications)).
+
 ## Sink Trait
 
 ```rust
@@ -349,7 +358,7 @@ impl SinkRegistry {
 | `Push`                    | `PushSink`                         | Pluggable `PushProvider`s. Built in: Web Push (RFC 8030, encrypted per RFC 8291, VAPID per RFC 8292) for the PWA. APNs and FCM providers are planned for the native shell. Subscriptions live in `push_subscriptions` (§ Database Schema). See § Per-Sink Configuration Reference → Push.                                                                                                                                                          |
 | `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: walks the user's reach order (the screen they are at, their phone, their chat channels), one target at a time, against the `PresenceTracker`. See § Presence-Aware Resolution.                                                                                                                                                                                                                                                          |
-| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md).                                                                                                                                                                      |
+| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent notifications`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md).                                                                                                                                                                |
 
 Exception (proposed): a kind of
 [Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
@@ -670,6 +679,17 @@ install, the desktop app's data directory, a TUI's state directory), and
 `client_id` one per running client (a tab, a window, a TUI process). Neither
 is derived from hardware identifiers or account names.
 
+On a single-user daemon, which authenticates nobody, the operator's user id is
+`local-user`. Reports that name no user count for it
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports, "Whose report"). Operator-facing publishers
+address the user they act for, resolved at publish time rather than written
+as a constant: an urgent call addresses `User(<the owning session's user
+id>)`, which on a single-user daemon is `local-user`. Presence, push and the
+reach order then find the operator's devices, and a multi-user daemon rings
+the session's own user.
+_Approved 2026-12-02 by ZK (notif-routing q5)._
+
 The tracker derives, per device:
 
 - **at the screen:** some client on the device is visible, the session is not
@@ -693,7 +713,12 @@ bounds their `last_input_at`. ah-background's camera presence applies to the
 same linked clients. Like their own camera presence, it stands in for input
 and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
-sessions, where it can read 0), idle counts as unknown, never as active.
+sessions, where it can read 0), idle counts as unknown, never as active: the
+background report carries `last_input_at: null`, which gives no linked client
+any input (approved 2026-12-04 by ZK, the ah-background owner's request).
+Where it exposes no lock state (Linux without logind's `LockedHint`), the
+lock counts as unknown, never as unlocked (approved 2026-12-04 by ZK, the
+ah-background owner's A.12 condition).
 
 _A.12 approved 2026-11-27 by ZK (notif-routing question 2).
 Camera presence (milestone A.13) approved 2026-11-30 by ZK
@@ -883,6 +908,9 @@ retrieval command — never the response itself
 When an awaiter consumed the response, the raising command hands the answer back
 itself, so no pointer is added.
 
+`/respond` refuses a bare `Acknowledge` on a notification that expects a
+response ([Response payload types](#response-payload-types)).
+
 `/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
 It moves that delivery only: a notification with `expect_response=true` keeps
 waiting for its response, and its failover and its other deliveries go on.
@@ -959,9 +987,15 @@ As implemented, the route publishes under the caller's tenant and marks every
 notification it accepts `trust: external`, whatever the body claims. Without a
 source token its recipients are users, roles and services only. With one, or
 with a session recipient, it follows § Publish from outside the substrate
-below, up to storing the notification: its delivery to the holder's daemon by
-the feed, and the standing entry in the session's queue, are not implemented
-yet, so such a notification stays `pending` and no sink receives it.
+below. Such a notification stays `pending` and no sink receives it. The hub
+sends the holder's daemon the responsibility's standing entry (the count of
+open digests and the newest one's id, as the daemon-channel request
+`standingDigest`) down the reverse stream that daemon opened, whenever a
+digest is published or acknowledged and on each new stream of that daemon,
+and the daemon writes, replaces or retracts the entry in the session's queue.
+Only a holder a daemon registered with the hub (a direct session) is reached
+this way; the hub keeps no journal of these lines and they carry no `eid`,
+since the fleet feed they would be deduplicated against does not exist yet.
 
 The wire shapes of that section as implemented: the recipient is
 `{"kind": "session", "id": {"reference": "responsibility:main-manager"}}`, the
@@ -1056,6 +1090,31 @@ amendment for lines whose origin is the hub). The hub never writes into a
 daemon's database. A daemon that is not connected receives the line when it
 reconnects, until `expires_at`.
 
+The line carries the condition, never a delta: the count of the
+responsibility's open, unexpired digests, whichever session the reference
+named when each was published. The hub recomputes it and sends it to the
+session that holds the responsibility **now** (the reference resolved as a
+publish resolves it, a live session only). Every other session an open or
+recent digest of the responsibility was addressed to, a former holder, is
+sent a count of zero, so the entry standing in its queue is retracted. With
+no live holder (the label unbound, its handle released, the holder ended)
+each of them is sent zero, and the digests stay pending. The hub restates the
+condition when:
+
+- a digest of the responsibility is published, acknowledged, answered
+  (`/respond`), or expired by the TTL reaper;
+- the responsibility is bound or unbound, or a session registered by its
+  daemon claims a handle (a relaunch with `--replace` may take over the
+  bound one);
+- a daemon opens its connection to the hub: it is sent the lines for its own
+  sessions of every responsibility that is bound, or had a digest published
+  within the longest digest expiry (72 hours), so an entry left standing
+  while it was away (an unbind, a move) is retracted too.
+
+Changes that arrive while a restatement of the same responsibility waits to
+run are folded into it; it reads the condition only once it runs, so no
+change is lost.
+
 **What the agent sees.** Only what
 [Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
 admits for the kind: one standing pointer whose summary Agent Harbor composes
@@ -1091,7 +1150,11 @@ _Observed by:_ `nr_publish_refuses_a_kind_or_recipient_the_token_does_not_name`,
 `nr_publish_digest_gets_a_default_expiry`,
 `nr_publish_reaches_the_holder_by_the_feed`,
 `nr_publish_show_reads_and_only_ack_acknowledges`,
-`nr_publish_pending_without_a_monitor_and_never_pages`.
+`nr_publish_pending_without_a_monitor_and_never_pages`,
+`anc_areq3_a_new_holder_takes_the_entry_and_the_old_one_is_retracted`,
+`anc_areq3_answering_one_digest_restates_the_count`,
+`anc_areq3_an_expired_digest_leaves_the_count`,
+`anc_areq3_unbinding_retracts_the_entry_after_a_reconnect`.
 
 ## Rust API for Sources
 
@@ -1706,6 +1769,9 @@ prove.
     report.
 24. A user's reach order set through `/api/v1/notification-preferences` is
     the order the next presence-aware notification follows.
+25. `/respond` with `Acknowledge` on an `expect_response=true` notification,
+    with or without a `response_schema`, is refused; the notification stays
+    `awaiting_response` and a `publish_and_await` on it stays blocked.
 
 ## Cross-References
 

@@ -6,10 +6,15 @@
  * WHOME-AREQ1..WHOME-AREQ6; specs/WebUI-Task-Details-Page.md TDP-AREQ17) as a
  * View over its ViewModel over fake services (WTA-AREQ3/4). No network: the
  * services are the fixture API with polling off, and navigation is recorded.
+ * The top bar search box's session search is the stand-in
+ * (`stand-ins/session-search.ts`), which records what the box sends: the hub's
+ * reading of the query is HSS2/HSS3 backend work that waits for SDS30
+ * (specs/Hub-Synced-Session-Search.md), and the Playwright spec
+ * `session-search-box.spec.ts` drives the same box on the real page.
  */
 
 import { MetaProvider } from '@solidjs/meta';
-import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -20,6 +25,8 @@ import type { HomeApi, HomeServices } from '../services';
 import { HomeProblemError } from '../types';
 import { createMockChangesApi } from '../../../stand-ins/changes';
 import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
+import { createStandInSessionSearch } from '../../../stand-ins/session-search';
+import type { SessionSearchParams } from '@agent-harbor/rest-client';
 
 afterEach(() => cleanup());
 
@@ -29,6 +36,7 @@ function setup(
     api?: Partial<HomeApi>;
     changes?: HomeServices['changes'];
     notice?: string;
+    search?: HomeServices['search'];
   } = {},
 ) {
   const api: HomeApi = { ...createFixtureHomeApi({ replyDelayMs: 0 }), ...opts.api };
@@ -42,6 +50,7 @@ function setup(
     models: () => ['claude-opus', 'gpt-5'],
     ...(opts.changes ? { changes: opts.changes } : {}),
     ...(opts.notice ? { notice: opts.notice } : {}),
+    ...(opts.search ? { search: opts.search } : {}),
   };
   let vm!: HomePageVM;
   // Built inside `render`, under its owner, as a route builds it.
@@ -626,15 +635,43 @@ describe('robustness (review of increment 1)', () => {
 });
 
 describe('the shared shell (WHOME-AREQ7)', () => {
-  it("has the task page's search box, whose completions open a conversation or a session", async () => {
-    const { vm, navigate } = setup({ conversationId: 'conv-areq-ledger' });
-    expect(await screen.findByTestId('home-search')).toBeTruthy();
-    const found = await vm.searchCompletions('ledger');
-    expect(found[0]).toMatchObject({ id: '/c/conv-areq-ledger', kind: 'conversation' });
-    expect(found.some(completion => completion.kind === 'session')).toBe(true);
-    vm.openSearchCompletion(found[0]!);
+  it("has the task page's search box, whose hits open a conversation or a session", async () => {
+    const sent: SessionSearchParams[] = [];
+    const { navigate } = setup({
+      conversationId: 'conv-areq-ledger',
+      search: createStandInSessionSearch({ delayMs: 0, sent }),
+    });
+    const input = (await screen.findByTestId('session-search-input')) as HTMLInputElement;
+    expect(input.placeholder).toBe('Search sessions, conversations… Type ? for help');
+    input.focus();
+    fireEvent.input(input, { target: { value: 'ledger' } });
+    const results = await screen.findByTestId('session-search-results');
+    // Free text reaches the hub's sessions and the tree's conversations.
+    await waitFor(() => expect(sent).toEqual([{ q: 'ledger', limit: 20 }]));
+    const conversation = await within(results).findByText(/ledger/i, {
+      selector: '[data-kind="conversation"] [data-testid="search-hit-title"]',
+    });
+    expect(conversation.getAttribute('href')).toBe('/c/conv-areq-ledger');
+    fireEvent.click(conversation);
     expect(navigate).toHaveBeenCalledWith('/c/conv-areq-ledger');
-    expect(await vm.searchCompletions('   ')).toEqual([]);
+  });
+
+  it('focuses its search box with Ctrl+K and with title: entered on Ctrl+Shift+K (HSS-AREQ9)', async () => {
+    const sent: SessionSearchParams[] = [];
+    setup({ search: createStandInSessionSearch({ delayMs: 0, sent }) });
+    const input = (await screen.findByTestId('session-search-input')) as HTMLInputElement;
+    fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true });
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('');
+    fireEvent.keyDown(document.body, { key: 'K', ctrlKey: true, shiftKey: true });
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('title:');
+    // Not in the composer: its keys are its own.
+    const composer = screen.getByTestId('instructions-input');
+    composer.focus();
+    fireEvent.keyDown(composer, { key: 'k', ctrlKey: true });
+    expect(document.activeElement).toBe(composer);
+    expect(sent).toEqual([]);
   });
 
   it('draws the turns with the agent activity feed and the input flush along the bottom', async () => {

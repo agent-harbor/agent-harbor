@@ -33,6 +33,7 @@ changed since the last round. It answers in 200–300 words with a 1–10 rating
 | [dashboard.md](dashboard.md)                 | (i) the dashboard page and the maximized sidebar's card grid                              |
 | [modals-and-popups.md](modals-and-popups.md) | (j) Advanced Launch and the other modals; the cross-surface popups-and-overlays group     |
 | [workspace-index.md](workspace-index.md)     | the workspace issues/AREQs browse page and the workspace switcher's index counters        |
+| [inbox-page.md](inbox-page.md)               | the inbox page (`/inbox`): every waiting item as a card, the bell list's Show all         |
 | [settings.md](settings.md)                   | Settings, the account-limits dashboard, extras/editors, channel settings                  |
 | [auth.md](auth.md)                           | sign-in, device verification, invite accept, verify email, forbidden                      |
 | [arena-leaderboard.md](arena-leaderboard.md) | Arena mode and the Leaderboard                                                            |
@@ -93,9 +94,13 @@ Group ids are stable; the capture tool (`just webui-screenshot-stories
 | `components`             | one component across its contexts: pie rings, avatars/model marks, buttons, icon buttons, inputs   |
 | `states-<surface>`       | every state of one surface: empty, loading, error, long content, narrow, wide                      |
 | `states-workspace-index` | the index page's tabs, sidebars, grid, a click opening the sidebar, loading, not hosted; counters  |
+| `states-inbox-page`      | the inbox page: populated, focused item, empty, loading, failed, 200 items, a held refresh, grid   |
+| `states-notes-page`      | the Notes page: the list, a focused note, empty, failed, a failed transcription, a deleted audio   |
 | `themes`                 | the same stories in dark and light                                                                 |
 | `secondary-pages`        | Settings, account limits, auth, arena, leaderboard, portal, admin: one family of pages             |
+| `phone`                  | home, task details, notes and settings at a phone's size with its insets: targets, safe areas      |
 | `cross-screen`           | M3: all surfaces at 1600 px, dark and light                                                        |
 
 Sizes are named by width: `900`, `1280`, `1600`, `1920` (height 1000 unless
-a brief says otherwise). Themes: `dark`, `light`.
+a brief says otherwise); the `phone` group uses `mobile` (390 × 844) and
+`pixel` (412 × 915). Themes: `dark`, `light`.

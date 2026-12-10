@@ -1,0 +1,9 @@
+{
+  "method": "repositories/query",
+  "params": {
+    "requestId": "promotion-monitor:t1:7",
+    "plugin": "promotion-monitor",
+    "url": "git@github.com:metacraft-labs/nim-shm-queue.git",
+    "branchPrefix": "agents-to-dev-"
+  }
+}

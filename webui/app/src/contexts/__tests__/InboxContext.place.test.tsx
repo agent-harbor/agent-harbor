@@ -103,10 +103,10 @@ describe('InboxProvider: the place survives a reload', () => {
   it('a reload after Next keeps the item on screen and where Prev goes', async () => {
     const page = await loadPage('/tasks/sess-a', 'sess-a');
     await press(page, 'next');
-    const live = { on: page.inbox.current()?.session.id, prev: page.inbox.prevSessionId() };
+    const live = { on: page.inbox.current()?.session?.id, prev: page.inbox.prevSessionId() };
     cleanup();
     const reloaded = await loadPage(page.path(), live.on!);
-    expect(reloaded.inbox.current()?.session.id).toBe(live.on);
+    expect(reloaded.inbox.current()?.session?.id).toBe(live.on);
     expect(reloaded.inbox.prevSessionId()).toBe(live.prev);
   });
 
@@ -126,7 +126,7 @@ describe('InboxProvider: the place survives a reload', () => {
       return page;
     };
     const live = await walk();
-    const on = live.inbox.current()?.session.id;
+    const on = live.inbox.current()?.session?.id;
     const livePrevs = await prevChain(live);
     cleanup();
     window.sessionStorage.clear();
@@ -135,7 +135,7 @@ describe('InboxProvider: the place survives a reload', () => {
     const path = before.path();
     cleanup();
     const reloaded = await loadPage(path, on!);
-    expect(reloaded.inbox.current()?.session.id).toBe(on);
+    expect(reloaded.inbox.current()?.session?.id).toBe(on);
     expect(await prevChain(reloaded)).toEqual(livePrevs);
   });
 });

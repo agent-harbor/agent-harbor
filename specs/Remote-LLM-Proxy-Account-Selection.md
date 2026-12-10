@@ -163,8 +163,12 @@ In order; the first that applies wins:
      policy (`filter_candidates_by_repo_policy`) and without the accounts
      the limit book holds as limited ([§ Telemetry](#telemetry-and-health));
    - each candidate's `concurrent_sessions` is its **live load**: the open
-     capture sessions of every device bound to it and used within the last
-     30 minutes, the session being opened excluded. Unnamed openings are
+     capture sessions of every device bound to it whose last inference
+     request is less than 3 hours old, or, with no inference request yet,
+     issued less than 30 minutes ago (proposed), the session being opened
+     excluded ([Credentials-Management.md `MAS-AREQ10`](Credentials-Management.md#added-requirement-live-load-counts-a-session-until-3-hours-after-its-last-inference-mas-areq10-statusapproved),
+     the operator's decision of 2026-12-01; until EWS14 ships, any request
+     within the last 30 minutes counts). Unnamed openings are
      serialized from their selection to their issue, and every move of a
      live session (a runtime switch's choice of alternate and its re-bind, a
      lost-account move, an operator switch) takes the same turn, so
@@ -830,9 +834,10 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   (Q94): it is left out of the earliest release. A named session is never
   switched.
 - **Removed or inactive** (not a health state, decision Q118): an account
-  the operator removed from the pool, or that is not active, serves nothing
-  at all; an unnamed session bound to it is moved when its next `CONNECT`
-  resolves it, before anything reaches the provider
+  the operator removed from the pool, or that is not active, is given to no
+  new `CONNECT`; an unnamed session bound to it is moved when its next
+  `CONNECT` resolves it, before anything reaches the provider, and a tunnel
+  already open keeps its credential until it closes
   ([§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)).
   An unhealthy account's `CONNECT` is still answered, and its session moves
   at its first request, as above.

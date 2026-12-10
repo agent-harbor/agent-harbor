@@ -1,0 +1,96 @@
+#+TITLE: A one-shot =ah <agent> --non-interactive= launch spends about 1.9 s before the agent starts and 2.4-3.8 s after its last upstream connection
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-08
+  :observed_in: xps-nixos (NixOS, x86-64, load 3-4 of 12 cores), =ah= 0.6.22, remote capture through a remote LLM proxy (=launcher.json= =mode: remote-relay=); Claude Code 2.1.322, Antigravity (agy) 1.5.18, OpenCode 1.19.5
+  :area: the one-shot launch path of =ah <agent> --non-interactive= (crates/ah-cli): account selection, the sandbox set-up, the capture relay, and the end of the run after the agent's answer
+  :END:
+
+  On 2026-12-08 a caller made 20 real one-shot calls per agent, one at a
+  time, with =ah <agent> --non-interactive "<prompt>"= (standard input
+  =/dev/null=, an empty working directory under =/tmp=, the launch's own
+  automatic account selection; Claude Code on =haiku=, agy on
+  =gemini-4-hydrogen-low=, OpenCode on its default model). The prompt asks
+  for a one-line JSON answer. All 60 calls answered. Times from spawn, p50
+  (p90):
+
+  | Agent       | =ah= set-up done | Agent's first upstream connection | Last upstream connection → exit | Exit with the answer |
+  |-------------+------------------+-----------------------------------+---------------------------------+----------------------|
+  | Claude Code | 1.90 s (2.43 s)  | 2.28 s                            | 2.43 s (2.84 s)                 | 7.12 s (7.82 s)      |
+  | agy         | 1.88 s (2.51 s)  | 2.34 s                            | 3.01 s (3.34 s)                 | 7.73 s (8.52 s)      |
+  | OpenCode    | 2.00 s (2.33 s)  | 4.33 s                            | 3.84 s (4.81 s)                 | 8.24 s (9.72 s)      |
+
+  - "=ah= set-up done" is when the launch created the session's capture
+    directory (=/tmp/agent-harbor/request-capture/<agent>/<session>/=), by
+    its modification time. That is after account selection and the capture
+    set-up, and before the agent's first connection. The agent's own
+    start-up is the next span: 0.39 s for Claude Code and 0.46 s for agy
+    (p50), as in their bare timing below.
+  - The connection times are the =CONNECT= entries of the session's
+    =relay-tunnels.jsonl=. The log records when a tunnel opens, not when
+    its request ends, so "last connection → exit" holds the last request's
+    model time as well as whatever the launch does after the answer. The
+    two are not separated here.
+
+  The same agents launched directly on the same host, without =ah=, against
+  a local stub endpoint that answers at once (20 runs each, fresh home,
+  closed standard input), take from spawn to exit with the answer, p50:
+  Claude Code 0.39 s, agy 0.66 s, OpenCode 2.90 s; Codex CLI 0.167.1 0.53 s.
+
+* Expected
+
+  [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] (approved 2026-12-08) makes =ah <agent>='s launch
+  path the way Agent Harbor asks a model a short question of its own: "It
+  goes through the same launch path as =ah <agent>=". Its callers have
+  budgets:
+
+  - strategy 4 of [[file:../specs/Voice-Transcription.md][Voice-Transcription.md]]: the read-back waits at most
+    =contextual_pass_budget_ms= (800 ms) for the contextual pass;
+  - the conversation-kind router,
+    [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] → CKR-AREQ1: its choice within
+    =[router] timeout= (2 seconds).
+
+  The spec's § Latency records that "Neither budget is met through this
+  path as it is". Before any model time, Claude Code, Codex and agy start
+  within both budgets when launched bare. The launch should add little to
+  that, so that a cold call's time is the harness's start-up plus the
+  model's time. A warm one-shot session pays the set-up once per session,
+  but every cold call, and every warm session's start and restart, still
+  pays it.
+
+* Why it matters
+
+  At about 1.9 s, =ah='s set-up alone is more than twice strategy 4's
+  800 ms and nearly all of the router's 2 s, before the agent has started.
+  The same set-up is in every non-interactive launch, not only these
+  callers'.
+
+* What is not known yet
+
+  - How the 1.9 s divides between account selection, the sandbox's
+    set-up (network namespace, filtering resolver) and the capture relay's
+    start. The launch could time each step, in its own log, to show this.
+  - How much of the 2.4-3.8 s after the last connection is the model
+    answering, and how much is the launch's work after the agent's answer
+    (the relay's end-of-run summary, the recorder, the sandbox's teardown).
+    A run against the stub endpoint through =ah= would separate them.
+
+* Reproduce
+
+  #+begin_src sh
+  cd "$(mktemp -d)"
+  time ah claude --non-interactive --model haiku 'Reply with exactly the JSON {"kind":"manager"} and nothing else.' < /dev/null
+  #+end_src
+
+  and compare the capture directory's creation time and the tunnel log's
+  =CONNECT= times with the launch's start.
+
+* Evidence
+
+  - The tools and records (VUC evidence, not committed): =realcalls.py=,
+    =realsum.py= and =~/vuc-coldstart/real/{real-claude,real-agy,real-opencode}.json=
+    on xps-nixos; the stub timing in =~/vuc-coldstart/r3/=.
+  - The tunnel logs under =/tmp/agent-harbor/request-capture/<agent>/<session>/relay-tunnels.jsonl=
+    on xps-nixos.

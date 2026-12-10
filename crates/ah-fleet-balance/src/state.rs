@@ -30,24 +30,31 @@ pub enum Resource {
 }
 
 /// A pool's four supplies. `operator` is `None` while the operator verdict
-/// is `unknown`: an unknown supply takes no part in the minimum.
+/// is `unknown`, and `backlog` is `None` while the server has no source of
+/// ready work (Balance-Model.md, Backlog supply `B`, decided 2026-11-27).
+/// An unknown supply takes no part in [`Supplies::throughput`],
+/// [`classify`] or [`deficit_sessions`]: it is never read as 0. The pool's
+/// state is `unknown` when the backlog is, and when the operator verdict is
+/// while a source of the operator signals exists; with no such source an
+/// unknown `O` leaves the state to the other three supplies (design choice
+/// of agent-upgrades 2026-12-07, `OperatorInput::source_present`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Supplies {
     /// `C`.
     pub compute: f64,
     /// `I`.
     pub inference: f64,
-    /// `B`.
-    pub backlog: f64,
+    /// `B`, when known.
+    pub backlog: Option<f64>,
     /// `O`, when known.
     pub operator: Option<f64>,
 }
 
 impl Supplies {
-    /// The supplies present, alphabetically by resource.
+    /// The supplies present (known), alphabetically by resource.
     pub fn iter(&self) -> impl Iterator<Item = (Resource, f64)> + '_ {
         [
-            (Resource::Backlog, Some(self.backlog)),
+            (Resource::Backlog, self.backlog),
             (Resource::Compute, Some(self.compute)),
             (Resource::Inference, Some(self.inference)),
             (Resource::Operator, self.operator),
@@ -56,7 +63,8 @@ impl Supplies {
         .filter_map(|(r, s)| s.map(|s| (r, s)))
     }
 
-    /// `T = min(C, I, B, O)` over the supplies present.
+    /// `T = min(C, I, B, O)` over the supplies present: an unknown `B` or
+    /// `O` is left out, never counted as 0.
     pub fn throughput(&self) -> f64 {
         self.iter().map(|(_, s)| s).fold(f64::INFINITY, f64::min)
     }
@@ -133,19 +141,21 @@ pub fn binding_resources(state: BalanceState) -> BTreeSet<Resource> {
 /// does not name) minus `throughput`, floored at 0; `None` exactly for
 /// `balanced` and `unknown`.
 ///
-/// **Open question** (Capacity pools): "A pool with no executors and ready
-/// work is a compute deficit of the whole demand." This rule gives the whole
-/// demand only when the next resource to bind is the backlog; when inference
-/// or the operator is smaller (10 ready macOS items, no macOS executor, the
-/// pool's inference share 4), it gives 4, not 10. The model keeps the general
-/// rule of Snapshot additions, which keeps `throughput + deficit_sessions`
-/// the throughput the next resource allows, until the spec settles it.
+/// A pool with ready work and no executors follows the same rule
+/// (Balance-Model.md, Capacity pools, decided by the operator 2026-11-27):
+/// its deficit is the whole demand only when the backlog is the next
+/// resource to bind; when inference or the operator is smaller (10 ready
+/// macOS items, no macOS executor, the pool's inference share 4), it is 4,
+/// so `throughput + deficit_sessions` stays the popup's "next limit".
 ///
 /// For one binding resource this is the Deficits formula,
-/// `min(supply of the other resources) − supply_r`. When the reported state
-/// names every resource still present (the operator's supply has become
-/// unknown under a held `…+operator` state), there is no next resource and
-/// the deficit is 0: the schema requires a number for every other state.
+/// `min(supply of the other resources) − supply_r`, over the known supplies
+/// only. When the reported state names every resource still present (the
+/// operator's supply has become unknown under a held `…+operator` state),
+/// there is no next resource and the deficit is 0: the schema requires a
+/// number for every other state. An unknown backlog never reaches here
+/// under a held state: the model reports `unknown` at once for it
+/// ([`crate::BalanceModel::snapshot`]).
 pub fn deficit_sessions(state: BalanceState, supplies: &Supplies) -> Option<f64> {
     if !state.has_deficit() {
         return None;

@@ -102,9 +102,10 @@ _ZERO_OID = re.compile(r"^0+$")
 #: at 8 under the MemoryHigh=10G the unit had then. The reservation is the upper end, so a
 #: grant means that much was free in the host's budget.
 GATE_LEASE_MEMORY = "14GiB"
-#: The width range the gate asks for: four slots at least, eight preferred
-#: (the unit's CARGO_BUILD_JOBS). cargo takes its parallelism from the
-#: bridge's jobserver, so the gate never runs wider than it was granted. The
+#: The width range the gate asks for: four slots at least, eight preferred.
+#: cargo takes its parallelism from the bridge's jobserver, so the gate never
+#: runs wider than it was granted; the unit's CARGO_BUILD_JOBS (4 since
+#: 2026-12-04) bounds only a gate that runs without a lease. The
 #: floor keeps a granted gate inside its timeout: the 45 minutes were measured
 #: at eight jobs, and a whole-workspace lint at one would overrun them.
 GATE_LEASE_WIDTH = "4:8"
@@ -838,31 +839,34 @@ def _certainly_undelivered(said: str) -> bool:
 
     True for no transport (the server's ``structured_prompt_unavailable``
     stop reason with the delivery ``rejected``), an unknown session
-    (``HTTP 404``) and a refused connection. Anything else (a conflict, an
-    uncertain delivery, a timeout) may hide a delivery.
+    (``HTTP 404``), a refused connection, and the session's machine refusing
+    the prompt as busy (``origin_busy``, G1 f4: nothing was started there).
+    Anything else (a conflict, an uncertain delivery, a timeout) may hide a
+    delivery.
     """
 
     if ": structured_prompt_unavailable" in said and "delivery state rejected" in said:
         return True
+    if "origin busy" in said or '"origin_busy"' in said:
+        return True
     return "(HTTP 404)" in said or "Connection refused" in said
 
 
-def composer_holds(screen: str, sent: str) -> bool:
+def composer_holds(screen: str, sent: str, pasted: bool = True) -> bool:
     """Whether the Claude Code composer on ``screen`` (a pane's tail) still holds ``sent`` (§5.1).
 
     The composer is the last prompt line (``❯``, or ``>`` in older
     versions) and the lines under it up to its lower rule or the status
     line. It holds the notice when its text contains the notice's first 40
-    characters (whitespace ignored, since the composer wraps), or a paste
-    placeholder (``[Pasted text #1 +3 lines]``), which is how Claude Code
-    shows a multi-line paste. An earlier copy higher up, in the transcript,
+    characters (whitespace ignored, since the composer wraps), or, unless
+    ``pasted`` is False, a paste placeholder (``[Pasted text #1 +3 lines]``),
+    which is how Claude Code shows a multi-line paste. An earlier copy higher up, in the transcript,
     does not count; neither does a screen with no composer drawn, as while
     a turn runs.
     """
 
     lines = screen.splitlines()
-    prompt = next((i for i in range(len(lines) - 1, -1, -1)
-                   if lines[i].lstrip(" │").startswith(("❯", "> ")) or lines[i].lstrip(" │") == ">"), None)
+    prompt = _composer_line(lines)
     if prompt is None:
         return False
     box: list[str] = []
@@ -872,10 +876,36 @@ def composer_holds(screen: str, sent: str) -> bool:
             break
         box.append(bare)
     held = "".join("".join(box).split())
-    if "[Pastedtext" in held:
+    if pasted and "[Pastedtext" in held:
         return True
     needle = "".join(sent.split())[:40]
     return bool(needle) and needle in held
+
+
+def _composer_line(lines: list[str]) -> int | None:
+    """The index of the composer's prompt line (the last ``❯`` or ``>`` line), or None when none is drawn."""
+
+    return next((i for i in range(len(lines) - 1, -1, -1)
+                 if lines[i].lstrip(" │").startswith(("❯", "> ")) or lines[i].lstrip(" │") == ">"), None)
+
+
+def transcript_shows(screen: str, sent: str) -> bool:
+    """Whether ``screen`` (a pane's tail) shows ``sent`` submitted: in the transcript, not in the composer.
+
+    The transcript is everything above the composer (:func:`composer_holds`),
+    or the whole screen when no composer is drawn. It shows the notice when
+    its text contains the notice's first 40 characters, whitespace ignored.
+    A composer that still holds the notice means it was not submitted, even
+    when an earlier copy sits above it.
+    """
+
+    needle = "".join(sent.split())[:40]
+    if not needle or composer_holds(screen, sent):
+        return False
+    lines = screen.splitlines()
+    prompt = _composer_line(lines)
+    above = lines if prompt is None else lines[:prompt]
+    return needle in "".join("".join(above).split())
 
 
 def _same_host(qualifier: str, host: str) -> bool:
@@ -1262,6 +1292,19 @@ class Config:
     notify_check: list[str] | None = None
     #: How long after an ``ah`` delivery the composer is read: both type asynchronously.
     notify_check_delay: float = 10
+    #: argv template ({host} {window}) pressing Enter on a session's pane
+    #: whose notice was left typed and not submitted in its composer
+    #: (``fleet-campaign send --keys --force Enter``). A notice left there
+    #: blocks the session: fleet-campaign refuses to type onto a draft, so no
+    #: other note reaches it (inference-node@voice-mgr and mobile-pwa@voice-mgr
+    #: on nixos-ci-bare-003, 2026-12-04, idle ~3 h). After each press the
+    #: pane is read with ``notify_check``. For a session on another host it
+    #: runs only when ``remote_notify`` is set. None presses nothing.
+    notify_submit: list[str] | None = None
+    #: How many times Enter is pressed before the notice counts as stuck (0: never).
+    notify_submit_tries: int = 3
+    #: How long after each press the pane is read.
+    notify_submit_wait: float = 5
     #: Where a notice longer than one line is kept, named by its delivery id;
     #: the line sent names the file. Default: ``<state_dir>/notices``.
     notice_dir: Path | None = None
@@ -1367,6 +1410,10 @@ class Queue:
         self.c.log_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.c.state_dir / "state.json"
         self.state = self._load_state()
+        #: Set by ``request_stop`` (SIGTERM): the queue finishes its step and exits.
+        self.stopping = False
+        #: The running gate's push, while a gate runs (tests stop it as systemd does).
+        self.gate_process: subprocess.Popen[str] | None = None
         self.metrics: dict[str, float] = {
             "landing_gate_runs_total": 0,
             "landing_landed_total": 0,
@@ -1379,8 +1426,11 @@ class Queue:
             # name dates from when that route was the hub's fallback; it
             # now comes first (_send).
             "landing_notify_remote_fallbacks_total": 0,
-            # Notices found typed and not submitted in the session's composer.
+            # Notices found typed and not submitted in the session's composer,
+            # and still there after the queue pressed Enter on its pane.
             "landing_notify_stuck_total": 0,
+            # Notices found there that the queue's Enter submitted.
+            "landing_notify_stuck_submitted_total": 0,
             "landing_deferred_total": 0,
             "landing_queue_errors_total": 0,
             "landing_interval_raises_total": 0,
@@ -1867,6 +1917,13 @@ class Queue:
                 return GateResult("lost", output, log)
             if timed_out:
                 return GateResult("timeout", output, log)
+            if self._stopped_during_gate():
+                # systemd stops the unit, gate included (KillMode=control-group):
+                # an operator's stop or restart, the watchdog, or the kernel
+                # killing a process at MemoryMax (OOMPolicy=stop). The gate
+                # did not finish; its hooks gave no verdict on the candidates.
+                self.log(f"the gate of {tip[:12]} was ended by the queue's own stop; it is not a verdict")
+                return GateResult("stopped", output, log)
             refusal = own_refusal(output)
             if refusal is None:
                 return GateResult("red", output, log)
@@ -1880,6 +1937,22 @@ class Queue:
             else:
                 self.log(f"the push of {tip[:12]} failed on the remote's side ({first}); no retries left")
         return GateResult("error", output, log)
+
+    #: How long a failed gate waits for the stop that may have ended it. systemd
+    #: signals the unit's processes one after another, so the gate's hooks can
+    #: die a moment before the queue's own SIGTERM arrives.
+    STOP_GRACE_SECONDS = 2.0
+
+    def _stopped_during_gate(self) -> bool:
+        deadline = time.monotonic() + self.STOP_GRACE_SECONDS
+        while not self.stopping and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return self.stopping
+
+    def request_stop(self) -> None:
+        """Ends the queue after its current step (SIGTERM); a gate it ends is no verdict."""
+
+        self.stopping = True
 
     def _pause(self, seconds: float, started: float) -> None:
         """Waits between two pushes of one tip, keeping the lease and the watchdog alive.
@@ -1933,6 +2006,7 @@ class Queue:
                 env=env,
                 start_new_session=True,
             )
+            self.gate_process = process
             timed_out = False
             granted: float | None = None
             next_renew = time.monotonic() + self.c.lease_renew_seconds
@@ -1967,6 +2041,7 @@ class Queue:
                     self.renew_hold()
                 _watchdog_ping()
                 time.sleep(0.2)
+        self.gate_process = None
         if not lease:
             return process, timed_out, 0.0
         # The shim cannot exit without the go file except through its own
@@ -2326,8 +2401,15 @@ class Queue:
         of any kind is counted and logged and never raised: the outcome the
         notice reports stands.
 
+        A notice found sitting unsubmitted in the session's composer is
+        submitted: the queue presses Enter on the pane (``notify_submit``)
+        and reads it back (``notify_check``), up to ``notify_submit_tries``
+        presses, reading the pane before each. Once a press has taken it out
+        of the composer (or the transcript shows it), it counts as delivered
+        (:meth:`_submit_stuck`).
+
         When the session certainly did not get it (no route reached it, the
-        hub or daemon does not know it), or it sits unsubmitted in the
+        hub or daemon does not know it), or it still sits unsubmitted in the
         session's composer, and the registration names a ``manager``, the
         manager is sent a copy that says whose it is. A failure that may
         hide a delivery (a conflict, a timeout) is not copied, so no one is
@@ -2375,11 +2457,81 @@ class Queue:
             failures.append(f"{type(error).__name__}: {error}")
             outcome = "failed"
         if outcome == "stuck":
-            self.metrics["landing_notify_stuck_total"] += 1
+            try:
+                submitted = self._submit_stuck(address, line)
+            except Exception as error:  # noqa: BLE001 - a notice never stops the queue (§5)
+                self.log(f"could not submit the notice left in the composer of {address}: "
+                         f"{type(error).__name__}: {error}")
+                submitted = False
+            if submitted:
+                self.metrics["landing_notify_stuck_submitted_total"] += 1
+                outcome = "ok"
+            else:
+                self.metrics["landing_notify_stuck_total"] += 1
         if outcome != "ok":
             self.metrics["landing_notify_failures_total"] += 1
             self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
         return outcome
+
+    def _submit_stuck(self, address: str, line: str) -> bool:
+        """Presses Enter on the pane whose composer holds ``line`` until it leaves the composer.
+
+        The pane is read (``notify_check``) before every press, and Enter is
+        pressed (``notify_submit``) only while the composer shows the
+        notice's own text: ``--keys --force`` skips fleet-campaign's own
+        checks, so a press onto anything else (a menu, a draft or a paste
+        someone else left) would act on it. At most ``notify_submit_tries``
+        presses, each followed by ``notify_submit_wait`` and a read.
+
+        After a press, a composer that no longer holds the notice means the
+        press submitted it: typed text leaves the composer only that way. The
+        pane shows only its last few lines, so a busy turn can scroll the
+        transcript's copy out of view; the log says whether it was still seen.
+        Before any press, only a transcript that shows the notice counts: a
+        screen where the queue cannot find the composer (a narrow pane, a menu
+        over it) does not overrule the stuck verdict. Every press, and an
+        unreadable pane, is logged. False when the notice is not submitted
+        after the last press, or the queue cannot press or read that pane.
+        """
+
+        host, _, window = address.partition(":")
+        local = _same_host(host, self.c.host)
+        tries = self.c.notify_submit_tries
+        if (tries < 1 or not self.c.notify_submit or not self.c.notify_check or not window
+                or not (local or self.c.remote_notify)):
+            return False
+        press = [part.format(host=host, window=window) for part in self.c.notify_submit]
+        read = [part.format(host=host, window=window) for part in self.c.notify_check]
+        pressed = 0
+        while True:
+            _watchdog_ping()
+            failures: list[str] = []
+            ok, screen = self._run_notifier(read, failures)
+            if not ok:
+                self.log(f"could not read the pane of {address} to submit the notice left in its composer "
+                         f"after {pressed} Enter(s); no more pressed: " + "; ".join(failures))
+                return False
+            holds = composer_holds(screen, line, pasted=False)
+            if not holds and (pressed or transcript_shows(screen, line)):
+                seen = ("its transcript shows it" if transcript_shows(screen, line)
+                        else "its transcript copy is not in the lines the pane shows")
+                self.log(f"the notice left in the composer of {address} was submitted after {pressed} Enter(s): "
+                         f"it left the composer; {seen}")
+                return True
+            if not holds:
+                self.log(f"the pane of {address} shows the notice neither in its composer nor in its transcript; "
+                         f"no Enter pressed")
+                return False
+            if pressed >= tries:
+                self.log(f"the notice is still in the composer of {address} after {pressed} Enter(s)")
+                return False
+            pressed += 1
+            failures = []
+            done, _ = self._run_notifier(press, failures)
+            self.log(f"pressed Enter on {address} for the notice in its composer (press {pressed}/{tries})"
+                     + ("" if done else ": the press failed: " + "; ".join(failures)))
+            if self.c.notify_submit_wait > 0:
+                time.sleep(self.c.notify_submit_wait)
 
     def _deliver(self, address: str, line: str, operation_id: str, failures: list[str]) -> str:
         """Delivers one line: "ok", "unreachable" (certainly not delivered), "stuck" (typed, not submitted) or "failed" (may hide one)."""
@@ -2518,6 +2670,16 @@ class Queue:
     def land(self, candidates: Sequence[Candidate], retries: int = 3) -> None:
         """Merges, gates and lands ``candidates``; bounces or splits on red (§3.2–§3.5)."""
 
+        if len(candidates) > 1 and any(c.sha in self.state["timeouts"] for c in candidates):
+            # A snapshot whose gate did not finish is gated alone, where a
+            # second unfinished gate bounces it (``_on_stopped``, ``_on_red``)
+            # instead of holding every batch it joins.
+            self.log("a snapshot's gate did not finish before: landing the batch one candidate at a time")
+            for c in candidates:
+                if self.stopping:
+                    return
+                self.land([c], retries)
+            return
         gated, lost = 0.0, 0  # over this batch's retries, for the landing notice (§5)
         for _ in range(retries):
             if self.c.clock() < self.suspect_until:
@@ -2571,6 +2733,9 @@ class Queue:
             if result.status == "error":
                 codes, detail = result.own or own_refusal(result.output) or (["repro_check_refused"], "")
                 self._own_error(merged, base, codes, detail, result.log)
+                return
+            if result.status == "stopped":
+                self._on_stopped(base, merged, result)
                 return
             self._on_red(base, merged, result)
             return
@@ -2759,6 +2924,28 @@ class Queue:
             self.log("the retry also takes " + ", ".join(c.short() for c in retry[len(kept):]))
         return retry
 
+    def _on_stopped(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
+        """A gate the queue's own stop ended: bounce no one, count it as unfinished (§3.5).
+
+        The restarted queue collects the candidates again and gates them. A
+        gate that itself fills the unit's memory is killed with the unit on
+        every restart, so each candidate's stopped gates count with its
+        timeouts: a snapshot whose gate did not finish twice is bounced as
+        ``gate-timeout`` by the timeout path, never re-gated forever. A batch
+        holding a counted snapshot is gated one candidate at a time
+        (``land``), which brings that path to it.
+        """
+
+        for m in merged:
+            self.state["timeouts"][m.candidate.sha] = self.state["timeouts"].get(m.candidate.sha, 0) + 1
+        self._save_state()
+        if len(merged) == 1 and self.state["timeouts"][merged[0].candidate.sha] >= 2:
+            cand = merged[0].candidate
+            self.publish_bounces([self._bounce(cand, GATE_TIMEOUT, "The gate did not finish twice.", base, result.log)])
+            return
+        self.log("the gate was ended by the queue's stop; " + ", ".join(m.candidate.short() for m in merged)
+                 + " wait for the next run")
+
     def _on_red(self, base: str, merged: Sequence[Merged], result: GateResult) -> None:
         if len(merged) == 1:
             cand = merged[0].candidate
@@ -2840,12 +3027,13 @@ class Queue:
 
         def _stop(*_: object) -> None:
             stop["now"] = True
+            self.request_stop()
 
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, _stop)
         _sd_notify("READY=1")
         try:
-            while not stop["now"]:
+            while not stop["now"] and not self.stopping:
                 try:
                     busy = self.step()
                 except LandQueueError as error:
@@ -3237,6 +3425,15 @@ def build_parser() -> argparse.ArgumentParser:
                           "left unsubmitted in the composer (another host's only with --remote-notify; '' disables)")
     run.add_argument("--notify-check-delay", type=float, default=10,
                      help="seconds to wait after ah delivered a notice before reading the composer")
+    run.add_argument("--notify-submit", default="fleet-campaign send {host} {window} --keys --force Enter",
+                     help="argv template pressing Enter on a session's pane whose notice was left typed in its "
+                          "composer; the pane is then read with --notify-check (another host's only with "
+                          "--remote-notify; '' disables)")
+    run.add_argument("--notify-submit-tries", type=int, default=3,
+                     help="how many times Enter is pressed before a notice left in the composer counts as stuck "
+                          "and its manager gets a copy (0: never)")
+    run.add_argument("--notify-submit-wait", type=float, default=5,
+                     help="seconds to wait after each Enter before reading the pane")
     run.add_argument("--migration-dir", action="append", default=None,
                      help="a directory of forward-only migrations; a candidate adding one not after the newest the "
                           "target has there bounces (repeatable; default: agent-harbor's ah-local-db directories "
@@ -3327,6 +3524,9 @@ def main(argv: list[str] | None = None) -> int:
                 remote_notify=args.remote_notify.split() if args.remote_notify else None,
                 notify_check=args.notify_check.split() if args.notify_check else None,
                 notify_check_delay=args.notify_check_delay,
+                notify_submit=args.notify_submit.split() if args.notify_submit else None,
+                notify_submit_tries=args.notify_submit_tries,
+                notify_submit_wait=args.notify_submit_wait,
                 migration_dirs=migration_dirs_for(args.repo, args.migration_dir),
                 alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],

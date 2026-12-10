@@ -129,7 +129,13 @@ struct Inner {
     pending: HashMap<String, Pending>,
     /// `(org, session)` to the id of its outstanding ask.
     by_session: HashMap<(String, String), String>,
+    /// When each organization's proxy last polled; a poll stamps it when it
+    /// starts and when it ends (or is dropped).
     last_poll: HashMap<String, Instant>,
+    /// How many polls of each organization are waiting right now. A proxy
+    /// waiting in a long poll is polling however old its stamp is, so the
+    /// freshness window need not outlast the proxy's poll wait.
+    in_flight: HashMap<String, usize>,
     notifiers: HashMap<String, Arc<Notify>>,
     last_refresh: HashMap<(String, String), Instant>,
     next_id: u64,
@@ -142,15 +148,56 @@ pub struct ContextAskBroker {
     local_slots: Arc<tokio::sync::Semaphore>,
     /// When a local session's breakdown was last refreshed.
     local_refresh: Mutex<HashMap<String, Instant>>,
+    /// A proxy that polled within this long ago is polling
+    /// ([`POLLER_FRESH`] unless configured).
+    poller_fresh: Duration,
 }
 
 impl Default for ContextAskBroker {
     fn default() -> Self {
+        Self::with_poller_fresh(POLLER_FRESH)
+    }
+}
+
+impl ContextAskBroker {
+    /// A broker that counts a proxy as polling for `poller_fresh` after its
+    /// last poll (`ServerConfig::context_poller_fresh`).
+    pub fn with_poller_fresh(poller_fresh: Duration) -> Self {
         Self {
             inner: Mutex::default(),
             local_slots: Arc::new(tokio::sync::Semaphore::new(ASKS_PER_OWNER_MAX)),
             local_refresh: Mutex::default(),
+            poller_fresh,
         }
+    }
+}
+
+/// A poll waiting in [`ContextAskBroker::poll`]; see `Inner::in_flight`.
+struct PollInFlight<'a> {
+    broker: &'a ContextAskBroker,
+    org_id: String,
+}
+
+impl<'a> PollInFlight<'a> {
+    fn enter(broker: &'a ContextAskBroker, org_id: &str) -> Self {
+        *broker.lock().in_flight.entry(org_id.to_string()).or_default() += 1;
+        Self {
+            broker,
+            org_id: org_id.to_string(),
+        }
+    }
+}
+
+impl Drop for PollInFlight<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.broker.lock();
+        if let Some(n) = inner.in_flight.get_mut(&self.org_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                inner.in_flight.remove(&self.org_id);
+            }
+        }
+        inner.last_poll.insert(self.org_id.clone(), Instant::now());
     }
 }
 
@@ -208,10 +255,17 @@ impl ContextAskBroker {
         Ok(LocalAdmission { _permit: permit })
     }
 
-    /// Whether a proxy of `org_id` is polling (it polled within
-    /// [`POLLER_FRESH`]).
+    /// Whether a proxy of `org_id` is polling: a poll of it is waiting, or
+    /// one ended within the broker's freshness window ([`POLLER_FRESH`] by
+    /// default).
     pub fn proxy_polling(&self, org_id: &str) -> bool {
-        self.lock().last_poll.get(org_id).is_some_and(|at| at.elapsed() < POLLER_FRESH)
+        self.polling_locked(&self.lock(), org_id)
+    }
+
+    /// [`Self::proxy_polling`] under a held lock.
+    fn polling_locked(&self, inner: &Inner, org_id: &str) -> bool {
+        inner.in_flight.get(org_id).is_some_and(|n| *n > 0)
+            || inner.last_poll.get(org_id).is_some_and(|at| at.elapsed() < self.poller_fresh)
     }
 
     /// How many asks are outstanding (for tests).
@@ -226,11 +280,7 @@ impl ContextAskBroker {
         // channel to wait on.
         let (receiver, id, deadline) = 'queue: {
             let mut inner = self.lock();
-            if inner
-                .last_poll
-                .get(&request.org_id)
-                .is_none_or(|at| at.elapsed() >= POLLER_FRESH)
-            {
+            if !self.polling_locked(&inner, &request.org_id) {
                 return Err(AskFailure::Unreachable);
             }
             let session_key = (request.org_id.clone(), request.ah_session_id.clone());
@@ -321,6 +371,9 @@ impl ContextAskBroker {
     /// proxy is polling.
     pub async fn poll(&self, org_id: &str, wait: Duration) -> Vec<LlmProxyContextRequest> {
         let deadline = Instant::now() + wait;
+        // Counts this poll as waiting until it returns or its request is
+        // dropped (the proxy went away mid-wait), and stamps its end.
+        let _waiting = PollInFlight::enter(self, org_id);
         loop {
             let notifier = {
                 let mut inner = self.lock();
@@ -575,6 +628,60 @@ mod tests {
             0,
             "nothing is queued for a proxy that is not polling"
         );
+    }
+
+    /// A proxy waiting in a long poll is polling for the whole wait, however
+    /// short the freshness window; once its poll is dropped (the proxy went
+    /// away mid-wait) it stops polling one window later, not one poll wait
+    /// later. The window is configured short, as the end-to-end tests do.
+    #[tokio::test]
+    async fn a_waiting_poll_counts_as_polling_and_a_dropped_one_ends_it_one_window_later() {
+        let mut log = TestLog::new("in-flight");
+        let window = Duration::from_millis(200);
+        let broker = Arc::new(ContextAskBroker::with_poller_fresh(window));
+        assert!(!broker.proxy_polling("org-a"), "no poll yet");
+        let waiting = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move { broker.poll("org-a", Duration::from_secs(30)).await })
+        };
+        // Past several windows, the poll still waits: still polling.
+        tokio::time::sleep(window * 4).await;
+        log.line(format!(
+            "waiting after 4 windows: {}",
+            broker.proxy_polling("org-a")
+        ));
+        assert!(broker.proxy_polling("org-a"), "a waiting poll is polling");
+        assert!(
+            !broker.proxy_polling("org-b"),
+            "for its own organization only"
+        );
+        // The proxy goes away mid-wait: its request is dropped.
+        waiting.abort();
+        let _ = waiting.await;
+        assert!(
+            broker.proxy_polling("org-a"),
+            "polling for one window after it ended"
+        );
+        tokio::time::sleep(window * 2).await;
+        log.line(format!(
+            "2 windows after the drop: {}",
+            broker.proxy_polling("org-a")
+        ));
+        assert!(
+            !broker.proxy_polling("org-a"),
+            "not polling a window after the drop"
+        );
+        let outcome = broker.ask(ask_for("org-a", "s1", "u1", None, false)).await;
+        assert!(
+            matches!(outcome, Err(AskFailure::Unreachable)),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_window_is_poller_fresh() {
+        let broker = ContextAskBroker::default();
+        assert_eq!(broker.poller_fresh, POLLER_FRESH);
     }
 
     #[tokio::test]

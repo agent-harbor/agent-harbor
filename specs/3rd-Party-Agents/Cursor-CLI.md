@@ -4,8 +4,17 @@
 
 Cursor CLI (binary name: `cursor-agent`) is Cursor's AI-powered command-line interface that brings AI coding assistance directly to the terminal.
 
+Cursor is now **Grok Build** (renamed 2026-11-30). `cursor.com/docs/*`
+redirects (308) to `docs.grok.com/build/...`, the IDE is now the "Agents
+Window", and the vendor documentation calls `cursor-agent` the **legacy CLI**.
+Its configuration paths stay `.cursor/` and `~/.cursor/`. The new terminal
+client `grok` (`~/.grok/config.toml`) is a separate agent, described in
+[Grok-Build.md](Grok-Build.md). Checked 2026-12-04 against
+<https://docs.grok.com/build/agents-window/customize-cursor> and the local
+`cursor-agent` 2026.11.10-731fb78.
+
 - **Website**: <https://cursor.com/cli>
-- **Documentation**: <https://cursor.com/docs/cli/installation>
+- **Documentation**: <https://docs.grok.com/build/agents-window/customize-cursor> (the former <https://cursor.com/docs/cli/installation> redirects there)
 - **GitHub**: Not publicly available (proprietary)
 - **nixpkgs**: Available as `cursor-cli` in nixpkgs-unstable
 - **Version tested**: 2025.09.18-39624ef (verified installed version)
@@ -54,10 +63,14 @@ Cursor CLI can be started with a specific task prompt in several ways:
 7. **Model selection**:
 
    ```bash
-   cursor-agent --model gpt-5 "implement feature X"
-   cursor-agent --model sonnet-4 "refactor code"
-   cursor-agent --model sonnet-4-thinking "complex reasoning task"
+   cursor-agent --model 'claude-opus-4-8[context=1m,effort=high,fast=false]' "implement feature X"
+   cursor-agent --list-models
    ```
+
+   A model ID takes bracketed parameters (`context`, `effort`, `fast`); the
+   account's current list comes from `cursor-agent models` or
+   `--list-models` (local `cursor-agent --help`, 2026.11.10-731fb78, checked
+   2026-12-04).
 
 **Interactive vs non-interactive**:
 
@@ -80,22 +93,46 @@ Cursor CLI can be started with a specific task prompt in several ways:
 
 **Model specification**:
 
-- `--model <model>`: Specify model (gpt-5, sonnet-4, sonnet-4-thinking)
+- `--model <model>`: a model ID from `cursor-agent models`, optionally with
+  bracketed parameters, e.g. `'id[context=1m,effort=high,fast=false]'`
+- `--mode plan|ask` (`--plan` is `--mode=plan`): read-only planning or Q&A
+- `--sandbox enabled|disabled`, `--auto-review` (a server-side classifier
+  runs safe tool calls and asks about the rest), `-f`/`--yolo`,
+  `--approve-mcps`, `--trust`
+- `-w`/`--worktree [name]` starts in a git worktree under
+  `~/.cursor/worktrees/<repo>/<name>`, running the setup scripts of
+  `.cursor/worktrees.json` unless `--skip-worktree-setup`
+- `--plugin-dir <path>` loads a local plugin; `cursor-agent plugin` manages
+  plugins and marketplaces
 - Can be changed within interactive session via UI
+
+Source: local `cursor-agent --help`, 2026.11.10-731fb78, checked 2026-12-04.
 
 ### Support for custom hooks
 
-**Status: NO built-in per-step hooks**
+**Status: lifecycle hooks in `hooks.json`, read by the legacy CLI.**
 
-Cursor CLI does not appear to have documented support for custom hooks executed after every agent step. The CLI is designed for interactive use and automation via `--print` mode, but does not provide hook mechanisms similar to Claude Code's PostToolUse hooks.
+Source: <https://docs.grok.com/build/agents-window/hooks>, checked 2026-12-04.
 
-Potential workarounds for Agent Time Travel:
+- **Files and precedence:** enterprise (`/Library/Application Support/Cursor/hooks.json`,
+  `/etc/cursor/hooks.json`) > team > project `.cursor/hooks.json` > user
+  `~/.cursor/hooks.json` > plugins. The legacy CLI reads `~/.cursor/hooks.json`.
+  Claude Code hooks are loaded too.
+- **Shape:** `{"version":1,"hooks":{"<event>":[{"command":"…","type":"command"|"prompt","timeout":…,"matcher":"<regex>","failClosed":…,"loop_limit":…}]}}`.
+- **Events (camelCase):** `sessionStart`, `sessionEnd`, `preToolUse`,
+  `postToolUse`, `postToolUseFailure`, `subagentStart`, `subagentStop`,
+  `beforeShellExecution`, `afterShellExecution`, `beforeMCPExecution`,
+  `afterMCPExecution`, `beforeReadFile`, `afterFileEdit`,
+  `beforeSubmitPrompt`, `preCompact`, `stop`, `afterAgentResponse`,
+  `afterAgentThought`, `beforeTabFileRead`, `afterTabFileEdit`,
+  `workspaceOpen`.
+- **Decisions:** JSON on stdout with `permission: allow|deny|ask`,
+  `updated_input`, `followup_message`. Exit status 2 denies; any other
+  failure lets the call through unless the hook sets `failClosed`. Across
+  sources, deny beats ask beats allow.
 
-- Monitor filesystem changes externally during `--print` mode execution
-- Parse JSON output in `stream-json` mode to track tool executions
-- Use MCP servers for some extensibility (though not true per-step hooks)
-
-Investigation shows no equivalent to Claude Code hooks for Time Travel integration.
+Agent Harbor's Time Travel integration for Cursor CLI does not use these
+hooks yet; it monitors the filesystem and parses `stream-json` output.
 
 ### How to skip the initial onboarding screens on first launch of the agent?
 
@@ -275,13 +312,13 @@ cursor-agent mcp disable <identifier>
 ```
 
 **Configuration file format** (`.cursor/mcp.json` or `~/.cursor/mcp.json`):
-
-The exact JSON structure needs to be documented through testing, but likely includes:
-
-- Server identifiers
-- Connection details (stdio command, URL, etc.)
-- Authentication settings
-- Tool configurations
+the standard `{"mcpServers": {"<name>": {…}}}` shape — `command`, `args` and
+`env` for a stdio server, `url` (and `headers`) for a remote one. A plugin's
+`mcp.json` may use `${CURSOR_PLUGIN_ROOT}`. Agent Harbor's Extensions
+translator writes this shape to `.cursor/mcp.json`
+(`crates/ah-agents/src/extensions_translate.rs`). Source:
+<https://docs.grok.com/build/agents-window/plugins> and the local
+`cursor-agent mcp` subcommands, checked 2026-12-04.
 
 **Usage pattern:**
 
@@ -289,8 +326,6 @@ The exact JSON structure needs to be documented through testing, but likely incl
 2. Authenticate if needed: `cursor-agent mcp login <identifier>`
 3. List tools: `cursor-agent mcp list-tools <identifier>`
 4. Use cursor-agent normally; MCP tools will be available
-
-Further investigation needed to document the exact JSON configuration format.
 
 ### Credentials
 
@@ -451,17 +486,16 @@ Notes:
 
 Cursor CLI supports multiple frontier models from various providers:
 
-**Available Models:**
-
-- Claude Sonnet 4, Sonnet 4 Thinking (Anthropic)
-- GPT-5 (OpenAI)
-- Gemini models (Google)
-- Additional models as part of Cursor subscription
+**Available Models:** the account's list, printed by `cursor-agent models`
+or `cursor-agent --list-models`. A model ID accepts bracketed parameters,
+e.g. `'claude-opus-4-8[context=1m,effort=high,fast=false]'`; the config file
+holds `model{modelId,…,maxMode}` and `modelParameters` (local
+`cursor-agent --help`, 2026.11.10-731fb78, checked 2026-12-04).
 
 **Selection Methods:**
 
 1. **Interactive `/model` command**: Type `/model` during a session to see and switch models
-2. **CLI `-m, --model` flag**: Specify model at launch (e.g., `cursor-agent -m sonnet-4`)
+2. **CLI `-m, --model` flag**: Specify model at launch (e.g., `cursor-agent --model '<id>[effort=high]'`)
 
 **Programmatic Model Discovery:**
 
@@ -480,19 +514,40 @@ This endpoint returns recommended models for the background agent.
 ah agent models --agent cursor
 
 # Start with specific model
-ah agent start --agent cursor --model sonnet-4-thinking
+ah agent start --agent cursor --model <id from cursor-agent models>
 ```
 
 ### Skill Files
 
-Cursor discovers skill files from `.cursor/skills/<skill-name>/SKILL.md` in the project directory. Skills are loaded on demand to keep context lean.
+Cursor discovers skill files in `.agents/skills/`, `.cursor/skills/`,
+`~/.agents/skills/` and `~/.cursor/skills/`, and for compatibility in
+`.claude/skills` and `.codex/skills` (and the same under `~`). Frontmatter:
+`name` (must equal the folder name), `description`, `paths` (globs),
+`disable-model-invocation`, `icon`, `color`, `metadata`. A skill is invoked
+with `/name`. Skills are loaded on demand to keep context lean. Source:
+<https://docs.grok.com/build/agents-window/skills>, checked 2026-12-04.
+
+### Commands, rules and subagents
+
+- **Commands:** `.cursor/commands/*.md` (project) and `~/.cursor/commands/`
+  (user), plain Markdown; arguments are appended. The docs steer users to
+  skills (`/migrate-to-skills`).
+- **Rules:** `.cursor/rules/**/*.mdc` with frontmatter `description`, `globs`
+  (comma-separated) and `alwaysApply`; `AGENTS.md` at the root and in
+  subdirectories. See [Cursor.md](Cursor.md#rules).
+- **Subagents:** `.cursor/agents/*.md` (the legacy CLI reads only the project
+  directory); frontmatter `name`, `description`, `model`, `readonly`,
+  `is_background`; there is no `tools` field.
+
+Sources: <https://docs.grok.com/build/agents-window/rules>,
+<https://docs.grok.com/build/agents-window/subagents>, checked 2026-12-04.
 
 Agent Harbor's `supports_skills()` returns `true` for Cursor CLI. When `--use-desktop-skill` is set, the desktop automation skill is written to `.cursor/skills/desktop-automation/SKILL.md`.
 
 ### Known issues and quirks
 
 - **Platform support**: Linux, macOS, Windows - cross-platform
-- **Model availability**: Supports GPT-5, Sonnet-4, Sonnet-4-thinking; requires Cursor subscription
+- **Model availability**: the account's model list (`cursor-agent models`); requires a Cursor subscription
 - **Proprietary**: Source code not publicly available
 - **CI integration**: `--print` mode with `--output-format json` for automation
 - **Security**: Can execute shell commands and modify files; `--force` flag allows commands unless explicitly denied
@@ -538,10 +593,32 @@ cursor-agent --resume <chatId>  # Resume specific chat
 - Use `--print` mode for non-interactive testing
 - Use `--output-format json` for parsing
 - Set `CURSOR_API_KEY` for automated authentication
-- Monitor filesystem changes externally (no built-in hooks)
+- Monitor filesystem changes externally (Agent Harbor does not install `hooks.json` hooks for Cursor CLI yet)
 
 **Limitations for Agent Time Travel**:
 
-- No per-step hooks like Claude Code
+- Agent Harbor does not yet register `hooks.json` hooks (which exist, see [Support for custom hooks](#support-for-custom-hooks))
 - Requires external monitoring for filesystem snapshots
 - Can parse JSON output to track tool executions
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). Only the composer's screen
+is measured; every other field is an assumption or unmeasured (☐ pending
+approval, SAC-M8, 2026-12-10).
+
+| Field              | Declaration                                                                                                                                                                                                                                                                                                                                           |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `cursor-agent --resume <chatId>` (§ Session continuation); not in `session_forker.rs`.                                                                                                                                                                                                                                                                |
+| `quit`             | none measured, so a Cursor CLI session cannot be stopped for an upgrade.                                                                                                                                                                                                                                                                              |
+| `idle_prompt`      | measured on 2026.11.10-731fb78 (SAC-M8 harness, 2026-12-10): `→` and a space after the row's indentation. The composer is a block drawn in a background colour alone: the input row sits between two blank padding rows, with only the model and workspace rows below the block. The slash-command menu points at its selected row with the same `→`. |
+| `turn_end_report`  | the `stop` hook in `~/.cursor/hooks.json` → `ah agent turn-boundary ended` (Agent-Notification-Channel.md § TUI injection).                                                                                                                                                                                                                           |
+| `sub_agent_report` | none known.                                                                                                                                                                                                                                                                                                                                           |
+| `background_store` | unknown.                                                                                                                                                                                                                                                                                                                                              |
+| `watcher_classes`  | unknown.                                                                                                                                                                                                                                                                                                                                              |
+| `rearm`            | unmeasured.                                                                                                                                                                                                                                                                                                                                           |
+| `resume_behavior`  | unmeasured.                                                                                                                                                                                                                                                                                                                                           |
+| `draft`            | measured on 2026.11.10-731fb78: the input row's text. An empty composer shows the placeholder `Add a follow-up` (drawn dim, as is the `→` before it), which reads as empty; a typed line replaces it. A draft of more than one row is not readable. The placeholder before the first turn was not captured.                                           |
+| `quirks`           | the workspace-trust dialog ("Workspace Trust Required", `[a] Trust this workspace`) opens in a folder not yet trusted and takes the key typed at it.                                                                                                                                                                                                  |
+| `tested_versions`  | none: only the composer's screen was measured, on 2026.11.10-731fb78.                                                                                                                                                                                                                                                                                 |

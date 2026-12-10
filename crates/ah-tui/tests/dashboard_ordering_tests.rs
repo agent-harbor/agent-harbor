@@ -45,6 +45,7 @@ fn newest_task_cards_render_first() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let newer = TaskExecution {
@@ -57,6 +58,7 @@ fn newest_task_cards_render_first() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     vm.add_task_card_for_testing(older);
@@ -130,6 +132,7 @@ fn card_task(id: &str, state: TaskState) -> TaskExecution {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     }
 }
 
@@ -279,7 +282,11 @@ async fn test_dashboard_view_model_uses_server_inbox_order() {
     );
     let served = client.get_inbox().await.expect("the server's inbox");
     for item in &served.items {
-        let card = vm.task_cards[card_index(&vm, &item.session.id)].lock().expect("card").clone();
+        let card = vm.task_cards
+            [card_index(&vm, &item.session.as_ref().expect("a session item").id)]
+        .lock()
+        .expect("card")
+        .clone();
         let view = vm.card_inbox_view(&card).expect("a waiting card shows its item");
         assert_eq!(
             view.explanation, item.explanation,
@@ -314,7 +321,11 @@ async fn test_dashboard_view_model_uses_server_inbox_order() {
     })
     .await;
     let served = client.get_inbox().await.expect("the server's inbox");
-    let new_item = served.items.iter().find(|item| item.session.id == new).expect("still waits");
+    let new_item = served
+        .items
+        .iter()
+        .find(|item| item.session.as_ref().expect("a session item").id == new)
+        .expect("still waits");
     assert_eq!(
         new_item.priority,
         SessionPriority::High,
@@ -376,7 +387,7 @@ fn item(
     InboxItem {
         id: format!("{id}@0"),
         kind: InboxItemKind::EndedTurn,
-        session: InboxSessionSummary {
+        session: Some(InboxSessionSummary {
             id: id.to_string(),
             title: None,
             host: None,
@@ -384,7 +395,7 @@ fn item(
             status: SessionStatus::Running,
             label: String::new(),
             handle: None,
-        },
+        }),
         priority,
         effective_priority: priority,
         boost: None,
@@ -398,6 +409,14 @@ fn item(
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        call: None,
+        note: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -475,6 +494,7 @@ fn test_dashboard_inbox_order_golden() {
             degraded: Vec::new(),
             backfill: None,
             unknown: 0,
+            cursor: None,
         });
         vm.change_focus(DashboardFocusState::ExistingTask(card_index(
             &vm, "s-urgent",
@@ -517,6 +537,7 @@ fn inbox_of(
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 

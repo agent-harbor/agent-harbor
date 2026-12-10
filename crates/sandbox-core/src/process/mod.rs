@@ -60,6 +60,9 @@ pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
 use ah_proc_contain::forward_signals;
 mod fs_policy;
+/// The setup helper's part of a nested-sandbox cgroup delegation.
+mod nested_cgroup;
+pub use nested_cgroup::NestedCgroupPlacement;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
 pub mod hosts_only;
@@ -182,12 +185,20 @@ struct LaunchOptions {
     /// [`ProcessManager::with_egress_port_restrictions`]); empty (the
     /// default) narrows nothing.
     egress_port_restrictions: Vec<std::net::SocketAddr>,
+    /// Address ranges the deny-by-default egress chains admit whole, beside
+    /// [`ProcessConfig::egress_allowlist_ips`] (see
+    /// [`ProcessManager::with_egress_allowlist_networks`]).
+    egress_allowlist_networks: Vec<EgressNetwork>,
     /// The directory of the Agent Harbor daemon this launch belongs to (see
     /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
     /// from this process's environment.
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
+    /// Place the workload in a delegated cgroup subtree with its own cgroup
+    /// namespace and a writable `cgroup2` mount, so a sandbox can run inside
+    /// it (see [`ProcessManager::with_nested_cgroup_delegation`]).
+    nested_cgroup: Option<NestedCgroupPlacement>,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -687,9 +698,7 @@ fn build_egress_port_restriction_nft_ruleset(allowed: &[std::net::SocketAddr]) -
 /// denied (deny-by-default, never open).
 ///
 /// Pure/string-only so it can be unit-tested without a namespace.
-fn build_egress_nft_ruleset(allow_ips: &[std::net::IpAddr]) -> String {
-    use std::net::IpAddr;
-
+fn build_egress_nft_ruleset(allow: &[EgressNetwork]) -> String {
     let mut rules = String::new();
     rules.push_str("table inet ah_egress {\n");
     rules.push_str("  chain output {\n");
@@ -703,15 +712,93 @@ fn build_egress_nft_ruleset(allow_ips: &[std::net::IpAddr]) -> String {
     rules.push_str(&format!(
         "    ip daddr {SLIRP_DNS_ADDR} tcp dport 53 accept\n"
     ));
-    for ip in allow_ips {
-        match ip {
-            IpAddr::V4(v4) => rules.push_str(&format!("    ip daddr {v4} accept\n")),
-            IpAddr::V6(v6) => rules.push_str(&format!("    ip6 daddr {v6} accept\n")),
-        }
+    for network in allow {
+        rules.push_str(&format!("    {} accept\n", network.nft_match()));
     }
     rules.push_str("  }\n");
     rules.push_str("}\n");
     rules
+}
+
+/// One address range the deny-by-default egress chains admit: an address
+/// and a prefix length (a CIDR block, RFC 4632,
+/// <https://www.rfc-editor.org/rfc/rfc4632>; RFC 4291 for IPv6). A single
+/// address is the full-length prefix ([`From<IpAddr>`](EgressNetwork::from)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EgressNetwork {
+    addr: std::net::IpAddr,
+    prefix_len: u8,
+}
+
+impl EgressNetwork {
+    /// `addr/prefix_len`. The prefix may not exceed the family's address
+    /// length, and the address must be the range's first address (no host
+    /// bits set), so a range has one spelling.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] naming the range.
+    pub fn new(addr: std::net::IpAddr, prefix_len: u8) -> Result<Self> {
+        let bits: u8 = if addr.is_ipv4() { 32 } else { 128 };
+        if prefix_len > bits {
+            return Err(Error::Config(format!(
+                "egress network {addr}/{prefix_len}: the prefix exceeds {bits} bits"
+            )));
+        }
+        let host_bits_set = match addr {
+            std::net::IpAddr::V4(v4) => {
+                let value = u32::from(v4);
+                prefix_len < 32 && value & (u32::MAX >> prefix_len) != 0
+            }
+            std::net::IpAddr::V6(v6) => {
+                let value = u128::from(v6);
+                prefix_len < 128 && value & (u128::MAX >> prefix_len) != 0
+            }
+        };
+        if host_bits_set {
+            return Err(Error::Config(format!(
+                "egress network {addr}/{prefix_len}: host bits are set"
+            )));
+        }
+        Ok(Self { addr, prefix_len })
+    }
+
+    /// The range's first address.
+    pub fn addr(&self) -> std::net::IpAddr {
+        self.addr
+    }
+
+    /// The prefix length.
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// The nftables match for a destination in this range
+    /// (`ip daddr 10.0.0.0/8`, `ip6 daddr 2001:db8::1`).
+    pub(crate) fn nft_match(&self) -> String {
+        let family = if self.addr.is_ipv4() { "ip" } else { "ip6" };
+        let full = if self.addr.is_ipv4() { 32 } else { 128 };
+        if self.prefix_len == full {
+            format!("{family} daddr {}", self.addr)
+        } else {
+            format!("{family} daddr {}/{}", self.addr, self.prefix_len)
+        }
+    }
+}
+
+impl From<std::net::IpAddr> for EgressNetwork {
+    fn from(addr: std::net::IpAddr) -> Self {
+        Self {
+            addr,
+            prefix_len: if addr.is_ipv4() { 32 } else { 128 },
+        }
+    }
+}
+
+impl std::fmt::Display for EgressNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix_len)
+    }
 }
 
 /// `capget(2)`/`capset(2)` header, version 3 (64-bit capability sets in two
@@ -1297,6 +1384,21 @@ impl ProcessManager {
         }
     }
 
+    /// Let the workload start sandboxes of its own
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.2). The setup
+    /// helper enters `placement.job` before it unshares, adds a cgroup
+    /// namespace (rooted there) to the unshare, moves into
+    /// `placement.workload` before it forks the namespace init, and the init
+    /// mounts a writable `cgroup2` at `/sys/fs/cgroup` once the tree is
+    /// sealed. The caller must not attach the launcher to the sandbox's
+    /// cgroup. The launch is refused without a user, mount and PID namespace
+    /// and the full sandbox tree, and with the minimal `/dev` or the
+    /// deny-risky filter, which would leave a nested sandbox unable to start.
+    pub fn with_nested_cgroup_delegation(mut self, placement: NestedCgroupPlacement) -> Self {
+        self.launch_options.nested_cgroup = Some(placement);
+        self
+    }
+
     /// Restrict name resolution to a synthesized `/etc/hosts` that maps each
     /// of `names` (and `localhost`) to the loopback address.
     ///
@@ -1341,6 +1443,26 @@ impl ProcessManager {
     pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
         self.launch_options.egress_port_restrictions = allowed;
         self
+    }
+
+    /// Admit these address ranges (CIDR blocks, RFC 4632) through the
+    /// deny-by-default egress allowlist, beside
+    /// [`ProcessConfig::egress_allowlist_ips`] and the hosts the filtering
+    /// resolver admits. A non-empty list installs the allowlist firewall on
+    /// its own (the static path when no host allowlist is set), so the
+    /// workload reaches these ranges and nothing else; it is meaningful only
+    /// with [`ProcessConfig::allow_internet`], and installing the firewall
+    /// fails the launch closed.
+    pub fn with_egress_allowlist_networks(mut self, networks: Vec<EgressNetwork>) -> Self {
+        self.launch_options.egress_allowlist_networks = networks;
+        self
+    }
+
+    /// Whether the static (EX8) allowlist firewall has anything to admit:
+    /// pre-resolved addresses or address ranges.
+    fn has_static_egress_allowlist(&self) -> bool {
+        !self.config.egress_allowlist_ips.is_empty()
+            || !self.launch_options.egress_allowlist_networks.is_empty()
     }
 
     /// Name the directory of the Agent Harbor daemon this launch belongs to:
@@ -1653,6 +1775,10 @@ impl ProcessManager {
             prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
         }
 
+        if self.launch_options.nested_cgroup.is_some() {
+            self.check_nested_delegation_preconditions()?;
+        }
+
         // A read-only bind is asked for to replace what the workload sees at a
         // path (a recording stub over `/usr/bin/rm`, see
         // specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
@@ -1719,6 +1845,40 @@ impl ProcessManager {
         }
 
         Ok(prepared)
+    }
+
+    /// Refuse a nested-sandbox delegation the rest of the launch would make
+    /// useless or unsafe (§31.1), naming what is missing.
+    fn check_nested_delegation_preconditions(&self) -> Result<()> {
+        let refuse = |why: &str| {
+            Err(Error::Config(format!(
+                "a sandbox that allows nesting {why}"
+            )))
+        };
+        let ns = self.namespace_config.as_ref();
+        if !ns.is_some_and(|c| c.user_ns && c.mount_ns && c.pid_ns) {
+            return refuse(
+                "needs a user, mount and PID namespace: the cgroup namespace it delegates is \
+                 owned by the sandbox's user namespace, and its cgroup2 is mounted in its \
+                 mount namespace",
+            );
+        }
+        if self.mount_namespace_scope != MountNamespaceScope::Sandbox {
+            return refuse("needs the full sandbox mount tree");
+        }
+        if self.launch_options.minimal_dev {
+            return refuse(
+                "cannot use the minimal /dev, which has no /dev/net/tun for a nested \
+                 sandbox's network",
+            );
+        }
+        if self.launch_options.deny_risky_syscalls {
+            return refuse(
+                "cannot install the deny-risky seccomp filter, which denies the unshare(2) \
+                 every nested sandbox needs",
+            );
+        }
+        Ok(())
     }
 
     /// Compile the deny-risky seccomp filter into cBPF instructions.
@@ -2451,6 +2611,13 @@ impl ProcessManager {
         if config.net_ns {
             flags |= CloneFlags::CLONE_NEWNET;
         }
+        // A sandbox that allows nesting gets a cgroup namespace rooted at the
+        // delegated `job/` cgroup, which the setup helper entered before this
+        // call (`nested_cgroup`). Unshared together with the user namespace,
+        // it is owned by it, so the sandbox init may mount a cgroup2 in it.
+        if self.launch_options.nested_cgroup.is_some() {
+            flags |= CloneFlags::CLONE_NEWCGROUP;
+        }
 
         if !flags.is_empty() {
             unshare(flags).map_err(|e| {
@@ -2960,6 +3127,12 @@ impl ProcessManager {
         // workspace at `$HOME`, a `--mount-rw ~/.config`) re-opens it. What
         // it mounts is read-only, or a bind that copies the sealed flags.
         self.protect_agent_harbor_config(&prepared.protected_config)?;
+
+        // A sandbox that allows nesting: its delegated cgroup2 goes in after
+        // the sealing, so it is the one writable mount of `/sys` (§31.2).
+        if self.launch_options.nested_cgroup.is_some() {
+            nested_cgroup::mount_delegated_cgroupfs()?;
+        }
 
         Ok(())
     }
@@ -3863,10 +4036,10 @@ impl ProcessManager {
     /// session rather than running with unrestricted network. Returning `Ok`
     /// means the deny-by-default ruleset is active.
     fn setup_egress_firewall(&self) -> Result<()> {
-        let admitted = self.egress_admitted_ips();
+        let admitted = self.egress_admitted();
         let ruleset = build_egress_nft_ruleset(&admitted);
         info!(
-            "Installing per-host egress allowlist firewall ({} allowed IP(s))",
+            "Installing per-host egress allowlist firewall ({} allowed address range(s))",
             admitted.len()
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
@@ -3944,7 +4117,7 @@ impl ProcessManager {
         let ruleset = dns_filter::build_dynamic_egress_nft_ruleset(
             upstream,
             dns_filter::RESOLVER_FW_MARK,
-            &self.egress_admitted_ips(),
+            &self.egress_admitted(),
         );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
         self.load_nft_ruleset(&ruleset)?;
@@ -3970,7 +4143,8 @@ impl ProcessManager {
     }
 
     /// The addresses the deny-by-default egress chains (EX8 and EX8b) admit
-    /// whole: [`ProcessConfig::egress_allowlist_ips`], and [`SLIRP_HOST_ADDR`]
+    /// whole: [`ProcessConfig::egress_allowlist_ips`], the
+    /// [`ProcessManager::with_egress_allowlist_networks`] ranges, and [`SLIRP_HOST_ADDR`]
     /// when the launch names host loopback ports.
     ///
     /// Every `output` base chain on the hook judges a packet, and an `accept`
@@ -3983,13 +4157,24 @@ impl ProcessManager {
     /// the address whole here is narrowed by the host loopback chain
     /// ([`build_host_loopback_nft_ruleset`]), which drops every other port of
     /// it, so nothing but the named ports opens.
-    fn egress_admitted_ips(&self) -> Vec<std::net::IpAddr> {
-        let mut ips = self.config.egress_allowlist_ips.clone();
-        let host = std::net::IpAddr::V4(SLIRP_HOST_ADDR);
-        if !self.launch_options.host_loopback_ports.is_empty() && !ips.contains(&host) {
-            ips.push(host);
+    fn egress_admitted(&self) -> Vec<EgressNetwork> {
+        let mut admitted: Vec<EgressNetwork> = self
+            .config
+            .egress_allowlist_ips
+            .iter()
+            .copied()
+            .map(EgressNetwork::from)
+            .collect();
+        for network in &self.launch_options.egress_allowlist_networks {
+            if !admitted.contains(network) {
+                admitted.push(*network);
+            }
         }
-        ips
+        let host = EgressNetwork::from(std::net::IpAddr::V4(SLIRP_HOST_ADDR));
+        if !self.launch_options.host_loopback_ports.is_empty() && !admitted.contains(&host) {
+            admitted.push(host);
+        }
+        admitted
     }
 
     /// Narrow the host loopback slirp4netns kept to
@@ -4593,6 +4778,72 @@ mod tests {
             with_ns()
                 .with_filesystem_config(fs(vec![(path_str.clone(), path_str)]))
                 .with_pinned_bind(&pinned)
+                .prepare_launch()
+                .is_ok()
+        );
+    }
+
+    /// A sandbox that allows nesting (Local-Sandboxing-on-Linux §31.1) is
+    /// refused before anything forks when the rest of the launch would make
+    /// the delegation useless: no user, mount and PID namespace, a partial
+    /// mount tree, the minimal `/dev` (no `/dev/net/tun`), the deny-risky
+    /// filter (no `unshare`). Control: the full sandbox is accepted.
+    #[test]
+    fn nested_delegation_refuses_launches_that_could_not_nest() {
+        let placement = NestedCgroupPlacement {
+            job: "/sys/fs/cgroup/sbx-test/job".into(),
+            workload: "/sys/fs/cgroup/sbx-test/job/workload".into(),
+        };
+        let full_ns = || NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            ..NamespaceConfig::default()
+        };
+        let nested =
+            |manager: ProcessManager| manager.with_nested_cgroup_delegation(placement.clone());
+        let refused = |manager: ProcessManager, why: &str| {
+            matches!(
+                manager.prepare_launch(),
+                Err(Error::Config(m)) if m.contains("allows nesting") && m.contains(why)
+            )
+        };
+        assert!(refused(
+            nested(ProcessManager::new()),
+            "user, mount and PID"
+        ));
+        assert!(refused(
+            nested(
+                ProcessManager::new().with_namespace_config(NamespaceConfig {
+                    pid_ns: false,
+                    ..full_ns()
+                })
+            ),
+            "user, mount and PID"
+        ));
+        assert!(refused(
+            nested(
+                ProcessManager::new()
+                    .with_namespace_config(full_ns())
+                    .with_mount_namespace_scope(MountNamespaceScope::PathPreservingViewOnly)
+            ),
+            "full sandbox mount tree"
+        ));
+        assert!(refused(
+            nested(ProcessManager::new().with_namespace_config(full_ns()).with_minimal_dev()),
+            "/dev/net/tun"
+        ));
+        #[cfg(feature = "seccomp")]
+        assert!(refused(
+            nested(
+                ProcessManager::new()
+                    .with_namespace_config(full_ns())
+                    .with_risky_syscalls_denied(true)
+            ),
+            "unshare(2)"
+        ));
+        assert!(
+            nested(ProcessManager::new().with_namespace_config(full_ns()))
                 .prepare_launch()
                 .is_ok()
         );

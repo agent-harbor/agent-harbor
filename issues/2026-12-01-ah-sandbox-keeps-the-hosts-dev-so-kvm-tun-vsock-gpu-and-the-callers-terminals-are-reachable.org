@@ -1,0 +1,82 @@
+#+TITLE: ah sandbox keeps the host's /dev, so /dev/kvm, /dev/net/tun, vsock, GPU nodes and the caller's terminals are reachable from every sandbox job
+# cspell:words vhost TIOCSTI tiocsti
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor agents (read of crates/ah-cli/src/sandbox.rs, crates/sandbox-core, crates/sandbox-devices, tests/vm-enforcement), Linux workstation
+  :area: crates/sandbox-core process/mod.rs hide_prohibited_devices, crates/sandbox-devices, tests/vm-enforcement/src/kvm_device_tester.rs
+  :severity: high (every REST sandbox job is a CI runner; host devices and the caller's terminals are reachable)
+  :END:
+
+* Observed
+
+  Found by reading the code while drafting the sandbox-job Docker/KVM
+  amendment. No sandbox was run.
+
+  - =ah sandbox= (and so every REST =local-sandbox= job) builds its sandbox
+    with =create_sandbox=, which does not request the minimal =/dev=
+    (=with_minimal_dev= is used only by =SessionSandbox=). The workload sees
+    the host's =/dev=, minus what =hide_prohibited_devices= covers:
+    =/dev/mem=, =/dev/kmem=, =/dev/port=, and =/dev/fuse= when containers are
+    not allowed. =/dev/kvm= is not in either list.
+  - =--allow-kvm= reaches only =Sandbox::with_vm_devices= /
+    =with_container_and_vm_devices=. =sandbox_devices::DeviceManager= then only
+    logs whether =/dev/kvm= exists (=setup_kvm_devices=). Nothing hides or
+    exposes a node.
+  - On NixOS =/dev/kvm= is =crw-rw-rw- root kvm=. So a job launched with
+    =allowKvm: false= can open =/dev/kvm=.
+  - The same applies to =/dev/vhost-vsock= and =/dev/vsock= where the host
+    has them. vsock is a channel outside the network namespace. The
+    session-sandbox seccomp filter blocks =AF_VSOCK= for that reason, but
+    =ah sandbox= in static mode installs no filter.
+  - Beyond KVM, the same host =/dev= holds =/dev/net/tun=, GPU render nodes
+    and the launching user's terminals in =/dev/pts=. sandbox-core's own
+    documentation of =LaunchOptions::minimal_dev= (process/mod.rs ~157-167)
+    names these: a read-only mount does not apply to device I/O, and a
+    workload that can write to a =/dev/pts= terminal can, where the kernel
+    still allows =TIOCSTI= (=dev.tty.legacy_tiocsti=; always before Linux
+    6.2), type commands into that user's shell. That option exists and the
+    delegated agent session sets it; =ah sandbox= does not. Confirmed on
+    nixos-ci-bare-001: =/dev/kvm= is =crw-rw-rw-=.
+  - M8's =kvm_device_tester= reports success when =/dev/kvm= is accessible
+    *and* when it is not, so it cannot catch this.
+
+* Expected
+
+  Local-Sandboxing-on-Linux.md §9 and §13 make =/dev/kvm= an opt-in
+  (=--allow-kvm=). specs/CLI/sandbox.md describes =--allow-kvm= as the toggle
+  for exposing =/dev/kvm=. With =no=, the device must not be openable inside
+  the sandbox. The proposed amendment (§23.2, 2026-12-01) states this and
+  names the failing-first tests =t_ah_sandbox_job_kvm_hidden_without_allow_kvm=
+  and =t_ah_sandbox_job_kvm_boots_tiny_guest=.
+
+* Notes
+
+  Give =ah sandbox= the minimal =/dev= the session sandbox already uses
+  (=with_minimal_dev=), and add back only what a flag allows: =/dev/kvm=
+  with =--allow-kvm=, =/dev/fuse= with containers; never =vhost-*=, =vsock=
+  or the caller's =/dev/pts=. This does not wait for the Docker/KVM
+  amendment (§23.2, proposed); that amendment builds on it. Then replace the
+  vacuous tester assertion with one that fails when the observed access does
+  not match the flag.
+
+* Measured (2026-12-08)
+
+  An in-sandbox probe opened =/dev/kvm= read-write
+  (=( exec 3<>/dev/kvm )=) and recorded its device numbers with =stat -L=.
+  It ran through the real =ah= binary (=CARGO_BIN_EXE_ah=, built by the test
+  harness from the agent-harbor =sbp= branch, working tree on d24a162d0a,
+  Linux):
+
+  #+begin_example
+  host control:                       dev_kvm=a:e8,open
+  ah sandbox --allow-kvm no:          dev_kvm=a:e8,open
+  ah agent start --allow-kvm no:      dev_kvm=a:e8,open
+  #+end_example
+
+  So =--allow-kvm no= leaves the host's =/dev/kvm= openable on both Linux
+  =local= launch paths. The other fields the same probe measured are in the
+  2026-12-09 issues it links, starting with
+  [[file:2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org]].

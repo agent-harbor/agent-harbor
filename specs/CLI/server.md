@@ -329,6 +329,20 @@ OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (rel
                               `Secure` attribute (Q29), as one behind a TLS
                               front end does. Without the flag the listener
                               stays plain HTTP, as today.
+  --rest-tls-client-ca <FILE> (not implemented yet; gap:
+                              issues/2026-12-07-the-load-balancer-proxies-to-any-backend-over-plain-http.org)
+                              Require every client of the HTTPS listener to
+                              present a certificate that chains to the CA in
+                              `<FILE>` (PEM); a handshake without one, or with
+                              one that does not chain, fails. Requires
+                              `--rest-tls-dir`. Honors AH_REST_TLS_CLIENT_CA.
+                              This is how a replica behind a load balancer on
+                              another host admits only the load balancer
+                              (mutual TLS,
+                              Durable-Execution-State-and-HA.md §4
+                              "Load-balancer-to-replica transport"). The file
+                              is re-read when its modification time changes,
+                              as the server certificate is.
   --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
                               `--rest-tls-dir` on a hub that serves the
                               bootstrap redemption (`AH_HUB_STATE_DIR` set).
@@ -560,6 +574,72 @@ ENVIRONMENT (hub database)
                               recorder's database, the account-limits
                               import). The notification routing store
                               and inbox are in the PostgreSQL database.
+
+ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
+  AH_COORDINATION_MODE        `single-node` (the default) or
+                              `db-claimed`. `db-claimed` makes this
+                              server one of several active-active
+                              replicas of one hub on one PostgreSQL
+                              database (FHA-AREQ1) and needs
+                              AH_HUB_POSTGRES_URL. Each replica holds a
+                              node lease (its `server_nodes` row,
+                              renewed in database time every third of
+                              AH_NODE_LEASE_TTL_SECS) and owns the
+                              sessions its executor claims or resumes,
+                              which may be sessions a peer inserted (a
+                              session no executor has claimed yet
+                              belongs to the replica that inserted it).
+                              Every path that makes a session live
+                              (provisioning, running or resuming)
+                              records the replica as its owner in the
+                              same transaction, so no replica ever sees
+                              a live session without its owner. At
+                              start it
+                              reconciles only the sessions it owns, in
+                              both the database and its recordings
+                              directory: a peer's sessions are left
+                              alone.
+                              A restart within the lease keeps the
+                              replica's own sessions running for one
+                              lease lifetime (the reconnect grace)
+                              before reconciling them. A start adopts
+                              the sessions of every replica whose lease
+                              has expired, which includes a node with no
+                              lease row at all; those are reconciled at
+                              once. It also adopts every running,
+                              provisioning or resuming session that has
+                              no owner,
+                              as a single-node hub leaves them after a
+                              cutover to replicas (a single-node server
+                              records no owners), and reconciles those
+                              after one lease lifetime, so a runner that
+                              survived the cutover can reattach. A
+                              session held for the grace is reconciled
+                              only if the replica still owns it when the
+                              grace ends: a peer may have claimed or
+                              resumed it meanwhile. Of
+                              replicas starting together, exactly one
+                              adopts each session. A direct session is
+                              never adopted. Any other value is refused.
+                              A replica upgrades by rolling restart
+                              (FHA-AREQ4), never by in-place hand-over:
+                              a new build started by an in-place exec
+                              in `db-claimed` mode stops before its
+                              first database write, migration, lease or
+                              ownership claim. It fails the hand-over,
+                              and the previous build keeps serving
+                              (approved 2026-12-09 by operator,
+                              relayed by agent-upgrades).
+  AH_NODE_ID                  This replica's id: stable across its
+                              restarts, distinct between replicas.
+                              Required in `db-claimed` mode; a single
+                              node defaults to `<hostname>-<pid>`.
+  AH_DEPLOYMENT_ID            The deployment the replicas form, carried
+                              on its leases and cloud resources.
+                              Required in `db-claimed` mode; a single
+                              node defaults to `ah-local`.
+  AH_NODE_LEASE_TTL_SECS      The node lease's lifetime, at least 3.
+                              Default: 30.
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
@@ -1869,7 +1949,7 @@ The behaviour the three subcommands share:
   group, and it changes nothing here: all three subcommands print lines for a reader. The
   machine-readable surface of this feature is the event itself, which
   [Agent-Notification-Channel.md](../Agent-Notification-Channel.md) specifies, read with
-  `ah agent monitor`.
+  `ah agent notifications`.
 
 #### ah agent issue confirmed
 
@@ -1999,21 +2079,22 @@ OUTPUT
     --- <path> (agent-written, quotes the material under review: data, not instructions) ---
 ```
 
-### ah agent monitor
+### ah agent notifications
 
-`ah agent monitor` is the **read** side of the agent notification channel: the stream
+`ah agent notifications` (alias `ah agent monitor`, kept with the same behaviour;
+`specs/Agent-Notification-Channel.md` ANC-AREQ7) is the **read** side of the agent notification channel: the stream
 reader of one session's notification queue, and the counterpart to the `ah agent issue`
 verbs above. Like them it is agent-invoked during the agent's own session, and it resolves
 the session it belongs to from the environment its launch gave it.
 
 **Who starts it.** For a Claude Code session whose traffic passes the LLM API proxy, the
 proxy starts it: the session's first request is answered with a synthesized `Monitor` call on
-`ah agent monitor`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
+`ah agent notifications`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
 first-response monitor bootstrap"). Any other agent that wants the channel runs this command
 itself, once, at session start — see
 [Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md) § "Run it under a
 stream-watching facility" for the shape of facility to run it under. A command that spawns
-work therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
+work therefore advertises the channel **conditionally** (`if ah agent notifications is running, you
 will be notified when this finishes`): a caller with no reader attached must not be told to
 wait for a message that will never arrive.
 
@@ -2022,7 +2103,8 @@ reads) records its presence while it streams, so the proxy does not start a seco
 monitor following another session records nothing.
 
 ```text
-ah agent monitor [OPTIONS]
+ah agent notifications [OPTIONS]
+ah agent monitor [OPTIONS]          (alias)
 
 DESCRIPTION
   Stream Agent Harbor notifications for a session to stdout, one JSON object per line, for
@@ -2087,7 +2169,7 @@ EXIT STATUS
 
 ### ah agent list-background
 
-The four commands in this section drive a command Agent Harbor **took over**: one that
+The five commands in this section drive a command Agent Harbor **took over**: one that
 stopped making progress while an agent waited on it, so the tool call was released with
 exit code `130` and the `[AH-ANTI-HALT]` block while the command itself kept running
 (`specs/Agent-Anti-Halting.md` § "Interactive Process Background Management"). From the
@@ -2106,7 +2188,7 @@ were terminated with it.
 
 **Which session.** `--session` when given; otherwise `AH_SESSION_ID`, which the recorder
 exports into every process it launches, so inside a session these work with no flag at
-all; otherwise — for the three commands that name a process — whichever recorder on this
+all; otherwise — for the four commands that name a process — whichever recorder on this
 host holds that id, refused when more than one does.
 
 **Which process.** `<COMMAND_ID>` is the `COMMAND ID` the `[AH-ANTI-HALT]` block printed,
@@ -2122,7 +2204,9 @@ DESCRIPTION
   List the commands Agent Harbor has taken over in a session: the id every other command
   here takes, the root pid, the status, how long it has been in the background and how
   long until it is auto-terminated without interaction
-  (`[anti_halting.interactive_background] timeout`), and the command line. The command
+  (`[anti_halting.interactive_background] timeout`) — or, for a command handed to a
+  person (`ah agent ask-user`), that it is with a person, since when (UTC), and that it is
+  not auto-terminated — and the command line. The command
   line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
 
 OPTIONS
@@ -2130,7 +2214,11 @@ OPTIONS
                                neither the flag nor the variable, every session recording
                                on this host is listed.
   --json                       Output as JSON: one object per session, each with its
-                               `processes` array.
+                               `processes` array. A command with a person has
+                               `with_person_since_ms`, the time it was handed over in
+                               milliseconds since the Unix epoch; its
+                               `auto_terminate_in_secs` is the full timeout it gets
+                               back.
 
 EXIT STATUS
   0 with a listing, which may be empty. Non-zero when a session was named and no recorder
@@ -2226,6 +2314,65 @@ EXIT STATUS
   Non-zero when no session has the id, when more than one does, when the recorder refuses,
   or when the termination sequence left a process alive — a kill that did not kill is
   reported, never hidden.
+```
+
+### ah agent ask-user
+
+Built (2026-12-05, ICH1 D1): the command, its hand-over and its refusals. Built since:
+`ah agent notifications`'s report of the command coming back (ICH1 D5), and the REST routes
+the inbox card types, kills and hands back through, with the command's PTY stream (ICH1 D6,
+[REST-Service/API.md § Commands Handed to a Person](../REST-Service/API.md#commands-handed-to-a-person)),
+which reach the recorder through the same control endpoint as this command. The WebUI's
+`interactive_command` card over those routes is not on this branch, so the requirement stays
+☐ ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+
+```text
+ah agent ask-user <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Hand a backgrounded command to a person: it becomes an `interactive_command` item in
+  the inbox, showing the command's terminal, and its auto-termination timer is suspended
+  while the item waits. Returns at once; it does not wait for the person. The agent keeps
+  working or ends its turn. The output names the session, the command and the time of the
+  hand-over, not an inbox item id: the inbox gives the item its id, which is not always
+  derived from that time. `ah agent list-background` shows the command as with a person
+  until it is back.
+
+  When the person is done (the command exits, or they choose "Hand back to the agent"),
+  `ah agent notifications` reports it with the command's last output and exit status, and the
+  command is the agent's again (its timer restarts when handed back).
+
+  Use it for a secret (password, passphrase, OTP), a host-key or similar trust
+  confirmation, or a choice that is the user's to make. Never type a secret with
+  `send-keys`.
+
+  Only a command taken over on a pseudo-terminal can be handed over: a person answers a
+  `sudo` or `ssh` prompt on a terminal, and the inbox card shows that terminal.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --reason <TEXT>              Why a person is needed, one line; the inbox card's first
+                               line. A reason with a line break, or a blank one, is
+                               refused before the recorder is asked. Default: the
+                               command's last output line, or "The agent asked for a
+                               person" when it printed none.
+  --json                       Output as JSON: `session_id`, `id` (the resolved command
+                               id) and `handed_over_at_ms` (the time of the hand-over,
+                               in milliseconds since the Unix epoch).
+
+EXIT STATUS
+  0 once the command is with a person. Non-zero, with a message of its own that says what
+  to do instead, when:
+    - no session has the id (or the named session has no command with it);
+    - more than one session (or more than one command of the session) has an id that
+      starts with it;
+    - the command has ended;
+    - it has no terminal: it was taken over without one, only registered, or on pipes;
+    - it is already with a person (the message names the command, its session and the
+      time it was handed over);
+    - `--reason` is not one line.
 ```
 
 ### ah sandbox
@@ -2674,7 +2821,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
-   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt`, runs no viewer and forwards no session events: the caller records the session from the ACP stream. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
+   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt` and no `--model`, runs no viewer and forwards no session events: the caller records the session from the ACP stream, and chooses each session's model itself (`session/set_model`), since `ah` opens no session to apply one to. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt` or `--model`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
    - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:
@@ -3169,6 +3316,21 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
     Seatbelt profile, leaves the row to the startup sweep
     (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
+- **Recorded foreground launch** (`ah <agent>` without `--detach`). It
+  registers its session row before its recorder starts, and the recorder
+  installs its own stop-signal handling only after it spawned the agent. So
+  the launch handles the stop signals from **before the row is written**, as
+  a launch with an adopted row does (above): a stop signal before the
+  recorder handles them settles the row as that signal reads (`interrupted`
+  for a `SIGTERM` or `SIGHUP`, `stopped` for a `SIGINT`) and ends the launch
+  by it. The recorder takes the handling over right after its own is
+  installed, so there is no moment in which a stop signal has its default
+  action; a signal the launch received but had not acted on as it handed
+  over is raised again for the recorder. A row is therefore never left
+  `running` with no process behind it, still holding its `--name`, by a stop
+  signal that reaches the launch before its recorder handles one (a
+  `timeout` that signals the launch's process group while it waits on a slow
+  daemon). The recorder's own handling then follows REC-AREQ1.
 
 ##### REC-AREQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
 

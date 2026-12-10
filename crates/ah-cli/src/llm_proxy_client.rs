@@ -1574,35 +1574,50 @@ fn server_llm_proxy_scope_is_operators(scope: config_core::provenance::Scope) ->
 }
 
 /// The server `[llm-proxy]` section `ah server start` applies
-/// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)"): the
-/// `llm-proxy.allow-plain-http` of the merged configuration, when the layer
-/// that set it is one the operator controls
-/// ([`server_llm_proxy_scope_is_operators`]); a value from any other layer is
-/// ignored with a warning and the refusal stays on.
+/// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)"):
+/// `llm-proxy.allow-plain-http`, `llm-proxy.persist-usage` and
+/// `llm-proxy.usage-retention-days` of the merged configuration, each only
+/// when the layer that set it is one the operator controls
+/// ([`server_llm_proxy_scope_is_operators`]). A key set by any other layer is
+/// ignored with a warning, and the server keeps its default for it (the
+/// plain-HTTP refusal on, usage records in memory only, 30 days).
 pub fn server_llm_proxy_section(
     config: &crate::config::ConfigResult,
 ) -> ah_rest_server::config::TomlLlmProxyConfig {
-    let section = config.config.llm_proxy();
-    if section.is_some_and(|section| section.allow_plain_http) {
-        // A layer that changed the key itself is recorded under its dotted
-        // path; a layer that brought the whole section, under the section.
-        let winner = config
+    let mut server =
+        ah_rest_server::config::TomlLlmProxyConfig::from_ah_config(config.config.llm_proxy());
+    // A layer that changed the key itself is recorded under its dotted path;
+    // a layer that brought the whole section, under the section.
+    let from_operator = |key: &str| {
+        config
             .provenance
             .winner
-            .get("llm-proxy.allow-plain-http")
+            .get(&format!("llm-proxy.{key}"))
             .or_else(|| config.provenance.winner.get("llm-proxy"))
-            .copied();
-        if !winner.is_some_and(server_llm_proxy_scope_is_operators) {
-            tracing::warn!(
-                scope = ?winner,
-                "ignoring [llm-proxy] allow-plain-http for this server: it comes from a layer \
-                 the server does not take it from (only the system and user configuration \
-                 files, the environment and the command line); the plain-HTTP refusal stays on"
-            );
-            return ah_rest_server::config::TomlLlmProxyConfig::from_ah_config(None);
-        }
+            .copied()
+            .is_some_and(server_llm_proxy_scope_is_operators)
+    };
+    let ignore = |key: &str, keeps: &str| {
+        tracing::warn!(
+            key = %format!("llm-proxy.{key}"),
+            "ignoring this [llm-proxy] key for this server: it comes from a layer the server \
+             does not take it from (only the system and user configuration files, the \
+             environment and the command line); {keeps}"
+        );
+    };
+    if server.allow_plain_http == Some(true) && !from_operator("allow-plain-http") {
+        ignore("allow-plain-http", "the plain-HTTP refusal stays on");
+        server.allow_plain_http = None;
     }
-    ah_rest_server::config::TomlLlmProxyConfig::from_ah_config(section)
+    if server.persist_usage == Some(true) && !from_operator("persist-usage") {
+        ignore("persist-usage", "usage records stay in memory only");
+        server.persist_usage = None;
+    }
+    if server.usage_retention_days.is_some() && !from_operator("usage-retention-days") {
+        ignore("usage-retention-days", "the default retention applies");
+        server.usage_retention_days = None;
+    }
+    server
 }
 
 /// [`server_llm_proxy_section`] of the configuration loaded now, for a server
@@ -1746,6 +1761,94 @@ impl ServerCertVerifier for AnyServerCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A [`crate::config::ConfigResult`] merged from a user configuration
+    /// file and, when given, a repository's `.agents/config.toml`, both in
+    /// `dir`: real files through `config-core`'s loader, so each value's
+    /// winning layer is recorded as it is for `ah server start`.
+    fn config_from_files(
+        dir: &std::path::Path,
+        user_toml: &str,
+        repo_toml: Option<&str>,
+    ) -> crate::config::ConfigResult {
+        use config_core::paths::Paths;
+        let repo = repo_toml.map(|text| {
+            let path = dir.join("repo.toml");
+            std::fs::write(&path, text).unwrap();
+            path
+        });
+        let paths = Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("user.toml"),
+            repo,
+            repo_user: None,
+            cli_config: None,
+        };
+        std::fs::write(&paths.user, user_toml).unwrap();
+        let resolved = config_core::load_all_with_injected(&paths, None, &[]).expect("resolve");
+        crate::config::ConfigResult {
+            effective: resolved.sandbox_effective_config(),
+            config: serde_json::from_value(resolved.json.clone()).expect("typed config"),
+            clamped_keys: crate::security_floor::ClampedConsumerKeys::resolve(
+                &resolved.provenance,
+                ah_config_types::policy_floor::SessionPolicy::UNRESTRICTED,
+            ),
+            provenance: resolved.provenance,
+            resolved_json: resolved.json,
+            paths,
+            conflicts: resolved.conflicts,
+            command_execution: Default::default(),
+            layer_errors: resolved.layer_errors,
+            sandbox_clamp: Default::default(),
+            workspace: None,
+            db_workspace: None,
+            builtin_defaults: Vec::new(),
+        }
+    }
+
+    /// LRC-AREQ7 (`specs/Configuration.md` § "`[llm-proxy]` Section
+    /// (server)"): `ah server start` takes `persist-usage` and
+    /// `usage-retention-days` from the server's own configuration, under
+    /// those names, and only from a layer its operator controls, as
+    /// `allow-plain-http`; a repository that sets them changes nothing.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_server_takes_usage_persistence_only_from_the_operators_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = "[llm-proxy]\npersist-usage = true\nusage-retention-days = 7\n";
+
+        let user = server_llm_proxy_section(&config_from_files(dir.path(), keys, None));
+        assert_eq!(
+            user.persist_usage,
+            Some(true),
+            "the user file is the operator's"
+        );
+        assert_eq!(user.usage_retention_days.map(u32::from), Some(7));
+        let mut applied = ah_rest_server::config::ServerConfig::default();
+        applied.apply_llm_proxy_section(&user);
+        assert!(applied.llm_proxy_persist_usage);
+        assert_eq!(applied.llm_proxy_usage_retention_days.get(), 7);
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = server_llm_proxy_section(&config_from_files(dir.path(), "", Some(keys)));
+        // Vacuity guard: the repository's values did reach the merged
+        // configuration; the server is what refuses them.
+        let merged = config_from_files(dir.path(), "", Some(keys));
+        assert!(merged.config.llm_proxy().is_some_and(|section| section.persist_usage));
+        assert_eq!(repo.persist_usage, None, "a repository cannot turn it on");
+        assert_eq!(repo.usage_retention_days, None);
+        let mut applied = ah_rest_server::config::ServerConfig::default();
+        applied.apply_llm_proxy_section(&repo);
+        assert!(!applied.llm_proxy_persist_usage);
+        assert_eq!(applied.llm_proxy_usage_retention_days.get(), 30);
+
+        let dir = tempfile::tempdir().unwrap();
+        let unset = server_llm_proxy_section(&config_from_files(dir.path(), "", None));
+        let mut applied = ah_rest_server::config::ServerConfig::default();
+        applied.apply_llm_proxy_section(&unset);
+        assert!(!applied.llm_proxy_persist_usage, "off by default");
+        assert_eq!(applied.llm_proxy_usage_retention_days.get(), 30);
+    }
 
     #[test]
     #[serial_test::parallel(env)]

@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX WNOTES INBP collaprsed -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -159,34 +159,76 @@ details page.
 
 ### WUI-PHONE-AREQ1: The shell on a phone
 
-_☐ Proposed 2026-12-01 (Phone-PWA PHN-M1, "a narrow-screen layout of the
-shell's navigation"), approval pending._
+_Approved 2026-12-02 by ZK (Phone-PWA PHN-M1, "a narrow-screen layout of the
+shell's navigation"; revised after ux-home's review, together with the
+Design Brief's `phone` review group; relayed by voice-mgr). The on-screen
+keyboard bullet and its observation: approved 2026-12-03 by ZK (call-surfaces
+q7: a live call's compact bar stays above the keyboard, its microphone state a
+mute toggle)._
 
 The shell's narrow widths are already specified: the sidebars show one at a
 time below 808 px and open as full-screen overlays below 584 px
 ([top-bar.md](Design-System/WebUI/top-bar.md) TOP-69, WUI-SH-12), and the bar
 hides the workspace name and Open in IDE below 640 px (TOP-40). A phone, and
-the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds:
+the installed app of [Phone-PWA.md](Phone-PWA.md) in particular, adds the
+following. Their design rules are in the Design System (top-bar.md TOP-70 to
+TOP-72, status-bar.md STAT-29, Design-System.md § Touch targets and safe
+areas).
 
 - **Safe areas.** The installed app runs edge to edge
   (`<meta name="viewport" content="…, viewport-fit=cover">`), so the top bar
-  keeps clear of the notch and the status bar, and anything fixed to the bottom
-  (the status bar, the install banner, an overlay's last row) keeps clear of the
-  home indicator, by `env(safe-area-inset-*)` padding. In a browser tab the
-  insets are zero and nothing changes.
+  keeps clear of the notch and the status bar by `env(safe-area-inset-top)`.
+  The bottom band (TDP-AREQ21: call bar, running-items line, status bar) pads
+  its last row by `env(safe-area-inset-bottom)`, once for the band; toasts
+  placed bottom-right (POP-27) sit above the band; the install banner and a
+  full-screen overlay's last row pad their own bottom the same way. Held
+  sideways, the top bar, the bottom band and a sidebar overlay also pad their
+  sides by `env(safe-area-inset-left)` and `env(safe-area-inset-right)`; the
+  content panels inherit that and do not repeat it. In a browser tab the insets
+  are zero and nothing changes.
 - **Touch targets.** On a touch screen (`pointer: coarse`) every control in the
-  top bar, the status bar and a sidebar overlay has a hit area of at least
-  44 × 44 px, as Apple's Human Interface Guidelines and WCAG 2.5.5 ask; the
-  drawn icon keeps its size and the hit area grows around it. With a mouse,
-  nothing changes.
-- **No sideways scrolling.** At 360 px wide (the narrowest common phone) the
-  page never scrolls sideways; only content that is wide by nature (a diff, a
-  terminal) scrolls inside its own panel.
+  top bar, the bottom band, a sidebar overlay, a dialog or popup (POP), and the
+  question and feedback forms (TDP-AREQ22, TDP-AREQ26) has a hit area of at
+  least 44 × 44 px (the `--touch-target` token), as Apple's Human Interface
+  Guidelines and WCAG 2.5.5 ask; the drawn icon keeps its size and only the hit
+  area grows. Hit areas never overlap: where the controls do not fit at 44 px,
+  the lowest-priority ones move into the bar's overflow menu in TOP-40's
+  narrowing order, rather than shrinking. On a touch screen the status bar and
+  the running-items line are 44 px tall. With a mouse, nothing changes.
+- **The on-screen keyboard.** The viewport resizes for it
+  (`interactive-widget=resizes-content` in the viewport meta), and the shell
+  follows the visual viewport (`window.visualViewport`): while the keyboard is
+  up, the bottom band (the status bar and its rows) hides, so the field being
+  typed into keeps the room. A live call's bar is the exception: it stays on
+  the keyboard's top edge in its compact form
+  ([WCALL-AREQ4](#wcall-areq4-the-call-panel-and-the-call-bar-that-follows-the-user-statusproposed)),
+  its controls 44 px tall like the other touch targets, and fits at 320 px
+  wide.
+- **No sideways scrolling.** At 320 px wide (WCAG 2.2 1.4.10 Reflow; also a
+  360 px phone with larger text) the page never scrolls sideways; only content
+  that is wide by nature (a diff, a terminal) scrolls inside its own panel.
+- **Touch only.** No action depends on hover, a drag or a double tap; anything
+  shown on hover is also reachable by a tap (as WCALL-AREQ10). The focus ring
+  is the shared token (3 px), not restyled for touch.
 - _Observed by:_ Playwright on the Pixel 7 and iPhone 13 profiles of the phone
-  suite: the document is no wider than the viewport on the home, task-details,
-  notes and settings pages; each top-bar control's box is at least 44 px; a
-  sidebar toggle opens its overlay and Escape closes it; the viewport meta has
-  `viewport-fit=cover`.
+  suite:
+  - at 320 px and at each profile's own width, the document is no wider than
+    the viewport on the home, task-details, notes and settings pages, also with
+    a sidebar overlay open and with a question form open;
+  - each control of the top bar, the bottom band and an open overlay has a box
+    of at least 44 px, and no two boxes overlap;
+  - a sidebar toggle opens its overlay and Escape closes it;
+  - the viewport meta has `viewport-fit=cover` and
+    `interactive-widget=resizes-content`;
+  - with simulated insets, the bands are padded once;
+  - with a simulated keyboard (a reduced visual viewport, 360 × 640) the
+    bottom band is hidden, and during a live call the compact call bar shows
+    above the keyboard with the microphone toggle muting and unmuting and Hang
+    up last.
+    Storybook stories at 390 × 844 and 412 × 915 of the home, task-details, notes
+    and settings pages, over stand-ins with no network, show the safe-area
+    padding by setting `--safe-area-inset-*` in the story; their ids are listed
+    in the WebUI Design Brief's `phone` review group.
 
 <a id="home-the-conversation-page"></a>
 
@@ -323,6 +365,53 @@ progress)").
   following the inbox rank and stable within the minute and under the
   pointer); a parity test that the home page and the task-details page render
   the same sidebar DOM for the same services.
+
+**How the tree stays current** (_amendment from OBS-M16, the operator's
+request-volume review, 2026-12-01; proposed_). The review found the sidebar
+re-reading `GET /api/v1/manager/conversations`, `GET /api/v1/initiatives` and
+`GET /api/v1/sessions` every 5 s while visible (`HOME_POLL_MS`): 363 reads in
+ten minutes. The sidebar now follows the
+[session lifecycle feed](REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2):
+
+- The session list is read once when the sidebar is shown, and again on
+  `resync`. Each `lifecycle` frame is applied to the session rows in place,
+  through the tree that is reconciled by id, so scroll, focus and expansion
+  stay. A frame that names a session the tree does not hold is followed,
+  300 ms later and together with the others named meanwhile, by a read of that
+  one session (`GET /api/v1/sessions/{id}`) and one read of conversations and
+  initiatives, since the session may belong to a plan or a conversation's fork.
+  More than 20 such sessions at once re-read the list instead.
+- Conversations and initiatives have no feed. They are read on the shared
+  backed-off poll at its slow rates: every 15 s while shown (`POLL_IDLE_MS`),
+  and a tick every 30 s while hidden (`POLL_HIDDEN_MS`) that reads nothing.
+- When the feed is unavailable (501 from a server that keeps no journal, a
+  refusal, a network error, a stream that drops and cannot be reopened), the
+  sessions join that slow poll. The feed is retried meanwhile, with a doubling
+  delay with 20 % jitter: from 2 s to 60 s, or from 60 s to 10 min after a
+  501 answer. A stream that had been up for 30 s and drops is reopened after
+  1 s, from its cursor, and the sessions are not polled meanwhile.
+- A hidden tab reads nothing, as before. Its stream stays open and its frames
+  are applied; a stream dropped while hidden is reopened from its cursor when
+  a tab is shown again, and the reads that waited (a `resync`, a session to
+  look up) run then.
+- Browsers allow about six HTTP/1.1 connections per origin across all tabs,
+  and a hub reached over plain HTTP (a local daemon, a load balancer without
+  TLS) speaks HTTP/1.1. So one tab of the browser holds the stream and relays
+  its frames to the others on a `BroadcastChannel`. The owner is elected with
+  a Web Lock; when it closes, the next tab takes the lock and reconnects from
+  the last relayed cursor. A browser without Web Locks or `BroadcastChannel`
+  opens one stream per tab.
+
+In ten minutes, shown, the sidebar now sends 41 reads of conversations, 41 of
+initiatives and 1 of the session list with the feed up (plus one session read
+per new session), and 41 of each with the feed down.
+
+- _Observed by:_ `components/sidebar/__tests__/sidebar-request-budget.test.ts`
+  (the requests over ten minutes on a fake clock, with the feed up, down and
+  absent, and while hidden); `lib/__tests__/session-lifecycle-feed.test.ts` (the
+  retry, the resume cursor, and the cross-tab owner and relay); the
+  `LiveLifecycle` story and a View test where a session appears, changes
+  status and ends from the stand-in feed's frames.
 
 <a id="whome-areq3-a-full-screen-button-expands-the-sidebar-into-the-current-dashboard-page"></a>
 
@@ -742,6 +831,38 @@ a simple, task-focused design with two main areas:
     matches the expected states at any time."
   - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
     play them (milestones NI-M1 and NI-M3).
+
+  ###### NI-AREQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
+
+  _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr.
+
+  A turn that ends because the agent's login expired puts the session in
+  `waiting_on_operator` with the wait reason `login_expired`. It is shown as
+  "Needs your input", it is an inbox item of kind `login_expired`, and Prev /
+  Next stop on it, as for the other wait reasons (a question, a permission
+  gate, a login request, an ended turn). It is never shown as `idle`, and it is
+  not answered by typing a reply: its item is routed to credential rotation,
+  which renews or replaces the session's login and then resumes the session
+  by itself with a continuation prompt. A Manager may run the whole rotation.
+  The detector recognises the expiry from the agent's own expired-login
+  message and from the `401` the LLM proxy passed to the agent
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).
+  - _Rationale:_ on 2026-12-08 four Claude Code sessions on home-pc ended
+    their turns on "Login reached its time limit · Please run /login" and were
+    reported as IDLE, so nothing showed that they needed the operator or that
+    a credential had to be renewed.
+  - _Consistency:_ `login_expired` is the agent's own login lapsing mid-session.
+    It differs from `login_request`, a login Agent Harbor itself needs
+    ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), and from
+    a sign-in dialog the agent shows on its screen, which is an
+    [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`
+    (`promptKind: login`). Credential rotation can raise a `login_request`, and
+    `/login` can make the agent show its `login` prompt. Each is then its own
+    wait, and the `login_expired` wait stays open until the session is resumed.
+  - _Observed by:_ a scenario of NI-AREQ2 that plays Claude Code's
+    expired-login transcript line and a proxy-passed `401`, and expects
+    `waiting_on_operator` / `login_expired` after the turn end and `working`
+    after the resume.
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
     The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
@@ -958,6 +1079,206 @@ host's daemon, and sessions started from the CLI.
   order. Over HTTP/1.1 the four event-stream slots and the 30-second refresh stay as
   described above. The design is at
   [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams).
+
+### WINBOX-AREQ1: "Show all" in the bell's list opens the inbox page, every item as a long list of cards `[status:proposed]`
+
+Operator request, 2026-12-03, verbatim: "the popup displayed when clicking
+the inbox bell icon should offer a way to take the user to a dedicated page
+where all inbox items are displayed as a long scrollable list (the same type
+of display we use to list all issues or AREQs). Focusing a card or clicking
+links inside it would still use the right column to load relevant content.
+The list should be sorted by the regular inbox priority and auto updated from
+time to time (not constantly as this may be too noisy)." (operator,
+2026-12-03). Design brief:
+[Design-System/WebUI/inbox-page.md](Design-System/WebUI/inbox-page.md).
+
+- **The link.** The bell's list
+  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+  has **Show all** beside its heading, "Waiting for you": a link to the
+  inbox page in the scope the current page was opened in (`org_id`,
+  `project_id`). Following it closes the list. It is there whatever the list
+  holds, an empty, loading or failed list included.
+- **The route.** `/inbox`; `?item=<session id>` names the focused item, so a
+  focus survives a reload and can be linked. The page has the workspace
+  index's shell
+  ([WSIX-AREQ4](Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)):
+  the shared top bar (the title "Inbox", the global search), the left sidebar
+  of running sessions, the centre column, the right sidebar, the shared status
+  bar with the bell.
+- **The list.** The centre column is the browse page's card list, the one the
+  workspace index lists issues and AREQs with (`CardList`), in its column
+  layout: one column of full-width cards (at least 600 px wide when the centre
+  is, so the related-options matrix fits), a listbox whose cards are its
+  options. There is no second list implementation. A card is the item's
+  answerable surface (WINBOX-AREQ2); collapsed, it shows what a row of the
+  bell's list shows (one component draws both). The page lists the whole inbox
+  (`GET /api/v1/inbox` does not page; the inbox is the items waiting on one
+  operator, tens, not thousands).
+- **The order.** The server's: `GET /api/v1/inbox` in its `position` order
+  (the next-item selector,
+  [Inbox-Prioritization.md § Next-Item Selector](Inbox-Prioritization.md#next-item-selector)),
+  taken through the same navigator the bell uses. The page sorts nothing
+  itself and offers no other sort.
+- **Focus and links load the right column.** A click on a card, `j` / `k`
+  and the arrows (one Tab stop: the list; the focused card is its active
+  descendant) focus a card and show its context in the right sidebar: the
+  item's header and **Open session** above the session's changes (the changes
+  sidebar in the session's branch scope, as on the task page,
+  [RS-AREQ9](Task-Details-Review-Sidebar.md): its changes and AREQs). A click on
+  the session's name in a card does the same: it does not leave the page (a
+  middle click or "open in new tab" opens the task page, the link's address).
+  The right sidebar holds no form: decisions are made in the cards
+  (WINBOX-AREQ2). Only **Open session** goes to the item's task page, as a
+  click in the bell's list does (the app's inbox then has it on screen, so Next
+  and Prev walk on from it).
+- **The refresh rule.** The page reads the inbox when it opens, then once
+  every 60 s while the tab is visible (the shared backed-off poll). A failed
+  read doubles the wait before the next one, up to 5 min, so a failing server
+  is not asked every minute; a read that answers, or Retry, brings the minute
+  back. While the tab is hidden it reads nothing; coming back reads at once if
+  the last read is 60 s old or more. A read never moves a card or the focus: it updates the
+  cards already shown in place (their explanation, chips, question), and
+  marks a card whose item no longer waits ("No longer waiting"), without
+  removing it. New items, a changed order and the items that left are held
+  back and counted by a quiet control in the list's toolbar, a row of fixed
+  height above the cards ("2 new · order changed · 1 no longer waiting");
+  choosing it shows the last read's order, the focused card still focused and
+  brought into view if it moved. While nothing is shown (the first read, an
+  empty inbox) a read is shown as it comes. Retry reads at once and shows what
+  it read. When the WebUI reads the inbox stream
+  ([API.md § The inbox stream](REST-Service/API.md#inbox-stream), FES-M13),
+  the page reads on its `changed` frames instead of polling, still at most
+  once every 60 s, under the same rule.
+- **States.** Loading: card-shaped skeletons in the list, never an
+  empty inbox. Empty: "Nothing waits for you", and that the list is read again
+  every minute. A failed first read: why, and Retry, in the centre. A failed
+  later read: the cards stay, and the toolbar says "Not refreshed: <why>"
+  with Retry. A connected server whose items are missing and a server still
+  indexing its sessions are said in the toolbar, as in the bell's list.
+- **Keyboard.** The list is one Tab stop with the `focus-ring`. When not
+  typing: `j` / ArrowDown and `k` / ArrowUp move one card, Enter moves into the
+  focused card's form (its first control), `p` or Space opens its peek
+  (WINBOX-AREQ3), Escape leaves a form back to the list and, from the list,
+  clears the focus; Alt+[ and Alt+] still walk the inbox. Keys typed into a
+  field, a composer or a terminal are the field's. The controls in a card and
+  in the right sidebar are Tab stops with the `focus-ring`.
+- **Motion.** Under `ui.motion` and `ui.motionSpeed`
+  ([Design-System.md § Motion](Design-System/Design-System.md#motion)): the
+  cards' hover and focus changes use the motion tokens; scrolling a card into
+  view is instant; the skeletons pulse only while motion is on. Nothing
+  animates when a read arrives.
+
+### WINBOX-AREQ2: The cards are where the work happens, each kind answered in place `[status:proposed]`
+
+Operator requests, 2026-12-03, verbatim: "So, what goes into the inbox as data
+now? My expectation was that it will show the questions/feedback-requests forms
+in their expanded state (or perhaps allowing me to switch between all expanded
+or all-collaprsed initially, but clickable to expand), sessions that have ended
+their turn and wait for input, sessions that require some kind of security
+approval, etc." — "And actually, under an active manager, I expect that pretty
+much everything will be questions and approvals" — "So the design should be
+optimized for this" (operator, 2026-12-03). Design brief:
+[Design-System/WebUI/inbox-page.md](Design-System/WebUI/inbox-page.md) § 1,
+INBP-3, INBP-9..INBP-12.
+
+The design target is a Manager-active inbox: nearly every item a (reframed)
+question or an approval, worked top to bottom in the cards.
+
+- **A card is the item's own form**, the component the task page (or the
+  changes sidebar) uses for it, mounted as is, submitting through the same
+  call: a blocked question or permission gate the question form; a Manager's
+  reframed question the reframed form with its related-options matrix and the
+  agent's original under "Ask the agent's question instead" (TDP-AREQ26), not
+  the raw agent question; an async feedback request the feedback form; an
+  ended turn the agent's last message (bounded, **more** expands it) and the
+  reply composer that sends the session's next turn; an approval request, a
+  budget pause and a login request their task-page cards; a security approval
+  (sudo or egress) the task page's gate card; an AREQ approval the changes
+  sidebar's AREQ card (Approve / Reject / Comment); an interactive command its
+  terminal ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusapproved)).
+  Approvals show the decision first (what will happen, Approve / Reject), the
+  evidence under **more**. An item the Manager acted on shows its one-line note.
+- **Expanded by default, collapsible.** A toolbar toggle, **Expand all** /
+  **Collapse all**, remembered per viewer in this browser; a collapsed card
+  shows the summary row and expands on its own on a click or Enter.
+- **After an answer** the card collapses to "Answered · Undo" and keeps its
+  slot until the next read is applied (no other card moves); the focus moves
+  to the next card's first control.
+- **A read never takes a form away.** A card whose form has unsent input or
+  the focus keeps what it shows; its fresh copy is held behind the refresh
+  control like a new order (WINBOX-AREQ1, "The refresh rule").
+- **New kinds.** Security approvals, AREQ approvals and interactive commands
+  are inbox items
+  ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items),
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)). Gap (2026-12-03):
+  the server does not produce them yet; the WebUI renders them from the
+  stand-in.
+
+### WINBOX-AREQ3: Every card can peek into its session's activity `[status:proposed]`
+
+Operator request, 2026-12-03, verbatim: "Typically each card should allow me to
+somehow quickly peek into the activity feed of its originating session
+somehow" (operator, 2026-12-03). Design brief: INBP-13.
+
+- **Peek** on every card (and `p` or Space when not typing) opens the session's
+  latest activity under the card: the task page's activity feed in its embedded
+  size (as TDP-AREQ26's embedded session view), read-only, scrolled to the end,
+  `max(320px, 40vh)` high, one Tab stop; Escape closes it.
+- One peek is open at a time. It reads the session's events only when opened;
+  a closed card reads nothing. It follows `ui.motion`.
+- **Open session** still opens the task page.
+
+<a id="wnotes-areq1-the-notes-page-lists-the-rough-notes"></a>
+
+### WNOTES-AREQ1: The Notes page lists the rough notes `[status:proposed]`
+
+_Approved 2026-12-04 by ZK (mobile-pwa, WNOTES-AREQ1)._ It details the
+Notes page that [Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes)
+names (approved 2026-11-27), over the notes routes of
+[API.md](REST-Service/API.md) (`GET /api/v1/voice/notes`, its audio and
+`DELETE`).
+
+- **Where.** `/notes`, with "Record a note" opening `/notes/new`
+  ([Phone-PWA.md § Voice Notes on the Phone](Phone-PWA.md#voice-notes-on-the-phone)).
+- **Which notes.** Unreviewed by default; a choice of Unreviewed, Reviewed and
+  All, kept in the URL (`?status=`). Oldest first, as the route returns them.
+- **Each note** shows when it was captured (relative, the exact time on
+  hover and to screen readers), the surface it came from, the page that was in
+  focus as a link when there was one, and the transcript. A note whose
+  transcription failed says "Couldn't transcribe this note" with the reason. A
+  note with secrets removed says how many ("1 secret removed"). While its audio
+  is kept, a Play control plays it from the audio route; once
+  `retention_days` have removed it, the note says "Audio no longer kept".
+- **Delete**, on each note, asks once ("Delete this note and its audio?") and
+  removes it from the list; a failure says so on that note and keeps it.
+- **Nothing yet.** With no notes in the choice: "No unreviewed notes" (or
+  "No notes"), and "Record a note".
+- **Distil** is not on this page until the Manager's distil step exists
+  ([Manager-Agent.md → Distilling voice notes](Manager-Agent.md#distilling-voice-notes)).
+- On a phone it follows [WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone).
+- **A browse page.** _Approved 2026-12-05 by ZK (mobile-pwa, the Notes page
+  amendment after ux-home's review)._ `/notes` is drawn in the shell that the inbox page
+  and the workspace index share (WINBOX-AREQ1, WSIX-AREQ4): the task page's
+  top bar with the sidebars' toggles and the search box, the left sidebar,
+  and the status bar. The notes are that shell's card list in the centre
+  column, below the status choice and "Record a note": one Tab stop; `j` and
+  `k` move between notes, Enter moves into the focused note's controls, and
+  Escape clears the focus. A note is drawn on the shared card surface, not in
+  a box of its own, in the shell's grid of cards, and shows its lines, the
+  first three lines of its transcript, its audio and Delete, so a phone, where
+  the sidebars give way, needs nothing more. Clicking a note focuses it. The
+  right sidebar ("Contents") shows the focused note in full: its whole
+  transcript, its lines, its audio and Delete. `?note=<id>` focuses a note
+  (`?status=` is left out while it is Unreviewed). Choosing another status
+  clears the focus; deleting the focused note focuses the next one, or the
+  previous one when it was the last.
+- _Observed by:_ the page ViewModel's tests (the choice, the states, delete
+  and its failure, the focus and its keys, over a stand-in notes API);
+  Storybook stories of a list, a focused note, an empty list, a failed
+  transcription, a deleted audio and a phone width, in the
+  `states-notes-page` and `phone` review groups; and Playwright on the Pixel 7
+  profile against a real hub, where a note captured at `/notes/new` is listed
+  with its transcript and then deleted.
 
 #### Human Feedback System
 
@@ -1900,6 +2221,11 @@ changes both chips and survives a reload, the popup shows both figures, and the
 cards show the compact chip in the same figure and nothing else about money.
 The chips apply [WUI-AREQ1](#wui-areq1): the real cost is the subscription-equivalent
 figure, and the popup labels the API-equivalent one.
+The cost popup also names the account in use, its current limits and when they
+reset, in the two rows the status row's cost popup has
+([SVSB-AREQ17](Session-Viewer-Status-Bar.md#svsb-areq17), operator
+2026-12-02: the runway's purpose was mainly to show which account is in use),
+and a click on its `Account` row opens the account popup (WPAR-AREQ3).
 
 <a id="wpar-areq2"></a>
 
@@ -2147,7 +2473,9 @@ When multiple feedback requests are pending:
   navigation, and at the left end of the status bar on the home, Manager
   conversation and task-details pages, followed by **Next in inbox**
   ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
-- **Dropdown**: Quick access to all pending requests
+- **Dropdown**: Quick access to all pending requests, and **Show all**, the
+  inbox page with every item as a card
+  ([WINBOX-AREQ1](#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed))
 
 ##### Feedback Submission Flow
 
@@ -2912,36 +3240,64 @@ scope always a host.
   handle and no placeholder, and never its raw id as a "handle". A superseded
   handle is shown struck through with a title that says the session no longer
   holds it.
+- _Amended 2026-11-30 (operator, relayed by agent-upgrades):_ the session
+  names on every surface match the fleet's tmux window names. A session
+  holding a handle is titled by it. The narrow sidebar row shows only the
+  handle's `name`, which is the window name (for example
+  `session-handles@agent-upgrades`). It never truncates that name and wraps it
+  instead. The host and the session's old title are in the row's tooltip. The
+  dashboard's session cards, the task page header and the inbox item title
+  show the full `display`. A session with no handle keeps today's title: the
+  description, else the derived title. A superseded handle is not the
+  session's name, so it titles nothing. It is shown struck through as before.
+  This replaces the 2026-11-19 rules below that kept the description as the
+  title and put the handle only in a tooltip or the meta line.
 - _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
   sessions of more than one scope, and a short form otherwise. The page shows
-  the full `display` always until the hub names the short form on the wire
-  (not built).
-- _Task details page:_ the handle is a monospace chip beside the branch name in
-  the top row of the progress popup the pie opens (since 2026-11-18, when the
-  header's info row went; Header model and TDP-AREQ19, a default the operator
-  may revise), with a copy button (`aria-label` "Copy handle <handle>") and the
-  full handle as its text, never truncated in the middle. The page title and
-  the breadcrumb's title stay as they are. The chip follows the focused
-  session.
-- _Session list and cards:_ the sidebar's session rows carry the handle in
-  their title's tooltip (the operator, 2026-11-19: a sidebar row shows only its
-  pie, its title and its sub-session count); the dashboard's session cards
-  show it first in the meta line. A long handle truncates at its end with the
-  whole handle in the `title` attribute. The description stays the title.
+  the full `display` on the wide surfaces above and the name part in the
+  sidebar, by the operator's rule of 2026-11-30.
+- _Task details page:_ the breadcrumb's title is the focused session's full
+  handle, with the prompt's title in its tooltip (2026-11-30). The handle is
+  also a monospace chip in the status bar, with a copy button (`aria-label`
+  "Copy handle <handle>") and the full handle as its text, never truncated in
+  the middle. The chip follows the focused session.
+- _Session list and cards:_ a sidebar session row shows only its pie, its
+  title and its sub-session count (the operator, 2026-11-19). Its title is the
+  handle's name, wrapped and never truncated, with the full handle and the old
+  title in its tooltip (2026-11-30). A dashboard session card is titled by the
+  full handle, with the prompt or description in the title's tooltip. Its meta
+  line shows the handle only when it is superseded.
+- _Inbox:_ an inbox item is titled by its session's full handle, with the
+  server's `label` in its tooltip (2026-11-30).
 - _Sidebar rows and the server:_ a row shows its handle when its record carries
   one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
   route only the focused session's row shows it; on a standalone session route,
   whose graph is built from `GET /sessions`, every row does.
+- _Renames while the sidebar is open (2026-12-03):_ the sidebar reads the
+  sessions once and then follows the lifecycle feed (OBS-M16). The server
+  publishes a rename as a `session_status_changed` frame with the status
+  unchanged and the new `handle` (`specs/REST-Service/API.md` § Session
+  Lifecycle Feed; `PATCH /api/v1/sessions/{id}` and the hub following a
+  daemon's rename, SH-AREQ8), and the row takes the frame's handle, in place
+  and without reading the session again. A frame without a handle keeps the
+  row's (agent-upgrades and ux-home, 2026-12-03). Test:
+  `sh_areq8_renames_a_row_from_the_frame_without_a_read` in
+  `workspace-sidebar.test.tsx`.
 - _Search (not built):_ the sidebar search matching a handle (a substring of the
   display, or a `handle:` filter of the history query) needs the history query
   to know the field; it is open.
-- _Test:_ `wsid_areq1_*` in `webui/shared/src/lib/session-handle.test.ts`
-  (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
+- _Test:_ `wsid_areq1_*` and `sh_areq6_*` in
+  `webui/shared/src/lib/session-handle.test.ts` (display as sent, child,
+  superseded, none, name part, title choice), `sh_areq6_*` in
+  `webui/shared/src/viewmodel/inbox-vm.test.ts` (inbox title),
+  `SessionCard.test.tsx` (card title),
   `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
   `task-details-session-resolution-vm.test.ts` (standalone graph) and
-  `stand-ins/__tests__/task-details.test.tsx` (the page: chip and focused row, none
-  without a handle). End to end against a real hub: open a session whose
-  `GET /sessions/{id}` carries `handle` and read the chip.
+  `stand-ins/__tests__/task-details.test.tsx` (the page: header title, chip and
+  the sidebar row's name, none without a handle). Storybook: the
+  `NamedSession` and `SupersededHandle` stories of `Pages/TaskDetails`. End
+  to end against a real hub: open a session whose `GET /sessions/{id}`
+  carries `handle` and read the header and the chip.
 - _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
@@ -3029,8 +3385,9 @@ tenant.
 Connecting a _group_ room is per-workspace, not per-user. The flow
 lives on the workspace settings page (not the account menu), because:
 
-- The binding scope is `(channel_type, platform_chat_id) → (tenant,
-workspace)`, so the workspace context must be explicit.
+- A room binds to one `(tenant, workspace)`
+  ([External-Conversation-Routing.md](External-Conversation-Routing.md#chat_room_bindings--group-chat-pinned-to-a-workspace)),
+  so the workspace context must be explicit.
 - A workspace admin (not every user) is the appropriate authorizer.
 
 On a workspace's settings page, a "Chat rooms" section shows:
@@ -3361,13 +3718,18 @@ rings that are still ringing, and never shows a ring that has ended.
 Within one browser, the tabs agree over a `BroadcastChannel`
 ([MDN](https://developer.mozilla.org/docs/Web/API/Broadcast_Channel_API)) that
 exactly one of them, the one focused last, plays the ring tone and shows the
-system notification (WCALL-AREQ3). The product never shows how many tabs are
+system notification (WCALL-AREQ3). ✓ When that tab closes or stops answering
+the others, another takes over within 15 seconds. The product never shows how many tabs are
 open: the labs page's "open in N tabs" notice is not carried over.
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4)._
 
 ### WCALL-AREQ3: The microphone is asked on Answer; notifications from the settings `[status:proposed]`
 
 - **The microphone** is asked for (`getUserMedia`) on the first Answer or
   Accept, from that click or key, and never when a page loads.
+  ✓ It is asked for as the call uses it (with echo cancellation), and the call
+  captures from that same microphone, so the browser opens it once per call.
+  _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 4)._
   - If it is refused or there is none, the call is not answered. The toast
     reads "The microphone is blocked", keeps **Later** and **Text me
     instead**, and links to how to allow it in this browser.
@@ -3394,10 +3756,11 @@ open: the labs page's "open in N tabs" notice is not carried over.
 ### WCALL-AREQ4: The call panel, and the call bar that follows the user `[status:proposed]`
 
 Answering opens the **call panel**. It takes the right sidebar's place on
-pages that have one (the sidebar's contents return when the panel closes or
-collapses into the call bar), and is an overlay of the same width on pages that
-don't; below the narrow breakpoint it is `/calls/{id}`'s full-size layout
-(WCALL-AREQ7). It shows:
+pages that show one (the sidebar's contents stay loaded, and return when the
+panel closes or collapses into the call bar), and is an overlay at the right on
+pages that don't, including a page whose right sidebar the user hid: opening
+the panel does not change the user's sidebar choice. Below the narrow
+breakpoint it is `/calls/{id}`'s full-size layout (WCALL-AREQ7). It shows:
 
 - the call state, in Voice-Channel.md's states (connecting, listening, you're
   speaking, thinking, speaking, interrupted, reconnecting, ended, error), and
@@ -3421,10 +3784,22 @@ shell's bottom band (above the status bar; above the session's running-items
 line where a page shows one,
 [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 with the call's title, its state, the microphone state, the time
-since the answer, **Hang up** and a control that reopens the panel. The status
-bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
+since the answer, **Hang up** and a control that reopens the panel. On a touch
+device, while a call is live, the call bar stays above the on-screen keyboard
+in a compact form, as the rest of the band hides: the call state, the
+microphone state as a mute toggle ("Mic on" or "Muted"), the control that
+reopens the panel, and **Hang up** last, apart from the toggle so a missed tap
+cannot end the call. It sits on the keyboard's top edge and the page scrolls
+the field being typed into clear of it
+([WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone)). The status bar
+stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
 row. A reload or a closed tab ends the call (`client_closed`); its
 record and its verdict are still written.
+
+_WCALL-AREQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
+(call-surfaces q6)._
+_WCALL-AREQ4's compact call bar above the on-screen keyboard, its microphone state a mute
+toggle: approved 2026-12-03 by ZK (call-surfaces q7)._
 
 ### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
 
@@ -3515,8 +3890,9 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   - contrast at least 7:1 ([WCAG 2.2, 1.4.6](https://www.w3.org/TR/WCAG22/#contrast-enhanced)):
     text is drawn only in `--text-primary` on `--surface-*`, and status only with an icon and a
     word. A theme whose primary text is below 7:1 on its surface is replaced, in this mode, by
-    the matching high-contrast theme. The theme test checks 7:1 for each theme's large-screen
-    pair;
+    its base theme (Neon Cyan or Figma Clean, both above 17:1), since the WebUI has no
+    high-contrast themes. The theme test checks 7:1 for each theme's large-screen pair, and
+    that each theme under it, and only such a theme, is listed as substituted (none is today);
   - no text over images, and no meaning carried by colour alone.
 - **Layout:**
   - one column of at most 40 characters per line;
@@ -3542,7 +3918,10 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
     sends the call to the one chosen.
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7).
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ☐ The hub tells it
+    on the ring stream, which each page subscribes to as its surface; a page that is not
+    open on that surface then misses it, and **Show on…** can be chosen again.
+    _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - **Older TV browsers.** Large-screen mode is part of the ordinary WebUI and runs in any current
   browser (a computer or a streaming box on the TV, or a cast tab). For a TV whose built-in
   browser engine is too old for the WebUI's bundle, a **display-only page** shows the call and

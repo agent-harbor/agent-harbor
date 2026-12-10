@@ -507,3 +507,117 @@ async fn every_session_carries_the_front_end_it_was_started_from() {
     assert_eq!(listed_origin(&harness.rest_url, &legacy).await, "unknown");
     harness.shutdown();
 }
+
+/// `PUT /api/v1/sessions/{id}/direct` as [`ORIGIN`], running, started at
+/// `started_at`.
+async fn register_started_at(rest_url: &str, id: &str, started_at: chrono::DateTime<chrono::Utc>) {
+    let response = reqwest::Client::new()
+        .put(format!("{rest_url}/api/v1/sessions/{id}/direct"))
+        .header("Authorization", format!("ApiKey {API_KEY}"))
+        .header(DIRECT_SESSION_ORIGIN_HEADER, ORIGIN)
+        .json(&DirectSessionRegistration {
+            agent: Some("claude-code".to_string()),
+            started_at: Some(started_at),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        })
+        .send()
+        .await
+        .expect("register");
+    assert!(response.status().is_success(), "{response:?}");
+}
+
+/// `createdAt` and `started_at` of `id`, from `GET /api/v1/sessions/{id}`
+/// and from the list of running sessions.
+async fn shown_and_listed_start(rest_url: &str, id: &str) -> [(String, String); 2] {
+    let client = reqwest::Client::new();
+    let get = |path: String| {
+        let request = client
+            .get(format!("{rest_url}{path}"))
+            .header("Authorization", format!("ApiKey {API_KEY}"));
+        async move {
+            request
+                .send()
+                .await
+                .expect("request")
+                .json::<serde_json::Value>()
+                .await
+                .expect("JSON")
+        }
+    };
+    let show = get(format!("/api/v1/sessions/{id}")).await;
+    let list = get("/api/v1/sessions?status=running".to_string()).await;
+    let listed = list["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == id))
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} is listed: {list}"));
+    let start = |session: &serde_json::Value| {
+        let millis = |field: &str| {
+            session[field]
+                .as_str()
+                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                .map(|at| at.with_timezone(&chrono::Utc).to_rfc3339())
+                .unwrap_or_else(|| format!("{field} missing in {session}"))
+        };
+        let updated = millis("updatedAt");
+        assert!(
+            !updated.starts_with("1970"),
+            "updatedAt is not the epoch: {session}"
+        );
+        (millis("createdAt"), millis("started_at"))
+    };
+    [start(&show), start(&listed)]
+}
+
+/// A daemon before b575600a3b3b registered a session holding a usage gap
+/// marker (an event with timestamp 0) as started at 1970-01-01, and a
+/// re-registration never writes the start, so the hub kept 1970 for good:
+/// 46 of the 294 active sessions on the fleet's hub on 2026-12-08, listed
+/// 20794 days old by the fleet's harvest. An epoch start is no start: the
+/// first re-registration that knows the session's start replaces it. A start
+/// the hub already holds is kept, whatever a later registration says.
+///
+/// @tag direct-session
+/// @spec specs/REST-Service/API.md#list-sessions
+#[tokio::test(flavor = "multi_thread")]
+async fn a_re_registration_replaces_an_epoch_start_and_keeps_a_known_one() {
+    let mut log = TestLog::new("epoch_start_replaced");
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let harness = harness(&tmp.path().join("recordings")).await;
+    let epoch = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    let real = chrono::DateTime::parse_from_rfc3339("2026-11-29T04:53:44Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let later = real + chrono::Duration::hours(5);
+    let real_text = real.to_rfc3339();
+
+    // Registered with an epoch start, then again with the real one.
+    let repaired = uuid::Uuid::new_v4().to_string();
+    register_started_at(&harness.rest_url, &repaired, epoch).await;
+    register_started_at(&harness.rest_url, &repaired, real).await;
+    let repaired_start = shown_and_listed_start(&harness.rest_url, &repaired).await;
+    log.record(format!("repaired: {repaired_start:?}"));
+
+    // Registered with its real start, then with another time.
+    let kept = uuid::Uuid::new_v4().to_string();
+    register_started_at(&harness.rest_url, &kept, real).await;
+    register_started_at(&harness.rest_url, &kept, later).await;
+    let kept_start = shown_and_listed_start(&harness.rest_url, &kept).await;
+    log.record(format!("kept: {kept_start:?}"));
+
+    for (view, start) in ["show", "list"].iter().zip(repaired_start) {
+        assert_eq!(
+            start,
+            (real_text.clone(), real_text.clone()),
+            "{view}: the re-registration's known start replaces the epoch one"
+        );
+    }
+    for (view, start) in ["show", "list"].iter().zip(kept_start) {
+        assert_eq!(
+            start,
+            (real_text.clone(), real_text.clone()),
+            "{view}: a known start is kept"
+        );
+    }
+    harness.shutdown();
+}

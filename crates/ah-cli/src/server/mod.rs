@@ -29,6 +29,7 @@ pub mod hub_status;
 pub mod enrollment_agent;
 pub mod enrollment_ipc;
 pub mod enrollment_pool;
+pub mod key_custody;
 #[cfg(windows)]
 pub mod run_as_user;
 // M13 — the policy half: which user an agent session runs as, resolved
@@ -99,8 +100,10 @@ pub mod backup_database;
 pub mod backup_history_database;
 pub mod bootstrap_token;
 pub mod encrypt_database;
+pub mod export_key;
 pub mod first_start;
 pub mod healthcheck;
+pub mod import_census;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -152,6 +155,13 @@ pub enum ServerCommands {
     /// hot-reload plumbing.
     #[command(name = "enrollment-agent")]
     EnrollmentAgent(enrollment_agent::EnrollmentAgentArgs),
+    /// Run the key-custody broker (Linux): the `ExecStart` of the NixOS
+    /// module's `ah-key-custody.service`. With `--decision-keys` it holds
+    /// approval front-ends' decision keys in the TPM and signs only after
+    /// polkit has authenticated the person
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ13 to APR-AREQ15).
+    #[command(name = "key-custody", hide = true)]
+    KeyCustody(key_custody::KeyCustodyArgs),
     /// BI2 — Phase-1 oneshot. The `ExecStart` of
     /// `ah-bootstrap.service` (Linux) and the equivalent macOS
     /// `LaunchDaemon`. NOT user-facing; invoked by systemd / launchd at
@@ -266,12 +276,23 @@ pub enum ServerCommands {
     /// under the same daemon key (the fleet hub's snapshot unit runs it).
     #[command(name = "backup-database")]
     BackupDatabase(backup_database::BackupDatabaseArgs),
+    /// Count the imported sessions in `daemon.sqlite` per origin and agent
+    /// (FSA8's server census), opening the file read-only and keyed as
+    /// `backup-database` does. Changes nothing.
+    #[command(name = "import-census")]
+    ImportCensus(import_census::ImportCensusArgs),
     /// Convert an existing plaintext `daemon.sqlite` to encryption at rest
     /// under the daemon key: the gated, operator-run step (no start converts
     /// a database). Needs a new backup path, a key escrow outside the
     /// database's directory, and the server stopped.
     #[command(name = "encrypt-database")]
     EncryptDatabase(encrypt_database::EncryptDatabaseArgs),
+    /// Write the daemon key age-encrypted to the given recipients, with its
+    /// fingerprint beside it: the escrow a workstation commits to the infra
+    /// repository as an agenix secret before `encrypt-database
+    /// --key-escrow-declared` (SDS-AREQ15).
+    #[command(name = "export-key")]
+    ExportKey(export_key::ExportKeyArgs),
     /// Write an online, consistent copy of a hub's `history.sqlite` with
     /// `VACUUM INTO`, encrypted under the same history key, derived from the
     /// master key file given with `--key-file` (read only; never printed).
@@ -346,6 +367,7 @@ impl ServerArgs {
             Some(ServerCommands::Start(args)) => run_server_start(args, config).await,
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
+            Some(ServerCommands::KeyCustody(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::DropPrivsExec(args)) => args.run().await,
@@ -370,7 +392,9 @@ impl ServerArgs {
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::BackupDatabase(args)) => args.run().await,
+            Some(ServerCommands::ImportCensus(args)) => args.run().await,
             Some(ServerCommands::EncryptDatabase(args)) => args.run().await,
+            Some(ServerCommands::ExportKey(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
@@ -450,6 +474,43 @@ async fn run_server_start(
             let _ = writeln!(std::io::stderr(), "{note}");
         }
         return Ok(());
+    }
+    // The startup service beside a hand-over in progress: the hand-over
+    // decides which daemon serves, so the service exits successfully at once
+    // rather than queue behind the instance lock and take it from a failing
+    // successor (Auto-Daemonization.md § Toggling afterwards, "A hand-over in
+    // progress"). Exit 0, as beside a serving daemon (`startup_service_outcome`).
+    if args.at_startup
+        && args.upgrade_from.is_none()
+        && launchd_request.is_none()
+        && !crate::daemon::exec_in_place::started_by_exec()
+    {
+        let pid_file = crate::daemon::resolve_pid_file_path(args.pid_file.as_deref());
+        if let Some(successor) = crate::daemon::handover::handover_in_progress(&pid_file) {
+            use std::io::Write as _;
+            let message = format!(
+                "a hand-over to daemon pid {successor} is in progress for {}; the startup \
+                 service exits rather than start a second daemon beside it",
+                pid_file.display()
+            );
+            tracing::info!(%message, "startup service exiting");
+            let _ = writeln!(std::io::stderr(), "{message}");
+            return Ok(());
+        }
+    }
+    // Under a unit with `Delegate=yes` (the packaged per-user service), the
+    // daemon moves into the unit's `daemon` leaf, so the unit holds no
+    // process and a runner it forks can make its session cgroups beside it
+    // (`ah_proc_contain::linux::delegation`, Agent Session Supervision §5).
+    #[cfg(target_os = "linux")]
+    match ah_proc_contain::linux::delegation::enter_daemon_leaf(
+        &ah_proc_contain::linux::delegation::SystemctlDelegation,
+    ) {
+        Ok(Some(leaf)) => {
+            tracing::info!(leaf = %leaf.display(), "the daemon entered its cgroup leaf")
+        }
+        Ok(None) => {}
+        Err(reason) => tracing::warn!(%reason, "the daemon could not enter its cgroup leaf"),
     }
     let at_startup = args.at_startup;
     let result = apply_server_start_defaults(with_server_config(args, config)).run().await;

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-12-01
+  :last_updated: 2026-12-04
   :current_milestone: FHA-M1
-  :manager: hub-ha
+  :manager: @hub-ha
   :owner: nixos-ci-bare-003:hub-ha@agent-upgrades (planning lead)
   :next_steps: FHA-AREQ1..9, 12 and 15 were approved on 2026-12-01. The first wave is launched under hub-ha: hub-defects (FHA-M2), hub-ha-history (FHA-M3), hub-ha-state (FHA-M4), hub-ha-nixos (FHA-M6) and hub-ha-replica (FHA-M8); the lead does FHA-M1. The second wave (FHA-M5, FHA-M12 by a new driver hub-ha-proxy, FHA-M9, FHA-M10) follows as slots free.
   :executive_summary: A hub (the server in single-owner mode) runs as two active-active replicas on one PostgreSQL database, a primary plus a streaming standby, reusing the hosted platform's design (Durable-Execution-State-and-HA M1-M11). The LLM proxy runs as a pair with client failover. The store layer is ready: the public binary already runs single-owner on PostgreSQL (AH_HUB_POSTGRES_URL), and the HA tables exist on both backends. The gaps are in the server process. It reconciles every running session at startup as if it were alone, routes to daemons and executors through in-memory registries, fans live events out in-process, and keeps chat history, recordings and a dozen stores in local files even in PostgreSQL mode. The planner and admission state that MRP9 gates on do not exist yet, and must be built database-first. A deployment's own rollout (hosts, names, cutover window, backups) is planned by that deployment, outside this file.
@@ -79,7 +79,7 @@
    | G2 | Daemon reverse streams, executor presence, =StaticExecutorRouter= and =DynamicHostRegistry= are per process | =crates/ah-rest-server/src/daemon_channel.rs:333=, =executor_presence.rs:769=, =crates/ah-cli/src/agent/access_point.rs:2870= | A request on A for a daemon connected to B answers =503 origin_unreachable=. The reconciler on A reaps B's executors. |
    | G3 | Live fan-out is in-process: session topics (=ActiveSessions=, HHP-M4), the roster, inbox, lifecycle journal, account-limits SSE, the =llm_usage= bus, PTY/terminal WebSockets, plugin frames. No LISTEN/NOTIFY anywhere. | =crates/ah-rest-server/src/active_session.rs:1166=, =roster.rs:139=, =session_lifecycle.rs=, =account_limits/relay.rs:140=, =proxy_usage.rs:612=, =executor.rs:5435=, =plugin_frames.rs:571= | A subscriber on A never sees an event appended on B. |
    | G4 | Brokers held only in memory: context asks, account switch asks (proxy polls), inbox claims, manual account-limit refresh | =context_asks.rs:129=, =account_switch_asks.rs:102=, =inbox_claims.rs:31=, =account_limits/manual.rs:351= | The ask lands on A while the proxy polls B: =holder_unreachable=. Two schedulers decide one inbox item. |
-   | G5 | Leaderless loops every replica runs: reconciler, crash recovery, pre-warm, presence checkpoint, history sync, campaign telemetry, account-limits import and scheduler | =runtime.rs:3090-3323=, =history_sync.rs:127=, =executor.rs:3040=, =runtime.rs:4486= | Double work at best, double reaping at worst. (The scheduled-tasks runner is already safe: it claims each fire durably.) |
+   | G5 | Leaderless loops every replica runs: reconciler, crash recovery, pre-warm, presence checkpoint, history sync, campaign telemetry. (The account-limits import is idempotent, so every replica may run it, and the refresh scheduler runs only in device daemons (=runtime.rs:181-186=); no lease applies to either.) | =runtime.rs:3090-3323=, =history_sync.rs:127=, =executor.rs:3040=, =runtime.rs:4486= | Double work at best, double reaping at worst. (The scheduled-tasks runner is already safe: it claims each fire durably.) |
    | G6 | State in local files or a per-host SQLite even in PostgreSQL mode: =history.sqlite= (SQLCipher + FTS5), recordings (44 GB), the agent-notification queue, the session-queue watcher's =SqlitePool=, the lifecycle journal file, the safety-action store, webui password and passkeys, =api-keys/=, =bootstrap/=, identity and CA, the vault, =connector-proposals=, =manager-conversations=, =areq-stage-clock.json=, =accounts.toml= read by the account-limits view | =runtime.rs:2155-2195, 2217, 2483=; =crates/ah-local-db/src/history/fts_store.rs=; =session_queue.rs:213=; =session_lifecycle_persist.rs= | Each replica has its own copy, or none. |
    | G7 | Node identity: =AH_NODE_ID= defaults to hostname+PID, =AH_DEPLOYMENT_ID= to =ah-local=; the PID file and volume checks assume one volume per server | =access_point.rs:4739=, =runtime.rs:3104= | Must be set explicitly; the volume check conflicts with shared state. |
    | G8 | Clients know one hub: =[llm-proxy] url= is a single origin; launches fetch the proxy registration from the hub and fail when it is down; only the account-limits reader honours =fallback_urls= (AL49) | =crates/ah-config-types/src/llm_proxy.rs:67=, =crates/ah-cli/src/llm_proxy_client.rs=, =crates/ah-account-limits-hub/src/lib.rs= | No client survives the loss of the replica or proxy it talks to. |
@@ -460,33 +460,39 @@
    :END:
 
 *** Deliverables
-    - [ ] A migration that drops the legacy tables the SDS3 history cutover copied and never dropped, guarded by a check that the history store holds every row first. =VACUUM= afterwards, in a planned window.
+    - [ ] An operator-run step, =ah server maintenance drop-legacy-history=, that drops the legacy tables the SDS3 history cutover copied and never dropped, guarded by a check that the history store holds every row first, then =VACUUM=. It never runs implicitly at server start: under SDS-AREQ14 (operator, 2026-12-01) a drop of large tables is an explicit step. The production drop runs as one command in one planned window, shared with agent-upgrades and fsa-mgr. SDS30 (=sds-blind-drop=, fsa-mgr) leaves this command and =LEGACY_HISTORY_TABLES= unchanged; it only adds a drop of the three retired blind-index tables at open when they total under 64 MiB. That is derived index data, outside this parity check, and on the hub it waits for the same window.
     - [ ] The live data size of =daemon.sqlite= measured and recorded here; it sets FHA-M5's copy budget.
 
 *** Verification
     - test_name: legacy_history_tables_are_dropped_only_after_parity
-      description: On a fixture with legacy tables and a partial history copy, the migration refuses; with full parity it drops them, and the server starts and serves the history.
+      description: On a fixture with legacy tables and a partial history copy, the step refuses; with full parity it drops them, and the server starts and serves the history. A server start alone drops nothing.
+      status: pending
+    - test_name: open_migrates_without_dropping_legacy_tables_and_records_a_marker
+      description: A server open copies the legacy history and writes the marker, and leaves every legacy table and row: a start alone drops nothing (SDS-AREQ14).
       status: pending
 
 ** FHA-M3: Chat history runs on PostgreSQL
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: FHA-M1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance.
-    - [ ] In PostgreSQL mode the server opens no =history.sqlite=.
-    - [ ] The hourly session import works on a PostgreSQL hub: a real =ah server start= on =AH_HUB_POSTGRES_URL= receives =ah session import --upload= of a fixture agent session (register, append, finalize, then a re-run that must be idempotent), and the session is found by =/api/v1/search/sessions= and listed by =/api/v1/history=. Corrected 2026-12-01 by hub-ha-history: the import uses the session-import and recording routes (=PgSessionIndex=), not =ChatSessionStore= bundle import. =PgContentStore='s missing bundle import and backfill sync state belong to Hub-Synced-Session-Search's HSS6, session-search-mgr's call.
+    - [X] A PostgreSQL implementation of the history store behind the trait =fts_store.rs= implements. Full-text search uses =tsvector= with a GIN index (plus =pg_trgm= where FTS5 trigram queries are used). Results and ranking match the SQLite store on the shared test corpus within a stated tolerance. (2026-12-01: the store is FSA12's =PgContentStore=, which already served both seams; FHA-M3 added the conformance suite over both seams, =crates/ah-local-db/tests/history_store_conformance.rs=. Stated tolerance: the same hits, snippets and order; score values are not compared, because SQLite ranks over its Porter-stemmed candidates or its corpus-wide segment index and PostgreSQL over its unstemmed candidates, so the scores of 20 conversation searches and most chat searches differ while the order agrees. Making the scores themselves agree, e.g. with a stemmed =tsvector=, is a follow-up.)
+    - [X] In PostgreSQL mode the server opens no =history.sqlite=. (2026-12-01: verified by a real =ah server start= with =AH_HUB_POSTGRES_URL=; no code change was needed.)
+    - [X] The hourly session import works on a PostgreSQL hub: a real =ah server start= on =AH_HUB_POSTGRES_URL= receives =ah session import --upload= of a fixture agent session (register, append, finalize, then a re-run that must be idempotent), and the session is found by =/api/v1/search/sessions= and listed by =/api/v1/history=. Corrected 2026-12-01 by hub-ha-history: the import uses the session-import and recording routes (=PgSessionIndex=), not =ChatSessionStore= bundle import. =PgContentStore='s missing bundle import and backfill sync state belong to Hub-Synced-Session-Search's HSS6, session-search-mgr's call. (2026-12-01: verified by =postgres_mode_takes_the_hourly_session_import=, commit 3b6806ee12, which fails when =PgSessionIndex::write_entry= writes nothing; no code change was needed.)
 
 *** Verification
     - test_name: history_store_conformance_on_both_backends
       description: The history store's conformance suite runs against SQLite and PostgreSQL and gives the same results for writes, pagination and search.
-      status: pending
+      status: passing
     - test_name: postgres_mode_opens_no_sqlite_history
       description: A server started with AH_HUB_POSTGRES_URL serves history and search with no history.sqlite created in its state directory.
-      status: pending
+      status: passing
+    - test_name: postgres_mode_takes_the_hourly_session_import
+      description: A server started with AH_HUB_POSTGRES_URL receives `ah session import --upload` of a fixture session (created, then unchanged on a re-run, then appended when the transcript grows); the session is found by /api/v1/search/sessions and listed by /api/v1/history, its index entry is a PostgreSQL row, and no history.sqlite exists.
+      status: passing
 
 ** FHA-M4: In PostgreSQL mode the server keeps no state in local files
    :PROPERTIES:
@@ -496,12 +502,30 @@
    :END:
 
 *** Deliverables
-    - [ ] Tables, on both backends, for the G6 stores: the agent-notification queue, the session-queue watcher (through the dialect layer, not a raw =SqlitePool=), the lifecycle journal and its epoch, the safety-action store, webui password and passkeys, API keys, connector proposals, manager conversations, the AREQ stage clock, and the account registry the account-limits view reads.
+    - [ ] Tables, on both backends, for the G6 stores: the agent-notification queue, the session-queue watcher (through the dialect layer, not a raw =SqlitePool=), the lifecycle journal and its epoch, the safety-action store, webui password and passkeys, API keys, connector proposals, manager conversations, the AREQ stage clock, the step-up factors (=step-up-factors.json=, per-user auth state), and the account registry the account-limits view reads.
     - [ ] Recordings in PostgreSQL as content-addressed chunks with retention (the operator, 2026-12-01: one replication and one backup cover everything).
+      Scope (the operator, 2026-12-09): every AHR recording is centralized, the recorder's =recording.ahr= (terminal stream and LLM traffic bodies) as well as =events.ahr=, stored efficiently; retention stays "keep everything" by default. Whether the two files merge into one format is decided from measurements first: real sessions with and without LLM bodies, the walks the product runs (viewer replay, seek, logs, indexing, catch-up from an offset, traffic view, sharing, append), and today's files against a merged file and CodeTracer's CTFS, by size and walk time. Recordings with bodies are measured only on the host that recorded them. Owner: =hub-ha-state=; the method is with the operator.
     - [ ] Identity, the CA and bootstrap secrets: the deployment delivers the same material to every replica; the server reads it and never writes it at run time.
+    - [ ] Every remaining =daemon.sqlite= use on a PostgreSQL hub is either local or moved (the operator's principle, 2026-12-09: with PostgreSQL, a local SQLite database holds only what is truly local and bound to this machine). The table below is the plan of record (hub-ha-state's survey of origin/agents at 8ad48898b090, approved by the operator 2026-12-09). A use is LOCAL only if its rows mean nothing on another machine and a second replica must never act on them.
+      | # | Use | Verdict | Round and owner |
+      |---+-----+---------+-----------------|
+      | 1 | Notification inbox and agent-notification queue | moves | this milestone, =hub-ha-state=: done on its branch except three readers (the unsandboxed notification hook, the recorder's TUI injection, the proxy's read and fallback write), which land with it |
+      | 2 | Session registry readers (launch-account affinity, the producer's account handoff, lineage, gc, task, workspace, sudo broker, about a dozen) | moves | this milestone, =hub-ha-state=, as one forwarded session read; lands WITH the SessionWrite addenda 3 and 4 (approved by the operator 2026-12-09), never after them |
+      | 3 | Account limits (windows, observations, bindings, standings, credential facts and pool claims): the remaining readers (proxy cache, =ah accounts rotate=, =ah credentials status=, the executor) | moves | this milestone, G6 account registry, =hub-ha-state=, after row 6 |
+      | 4 | Config, profiles, extension options and audit through CLI commands that open the default database | moves | this milestone, in the read-only-state-dir round, =hub-ha-state=, after a per-command pass |
+      | 5 | Cloud-VM and remote-substrate leases and their lifecycle rows | moves | FHA-M8 (G5, =inventory_leases=), =hub-ha-replica=; the =vm_lifecycle_*= tables still lack a PostgreSQL migration, and the "never reached at run time" finding above is rechecked against this row |
+      | 6 | Resource intents and the snapshot ledger (ZFS datasets, AgentHarborFS branches, workspaces) | local | this milestone, =hub-ha-state=, after rows 1-2: today the writers use the file and the daemon's local reconciler reads the hub database, so leaked snapshots are never reaped; the reconciler opens the local file. Issue filed by =hub-ha-state=; Task-Resource-Management's owner reviews the fix |
+      | 7 | Local VMs and local sandbox jobs | local | — |
+      | 8 | The executor's command journal and epoch fence (its own crash recovery) | local | — |
+      | 9 | Local catalogs of checkouts and workspaces (they name local paths) | local | check pending: each fleet-wide hub view reads device uploads, not this file |
+      | 10 | The chat-history mirror (SQLCipher), the device's local search | local | the hub-searchable copy is FHA-M3's |
+      | 11 | Delegated agents (seven tables) | moves | the cutover prerequisite above, =hub-ha-legacy= |
+      | 12 | The SDS3 key | follows the file | kept while rows 6-10 keep a local file |
+      | 13 | Legacy tables left in a migrated hub's file | moves | FHA-M2 drop, FHA-M5 copy |
+      Files beside the database: browser-session ledgers, executor-workspace snapshots and the guests directory are local; =step-up-factors.json= moves with the G6 stores above; the rest are already G6 stores.
     - [ ] A start-up check: in PostgreSQL mode, a write to the state directory other than logs and the PID file is a bug, caught by a test that runs the server with a read-only state directory.
     - [ ] Prerequisites of a deployment's cutover, found by FHA-M5's schema survey (2026-12-01): 9 tables exist only in the SQLite migrations, yet the PostgreSQL-mode server queries them. Neither feature has a live owner, so they are FHA-M4 work under FHA-AREQ3 (agent-upgrades and main-manager, 2026-12-01), done by =hub-ha-legacy= after FHA-M2. The work is the PostgreSQL migrations and store paths, test-first, with each feature's tests run on both backends. Each issue is closed with its landing sha.
-      - GitHub-Channel: =chat_project_bindings=, =chat_webhook_deliveries= ([[file:../issues/2026-12-01-postgresql-mode-github-channel-stores-query-tables-postgresql-does-not-have.org][issue]]).
+      - GitHub-Channel: =chat_project_bindings=, =chat_webhook_deliveries= ([[file:../issues/2026-12-01-postgresql-mode-github-channel-stores-query-tables-postgresql-does-not-have.org][issue]]); landed 2026-12-04 as 5dc5de09e578, migration =20261204000100_github_channel_postgres_stores=, issue resolved). Follow-up, not a cutover prerequisite: =ah workspace migrate= records workspace references only in the machine's SQLite, so a binding or delegated agent created on a PostgreSQL hub keeps =workspace_uid= NULL ([[file:../issues/2026-12-02-ah-workspace-migrate-never-records-workspace-references-on-a-postgresql-hub.org][issue]], no owner yet).
       - Delegated-Agent-Layer: the seven =delegated_agent*= tables ([[file:../issues/2026-12-01-postgresql-mode-delegated-agent-stores-query-tables-postgresql-does-not-have.org][issue]]).
       Six more SQLite-only tables are not migrated, each for a cited reason:
       - feature off in PostgreSQL mode: =repository_catalog= (=repository_fetcher.rs:1273=), and =branch_catalog= and =repository_metadata= (only through =LocalRepositoriesEnumerator=, which no server or daemon builds);
@@ -528,6 +552,8 @@
     - [ ] The table list with each table's delta rule. A table with no safe rule fails the tool.
     - [ ] The rehearsal procedure, documented in =docs/PostgreSQL-Deployment.md=: a full copy of a backup, an hour of synthetic writes, the delta, verification, the measured stop-to-healthy time, then the reverse delta and a start on SQLite. Each deployment runs it on a copy of its own database before its cutover.
     - [ ] The daemon upload buffer sized for a stated cutover length (configurable), with a test that a daemon loses no upload across a hub stop of that length.
+    - [ ] Every hub-bound stream of a device classified in =docs/PostgreSQL-Deployment.md= (hub-ha-nixos, 2026-12-02): re-sent from durable local state, bounded in memory, or a refreshing snapshot. Only the LLM proxy's usage backlog is bounded; its bound is derived from the cutover length at a stated rate, never below today's 32,768 items / 32 MiB, by =hub-ha-proxy= after ABG-M1. The recording uploader retries a cutover's =401=, =403= and =404= for =[hub] cutover-buffer= and past it stops visibly, with a durable marker, instead of silently for good.
+    - [ ] Before any production cutover (FHA-AREQ5): a device daemon restarted during a hub stop replays the unacknowledged tail of each session's =events.ahr=, and the uploader's queue is bounded in memory and refills from the file. Today nothing replays the tail after a restart, so it stays on the device's disk and never reaches the hub; until this lands, the deployment guide says not to restart device daemons during a cutover. Issue: =issues/2026-12-02-the-recording-uploader-holds-a-hub-outage-in-memory-and-a-daemon-restart-drops-the-unacked-tail.org=. Owner: =hub-ha-history= (reassigned from hub-ha-nixos on 2026-12-02), after FHA-M5's uploader commit lands.
 
 *** Verification
     - test_name: migrate_round_trip_preserves_every_row
@@ -540,7 +566,7 @@
 
 ** FHA-M6: The PostgreSQL pair is a supported NixOS configuration
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: FHA-M0
    :complexity: medium
    :END:
@@ -549,17 +575,17 @@
    deployment's work.
 
 *** Deliverables
-    - [ ] The NixOS hub-database module: PostgreSQL 17 under Patroni with etcd (=synchronous_mode= on, not strict); TLS with =verify-full= and =hostssl=-only =pg_hba=; pgBackRest with =repo-cipher= and continuous WAL archiving; a monthly restore-drill unit; and options for the volume layout (data, WAL and backup staging on encrypted volumes the deployment provides).
-    - [ ] The local router on each replica host (HAProxy following Patroni's REST health check), packaged as part of the hub module's replica role.
-    - [ ] Alerts as rules a deployment imports: replication lag, sync standby lost, failover happened, volume use, backup age.
+    - [X] The NixOS hub-database module (=nix/nixos-modules/ah-hub-database.nix=, with the etcd member =ah-hub-etcd.nix=; 2026-12-01, branch hub-ha-nixos): PostgreSQL 17 under Patroni with etcd (=synchronous_mode= on, not strict); TLS with =verify-full= and =hostssl=-only =pg_hba=; pgBackRest with =repo-cipher= and continuous WAL archiving; a monthly restore-drill unit; and options for the volume layout (data, WAL and backup staging on encrypted volumes the deployment provides).
+    - [X] The local router on each replica host (=ah-hub-database-router.nix=; =services.agent-harbor.fleet-hub.database.backend = "postgresql-cluster"= turns it on; 2026-12-01) (HAProxy following Patroni's REST health check), packaged as part of the hub module's replica role.
+    - [X] Alerts as rules a deployment imports: replication lag, sync standby lost, failover happened, volume use, backup age (=hub-database/alert-rules.nix=, =monitoring.rulesFile=; also no primary, member down, WAL archive failing or stale, restore drill failed or stale; promtool unit tests in =ah-hub-database-alerts-test=; 2026-12-01).
 
 *** Verification
     - test_name: t_hub_pg_failover (NixOS VM test)
       description: Two database nodes plus etcd; killing the primary promotes the standby within 30 s, a write committed before the kill is present after it, and a client through the local router reconnects.
-      status: pending
+      status: passed (2026-12-01, nixos-ci-bare-002: writes through the router resumed 20.0 s after the primary was powered off; the hub's sqlx connects with verify-full and PGPASSWORD and is refused with a wrong CA, a wrong name or no password)
     - test_name: t_hub_pg_backup_restore (NixOS VM test)
       description: A pgBackRest full backup plus WAL archive restores to a point in time on a fresh node. The restore path's barrier hook (post_bootstrap, calling the module's restore-barrier command, which fails closed until M20 implements it) runs before the router routes to the node, and a failing hook keeps the node out of the router. (Decided 2026-12-01: the barrier row itself is M20's, tested in FHA-M13.)
-      status: pending
+      status: passed (2026-12-01, nixos-ci-bare-002: the point-in-time restore, the barrier hook running before the router routes to the node, and a failing hook keeping it out and being retried; restore and recovery 17.9 s in the quietest run)
 
 ** FHA-M8: A replica starts, stops and runs singletons as one of two
    :PROPERTIES:
@@ -569,18 +595,22 @@
    :END:
 
 *** Deliverables
-    - [ ] G1: startup reconciliation interrupts only the sessions whose lease names this node, and adopts sessions whose owner's lease has expired. Running sessions are leased in =server_nodes= with database time (M4 leases; M18's reconnecting-lease rule).
+    - [X] G1: startup reconciliation interrupts only the sessions whose lease names this node, and adopts sessions whose owner's lease has expired. Running sessions are leased in =server_nodes= with database time (M4 leases; M18's reconnecting-lease rule).
+      Ownership follows the claiming executor: the replica whose executor claims a queued session owns it, in the claim's own transaction, whichever replica inserted it; until a claim, the inserting replica owns it. Both startup passes, the database reconciliation and the recording aggregator's, are limited to owned sessions. A node with no lease row counts as expired. Running, provisioning and resuming sessions with no owner, which a single-node hub leaves after a cutover (it records none), are adopted by the first replica to start, exactly once, and reconciled after the reconnect grace if still owned then. A resume takes ownership as a claim does.
     - [ ] G5 and FHA-AREQ8: each singleton job under a lease with a fencing term, through M14's explicit mode switch set to DB-claimed active-active and M11's =DbClaimedShardExecutor=. M17's =inventory_leases= is a prerequisite and is pulled forward.
+      The lease is a row of a dedicated =singleton_leases= table, fenced on =(owner_node, term)= with database-time deadlines, not M11's =DbClaimedShardExecutor=, which only appends session events: a singleton kept as a =shards= row would be taken over by the crash-recovery loop as a crashed session shard (accepted by hub-ha, 2026-12-01).
     - [ ] G7: =AH_NODE_ID= and =AH_DEPLOYMENT_ID= required (refused when missing) in multi-replica mode. The PID file and volume check are per node.
-    - [ ] Pre-warm dedupe by a unique key instead of list-then-create.
+    - [X] Pre-warm dedupe by a unique key instead of list-then-create (=prewarm_claims=; test =two_prewarmers_on_one_database_warm_each_fire_once=).
 
 *** Verification
     - test_name: restarting_one_replica_leaves_the_others_sessions_running
       description: Two ah server processes on one PostgreSQL database each run sessions; restarting B leaves A's sessions running and B's sessions are re-adopted or resumed, never marked interrupted while their lease is live.
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/hub_ha_replicas.rs
     - test_name: each_singleton_runs_once_across_two_replicas
       description: With two replicas, each singleton job's effects carry a single fencing term at a time; killing the holder moves the job to the other replica within one lease period.
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/hub_ha_replicas.rs
 
 ** FHA-M9: Requests reach the daemon or executor wherever it is connected
    :PROPERTIES:
@@ -614,12 +644,9 @@
     - [ ] The ordering rule, agreed with hub-perf-lead on 2026-12-01: a replica publishes an event to its subscribers, local or remote, only after the event's row commits. HHP-M4's in-memory topic stays; only the publish moves after the commit. With PostgreSQL's group commit this adds one commit, a few milliseconds. In return, =Last-Event-ID= resume is exact across replicas, because no client ever holds a sequence number the database lacks. Rejected alternative: a resume that tolerates a missing sequence number, which cannot tell a gap from a lost event. The commit subscribers wait for is the append's own durability: the =events.ahr= write plus the database commit of the event's row. They never wait for the session index: HHP-M5's batched writer (500 ms debounce, batches of 64 sessions) maintains derived search state, and neither an append nor its publish waits for it (hub-perf-lead, 2026-12-01).
     - [ ] The roster, inbox, lifecycle feed, account-limits SSE, =llm_usage= bus, PTY/terminal and plugin frames fed by the change channel. The lifecycle journal's epoch is shared, so a client that moves replica does not resync.
     - [ ] G4: context asks, account switch asks, inbox claims and manual refreshes become database rows with deadlines, and are delivered by notice.
-    - [ ] G10: the proxy's usage records outlive a replica and reach every replica. Decided with selection-and-accounts on 2026-12-01: the hub commits each record as a row, unique on =(org, session, request_id)=, before it acknowledges the proxy. Rejected: the proxy re-sending until a recorder has read the record, which needs a recorder-to-proxy acknowledgement and a second file on the proxy host. The proxy's sender (=usage_feed.rs=) needs these kept:
-      1. A duplicate key is answered as taken (=200=), as today. The proxy drops a batch on any final answer, so a busy or slow hub (pool exhausted, a slow commit) answers =503= or =429= with =Retry-After=. Only a malformed or unauthorised post gets a final =4xx=.
-      2. One batched =INSERT ... ON CONFLICT DO NOTHING= per post, with one pool acquisition. A commit that cannot finish within the proxy's post timeout answers =503= rather than holding the connection.
-      3. Opening notices (batch items with no =request_id=) are not stored as usage rows, or are keyed apart. Each row keeps its per-session sequence number (LRC, 85892f0011), so gaps stay visible.
-      4. The whole batch commits before the =200=, or each item is answered as the contract says (=specs/REST-Service/API.md= "Re-posts"). A =200= never covers an uncommitted tail.
-      The table has a retention bound in days, like AL18's (about 135 k rows a day at today's rate). The recorder's =GET /api/v1/sessions/{id}/events= reads from the rows after a restart and on the other replica. Bindings get one writer per deployment. The spec text goes to the LRC owner (ah-status-row, M2f) as well as the operator.
+    - [ ] G10: the proxy's usage records outlive a replica and reach every replica. The hub's persistence of usage records is defined by [[file:../specs/LLM-Request-Capture.md::LRC-AREQ7][LRC-AREQ7]] (landed 0a25fa788d6d, 2026-12-02; implemented by the agent-harbor Status Row plan's M2g, owner ah-status-row): optional and off by default (=llm-proxy.persist-usage=, a bool, with =llm-proxy.usage-retention-days= bounding the rows); when on, each record is committed as a row unique on =(org, session, request_id)= before the hub acknowledges the proxy. LRC-AREQ7 carries the sender conditions selection-and-accounts set on 2026-12-01 (a duplicate answers =200= taken; a busy hub answers =503= or =429= with =Retry-After=, never a final =4xx=; one batched =INSERT ... ON CONFLICT DO NOTHING= per post; no =200= for an uncommitted tail), and that opening notices are not stored as usage rows, each row keeps its per-session sequence number, and retention is bounded in days. FHA follows that requirement and defines none of its own. Rejected on 2026-12-01: the proxy re-sending until a recorder has read the record, which needs a recorder-to-proxy acknowledgement and a second file on the proxy host.
+      Deployment requirement (FHA's own): an HA deployment enables LRC persistence. Without it, FHA-AREQ3 (no state outside the database) cannot hold for usage records: a replica's restart loses unread records, and a follower on another replica never sees them. The default does not change. The HA NixOS module (=services.agent-harbor=, FHA-M6) turns it on, and =docs/PostgreSQL-Deployment.md= lists it with the other HA prerequisites. A hub configured for HA (PostgreSQL mode with more than one replica declared) logs a startup warning when LRC persistence is off; a warning, not a refusal, since off is the operator's chosen default. Over the rows, FHA-M10 adds the cross-replica part: the change channel carries a notice, and the recorder's =GET /api/v1/sessions/{id}/events= reads from the rows after a restart and on the other replica. Bindings get one writer per deployment.
+    - [X] Prerequisite of the second replica (FHA-M13), landed 2026-12-03 as 41bdb02009ad (fix 1df7f8766526, which also resolved the issue): the account-limits change digest on PostgreSQL covers the latest bindings. =POSTGRES_FINGERPRINT= (=crates/ah-local-db/src/account_limit_changes.rs=) digests the =xmin= of five account-limits tables but not =account_limit_latest_bindings= (EWS10), so a binding written through replica A is not announced to replica B's account-limits SSE subscribers until another tracked table changes. The fix adds the table to the digest: a query change, no migration. Issue: [[file:../issues/2026-11-26-the-account-limits-change-fingerprints-miss-the-latest-bindings-and-on-sqlite-move-with-every-commit.org][account-limits change fingerprints]] (its SQLite half was resolved by RA-M1b S4b). Owner: hub-ha-nixos (assigned 2026-12-03, at agent-upgrades' request for the selection-and-accounts manager). The change channel later replaces this poll for cross-replica notices; until then the poll must see every table it serves.
 
 *** Verification
     - test_name: subscriber_on_a_sees_events_appended_on_b_in_order
@@ -632,14 +659,23 @@
       description: A context ask posted on A is delivered to a proxy polling B before its deadline.
       status: pending
     - test_name: a_usage_record_posted_on_a_survives_a_restart_and_reaches_a_follower_on_b
-      description: The proxy posts a usage record to A and A acknowledges it. A is restarted before any recorder reads the record. A follower of the session on B then receives it once, and a re-post of the same request id is not delivered again.
+      description: With LRC persistence on, the proxy posts a usage record to A and A acknowledges it. A is restarted before any recorder reads the record. A follower of the session on B then receives it once, and a re-post of the same request id is not delivered again.
       status: pending
     - test_name: a_usage_repost_after_a_commit_without_an_answer_is_taken
-      description: The hub commits a batch but its answer is lost. The proxy's re-post of that batch gets 200 taken and stores no row twice.
+      description: With LRC persistence on, the hub commits a batch but its answer is lost. The proxy's re-post of that batch gets 200 taken and stores no row twice.
       status: pending
     - test_name: a_usage_post_during_pool_exhaustion_answers_503_and_a_real_forwarder_retries_it
-      description: With the database pool exhausted, a post answers 503 with Retry-After, never a final 4xx. A real UsageForwarder re-posts it, and every record arrives exactly once.
+      description: With LRC persistence on and the database pool exhausted, a post answers 503 with Retry-After, never a final 4xx. A real UsageForwarder re-posts it, and every record arrives exactly once.
       status: pending
+    - test_name: ha_nixos_module_enables_lrc_persistence
+      description: An evaluation check that the HA NixOS module sets LRC-AREQ7's persistence option.
+      status: pending
+    - test_name: a_ha_hub_without_lrc_persistence_warns_at_start
+      description: A hub in PostgreSQL mode with two replicas declared and LRC persistence off logs the startup warning and still starts; with persistence on, or with one replica, it does not warn.
+      status: pending
+    - test_name: a_binding_written_through_one_process_is_announced_by_the_others_watcher
+      description: Two processes on one PostgreSQL database. A writes only an account_limit_latest_bindings row. B's account-limits watcher announces a change within one poll. Red with the table left out of POSTGRES_FINGERPRINT.
+      status: passing (=crates/ah-local-db/tests/account_limit_changes.rs=, landed 41bdb02009ad; red before the fix)
     - test_name: no_subscriber_sees_an_uncommitted_event
       description: A replica killed between accepting an event and committing it leaves no subscriber, on either replica, holding that event's sequence number; the producer's retry commits it once.
       status: pending

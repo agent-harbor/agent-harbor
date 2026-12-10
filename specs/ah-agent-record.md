@@ -870,7 +870,10 @@ search field. While the palette is open:
 #### LRK-AREQ5: The status bar names the leader
 
 The native view's status bar always names the resolved leader in its
-rightmost item, `Ctrl+6 then key` (compact `Ctrl+6 …`), and clicking that
+leftmost item (operator, 2026-12-02), `Ctrl+6 then` (compact `Ctrl+6 …`: the
+`{leader}` widget and the template's text after it, Session-Viewer-Status-Bar.md
+SVSB-AREQ20),
+the post-leader keys following it, and clicking that
 caption enters leader mode. Each command in the row shows only its
 post-leader key before its label (`n New conversation`, `? All shortcuts`,
 `t Shell`); keys that need no leader are written whole
@@ -879,8 +882,10 @@ leader. While leader mode is active the status bar lists the most prominent
 followers instead. The bare-key hints of earlier versions (`F4 Switch to AH
 TUI`, `F10 Close session`) are not shown: their keys are followers now. The
 caption is shown while any leader command is shown and drops after all of
-them; shortcuts drop before the session indicators, by tier
-([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)). The caption's forms,
+them; by default shortcuts drop before the session indicators, by the
+priorities the template gives them
+([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14),
+[SVSB-AREQ15](Session-Viewer-Status-Bar.md#svsb-areq15)). The caption's forms,
 its place, the leader-mode row and the drop order are in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#leader-mode).
 
@@ -1713,24 +1718,34 @@ The recorder provides an IPC interface for receiving snapshot notifications from
 When `ah agent fs snapshot` creates a filesystem snapshot during a recorded session, it:
 
 1. Detects the active recording session (via environment variable or session metadata)
-2. **Notifies the recorder via IPC and waits for confirmation** that the `REC_SNAPSHOT` record has been written to the AHR file
-3. **Only after receiving confirmation**, creates the actual filesystem snapshot through the selected provider
+2. Creates the filesystem snapshot through the selected provider
+3. Notifies the recorder via IPC with `SnapshotTaken`, naming the provider's snapshot id; a
+   recorder that cannot decode `SnapshotTaken` is sent the older `Snapshot`
 4. Returns the snapshot information
 
-The recorder's confirmation process:
+The recorder, on the notification:
 
-1. Records the current PTY byte offset at the time of the notification
-2. Writes a `REC_SNAPSHOT` record to the `.ahr` file (snapshot_id may be 0 as placeholder)
+1. Records the current PTY byte offset
+2. Writes a `REC_SNAPSHOT` record with the snapshot's label to the `.ahr` file
 3. **Ensures the write is durable** (fsync if necessary)
-4. Returns confirmation to unblock the snapshot creation
+4. Answers with the offset and the time
 
-**Synchronization guarantee:** The `REC_SNAPSHOT` record exists in the AHR file before the filesystem snapshot is taken, ensuring perfect temporal alignment between recording and filesystem state.
+**Synchronization guarantee:** a `REC_SNAPSHOT` record is written only for a snapshot that
+already exists, and its anchor is taken after the capture, so the filesystem state it names is never later than
+its anchor. The notification is best-effort: when it fails, the command warns and the snapshot
+exists with no `REC_SNAPSHOT` record, so no moment of the recording resolves to it.
 
 **Request**
 
 - `Snapshot`
   - `snapshot_id`: uint64 - ID of the filesystem snapshot that was created
   - `label`: string (optional) - human-readable label for this snapshot
+- `SnapshotTaken` (appended after every earlier request) - a snapshot the snapshot service took
+  - `snapshot_id`: uint64 - the recorder's snapshot id, `0` when the recorder numbers it
+  - `label`: string - the snapshot label
+  - `provider_snapshot_id`: string - the provider's snapshot id (`SnapshotRef::id`)
+  - `reclaimable_bytes`: uint64 (optional) - the bytes held only by this snapshot
+    ([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md))
 - `DeepResearchCompleted` (appended after every earlier request, so their union
   selectors are unchanged) - a deep-research run inside the recorded session
   (`ah ask --deep-research`) produced a brief

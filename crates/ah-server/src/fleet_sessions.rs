@@ -212,7 +212,13 @@ impl UpstreamBroker {
         let stream = client
             .open_event_stream_with_headers(&path, headers)
             .await
-            .map_err(|error| upstream_error(server, error))?;
+            .map_err(|error| upstream_error(server, error))?
+            // Counted on the server's connection until the relay drops it.
+            .holding(
+                self.pool()
+                    .open_streams()
+                    .open(server, crate::open_streams::UpstreamStreamKind::FleetEvents),
+            );
         let frames = futures_util::stream::unfold(stream, |mut stream| async move {
             loop {
                 match stream.next().await? {
@@ -259,6 +265,21 @@ impl UpstreamBroker {
         let client = self.fleet_client(server)?;
         client
             .release_inbox_item_claim(item_id, claimant)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Stop the Manager's activity on `item_id` on `server`, for the user
+    /// (its `POST /api/v1/inbox/items/{itemId}/stop-manager`), over the
+    /// pooled connection; the server's refusal is relayed.
+    pub async fn fleet_stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .stop_inbox_item_manager(item_id)
             .await
             .map_err(|error| upstream_error(server, error))
     }

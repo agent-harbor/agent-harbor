@@ -575,6 +575,27 @@ pub(crate) async fn expirable_notifications(
     Ok(rows.iter().map(|row| (row.get("id"), row.get("org_id"))).collect())
 }
 
+/// The distinct `recipient_id`s of `org_id`'s session notifications of
+/// `kind` created at or after `since`
+/// (`NotificationStore::digest_references_since`).
+pub(crate) async fn session_recipient_ids_since(
+    pool: &PgPool,
+    org_id: &str,
+    kind: &str,
+    since: DateTime<Utc>,
+) -> Result<Vec<String>, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT recipient_id FROM notifications \
+         WHERE org_id = $1 AND recipient_kind = 'session' AND kind = $2 \
+           AND created_at >= $3",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(since.to_rfc3339())
+    .fetch_all(pool)
+    .await?)
+}
+
 /// A cheap reachability probe for `WebUiInboxSink::is_available`.
 pub(crate) async fn is_reachable(pool: &PgPool) -> bool {
     sqlx::query("SELECT 1").fetch_optional(pool).await.is_ok()

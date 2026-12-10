@@ -1,0 +1,31 @@
+{
+  "input": {
+    "event": {
+      "id": "evt_23eb5b3fd001JRk2kvx2J0BGKZ",
+      "type": "message.part.updated",
+      "properties": {
+        "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+        "part": {
+          "type": "tool",
+          "tool": "bash",
+          "callID": "call_e430dd8fc392477b8c3b2721",
+          "state": {
+            "status": "error",
+            "input": {
+              "command": "echo ah-deny-me"
+            },
+            "error": "AH-FIXTURE-DENY: the capture hook blocks this tool call (tool.execute.before)",
+            "time": {
+              "start": 1796348425210,
+              "end": 1796348425213
+            }
+          },
+          "id": "prt_23eb5b366001umPR1S93zYMCr6",
+          "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+          "messageID": "msg_23eb5a643001xLF0iQpjvbkPrv"
+        },
+        "time": 1796348425213
+      }
+    }
+  }
+}

@@ -51,11 +51,19 @@ const INTERRUPT_PREFIX: &str = "[Request interrupted by user";
 /// continues the turn the `Stop` had ended.
 const STOP_HOOK_FEEDBACK_PREFIX: &str = "Stop hook feedback";
 
+/// The `system` subtype Claude Code writes in the main transcript when a
+/// turn is over, `Stop` hooks included (§ Turn starts).
+const TURN_END_SUBTYPE: &str = "turn_duration";
+
 /// Interprets Claude Code transcript lines as activity signals.
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeTaskLedger {
-    /// Tool name and input of each tool call, by `tool_use` id, so its result
-    /// can be read (a Monitor's result carries no tool name).
+    /// Tool name and input of each tool call waiting for its result, by
+    /// `tool_use` id, so its result can be read (a Monitor's result carries
+    /// no tool name). The input keeps only [`CALL_INPUT_FIELDS`], and a call
+    /// is forgotten once its result is read: it once kept every call's whole
+    /// input for the recorder's life, the content of every file a `Write`
+    /// wrote among them (`specs/Process-Memory-Bounds.md` § Other structures).
     calls: HashMap<String, (String, Value)>,
     /// The main transcript's tool calls without a result yet, oldest first;
     /// an interrupt ends them all, since their results may never be written.
@@ -181,8 +189,11 @@ impl ClaudeTaskLedger {
             ) else {
                 continue;
             };
-            let input = block.get("input").cloned().unwrap_or(Value::Null);
-            self.calls.insert(id.to_owned(), (name.to_owned(), input));
+            let mut input = Map::new();
+            if let Some(full) = block.get("input") {
+                copy_fields(full, &mut input, CALL_INPUT_FIELDS);
+            }
+            self.calls.insert(id.to_owned(), (name.to_owned(), input.into()));
             if !sidechain {
                 self.pending.push(id.to_owned());
                 out.push(Signal::ToolStarted {
@@ -206,6 +217,10 @@ impl ClaudeTaskLedger {
         }
         // An interrupt during a tool call is written into that call's result.
         if !sidechain && tool_results_interrupted(line) {
+            // The interrupted calls' results are read: nothing else will name them.
+            for tool_use_id in &results {
+                self.calls.remove(*tool_use_id);
+            }
             self.interrupt(at_ms, out);
             return;
         }
@@ -217,11 +232,8 @@ impl ClaudeTaskLedger {
                     id: tool_use_id.to_owned(),
                 });
             }
-            let (name, input) = self
-                .calls
-                .get(tool_use_id)
-                .cloned()
-                .unwrap_or_else(|| (String::new(), Value::Null));
+            let (name, input) =
+                self.calls.remove(tool_use_id).unwrap_or_else(|| (String::new(), Value::Null));
             self.result(&name, &input, result, at_ms, out);
         }
     }
@@ -242,9 +254,24 @@ impl ClaudeTaskLedger {
     /// A wakeup firing starts a turn and consumes the oldest pending wakeup
     /// (T3). A cron's fire carries the same subtype; crons are not tracked
     /// (no CronCreate result has been measured), so it only starts the turn.
+    ///
+    /// A `turn_duration` line ends the turn (§ Turn starts): Claude Code
+    /// writes it when a turn is over, after the `Stop` hooks ran. It matters
+    /// where a `Stop` hook blocked the turn until Claude Code's block cap
+    /// overrode it ("Goal paused"): the last block's `Stop hook feedback`
+    /// line is written after the `Stop` hook's arrival and restarts the
+    /// turn, and no `Stop` follows it.
     fn system(&mut self, line: &Value, at_ms: u64, out: &mut Vec<Signal>) {
-        if line.get("subtype").and_then(Value::as_str) != Some("scheduled_task_fire") {
-            return;
+        match line.get("subtype").and_then(Value::as_str) {
+            Some("scheduled_task_fire") => {}
+            Some(TURN_END_SUBTYPE) => {
+                out.push(Signal::ParkedAt {
+                    kind: ParkKind::TurnEnded,
+                    at_ms,
+                });
+                return;
+            }
+            _ => return,
         }
         out.push(Signal::TurnEvidence { at_ms });
         if !self.wakeups.is_empty() {
@@ -491,6 +518,12 @@ const PROJECTED_RESULT_FIELDS: &[&str] = &[
 /// read back from the projection is described by its tool's name.
 const PROJECTED_INPUT_FIELDS: &[&str] = &["task_id", "shell_id"];
 
+/// The fields of a `tool_use` block's `input` the ledger keeps until the
+/// call's result is read ([`ClaudeTaskLedger::result`] reads no other): the
+/// task a `TaskStop` / `KillShell` names, and the `command` that describes a
+/// background command or a Monitor.
+const CALL_INPUT_FIELDS: &[&str] = &["command", "task_id", "shell_id"];
+
 /// The flags of a user line the ledger reads ([`prompt`]).
 const PROJECTED_PROMPT_FLAGS: &[&str] =
     &["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"];
@@ -582,7 +615,8 @@ pub fn ledger_projection(line: &Value) -> Option<Value> {
             }
         }
         "system" => {
-            if line.get("subtype").and_then(Value::as_str) != Some("scheduled_task_fire") {
+            let subtype = line.get("subtype").and_then(Value::as_str);
+            if !matches!(subtype, Some("scheduled_task_fire" | TURN_END_SUBTYPE)) {
                 return None;
             }
             copy_fields(line, &mut out, &["subtype"]);
@@ -730,4 +764,88 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
     Some(((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000) + millis)
+}
+
+/// The ledger's memory is bounded by the calls still waiting for a result
+/// (`specs/Process-Memory-Bounds.md` § Other structures, PMB-AREQ1): it once
+/// kept every call's whole input for the recorder's life, the content of
+/// every file a `Write` wrote among them.
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    const T0: u64 = 1_794_427_200_000;
+
+    fn call(id: &str, name: &str, input: Value) -> Value {
+        json!({
+            "type": "assistant", "isSidechain": false,
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": id, "name": name, "input": input,
+            }]},
+        })
+    }
+
+    fn result(id: &str, tool_use_result: Value) -> Value {
+        json!({
+            "type": "user", "isSidechain": false,
+            "message": {"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": id, "content": "ok",
+            }]},
+            "toolUseResult": tool_use_result,
+        })
+    }
+
+    /// The input bytes the ledger holds for the calls it remembers.
+    fn held_input_bytes(ledger: &ClaudeTaskLedger) -> usize {
+        ledger.calls.values().map(|(_, input)| input.to_string().len()).sum()
+    }
+
+    #[test]
+    fn a_finished_call_leaves_nothing_and_a_waiting_one_only_what_its_result_reads() {
+        let mut ledger = ClaudeTaskLedger::default();
+        let content = "x".repeat(64 * 1024);
+        for n in 0..200 {
+            let id = format!("toolu_write_{n}");
+            let input = json!({"file_path": format!("/w/{n}.rs"), "content": content});
+            let _ = ledger.signals(&call(&id, "Write", input), false, T0 + n);
+            let _ = ledger.signals(&result(&id, json!({"type": "create"})), false, T0 + n);
+        }
+        assert_eq!(
+            ledger.calls.len(),
+            0,
+            "a call whose result was read is forgotten ({} input bytes held)",
+            held_input_bytes(&ledger)
+        );
+
+        // A Monitor still waiting for its result keeps the command its
+        // result names, and not the rest of its input.
+        let input = json!({"command": "tail -f build.log", "description": "x".repeat(4096)});
+        let _ = ledger.signals(&call("toolu_monitor", "Monitor", input), false, T0);
+        assert_eq!(ledger.calls.len(), 1, "a waiting call is remembered");
+        assert!(
+            held_input_bytes(&ledger) < 256,
+            "a waiting call keeps only the fields its result reads: {} bytes",
+            held_input_bytes(&ledger)
+        );
+
+        // Its result, read after the agent process that called it ended,
+        // still describes the watcher by its command.
+        ledger.process_ended();
+        let signals = ledger.signals(
+            &result(
+                "toolu_monitor",
+                json!({"taskId": "task-1", "timeoutMs": 1000}),
+            ),
+            false,
+            T0 + 1,
+        );
+        assert!(
+            signals.iter().any(|signal| matches!(
+                signal,
+                Signal::WatcherStarted { command, .. } if command == "tail -f build.log"
+            )),
+            "{signals:?}"
+        );
+        assert_eq!(ledger.calls.len(), 0);
+    }
 }

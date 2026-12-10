@@ -1,0 +1,76 @@
+== claude 2.1.322
+line deny shell(git push*) | delivered | Bash(git push*) | required=false
+setting permissions {"deny":["Bash(git push*)"]}
+replaces-unattended-flag false
+strict: delivered launches
+== codex 0.167.1
+line deny shell(git push*) | partial | weakening: prefix_rule(["git", "push"]); the native rule misses a command whose last word only begins with `push` (such as `git pushx`) | required=false
+file <root>/workspace/.codex/rules/agent-harbor.rules
+# Agent Harbor agent-config permission rules for this session (specs/Shared-Agent-Configuration/Permissions.md).
+prefix_rule(pattern=["git", "push"], decision="forbidden")
+strict: unsupported fails the launch
+== gemini 0.68.0
+line deny shell(git push*) | delivered | toolName=run_shell_command commandRegex=git push | required=false
+arg --policy
+arg <root>/session/gemini-policies
+file <root>/workspace/.gemini/settings.json
+{
+  "context": {
+    "fileName": [
+      "GEMINI.md",
+      "AGENTS.md"
+    ]
+  }
+}
+file <root>/session/gemini-policies/agent-harbor.toml
+# Agent Harbor agent-config permission rules for this session (specs/Shared-Agent-Configuration/Permissions.md).
+
+[[rule]]
+toolName = "run_shell_command"
+commandRegex = "git push"
+decision = "deny"
+priority = 999
+strict: delivered launches
+== qwen -
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: the agent is not installed on the measuring host | required=false
+strict: unsupported fails the launch
+== copilot 1.0.105
+line deny shell(git push*) | unsupported | weakening: shell-pattern rules: unverified: not measured | required=false
+strict: unsupported fails the launch
+== cursor-cli 2026.11.10-731fb78
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: the Cursor CLI's agent stream is protobuf and no capture server for it was available on the measuring host (its `--force` is documented as allowing commands "unless explicitly denied") | required=false
+strict: unsupported fails the launch
+== cursor-gui 3.11.19
+line deny shell(git push*) | unsupported | weakening: unverified: the Cursor GUI launcher is measured on macOS (SAC-M9) | required=false
+strict: unsupported fails the launch
+== opencode 1.19.5
+line deny shell(git push*) | delivered | bash: git push* | required=false
+setting permission {"bash":{"git push*":"deny"}}
+replaces-unattended-flag false
+strict: delivered launches
+== goose 1.61.1
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: the agent is not installed on the measuring host | required=false
+strict: unsupported fails the launch
+== grok 1.0.77
+line deny shell(git push*) | delivered | Bash(git push*) | required=false
+arg --deny
+arg Bash(git push*)
+strict: delivered launches
+== amp 0.0.1794369644
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: a run needs a logged-in Amp | required=false
+strict: unsupported fails the launch
+== muse 1.4.15
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: Muse documents named permission profiles, not rules | required=false
+strict: unsupported fails the launch
+== zcode -
+line deny shell(git push*) | unsupported | weakening: unverified: not probed: running ZCode may open its desktop application | required=false
+strict: unsupported fails the launch
+== minimax-code 0.7.6
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: MiniMax Code 0.7.6 keeps tool-name approval rules internally but documents no settings form for them | required=false
+strict: unsupported fails the launch
+== agy 1.5.5
+line deny shell(git push*) | unsupported | weakening: unverified: not measured: a run needs an HTTPS model endpoint, and every launch passes `--dangerously-skip-permissions`, under which the rules' effect is unknown | required=false
+strict: unsupported fails the launch
+== antigravity 2.2.1
+line deny shell(git push*) | unsupported | weakening: unverified: the Antigravity GUI launcher is measured on macOS (SAC-M9) | required=false
+strict: unsupported fails the launch

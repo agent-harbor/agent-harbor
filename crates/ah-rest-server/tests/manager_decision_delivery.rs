@@ -182,6 +182,7 @@ fn make_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -238,6 +239,7 @@ async fn create_pending_feedback(
     let store = FeedbackRequestStore::new(db.pool(), &tenant);
     let record = store
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),

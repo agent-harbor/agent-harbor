@@ -113,7 +113,7 @@ export function SignInMessage(props: SignInMessageProps): JSX.Element {
       <Show when={props.title} fallback={<div class="min-w-0 flex-1">{props.children}</div>}>
         {title => (
           <div class="min-w-0 flex-1">
-            <p class="font-medium text-text-heading">{title()}</p>
+            <p class="font-medium break-words text-text-heading">{title()}</p>
             <Show when={props.children}>
               <div class="mt-0.5 text-text-secondary">{props.children}</div>
             </Show>
@@ -126,7 +126,7 @@ export function SignInMessage(props: SignInMessageProps): JSX.Element {
 
 /** A link in the sign-in card: the other sign-in method, the next step after a message. */
 export const SIGN_IN_LINK_CLASS =
-  'font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60';
+  'font-medium text-brand underline-offset-2 hover:underline focus-ring';
 
 /** The shared text field (`.input`), at the sign-in card's 40 px height. */
 export const SIGN_IN_INPUT_CLASS = 'input h-10 w-full rounded-lg px-3 text-sm';
@@ -178,7 +178,7 @@ export function PasswordField(props: PasswordFieldProps): JSX.Element {
         />
         <button
           type="button"
-          class="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-text-muted hover:text-text-heading focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+          class="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-lg text-text-muted hover:text-text-heading focus-ring"
           aria-label={shown() ? 'Hide password' : 'Show password'}
           aria-controls={props.id}
           onClick={() => setShown(value => !value)}
@@ -337,7 +337,7 @@ function CommandBlock(props: { command: string }): JSX.Element {
         type="button"
         onClick={() => void copy()}
         aria-label={copied() ? 'Copied' : 'Copy command'}
-        class="flex w-9 shrink-0 items-center justify-center border-l border-bdr text-text-muted hover:text-text-heading focus-visible:ring-1 focus-visible:ring-brand/60 focus-visible:outline-none"
+        class="flex w-9 shrink-0 items-center justify-center border-l border-bdr text-text-muted hover:text-text-heading focus-ring"
       >
         <svg
           class="h-4 w-4"

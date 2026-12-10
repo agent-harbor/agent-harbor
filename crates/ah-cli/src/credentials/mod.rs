@@ -6,6 +6,7 @@
 pub mod acquisition_service;
 pub mod adoption;
 pub mod amp;
+pub mod aws_provisioner_cmd;
 pub mod cdp_consent;
 pub mod commands;
 pub mod custodian_sync;
@@ -15,6 +16,7 @@ pub mod device_code;
 pub mod device_enrollment;
 pub mod email_forwarding;
 pub mod email_forwarding_agent;
+pub mod email_forwarding_apple_mail;
 pub mod email_forwarding_imap;
 pub mod email_forwarding_manual;
 pub mod email_forwarding_playbook;

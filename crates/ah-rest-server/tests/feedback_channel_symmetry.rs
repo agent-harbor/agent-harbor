@@ -494,6 +494,7 @@ fn task_request(workspace: &Path, origin: Option<ChannelOrigin>) -> CreateTaskRe
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -1799,6 +1800,7 @@ async fn commit_undelivered_request(
     let tenant = TenantContext::default();
     let store = ah_local_db::FeedbackRequestStore::for_database(db, &tenant);
     let params = ah_local_db::CreateFeedbackRequestParams {
+        questions: None,
         task_id: task_id.to_string(),
         feedback_type: ah_local_db::FeedbackType::Question,
         question: question.to_string(),

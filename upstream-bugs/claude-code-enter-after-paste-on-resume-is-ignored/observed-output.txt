@@ -1,0 +1,47 @@
+# reproduce.sh output, Linux 6.18, 2026-12-09 (Claude Code 2.1.312 and 2.1.337 run through the
+# glibc loader: CLAUDE="<ld-linux> <claude binary>")
+
+## 2.1.322, stand-in API answers at once
+2.1.322 (Claude Code), paste at +0s, unfinished background command: yes
+run 1: paste +  0.0s, startup notice +  0.6s, Enter +  1.0s and + 11.1s, note recorded +  1.1s -> submitted by the first Enter
+run 2: paste +  0.0s, startup notice +  0.5s, Enter +  1.0s and + 11.0s, note recorded +  1.0s -> submitted by the first Enter
+run 3: paste +  0.0s, startup notice +  0.4s, Enter +  1.0s and + 11.0s, note recorded +  1.0s -> submitted by the first Enter
+run 4: paste +  0.0s, startup notice +  0.4s, Enter +  1.0s and + 11.0s, note recorded +  1.0s -> submitted by the first Enter
+2.1.322 (Claude Code), paste at +0.2s, unfinished background command: yes
+run 1: paste +  0.2s, startup notice +  0.6s, Enter +  1.2s and + 11.2s, note recorded +  1.3s -> submitted by the first Enter
+run 2: paste +  0.2s, startup notice +  0.6s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+run 3: paste +  0.2s, startup notice +  0.5s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+run 4: paste +  0.2s, startup notice +  0.4s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+2.1.322 (Claude Code), paste at +0.5s, unfinished background command: yes
+run 1: paste +  0.5s, startup notice +  0.5s, Enter +  1.5s and + 11.5s, note recorded +  1.5s -> submitted by the first Enter
+run 2: paste +  0.5s, startup notice +  0.3s, Enter +  1.5s and + 11.5s, note recorded +  1.5s -> submitted by the first Enter
+run 3: paste +  0.5s, startup notice +  0.5s, Enter +  1.5s and + 11.5s, note recorded +  1.5s -> submitted by the first Enter
+run 4: paste +  0.5s, startup notice +  0.5s, Enter +  1.5s and + 11.5s, note recorded +  1.5s -> submitted by the first Enter
+
+## 2.1.322, stand-in API waits 4 s per response
+2.1.322 (Claude Code), paste at +0.2s, API delay 4s, unfinished background command: yes
+run 1: paste +  0.2s, startup notice +  0.9s, Enter +  1.3s and + 11.3s, note recorded +  1.4s -> submitted by the first Enter
+run 2: paste +  0.2s, startup notice +  0.4s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+run 3: paste +  0.2s, startup notice +  0.4s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+2.1.322 (Claude Code), paste at +1s, API delay 4s, unfinished background command: yes
+run 1: paste +  1.0s, startup notice +  0.5s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter
+run 2: paste +  1.0s, startup notice +  0.4s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter
+run 3: paste +  1.0s, startup notice +  0.4s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter
+
+## 2.1.312 and 2.1.337, stand-in API waits 2 s per response
+2.1.312 (Claude Code), paste at +0.2s, API delay 2s, unfinished background command: yes
+run 1: paste +  0.2s, startup notice +  0.5s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+run 2: paste +  0.3s, startup notice +  0.8s, Enter +  1.3s and + 11.3s, note recorded +  1.3s -> submitted by the first Enter
+run 3: paste +  0.2s, startup notice +  0.5s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+2.1.312 (Claude Code), paste at +1s, API delay 2s, unfinished background command: yes
+run 1: paste +  1.0s, startup notice +  0.3s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter
+run 2: paste +  1.0s, startup notice +  0.5s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter
+run 3: paste +  1.0s, startup notice +  0.4s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter
+2.1.337 (Claude Code), paste at +0.2s, API delay 2s, unfinished background command: yes
+run 1: paste +  0.2s, startup notice +  0.4s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+run 2: paste +  0.2s, startup notice +  0.4s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+run 3: paste +  0.2s, startup notice +  0.4s, Enter +  1.2s and + 11.2s, note recorded +  1.2s -> submitted by the first Enter
+2.1.337 (Claude Code), paste at +1s, API delay 2s, unfinished background command: yes
+run 1: paste +  1.0s, startup notice +  0.4s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter
+run 2: paste +  1.0s, startup notice +  1.0s, Enter +  2.1s and + 12.1s, note recorded +  2.1s -> submitted by the first Enter
+run 3: paste +  1.0s, startup notice +  0.5s, Enter +  2.0s and + 12.0s, note recorded +  2.0s -> submitted by the first Enter

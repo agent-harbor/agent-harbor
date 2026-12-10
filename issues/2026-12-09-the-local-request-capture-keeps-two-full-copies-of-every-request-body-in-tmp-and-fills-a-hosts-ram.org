@@ -1,0 +1,62 @@
+#+TITLE: The local request capture keeps two full copies of every request body in /tmp, and fills a host's RAM
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: arch (installed ah 0.6.22), agent-harbor agents at 12a1521430
+  :area: crates/llm-api-proxy (raw-tls-mitm-launch: RequestRecordTee, the plaintext writer), crates/ah-cli/src/agent_launchers.rs (--plaintext-artifacts, --agent, --request-log), crates/ah-domain-types/src/capture_dir.rs
+  :END:
+
+* Observed
+
+  On 2026-12-09 arch's =/tmp=, a RAM-backed =tmpfs=, held 17 GB under
+  =/tmp/agent-harbor/request-capture/= for 36 Claude Code sessions, and was
+  22 of 32 GB full. The largest session directory,
+  =claude/68acd1b7-c5ba-438a-aad3-a70f8917613a=, was 4.2 GB:
+
+  - =requests.jsonl= 2.1 GB: one line per request whose =body= is the whole
+    request (=CapturedRequest::full_body=);
+  - =plaintext/= 2.1 GB: 15,728 files, each request's body and response
+    (=<seq>.request.body= up to 2.1 MB);
+  - =captures.ndjson= 836 KB of metadata.
+
+  The two copies hold the same bodies. Each request repeats the conversation
+  so far, so each copy grows with the square of the conversation's length.
+
+  Why every session writes them:
+
+  - =ah-cli= passes =--plaintext-artifacts= to the capture wrapper for every
+    session without a third-party grant (=agent_launchers.rs=, TPWI M20
+    deliverable 2), and =--agent= with =--request-log <out-dir>/requests.jsonl=
+    for every session, which turns the full-body tee on
+    (=RawBodyCaptureSink::resolve=: =--agent= is the opt-in, and the
+    =monitoring.record-llm-bodies= key that could turn it off has no
+    production consumer).
+  - The directory is =$TMPDIR/agent-harbor/request-capture/<agent>/<session>/=
+    (=ah_domain_types::capture_dir::default_capture_root=), and nothing
+    removes a closed session's directory.
+
+  What reads the bodies: only the recorder's fallback, which rebuilds
+  =LlmRequest= events whose live event never reached the recording
+  (=ah_tui::record::llm_request_events_from_capture_artifacts=, from
+  =plaintext/=), and =capture-agent-request-fixtures from-log=, run by hand
+  (from =requests.jsonl=). The context breakdown keeps the last body in
+  memory.
+
+  =specs/LLM-Request-Capture.md= LRC-AREQ7 (persistence optional, off by
+  default) is about the hub's database of usage records, not this directory.
+
+* Expected
+
+  A session's capture directory is on disk, holds a body only while a reader
+  may need it, and is bounded and removed after the session: proposed as
+  =specs/LLM-Request-Capture.md= LRC-AREQ8 (milestone M2h of the status-row
+  plan).
+
+* Mitigation in place
+
+  On 2026-12-09 main-manager moved 15 idle capture directories (648 MB) to
+  =~/.local/state/ah-capture-offload/= with symbolic links back, and
+  =/tmp/agent-harbor/context= the same way. They are an operator's
+  workaround, not product behaviour.

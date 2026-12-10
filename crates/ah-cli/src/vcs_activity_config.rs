@@ -7,9 +7,9 @@
 //! Section"; `specs/VCS-Activity-Metrics.md` § "Configuration"; VAM-M1).
 //!
 //! The section is host scope, read as `[repository-fetcher]` and `[badges]`
-//! are ([`crate::host_section_config`]): from the system, managed and user
-//! files of the host configuration only; any other layer's value is ignored
-//! with a warning naming its scope. A malformed or out-of-range value, or
+//! are ([`crate::host_section_config`]): the loader takes it from the
+//! system, managed and user files only and warns, once, about a value any
+//! other layer set (`specs/Configuration.md` § "Key scopes"). A malformed or out-of-range value, or
 //! one of those files not loading at all, turns the **consumer** off
 //! (logged with the key or the file) and nothing else: counting on the
 //! defaults would count repositories the user excluded.
@@ -21,13 +21,12 @@ use crate::config::ConfigResult;
 
 /// The consumer's settings under `config`: the built-in defaults (counting
 /// off) with the section laid over them, or `None` (the consumer off) when
-/// the section is refused. An ignored value is logged.
+/// the section is refused.
 pub fn settings(config: &ConfigResult) -> Option<EngineSettings> {
     let resolved = match crate::host_section_config::resolve::<VcsActivityMetricsConfig>(config) {
         Ok(resolved) => resolved,
         Err(error) => return refused(&error),
     };
-    crate::host_section_config::log_ignored::<VcsActivityMetricsConfig>(&resolved.ignored);
     let settings = EngineSettings::default().with_config(&resolved.settings);
     if let Err((key, message)) = settings.check_globs() {
         return refused(&anyhow::anyhow!("{key}: {message}"));

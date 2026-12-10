@@ -67,7 +67,7 @@ pub struct Launch {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LaunchError {
     #[error(
-        "engine {0:?} is not one this node can start (known: llama-cpp, voice-talker, speaches, kokoro)"
+        "engine {0:?} is not one this node can start (known: llama-cpp, voice-talker, speaches, kokoro, vllm, sglang, vllm-omni, sglang-omni)"
     )]
     UnknownEngine(String),
     #[error("engine {engine}: argument {key:?} is not known (known: {known})")]
@@ -117,6 +117,15 @@ const SGLANG_ARGS: &[&str] = &[
     "kv-type",
     "host-cache-ratio",
 ];
+const VLLM_OMNI_ARGS: &[&str] = &[
+    "gpu-memory-utilization",
+    "context",
+    "slots",
+    "load-strategy",
+    "stage-configs-path",
+    "voice",
+];
+const SGLANG_OMNI_ARGS: &[&str] = &["tp-size", "mem-fraction", "context", "slots", "voice"];
 
 /// Whether engine `engine` can serve a model the catalog lists for
 /// `model_engine`. vLLM and SGLang both load a Hugging Face safetensors
@@ -140,6 +149,8 @@ pub fn default_program(engine: &str) -> Option<&'static str> {
         "kokoro" => Some("ah-kokoro-fastapi"),
         "vllm" => Some("ah-vllm"),
         "sglang" => Some("ah-sglang"),
+        "vllm-omni" => Some("ah-vllm-omni"),
+        "sglang-omni" => Some("ah-sglang-omni"),
         _ => None,
     }
 }
@@ -234,6 +245,25 @@ pub fn validate(cfg: &EngineConfig) -> Result<(), LaunchError> {
             if cfg.args.contains_key("host-cache-ratio") {
                 positive_number_arg(cfg, "host-cache-ratio")?;
             }
+            Ok(())
+        }
+        "vllm-omni" => {
+            check_args(cfg, VLLM_OMNI_ARGS)?;
+            gpu_memory_fraction(cfg)?;
+            int_arg(cfg, "context", 1)?;
+            int_arg(cfg, "slots", 1)?;
+            vllm_load_strategy(cfg)?;
+            str_arg(cfg, "stage-configs-path", "x")?;
+            str_arg(cfg, "voice", "Ryan")?;
+            Ok(())
+        }
+        "sglang-omni" => {
+            check_args(cfg, SGLANG_OMNI_ARGS)?;
+            int_arg(cfg, "tp-size", 1)?;
+            fraction_arg(cfg, "mem-fraction", "0.88")?;
+            int_arg(cfg, "context", 1)?;
+            int_arg(cfg, "slots", 1)?;
+            str_arg(cfg, "voice", "default")?;
             Ok(())
         }
         other => Err(LaunchError::UnknownEngine(other.into())),
@@ -566,8 +596,8 @@ pub fn launch_with_extras(
             // (IN-AREQ12); `host-cache-ratio` turns on its hierarchical cache,
             // which keeps evicted prefixes in host RAM (HiCache), sized as
             // that multiple of the GPU cache. SGLang takes a key only on its
-            // command line, where every local user could read it, so the node
-            // fronts it instead (front::engine_supports_key).
+            // command line, where every local user could read it, so it gets
+            // no key; the node's front checks it (front::needs_front).
             for (k, v) in [
                 ("HF_HUB_OFFLINE", "1"),
                 ("TRANSFORMERS_OFFLINE", "1"),
@@ -607,6 +637,132 @@ pub fn launch_with_extras(
                     "--enable-hierarchical-cache".into(),
                     "--hicache-ratio".into(),
                     positive_number_arg(cfg, "host-cache-ratio")?,
+                ]);
+            }
+            Ok(Launch {
+                program,
+                args,
+                env,
+                health_path: "/health".into(),
+                links: Vec::new(),
+                writes: Vec::new(),
+                warmup_post: None,
+                key_enforced: false,
+            })
+        }
+        "vllm-omni" => {
+            // vLLM-Omni serves multimodal / TTS safetensors checkpoints (such as
+            // Qwen3-TTS 1.7B CustomVoice) behind OpenAI /v1/audio/speech, offline
+            // from the verified model directory. Like vLLM, it enforces
+            // VLLM_API_KEY natively from the environment.
+            for (k, v) in [
+                ("HF_HUB_OFFLINE", "1"),
+                ("TRANSFORMERS_OFFLINE", "1"),
+                ("VLLM_NO_USAGE_STATS", "1"),
+                ("DO_NOT_TRACK", "1"),
+            ] {
+                env.insert(k.into(), v.into());
+            }
+            if let Some(toml::Value::String(voice)) = cfg.args.get("voice") {
+                env.insert("DEFAULT_VOICE".into(), voice.clone());
+            }
+            let tp = cfg.gpus.len().max(1);
+            let served = cfg.alias.clone().unwrap_or_else(|| model.id.clone());
+            let mut args: Vec<String> = vec![
+                "serve".into(),
+                model_dir.display().to_string(),
+                "--omni".into(),
+                "--served-model-name".into(),
+                served,
+                "--host".into(),
+                listen.into(),
+                "--port".into(),
+                cfg.port.to_string(),
+                "--tensor-parallel-size".into(),
+                tp.to_string(),
+                "--gpu-memory-utilization".into(),
+                gpu_memory_fraction(cfg)?,
+            ];
+            if cfg.args.contains_key("context") {
+                args.extend([
+                    "--max-model-len".into(),
+                    int_arg(cfg, "context", 4096)?.to_string(),
+                ]);
+            }
+            if cfg.args.contains_key("slots") {
+                args.extend([
+                    "--max-num-seqs".into(),
+                    int_arg(cfg, "slots", 4)?.to_string(),
+                ]);
+            }
+            if cfg.args.contains_key("stage-configs-path") {
+                args.extend([
+                    "--stage-configs-path".into(),
+                    str_arg(cfg, "stage-configs-path", "")?,
+                ]);
+            }
+            if let Some(strategy) = vllm_load_strategy(cfg)? {
+                args.extend(["--safetensors-load-strategy".into(), strategy]);
+            }
+            Ok(Launch {
+                program,
+                args,
+                env,
+                health_path: "/health".into(),
+                links: Vec::new(),
+                writes: Vec::new(),
+                warmup_post: None,
+                key_enforced: false,
+            })
+        }
+        "sglang-omni" => {
+            // SGLang-Omni serves expressive TTS checkpoints (such as Fish Audio
+            // Drama 3) behind OpenAI /v1/audio/speech, offline from the verified
+            // model directory, defaulting to `tp-size = 1` (TP > 1 corrupts GPTQ
+            // weights of Gated DeltaNet layers in sglang 0.5.23). Like SGLang,
+            // it is fronted by the node's key-checking front so keys never
+            // appear on the command line.
+            for (k, v) in [
+                ("HF_HUB_OFFLINE", "1"),
+                ("TRANSFORMERS_OFFLINE", "1"),
+                ("SGLANG_DISABLE_USAGE_STATS", "1"),
+                ("DO_NOT_TRACK", "1"),
+            ] {
+                env.insert(k.into(), v.into());
+            }
+            if let Some(toml::Value::String(voice)) = cfg.args.get("voice") {
+                env.insert("DEFAULT_VOICE".into(), voice.clone());
+            }
+            // Default tp_size to 1: TP > 1 corrupts GPTQ weights of Gated
+            // DeltaNet layers in sglang 0.5.23 (e.g. Fish Audio Drama 3).
+            // Operators may override explicitly with `tp-size` when safe.
+            let tp = int_arg(cfg, "tp-size", 1)?;
+            let served = cfg.alias.clone().unwrap_or_else(|| model.id.clone());
+            let mut args = vec![
+                "serve".into(),
+                "--model-path".into(),
+                model_dir.display().to_string(),
+                "--served-model-name".into(),
+                served,
+                "--host".into(),
+                listen.into(),
+                "--port".into(),
+                cfg.port.to_string(),
+                "--tp-size".into(),
+                tp.to_string(),
+                "--mem-fraction-static".into(),
+                fraction_arg(cfg, "mem-fraction", "0.88")?,
+            ];
+            if cfg.args.contains_key("context") {
+                args.extend([
+                    "--context-length".into(),
+                    int_arg(cfg, "context", 8192)?.to_string(),
+                ]);
+            }
+            if cfg.args.contains_key("slots") {
+                args.extend([
+                    "--max-running-requests".into(),
+                    int_arg(cfg, "slots", 4)?.to_string(),
                 ]);
             }
             Ok(Launch {
@@ -662,9 +818,10 @@ pub fn launch_with_extras(
 ///   `Authorization: Bearer` on its API routes);
 /// - `speaches`: `API_KEY=<key>` (its `config.py` setting of that name).
 ///
-/// `voice-talker` and `kokoro` have no key support of their own, so their
-/// ports stay unauthenticated until the node fronts them (an open IN1
-/// deliverable); `key_enforced` stays false and the supervisor warns.
+/// `voice-talker`, `kokoro`, `sglang` and `sglang-omni` get no key here
+/// (`key_enforced` stays false). On a node reachable from the network every
+/// engine, these included, sits behind the node's key-checking front
+/// (front::needs_front), because no engine's own check covers every endpoint.
 pub fn apply_key(launch: &mut Launch, engine: &str, key_file: &Path, key: &str) {
     match engine {
         "llama-cpp" => {
@@ -676,9 +833,9 @@ pub fn apply_key(launch: &mut Launch, engine: &str, key_file: &Path, key: &str) 
             launch.env.insert("API_KEY".into(), key.to_string());
             launch.key_enforced = true;
         }
-        // vLLM checks `Authorization: Bearer` on its OpenAI routes when
-        // VLLM_API_KEY is set; the environment keeps it off the command line.
-        "vllm" => {
+        // vLLM and vLLM-Omni check `Authorization: Bearer` on their OpenAI routes
+        // when VLLM_API_KEY is set; the environment keeps it off the command line.
+        "vllm" | "vllm-omni" => {
             launch.env.insert("VLLM_API_KEY".into(), key.to_string());
             launch.key_enforced = true;
         }
@@ -1060,5 +1217,92 @@ args = { context-per-slot = 262144, slots = 8 }"#,
         .unwrap();
         apply_key(&mut t, "voice-talker", Path::new("/run/secrets/k"), "s");
         assert!(!t.key_enforced);
+    }
+
+    #[test]
+    fn vllm_omni_launches_qwen3_tts_offline_with_native_key_support() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("qwen3-tts-1.7b-customvoice").unwrap();
+        let cfg = engine(
+            "capability = \"tts\"\nengine = \"vllm-omni\"\nmodel = \"qwen3-tts-1.7b-customvoice\"\nalias = \"studio-tts\"\nport = 8773\ngpus = [0]\nargs = { gpu-memory-utilization = \"0.45\", slots = 4, voice = \"Ryan\" }\n",
+        );
+        validate(&cfg).unwrap();
+        let mut l = launch(
+            &cfg,
+            model,
+            Path::new("/m/qwen3-tts-1.7b-customvoice"),
+            "0.0.0.0",
+            None,
+        )
+        .unwrap();
+        assert_eq!(l.program, PathBuf::from("ah-vllm-omni"));
+        assert_eq!(l.health_path, "/health");
+        assert_eq!(l.env["HF_HUB_OFFLINE"], "1");
+        assert_eq!(l.env["TRANSFORMERS_OFFLINE"], "1");
+        assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "0");
+        assert_eq!(l.env["DEFAULT_VOICE"], "Ryan");
+        let a = l.args.join(" ");
+        for want in [
+            "serve /m/qwen3-tts-1.7b-customvoice --omni",
+            "--served-model-name studio-tts",
+            "--host 0.0.0.0 --port 8773",
+            "--tensor-parallel-size 1",
+            "--gpu-memory-utilization 0.45",
+            "--max-num-seqs 4",
+        ] {
+            assert!(a.contains(want), "missing {want:?} in {a}");
+        }
+        assert!(crate::front::engine_supports_key("vllm-omni"));
+        apply_key(&mut l, "vllm-omni", Path::new("/run/secrets/k"), "s3cret");
+        assert_eq!(l.env["VLLM_API_KEY"], "s3cret");
+        assert!(l.key_enforced);
+        assert!(!l.args.join(" ").contains("s3cret"));
+    }
+
+    #[test]
+    fn sglang_omni_launches_drama3_with_tp1_default_and_key_fronting() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("drama-3-int4").unwrap();
+        // Even if multiple GPUs are assigned, Drama 3 must default to tp-size=1
+        // because TP > 1 corrupts GPTQ weights on Gated DeltaNet layers in sglang 0.5.23.
+        let cfg = engine(
+            "capability = \"tts\"\nengine = \"sglang-omni\"\nmodel = \"drama-3-int4\"\nport = 8774\ngpus = [0, 1]\nargs = { mem-fraction = \"0.85\", slots = 2 }\n",
+        );
+        validate(&cfg).unwrap();
+        let mut l = launch(&cfg, model, Path::new("/m/drama-3-int4"), "127.0.0.1", None).unwrap();
+        assert_eq!(l.program, PathBuf::from("ah-sglang-omni"));
+        assert_eq!(l.health_path, "/health");
+        assert_eq!(l.env["HF_HUB_OFFLINE"], "1");
+        assert_eq!(l.env["TRANSFORMERS_OFFLINE"], "1");
+        assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "0,1");
+        let a = l.args.join(" ");
+        for want in [
+            "serve --model-path /m/drama-3-int4",
+            "--served-model-name drama-3-int4",
+            "--host 127.0.0.1 --port 8774",
+            "--tp-size 1",
+            "--mem-fraction-static 0.85",
+            "--max-running-requests 2",
+        ] {
+            assert!(a.contains(want), "missing {want:?} in {a}");
+        }
+        assert!(!crate::front::engine_supports_key("sglang-omni"));
+        apply_key(&mut l, "sglang-omni", Path::new("/run/secrets/k"), "s3cret");
+        assert!(!l.key_enforced);
+        assert!(!l.args.join(" ").contains("s3cret"));
+
+        // Explicit tp-size override is respected when configured.
+        let override_tp = engine(
+            "capability = \"tts\"\nengine = \"sglang-omni\"\nmodel = \"drama-3-int4\"\nport = 8774\ngpus = [0, 1]\nargs = { tp-size = 2 }\n",
+        );
+        let l2 = launch(
+            &override_tp,
+            model,
+            Path::new("/m/drama-3-int4"),
+            "127.0.0.1",
+            None,
+        )
+        .unwrap();
+        assert!(l2.args.join(" ").contains("--tp-size 2"));
     }
 }

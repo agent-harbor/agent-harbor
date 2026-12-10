@@ -163,6 +163,31 @@ const EVENTS_FILE: &str = "events.jsonl";
 const MAX_AH_SESSION_ID_LEN: usize = 128;
 /// The record of an open session.
 const SESSION_FILE: &str = "session.json";
+/// The file beside `session.json` holding the session's last answered
+/// inference (EWS14, MAS-AREQ10). It is a file of its own, not a member of
+/// `session.json`, so a proxy rolled back to a version that knows nothing of
+/// it still loads every `session.json` (`CaptureSessionRecord` denies
+/// unknown fields); a missing or unreadable file means no inference yet.
+const INFERENCE_FILE: &str = "last-inference.json";
+
+/// How often a session's [`INFERENCE_FILE`] is rewritten at most: the first
+/// inference is written at once, later ones once this much newer than the
+/// written one. The 3-hour live window needs no finer time across a restart,
+/// and a write per inference request would cost a file sync each.
+const INFERENCE_PERSIST_INTERVAL: chrono::Duration = chrono::Duration::minutes(1);
+
+/// The content of [`INFERENCE_FILE`].
+#[derive(Debug, Serialize, Deserialize)]
+struct InferenceFile {
+    last_inference_at: DateTime<Utc>,
+}
+
+/// A session's last answered inference, and the one its file holds.
+#[derive(Debug, Default)]
+struct InferenceClock {
+    at: Option<DateTime<Utc>>,
+    persisted: Option<DateTime<Utc>>,
+}
 /// The record of a closed session (expired, evicted, or its device token
 /// refused): the record, with `closed_at` and `close_reason` when they could
 /// be written.
@@ -451,6 +476,9 @@ pub struct CaptureSession {
     limits: CaptureSessionLimits,
     /// When the session was last bound or carried a request.
     last_used: Mutex<DateTime<Utc>>,
+    /// When an inference request of the session was last answered
+    /// (MAS-AREQ10): what its live load counts by.
+    last_inference: Mutex<InferenceClock>,
     /// Set once the session expired or was evicted; never cleared.
     closed: AtomicBool,
     /// Serialises appends from the connections sharing the session.
@@ -577,6 +605,9 @@ impl CaptureSession {
             account: record.account.clone(),
             reason: record.account_source.as_deref().and_then(SelectionReason::parse),
         };
+        // A session issued now has no file yet; a reloaded one gets its
+        // persisted time back (MAS-AREQ10).
+        let last_inference_at = read_last_inference(&dir);
         Self {
             record,
             agent,
@@ -584,6 +615,10 @@ impl CaptureSession {
             dir,
             limits,
             last_used: Mutex::new(last_used),
+            last_inference: Mutex::new(InferenceClock {
+                at: last_inference_at,
+                persisted: last_inference_at,
+            }),
             closed: AtomicBool::new(false),
             append: Mutex::new(()),
             conversations: Mutex::new(HashMap::new()),
@@ -664,9 +699,26 @@ impl CaptureSession {
         }
     }
 
-    /// Whether the session counts toward its account's live load at `now`:
-    /// open, bound, and used within `window`.
-    pub fn live_account_at(
+    /// The account the session counts toward as live load at `now`
+    /// (MAS-AREQ10): open, bound, and its last inference less than
+    /// [`super::selection::LIVE_INFERENCE_WINDOW`] old, or, with none yet,
+    /// issued less than [`super::selection::LIVE_GRACE_WITHOUT_INFERENCE`]
+    /// ago. A use that is no inference (a bind, a reload, an auth answer)
+    /// does not count.
+    pub fn live_account_at(&self, now: DateTime<Utc>) -> Option<String> {
+        if self.is_closed() {
+            return None;
+        }
+        super::selection::is_live_load(self.last_inference_at(), self.record.created_at, now)
+            .then(|| self.binding().account)
+            .flatten()
+    }
+
+    /// The account the session is bound to when it is open and was used
+    /// within `window` of `now`: the continuing affinity's rule
+    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` step 3), unchanged by
+    /// MAS-AREQ10.
+    fn used_account_within(
         &self,
         now: DateTime<Utc>,
         window: std::time::Duration,
@@ -739,6 +791,39 @@ impl CaptureSession {
 
     fn is_bound_to(&self, device: &AuthenticatedDevice) -> bool {
         record_is_bound_to(&self.record, device)
+    }
+
+    /// Note an answered inference request of the session at `now`
+    /// (MAS-AREQ10): its live load runs from here. Never moves backwards. The
+    /// time is written to [`INFERENCE_FILE`] at once the first time, then at
+    /// most every [`INFERENCE_PERSIST_INTERVAL`]; a write failure is logged
+    /// and changes nothing else.
+    pub fn note_inference_at(&self, now: DateTime<Utc>) {
+        let mut clock = self.last_inference.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if clock.at.is_some_and(|at| at >= now) {
+            return;
+        }
+        clock.at = Some(now);
+        let due = clock
+            .persisted
+            .is_none_or(|written| now.signed_duration_since(written) >= INFERENCE_PERSIST_INTERVAL);
+        if !due || self.is_closed() {
+            return;
+        }
+        match write_last_inference(&self.dir, now) {
+            Ok(()) => clock.persisted = Some(now),
+            Err(error) => tracing::warn!(
+                capture_session_id = %self.record.capture_session_id,
+                %error,
+                "cannot write the capture session's last inference time"
+            ),
+        }
+    }
+
+    /// When an inference request of the session was last answered; `None`
+    /// before the first (or when its file could not be read on reload).
+    pub fn last_inference_at(&self) -> Option<DateTime<Utc>> {
+        self.last_inference.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).at
     }
 
     fn last_used(&self) -> DateTime<Utc> {
@@ -1145,6 +1230,38 @@ impl CaptureSessions {
         bindings
     }
 
+    /// The open bound sessions at `now` per session agent and bound account,
+    /// counted in each cumulative idle bucket they are in
+    /// ([`super::selection::IdleBucket`], EWS14 D4): the split of
+    /// [`Self::live_bindings`] by the time since the last answered inference.
+    /// A session live only by the grace (no inference yet) is in no bucket; a
+    /// pair with no session in any bucket is absent.
+    pub fn live_idle_bindings(
+        &self,
+        now: DateTime<Utc>,
+    ) -> HashMap<(AgentSoftware, String), super::selection::IdleCounts> {
+        use super::selection::IdleBucket;
+        let mut split: HashMap<(AgentSoftware, String), super::selection::IdleCounts> =
+            HashMap::new();
+        for session in self.lock().values().filter(|session| !session.is_closed()) {
+            let Some(account) = session.binding().account else {
+                continue;
+            };
+            let last_inference_at = session.last_inference_at();
+            let mut counts = [0; 3];
+            for (count, bucket) in counts.iter_mut().zip(IdleBucket::ALL) {
+                *count = u32::from(bucket.contains(last_inference_at, now));
+            }
+            if counts.iter().any(|count| *count > 0) {
+                let entry = split.entry((session.agent, account)).or_default();
+                for (total, count) in entry.iter_mut().zip(counts) {
+                    *total += count;
+                }
+            }
+        }
+        split
+    }
+
     /// Every live session at `now` as ((its agent, its bound account), the
     /// reason it was bound for): what the limit-event cause reads at the
     /// instant an account enters a limit (OBS-AREQ17). `None` for a session
@@ -1159,8 +1276,7 @@ impl CaptureSessions {
         self.lock()
             .values()
             .filter_map(|session| {
-                let account =
-                    session.live_account_at(now, super::selection::LIVE_SESSION_WINDOW)?;
+                let account = session.live_account_at(now)?;
                 Some(((session.agent, account), session.binding().reason))
             })
             .collect()
@@ -1198,34 +1314,40 @@ impl CaptureSessions {
     }
 
     /// The live load of `agent`'s accounts at `now`: the open sessions of
-    /// every device bound to each account and used within
-    /// [`super::selection::LIVE_SESSION_WINDOW`]. A session reloaded after a
-    /// restart counts once it is used again (its next request binds it).
+    /// every device bound to each account that count as live load
+    /// ([`CaptureSession::live_account_at`], MAS-AREQ10). A session reloaded
+    /// after a restart is seen once its next request binds it, and counts by
+    /// its persisted last inference, not by that request.
     pub fn live_counts(
         &self,
         agent: AgentSoftware,
         now: DateTime<Utc>,
     ) -> ah_credentials::LiveSessionCounts {
         let sessions = self.lock();
-        let bound: Vec<(String, DateTime<Utc>)> = sessions
+        let bound: Vec<(String, Option<DateTime<Utc>>, DateTime<Utc>)> = sessions
             .values()
-            .filter(|session| session.agent == agent)
+            .filter(|session| session.agent == agent && !session.is_closed())
             .filter_map(|session| {
-                session
-                    .live_account_at(now, super::selection::LIVE_SESSION_WINDOW)
-                    .map(|account| (account, session.last_used()))
+                let account = session.binding().account?;
+                Some((
+                    account,
+                    session.last_inference_at(),
+                    session.record.created_at,
+                ))
             })
             .collect();
         drop(sessions);
         super::selection::live_counts(
-            bound.iter().map(|(account, used)| (account.as_str(), *used)),
+            bound
+                .iter()
+                .map(|(account, inference, issued)| (account.as_str(), *inference, *issued)),
             now,
         )
     }
 
     /// Whether `agent`'s AH session `ah_session_id` has a capture session
     /// live on `account` at `now` (open, bound to it and used within
-    /// [`super::selection::LIVE_SESSION_WINDOW`]): a reopening of that AH
+    /// [`super::selection::CONTINUING_SESSION_WINDOW`]): a reopening of that AH
     /// session continues a session already counted in the account's live
     /// load, so it is no new binding. Only sessions this process holds in
     /// memory are seen, as for [`Self::live_counts`].
@@ -1240,7 +1362,7 @@ impl CaptureSessions {
             session.agent == agent
                 && session.ah_session_id() == ah_session_id
                 && session
-                    .live_account_at(now, super::selection::LIVE_SESSION_WINDOW)
+                    .used_account_within(now, super::selection::CONTINUING_SESSION_WINDOW)
                     .is_some_and(|live| live == account)
         })
     }
@@ -1927,6 +2049,53 @@ enum OpenMode {
 }
 
 /// Open a session file: never through a symlink, created `0600`.
+/// The last inference time in `dir`'s [`INFERENCE_FILE`]; `None` when the
+/// file is missing or unreadable (logged), which is "no inference yet" and
+/// never a reason to drop the session.
+fn read_last_inference(dir: &Path) -> Option<DateTime<Utc>> {
+    let path = dir.join(INFERENCE_FILE);
+    let mut text = String::new();
+    let mut file = match open_private(&path, OpenMode::Read) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot read a capture session's last inference time");
+            return None;
+        }
+    };
+    if let Err(error) = std::io::Read::read_to_string(&mut file, &mut text) {
+        tracing::warn!(path = %path.display(), %error, "cannot read a capture session's last inference time");
+        return None;
+    }
+    match serde_json::from_str::<InferenceFile>(&text) {
+        Ok(stored) => Some(stored.last_inference_at),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "ignoring an unreadable last inference time");
+            None
+        }
+    }
+}
+
+/// Write `at` to `dir`'s [`INFERENCE_FILE`]: to a temporary file of a unique
+/// name, then renamed over it, so a crash leaves the old or the new time.
+fn write_last_inference(dir: &Path, at: DateTime<Utc>) -> std::io::Result<()> {
+    let json = serde_json::to_vec(&InferenceFile {
+        last_inference_at: at,
+    })
+    .map_err(std::io::Error::other)?;
+    let temporary = dir.join(format!("{INFERENCE_FILE}.{}.tmp", uuid::Uuid::now_v7()));
+    let result = open_private(&temporary, OpenMode::CreateNew).and_then(|mut file| {
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, dir.join(INFERENCE_FILE))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 fn open_private(path: &Path, mode: OpenMode) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     match mode {
@@ -3242,5 +3411,402 @@ mod tests {
         // Closed: its slot is free, so a reopening is a new binding.
         session.close("test", now);
         assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "beta", now));
+    }
+    // EWS14 (MAS-AREQ10): live load counts a session until 3 hours after its
+    // last answered inference request, or for 30 minutes after issue while it
+    // has had none; the continuing affinity keeps its 30-minute rule of use.
+
+    /// An issued session of `sessions`, owned by device-a, bound to alpha at
+    /// `now`.
+    fn issued(sessions: &CaptureSessions, now: DateTime<Utc>) -> Arc<CaptureSession> {
+        sessions
+            .issue_at(
+                &device("device-a", "aa"),
+                &request(None),
+                "alpha",
+                SelectionReason::Policy,
+                now,
+            )
+            .expect("issue")
+    }
+
+    fn live_on_alpha(sessions: &CaptureSessions, at: DateTime<Utc>) -> u32 {
+        sessions
+            .live_counts(AgentSoftware::Claude, at)
+            .get("alpha")
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// EWS14 `test_last_inference_at_moves_only_on_inference` (unit half): a
+    /// use of the tunnel, a re-bind and a reload leave `last_inference_at`
+    /// where it was; an answered inference request moves it.
+    #[test]
+    fn test_last_inference_at_moves_only_on_inference() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let owner = device("device-a", "aa");
+        let now = Utc::now();
+        let session = issued(&sessions, now);
+        let minutes = |n| now + chrono::Duration::minutes(n);
+        assert_eq!(
+            session.last_inference_at(),
+            None,
+            "issued: no inference yet"
+        );
+        session.touch_at(minutes(1)).expect("touch");
+        session.rebind("beta", SelectionReason::Switched);
+        let bound = sessions.bind_at(session.id(), &owner, minutes(2)).expect("bind");
+        assert_eq!(
+            bound.last_inference_at(),
+            None,
+            "a use, a re-bind and a bind are no inference"
+        );
+        session.note_inference_at(minutes(3));
+        assert_eq!(
+            session.last_inference_at(),
+            Some(minutes(3)),
+            "an inference moves it"
+        );
+        session.touch_at(minutes(4)).expect("touch");
+        session.rebind("alpha", SelectionReason::Switched);
+        assert_eq!(
+            session.last_inference_at(),
+            Some(minutes(3)),
+            "and only an inference"
+        );
+        // Never backwards: a late report of an earlier answer keeps the latest.
+        session.note_inference_at(minutes(2));
+        assert_eq!(session.last_inference_at(), Some(minutes(3)));
+    }
+
+    /// EWS14 `test_live_load_ends_three_hours_after_the_last_inference`.
+    #[test]
+    fn test_live_load_ends_three_hours_after_the_last_inference() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(
+            state.path(),
+            CaptureSessionLimits {
+                idle_ttl: std::time::Duration::from_secs(24 * 3600),
+                ..CaptureSessionLimits::default()
+            },
+        )
+        .expect("open");
+        let t0 = Utc::now();
+        let minutes = |n| t0 + chrono::Duration::minutes(n);
+        let seconds = |n| t0 + chrono::Duration::seconds(n);
+        let session = issued(&sessions, t0);
+        // No inference yet: live for 30 minutes after issue, however used.
+        session.touch_at(minutes(29)).expect("touch");
+        assert_eq!(
+            live_on_alpha(&sessions, seconds(30 * 60 - 1)),
+            1,
+            "within the grace"
+        );
+        assert_eq!(
+            live_on_alpha(&sessions, minutes(30)),
+            0,
+            "the grace ends at 30 minutes"
+        );
+        // An inference at t0 + 10 min: live until 3 hours after it, past the
+        // grace and however long the tunnel is quiet.
+        session.note_inference_at(minutes(10));
+        assert_eq!(
+            live_on_alpha(&sessions, minutes(31)),
+            1,
+            "the grace is not for a session with inference"
+        );
+        assert_eq!(
+            live_on_alpha(&sessions, minutes(10 + 179)),
+            1,
+            "2 h 59 min after the inference"
+        );
+        assert_eq!(
+            live_on_alpha(&sessions, seconds(10 * 60 + 3 * 3600 - 1)),
+            1,
+            "one second before 3 hours"
+        );
+        assert_eq!(
+            live_on_alpha(&sessions, minutes(10 + 180)),
+            0,
+            "3 hours after it: idle"
+        );
+        // Use without inference does not bring it back.
+        session.touch_at(minutes(10 + 181)).expect("touch");
+        assert_eq!(
+            live_on_alpha(&sessions, minutes(10 + 181)),
+            0,
+            "a use is no inference"
+        );
+        // live_reasons, read by the limit-event cause, counts by the same rule.
+        assert!(sessions.live_reasons(minutes(10 + 181)).is_empty());
+        assert_eq!(sessions.live_reasons(minutes(31)).len(), 1);
+    }
+
+    /// EWS14 D4 `test_live_sessions_by_idle_buckets_are_cumulative` (fake
+    /// clock): a session 4 minutes, 29 minutes and 2 h 59 min after its last
+    /// inference is in the cumulative buckets that hold that age, in none at
+    /// 3 hours; each bound is exclusive; sessions of several ages add up
+    /// cumulatively; a session live only by the grace is in no bucket.
+    #[test]
+    fn test_live_sessions_by_idle_buckets_are_cumulative() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(
+            state.path(),
+            CaptureSessionLimits {
+                idle_ttl: std::time::Duration::from_secs(24 * 3600),
+                ..CaptureSessionLimits::default()
+            },
+        )
+        .expect("open");
+        let t0 = Utc::now();
+        let minutes = |n| t0 + chrono::Duration::minutes(n);
+        let seconds = |n| t0 + chrono::Duration::seconds(n);
+        let issue = |device_id: &str, token: &str, at| {
+            sessions
+                .issue_at(
+                    &device(device_id, token),
+                    &request(None),
+                    "a-1",
+                    SelectionReason::Policy,
+                    at,
+                )
+                .expect("issue")
+        };
+        let idle_on = |at| {
+            sessions
+                .live_idle_bindings(at)
+                .get(&(AgentSoftware::Claude, "a-1".to_string()))
+                .copied()
+        };
+        let session = issue("device-1", "11", t0);
+        session.note_inference_at(t0);
+        // Vacuity guard: the session is live load at each instant asserted
+        // below until 3 hours, so an empty split is a wrong answer.
+        assert_eq!(
+            sessions.live_counts(AgentSoftware::Claude, minutes(179)).get("a-1"),
+            Some(&1)
+        );
+        for (at, expected, why) in [
+            (minutes(4), [1, 1, 1], "4 minutes: every bucket"),
+            (
+                seconds(5 * 60 - 1),
+                [1, 1, 1],
+                "one second before 5 minutes",
+            ),
+            (minutes(5), [0, 1, 1], "at 5 minutes: out of lt_5m"),
+            (minutes(29), [0, 1, 1], "29 minutes: lt_30m and lt_3h"),
+            (
+                seconds(30 * 60 - 1),
+                [0, 1, 1],
+                "one second before 30 minutes",
+            ),
+            (minutes(30), [0, 0, 1], "at 30 minutes: out of lt_30m"),
+            (minutes(179), [0, 0, 1], "2 h 59 min: lt_3h only"),
+            (
+                seconds(3 * 3600 - 1),
+                [0, 0, 1],
+                "one second before 3 hours",
+            ),
+        ] {
+            assert_eq!(idle_on(at), Some(expected), "{why}");
+        }
+        assert_eq!(idle_on(minutes(180)), None, "at 3 hours: in no bucket");
+        assert_eq!(
+            sessions.live_counts(AgentSoftware::Claude, minutes(180)).get("a-1"),
+            None
+        );
+
+        // Three sessions at once, 4 min, 29 min and 2 h 59 min after their
+        // inference: the buckets are cumulative, not disjoint.
+        let now = minutes(600);
+        for (n, age) in [(2, 4), (3, 29), (4, 179)] {
+            let session = issue(
+                &format!("device-{n}"),
+                &format!("{n}{n}"),
+                minutes(590 - age),
+            );
+            session.note_inference_at(now - chrono::Duration::minutes(age));
+        }
+        // And one live only by the grace: live load, in no bucket.
+        issue("device-5", "55", minutes(599));
+        assert_eq!(
+            sessions.live_counts(AgentSoftware::Claude, now).get("a-1"),
+            Some(&4)
+        );
+        assert_eq!(idle_on(now), Some([1, 2, 3]));
+        assert_eq!(
+            sessions.live_idle_bindings(now).len(),
+            1,
+            "only the pair with sessions"
+        );
+    }
+
+    /// EWS14 D4: whatever a session's inference age (in the future after a
+    /// clock step, at a bound, long past, none), the split names only the
+    /// three closed buckets, each a subset of the next, and never counts more
+    /// sessions than the live load.
+    #[test]
+    fn the_idle_split_names_only_the_closed_buckets() {
+        use super::super::selection::IdleBucket;
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(
+            state.path(),
+            CaptureSessionLimits {
+                idle_ttl: std::time::Duration::from_secs(48 * 3600),
+                ..CaptureSessionLimits::default()
+            },
+        )
+        .expect("open");
+        let now = Utc::now();
+        let ages_secs: [Option<i64>; 12] = [
+            Some(-3600),
+            Some(-1),
+            Some(0),
+            Some(299),
+            Some(300),
+            Some(1799),
+            Some(1800),
+            Some(10_799),
+            Some(10_800),
+            Some(86_400),
+            None,
+            Some(i64::from(i32::MAX)),
+        ];
+        for (n, age) in ages_secs.iter().enumerate() {
+            let session = sessions
+                .issue_at(
+                    &device(&format!("device-{n}"), &format!("{n:02}")),
+                    &request(None),
+                    &format!("a-{n}"),
+                    SelectionReason::Policy,
+                    now - chrono::Duration::minutes(1),
+                )
+                .expect("issue");
+            if let Some(age) = age {
+                session.note_inference_at(now - chrono::Duration::seconds(*age));
+            }
+        }
+        let live = sessions.live_counts(AgentSoftware::Claude, now);
+        let split = sessions.live_idle_bindings(now);
+        assert!(!split.is_empty(), "vacuity: some session is in a bucket");
+        for ((agent, account), counts) in &split {
+            assert_eq!(*agent, AgentSoftware::Claude);
+            assert!(
+                counts[0] <= counts[1] && counts[1] <= counts[2],
+                "{account}: {counts:?}"
+            );
+            assert!(
+                counts[2] <= live.get(account).copied().unwrap_or(0),
+                "{account}"
+            );
+        }
+        // The in-bucket sessions: future, 0, 299 s in all three; 300 s and
+        // 1799 s in two; 1800 s and 10799 s in lt_3h only.
+        let total = split.values().fold([0; 3], |sum, counts| {
+            [sum[0] + counts[0], sum[1] + counts[1], sum[2] + counts[2]]
+        });
+        assert_eq!(total, [4, 6, 8]);
+        let labels: Vec<&str> = IdleBucket::ALL.iter().map(|bucket| bucket.label()).collect();
+        assert_eq!(labels, ["lt_5m", "lt_30m", "lt_3h"]);
+    }
+
+    /// EWS14 `test_the_continuing_affinity_rule_is_unchanged`: a reopening
+    /// continues a session open and used within 30 minutes, whatever its
+    /// inference age; one unused for 30 minutes is no continuation even while
+    /// its inference keeps it live load. (Decided by
+    /// [`CaptureSessions::is_live_on`], hence here, not in `selection.rs`.)
+    #[test]
+    fn test_the_continuing_affinity_rule_is_unchanged() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(
+            state.path(),
+            CaptureSessionLimits {
+                idle_ttl: std::time::Duration::from_secs(24 * 3600),
+                ..CaptureSessionLimits::default()
+            },
+        )
+        .expect("open");
+        let t0 = Utc::now();
+        let minutes = |n| t0 + chrono::Duration::minutes(n);
+        let session = issued(&sessions, t0);
+        session.note_inference_at(t0);
+        // Inference 0 min ago, used 0 min ago: both.
+        assert!(sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", minutes(29)));
+        // 31 minutes unused: live load (inference within 3 h), no continuation.
+        assert_eq!(live_on_alpha(&sessions, minutes(31)), 1);
+        assert!(!sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", minutes(31)));
+        // Used at 3 h 30 min without inference: a continuation, not live load.
+        session.touch_at(minutes(210)).expect("touch");
+        assert_eq!(live_on_alpha(&sessions, minutes(215)), 0);
+        assert!(sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", minutes(215)));
+        // A session with no inference keeps the same 30-minute rule of use.
+        let fresh = issued(&sessions, minutes(300));
+        fresh.touch_at(minutes(320)).expect("touch");
+        assert!(sessions.is_live_on(AgentSoftware::Claude, "01J-test", "alpha", minutes(349)));
+    }
+
+    /// EWS14, manager's decision (B) of 2026-12-05: `last_inference_at` lives
+    /// in its own file beside `session.json`, so a `session.json` stays one
+    /// that today's record (`deny_unknown_fields`, what an older proxy
+    /// reads after a rollback) loads; the file survives a restart; a missing
+    /// or corrupt file is "no inference yet", never a lost session.
+    #[test]
+    fn last_inference_at_is_a_file_beside_the_record_that_a_rollback_ignores() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let limits = CaptureSessionLimits {
+            idle_ttl: std::time::Duration::from_secs(24 * 3600),
+            ..CaptureSessionLimits::default()
+        };
+        let owner = device("device-a", "aa");
+        let t0 = Utc::now();
+        let minutes = |n| t0 + chrono::Duration::minutes(n);
+        let (kept, corrupt, missing) = {
+            let sessions = CaptureSessions::open(state.path(), limits).expect("open");
+            let ids: Vec<String> = (0..3)
+                .map(|_| {
+                    let session = issued(&sessions, t0);
+                    session.note_inference_at(minutes(10));
+                    session.id().to_string()
+                })
+                .collect();
+            (ids[0].clone(), ids[1].clone(), ids[2].clone())
+        };
+        let dir = |id: &str| state.path().join(CAPTURE_SESSIONS_DIR).join(id);
+        for id in [&kept, &corrupt, &missing] {
+            let raw = std::fs::read(dir(id).join(SESSION_FILE)).expect("session.json");
+            serde_json::from_slice::<CaptureSessionRecord>(&raw)
+                .expect("session.json loads as today's record");
+            let sidecar = dir(id).join(INFERENCE_FILE);
+            assert!(
+                sidecar.is_file(),
+                "the inference time is persisted beside it"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&sidecar).expect("meta").permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "private, like session.json");
+            }
+        }
+        std::fs::write(dir(&corrupt).join(INFERENCE_FILE), b"{not json").expect("corrupt");
+        std::fs::remove_file(dir(&missing).join(INFERENCE_FILE)).expect("remove");
+
+        // A restarted proxy reloads all three on their next request.
+        let sessions = CaptureSessions::open(state.path(), limits).expect("reopen");
+        for id in [&kept, &corrupt, &missing] {
+            let session = sessions.bind_at(id, &owner, minutes(20)).expect("reloaded, not dropped");
+            assert_eq!(
+                session.last_inference_at(),
+                (id == &kept).then(|| minutes(10)),
+                "the persisted time, or none"
+            );
+        }
+        // Within the grace all three count; past it only the one whose
+        // inference time survived (the others count by the grace only).
+        assert_eq!(live_on_alpha(&sessions, minutes(29)), 3);
+        assert_eq!(live_on_alpha(&sessions, minutes(31)), 1);
+        assert_eq!(live_on_alpha(&sessions, minutes(10 + 180)), 0);
     }
 }

@@ -15,6 +15,51 @@ this design and complete all milestones with their associated automated tests.
 | Authentication | Email, Google SSO     |
 | Guest Access   | No (requires account) |
 
+## Live UI state (observed 2026-12-02)
+
+Probed with the managed profiles through `ah browser run-script`. Of the six profiles
+checked, only `claude-minted` is signed in to claude.ai (a Max 20x organization,
+`rate_limit_tier` `default_claude_max_20x`); the other five (among them
+`lim-claude-default`, `lim-default` and `profile-2`) land on `/login`. It is also the
+profile `ah ask` chooses for Claude when several qualify (first by name). `claude-minted` answers every prompt with
+"Usage limit reached", so no real reply could be observed live; the reply reader is
+tested against fixtures of the observed structure.
+
+| Element        | 2026-12-02 DOM                                                                                                                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Composer       | `div[contenteditable][role=textbox][data-testid="chat-input"]` (ProseMirror/tiptap), aria-label "Write your prompt to Claude" / "Incognito chat. …"                                                          |
+| Send           | `button[data-testid="chat-input-send"][aria-label="Send message"]`                                                                                                                                           |
+| Transcript     | `[data-testid="transcript-list"][role=feed]` › `article[data-transcript-row][data-perf-row="human"\|"assistant"]`                                                                                            |
+| User turn      | `[data-testid="user-message"]`, plus a `[data-testid="user-message-actions"]` toolbar whose `<time>` reads "just now"                                                                                        |
+| Assistant turn | `[data-testid="assistant-message"][data-is-streaming="true\|false"]`                                                                                                                                         |
+| Limit banner   | `[data-testid="message-warning"][role=status]` "Usage limit reached" inside an empty (`[data-empty]`) assistant turn                                                                                         |
+| Model / effort | `[data-testid="model-selector-dropdown"]` ("Model: Opus 5.5 Medium"): `menuitemradio` Fable 5.2 · Opus 5.5 · Sonnet 5.5 · Haiku 5.5, and an "Effort" submenu Low · Medium (recommended) · High · Extra · Max |
+| Research       | composer "+" `[data-testid="chat-input-attach"]` › `[role=menuitemcheckbox][data-testid="add-menu-research"]` "Research"                                                                                     |
+| Incognito      | `https://claude.ai/new?incognito` ("You're incognito …")                                                                                                                                                     |
+
+**Why `ah ask --instant` returned "Reply with the single word PONG.just now".** The old
+reader fell back to a page-wide `[class*="message"]` sweep when the assistant turn had no
+text yet, landed on the user's turn, and read it with `textContent` (prompt + timestamp).
+The reader is now `claude/transcript-dom.ts`: only the latest assistant turn, only once it
+is newer than the turns present before the submit, with its chrome skipped.
+
+**Mapping (2026-12-02).** `instant` → Effort Low, `think` → High, `xthink` → Extra,
+`deep-think` → Max (the model is left as chosen). A level the account does not offer falls
+back to the next lower one and is reported. `--deep-research` turns on Research. A usage
+limit is a typed `CapabilityUnavailable` naming the profile, recorded in the profile's
+`capabilities.json` with a cooldown. `--incognito` now opens `/new?incognito`; before, Claude
+had no temporary-chat URL and `--incognito` silently used a normal chat.
+
+**Live checks (2026-12-02, development build, `ah ask --incognito` from the checkout).**
+`--instant` now fails with the typed outcome `Claude answered "Usage limit reached" (the
+account's usage limit is reached) (profile claude-minted)` instead of returning the user's
+own message. **Open:** `--deep-think` (Effort Max) on the same usage-limited account did not
+produce an answer or a limit message: in one run the assistant turn opened and was removed
+(nothing in the transcript said why); in another the page returned to `/new` and the prompt
+was never sent. It now fails within about a minute ("did not accept the prompt …, page
+state: …") instead of waiting out the timeout. A real Claude reply at any effort could not be
+observed, because no checked profile has usage left; `--deep-research` was not run live.
+
 ## Supported Features
 
 | Feature            | Supported | Tier Required | Notes                           |
@@ -725,12 +770,22 @@ test('Claude artifact detection', async () => {
   // Check for artifacts
   const artifacts = await claude.listArtifacts(webview);
 
-  // May or may not generate artifact depending on model's decision
-  if (artifacts.length > 0) {
-    const artifact = artifacts[0];
-    expect(artifact.artifactType.type).toBe('code');
-    console.log(`Artifact: ${JSON.stringify(artifact)}`);
-  }
+  // The prompt asks for an artifact by name; a reply without one is a failure
+  expect(artifacts.length).toBeGreaterThan(0);
+  const artifact = artifacts[0];
+  expect(artifact.artifactType.type).toBe('code');
+
+  await claude.openArtifact(webview, artifact.id);
+  await expect(webview.locator(claudeArtifactSelectors.panel)).toBeVisible();
+
+  await expect(claude.openArtifact(webview, 'no-such-artifact')).rejects.toMatchObject({
+    code: 'ElementNotFound',
+  });
+
+  // A Python artifact has no preview to run
+  await expect(claude.runArtifact(webview, artifact.id)).rejects.toMatchObject({
+    code: 'InvalidParameter',
+  });
 
   await playwrightManager.shutdown();
 });
@@ -741,6 +796,8 @@ test('Claude artifact detection', async () => {
 - [ ] Detects artifact creation
 - [ ] Extracts artifact type
 - [ ] Extracts artifact content
+- [ ] Opens a listed artifact in the side panel
+- [ ] Refuses an unknown artifact id and running an artifact with no preview
 
 ---
 
@@ -768,14 +825,18 @@ test('Claude artifact streaming', async () => {
     events.push(event);
   }
 
-  // Check for artifact events
-  const hasArtifactStart = events.some(e => e.event === 'artifact_start');
-  const hasArtifactDelta = events.some(e => e.event === 'artifact_delta');
+  // The prompt asks for an artifact, so the stream must carry one
+  expect(events.some(e => e.event === 'artifact_start')).toBe(true);
+  expect(events.some(e => e.event === 'artifact_delta')).toBe(true);
+  expect(events.some(e => e.event === 'artifact_end')).toBe(true);
 
-  // Artifacts may or may not be generated
-  if (hasArtifactStart) {
-    expect(hasArtifactDelta).toBe(true);
-  }
+  // The HTML artifact has a preview: running it shows the button
+  const claude = adapter as ClaudeService;
+  const artifacts = await claude.listArtifacts(webview);
+  const html = artifacts.find(a => a.artifactType.type === 'html');
+  expect(html, 'the HTML artifact is listed').toBeDefined();
+  await claude.runArtifact(webview, html!.id);
+  await expect(webview.locator(claudeArtifactSelectors.content)).toContainText('Click me');
 
   await playwrightManager.shutdown();
 });
@@ -786,6 +847,7 @@ test('Claude artifact streaming', async () => {
 - [ ] Yields artifact_start event
 - [ ] Yields artifact_delta events
 - [ ] Yields artifact_end event
+- [ ] Runs the HTML artifact's preview
 
 ---
 
@@ -804,13 +866,17 @@ test.skip('Claude projects (requires Pro/Max)', async () => {
 
   const claude = adapter as ClaudeService;
 
+  // The test account holds a project named `ah-test-project`
   const projects = await claude.listProjects(webview);
+  const project = projects.find(p => p.name === 'ah-test-project');
+  expect(project, "the test account's project is listed").toBeDefined();
 
-  if (projects.length > 0) {
-    const project = projects[0];
-    await claude.selectProject(webview, project.id);
-    console.log(`Selected project: ${JSON.stringify(project)}`);
-  }
+  await claude.selectProject(webview, project!.id);
+  expect(webview.url()).toContain(`/project/${project!.id}`);
+
+  await expect(claude.selectProject(webview, 'no-such-project')).rejects.toMatchObject({
+    code: 'ElementNotFound',
+  });
 
   await playwrightManager.shutdown();
 });
@@ -853,7 +919,43 @@ test('Claude export', async () => {
 - [ ] Navigates to export settings
 - [ ] Locates export functionality
 
+---
+
+### M-Claude-12: MCP Status (Pro/Max)
+
+**Goal**: Read the account's connectors and their connection state.
+
+**Dependencies**: M-Claude-0, Pro/Max subscription
+
+**Test**: `claude-adapter.spec.ts::test_claude_mcp_status`
+
+```typescript
+test.skip('Claude MCP status (requires Pro/Max)', async () => {
+  const adapter = new ClaudeAdapter(playwrightManager);
+  const { webview } = await playwrightManager.createAutomationContext(adapter.primaryUrl);
+
+  const claude = adapter as ClaudeService;
+
+  // The test account has a custom connector named `ah-test-connector`
+  const servers = await claude.mcpStatus(webview);
+  expect(servers.map(s => s.name)).toContain('ah-test-connector');
+
+  await playwrightManager.shutdown();
+});
+```
+
+**Acceptance Criteria**:
+
+- [ ] Lists each connector of the account with its connection state
+- [ ] Rejects with `FeatureNotSupported` for an account without connectors
+
 ## Claude-Specific Service Interface
+
+Each operation does what
+[Claude-Adapter.md § Claude-Specific Interface](../../../../../../crates/cloud-providers/docs/Claude-Adapter.md#claude-specific-interface)
+specifies for its Rust counterpart, and fails with the `ChatError` code of the
+same name: no operation resolves without having acted, and an empty list means
+the page shows none.
 
 ```typescript
 export interface ClaudeService extends ChatServiceAdapter {
@@ -880,79 +982,6 @@ export interface ClaudeService extends ChatServiceAdapter {
 
   /** Get MCP server status */
   mcpStatus(frame: Frame): Promise<McpServerInfo[]>;
-}
-
-// Implementation in ClaudeAdapter
-export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
-  async setThinkingBudget(frame: Frame, tokens: number): Promise<void> {
-    // Validate budget (1024 - 128000)
-    if (tokens < 1024 || tokens > 128000) {
-      throw new ChatError('ServiceError', 'Thinking budget must be 1024-128000', { tokens });
-    }
-    // Find thinking dropdown and set budget
-    // Implementation...
-  }
-
-  async getThinkingContent(frame: Frame): Promise<string | null> {
-    // Find and expand thinking section
-    const thinking = await frame.$(claudeThinkingSelectors.thinkingContent);
-    if (!thinking) return null;
-
-    // Expand if collapsed
-    const expandButton = await frame.$(claudeThinkingSelectors.thinkingExpandButton);
-    if (expandButton) await expandButton.click();
-
-    return await thinking.textContent();
-  }
-
-  async listArtifacts(frame: Frame): Promise<ArtifactInfo[]> {
-    const containers = await frame.$$(claudeArtifactSelectors.container);
-    const artifacts: ArtifactInfo[] = [];
-
-    for (const container of containers) {
-      const id = await container.getAttribute('data-artifact-id');
-      const typeAttr = await container.getAttribute('data-artifact-type');
-      const title = await container
-        .$eval('[data-testid="artifact-title"]', el => el.textContent)
-        .catch(() => undefined);
-
-      if (id && typeAttr) {
-        artifacts.push({
-          id,
-          artifactType: parseArtifactType(typeAttr),
-          title: title || undefined,
-        });
-      }
-    }
-
-    return artifacts;
-  }
-
-  async openArtifact(frame: Frame, artifactId: string): Promise<void> {
-    const artifact = await frame.$(`[data-artifact-id="${artifactId}"]`);
-    if (artifact) await artifact.click();
-  }
-
-  async runArtifact(frame: Frame, artifactId: string): Promise<void> {
-    await this.openArtifact(frame, artifactId);
-    const runButton = await frame.$(claudeArtifactSelectors.runButton);
-    if (runButton) await runButton.click();
-  }
-
-  async listProjects(frame: Frame): Promise<ProjectInfo[]> {
-    // Implementation...
-    return [];
-  }
-
-  async selectProject(frame: Frame, projectId: string): Promise<void> {
-    await frame.goto(`https://claude.ai/project/${projectId}`);
-    await frame.waitForLoadState('domcontentloaded');
-  }
-
-  async mcpStatus(frame: Frame): Promise<McpServerInfo[]> {
-    // Implementation...
-    return [];
-  }
 }
 
 function parseArtifactType(typeAttr: string): ArtifactType {
@@ -1003,6 +1032,8 @@ M-Claude-0 (Login Verification)
     +---> M-Claude-10 (Projects)
     |
     +---> M-Claude-11 (Chat Export)
+    |
+    +---> M-Claude-12 (MCP Status)
 ```
 
 ## Maildir Export Advanced Features

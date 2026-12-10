@@ -277,18 +277,45 @@ fn starting_point_label(mode: &StartingPointMode) -> String {
 pub struct RemoteModeArgs {
     /// Run the remote daemon with the AgentHarborFS overlay backend (copy-on-write +
     /// snapshots) instead of the default in-place real-filesystem backend.
-    #[arg(long = "agentharborfs", group = "remote_mode")]
+    #[arg(long = "agentharborfs")]
     pub agentharborfs: bool,
 
-    /// Run the remote daemon with the sandboxed backend (AgentHarborFS overlay + the
-    /// named platform sandbox profile). Implies the overlay backend.
+    /// The sandbox selection and override flags every launching command
+    /// shares (`crate::sandbox_selection`). They select the spec the session's
+    /// agent runs under, as for `ah task`; an explicit selection
+    /// (`--sandbox[=NAME]`, `--sandbox-profile NAME`) also selects the remote
+    /// daemon's sandboxed backend (the AgentHarborFS overlay plus the named
+    /// profile).
     ///
-    /// NOTE: selecting `--sandbox` enables the overlay backend and records the
-    /// requested profile, but applying the platform sandbox profile *on the
-    /// remote* is not yet implemented (tracked as remote-side hardening). The
-    /// profile is plumbed through; see [`ResolvedRemoteMode::sandbox_profile`].
-    #[arg(long = "sandbox", value_name = "PROFILE", group = "remote_mode")]
-    pub sandbox: Option<String>,
+    /// NOTE: applying the profile *on the remote* is not yet implemented
+    /// (tracked as remote-side hardening); the profile is plumbed through, see
+    /// [`ResolvedRemoteMode::sandbox_profile`].
+    #[command(flatten)]
+    pub sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs,
+
+    /// See [`Self::sandbox_selection`].
+    #[command(flatten)]
+    pub sandbox_overrides: crate::sandbox_selection::SandboxOverrideArgs,
+}
+
+impl RemoteModeArgs {
+    /// The profile an explicit selection names for the remote backend: the
+    /// named profile, or the default (`local`) for a bare `--sandbox`; `None`
+    /// when no sandbox was explicitly asked for.
+    pub fn explicit_sandbox_profile(&self) -> Option<String> {
+        let selection = &self.sandbox_selection;
+        if !selection.requests_a_sandbox() {
+            return None;
+        }
+        Some(
+            selection
+                .sandbox_profile
+                .clone()
+                .or_else(|| selection.sandbox.clone().filter(|name| !name.is_empty()))
+                .or_else(|| selection.sandbox_type.clone())
+                .unwrap_or_else(|| ah_config_types::sandbox_profiles::DEFAULT_PROFILE.to_string()),
+        )
+    }
 }
 
 /// The fully-resolved server-backend selection for a remote session.
@@ -330,10 +357,11 @@ impl ResolvedRemoteMode {
 /// The two flags are mutually exclusive (enforced by clap's `remote_mode`
 /// group, and re-checked here for the programmatic callers).
 pub fn resolve_remote_mode(args: &RemoteModeArgs) -> Result<ResolvedRemoteMode> {
-    if args.agentharborfs && args.sandbox.is_some() {
+    let explicit = args.explicit_sandbox_profile();
+    if args.agentharborfs && explicit.is_some() {
         bail!("--agentharborfs and --sandbox are mutually exclusive");
     }
-    if let Some(profile) = &args.sandbox {
+    if let Some(profile) = explicit {
         if profile.trim().is_empty() {
             bail!("--sandbox requires a non-empty profile name");
         }
@@ -341,7 +369,7 @@ pub fn resolve_remote_mode(args: &RemoteModeArgs) -> Result<ResolvedRemoteMode> 
             // The sandbox backend is the overlay plus a platform profile; select
             // the overlay path and carry the profile for the daemon launch.
             server_mode: ServerMode::AgentHarborFs,
-            sandbox_profile: Some(profile.clone()),
+            sandbox_profile: Some(profile),
         });
     }
     if args.agentharborfs {

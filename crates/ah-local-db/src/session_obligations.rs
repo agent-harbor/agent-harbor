@@ -19,7 +19,8 @@ use ah_activation_store::{
 };
 use ah_domain_types::session_supervision::{
     CompletionProof, InstructionAttribution, InstructionDeliveryEvidence, InstructionDeliveryState,
-    ProfileAuthority, RecoveryAttemptState, RecoveryInstruction, TerminalObservation,
+    ProfileAuthority, RecoveryAttemptState, RecoveryEvidenceRecord, RecoveryInstruction,
+    RunnerReport, StaleContinuationTarget, TerminalObservation,
 };
 pub use ah_domain_types::{ActivationPayloadIdentity, ActivationPayloadSource};
 use ah_domain_types::{
@@ -37,6 +38,14 @@ use crate::dialect::{portable, portable_conn};
 use crate::resource_intents::ResourceIntentPlan;
 use crate::tenant::TenantContext;
 use crate::{Database, Error, Result};
+
+// M3 deliverable 1 (Agent Session Supervision §5 "Persistence" and
+// "Transition and fork evidence"): the recovery-evidence ledger and the typed
+// records of the continuation races.
+mod recovery_evidence;
+pub use recovery_evidence::{
+    COMMIT_TERMINAL_EVIDENCE_SOURCE, NewRecoveryEvidence, StoredRecoveryEvidence, TerminalCommit,
+};
 
 // `sqlx::Any` cannot represent PostgreSQL UUID columns, and SQLite exposes
 // BOOLEAN-affinity columns as integers. Project those dialect-specific values
@@ -68,7 +77,7 @@ const RECOVERY_ATTEMPT_SELECT: &str = "recovery_attempt_id, session_id, executio
     attempt_number, cause, state, effect_idempotency_key, instruction_id, request_disposition, \
     provider_response_identity, effect_identity_version, provider_effect_id, instruction_json, \
     instruction_delivery, instruction_delivery_evidence_json, replacement_fence_id, \
-    replacement_fenced_at";
+    replacement_fenced_at, evidence_record_id, replacement_stop_json, replacement_stopped_at";
 
 const CONTINUATION_SELECT: &str = "operation_json, approval_json, target_profile_generation, effect_identity_version, \
     root_idempotency_key, claim_owner_id, claim_epoch, claim_lease_deadline, attempt, \
@@ -84,11 +93,13 @@ pub const MAX_RECOVERY_LEASE_SECONDS: i64 = 3_600;
 /// components share this one list: `ah-migrate` converges their forced-RLS
 /// posture, and the real-hosted `ah-rest-server` boot refuses to start when
 /// that posture drifts.
-pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] = [
+pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] = [
     "session_obligations",
     "session_continuation_operations",
     "session_recovery_attempts",
     "executor_session_assignments",
+    // M3 deliverable 1: the append-only recovery-evidence ledger (§5).
+    "session_recovery_evidence",
 ];
 
 const MAX_REDACTION_DOCUMENT_BYTES: usize = 1_048_576;
@@ -386,6 +397,25 @@ pub struct NativeSessionIdentities {
     pub provider_job_id: Option<String>,
 }
 
+/// What [`SessionObligationStore::record_execution_adopted`] records: the
+/// execution the adopting daemon validated, that daemon's boot id, and the
+/// `execution_adopted` record (Agent Session Supervision §10.1) appended in
+/// the same transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionAdoption<'a> {
+    pub session_id: &'a str,
+    /// The obligation's current execution epoch, which adoption keeps.
+    pub execution_epoch: u64,
+    /// The published process id and birth identity of the adopted execution.
+    pub process_id: i64,
+    pub process_birth_identity: &'a str,
+    /// The adopting daemon's boot id, the obligation's new `daemon_boot_id`.
+    pub adopting_daemon_boot_id: &'a str,
+    /// The durable event's kind (`session_supervision`) and JSON payload.
+    pub event_kind: &'a str,
+    pub event_payload: &'a str,
+}
+
 /// Stable process and substrate identity. A PID alone is never authoritative.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -508,6 +538,27 @@ impl ExecutionIdentity {
 pub struct PrerequisiteReadyProof {
     pub command_digest: String,
     pub ready_generation: u64,
+}
+
+/// What [`SessionObligationStore::record_runner_report`] did with a report
+/// (Agent Session Supervision §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerReportRecording {
+    /// It is now the obligation's latest report.
+    Stored,
+    /// It is the report already stored.
+    Unchanged,
+    /// It names no execution epoch (a runner not launched under one).
+    NoEpoch,
+    /// No obligation names its session.
+    NoObligation,
+    /// The obligation is terminal.
+    Terminal,
+    /// The obligation's execution epoch is another one.
+    OtherEpoch { current: u64 },
+    /// An `ended` report of the same epoch is stored and a heartbeat does not
+    /// replace it.
+    EndAlreadyRecorded,
 }
 
 /// Managed launch admission. This is complete before allocation begins.
@@ -702,6 +753,17 @@ impl SessionObligation {
             .as_ref()
             .map(SessionObligationState::observed_execution)
             .unwrap_or(self.legacy_observed_execution)
+    }
+
+    /// Whether this obligation makes its session a supervised one whose
+    /// execution's end is a wait rather than an outcome (Agent Session
+    /// Supervision §1, SS-15): it is managed and still open. A
+    /// `legacy_unmanaged` or `legacy_terminal` record supervises nothing, and
+    /// an obligation already committed terminal (`commit_terminal`, §8) has
+    /// nothing left to wait for.
+    pub fn is_supervised(&self) -> bool {
+        self.management_mode == ObligationManagementMode::Managed
+            && self.desired_progress() != DesiredProgress::Terminal
     }
 
     pub fn is_automatic_recovery_candidate(&self) -> bool {
@@ -972,6 +1034,17 @@ pub struct RecoveryAttempt {
     /// launched (SS-14).
     pub replacement_fence_id: Option<String>,
     pub replacement_fenced_at: Option<String>,
+    /// What confirmed that replacement's runner and exact agent tree gone
+    /// after its fence (SS-14, §3.4 rule 3;
+    /// [`SessionObligationStore::record_replacement_stop`]). `None` until a
+    /// stop is confirmed, and for a row an older build wrote.
+    pub replacement_stop: Option<ReplacementStopConfirmation>,
+    pub replacement_stopped_at: Option<String>,
+    /// The recovery-evidence record the generation's instruction refers to
+    /// (§5 "Persistence"; [`SessionObligationStore::record_recovery_evidence`]).
+    /// `None` for an attempt without an instruction, and for a row an older
+    /// build wrote.
+    pub evidence_record_id: Option<String>,
 }
 
 /// The earliest recovery generation among `attempts` whose consumed
@@ -993,6 +1066,91 @@ pub fn ambiguous_instruction_generation(attempts: &[RecoveryAttempt]) -> Option<
         })
         .map(|attempt| attempt.attempt_number)
         .min()
+}
+
+/// The boundary whose reading proved an agent's tree absent (Agent Session
+/// Supervision §3.4 rule 3): the session cgroup, or the root's process group
+/// with the remembered members (tier `ProcessGroupOnly`, which cannot see a
+/// member that double-forked out of the group between two observations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacementAbsenceBoundary {
+    SessionCgroup,
+    ProcessGroup,
+}
+
+/// How a fenced replacement's runner was found gone or retired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "retirement", rename_all = "snake_case")]
+pub enum ReplacementRunnerRetirement {
+    /// No process with the runner's PID and start time ran when the stop
+    /// began; a process holding the PID with another start time was not
+    /// signalled.
+    AlreadyGone,
+    /// The runner's own unit was stopped by its user manager and is inactive.
+    UnitStopped { unit: String },
+    /// The runner was signalled through a pidfd opened on the process with
+    /// its start time, and is gone.
+    Signalled,
+    /// The runner was recorded in another boot: nothing of it can run, and
+    /// nothing was signalled.
+    OtherBoot,
+}
+
+/// How a fenced replacement's agent tree was confirmed absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "absence", rename_all = "snake_case")]
+pub enum ReplacementExecutionAbsence {
+    /// The runner's manifest records no agent execution, and the session
+    /// cgroup it prepared, when it names one, holds no process or is gone.
+    NotStarted,
+    /// The recorded execution (session cgroup, root PID and start time) was
+    /// fenced and confirmed gone. `signalled` is whether anything of it was
+    /// still present when the fence began.
+    ConfirmedGone {
+        cgroup: String,
+        root_pid: u32,
+        root_start_ticks: u64,
+        signalled: bool,
+        proved_by: ReplacementAbsenceBoundary,
+    },
+    /// The execution was recorded in another boot; nothing was signalled.
+    OtherBoot,
+}
+
+/// The durable record that a fenced recovery replacement was stopped
+/// physically (Agent Session Supervision SS-14 "Fence what may have
+/// launched", §3.4 rule 3): its runner and its exact agent tree are
+/// confirmed gone after the fence named here was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacementStopConfirmation {
+    /// The durable stop intent the stop acted on
+    /// ([`SessionObligationStore::fence_recovery_replacement`]).
+    pub fence_id: String,
+    /// The epoch the replacement ran under: its attempt's epoch, and the
+    /// epoch its runner's manifest names.
+    pub execution_epoch: u64,
+    /// The runner's PID and start time (`proc(5)` field 22) and the boot its
+    /// manifest names.
+    pub runner_pid: u32,
+    pub runner_start_ticks: u64,
+    pub runner_boot_id: String,
+    pub runner: ReplacementRunnerRetirement,
+    pub execution: ReplacementExecutionAbsence,
+}
+
+impl ReplacementStopConfirmation {
+    fn validate(&self) -> Result<()> {
+        require_non_empty("replacement fence id", &self.fence_id)?;
+        require_non_empty("replacement runner boot id", &self.runner_boot_id)?;
+        if let ReplacementRunnerRetirement::UnitStopped { unit } = &self.runner {
+            require_non_empty("replacement runner unit", unit)?;
+        }
+        if let ReplacementExecutionAbsence::ConfirmedGone { cgroup, .. } = &self.execution {
+            require_non_empty("replacement session cgroup", cgroup)?;
+        }
+        Ok(())
+    }
 }
 
 /// The outcome of [`SessionObligationStore::begin_recovery_launch`].
@@ -1305,6 +1463,7 @@ impl SessionObligationStore {
             ("session_recovery_attempts", "org_id"),
             ("session_continuation_operations", "org_id"),
             ("executor_session_assignments", "org_id"),
+            ("session_recovery_evidence", "org_id"),
         ] {
             let sql = format!(
                 "SELECT DISTINCT {column} AS org_id FROM {table} WHERE lower({column}) IN (?, ?, ?, ?)"
@@ -2151,6 +2310,40 @@ impl SessionObligationStore {
                 "launch-fence absence proof targets a different execution epoch",
             ));
         }
+        self.resolve_fence_absent(&admission.session_id, Some((admission, fence)), proof)
+            .await?
+            .ok_or_else(|| Error::generic("launch fence no longer accepts this absence proof"))
+    }
+
+    /// Resolve the session's own outstanding launch fence as absent, for a
+    /// caller that observed the fenced execution end but does not hold the
+    /// launch's admission record: the REST executor, which reaped the launcher
+    /// it spawned under that fence (Task-Completion-Criteria.md TCC-AREQ6).
+    /// The proof must name the fence's execution epoch. Returns `None` when
+    /// the obligation has no outstanding fence (nothing to resolve).
+    ///
+    /// On hosts where the launch publishes no live identity (macOS and
+    /// Windows until milestones M4m and M4w) a consumed fence stays
+    /// outstanding for the whole execution, and `commit_terminal` refuses
+    /// every terminal record while it does; this is how such an execution's
+    /// observed end clears it.
+    pub async fn resolve_current_launch_fence_absent(
+        &self,
+        session_id: &str,
+        proof: &LaunchFenceAbsenceProof,
+    ) -> Result<Option<SessionObligation>> {
+        self.resolve_fence_absent(session_id, None, proof).await
+    }
+
+    /// The shared body of the two fence resolutions: `expected` is the
+    /// admission and fence the caller holds, or `None` to resolve whatever
+    /// fence the row records. `Ok(None)` when no outstanding fence matches.
+    async fn resolve_fence_absent(
+        &self,
+        session_id: &str,
+        expected: Option<(&NewSessionObligation, &LaunchFence)>,
+        proof: &LaunchFenceAbsenceProof,
+    ) -> Result<Option<SessionObligation>> {
         require_non_empty("launch-fence absence evidence kind", &proof.evidence_kind)?;
         require_non_empty(
             "launch-fence absence evidence identity",
@@ -2158,33 +2351,49 @@ impl SessionObligationStore {
         )?;
         let (org_id, mut tx) = self
             .begin_lifecycle_operation(
-                &admission.session_id,
+                session_id,
                 SessionObligationLifecycleOperation::AuthorizeStart,
             )
             .await?;
         self.lock_payload_lifecycle(
             &org_id,
             &mut tx,
-            &admission.session_id,
+            session_id,
             SessionObligationLifecycleOperation::AuthorizeStart,
         )
         .await?;
-        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), &admission.session_id)
+        let current = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id)
             .await?
             .ok_or_else(|| Error::generic("managed launch obligation does not exist"))?;
-        ensure_admission_matches(admission, &current)?;
-        let persisted = current
-            .launch_fence
-            .as_ref()
-            .ok_or_else(|| Error::generic("managed launch has no durable launch fence"))?;
+        if let Some((admission, _)) = expected {
+            ensure_admission_matches(admission, &current)?;
+        }
+        let Some(persisted) = current.launch_fence.clone() else {
+            return match expected {
+                Some(_) => Err(Error::generic("managed launch has no durable launch fence")),
+                None => Ok(None),
+            };
+        };
+        let fence = match expected {
+            Some((_, fence)) => fence.clone(),
+            None => persisted.clone(),
+        };
         if current.start_phase != StartPhase::Launching
             || persisted.nonce != fence.nonce
             || persisted.execution_epoch != fence.execution_epoch
             || persisted.spawn_effect_id != fence.spawn_effect_id
             || !persisted.is_outstanding()
         {
+            return match expected {
+                Some(_) => Err(Error::generic(
+                    "launch fence no longer accepts this absence proof",
+                )),
+                None => Ok(None),
+            };
+        }
+        if proof.execution_epoch != fence.execution_epoch {
             return Err(Error::generic(
-                "launch fence no longer accepts this absence proof",
+                "launch-fence absence proof targets a different execution epoch",
             ));
         }
 
@@ -2222,7 +2431,7 @@ impl SessionObligationStore {
             .await?
             .ok_or_else(|| Error::generic("obligation vanished after launch-fence resolution"))?;
         tx.commit().await?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     /// Run a third-party spawn only after a one-shot launch fence is durably
@@ -2830,11 +3039,338 @@ impl SessionObligationStore {
         Ok(row)
     }
 
+    /// Store a runner's report (a heartbeat or its end record) as the
+    /// obligation's latest (Agent Session Supervision §3.3, operator decision
+    /// 2026-11-25): `latest_heartbeat_json`, with `latest_heartbeat_at` set to
+    /// the database time it arrived.
+    ///
+    /// Only a report of the obligation's current execution epoch is stored,
+    /// for an obligation that is not terminal, and an `ended` report is never
+    /// replaced by a heartbeat of its epoch
+    /// ([`RunnerReport::may_replace`]). Storing changes neither `revision`
+    /// nor the observed state: a report is evidence for reconciliation, not a
+    /// transition, and a heartbeat every five seconds must not make a
+    /// concurrent claim's compare-and-swap fail. The update is itself
+    /// conditioned on the epoch and on the report it replaces, so a claim
+    /// that advanced the epoch in between wins.
+    ///
+    /// # Errors
+    ///
+    /// An invalid report, a database error, or a lost race with another
+    /// writer of the same column.
+    pub async fn record_runner_report(
+        &self,
+        report: &RunnerReport,
+    ) -> Result<RunnerReportRecording> {
+        let json = report.to_json().map_err(|error| Error::generic(error.to_string()))?;
+        let Some(epoch) = report.execution_epoch else {
+            return Ok(RunnerReportRecording::NoEpoch);
+        };
+        let epoch = as_i64(epoch, "execution_epoch")?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT execution_epoch, desired_progress, latest_heartbeat_json \
+                 FROM session_obligations WHERE org_id = {org_bind} AND session_id = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id.as_str())
+            .bind(&report.session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(RunnerReportRecording::NoObligation);
+        };
+        let current: i64 = row.try_get("execution_epoch")?;
+        let desired: String = row.try_get("desired_progress")?;
+        let stored: Option<String> = row.try_get("latest_heartbeat_json")?;
+        let verdict = if desired == "terminal" {
+            Some(RunnerReportRecording::Terminal)
+        } else if current != epoch {
+            Some(RunnerReportRecording::OtherEpoch {
+                current: as_u64(current, "execution_epoch")?,
+            })
+        } else if stored.as_deref() == Some(json.as_str()) {
+            Some(RunnerReportRecording::Unchanged)
+        } else if stored
+            .as_deref()
+            .and_then(|text| RunnerReport::from_json(text.as_bytes()).ok())
+            .is_some_and(|kept| !report.may_replace(&kept))
+        {
+            Some(RunnerReportRecording::EndAlreadyRecorded)
+        } else {
+            None
+        };
+        if let Some(verdict) = verdict {
+            tx.commit().await?;
+            return Ok(verdict);
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let replaced = if stored.is_some() {
+            "latest_heartbeat_json = ?"
+        } else {
+            "latest_heartbeat_json IS NULL"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET latest_heartbeat_json = ?, \
+                 latest_heartbeat_at = ? WHERE org_id = {org_bind} AND session_id = ? \
+                 AND execution_epoch = ? AND desired_progress <> 'terminal' AND {replaced}"
+            ),
+        );
+        let mut update = sqlx::query(&sql)
+            .bind(&json)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(&report.session_id)
+            .bind(epoch);
+        if let Some(stored) = &stored {
+            update = update.bind(stored);
+        }
+        let changed = update.execute(&mut *tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("record runner report", &report.session_id));
+        }
+        tx.commit().await?;
+        Ok(RunnerReportRecording::Stored)
+    }
+
+    /// Record that the daemon whose boot id is `adoption.adopting_daemon_boot_id`
+    /// adopted the surviving execution the obligation published (Agent
+    /// Session Supervision §4, operator decision 2026-12-06, requirement 3):
+    /// the obligation's `daemon_boot_id` becomes the adopting daemon's and
+    /// the `execution_adopted` record (§10.1, `adoption.event_kind` with its
+    /// JSON `adoption.event_payload`) is appended to the session's durable
+    /// events, in one transaction, so both are present or neither is.
+    ///
+    /// The update is conditioned on the execution the caller validated: the
+    /// obligation's current epoch, its published process id and birth
+    /// identity, and an obligation that is not terminal. Neither the epoch
+    /// nor the execution identity changes (§5: the same current-epoch
+    /// execution is adopted, not replaced); `revision` advances, since the
+    /// owning daemon is part of the row's state a compare-and-swap reads.
+    /// Returns the appended event's sequence number.
+    ///
+    /// # Errors
+    ///
+    /// The obligation no longer names that execution (another claim advanced
+    /// it, or it became terminal), or a database error; in both cases nothing
+    /// is written.
+    pub async fn record_execution_adopted(&self, adoption: &ExecutionAdoption<'_>) -> Result<i64> {
+        require_non_empty("adopting_daemon_boot_id", adoption.adopting_daemon_boot_id)?;
+        require_non_empty("event_kind", adoption.event_kind)?;
+        let epoch = as_i64(adoption.execution_epoch, "execution_epoch")?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let update = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET daemon_boot_id = ?, updated_at = ?, \
+                 revision = revision + 1 WHERE org_id = {org_bind} AND session_id = ? \
+                 AND execution_epoch = ? AND process_id = ? AND process_birth_identity = ? \
+                 AND desired_progress <> 'terminal'"
+            ),
+        );
+        let changed = sqlx::query(&update)
+            .bind(adoption.adopting_daemon_boot_id)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(adoption.session_id)
+            .bind(epoch)
+            .bind(adoption.process_id)
+            .bind(adoption.process_birth_identity)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "the obligation of session {} no longer names the adopted execution \
+                 (epoch {}, process {} {})",
+                adoption.session_id,
+                adoption.execution_epoch,
+                adoption.process_id,
+                adoption.process_birth_identity
+            )));
+        }
+        // The next number of the session's durable event stream, in this
+        // transaction: on SQLite the update above already holds the write
+        // lock; on PostgreSQL a concurrent append that takes the same number
+        // fails the `(session_id, seq)` key, and this whole adoption with it.
+        let next_sql = portable_conn(
+            tx.as_mut(),
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
+        );
+        let seq: i64 = sqlx::query(&next_sql)
+            .bind(adoption.session_id)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("next")?;
+        let insert = portable_conn(
+            tx.as_mut(),
+            "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        );
+        sqlx::query(&insert)
+            .bind(adoption.session_id)
+            .bind(seq)
+            .bind(adoption.event_kind)
+            .bind(adoption.event_payload)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        // The workspace feed's session producer, as every durable append
+        // runs it (EP17).
+        crate::workspace_feed::mirror_session_event(
+            &mut tx,
+            adoption.session_id,
+            seq,
+            adoption.event_kind,
+            Some(adoption.event_payload),
+            &now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// The latest runner report stored for `session_id`
+    /// ([`Self::record_runner_report`]) and when it arrived; `None` when there
+    /// is no obligation or no report.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or a stored report that no longer reads as one.
+    pub async fn latest_runner_report(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(RunnerReport, Option<String>)>> {
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT latest_heartbeat_json, latest_heartbeat_at FROM session_obligations \
+                 WHERE org_id = {org_bind} AND session_id = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id.as_str())
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let text: Option<String> = row.try_get("latest_heartbeat_json")?;
+        let at: Option<String> = row.try_get("latest_heartbeat_at")?;
+        text.map(|text| {
+            RunnerReport::from_json(text.as_bytes())
+                .map(|report| (report, at))
+                .map_err(|error| Error::generic(error.to_string()))
+        })
+        .transpose()
+    }
+
+    /// The mechanism that paused `session_id` (`cgroup-freeze` or
+    /// `signal-stop`, Agent Session Supervision §4, "Pausing and resuming a
+    /// daemon-launched session"), as [`Self::record_pause_mechanism`]
+    /// recorded it; `None` when none is recorded or there is no obligation.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn pause_mechanism(&self, session_id: &str) -> Result<Option<String>> {
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT pause_mechanism FROM session_obligations \
+                 WHERE org_id = {org_bind} AND session_id = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id.as_str())
+            .bind(session_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        match row {
+            Some(row) => Ok(row.try_get("pause_mechanism")?),
+            None => Ok(None),
+        }
+    }
+
+    /// Record the mechanism that paused `session_id` (`Some`, once the pause
+    /// was verified) or clear it (`None`, once a resume undid it), so that a
+    /// resume, also one by a daemon that restarted since, undoes the
+    /// mechanism the pause used (Agent Session Supervision §4, "Pausing and
+    /// resuming a daemon-launched session"). Only an open obligation is
+    /// written; the pause mechanism is not part of the state a
+    /// compare-and-swap reads, so `revision` does not advance.
+    ///
+    /// # Errors
+    ///
+    /// An empty mechanism, no open obligation for `session_id`, or a database
+    /// error; nothing is written then.
+    pub async fn record_pause_mechanism(
+        &self,
+        session_id: &str,
+        mechanism: Option<&str>,
+    ) -> Result<()> {
+        if let Some(mechanism) = mechanism {
+            require_non_empty("pause_mechanism", mechanism)?;
+        }
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let update = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_obligations SET pause_mechanism = ?, updated_at = ? \
+                 WHERE org_id = {org_bind} AND session_id = ? \
+                 AND desired_progress <> 'terminal'"
+            ),
+        );
+        let changed = sqlx::query(&update)
+            .bind(mechanism)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "session {session_id} has no open obligation to record its pause mechanism on"
+            )));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn get(&self, session_id: &str) -> Result<Option<SessionObligation>> {
         let (org_id, mut tx) = self.begin_operation().await?;
         let row = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await?;
         tx.commit().await?;
         Ok(row)
+    }
+
+    /// Whether `session_id` is supervised: it has an obligation in this
+    /// tenant and that obligation [`SessionObligation::is_supervised`].
+    /// `Ok(false)` for a session with no obligation. A failed read is an
+    /// error, never an answer: the caller cannot tell.
+    pub async fn supervises(&self, session_id: &str) -> Result<bool> {
+        Ok(self.get(session_id).await?.is_some_and(|obligation| obligation.is_supervised()))
     }
 
     /// Select due, unclaimed obligations for startup and periodic recovery.
@@ -2979,18 +3515,56 @@ impl SessionObligationStore {
     ///   the operation's own rollback (§7.8);
     /// - every recovery replacement that may have launched must carry a
     ///   recorded fence, and the current epoch's must carry the fence the
-    ///   terminal record names as its publisher-fencing decision.
+    ///   terminal record names as its publisher-fencing decision and be
+    ///   recorded stopped ([`Self::record_replacement_stop`]): its runner and
+    ///   its exact agent tree confirmed gone (milestone M4).
     ///
     /// A refusal is [`Error::Conflict`]; a lost race is `Ok(false)`. When the
     /// swap wins, the recovery attempts not yet launched (and their unconsumed
     /// instructions) and the in-place continuation operations that have not
     /// fenced their source are cancelled in the same transaction: the
     /// terminal fact won the durable race before they launched.
+    ///
+    /// A stale continuation proof is refused as [`Error::Conflict`] too, after
+    /// it was recorded; [`Self::commit_terminal_judged`] returns its record.
     pub async fn commit_terminal(
         &self,
         terminal_state: &SessionObligationState,
         expected_claim_epoch: u64,
     ) -> Result<bool> {
+        match self.commit_terminal_judged(terminal_state, expected_claim_epoch).await? {
+            TerminalCommit::Committed => Ok(true),
+            TerminalCommit::LostRace => Ok(false),
+            TerminalCommit::StaleContinuationProof(stored) => Err(Error::Conflict(
+                recovery_evidence::stale_proof_refusal(&stored),
+            )),
+        }
+    }
+
+    /// [`Self::commit_terminal`], with the races of a continuation operation
+    /// decided from their typed evidence (§5 "Transition and fork evidence",
+    /// §7.8, SS-14 "Stale completion"):
+    ///
+    /// - a completion proof presented while an open in-place operation has
+    ///   fenced the source generation (the operation's
+    ///   `ContinuationSourceFenced` record) is a `StaleContinuationProof` of
+    ///   that superseded generation;
+    /// - a completion proof presented to a fork child that names none of the
+    ///   child's identities but one of its parent's is a
+    ///   `StaleContinuationProof` of that child.
+    ///
+    /// Either is refused: no obligation, attempt or operation row changes,
+    /// and the stale proof is appended to the session's evidence ledger (§5:
+    /// "It is refused and recorded"), which this returns as
+    /// [`TerminalCommit::StaleContinuationProof`]. An authorized terminal
+    /// action on a session whose source generation is fenced is no proof and
+    /// stays an untyped [`Error::Conflict`]: terminal control of a
+    /// transitioning session goes through the operation's rollback (§7.8).
+    pub async fn commit_terminal_judged(
+        &self,
+        terminal_state: &SessionObligationState,
+        expected_claim_epoch: u64,
+    ) -> Result<TerminalCommit> {
         terminal_state.validate().map_err(|error| Error::generic(error.to_string()))?;
         if terminal_state.desired_progress() != DesiredProgress::Terminal {
             return Err(Error::generic(
@@ -3020,8 +3594,36 @@ impl SessionObligationStore {
         .await?;
         let Some(current) = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await?
         else {
-            return Ok(false);
+            return Ok(TerminalCommit::LostRace);
         };
+        // M3 deliverable 1: a fork child's proof that names its parent's
+        // identity is a typed stale continuation proof, recorded and refused.
+        if let TerminalEvidence::Completion { acceptance } = evidence {
+            let fork_child_target =
+                if proof_names_recorded_identity(&acceptance.proof, &current.native_identities) {
+                    None
+                } else {
+                    recovery_evidence::fork_child_stale_target_in_tx(
+                        &mut tx,
+                        org_id.as_str(),
+                        &current,
+                        &acceptance.proof,
+                    )
+                    .await?
+                };
+            if let Some(target) = fork_child_target {
+                let record =
+                    recovery_evidence::stale_proof_record(session_id, &acceptance.proof, target)?;
+                let stored = recovery_evidence::record_recovery_evidence_in_tx(
+                    &mut tx,
+                    org_id.as_str(),
+                    &record,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(TerminalCommit::StaleContinuationProof(Box::new(stored)));
+            }
+        }
         judge_terminal_evidence(&current, evidence)?;
         let swap_may_apply = current.desired_progress() != DesiredProgress::Terminal
             && current.execution_epoch == terminal_state.current_execution_epoch()
@@ -3031,6 +3633,37 @@ impl SessionObligationStore {
             for stored in
                 open_in_place_continuations_in_tx(&mut tx, org_id.as_str(), session_id).await?
             {
+                // M3 deliverable 1: the fenced source is judged from its
+                // typed `ContinuationSourceFenced` record, and a completion
+                // proof of that generation is recorded as a stale proof.
+                if let (Some(fenced), TerminalEvidence::Completion { acceptance }) = (
+                    recovery_evidence::fenced_source_evidence(&stored)?,
+                    evidence,
+                ) {
+                    let RecoveryEvidenceRecord::ContinuationSourceFenced {
+                        operation_id,
+                        fenced_execution_epoch,
+                    } = fenced.record()
+                    else {
+                        return Err(Error::generic("a fenced source record of another class"));
+                    };
+                    let record = recovery_evidence::stale_proof_record(
+                        session_id,
+                        &acceptance.proof,
+                        StaleContinuationTarget::SupersededGeneration {
+                            operation_id: operation_id.clone(),
+                            superseded_execution_epoch: *fenced_execution_epoch,
+                        },
+                    )?;
+                    let stored = recovery_evidence::record_recovery_evidence_in_tx(
+                        &mut tx,
+                        org_id.as_str(),
+                        &record,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(TerminalCommit::StaleContinuationProof(Box::new(stored)));
+                }
                 if stored.operation.evidence().source_epoch_fenced {
                     return Err(Error::Conflict(format!(
                         "continuation operation '{}' fenced the source generation {}; its \
@@ -3057,6 +3690,20 @@ impl SessionObligationStore {
                         "the replacement of recovery generation {} may still publish: record its \
                          fence as the terminal record's publisher-fencing decision '{fence_id}' \
                          before publishing terminal state",
+                        attempt.attempt_number
+                    )));
+                }
+                // M4: the replacement the terminal record's fence names is
+                // stopped physically before terminal state is published: its
+                // runner and its exact agent tree confirmed gone and recorded
+                // (`record_replacement_stop`, SS-14 "Fence what may have
+                // launched").
+                let names_this_fence = attempt.execution_epoch == current.execution_epoch;
+                if names_this_fence && attempt.replacement_stop.is_none() {
+                    return Err(Error::Conflict(format!(
+                        "the replacement of recovery generation {} is fenced by '{fence_id}' but \
+                         not confirmed stopped: stop it and record its confirmation before \
+                         publishing terminal state",
                         attempt.attempt_number
                     )));
                 }
@@ -3098,7 +3745,11 @@ impl SessionObligationStore {
             }
         }
         tx.commit().await?;
-        Ok(changed == 1)
+        Ok(if changed == 1 {
+            TerminalCommit::Committed
+        } else {
+            TerminalCommit::LostRace
+        })
     }
 
     /// Persist a recovery effect, and the generation's recovery instruction
@@ -3117,6 +3768,12 @@ impl SessionObligationStore {
     /// generation's instruction is reconciled as ambiguous: that generation
     /// is blocked until someone resolves the ambiguity (SS-12, operator
     /// decision 2026-11-23; [`ambiguous_instruction_generation`]).
+    ///
+    /// The instruction's evidence must already be a record of the session's
+    /// evidence ledger ([`Self::record_recovery_evidence`], §5
+    /// "Persistence"); the attempt refers to the newest such record
+    /// ([`RecoveryAttempt::evidence_record_id`]), and an instruction whose
+    /// evidence was never recorded is refused with [`Error::Conflict`].
     pub async fn record_recovery_attempt(
         &self,
         session_id: &str,
@@ -3189,6 +3846,40 @@ impl SessionObligationStore {
                 }
             }
         }
+        // M3 deliverable 1 (§5 "Persistence"): the instruction refers to the
+        // evidence record its cause came from, which must have been stored
+        // before (record_recovery_evidence); the instruction is never the
+        // only copy of that evidence. A replay keeps the record the first
+        // call linked, and a row an older build wrote keeps none.
+        let evidence_record_id = match instruction {
+            None => None,
+            Some(instruction) => {
+                match get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+                    .await?
+                {
+                    Some(existing) => existing.evidence_record_id,
+                    None => Some(
+                        recovery_evidence::latest_matching_evidence_in_tx(
+                            &mut tx,
+                            org_id.as_str(),
+                            session_id,
+                            instruction.evidence(),
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            Error::Conflict(format!(
+                                "the {} evidence of the instruction of recovery generation \
+                                 {attempt_number} is not recorded for session '{session_id}': \
+                                 record it with record_recovery_evidence before persisting the \
+                                 instruction",
+                                instruction.evidence().class().as_str()
+                            ))
+                        })?
+                        .evidence_record_id,
+                    ),
+                }
+            }
+        };
         let namespace = EffectNamespace::new(org_id.as_str())?;
         let attempt_id = namespace.derive(
             2,
@@ -3211,8 +3902,8 @@ impl SessionObligationStore {
                 "INSERT INTO session_recovery_attempts (recovery_attempt_id, org_id, session_id, \
              execution_epoch, attempt_number, cause, state, effect_idempotency_key, instruction_id, \
              created_at, updated_at, effect_identity_version, provider_effect_id, \
-             instruction_json, instruction_delivery) \
-             VALUES (?, {org_bind}, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 2, ?, ?, ?) \
+             instruction_json, instruction_delivery, evidence_record_id) \
+             VALUES (?, {org_bind}, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 2, ?, ?, ?, ?) \
              ON CONFLICT (org_id, effect_idempotency_key) DO NOTHING"
             ),
         );
@@ -3230,6 +3921,7 @@ impl SessionObligationStore {
             .bind(&provider_effect_id)
             .bind(&instruction_json)
             .bind(instruction.map(|_| InstructionDeliveryState::Persisted.as_str()))
+            .bind(&evidence_record_id)
             .execute(&mut *tx)
             .await?;
         let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
@@ -3583,6 +4275,102 @@ impl SessionObligationStore {
         let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
             .await?
             .ok_or_else(|| Error::generic("recovery attempt vanished after fencing"))?;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// Record that the fenced replacement of a recovery attempt was stopped
+    /// physically (Agent Session Supervision SS-14 "Fence what may have
+    /// launched", §3.4 rule 3; milestone M4): its runner and its exact agent
+    /// tree are confirmed gone. The confirmation is made by
+    /// `ah_session_supervision::replacement_stop`; the store only keeps it,
+    /// and a terminal commit whose record names the fence requires it for
+    /// every launched replacement of the current epoch.
+    ///
+    /// The attempt must be `session_id`'s, its launch must have begun, it must
+    /// carry the fence the confirmation acted on, and the confirmation must
+    /// name the attempt's epoch. Recording grants no authority, so it needs
+    /// no claim. A replay of the same confirmation returns the stored
+    /// attempt; a different confirmation is refused.
+    pub async fn record_replacement_stop(
+        &self,
+        session_id: &str,
+        effect_idempotency_key: &str,
+        confirmation: &ReplacementStopConfirmation,
+    ) -> Result<RecoveryAttempt> {
+        require_non_empty("effect_idempotency_key", effect_idempotency_key)?;
+        confirmation.validate()?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        if !lock_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await? {
+            return Err(Error::generic(format!(
+                "session obligation '{session_id}' does not exist"
+            )));
+        }
+        let attempt = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .filter(|attempt| attempt.session_id == session_id)
+            .ok_or_else(|| {
+                Error::generic(format!(
+                    "recovery attempt '{effect_idempotency_key}' is not an attempt of session \
+                     '{session_id}'"
+                ))
+            })?;
+        if let Some(stored) = attempt.replacement_stop.as_ref() {
+            if stored == confirmation {
+                tx.commit().await?;
+                return Ok(attempt);
+            }
+            return Err(Error::Conflict(format!(
+                "the replacement of recovery attempt '{effect_idempotency_key}' is already \
+                 recorded stopped with another confirmation"
+            )));
+        }
+        if !attempt.state.may_have_launched() {
+            return Err(Error::Conflict(format!(
+                "recovery attempt '{effect_idempotency_key}' launched no replacement to stop"
+            )));
+        }
+        if attempt.replacement_fence_id.as_deref() != Some(confirmation.fence_id.as_str()) {
+            return Err(Error::Conflict(format!(
+                "a stop acts on the recorded fence: recovery attempt '{effect_idempotency_key}' \
+                 is fenced by {:?}, the confirmation names '{}'",
+                attempt.replacement_fence_id, confirmation.fence_id
+            )));
+        }
+        if attempt.execution_epoch != confirmation.execution_epoch {
+            return Err(Error::Conflict(format!(
+                "the confirmation names epoch {}, the replacement of recovery attempt \
+                 '{effect_idempotency_key}' ran under epoch {}",
+                confirmation.execution_epoch, attempt.execution_epoch
+            )));
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_recovery_attempts SET replacement_stop_json = ?, \
+                 replacement_stopped_at = ?, updated_at = ? \
+                 WHERE org_id = {org_bind} AND effect_idempotency_key = ? \
+                   AND replacement_fence_id = ? AND replacement_stop_json IS NULL"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(serde_json::to_string(confirmation)?)
+            .bind(&now)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(effect_idempotency_key)
+            .bind(&confirmation.fence_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("record replacement stop", session_id));
+        }
+        let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .ok_or_else(|| Error::generic("recovery attempt vanished after its stop record"))?;
         tx.commit().await?;
         Ok(stored)
     }
@@ -5657,6 +6445,12 @@ fn row_to_recovery_attempt(row: &sqlx::any::AnyRow) -> Result<RecoveryAttempt> {
             .transpose()?,
         replacement_fence_id: row.try_get("replacement_fence_id")?,
         replacement_fenced_at: row.try_get("replacement_fenced_at")?,
+        replacement_stop: row
+            .try_get::<Option<String>, _>("replacement_stop_json")?
+            .map(|json| serde_json::from_str::<ReplacementStopConfirmation>(&json))
+            .transpose()?,
+        replacement_stopped_at: row.try_get("replacement_stopped_at")?,
+        evidence_record_id: row.try_get("evidence_record_id")?,
     })
 }
 

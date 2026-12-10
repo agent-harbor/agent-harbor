@@ -1936,4 +1936,46 @@ timeline: []
         assert_eq!(fleet.mode.as_deref(), Some("docker"));
         assert_eq!(fleet.workspace_fixture.as_deref(), Some("monorepo"));
     }
+
+    /// An `error` step's `repeatForMs` (`specs/Scenario-Format.md`) is read
+    /// from the scenario and written back under the same name; a step
+    /// without it has none.
+    #[test]
+    fn error_repeat_for_ms_round_trips() {
+        let yaml = r#"
+name: overloaded-until
+timeline:
+  - llmResponse:
+      - error:
+          errorType: server_error
+          statusCode: 503
+          message: "at capacity"
+          repeatForMs: 2500
+  - llmResponse:
+      - error:
+          errorType: server_error
+          message: "once"
+"#;
+        use model::{ResponseElement, TimelineEvent};
+        let scenario: Scenario = serde_yaml::from_str(yaml).expect("parse the scenario");
+        let errors: Vec<serde_json::Value> = scenario
+            .timeline
+            .iter()
+            .filter_map(|tagged| match &tagged.event {
+                TimelineEvent::LlmResponse { llm_response, .. } => llm_response.first(),
+                _ => None,
+            })
+            .filter_map(|element| match element {
+                ResponseElement::Error { error } => Some(error),
+                _ => None,
+            })
+            .map(|error| serde_json::to_value(error).expect("serialize the error"))
+            .collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors[0]["repeatForMs"], 2500, "{errors:?}");
+        assert!(
+            errors[1]["repeatForMs"].is_null(),
+            "no repeat unless asked: {errors:?}"
+        );
+    }
 }

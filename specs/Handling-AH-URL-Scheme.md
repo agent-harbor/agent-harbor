@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+<!-- cspell:words LSUI HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
 
 # Handling `agent-harbor://` URL Scheme
 
@@ -257,6 +257,100 @@ TUI) is not part of it and builds on it.
   `.` or `..` path segment, plain or percent-encoded (`%2e`), which the
   browser would resolve to another page.
 
+## The URL handler and `ah open` (operator decisions of 2026-12-04)
+
+Decided by the operator on 2026-12-04 for milestone M9i of
+`milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`; the four
+requirements below are authoritative. `ah open <url>` and `ah-url-handler`
+decide a link with origin `os` ([Intents.md § Origins](Intents.md#origins), D1)
+through the one resolver (`ah-intents`) and hand it on as
+[Intents.md § Where the layer runs](Intents.md#where-the-layer-runs) says.
+`ah-url-handler` is a small Rust binary: it finds the `ah` beside itself, else
+on `PATH`, runs `ah open <url>` as an argument vector (never a shell line),
+reads the one JSON line `ah open` prints, writes the action to
+`${cacheDir}/agent-harbor/logs/url-handler.log` (no token, no query value
+beyond the validated ids) and shows an OS notification when the link opened
+nothing. Links to `create?spec=` and `input-command/prepare` are refused by
+both, with a notification (their confirmations target the app).
+
+### AUL-AREQ4: With no viewer and no app, a link opens in a running WebUI, or says how to start one
+
+Decided by the operator on 2026-12-04 ("Use the app if it's installed;
+otherwise the WebUI route in the browser if a WebUI is running; otherwise a
+notification naming ah tui and ah webui. Don't start a WebUI."). A link for the
+app (a `task/` or `portal/` link whose surface is the app; a `shared/` link
+goes to the terminal joiner, § URL shapes), and a session
+popup or account switch link whose session no viewer shows, is handed to the
+desktop app when it is installed (its second-instance argument path,
+§ Delivery in the Electron app). Without the app, `ah open` opens the route in
+the default browser when the user's daemon, which serves the WebUI, is
+already running (found from its PID file and a live process; the route is the
+one the app would load, `/tasks/<id>?panel=…` for a popup). With neither, it
+shows a notification naming `ah tui` and `ah webui`, and opens nothing. It
+never starts a daemon or a WebUI for a link; this replaces step 2 of
+[Discovery and Startup Strategy](#discovery-and-startup-strategy) for
+`ah open` and `ah-url-handler`. Observed: on a host without the app and with no
+daemon, `agent-harbor://session/<id>/popup/cost` shows the notification and
+starts no process; with a daemon running, the browser opens
+`/tasks/<id>?panel=cost` on its origin. Why: a link from an arbitrary page
+must not start servers, and the user still learns where the link would open.
+
+### AUL-AREQ5: A confirmation with no surface to show it in asks on `ah open`'s terminal, or refuses
+
+Decided by the operator on 2026-12-04 ("ah open asks on its own tty;
+ah-url-handler, which has no tty, refuses with a notification"). A popup link
+that asks (`intents.from-links.session-popup = "ask"`) is confirmed in the
+session viewer that will open it ([Intents.md § Deciding](Intents.md#deciding)),
+and with no viewer in the app. With no viewer and no app, `ah open` asks on its
+own terminal when its standard input and error are a terminal, with the rules
+of a confirmation from `os` (Cancel the default, the 500 ms arming, the 60 s
+timeout), and opens the route of AUL-AREQ4 only when it is confirmed; with no
+terminal (`ah-url-handler` runs it with none) it opens nothing and the handler
+shows a notification saying the link needs a confirmation that could not be
+shown. Observed: the same link with `ask` and no viewer prompts in a terminal
+and opens nothing on `n`, a timeout, or `Enter`; from `xdg-open` it shows the
+notification and opens nothing. Why: the confirmation must be Agent Harbor's
+own, never skipped because there is nowhere to show it.
+
+### AUL-AREQ6: `ah-url-handler register` registers the scheme for the user, without elevation, on each OS
+
+Decided by the operator on 2026-12-04 (Linux: "'ah-url-handler register |
+unregister | status', per user, no elevation, refusing to replace
+agent-harbor.desktop without --force"; macOS and Windows: "NOT deferred. Build
+the macOS (helper bundle CFBundleURLTypes) and Windows (HKCU
+Software\Classes\agent-harbor) registrations in M9i too, and verify each on its
+platform"). `ah-url-handler register` makes the handler the user's handler of
+`agent-harbor://`, `unregister` removes what `register` made (and nothing
+else), and `status` prints which application handles the scheme now and
+whether it is this handler. None needs administrator rights.
+
+- **Linux.** `register` writes `~/.local/share/applications/ah-url-handler.desktop`
+  (`Exec=<absolute path of ah-url-handler> %u`, `MimeType=x-scheme-handler/agent-harbor;`,
+  `NoDisplay=true`), runs `update-desktop-database` on that directory when it
+  exists, and `xdg-mime default ah-url-handler.desktop x-scheme-handler/agent-harbor`.
+- **macOS.** `register` writes the helper bundle
+  `~/Applications/AH URL Handler.app` whose `Info.plist` declares the scheme in
+  `CFBundleURLTypes` (`LSUIElement` set, so it shows no Dock icon) and whose
+  executable is the handler, registers it with Launch Services and makes it the
+  default handler of the scheme. macOS delivers the link to the bundle as an
+  Apple event (`kAEGetURL`), not as an argument; the handler run as the
+  bundle's executable receives it and runs `ah open` as on the other systems.
+- **Windows.** `register` writes `HKCU\Software\Classes\agent-harbor`
+  (`(Default)` `URL:Agent Harbor`, `URL Protocol` empty, `DefaultIcon`, and
+  `shell\open\command` `"<path of ah-url-handler.exe>" "%1"`).
+- **The desktop app's registration.** When the scheme's handler is the desktop
+  app (`agent-harbor.desktop`, its bundle, or a command naming
+  `agent-harbor-gui`), `register` refuses and says so unless given `--force`:
+  the app is the handler when installed (§ OS Integrations).
+
+Observed, on each OS: after `register`, clicking an `agent-harbor://` link in a
+browser or another application delivers it to a running viewer or dashboard
+(the M9i end-to-end checks; on macOS and Windows run on the platform itself);
+`status` names the handler; `unregister` leaves the scheme to the handler it had
+before, or to none; `register` over the app's registration refuses without
+`--force`. Why: the TUI-only install has no other way to receive links, and a
+user without administrator rights must be able to set it up.
+
 ## Portal pages and target surfaces `[status:proposed]`
 
 Stated by the operator on 2026-11-02 and captured here as proposed; it becomes
@@ -400,7 +494,9 @@ ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
   closing it removes the dashboard at once. The dashboard keeps that
   connection open for as long as it runs; the lease covers a dashboard whose
   connection is somehow left open after it stopped. On a platform where the
-  daemon cannot read a process's start time (Windows, until a reader exists)
+  daemon cannot read a process's start time (Windows until M9k adds its
+  reader, the creation time `GetProcessTimes` gives for a handle opened with
+  `PROCESS_QUERY_LIMITED_INFORMATION`)
   registration is refused with `process-unknown` rather than admitting a
   dashboard whose liveness cannot be checked.
 - **Who is primary.** The earliest-registered live dashboard whose
@@ -426,8 +522,12 @@ ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
   is out of scope).
 - **Who may claim or register.** Only an attested Agent Harbor client of the same
   uid on the control socket (the attestation of
-  `crates/ah-server/src/rpc/server.rs:575-640`); a sandboxed process cannot
-  register a window for the handler to raise.
+  `crates/ah-server/src/rpc/server.rs:575-640`). A sandboxed process registers
+  only when its sandbox profile allows it
+  ([Sandbox-Profiles.md SBP-AREQ7](Sandbox-Profiles.md#sbp-areq7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile),
+  operator 2026-12-09); the built-in profiles refuse it, so by default a
+  sandboxed process cannot register a window for the handler to raise. The
+  same rule decides whether a session viewer may register.
 
 ### Intent delivery to session viewers `(proposed)`
 
@@ -912,7 +1012,7 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
      - Check PID/state file: `${cacheDir}/agent-harbor/webui.json` with `{ pid, url, startedAt }`.
      - Probe candidates `http://127.0.0.1:8080` (and any configured port) for an `/_ah/healthz` endpoint (served by WebUI process).
 
-2. Ensure WebUI is running
+2. Ensure WebUI is running (not for `ah open` and `ah-url-handler`, which start no WebUI for a link: [AUL-AREQ4](#aul-areq4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one), operator 2026-12-04)
    - If no responsive WebUI is found, start it using the CLI:
      - `ah webui --local --port <port> --rest http://127.0.0.1:8081`
      - Wait up to 5s (configurable) for `/_ah/healthz` to respond 200.

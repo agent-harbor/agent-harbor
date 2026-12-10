@@ -47,6 +47,18 @@
   =/home/zahary/.aht-0dd96bf4/run-3061523/ah-cli-remote-llm-proxy-e2e-logs/e2e_remote_proxy_account_resolved_on_proxy_host-c99f2040-61a6-4b64-97ae-684394919771.log=,
   =/home/zahary/.aht-0dd96bf4/run-3061523/ah-cli-remote-llm-proxy-e2e-logs/e2e_remote_proxy_launch_rides_out_a_proxy_restart-016de691-4a0d-4581-9e83-cf95b9a5ab07.log=.
 
+** Seen again on 2026-12-03
+
+  The same two failures, with the same messages, on nixos-ci-bare-003: on
+  plain =agents= =89bc04a3941= (a clean detached worktree, the two alone,
+  exit 100) and in the whole-file run of the branch that fixes
+  [[file:2026-12-03-three-remote-llm-proxy-e2e-tests-fail-on-agents.org][the three other failures]]
+  (29 of 32 passed). The run on =886202e68a= that recorded those three
+  (nixos-ci-bare-002) passed these two, so they fail on some hosts or runs
+  and not others. The one =ah-logging= change between the two commits
+  (=8a484d66d0a=) adds server rotation settings only; the range was not
+  bisected.
+
 * Impact
 
   The two tests are red on =agents= independently of the change that found

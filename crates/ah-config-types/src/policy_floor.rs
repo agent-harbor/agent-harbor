@@ -330,6 +330,13 @@ pub enum FloorRefusalKind {
     /// risks the account it is sent for, and under a grant that account is not
     /// the invoking user's to risk, so the opt-in is refused whoever asks.
     ThirdPartyCloakingForbidden,
+    /// SAC-M1: a security-critical `agent-config` value (an allow rule, a
+    /// looser approval mode, an environment variable, an MCP server's command
+    /// or URL, a shell-expanding command template) from a repository or
+    /// workspace layer, or from the invoking user's own input, under a grant.
+    /// Consent cannot admit it (`specs/Shared-Agent-Configuration/README.md`
+    /// § Security).
+    ThirdPartyRepoAgentConfigForbidden,
 }
 
 impl FloorRefusalKind {
@@ -349,6 +356,7 @@ impl FloorRefusalKind {
         Self::ThirdPartySingleUidLaunchForbidden,
         Self::ThirdPartyNativeCredentialProjectionForbidden,
         Self::ThirdPartyCloakingForbidden,
+        Self::ThirdPartyRepoAgentConfigForbidden,
     ];
 
     /// The stable, greppable identifier. Exhaustive `match`: a new kind without an
@@ -375,6 +383,7 @@ impl FloorRefusalKind {
                 "third_party_native_credential_projection_forbidden"
             }
             Self::ThirdPartyCloakingForbidden => "third_party_cloaking_forbidden",
+            Self::ThirdPartyRepoAgentConfigForbidden => "third_party_repo_agent_config_forbidden",
         }
     }
 }
@@ -567,10 +576,82 @@ macro_rules! security_critical_keys {
     };
 }
 
-/// The one accepted sandbox profile for a third-party grant: **named and
-/// versioned**. A generic `local`/`devcontainer`/`disabled` is not this profile, and
-/// neither is `…_v2`.
+/// The one accepted sandbox profile for a third-party grant's **session**: **named
+/// and versioned**. A generic `local`/`devcontainer`/`disabled` is not this profile,
+/// and neither is `…_v2`, which is the profile of an approved connector call's
+/// confinement only ([`THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE`]) and which no
+/// configuration selects.
 pub const THIRD_PARTY_SANDBOX_PROFILE: &str = "third_party_native_minimal_v1";
+
+/// The sandbox profile of the confinement of an approved department SaaS connector call
+/// of a third-party-grant session that binds a connector credential:
+/// `third_party_native_minimal_v2`, `_v1` plus the connector broker service's listener
+/// (TPWI § "The concrete third-party floor", Sandbox item, as amended by Department SaaS
+/// Connectors M8; `specs/Sandbox-Profiles.md` § "Named, versioned confinement
+/// profiles").
+///
+/// Not a configuration value: [`SecurityCriticalKey::SandboxProfile`]'s pin stays
+/// [`THIRD_PARTY_SANDBOX_PROFILE`], so a configured `_v2` is refused for a session.
+/// [`third_party_confinement_profile_floor`] is where this floor admits it, for the one
+/// confinement it belongs to. Byte-identical to
+/// `ah_sandbox::THIRD_PARTY_PROFILE_V2_NAME`; a test holds the two equal.
+pub const THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE: &str = "third_party_native_minimal_v2";
+
+/// Whose confinement a third-party-grant sandbox-profile check is about.
+///
+/// Mirrors `ah_sandbox::grant_router::ConfinementSubject`, which this crate cannot
+/// name in its public API without depending on `ah-sandbox`; a test sweeps both and
+/// holds their answers equal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThirdPartyConfinement {
+    /// The third-party-grant session itself: agent, tools, connector MCP servers.
+    Session,
+    /// The confinement of one approved department SaaS connector call of such a session.
+    ApprovedConnectorCall {
+        /// The number of entries in the session's frozen binding list (TPWI rule 5).
+        frozen_binding_count: usize,
+    },
+}
+
+impl ThirdPartyConfinement {
+    /// The one sandbox profile the floor accepts for this confinement: `_v2` for an
+    /// approved call of a session whose frozen binding list is not empty, `_v1` for
+    /// everything else, the session itself included.
+    pub const fn required_sandbox_profile(self) -> &'static str {
+        match self {
+            Self::ApprovedConnectorCall {
+                frozen_binding_count,
+            } if frozen_binding_count > 0 => THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            Self::Session | Self::ApprovedConnectorCall { .. } => THIRD_PARTY_SANDBOX_PROFILE,
+        }
+    }
+}
+
+/// The third-party floor's sandbox-profile pin, per confinement.
+///
+/// The [`GrantFloor::Pin`] shape applied to [`ThirdPartyConfinement::required_sandbox_profile`]:
+/// an absent request takes the required profile, a byte-equal one stands, and any other
+/// spelling is refused with [`FloorRefusalKind::ThirdPartySandboxProfileRequired`]. So
+/// `_v2` is accepted only for an approved connector call's confinement, refused for a
+/// session, and `_v1` is refused for an approved call that needs `_v2` (such a call is
+/// never run under `_v1`: TPWI rule 7).
+pub fn third_party_confinement_profile_floor(
+    confinement: ThirdPartyConfinement,
+    requested: Option<&str>,
+) -> Result<&'static str, FloorRefusal> {
+    let required = confinement.required_sandbox_profile();
+    match requested {
+        None => Ok(required),
+        Some(requested) if requested == required => Ok(required),
+        Some(requested) => Err(FloorRefusal {
+            kind: FloorRefusalKind::ThirdPartySandboxProfileRequired,
+            key: SecurityCriticalKey::SandboxProfile,
+            requested: format!("`{requested}`"),
+            scope: None,
+            required: Some(format!("`{required}`")),
+        }),
+    }
+}
 
 /// The one accepted monitoring profile for a third-party grant.
 pub const THIRD_PARTY_MONITORING_PROFILE: &str = "third_party_no_store";
@@ -1783,6 +1864,182 @@ security_critical_keys! {
         AbsentFloor::LowerScopeStands,
         // Opening a popup is the user's own UI; a grant adds nothing.
         GrantFloor::LatticeOnly;
+    /// `[[agent-config.hooks]]` (SAC-M1;
+    /// `specs/Shared-Agent-Configuration/Hooks.md`): commands a launched
+    /// agent runs on its lifecycle events — arbitrary code, as
+    /// `branch.post-create` is. The merge (concatenation by layer) and the
+    /// per-entry consent for a repository or workspace layer's entries are
+    /// `crate::agent_config::resolve`'s; the floor contributes the grant rule,
+    /// which the launch gate applies to the merged array.
+    AgentConfigHooks => "agent-config.hooks",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly { refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden };
+    /// `agent-config.permissions.allow` (`Permissions.md` § Merge and trust):
+    /// rules that let the agent act without asking. Each rule a repository
+    /// or workspace layer adds needs consent (`crate::agent_config`).
+    AgentConfigPermissionsAllow => "agent-config.permissions.allow",
+        Monotonicity::Unordered,
+        // absent floor: no allow rule is the default and nothing is clamped to.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.permissions.ask`: a union over every layer; any layer
+    /// may add a rule.
+    AgentConfigPermissionsAsk => "agent-config.permissions.ask",
+        Monotonicity::GrowIsTightening,
+        // absent floor: adding a rule only tightens.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.deny`: a union over every layer.
+    AgentConfigPermissionsDeny => "agent-config.permissions.deny",
+        Monotonicity::GrowIsTightening,
+        // absent floor: adding a rule only tightens.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.approval-mode`, loosest first. A
+    /// repository or workspace layer may choose a stricter mode freely; a
+    /// looser one needs consent (`crate::agent_config`), and under a grant is
+    /// refused.
+    AgentConfigPermissionsApprovalMode => "agent-config.permissions.approval-mode",
+        Monotonicity::Ladder(&["never-ask", "auto", "accept-edits", "plan", "ask"]),
+        // absent floor: absent is the launcher's own choice, not a rung.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.permissions.strict`: a repository or workspace layer may
+    /// turn it on, not off.
+    AgentConfigPermissionsStrict => "agent-config.permissions.strict",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default `false` is the weaker value and stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `agent-config.env` (`Session-Settings.md` § Session environment): a
+    /// table of variables, each of which can redirect the agent's API
+    /// endpoint or preload code. Each variable a repository or workspace
+    /// layer sets needs consent.
+    AgentConfigEnv => "agent-config.env",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over variables.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.mcp-servers.<name>.command`: a program the agent starts.
+    AgentConfigMcpServerCommand => "agent-config.mcp-servers.*.command",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.mcp-servers.<name>.url`: an endpoint the agent reaches.
+    AgentConfigMcpServerUrl => "agent-config.mcp-servers.*.url",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over URLs.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.commands.<name>.prompt`: security-critical when the
+    /// template runs a shell command (`!{…}`). The key is classified whole,
+    /// so a repository layer cannot pin any command template; the consent
+    /// gate asks only about templates that use `!{…}`.
+    AgentConfigCommandShellTemplate => "agent-config.commands.*.prompt",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over templates.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.agent-sandbox` (SAC-M11;
+    /// `specs/Shared-Agent-Configuration/Agent-Sandbox.md`): the agent's own
+    /// sandbox for its shell tool. Monotonic per field — the merge (a
+    /// stricter value from any layer, a looser one from a repository or
+    /// workspace layer only with consent, keyed `agent-config.agent-sandbox.<field>`)
+    /// is `crate::agent_config::resolve`'s, which compares each field with
+    /// the value in effect or the strictest value; the floor contributes the
+    /// grant rule.
+    AgentConfigAgentSandbox => "agent-config.agent-sandbox",
+        Monotonicity::Unordered,
+        // absent floor: absent is the launcher's own choice, not a rung.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.lsp.servers.<name>` (SAC-M11;
+    /// `specs/Shared-Agent-Configuration/LSP.md`): a language server is a
+    /// command the agent runs. Each definition a repository or workspace
+    /// layer makes needs consent, with its canonical JSON as the text.
+    AgentConfigLspServers => "agent-config.lsp.servers.*",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over commands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.shell` (SAC-M11; `Session-Settings.md` § Tools and
+    /// shell): the program the agent's shell tool runs.
+    AgentConfigShell => "agent-config.shell",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over programs.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.tool-environment` (SAC-M11): what the agent's tool
+    /// subprocesses inherit of its environment, credentials included.
+    AgentConfigToolEnvironment => "agent-config.tool-environment",
+        Monotonicity::Unordered,
+        // absent floor: absent is the agent's own default.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.additional-directories` (SAC-M11): directories outside
+    /// the workspace the agent may read and edit. Each path a repository or
+    /// workspace layer adds needs consent.
+    AgentConfigAdditionalDirectories => "agent-config.additional-directories",
+        Monotonicity::Unordered,
+        // absent floor: no directory is the default.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.agents.<agent>.native` (SAC-M12;
+    /// `Agent-Specific.md` § The native pass-through): every leaf of an
+    /// agent's native pass-through, which can name a credential helper, a
+    /// provider URL or a command the agent runs. Consent is per leaf, keyed
+    /// by its dotted path.
+    AgentConfigNative => "agent-config.agents.*.native",
+        Monotonicity::Unordered,
+        // absent floor: no ordering over native settings.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// The agent-specific keys `Agent-Specific.md` marks **SC** (SAC-M12):
+    /// they run code, widen what the agent may touch or loosen its approval
+    /// (Cursor's `worktree-setup`, OpenCode's `formatters` and `share`,
+    /// Goose's built-ins and recipe sources, Grok's `load-envrc`, the agents'
+    /// own approval modes, …). `share` is also monotonic, which the resolver
+    /// applies per value.
+    AgentConfigAgentSpecific => "agent-config.agents.*.<security-critical key>",
+        Monotonicity::Unordered,
+        // absent floor: absent is the agent's own default.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::ConfiguredScopesOnly {
+            refusal: FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden,
+        };
+    /// `agent-config.dangerous-command-guard` (SAC-M11): extra confirmation
+    /// before destructive shell commands. A repository or workspace layer may
+    /// turn it on; `false` from one needs consent.
+    AgentConfigDangerousCommandGuard => "agent-config.dangerous-command-guard",
+        Monotonicity::BoolSafe(true),
+        // absent floor: absent is the agent's own default.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -1900,6 +2157,96 @@ pub fn vcs_activity_authors_key(dotted: &str) -> Option<SecurityCriticalKey> {
         .strip_prefix("vcs-activity-metrics.authors.")
         .filter(|rest| !rest.is_empty())
         .map(|_| SecurityCriticalKey::VcsActivityMetricsAuthors)
+}
+
+/// The templated `agent-config` key a concrete dotted path names
+/// (`agent-config.mcp-servers.issues.command`,
+/// `agent-config.commands.git:summary.prompt`), if any. The item name is the
+/// one segment between the table and the field; it is not empty and holds no
+/// `.` (item names never do: `crate::agent_config::validate`).
+pub fn agent_config_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    const FIELDS: &[(&str, &str, SecurityCriticalKey)] = &[
+        (
+            "agent-config.mcp-servers.",
+            ".command",
+            SecurityCriticalKey::AgentConfigMcpServerCommand,
+        ),
+        (
+            "agent-config.mcp-servers.",
+            ".url",
+            SecurityCriticalKey::AgentConfigMcpServerUrl,
+        ),
+        (
+            "agent-config.commands.",
+            ".prompt",
+            SecurityCriticalKey::AgentConfigCommandShellTemplate,
+        ),
+    ];
+    FIELDS
+        .iter()
+        .find_map(|(prefix, suffix, key)| {
+            dotted
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .filter(|name| !name.is_empty() && !name.contains('.'))
+                .map(|_| *key)
+        })
+        .or_else(|| agent_config_table_key(dotted))
+        .or_else(|| agent_config_per_agent_key(dotted))
+}
+
+/// A key of `agent-config.agents.<agent>` (SAC-M12): a native leaf, a
+/// security-critical agent-specific key, or the per-agent form of a
+/// security-critical shared key, which keeps the shared key's class
+/// (`README.md` § Security: "each of these in its per-agent form too").
+fn agent_config_per_agent_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    let rest = dotted.strip_prefix("agent-config.agents.")?;
+    let (agent, key) = rest.split_once('.')?;
+    if agent.is_empty() || key.is_empty() {
+        return None;
+    }
+    let head = key.split('.').next().unwrap_or(key);
+    if head == "native" || head == "native-files" {
+        return Some(SecurityCriticalKey::AgentConfigNative);
+    }
+    let agent = crate::agent_config::agents::canonical_agent(agent).unwrap_or(agent);
+    if let Some(spec) = crate::agent_config::agents::specific_key(agent, head) {
+        use crate::agent_config::agents::SpecificClass;
+        return matches!(
+            spec.class,
+            SpecificClass::SecurityCritical | SpecificClass::Monotonic(_)
+        )
+        .then_some(SecurityCriticalKey::AgentConfigAgentSpecific);
+    }
+    let shared = format!("agent-config.{key}");
+    SecurityCriticalKey::from_dotted(&shared)
+        .or_else(|| agent_config_table_key(&shared))
+        .or_else(|| {
+            // `agent-config.env.<NAME>` and the permission lists are
+            // classified by their table.
+            ["agent-config.env", "agent-config.permissions.allow"]
+                .into_iter()
+                .find(|table| shared.starts_with(&format!("{table}.")))
+                .and_then(SecurityCriticalKey::from_dotted)
+        })
+}
+
+/// The SAC-M11 tables whose every field is the one security-critical key of
+/// the table: `agent-config.agent-sandbox.<field>`,
+/// `agent-config.tool-environment.<field>`, and a language server
+/// `agent-config.lsp.servers.<name>` with any of its fields.
+fn agent_config_table_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    if let Some(field) = dotted.strip_prefix("agent-config.agent-sandbox.") {
+        return (!field.is_empty() && !field.contains('.'))
+            .then_some(SecurityCriticalKey::AgentConfigAgentSandbox);
+    }
+    if let Some(field) = dotted.strip_prefix("agent-config.tool-environment.") {
+        return (!field.is_empty() && !field.contains('.'))
+            .then_some(SecurityCriticalKey::AgentConfigToolEnvironment);
+    }
+    let rest = dotted.strip_prefix("agent-config.lsp.servers.")?;
+    let name = rest.split('.').next().unwrap_or_default();
+    (!name.is_empty()).then_some(SecurityCriticalKey::AgentConfigLspServers)
 }
 
 /// Scope tags of the **repository and workspace** configuration layers: the
@@ -2078,6 +2425,7 @@ pub fn classify_key(dotted: &str) -> KeyClass {
         .or_else(|| account_policy_key(dotted))
         .or_else(|| passkey_unattended_key(dotted))
         .or_else(|| vcs_activity_authors_key(dotted))
+        .or_else(|| agent_config_key(dotted))
     {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
@@ -3239,7 +3587,14 @@ mod tests {
         // VAM-M1 and VAM-M2 read, VAM-M3's templated `authors.*`, and
         // VAM-M4's eight forge import keys) and 3 semantic index keys (the
         // embeddings endpoint and its two key references — Semantic-Index
-        // SI-AREQ6, SIE3).
+        // SI-AREQ6, SIE3) and 10 agent-config keys (hooks; permissions
+        // allow, ask, deny, approval-mode and strict; env; an MCP server's
+        // command and url; a command's template — Shared Agent Configuration
+        // SAC-M1) and 6 more (the agent's own sandbox, language servers,
+        // shell, tool environment, additional directories and the
+        // dangerous-command guard — SAC-M11) and 2 more (the native
+        // pass-through and the security-critical agent-specific keys —
+        // SAC-M12).
         assert_eq!(
             10 + 3
                 + 5
@@ -3267,10 +3622,13 @@ mod tests {
                 + 2
                 + 1
                 + 20
-                + 3,
-            136
+                + 3
+                + 10
+                + 6
+                + 2,
+            154
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 136);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 154);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3355,7 +3713,10 @@ mod tests {
             // 4. case variants.
             "Third_Party_Native_Minimal_V1",
             "THIRD_PARTY_NATIVE_MINIMAL_V1",
-            // 5. the version dimension a versioned name adds.
+            // 5. the version dimension a versioned name adds. `_v2` stays refused
+            //    here after M8: this key is the SESSION's configured profile, and no
+            //    configuration selects `_v2`; the approved-call confinement is
+            //    `third_party_confinement_profile_floor`'s, tested below.
             "third_party_native_minimal_v2",
             "third_party_native_minimal_v10",
             // and the generic profiles the deliverable names explicitly.
@@ -4157,6 +4518,49 @@ mod tests {
                 K::IntentsFromLinksSessionPopup,
                 AbsentFloor::LowerScopeStands,
             ),
+            // SAC-M1: the agent-config keys are consent-gated by the
+            // section's own resolver; the floor clamps nothing on its own.
+            (K::AgentConfigHooks, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigPermissionsAllow,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigPermissionsAsk, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigPermissionsDeny, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigPermissionsApprovalMode,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AgentConfigPermissionsStrict,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigEnv, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigMcpServerCommand,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::AgentConfigMcpServerUrl, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigCommandShellTemplate,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // SAC-M11: gated by the section's own resolver, like SAC-M1's.
+            (K::AgentConfigAgentSandbox, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigLspServers, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigShell, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigToolEnvironment, AbsentFloor::LowerScopeStands),
+            (
+                K::AgentConfigAdditionalDirectories,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AgentConfigDangerousCommandGuard,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // SAC-M12: gated by the section's own resolver too.
+            (K::AgentConfigNative, AbsentFloor::LowerScopeStands),
+            (K::AgentConfigAgentSpecific, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -4666,9 +5070,10 @@ mod tests {
         // Independently transcribed: the ledger names one id normatively, M17
         // added nine more (one per distinct floor item), and TPWI M18 adds three
         // — plaintext credential storage, the single-UID launch, and native
-        // credential projection, and ACS-M2 adds the cloaking opt-in.
-        assert_eq!(1 + 9 + 3 + 1, 14);
-        assert_eq!(FloorRefusalKind::ALL.len(), 14);
+        // credential projection, and ACS-M2 adds the cloaking opt-in, and
+        // SAC-M1 the repository's security-critical agent-config values.
+        assert_eq!(1 + 9 + 3 + 1 + 1, 15);
+        assert_eq!(FloorRefusalKind::ALL.len(), 15);
         let mut ids: Vec<&str> = FloorRefusalKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();
@@ -5838,6 +6243,169 @@ tags = ["oss"]
             started.elapsed() < std::time::Duration::from_secs(5),
             "intersection must not be quadratic: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// Department SaaS Connectors M8 (TPWI floor, Sandbox item; Sandbox-Profiles.md,
+    /// the M8 note): the floor accepts `third_party_native_minimal_v2` only for the
+    /// confinement of an approved connector call that binds a connector credential, and
+    /// keeps `_v1` for the session (and for an approved call that binds nothing). Each
+    /// confinement's own profile is its positive control; the other is refused, naming
+    /// the profile the confinement requires.
+    #[test]
+    fn t_the_floor_accepts_v2_only_for_an_approved_credential_binding_call() {
+        let session = ThirdPartyConfinement::Session;
+        let call = ThirdPartyConfinement::ApprovedConnectorCall {
+            frozen_binding_count: 1,
+        };
+        let unbound_call = ThirdPartyConfinement::ApprovedConnectorCall {
+            frozen_binding_count: 0,
+        };
+        for (confinement, required, other) in [
+            (
+                session,
+                THIRD_PARTY_SANDBOX_PROFILE,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            ),
+            (
+                unbound_call,
+                THIRD_PARTY_SANDBOX_PROFILE,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            ),
+            (
+                call,
+                THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+                THIRD_PARTY_SANDBOX_PROFILE,
+            ),
+        ] {
+            assert_eq!(confinement.required_sandbox_profile(), required);
+            assert_eq!(
+                third_party_confinement_profile_floor(confinement, Some(required)),
+                Ok(required),
+                "{confinement:?}"
+            );
+            assert_eq!(
+                third_party_confinement_profile_floor(confinement, None),
+                Ok(required),
+                "{confinement:?}: an absent request takes the pin"
+            );
+            for bad in [
+                other,
+                "local",
+                "disabled",
+                "",
+                "third_party_native_minimal_v3",
+                "Third_Party_Native_Minimal_V2",
+            ] {
+                let refusal = third_party_confinement_profile_floor(confinement, Some(bad))
+                    .expect_err("a different profile must be refused");
+                assert_eq!(
+                    refusal.kind,
+                    FloorRefusalKind::ThirdPartySandboxProfileRequired,
+                    "{confinement:?} {bad:?}"
+                );
+                assert_eq!(refusal.required, Some(format!("`{required}`")));
+            }
+        }
+        // `_v1` itself is unchanged by M8.
+        assert_eq!(THIRD_PARTY_SANDBOX_PROFILE, "third_party_native_minimal_v1");
+        assert_eq!(
+            THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+            "third_party_native_minimal_v2"
+        );
+    }
+
+    /// The configured `sandbox.profile` key is the session's and keeps refusing `_v2`
+    /// under a grant, whatever scope asks for it: configuration never selects `_v2`.
+    #[test]
+    fn t_a_configured_v2_is_refused_for_the_session_at_every_scope() {
+        for scope in [configured("system"), untrusted("repo"), user_input("flag")] {
+            let outcome = evaluate_key(
+                &KeyRequest::single(
+                    SecurityCriticalKey::SandboxProfile,
+                    scope.clone(),
+                    SecurityValue::text(THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE),
+                ),
+                SessionPolicy::THIRD_PARTY,
+            );
+            let refusal = outcome.refusal().unwrap_or_else(|| panic!("{scope:?}: must refuse"));
+            assert_eq!(
+                refusal.kind,
+                FloorRefusalKind::ThirdPartySandboxProfileRequired
+            );
+            assert_eq!(outcome.effective, None);
+        }
+    }
+
+    /// SAC-M1: a concrete `agent-config` path classifies by its templated
+    /// key, and nothing else under the section does by accident.
+    #[test]
+    fn t_agent_config_paths_classify_by_their_field() {
+        for (path, key) in [
+            (
+                "agent-config.mcp-servers.issues.command",
+                SecurityCriticalKey::AgentConfigMcpServerCommand,
+            ),
+            (
+                "agent-config.mcp-servers.issues.url",
+                SecurityCriticalKey::AgentConfigMcpServerUrl,
+            ),
+            (
+                "agent-config.commands.git:summary.prompt",
+                SecurityCriticalKey::AgentConfigCommandShellTemplate,
+            ),
+            ("agent-config.hooks", SecurityCriticalKey::AgentConfigHooks),
+            (
+                "agent-config.permissions.allow",
+                SecurityCriticalKey::AgentConfigPermissionsAllow,
+            ),
+            ("agent-config.env", SecurityCriticalKey::AgentConfigEnv),
+        ] {
+            assert_eq!(
+                classify_key(path),
+                KeyClass::SecurityCritical(key),
+                "{path}"
+            );
+        }
+        for ordinary in [
+            "agent-config.mcp-servers.issues.args",
+            "agent-config.mcp-servers..command",
+            "agent-config.mcp-servers.a.b.command",
+            "agent-config.commands.review.description",
+            "agent-config.commands.review.prompt-file",
+            "agent-config.effort",
+            "agent-config.skills.x.path",
+        ] {
+            assert_eq!(
+                classify_key(ordinary),
+                KeyClass::OrdinaryPreference,
+                "{ordinary}"
+            );
+        }
+        // Under a grant the floor refuses an untrusted hook and an
+        // invoking-user allow rule, and admits a configured one.
+        let refused = |key, scope| {
+            apply_policy_floor(
+                &[KeyRequest::single(key, scope, SecurityValue::text("x"))],
+                SessionPolicy::THIRD_PARTY,
+            )
+            .first_refusal()
+            .map(|refusal| refusal.kind)
+        };
+        assert_eq!(
+            refused(SecurityCriticalKey::AgentConfigHooks, untrusted("repo")),
+            Some(FloorRefusalKind::ThirdPartyRepoHookForbidden)
+        );
+        assert_eq!(
+            refused(
+                SecurityCriticalKey::AgentConfigPermissionsAllow,
+                user_input("command-line")
+            ),
+            Some(FloorRefusalKind::ThirdPartyRepoAgentConfigForbidden)
+        );
+        assert_eq!(
+            refused(SecurityCriticalKey::AgentConfigEnv, configured("user")),
+            None
         );
     }
 }

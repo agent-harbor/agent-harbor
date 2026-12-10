@@ -62,9 +62,10 @@
 //! own refresh (and `refresh_pushed`) and sync events merged in. A server
 //! without a relay is the hub: it serves its own store, marked `hub`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ah_account_limits::{
@@ -344,6 +345,25 @@ pub(crate) struct StoredAccounts {
 }
 
 impl StoredAccounts {
+    /// `self` (the view installed now) with the burn samples of `full`, a
+    /// reading of every account's history that a newer reading overtook,
+    /// for each account whose runway windows are the same in both (its
+    /// history was not written since `full` read it): production 0.6.18
+    /// HF-al-view, a background rebuild that does not hold the view's lock.
+    pub(crate) fn with_history_of(&self, full: &StoredAccounts) -> StoredAccounts {
+        let mut merged = self.clone();
+        for (account_id, rows) in &mut merged.accounts {
+            let Some(earlier) = full.accounts.get(account_id) else {
+                continue;
+            };
+            if same_runway_windows(&rows.windows, &earlier.windows) {
+                rows.rolling_5h_samples = earlier.rolling_5h_samples.clone();
+                rows.weekly_samples = earlier.weekly_samples.clone();
+            }
+        }
+        merged
+    }
+
     /// The accounts as a read at `now_ms` serves them: each device's status
     /// added (its in-flight refreshes only while it restates them,
     /// [`ah_local_db::REFRESHING_RESTATE_MS`]), the burn samples of the
@@ -480,10 +500,15 @@ pub(crate) async fn read_stored_accounts(
         };
         let (reports_5h, reports_week) =
             (reports(WindowKind::Rolling5h), reports(WindowKind::Weekly));
+        // An account whose runway windows' latest rows changed since the
+        // earlier reading is read again even without a notice naming it:
+        // another connection's observation (production 0.6.18 HF-al-view,
+        // the fingerprint probe leaves such a write to the next rebuild).
         let earlier = reuse.and_then(|(earlier, written)| {
             (!written.contains(account_id))
                 .then(|| earlier.accounts.get(account_id))
                 .flatten()
+                .filter(|earlier| same_runway_windows(&rows.windows, &earlier.windows))
         });
         if let Some(earlier) = earlier {
             if reports_5h {
@@ -509,6 +534,30 @@ pub(crate) async fn read_stored_accounts(
         unattached_bindings,
         registry_only,
     })
+}
+
+/// Whether `a` and `b` hold the same latest rows of the two windows the
+/// runway reads (the account-wide 5-hour and weekly windows): the same
+/// observation, written at the same time.
+fn same_runway_windows(a: &[LatestWindowRow], b: &[LatestWindowRow]) -> bool {
+    let runway = |rows: &[LatestWindowRow]| {
+        rows.iter()
+            .filter(|row| {
+                matches!(
+                    row.values.window_kind,
+                    WindowKind::Rolling5h | WindowKind::Weekly
+                ) && row.values.scope.is_empty()
+            })
+            .map(|row| {
+                (
+                    row.values.window_kind.as_str(),
+                    row.values.observation_id.to_string(),
+                    row.updated_at_ms,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    runway(a) == runway(b)
 }
 
 /// The observations of the last [`ah_account_limits::RUNWAY_LOOKBACK_MS`] of
@@ -1245,7 +1294,7 @@ fn matches_filters(query: &AccountLimitsQuery, rows: &AccountRows) -> bool {
 }
 
 /// The list the query asks for, at `now_ms`.
-fn list_view(
+pub(crate) fn list_view(
     accounts: &BTreeMap<String, AccountRows>,
     query: &AccountLimitsQuery,
     now_ms: i64,
@@ -1568,13 +1617,44 @@ pub(crate) async fn read_limits_list(
             .map_value(|list| list.sync_status = sync_status_of(state, org_id));
         return Ok(list.into_inner());
     }
-    let accounts = read_accounts(state, org_id).await?;
+    // Rendered off the async workers, and shared by the reads of the same
+    // query within one second of one view (production 0.6.18 HF-al-view).
     let now = now_ms();
-    let mut list = list_view(&accounts, query, now);
+    let mut list = crate::account_limits::view::AccountLimitsView::of(state)
+        .rendered_list(
+            state,
+            org_id,
+            query,
+            state.config.account_limits_device_id.as_deref(),
+            now,
+        )
+        .await?;
     mark_refreshing(state, org_id, &mut list.accounts);
     list.sync_status = sync_status_of(state, org_id);
     list.view = Some(answering.own_store_view(now));
     Ok(list)
+}
+
+/// Every account of `org_id` as `GET /api/v1/account-limits` serves it now,
+/// in its default order: the inputs of the fleet balance's inference supply
+/// (`crate::fleet_balance`), read through the same path as the route
+/// (the hub's view on a relaying daemon, this server's store otherwise) so
+/// the popup and the account dashboard show one set of numbers.
+pub(crate) async fn served_accounts(
+    state: &AppState,
+    org_id: &str,
+) -> ServerResult<Vec<AccountLimits>> {
+    let tenant_id = ah_local_db::TenantId::new(org_id)
+        .map_err(|error| ServerError::Internal(format!("organization id {org_id:?}: {error}")))?;
+    let tenant = TenantContext::new(tenant_id);
+    let list = read_limits_list(
+        state,
+        &tenant,
+        &AccountLimitsQuery::default(),
+        ReadMode::Hub,
+    )
+    .await?;
+    Ok(list.accounts)
 }
 
 #[utoipa::path(
@@ -1689,9 +1769,15 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
-    let accounts = read_accounts_from_store(&state, &org_id).await?;
+    // The snapshot is read fresh, as before: the credential registry (a file,
+    // not the database) changes without a notice, so a read another stream
+    // made earlier may predate it. The read is kept for the refreshes that
+    // follow ([`SharedStoreReads::read_fresh`]).
+    let wanted = state.db.account_limit_changes().generation();
+    let shared = SharedStoreReads::of(&state.db).read_fresh(&state, &org_id).await?;
+    let accounts: &BTreeMap<String, AccountRows> = &shared;
     let now = now_ms();
-    let mut list = list_view(&accounts, &query, now);
+    let mut list = list_view(accounts, &query, now);
     mark_refreshing(&state, &org_id, &mut list.accounts);
     list.sync_status = sync_status_of(&state, &org_id);
     list.view = Some(own_store_view);
@@ -1710,7 +1796,8 @@ pub async fn account_limits_events(
         receiver,
         refresh_events,
         sync_events,
-        sent: Sent::of(&accounts),
+        sent: Sent::of(accounts),
+        wanted,
         pending: VecDeque::new(),
     };
     let updates = futures::stream::unfold(feed, |mut feed| async move {
@@ -1905,11 +1992,11 @@ pub async fn sync_account_limit_windows(
     State(state): State<AppState>,
     Query(query): Query<ah_rest_api_contract::AccountLimitsSyncWindowsQuery>,
 ) -> ServerResult<Json<ah_rest_api_contract::AccountLimitsSyncWindows>> {
-    // Read the clock first: a row written while the rows are read is newer
-    // than `now_ms` and is served again by the next pull.
-    let now = now_ms();
-    let rows = AccountLimitStore::new(state.db.pool())
-        .pulled_windows(tenant.org_id().as_str(), query.changed_since)
+    // From the per-organization windows held in memory (production 0.6.18
+    // HF3): `now` is the clock read before the held read, so a row written
+    // after it is newer than the device's next cursor and served again.
+    let (now, rows) = crate::account_limits::sync_windows::SyncWindows::of(&state)
+        .pulled(&state, tenant.org_id().as_str(), query.changed_since)
         .await?;
     let windows = rows
         .into_iter()
@@ -1988,13 +2075,20 @@ pub async fn account_limit_history(
         return Ok(Json(history.into_inner()));
     }
     let now = now_ms();
-    let mut history = read_account_limit_history(
-        state.db.pool(),
-        state.config.credential_registry.as_ref(),
+    // Production 0.6.18 HF8: the accounts from the in-memory view (as the list
+    // answers) and the page on the read pool. Read from the store, the
+    // accounts took six main-pool connections one after another and the page
+    // a seventh; behind a busy main pool they outlasted the client, which
+    // gave up after 60 s, so the read never completed.
+    let accounts = read_accounts(&state, tenant.org_id().as_str()).await?;
+    let mut history = history_from(
+        state.db.read_pool(),
+        &accounts,
         tenant.org_id().as_str(),
         &account_id,
         &query,
         now,
+        None,
     )
     .await?;
     history.view = Some(answering.own_store_view(now));
@@ -2094,6 +2188,27 @@ async fn read_history_of(
     now_ms: i64,
     own_device: Option<&str>,
 ) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
+    // Validated before the store is read, as before.
+    validated_history_query(query)?;
+    let accounts = read_accounts_from(pool, registry, org_id, None).await?;
+    history_from(
+        pool, &accounts, org_id, account_id, query, now_ms, own_device,
+    )
+    .await
+}
+
+/// [`read_history_of`] once `accounts` (the caller's, from the store or the
+/// in-memory view) are known: the page of `account_id`'s window, read on
+/// `pool`.
+async fn history_from(
+    pool: &AnyPool,
+    accounts: &BTreeMap<String, AccountRows>,
+    org_id: &str,
+    account_id: &str,
+    query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    now_ms: i64,
+    own_device: Option<&str>,
+) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
     use ah_rest_api_contract::{AccountLimitHistory, AccountLimitHistoryRow};
     let HistoryRequest {
         window_kind,
@@ -2101,7 +2216,6 @@ async fn read_history_of(
         until,
     } = validated_history_query(query)?;
     let scope = query.scope.clone().unwrap_or_default();
-    let accounts = read_accounts_from(pool, registry, org_id, None).await?;
     if !accounts.contains_key(account_id) {
         return Err(ServerError::NotFound(
             ACCOUNT_LIMITS_NO_SUCH_ACCOUNT.to_string(),
@@ -2286,6 +2400,85 @@ fn facts_version(rows: &AccountRows) -> Vec<FactsVersion> {
         .collect()
 }
 
+/// The account-limits streams' reads of the store, shared: one read of an
+/// organization's accounts per change, however many streams serve it.
+///
+/// Every `GET /api/v1/account-limits/events` stream used to re-read the
+/// whole store ([`read_accounts_from_store`]: six statements and the
+/// credential registry) on every change notice, inside its own poll, so one
+/// write cost as many reads as there were open streams; a daemon serving its
+/// wrappers' streams held a worker for 134 ms at the median per stream and
+/// change (issue
+/// `2026-12-03-daemon-cpu-the-queue-watch-scans-the-whole-queue-and-every-account-limits-stream-rereads-the-store`).
+///
+/// A read is tagged with the change generation taken just before it began
+/// ([`ah_local_db::AccountLimitChanges::generation`]): it sees every write
+/// whose notice is numbered at or below the tag, since a notice is sent after
+/// its write commits. A stream that must have read up to notice `n` reuses
+/// the organization's last read when its tag is `n` or more, and otherwise
+/// reads again behind the organization's lock, so the streams woken by one
+/// notice wait for the first one's read and share it. One read per
+/// organization is kept; a stream holds its `Arc` while it diffs.
+#[derive(Default)]
+pub struct SharedStoreReads {
+    orgs: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<SharedRead>>>>>,
+    /// Reads of the store made, for the tests that count them.
+    reads: std::sync::atomic::AtomicU64,
+}
+
+struct SharedRead {
+    generation: u64,
+    accounts: Arc<BTreeMap<String, AccountRows>>,
+}
+
+impl SharedStoreReads {
+    /// The shared reads of `db`'s streams.
+    pub fn of(db: &ah_local_db::Database) -> Arc<Self> {
+        db.extension::<Self>()
+    }
+
+    /// How many reads of the store the streams made (tests: one per change).
+    pub fn store_reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `org_id`'s accounts, from a read that begins now, kept as the
+    /// organization's last read.
+    async fn read_fresh(
+        &self,
+        state: &AppState,
+        org_id: &str,
+    ) -> ServerResult<Arc<BTreeMap<String, AccountRows>>> {
+        self.read(state, org_id, u64::MAX).await
+    }
+
+    /// `org_id`'s accounts, from a read that began after notice `wanted`
+    /// (`u64::MAX`: a read that begins now).
+    async fn read(
+        &self,
+        state: &AppState,
+        org_id: &str,
+        wanted: u64,
+    ) -> ServerResult<Arc<BTreeMap<String, AccountRows>>> {
+        let slot = {
+            let mut orgs = self.orgs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(orgs.entry(org_id.to_string()).or_default())
+        };
+        let mut last = slot.lock().await;
+        if let Some(read) = last.as_ref().filter(|read| read.generation >= wanted) {
+            return Ok(Arc::clone(&read.accounts));
+        }
+        let generation = state.db.account_limit_changes().generation();
+        let accounts = Arc::new(read_accounts_from_store(state, org_id).await?);
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *last = Some(SharedRead {
+            generation,
+            accounts: Arc::clone(&accounts),
+        });
+        Ok(accounts)
+    }
+}
+
 struct Feed {
     state: AppState,
     org_id: String,
@@ -2298,6 +2491,10 @@ struct Feed {
     /// or once the channel closed.
     sync_events: Option<Receiver<ah_rest_api_contract::AccountLimitsSyncStatus>>,
     sent: Sent,
+    /// The number of the newest change notice this stream must have read
+    /// ([`ah_local_db::AccountLimitChange::seq`]): its next refresh reads, or
+    /// reuses, a read that began after that notice.
+    wanted: u64,
     pending: VecDeque<Event>,
 }
 
@@ -2359,21 +2556,32 @@ impl Feed {
             };
             match change {
                 Ok(change) if !self.concerns_this_org(&change) => continue,
+                Ok(change) => self.wanted = self.wanted.max(change.seq),
                 // A lagged subscriber skipped notifications that all ask for
-                // the same re-read.
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                // the same re-read; the newest one sent covers them.
+                Err(RecvError::Lagged(_)) => self.wanted = self.newest_notice(),
                 Err(RecvError::Closed) => return None,
             }
             // Coalesce whatever else is already queued into one re-read.
             loop {
                 match self.receiver.try_recv() {
-                    Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                    Ok(change) => {
+                        if self.concerns_this_org(&change) {
+                            self.wanted = self.wanted.max(change.seq);
+                        }
+                    }
+                    Err(TryRecvError::Lagged(_)) => self.wanted = self.newest_notice(),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Closed) => return None,
                 }
             }
             self.refresh().await;
         }
+    }
+
+    /// The number of the newest notice sent, for a stream that lost some.
+    fn newest_notice(&self) -> u64 {
+        self.wanted.max(self.state.db.account_limit_changes().generation())
     }
 
     fn concerns_this_org(&self, change: &AccountLimitChange) -> bool {
@@ -2383,8 +2591,13 @@ impl Feed {
     /// Re-read the organization's rows and queue an event for each window
     /// and each account's facts that differ from what was last sent.
     async fn refresh(&mut self) {
-        let accounts = match read_accounts_from_store(&self.state, &self.org_id).await {
-            Ok(accounts) => accounts,
+        // One read per change for every stream of the organization
+        // ([`SharedStoreReads`]); each stream diffs it against what it sent.
+        let shared = match SharedStoreReads::of(&self.state.db)
+            .read(&self.state, &self.org_id, self.wanted)
+            .await
+        {
+            Ok(shared) => shared,
             Err(error) => {
                 // The next notification retries; what was sent stays the
                 // baseline.
@@ -2392,9 +2605,10 @@ impl Feed {
                 return;
             }
         };
+        let accounts: &BTreeMap<String, AccountRows> = &shared;
         let now = now_ms();
-        let current = Sent::of(&accounts);
-        for (account_id, rows) in &accounts {
+        let current = Sent::of(accounts);
+        for (account_id, rows) in accounts {
             if !matches_filters(&self.query, rows) {
                 continue;
             }
@@ -2771,6 +2985,480 @@ mod tests {
             view.targeted_rebuilds(),
             targeted + 1,
             "one targeted rebuild, theirs"
+        );
+    }
+
+    /// Production 0.6.18 HF8: `GET /account-limits/{account}/history` takes no
+    /// main-pool connection. Its account check reads the in-memory view and its
+    /// page the read pool. Read from the store, the check took six main-pool
+    /// connections and the page a seventh; behind a busy main pool, on
+    /// production, the read outlasted its client's 60 s and never completed.
+    ///
+    /// With every main-pool connection held, a history read (limit 5000, as
+    /// the proxy asks) answers within 2 s.
+    ///
+    /// Revert check: read the accounts from the store and the page on the main
+    /// pool (as before), and the read waits for a connection past the bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_history_read_takes_no_main_pool_connection() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let at = now_ms() - 60_000;
+        let observation = ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(20.0),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: at,
+                source: ah_account_limits::LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: "dev-hf8".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(at),
+            },
+            observed_at_raw_ms: at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        };
+        AccountLimitStore::for_database(&state.db)
+            .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, at)
+            .await
+            .expect("record a reading");
+        // The view warm, as on a running hub (its first build reads the store).
+        read_accounts(&state, ah_local_db::DEFAULT_TENANT_ID).await.expect("the view");
+        assert!(
+            !std::ptr::eq(state.db.pool(), state.db.read_pool()),
+            "a file database has a read pool of its own"
+        );
+
+        let pool = state.db.pool();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a main-pool connection"));
+        }
+        let query = ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some("rolling_5h".to_string()),
+            limit: Some(5000),
+            ..Default::default()
+        };
+        let history = tokio::time::timeout(
+            Duration::from_secs(2),
+            account_limit_history(
+                Extension(TenantContext::default()),
+                State(state.clone()),
+                Path("claude:work-a".to_string()),
+                Query(query),
+                Query(AccountLimitsViewQuery::default()),
+            ),
+        )
+        .await
+        .expect("the history answers with the main pool held")
+        .expect("the history");
+        drop(held);
+        assert_eq!(history.0.rows.len(), 1, "the one reading");
+        assert_eq!(history.0.rows[0].used_percent, Some(20.0));
+    }
+
+    /// One reading of `claude:work-a`'s 5 h window, observed at `at`, at
+    /// `used_percent` (equal readings are deduplicated out of history).
+    fn wal_reading(at: i64, used_percent: f64) -> ah_account_limits::WindowObservation {
+        ah_account_limits::WindowObservation {
+            values: WindowValues {
+                account_id: "claude:work-a".to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: None,
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: at,
+                source: ah_account_limits::LimitSource::ProxyHeader,
+                source_detail: None,
+                device_id: "dev-wal".to_string(),
+                observation_id: ah_account_limits::ObservationId::generate(at),
+            },
+            observed_at_raw_ms: at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        }
+    }
+
+    /// `PRAGMA wal_checkpoint(PASSIVE)` on a main-pool connection: (busy,
+    /// WAL frames, frames checkpointed).
+    async fn passive_checkpoint(state: &AppState) -> (i64, i64, i64) {
+        let row = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_one(state.db.pool())
+            .await
+            .expect("a checkpoint");
+        use sqlx::Row as _;
+        (row.get(0), row.get(1), row.get(2))
+    }
+
+    /// Production 0.6.18 (lane2's WAL lead: a WAL growing ~6 MB/min that
+    /// checkpoints never reset, the mark of a read held open): history reads
+    /// abandoned mid-flight, and the freshness probe's side connection
+    /// (HF9), leave no reader on the WAL. After them and a write, a passive
+    /// checkpoint on another connection checkpoints every frame (busy 0).
+    ///
+    /// The history page is a `fetch_all` on the read pool. Its rows outnumber
+    /// the row channel (50), so an abandoned read stops with its statement
+    /// mid-step; sqlx resets the statement when the worker's next send finds
+    /// the reader gone (`ExecuteIter`'s drop), which ends the read.
+    ///
+    /// Control (the check can see a pinned WAL): a read stream held open after
+    /// its first row, then a write: the checkpoint stops short of the log, and
+    /// once the stream is dropped it checkpoints everything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn abandoned_history_reads_leave_no_reader_on_the_wal() {
+        use futures::StreamExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let store = AccountLimitStore::for_database(&state.db);
+        let start = now_ms() - 3_600_000;
+        for n in 0..600 {
+            store
+                .record_observation(
+                    ah_local_db::DEFAULT_TENANT_ID,
+                    &wal_reading(start + n, n as f64 / 10.0),
+                    None,
+                    start + n,
+                )
+                .await
+                .expect("record a reading");
+        }
+        read_accounts(&state, ah_local_db::DEFAULT_TENANT_ID).await.expect("the view");
+        let query = || ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some("rolling_5h".to_string()),
+            limit: Some(5000),
+            ..Default::default()
+        };
+        let read = |state: AppState| {
+            account_limit_history(
+                Extension(TenantContext::default()),
+                State(state),
+                Path("claude:work-a".to_string()),
+                Query(query()),
+                Query(AccountLimitsViewQuery::default()),
+            )
+        };
+        // The premise: a whole read returns every row.
+        let whole = read(state.clone()).await.expect("the history");
+        assert_eq!(whole.0.rows.len(), 600);
+
+        // Abandoned at spread-out points: some before, some inside the page.
+        let mut abandoned = 0;
+        for step in 1..=40u64 {
+            let cut = Duration::from_micros(step * 250);
+            if tokio::time::timeout(cut, read(state.clone())).await.is_err() {
+                abandoned += 1;
+            }
+        }
+        assert!(
+            abandoned >= 10,
+            "the premise: reads were abandoned ({abandoned})"
+        );
+        // The probe's side connection, as its every tick reads.
+        let view = crate::account_limits::view::AccountLimitsView::default();
+        view.read_data_version(&state.db).await.expect("the probe reads");
+
+        // A write after them: no reader may hold a snapshot from before it.
+        let at = start + 10_000;
+        store
+            .record_observation(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &wal_reading(at, 99.0),
+                None,
+                at,
+            )
+            .await
+            .expect("a write");
+        // An abandoned read ends at its worker's next send: within a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (busy, log, done) = loop {
+            let (busy, log, done) = passive_checkpoint(&state).await;
+            if (busy == 0 && log == done) || std::time::Instant::now() > deadline {
+                break (busy, log, done);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(log > 0, "the database is in WAL mode ({log})");
+        assert_eq!(
+            (busy, done),
+            (0, log),
+            "every frame checkpointed: no reader pins the WAL"
+        );
+
+        // The control: a reader held open pins the frames written after it.
+        let mut held = sqlx::query("SELECT observation_id FROM account_limit_observations")
+            .fetch(state.db.read_pool());
+        held.next().await.expect("a row").expect("the row");
+        let at = start + 20_000;
+        store
+            .record_observation(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &wal_reading(at, 98.0),
+                None,
+                at,
+            )
+            .await
+            .expect("a write under the held reader");
+        let (_, log, done) = passive_checkpoint(&state).await;
+        assert!(
+            done < log,
+            "the control: a held reader stops the checkpoint ({done} of {log})"
+        );
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (busy, log, done) = passive_checkpoint(&state).await;
+            if busy == 0 && log == done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released: {done} of {log}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Production 0.6.18 HF-al-view: `GET /api/v1/account-limits` does not
+    /// convoy behind the view's rebuilds. A hub that commits unrelated rows
+    /// all the time (event appends), records a reading in-process every 2 s
+    /// (the `POST /account-limits/{id}` rate, each with its change notice),
+    /// and answers about 600 list reads a minute from 10 concurrent readers:
+    ///
+    /// - p99 of the reads is at most 250 ms;
+    /// - while only this process writes, no rebuild reads every account's
+    ///   history (the freshness probe reads the account-limit tables'
+    ///   fingerprint, which the appends do not move, and this process's
+    ///   writes are explained by their notices), and the readers that wait
+    ///   for a write's targeted rebuild share it: at most one per write;
+    /// - a reading recorded by another connection (another `Database` on the
+    ///   file, whose notices this view never gets) shows within the probe's
+    ///   bound (about twice [`crate::account_limits::view::SQLITE_FRESHNESS_INTERVAL`]).
+    ///
+    /// Revert check (both halves at once): the probe on `PRAGMA
+    /// data_version` again, and the background rebuild under the build lock.
+    /// Every probe then calls the appends another connection's, a full
+    /// rebuild runs every interval, and the reads queue behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
+    async fn the_list_does_not_convoy_behind_the_views_rebuilds() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        const ACCOUNTS: usize = 10;
+        const READINGS: usize = 150;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("daemon.sqlite");
+        let config = crate::ServerConfig {
+            database_path: path.to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let reading = |account: &str, at: i64, used: f64| {
+            let mut reading = wal_reading(at, used);
+            reading.values.account_id = account.to_string();
+            reading
+        };
+        let start = now_ms() - 3_600_000;
+        {
+            let store = AccountLimitStore::for_database(&state.db);
+            for account in 0..ACCOUNTS {
+                for n in 0..READINGS {
+                    let at = start + i64::try_from(n * 1_000).expect("at");
+                    store
+                        .record_observation(
+                            ah_local_db::DEFAULT_TENANT_ID,
+                            &reading(
+                                &format!("claude:al-view-{account}"),
+                                at,
+                                f64::from(u32::try_from(n % 90).expect("n")),
+                            ),
+                            None,
+                            at,
+                        )
+                        .await
+                        .expect("record a reading");
+                }
+            }
+        }
+        sqlx::query("CREATE TABLE hf_al_view_noise (id INTEGER PRIMARY KEY, body TEXT)")
+            .execute(state.db.pool())
+            .await
+            .expect("the noise table");
+        let query = AccountLimitsQuery::default();
+        // Agents' TenantContext::default() is not promoted to a static, so the closure borrows a local.
+        let tenant = TenantContext::default();
+        let list = || read_limits_list(&state, &tenant, &query, ReadMode::Hub);
+        assert_eq!(
+            list().await.expect("the first read").accounts.len(),
+            ACCOUNTS
+        );
+        let view = crate::account_limits::view::AccountLimitsView::of(&state);
+        let full_before = view.full_rebuilds();
+        let targeted_before = view.targeted_rebuilds();
+        let posts = Arc::new(AtomicU64::new(0));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        // Unrelated commits all the time.
+        let noise = tokio::spawn({
+            let (db, stop) = (Arc::clone(&state.db), Arc::clone(&stop));
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    sqlx::query("INSERT INTO hf_al_view_noise (body) VALUES ('append')")
+                        .execute(db.pool())
+                        .await
+                        .expect("an unrelated commit");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+        // This process's writes, each with its notice: every 2 s.
+        let writes = tokio::spawn({
+            let (db, stop, posts) = (Arc::clone(&state.db), Arc::clone(&stop), Arc::clone(&posts));
+            async move {
+                let mut n = 0_u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let at = now_ms();
+                    let mut observation = wal_reading(at, f64::from(n % 90) + 0.5);
+                    observation.values.account_id = format!("claude:al-view-{}", n % 10);
+                    AccountLimitStore::for_database(&db)
+                        .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, at)
+                        .await
+                        .expect("an in-process write");
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    n += 1;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        });
+        // 10 readers, one read a second each.
+        let readers = (0..10)
+            .map(|_| {
+                let (state, stop) = (state.clone(), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    let mut took = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let started = std::time::Instant::now();
+                        read_limits_list(
+                            &state,
+                            &TenantContext::default(),
+                            &AccountLimitsQuery::default(),
+                            ReadMode::Hub,
+                        )
+                        .await
+                        .expect("a read");
+                        took.push(started.elapsed());
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    took
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Only this process writes: more than two probe intervals.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let full_quiet = view.full_rebuilds() - full_before;
+        let targeted_quiet = view.targeted_rebuilds() - targeted_before;
+        let posts_quiet = posts.load(Ordering::SeqCst);
+
+        // Another connection's write: a new account.
+        let other =
+            ah_local_db::Database::open(&format!("sqlite:{}", path.display()), &Default::default())
+                .await
+                .expect("another connection");
+        let at = now_ms();
+        AccountLimitStore::for_database(&other)
+            .record_observation(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &reading("claude:al-view-elsewhere", at, 42.0),
+                None,
+                at,
+            )
+            .await
+            .expect("another connection's write");
+        let written = std::time::Instant::now();
+        let seen_within = loop {
+            let accounts = list().await.expect("a read").accounts;
+            if accounts.iter().any(|account| account.account_id == "claude:al-view-elsewhere") {
+                break written.elapsed();
+            }
+            assert!(
+                written.elapsed() < Duration::from_secs(15),
+                "another connection's write is not seen"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        stop.store(true, Ordering::Relaxed);
+        noise.await.expect("the noise");
+        writes.await.expect("the writes");
+        let mut took = Vec::new();
+        for reader in readers {
+            took.extend(reader.await.expect("a reader"));
+        }
+        took.sort();
+        let p99 = took[(took.len() * 99).div_ceil(100) - 1];
+        assert!(took.len() >= 100, "the premise: {} reads", took.len());
+        assert_eq!(
+            full_quiet, 0,
+            "no full rebuild while only this process writes (the reads' p99 {p99:?})"
+        );
+        // At most one targeted rebuild per write, however many readers
+        // waited for it (the one in flight when phase 1 ended may count
+        // its rebuild after: hence the write it may be).
+        assert!(
+            targeted_quiet <= posts_quiet + 1,
+            "{targeted_quiet} targeted rebuilds for {posts_quiet} writes and 10 readers: \
+             the readers waiting on a write share its rebuild"
+        );
+        assert!(
+            posts_quiet >= 5,
+            "the premise: {posts_quiet} writes in phase 1"
+        );
+        assert!(
+            p99 <= Duration::from_millis(250),
+            "p99 of {} reads: {p99:?}",
+            took.len()
+        );
+        assert!(
+            seen_within
+                <= 2 * crate::account_limits::view::SQLITE_FRESHNESS_INTERVAL
+                    + Duration::from_secs(2),
+            "another connection's write seen after {seen_within:?}"
         );
     }
 }

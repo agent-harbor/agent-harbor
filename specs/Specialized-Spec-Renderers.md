@@ -214,7 +214,7 @@ change, are **UI actions**
 ([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md)): routed to
 the process that holds the session, applied there as a structural edit of the
 feature's drawer with optimistic concurrency, and announced to the session's
-agent through `ah agent monitor`.
+agent through `ah agent notifications`.
 
 - **Precision** (Feature-Catalog-WebUI.md § Priority Scale Precision):
   coarse groups the list under P1–P2, P3–P4, P5–P6, P7–P9 and P10 (Critical,

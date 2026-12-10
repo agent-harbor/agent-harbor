@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-11-26
+last_updated: 2026-12-05
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
@@ -256,8 +256,10 @@ stateDiagram-v2
   in_progress --> failed
   done --> verified: the pool's supply moved
   done --> unverified: verification window passed without the move
+  done --> inconclusive: the action's own verification could not judge
   verified --> [*]
   unverified --> [*]
+  inconclusive --> [*]
   failed --> [*]
   dismissed --> [*]
   expired --> [*]
@@ -283,6 +285,9 @@ stateDiagram-v2
   session, or ready work that has been counted. Otherwise it ends `unverified`.
   Unverified remedies lower the ranking of their action for that pool until the
   next success, so an action that does not help stops being offered first.
+  An action's catalogue may define its own verification instead;
+  [Away-Hours.md → Lifecycle](Away-Hours.md#lifecycle) does, and adds the
+  `inconclusive` end for a window whose evidence cannot judge the remedy.
 
 ## Autonomy
 

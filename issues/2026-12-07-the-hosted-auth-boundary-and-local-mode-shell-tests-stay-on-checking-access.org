@@ -1,0 +1,38 @@
+#+TITLE: The hosted-auth-boundary and local-mode-shell tests stay on "Checking access..."
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor spend-otel at b36b60f9f48 on gpu-server-002, =just webui-test-unit=, 2026-12-07 (round K of Spend Circuit-Breakers); the files involved are unchanged on agents da56c6be38b and 08521dae63b
+  :area: =webui/app/src/routes/__tests__/hosted-auth-boundary.test.tsx=, =webui/app/src/routes/__tests__/local-mode-shell.test.tsx=, the hosted auth route boundary
+  :owner: [[file:../milestones/Platform-Login-and-Credential-Sync.milestones.org][Platform-Login-and-Credential-Sync.milestones.org]] (the hosted auth route boundary)
+  :spec: [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]]
+  :END:
+
+* Observed
+
+  =hosted auth route boundary > allows the local dashboard shell without
+  fetching a user session= and =allows hosted platform admins to render
+  admin content=, and =M0c platform shell — local mode >
+  e2e_local_mode_nav_core_only=, fail because the content
+  (=app-content=, =admin-content=, =portal-content=) never renders: the page
+  stays on the boundary's =hosted-auth-loading= state ("Checking access...").
+  So the boundary does not resolve in these tests, including the local mode,
+  which the test expects to render without fetching a user session. The run's log is =~/ah/fixes/spend-otel-g2/scratch/k1/webui-unit-base.log= on gpu-server-002 (the clean base); the same failure is in =webui-unit.log= (the round K tree, whose change touches none of these files).
+
+* Expected
+
+  The tests' own rule (local mode renders the shell without a user session;
+  a hosted platform admin sees admin content), from
+  [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]].
+  The boundary resolves in both cases.
+
+* Related
+
+  =issues/2026-11-02-two-webui-suites-fail-on-agents-since-shf-m14-the-ssr-draft-mock-lacks-fleet-launches-and-the-local-mode-nav-test-expects-hosted-only-items.org=
+  is an earlier failure of =local-mode-shell= with a different cause (the nav
+  items it expects); here the shell does not render at all.
+  =issues/2026-12-06-the-session-analytics-m4-and-m5-playwright-specs-fail-before-reaching-what-they-test.org=
+  (on agents) saw the Playwright dashboard still at "Checking access..." when
+  its M5 spec timed out; the same unresolved boundary may be behind it.

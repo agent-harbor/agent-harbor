@@ -94,6 +94,7 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::SpendWarning(_)
         | SessionEvent::BudgetCircuitBreakerTripped(_)
         | SessionEvent::BudgetOverrideApproved(_)
+        | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
@@ -110,9 +111,19 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::ProxySilence(_) => EVENT_TAG_SESSION_INFO,
+        // HD-AREQ6: a held overload sequence and the recorder's
+        // overload-resume episodes.
+        SessionEvent::ProxyOverloadHold(_) | SessionEvent::OverloadResume(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
         SessionEvent::InvestigationVerdict(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionActivityObservation(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionAwaitingInputKind(_) => EVENT_TAG_SESSION_INFO,
+        // The refinements of an absorbed hold and of a resume (Session-Analytics
+        // M7 D2), tagged like the events they refine.
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) | SessionEvent::SessionResumedKind(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
         // Badge attribution facts (`specs/Public-Telemetry-Badges.md`).
         SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
@@ -129,7 +140,19 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         // session's channel and never written to an AHR, so no writer reaches
         // this arm; it is tagged as session info for the sake of a reader that
         // is handed one anyway.
-        | SessionEvent::PreventedHalts(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::PreventedHalts(_)
+        | SessionEvent::RunnerReport(_)
+        // The session's account handoff (FM2 Spec Changes record 20).
+        | SessionEvent::SessionAccountHandoff(_) => EVENT_TAG_SESSION_INFO,
+        // A command handed to a person and its return (ICH1 D0,
+        // `specs/Agent-Anti-Halting.md` § "Handing a command to a person"):
+        // session lifecycle facts, recorded by the live recorder.
+        SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
+        // A supervision record (Agent Session Supervision §10.1): a session
+        // lifecycle fact.
+        SessionEvent::SessionSupervision(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

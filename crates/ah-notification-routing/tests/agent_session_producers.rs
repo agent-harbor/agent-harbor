@@ -11,7 +11,7 @@
 //!
 //! Every test here drives the **production publisher** against a real,
 //! migrated SQLite queue and then reads back through `read_from` — the same
-//! call `ah agent monitor` makes. Nothing is asserted about an in-memory
+//! call `ah agent notifications` makes. Nothing is asserted about an in-memory
 //! structure the product does not use: the properties under test (a coalesced
 //! entry is one row, a retraction reaches a reader past its cursor, exactly one
 //! event exists for a six-way fan-out) are all *persistence* properties, and a
@@ -985,7 +985,7 @@ async fn test_notification_never_inlines_worker_prose() {
 /// after K" repeatedly. Under re-keying, a 32-minute review delivered
 /// seventeen `session.slow` lines for one unchanged condition.
 ///
-/// Advancing the cursor exactly as `ah agent monitor` does is what makes the
+/// Advancing the cursor exactly as `ah agent notifications` does is what makes the
 /// difference observable.
 #[tokio::test]
 async fn test_an_attached_reader_is_told_once_however_often_the_condition_refreshes() {
@@ -1331,7 +1331,7 @@ fn what_a_reader_holds(delivered: &[NotificationEvent]) -> Vec<&NotificationEven
 /// Confirming the same issue over and over is **one** delivery, updated in
 /// place.
 ///
-/// The cursor is advanced after every pass, exactly as `ah agent monitor`
+/// The cursor is advanced after every pass, exactly as `ah agent notifications`
 /// does, because that is the only way the defect this pins is observable: a
 /// producer that keyed its event by the occasion rather than by the issue — or
 /// a queue that re-keyed a coalesced row to the tail — leaves one row in the

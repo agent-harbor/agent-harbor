@@ -995,6 +995,9 @@ pub async fn place_session(
         .map_err(|err| persist_failed("hosted session", err.to_string()))?;
     ah_local_db::SessionStore::for_database(state.db.as_ref(), tenant)
         .with_team(team.clone())
+        // FHA-M8 (G1): the replica that places the session records itself
+        // as its owner in the placement's transaction, as every insert does.
+        .with_owner_node(state.config.replica_node_id.clone())
         .insert_on(&mut tx, &record)
         .await
         .map_err(|err| persist_failed("hosted session row", err.to_string()))?;
@@ -1300,6 +1303,7 @@ async fn dispatch_request(
     let mut request = without_dispatch_minted_credentials(job.request.clone());
     if let PullRpcRequest::ResumeAgent(resume) = &mut request {
         resume.prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
+        push_resumed_manager_credential(state, tenant, &job.session_id, resume).await?;
         return Ok(request);
     }
     // Only an agent launch carries the session's deadline; nothing else
@@ -1326,7 +1330,14 @@ async fn dispatch_request(
     *session_deadline_unix = deadline;
     if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT {
         *prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
-        push_dispatched_manager_credential(state, tenant, &job.session_id, credential_env).await?;
+        push_dispatched_manager_credential(
+            state,
+            tenant,
+            &job.session_id,
+            deadline,
+            credential_env,
+        )
+        .await?;
         return Ok(request);
     }
     let session = ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
@@ -1355,31 +1366,14 @@ async fn dispatch_request(
     Ok(request)
 }
 
-/// FM23 step 4b (approved 2026-11-28 by operator, relayed by fm-mgr): the
-/// Manager's credential, minted for this dispatch of a Manager session placed
-/// on a remote executor, exactly as a local launch of it gets one
-/// (`TaskExecutor::push_manager_credential_env`): `AH_JWT` (the owner JWT of
-/// the Manager's installer carrying the server-set `ah_manager_session` claim
-/// naming this session, living a session capability token's lifetime) and
-/// `AH_API_BASE_URL` (the origin the executor reaches this deployment at,
-/// [`executor_api_origin`]). Only a session whose execution contract was
-/// admitted for the launch caller `manager` gets them; any other session's
-/// `credential_env` is left as it is.
-///
-/// The token travels only in this dispatch. [`place_session`] persisted the
-/// request before this runs and nothing here writes it back; the durable
-/// command carries a single-use reference, the token itself sealed in the
-/// command's grant (encrypted with the executor credential key no database
-/// holds, deleted when the command finishes), and a dispatch recovered after a
-/// restart mints a fresh one. It is never logged. A dispatch that cannot carry
-/// it (no executor credential key to seal it with, no signing key, no
-/// installer) goes without and logs why, as a local launch does.
-async fn push_dispatched_manager_credential(
+/// The execution contract of `session_id` when its launch was admitted for the
+/// launch caller `manager`: the contract of a Manager session, `None` for any
+/// other session.
+async fn manager_launch_contract(
     state: &AppState,
     tenant: &TenantContext,
     session_id: &str,
-    credential_env: &mut Vec<AgentCredentialEnv>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<crate::admission::AdmittedContract>> {
     let org_id = tenant.org_id().as_ref();
     let task_id = ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
         .get(session_id)
@@ -1389,10 +1383,47 @@ async fn push_dispatched_manager_credential(
         crate::admission::contract_for_launch(&state.db, org_id, session_id, task_id.as_deref())
             .await
             .map_err(anyhow::Error::msg)?;
-    let Some(contract) = contract.filter(|contract| {
+    Ok(contract.filter(|contract| {
         contract.stored.caller_kind
             == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-    }) else {
+    }))
+}
+
+/// FM23 step 4b (approved 2026-11-28 by operator, relayed by fm-mgr): the
+/// Manager's credential, minted for this dispatch of a Manager session placed
+/// on a remote executor, exactly as a local launch of it gets one
+/// (`TaskExecutor::push_manager_credential_env`): `AH_JWT` (the owner JWT of
+/// the Manager's installer carrying the server-set `ah_manager_session` claim
+/// naming this session) and `AH_API_BASE_URL` (the origin the executor
+/// reaches this deployment at, [`executor_api_origin`]). Only a session whose
+/// execution contract was admitted for the launch caller `manager` gets them;
+/// any other session's `credential_env` is left as it is.
+///
+/// FM23 step 5 (Q3, Q4; approved 2026-11-29 by operator, relayed by fm-mgr):
+/// the token expires at `deadline`, the session's lifetime (its placement's
+/// hard deadline, [`hosted_session_deadline_unix`], the one the request
+/// carries as `session_deadline_unix`), and every dispatch, one recovered
+/// after a restart included, is a renewal point that mints a fresh one; its
+/// `sub` is the installer stored with the session's durable record
+/// ([`crate::manager_consent`]), so a restarted hub with nothing in memory
+/// still names it.
+///
+/// The token travels only in this dispatch. [`place_session`] persisted the
+/// request before this runs and nothing here writes it back; the durable
+/// command carries a single-use reference, the token itself sealed in the
+/// command's grant (encrypted with the executor credential key no database
+/// holds, deleted when the command finishes). It is never logged. A dispatch
+/// that cannot carry it (no executor credential key to seal it with, no
+/// signing key, no installer, no deadline) goes without and logs why, as a
+/// local launch does.
+async fn push_dispatched_manager_credential(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    deadline: Option<i64>,
+    credential_env: &mut Vec<AgentCredentialEnv>,
+) -> anyhow::Result<()> {
+    let Some(contract) = manager_launch_contract(state, tenant, session_id).await? else {
         return Ok(());
     };
     // Whatever the placed request carries under these names is not the
@@ -1401,47 +1432,202 @@ async fn push_dispatched_manager_credential(
         entry.name != crate::manager_consent::MANAGER_JWT_ENV
             && entry.name != crate::manager_consent::API_BASE_URL_ENV
     });
+    if let Some(entries) = mint_dispatched_manager_credential(
+        state,
+        tenant,
+        session_id,
+        session_id,
+        contract.stored.principal.as_deref(),
+        deadline,
+    )
+    .await
+    {
+        credential_env.extend(entries);
+    }
+    Ok(())
+}
+
+/// FM23 step 5 (Q2, approved 2026-11-29 by operator, relayed by fm-mgr): the
+/// Manager's credential for the resume of a Manager session, the continuation
+/// `continuation_id` placed on a remote executor: `resume` (the `ResumeAgent`
+/// of this dispatch) carries `AH_JWT` and `AH_API_BASE_URL` in its
+/// `credential_env`, minted now as a dispatch mints them, sealed by the
+/// router behind the command's single-use credential reference exactly as an
+/// `ExecuteAgent`'s.
+///
+/// * Only the continuation of an archived session whose execution contract
+///   was admitted for the launch caller `manager` gets them. The token names
+///   that resumed Manager session (the continuation has no contract of its
+///   own, and the routes recognize a Manager session by its contract), its
+///   `sub` is that session's installer, and it expires at the continuation's
+///   lifetime (its placement's deadline). A native resume, and the
+///   continuation of any other session, gets none.
+/// * The fields are a versioned addition: only an executor that advertises
+///   `sessions.resume` [`ah_executor_control_proto::SESSION_RESUME_CREDENTIALS_VERSION_REQ`]
+///   redeems them ([`session_resume_credentials_requirement`]). One built
+///   before them is sent the request it always decoded, without them, and
+///   the resumed Manager session runs without a credential; that is logged.
+/// * Neither field ever comes from the placement's stored request.
+async fn push_resumed_manager_credential(
+    state: &AppState,
+    tenant: &TenantContext,
+    continuation_id: &str,
+    resume: &mut ResumeAgentRequest,
+) -> anyhow::Result<()> {
+    resume.credential_env.clear();
+    resume.credential_reference = None;
+    let ResumeSource::Archived { session_id: source } = &resume.source else {
+        return Ok(());
+    };
+    let source = source.clone();
+    let Some(contract) = manager_launch_contract(state, tenant, &source).await? else {
+        return Ok(());
+    };
+    let executor_id = placed_executor(state, tenant, continuation_id)
+        .await
+        .map_err(|err| anyhow::anyhow!("reading the continuation's placement: {err}"))?
+        .ok_or_else(|| anyhow::anyhow!("the continuation {continuation_id} has no placement"))?;
+    if !executor_redeems_resume_credentials(state, tenant, &executor_id).await? {
+        tracing::warn!(
+            session_id = %source,
+            continuation_id,
+            executor_id = %executor_id,
+            "no Manager session credentials for the resume: executor {executor_id} does not \
+             advertise {} {} (it predates resume credentials); the resumed session's CLI has no \
+             credential",
+            ah_executor_control_proto::SESSION_RESUME_FEATURE,
+            ah_executor_control_proto::SESSION_RESUME_CREDENTIALS_VERSION_REQ,
+        );
+        return Ok(());
+    }
+    let deadline = hosted_session_deadline_unix(state, tenant, continuation_id).await?;
+    if let Some(entries) = mint_dispatched_manager_credential(
+        state,
+        tenant,
+        &source,
+        continuation_id,
+        contract.stored.principal.as_deref(),
+        deadline,
+    )
+    .await
+    {
+        resume.credential_env.extend(entries);
+    }
+    Ok(())
+}
+
+/// The Manager credential of Manager session `manager_session_id` for the
+/// dispatch of the placed session `placed_session_id` (itself, or its
+/// continuation), expiring at `deadline` (the placed session's lifetime), as
+/// credential variables; `None` when the dispatch cannot carry one, logged
+/// with the reason and never with the token. `principal` is the user the
+/// Manager session's launch was admitted for.
+async fn mint_dispatched_manager_credential(
+    state: &AppState,
+    tenant: &TenantContext,
+    manager_session_id: &str,
+    placed_session_id: &str,
+    principal: Option<&str>,
+    deadline: Option<i64>,
+) -> Option<Vec<AgentCredentialEnv>> {
+    let org_id = tenant.org_id().as_ref();
     if state.config.platform.executor_credential_key.is_none() {
         // A durable command never carries a credential value, and without the
         // key nothing can seal one: the router would refuse the whole launch.
         tracing::warn!(
-            session_id,
+            session_id = manager_session_id,
+            placed_session_id,
             org_id,
             "no Manager session credentials for the remote executor: this server has no \
              executor credential key to seal them with; the session's CLI has no credential"
         );
-        return Ok(());
+        return None;
     }
+    let Some(deadline) = deadline else {
+        tracing::warn!(
+            session_id = manager_session_id,
+            placed_session_id,
+            org_id,
+            "no Manager session credentials for the remote executor: the session's placement \
+             names no lifetime (its placement time does not parse); the session's CLI has no \
+             credential"
+        );
+        return None;
+    };
     let environment = crate::manager_consent::manager_session_environment(
         &state.config,
+        state.db.as_ref(),
         &executor_api_origin(&state.config),
-        state.sdk_tokens.session_capability_ttl(),
-        session_id,
+        deadline,
+        manager_session_id,
         org_id,
-        contract.stored.principal.as_deref(),
-    );
+        principal,
+    )
+    .await;
     match environment {
         Ok(entries) => {
-            // The session and organization only: the credential is a secret
+            // The sessions and organization only: the credential is a secret
             // and is never logged, nor is its payload.
             tracing::info!(
-                session_id,
+                session_id = manager_session_id,
+                placed_session_id,
                 org_id,
+                expires_at = deadline,
                 "minted Manager session credentials (AH_JWT, AH_API_BASE_URL) for the remote \
                  executor's dispatch"
             );
-            credential_env.extend(
-                entries.into_iter().map(|(name, value)| AgentCredentialEnv { name, value }),
-            );
+            Some(
+                entries
+                    .into_iter()
+                    .map(|(name, value)| AgentCredentialEnv { name, value })
+                    .collect(),
+            )
         }
-        Err(why) => tracing::warn!(
-            session_id,
-            org_id,
-            "no Manager session credentials for the remote executor: {why}; the session's CLI \
-             has no credential"
-        ),
+        Err(why) => {
+            tracing::warn!(
+                session_id = manager_session_id,
+                placed_session_id,
+                org_id,
+                "no Manager session credentials for the remote executor: {why}; the session's \
+                 CLI has no credential"
+            );
+            None
+        }
     }
-    Ok(())
+}
+
+/// The requirement an executor must meet to be sent a `ResumeAgent` with
+/// credentials (FM23 step 5): `sessions.resume`
+/// [`ah_executor_control_proto::SESSION_RESUME_CREDENTIALS_VERSION_REQ`].
+pub fn session_resume_credentials_requirement() -> RequiredFeature {
+    serde_json::from_value(serde_json::json!({
+        "feature": ah_executor_control_proto::SESSION_RESUME_FEATURE,
+        "versionReq": ah_executor_control_proto::SESSION_RESUME_CREDENTIALS_VERSION_REQ,
+    }))
+    .expect("the sessions.resume credentials requirement is a well-formed RequiredFeature")
+}
+
+/// Whether `executor_id` advertises `sessions.resume`, `Available`, at a
+/// version that redeems a `ResumeAgent`'s credentials
+/// ([`session_resume_credentials_requirement`]), read in its organization's
+/// signed transaction.
+async fn executor_redeems_resume_credentials(
+    state: &AppState,
+    tenant: &TenantContext,
+    executor_id: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = state.db.begin_tenant_tx(tenant.org_id().as_ref()).await?;
+    let advertised =
+        ah_local_db::ExecutorFeaturesStore::list_for_executor_on(tx.as_mut(), executor_id).await?;
+    tx.commit().await?;
+    let requirement = session_resume_credentials_requirement();
+    Ok(advertised.iter().any(|feature| {
+        requirement.matches(feature)
+            && matches!(
+                feature.health,
+                ah_domain_types::executor_features::FeatureHealth::Available
+            )
+    }))
 }
 
 /// A placed session's hard deadline in Unix seconds

@@ -14,6 +14,15 @@
  * - `free_form`      → free-text
  * - `confirmation`   → approve / reject
  *
+ * It is the one prompt card (AQA-AREQ4): a question, a permission gate, a
+ * safety prompt, and any other prompt a terminal agent shows, drawn from the
+ * one `agent_question` shape (webui/shared/src/lib/agent-prompt.ts). Options
+ * keep the agent's order and wording, with their descriptions, previews and
+ * keys; a free-text option takes typed text; a guarded prompt shows the exact
+ * command and offers the agent's own options instead of Approve / Reject. A
+ * safety prompt's approving option takes a second, deliberate action that shows
+ * the command again, and focus never lands on it by itself.
+ *
  * On submit it shapes the answer per kind and hands it to `onSubmit`, which the
  * host wires to `ApiClient.answerQuestion(sessionId, request, answer)` — the
  * answer is delivered via `Session::deliver`, resolving the held permission RPC
@@ -26,17 +35,32 @@ import {
   createSignal,
   createUniqueId,
   onCleanup,
+  onMount,
   For,
   Show,
   type JSX,
 } from 'solid-js';
 
 import type {
+  AgentPromptAutoAnswer,
+  AgentPromptDanger,
+  AgentPromptKind,
   AgentQuestionAnswer,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
 } from '@agent-harbor/rest-client';
 import { ActivityCard } from '../ActivityCard.js';
+import { CommandLine } from './CommandLine.js';
+import {
+  dangerReason,
+  guardedCommand,
+  optionApproves,
+  optionKey,
+  previewOption,
+  promptKindOf,
+  promptText,
+  refusalClosesPrompt,
+} from '../../../lib/agent-prompt.js';
 
 // =============================================================================
 // Types
@@ -61,21 +85,26 @@ export interface AgentQuestionCardProps {
   answer?: AgentQuestionAnswer;
   /** Transport acknowledged this answer; agent confirmation is still pending. */
   submittedAnswer?: AgentQuestionAnswer;
+  /** Which prompt this is (AQA-AREQ4); read from the request and options when absent. */
+  promptKind?: AgentPromptKind;
+  /** The agent's own heading (header chip, dialog title). */
+  title?: string;
+  /** The agent's text between its heading and the question. */
+  detail?: string;
+  /** The exact command a permission or safety prompt guards. */
+  command?: string;
+  /** The danger a safety prompt names. */
+  danger?: AgentPromptDanger;
+  /** When the agent answers by itself, and with which option. */
+  autoAnswer?: AgentPromptAutoAnswer;
+  /** The question's place in a questionnaire (1-based). */
+  step?: { index: number; count: number };
   /**
    * Called with the per-kind answer payload on submit. The host delivers it via
    * `ApiClient.answerQuestion`. Resolution is supplied separately after the
    * agent confirms that it continued.
    */
   onSubmit?: (answer: AgentQuestionAnswer) => void | Promise<void>;
-}
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-/** Stable answer key for an option (id when present, else label). */
-function optionKey(option: SessionAgentQuestionOption): string {
-  return option.id ?? option.label;
 }
 
 // =============================================================================
@@ -109,6 +138,9 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
   const answerSummary = (): string | undefined => {
     const answer = props.answer;
     if (!answer) return undefined;
+    if ('optionIds' in answer) {
+      return answer.text ? `Answered: ${answer.text}` : 'Answered.';
+    }
     if ('text' in answer) return `Answered: ${answer.text}`;
     if ('confirm' in answer) return answer.confirm ? 'Approved.' : 'Rejected.';
     return 'Answered.';
@@ -121,9 +153,41 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
 
   const options = () => props.options ?? [];
   const isChoice = () => props.kind === 'single_choice' || props.kind === 'multi_choice';
+  const promptKind = () => promptKindOf(props);
+  /** A refusal after which answering again cannot help closes the input (AQA-AREQ3). */
+  const [closed, setClosed] = createSignal(false);
+  const open = () => !props.answered && !closed();
+  /**
+   * A guarded prompt (a permission gate, a safety prompt, a confirmation that
+   * carries the agent's own options) is answered by choosing one of its options
+   * in one action, the agent's labels in the agent's order.
+   */
+  const decision = () =>
+    options().length > 0 &&
+    (promptKind() === 'permission' || promptKind() === 'safety' || props.kind === 'confirmation');
+  /** The approving option a person chose on a safety prompt, waiting for the second action. */
+  const [armed, setArmed] = createSignal<SessionAgentQuestionOption>();
+  const [freeText, setFreeText] = createSignal('');
+  const freeTextOption = (key: string | undefined) =>
+    key === undefined ? undefined : options().find(o => optionKey(o) === key && o.freeText);
+  const chosenFreeText = () =>
+    props.kind === 'multi_choice'
+      ? options().find(o => o.freeText && multi().has(optionKey(o)))
+      : freeTextOption(single());
+  const preview = () => previewOption(options(), single());
+  const command = () => guardedCommand(props);
+  const danger = () => dangerReason(props);
+  const autoAnswerLabel = () => {
+    const auto = props.autoAnswer;
+    if (!auto) return undefined;
+    const option = options().find(o => optionKey(o) === auto.optionId);
+    const at = new Date(auto.at).toLocaleTimeString();
+    return `The agent answers “${option?.label ?? auto.optionId}” by itself at ${at} unless someone answers first.`;
+  };
 
   const canSubmit = (): boolean => {
-    if (props.answered || !props.onSubmit || submitting()) return false;
+    if (!open() || !props.onSubmit || submitting()) return false;
+    if (chosenFreeText() && freeText().trim().length === 0) return false;
     switch (props.kind) {
       case 'free_form':
         return text().trim().length > 0;
@@ -137,7 +201,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
   };
 
   const submit = async (answer: AgentQuestionAnswer) => {
-    if (props.answered || !props.onSubmit || submitting()) return;
+    if (!open() || !props.onSubmit || submitting()) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -145,6 +209,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
       setSubmittedAnswer(answer);
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : 'Failed to submit answer');
+      if (refusalClosesPrompt((error as { reason?: string } | null)?.reason)) setClosed(true);
     } finally {
       setSubmitting(false);
     }
@@ -155,15 +220,28 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
     submit({ text: text().trim() });
   };
 
+  /** The choice answer, with the typed text of a chosen free-text option. */
+  const choiceAnswer = (ids: string[]): AgentQuestionAnswer =>
+    chosenFreeText() ? { optionIds: ids, text: freeText().trim() } : { optionIds: ids };
+
   const handleSingleSubmit = () => {
     const id = single();
-    if (id === undefined) return;
-    submit({ optionIds: [id] });
+    if (id === undefined || !canSubmit()) return;
+    submit(choiceAnswer([id]));
   };
 
   const handleMultiSubmit = () => {
-    if (multi().size === 0) return;
-    submit({ optionIds: [...multi()] });
+    if (multi().size === 0 || !canSubmit()) return;
+    submit(choiceAnswer([...multi()]));
+  };
+
+  /** One of a guarded prompt's options: a safety prompt's approving one arms first. */
+  const choose = (option: SessionAgentQuestionOption) => {
+    if (promptKind() === 'safety' && optionApproves(option, 'safety')) {
+      setArmed(option);
+      return;
+    }
+    submit({ optionIds: [optionKey(option)] });
   };
 
   const toggleMulti = (key: string) => {
@@ -217,6 +295,73 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           <p role="alert">{submitError()}</p>
         </Show>
 
+        {/* The agent's own heading and the questionnaire step. */}
+        <Show when={props.title || props.step}>
+          <div class="mb-2 flex flex-wrap items-center gap-2 text-xs">
+            <Show when={props.title}>
+              <span
+                class="rounded bg-question-chip-bg px-1.5 py-0.5 font-medium text-question-fg"
+                data-testid="agent-question-title"
+              >
+                {props.title}
+              </span>
+            </Show>
+            <Show when={props.step}>
+              {step => (
+                <span class="text-secondary" data-testid="agent-question-step">
+                  Question {step().index} of {step().count}
+                </span>
+              )}
+            </Show>
+          </div>
+        </Show>
+
+        {/* A safety prompt names its danger first, in the agent's words. */}
+        <Show when={danger()}>
+          <p
+            class="mb-2 flex items-start gap-2 rounded-lg bg-status-error-bg px-3 py-2 text-sm text-status-error-text"
+            data-testid="agent-question-danger"
+          >
+            <svg
+              class="mt-0.5 size-4 flex-none"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01" />
+            </svg>
+            <span class="min-w-0 break-words">{danger()}</span>
+          </p>
+        </Show>
+
+        <Show when={props.detail}>
+          <p
+            class="mb-2 whitespace-pre-wrap break-words text-xs text-secondary"
+            data-testid="agent-question-detail"
+          >
+            {props.detail}
+          </p>
+        </Show>
+
+        {/* The exact command the prompt guards, drawn as every command is. */}
+        <Show when={command()}>
+          {cmd => (
+            <div class="mb-3" data-testid="agent-question-command">
+              <CommandLine command={cmd()} status="skipped" />
+            </div>
+          )}
+        </Show>
+
+        <Show when={autoAnswerLabel() && open()}>
+          <p class="mb-2 text-xs text-secondary" data-testid="agent-question-auto-answer">
+            {autoAnswerLabel()}
+          </p>
+        </Show>
+
         {/* Prompt: boxed while it asks; resolved, plain text in the card's one frame. */}
         <div
           id={promptId}
@@ -227,11 +372,11 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           }
           data-testid="agent-question-prompt"
         >
-          <p class="text-sm text-primary whitespace-pre-wrap break-words">{props.prompt}</p>
+          <p class="text-sm text-primary whitespace-pre-wrap break-words">{promptText(props)}</p>
         </div>
 
         {/* Read-only options: the chosen one checked and marked, the others muted. */}
-        <Show when={props.answered || !props.onSubmit}>
+        <Show when={!open() || !props.onSubmit}>
           <ul aria-labelledby={promptId} class="mb-2 space-y-1 text-sm">
             <For each={options()}>
               {option => (
@@ -267,7 +412,9 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       </svg>
                     </Show>
                   </span>
-                  <span class="min-w-0 break-words">{option.label}</span>
+                  <span class="min-w-0 break-words">
+                    <OptionText option={option} />
+                  </span>
                   <Show when={chosen(option)}>
                     <span class="sr-only"> — </span>
                     <span class="flex-none rounded bg-status-success-bg px-1.5 text-[11px] font-medium leading-4 text-status-success-text">
@@ -288,9 +435,65 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
         </Show>
 
         {/* Controls are available only while pending and writable. */}
-        <Show when={!props.answered && props.onSubmit}>
+        <Show when={open() && props.onSubmit}>
+          {/* A guarded prompt: the agent's own options, each one action. */}
+          <Show when={decision()}>
+            <div class="mb-3 flex flex-wrap gap-2" data-testid="agent-question-decisions">
+              <For each={options()}>
+                {option => {
+                  const approves = () => optionApproves(option, promptKind());
+                  return (
+                    <button
+                      type="button"
+                      class={`focus-ring rounded-lg border px-3 py-1.5 text-left text-sm transition-colors duration-base ${
+                        approves()
+                          ? 'border-bdr bg-surface-hover text-primary hover:border-question-edge'
+                          : 'border-bdr bg-surface-hover text-secondary hover:border-question-border hover:text-primary'
+                      }`}
+                      disabled={submitting() || armed() !== undefined}
+                      title={option.key ? `In the terminal: ${option.key}` : undefined}
+                      onClick={() => choose(option)}
+                      data-testid="agent-question-decision"
+                      data-option-key={optionKey(option)}
+                      data-approves={approves() ? '' : undefined}
+                    >
+                      <span data-testid="agent-question-option-label">{option.label}</span>
+                      <Show when={option.key}>
+                        <kbd
+                          class="ml-2 rounded border border-bdr px-1 font-mono text-[11px] text-secondary"
+                          aria-hidden="true"
+                        >
+                          {option.key}
+                        </kbd>
+                      </Show>
+                      <Show when={option.description}>
+                        <span class="mt-0.5 block text-xs text-secondary">
+                          {option.description}
+                        </span>
+                      </Show>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
+            <Show when={armed()}>
+              {option => (
+                <ApproveConfirm
+                  option={option()}
+                  command={command()}
+                  onCancel={() => setArmed(undefined)}
+                  onApprove={() => {
+                    const chosenOption = option();
+                    setArmed(undefined);
+                    submit({ optionIds: [optionKey(chosenOption)] });
+                  }}
+                />
+              )}
+            </Show>
+          </Show>
+
           {/* single_choice → radio */}
-          <Show when={props.kind === 'single_choice'}>
+          <Show when={props.kind === 'single_choice' && !decision()}>
             <div
               class="space-y-2 mb-3"
               data-testid="agent-question-single-choice"
@@ -306,7 +509,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       role="radio"
                       aria-checked={single() === key}
                       class={`
-                        w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
+                        focus-ring w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
                         cursor-pointer
                         ${
                           single() === key
@@ -328,12 +531,27 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                             <span class="w-2 h-2 rounded-full bg-question-edge" />
                           </Show>
                         </span>
-                        {option.label}
+                        <OptionText option={option} />
                       </span>
                     </button>
                   );
                 }}
               </For>
+              <Show when={preview()?.preview}>
+                {text => (
+                  <pre
+                    class="overflow-x-auto rounded-lg border border-bdr bg-surface-hover px-3 py-2 font-mono text-xs text-primary"
+                    data-testid="agent-question-preview"
+                  >
+                    {text()}
+                  </pre>
+                )}
+              </Show>
+              <FreeTextField
+                when={chosenFreeText() !== undefined}
+                value={freeText()}
+                onInput={setFreeText}
+              />
               <div class="flex justify-end">
                 <SubmitButton
                   disabled={!canSubmit()}
@@ -345,7 +563,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           </Show>
 
           {/* multi_choice → checkboxes */}
-          <Show when={props.kind === 'multi_choice'}>
+          <Show when={props.kind === 'multi_choice' && !decision()}>
             <div class="space-y-2 mb-3" data-testid="agent-question-multi-choice">
               <For each={options()}>
                 {option => {
@@ -356,7 +574,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       role="checkbox"
                       aria-checked={multi().has(key)}
                       class={`
-                        w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
+                        focus-ring w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
                         cursor-pointer
                         ${
                           multi().has(key)
@@ -380,12 +598,17 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                             <span class="text-question-fg text-[10px]">✓</span>
                           </Show>
                         </span>
-                        {option.label}
+                        <OptionText option={option} />
                       </span>
                     </button>
                   );
                 }}
               </For>
+              <FreeTextField
+                when={chosenFreeText() !== undefined}
+                value={freeText()}
+                onInput={setFreeText}
+              />
               <div class="flex justify-end">
                 <SubmitButton
                   disabled={!canSubmit()}
@@ -401,7 +624,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             <div class="mb-1" data-testid="agent-question-free-form">
               <textarea
                 aria-labelledby={promptId}
-                class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus:ring-1 focus:ring-question-border focus:outline-none resize-y min-h-[60px] font-sans"
+                class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none resize-y min-h-[60px] font-sans"
                 placeholder="Type your answer..."
                 value={text()}
                 onInput={e => setText(e.currentTarget.value)}
@@ -417,8 +640,8 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             </div>
           </Show>
 
-          {/* confirmation → approve / reject */}
-          <Show when={props.kind === 'confirmation'}>
+          {/* confirmation without the agent's options → approve / reject */}
+          <Show when={props.kind === 'confirmation' && !decision()}>
             <div class="flex gap-3" data-testid="agent-question-confirmation">
               <button
                 type="button"
@@ -450,8 +673,100 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
 }
 
 // =============================================================================
-// Sub-component
+// Sub-components
 // =============================================================================
+
+/** An option as the agent wrote it: its label, key, and description. */
+function OptionText(props: { option: SessionAgentQuestionOption }): JSX.Element {
+  return (
+    <span class="min-w-0">
+      <span data-testid="agent-question-option-label">{props.option.label}</span>
+      <Show when={props.option.key}>
+        <kbd
+          class="ml-2 rounded border border-bdr px-1 font-mono text-[11px] text-secondary"
+          title={`In the terminal: ${props.option.key}`}
+          aria-hidden="true"
+        >
+          {props.option.key}
+        </kbd>
+      </Show>
+      <Show when={props.option.description}>
+        <span class="mt-0.5 block text-xs text-secondary">{props.option.description}</span>
+      </Show>
+    </span>
+  );
+}
+
+/** The typed text a chosen free-text option takes. */
+function FreeTextField(props: {
+  when: boolean;
+  value: string;
+  onInput: (value: string) => void;
+}): JSX.Element {
+  return (
+    <Show when={props.when}>
+      <textarea
+        aria-label="Your answer"
+        class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none resize-y min-h-[60px] font-sans"
+        placeholder="Type your answer..."
+        value={props.value}
+        onInput={e => props.onInput(e.currentTarget.value)}
+        data-testid="agent-question-free-text"
+      />
+    </Show>
+  );
+}
+
+/**
+ * The second, deliberate action that approves a safety prompt: it shows the
+ * exact command again, takes focus on "Keep it stopped" (never on the approving
+ * button), and approves only on its own button.
+ */
+function ApproveConfirm(props: {
+  option: SessionAgentQuestionOption;
+  command: string | undefined;
+  onCancel: () => void;
+  onApprove: () => void;
+}): JSX.Element {
+  let keep: HTMLButtonElement | undefined;
+  onMount(() => keep?.focus());
+  return (
+    <div
+      class="mb-3 rounded-lg border border-status-error/40 bg-status-error-bg px-3 py-2"
+      role="group"
+      aria-label="Approve the dangerous command"
+      data-testid="agent-question-approve-confirm"
+    >
+      <p class="mb-2 text-sm text-status-error-text">
+        Answering “{props.option.label}” lets the agent run this command:
+      </p>
+      <Show when={props.command}>
+        {cmd => (
+          <div class="mb-2" data-testid="agent-question-approve-command">
+            <CommandLine command={cmd()} status="skipped" />
+          </div>
+        )}
+      </Show>
+      <div class="flex flex-wrap justify-end gap-2">
+        <button
+          ref={keep}
+          type="button"
+          class="focus-ring rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary transition-colors duration-base hover:border-question-edge"
+          onClick={() => props.onCancel()}
+        >
+          Keep it stopped
+        </button>
+        <button
+          type="button"
+          class="focus-ring rounded-lg border border-status-error/40 bg-transparent px-3 py-1.5 text-sm font-medium text-status-error-text transition-colors duration-base hover:bg-status-error/15"
+          onClick={() => props.onApprove()}
+        >
+          {props.option.label}, run it
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function SubmitButton(props: {
   disabled: boolean;

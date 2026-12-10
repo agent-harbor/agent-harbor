@@ -390,6 +390,10 @@ pub struct LongLivedAcpHost {
     live: Arc<std::sync::Mutex<Live>>,
     /// Notified as retired processes finish stopping.
     stopped: Arc<tokio::sync::Notify>,
+    /// Cancelled by [`Self::shutdown`] before it takes the baseline's lock,
+    /// so a spawn holding it gives up instead of finishing its start, feeds
+    /// and fork, each bounded by the feed limit, first.
+    shutting_down: tokio_util::sync::CancellationToken,
 }
 
 impl LongLivedAcpHost {
@@ -411,6 +415,7 @@ impl LongLivedAcpHost {
             running: tokio::sync::Mutex::new(None),
             live: Arc::new(std::sync::Mutex::new(Live::default())),
             stopped: Arc::new(tokio::sync::Notify::new()),
+            shutting_down: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -432,8 +437,10 @@ impl LongLivedAcpHost {
     /// stops and when the Manager is reinstalled. A spawn after it fails,
     /// and a spawn it overlaps does not leave a fork behind.
     pub async fn shutdown(&self) {
-        // Taken first, so a spawn feeding or forking now finishes (each of
-        // its requests is bounded) and a later one sees the flag.
+        // A spawn holding the baseline's lock gives up now: it fails, and
+        // retires its process, rather than finishing its feeds first. Then
+        // the lock is taken, so a later spawn sees the flag.
+        self.shutting_down.cancel();
         let mut running = self.running.lock().await;
         let (forks, retiring) = {
             let mut live = lock_live(&self.live);
@@ -724,31 +731,35 @@ impl LongLivedAcpHost {
                 recorder.record_turn(&turn_session, &turn).await
             }
             .await;
-            if let Err(error) = outcome {
-                tracing::warn!(session = %turn_session, "a Manager fork's turn failed: {error:#}");
-                // Ended now, so the evaluation reads the failure instead of
-                // waiting. Only when it is still registered: an evaluation
-                // that ended it first has recorded its end, and this task
-                // is being aborted.
-                let (removed, done) = {
-                    let live_handle = live.clone();
-                    let mut live = lock_live(&live);
-                    let removed = live.forks.remove(&turn_session);
-                    let done = if removed.is_some() {
-                        live.take_unforked()
-                    } else {
-                        Vec::new()
-                    };
-                    (removed, Taken::new(done, &live_handle, &stopped))
-                };
-                if removed.is_some() {
-                    close_fork(&*turn_agent, &turn_acp, limit).await;
-                    recorder.close(&turn_session, SessionStatus::Failed).await;
+            let status = match outcome {
+                Err(error) => {
+                    tracing::warn!(session = %turn_session, "a Manager fork's turn failed: {error:#}");
+                    // Ended now, so the evaluation reads the failure
+                    // instead of waiting.
+                    SessionStatus::Failed
                 }
-                stop_taken(done, &*recorder, limit).await;
-                // Holds this task's own handle: dropped last, it detaches.
-                drop(removed);
-            }
+                Ok(()) => {
+                    // The evaluation reads the reply and ends the fork
+                    // (`end`, which aborts this task). One that has not
+                    // within the feed limit has lost the fork: it is ended
+                    // here, so it cannot keep a retired process running.
+                    tokio::time::sleep(limit).await;
+                    tracing::info!(
+                        session = %turn_session,
+                        "a Manager fork was not ended within {limit:?} of its turn; ending it"
+                    );
+                    SessionStatus::Completed
+                }
+            };
+            release_fork(
+                &live,
+                &stopped,
+                &*recorder,
+                (&*turn_agent, &turn_acp, &turn_session),
+                status,
+                limit,
+            )
+            .await;
         });
         LiveFork {
             process,
@@ -757,6 +768,38 @@ impl LongLivedAcpHost {
             turn,
         }
     }
+}
+
+/// End the fork `session` (of `agent`, ACP session `acp`) from its own turn
+/// task: remove it from the live forks, release its ACP session, end its
+/// session with `status`, and stop the retired processes it was the last
+/// fork of. Only when it is still registered: an evaluation that ended it
+/// first has recorded its end, and the task is being aborted.
+async fn release_fork(
+    live: &Arc<std::sync::Mutex<Live>>,
+    stopped: &Arc<tokio::sync::Notify>,
+    recorder: &dyn ManagerSessionRecorder,
+    (agent, acp, session): (&dyn ManagerAcpAgent, &str, &str),
+    status: SessionStatus,
+    limit: Duration,
+) {
+    let (removed, done) = {
+        let mut guard = lock_live(live);
+        let removed = guard.forks.remove(session);
+        let done = if removed.is_some() {
+            guard.take_unforked()
+        } else {
+            Vec::new()
+        };
+        (removed, Taken::new(done, live, stopped))
+    };
+    if removed.is_some() {
+        close_fork(agent, acp, limit).await;
+        recorder.close(session, status).await;
+    }
+    stop_taken(done, recorder, limit).await;
+    // Holds the calling task's own handle: dropped last, it detaches.
+    drop(removed);
 }
 
 /// The wall clock in Unix milliseconds, the clock the proxy stamps its
@@ -778,7 +821,16 @@ impl ManagerSessionHost for LongLivedAcpHost {
         if lock_live(&self.live).shut_down {
             anyhow::bail!("the Manager's ACP host was shut down");
         }
-        let made = match self.up_to_date_fork(&mut current, &wanted).await {
+        // Given up when the host is shut down. A process started and not yet
+        // made `Running` is then dropped, which kills its process group; its
+        // Manager session row is ended as a leftover at the next install.
+        let made = tokio::select! {
+            made = self.up_to_date_fork(&mut current, &wanted) => made,
+            () = self.shutting_down.cancelled() => {
+                Err(anyhow::anyhow!("the Manager's ACP host was shut down"))
+            }
+        };
+        let made = match made {
             Ok(made) => made,
             Err(error) => {
                 if let Some(old) = current.take() {

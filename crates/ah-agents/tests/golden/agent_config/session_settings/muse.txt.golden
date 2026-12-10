@@ -1,0 +1,24 @@
+launch arguments:
+  -c
+  reasoning_effort="high"
+  -c
+  telemetry.enabled=false
+  -c
+  tui.terminal_background="dark"
+environment:
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+managed-home settings merged key by key:
+report:
+  effort | delivered | `-c reasoning_effort="high"`
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | unsupported | Muse has no ignore file and no path-scoped deny rule
+  context.ignore *.pem | unsupported | Muse has no ignore file and no path-scoped deny rule
+  context.respect-gitignore | unsupported | unverified: Session-Settings.md records no native form of respect-gitignore for this agent
+  telemetry | delivered | `-c telemetry.enabled=false`
+  auto-memory | unsupported | Muse has memory tools but no switch
+  commit-attribution | delivered | holds with no setting: the agent adds no attribution to its commits
+  ui.theme | delivered | `-c tui.terminal_background="dark"`
+  ui.notifications | unsupported | Muse has no off switch: `false` has no form
+  ui.status-line | unsupported | Muse refuses `status_line.command`

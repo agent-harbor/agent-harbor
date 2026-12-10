@@ -777,10 +777,22 @@ let results = run_matrix_test(&agents, &scenario_path, |agent, path| async move 
     run_agent_scenario_test(agent, path).await
 }).await;
 
-// A failed cell fails the test; an all-skipped matrix (no agent binary installed) passes.
-anyhow::ensure!(!results.has_failures(), "matrix failed: {}", results.summary());
-assert!(results.has_passes() || results.skipped.len() == agents.len());
+// Every listed agent must pass: a failed cell, a missing binary or an
+// incompatible scenario fails the test.
+ensure_matrix_results_all_passed(&results, &agents)?;
 ```
+
+A matrix lists its agents explicitly, and every listed agent is required.
+`ensure_matrix_results_all_passed` fails the test on a failed cell, on any
+skip, and on fewer passes than listed agents. The one tolerated skip is a host
+that cannot run the agent's binary: the runner's pre-flight probe sets the
+agent's variable from `matrix_tracked_skip_env_vars` (for example
+`AH_TEST_OPENCODE_INCOMPATIBLE`), and the skip is recorded through
+`ci_skip_tracker`, so CI reports it rather than counting it as coverage. A
+matrix that may run where some agents are not installed (an extension proof
+that needs one real cell) instead requires at least one passing cell and
+accepts only `AgentNotAvailable` skips. No matrix passes with every cell
+skipped.
 
 ### Harness Matrix (`harness_matrix.rs`)
 
@@ -804,7 +816,9 @@ pub struct HarnessMatrixResults {
 
 **Parity Checking**:
 
-- Same number of events (within acceptable threshold, ~20%)
+- Event counts within tolerance: the largest count exceeds the smallest by at
+  most half the smallest, or by 4 when that is more, to absorb architectural
+  differences between harnesses (`src/harness_matrix.rs`)
 - Same event types in similar order
 - Same tool calls and execution IDs
 - Same final stop reason
@@ -825,7 +839,6 @@ assert!(results.has_parity());
 
 - Parity tests pass for **LocalTask** and **RestTask** harnesses with MockAgent
 - **AcpClient is skipped** when using MockAgent (requires real agents)
-- Event count threshold is 50% to accommodate architectural differences between harnesses
 
 ### Sandboxed Matrix Runner (`sandboxed_matrix_runner.rs`)
 

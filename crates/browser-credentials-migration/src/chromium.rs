@@ -138,8 +138,10 @@ fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
                 keys.push(key);
             }
         }
+        // A test run reads no browser Safe Storage password from the
+        // developer's Keychain unless it opted in; it supplies one explicitly.
         #[cfg(target_os = "macos")]
-        if !explicit_password {
+        if !explicit_password && ah_domain_types::test_harness::os_keyring_refusal().is_none() {
             use ah_process_output::ReliableOutput;
             for (account, service) in [
                 ("Chrome", "Chrome Safe Storage"),

@@ -27,6 +27,8 @@
 //!   `ah telemetry status` and `GET /api/v1/telemetry/otel/status`;
 //! - [`self_test`]: the canary export self-test of `ah telemetry
 //!   test-export` and `POST /api/v1/telemetry/otel/test-export`;
+//! - [`relay`]: telemetry from inside a local sandbox, exported through the
+//!   daemon's session listener and forwarded to the session's collector;
 //! - [`launch`]: the environment a launcher hands the processes it starts
 //!   (`AH_TELEMETRY_OTEL`, `AH_TELEMETRY_SESSION`) and per-process exporter
 //!   installation;
@@ -40,6 +42,7 @@ pub mod emitter;
 pub mod launch;
 pub mod metrics;
 pub mod pipeline;
+pub mod relay;
 pub mod self_test;
 pub mod semconv;
 pub mod shield;

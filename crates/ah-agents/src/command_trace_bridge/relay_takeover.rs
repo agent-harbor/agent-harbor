@@ -94,10 +94,13 @@ impl CommandTakeover for RelayTakeover {
             .take_over(pid, move |detachment| {
                 let translate_newlines = !matches!(detachment.io, DetachedIo::Terminal { .. });
                 let cols = match detachment.io {
-                    DetachedIo::Terminal { cols, .. } => cols,
+                    DetachedIo::Terminal { cols, rows } => screen_size(cols, rows).0,
                     DetachedIo::Pipes { .. } => ah_background_proc::pty_screen::DEFAULT_COLS,
                 };
                 let mut block = block.clone();
+                // Only a command on a pseudo-terminal can be handed to a
+                // person, so only its block offers `ah agent ask-user`.
+                block.on_pseudo_terminal = matches!(detachment.io, DetachedIo::Terminal { .. });
                 if block.last_output.is_empty() {
                     block.last_output = ah_background_proc::pty_screen::rendered_lines(
                         &detachment.tail,
@@ -116,6 +119,30 @@ impl CommandTakeover for RelayTakeover {
             .map_err(|error| TakeoverUnavailable(error.to_string()))?;
         Ok(())
     }
+
+    fn taken_over_exits(&self) -> Vec<(u32, i32)> {
+        self.server
+            .take_exits()
+            .into_iter()
+            .map(|exit| (exit.command_pid, exit.wait_status))
+            .collect()
+    }
+}
+
+/// The screen size to render a taken-over terminal at: the one its keeper
+/// reported, or the default for a dimension that is 0.
+///
+/// A pseudo-terminal nobody sized reports 0 × 0 (`openpty` without a window
+/// size, as Python's `os.openpty` does). Rendered at that size the screen
+/// would be one cell, and its last output — what `pty-snapshot`, the secret
+/// prompt check, the inbox item and the agent's `command.returned` line read
+/// — would come out empty.
+fn screen_size(cols: u16, rows: u16) -> (u16, u16) {
+    let or_default = |value: u16, default: u16| if value == 0 { default } else { value };
+    (
+        or_default(cols, ah_background_proc::pty_screen::DEFAULT_COLS),
+        or_default(rows, ah_background_proc::pty_screen::DEFAULT_ROWS),
+    )
 }
 
 /// The taken-over command's terminal, from the I/O its keeper handed over.
@@ -136,7 +163,8 @@ fn terminal_of(detachment: Detachment) -> std::io::Result<TerminalSession> {
         DetachedIo::Terminal { cols, rows } => {
             let master =
                 fds.next().ok_or_else(|| std::io::Error::other("the keeper sent no terminal"))?;
-            TerminalSession::new(master, cols.max(1), rows.max(1), &tail)
+            let (cols, rows) = screen_size(cols, rows);
+            TerminalSession::new(master, cols, rows, &tail)
         }
         DetachedIo::Pipes { stdin, .. } => {
             let stdin = if stdin { fds.next() } else { None };
@@ -183,5 +211,21 @@ mod supervisor_marker_tests {
             ah_command_trace_proto::command_relay::COMMAND_SUPERVISOR_ARGUMENT,
             ah_proc_contain::command_supervisor::ARGUMENT
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::screen_size;
+    use ah_background_proc::pty_screen::{DEFAULT_COLS, DEFAULT_ROWS};
+
+    /// A terminal nobody sized is rendered at the default size, not as one
+    /// cell; a sized one keeps its size, dimension by dimension.
+    #[test]
+    fn an_unsized_terminal_is_rendered_at_the_default_size() {
+        assert_eq!(screen_size(0, 0), (DEFAULT_COLS, DEFAULT_ROWS));
+        assert_eq!(screen_size(132, 0), (132, DEFAULT_ROWS));
+        assert_eq!(screen_size(0, 50), (DEFAULT_COLS, 50));
+        assert_eq!(screen_size(100, 40), (100, 40));
     }
 }

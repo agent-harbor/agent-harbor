@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 Schelling Point Labs Inc
 SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-# Fleet Monitoring (`ah agent monitor` over many sessions)
+# Fleet Monitoring (`ah agent notifications` over many sessions)
 
 > **Status:** Draft, awaiting operator approval (revised 2026-11-05 after review
 > of the operator's decisions of 2026-11-04). Nothing here is implemented. No person has
@@ -23,7 +23,7 @@ configure.
 
 This spec adds that without a second system:
 
-- **Scope.** `ah agent monitor` selects _many_ sessions with the selector flags
+- **Scope.** `ah agent notifications` selects _many_ sessions with the selector flags
   `ah session list` and `ah inbox` share. Run with no flags inside an Agent
   Harbor session it streams the session's own queue **and** the sessions it
   launched, transitively. Only properties the substrate records mechanically are
@@ -66,7 +66,7 @@ tracked separately (§ Dependencies).
 ## Scope
 
 In scope: session selection, attention and its events, the relay/feed/merge
-architecture, the visibility seam, the `ah agent monitor` surface and line
+architecture, the visibility seam, the `ah agent notifications` surface and line
 format, completing a session, acting on events.
 
 Out of scope:
@@ -92,7 +92,7 @@ Out of scope:
 
 Every requirement is `[status:proposed]`, as its heading says: no person has
 approved the spec. FMON-AREQ1, 2, 3, 5, 6 and 9 restate the operator's request of
-2026-11-03 ("the right architecture, and the right CLI flags for `ah agent monitor`,
+2026-11-03 ("the right architecture, and the right CLI flags for `ah agent notifications`,
 so it's very easy for every agent to set up monitoring and the system to just work")
 and the needs list given with it. FMON-AREQ8 and 10 to 21 are the operator's
 statements of 2026-11-04, numbered in the order the spec states them. FMON-AREQ4 and
@@ -153,7 +153,7 @@ presented as one line.
 ### FMON-AREQ9: One CLI vocabulary `[status:proposed]`
 
 Selection, ids, `--hub`, `--since` and `--json` mean the same in
-`ah agent monitor`, `ah session` and `ah inbox`; no flag lacks a stated purpose. (`--hub`
+`ah agent notifications`, `ah session` and `ah inbox`; no flag lacks a stated purpose. (`--hub`
 is the spelling once FOBS-AREQ16 lands; until then the three commands spell it
 `--server` and agree with one another.)
 The words _executor_ and _hub_ are used consistently in the spec and in every
@@ -189,7 +189,7 @@ team and org-role model (§ Session visibility).
 ### FMON-AREQ13: One combined stream, or focused streams (operator, 2026-11-04) `[status:proposed]`
 
 The same command can deliver event streams focused on different things, and a
-combined stream so an integration launches a single `ah agent monitor` instead of
+combined stream so an integration launches a single `ah agent notifications` instead of
 several.
 
 ### FMON-AREQ14: A session can be marked complete (operator, 2026-11-04) `[status:proposed]`
@@ -257,7 +257,7 @@ request-category grants scoped by `projects`, and the consent boundary for agent
 | **attention**             | The per-session state the substrate derives (§ Attention).                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | **focus**                 | A group of event kinds a stream can be narrowed to (§ Focus).                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | **feed**                  | A hub's ordered log of the events it admitted, with a `feed_id` and a `seq` assigned in commit order; the local daemon serves one for its own sessions as an index over the queues it already holds. The hub's log is its copy of the session's retained history, with no lifetime of its own (§ Resumption, D17).                                                                                                                                                                                                                 |
-| **monitor**               | One running `ah agent monitor` process. Monitors are independent: any number may watch one scope, each receiving every event that matches its own scope, with no stored position.                                                                                                                                                                                                                                                                                                                                                  |
+| **monitor**               | One running `ah agent notifications` process. Monitors are independent: any number may watch one scope, each receiving every event that matches its own scope, with no stored position.                                                                                                                                                                                                                                                                                                                                            |
 | **epoch**                 | A session's registration generation, **held by its origin** (the registering daemon) and only floored by the hub: `max(its own last epoch, the highest the hub has accepted for the session + 1)` for a new registrant; the current registrant's routine re-registration keeps its epoch. A session moved to another executor starts a new epoch, so its event ids restart safely; a restart on the same executor continues the epoch. Question and option ids carry the epoch and so never repeat (§ Events, § Acting on events). |
 | **continuation**          | A new session, with its own id, registered as `continuesFrom` an ended one by `ah session resume --agent` ([CLI/session.md](CLI/session.md#ah-session-resume)). It has its own attention and epoch (§ Membership, § After a session ends).                                                                                                                                                                                                                                                                                         |
 | **incognito audience**    | The one definition used everywhere: the **launcher chain** of an incognito session (the session that launched it and, transitively, those that launched that one, each expanded along `continuesFrom`) **and** anyone who may drive it (Drive: `task.steer` for the session's project). A person at a terminal, a reader outside any session, is also in it when they are the launching user. A session-bound reader, a monitor inside a session, is not: it is in the audience only through its own launcher chain or by driving. |
@@ -374,7 +374,7 @@ Serves: FMON-AREQ1, FMON-AREQ2, FMON-AREQ10.
 ### The selector flags
 
 One table, identical on `ah session list`, `ah inbox list|watch` and
-`ah agent monitor`:
+`ah agent notifications`:
 
 | Flag                        | Selects                                                                                                                            | Purpose                                              |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
@@ -382,7 +382,7 @@ One table, identical on `ah session list`, `ah inbox list|watch` and
 | `--executor <NAME\|ID>`     | sessions running on the executor (globs on names; repeatable, OR). Extends `ah session attach --executor <ID>`, which takes one id | an executor problem, an executor going down          |
 | `--status <STATUS>`         | lifecycle status as `ah session list --status`, **at the time of the event**, so `ended` events of formerly running sessions pass  | drop ended sessions from a list; follow running ones |
 
-`ah agent monitor` also takes `--session <ID>` (below). Different flags combine
+`ah agent notifications` also takes `--session <ID>` (below). Different flags combine
 with AND. Membership is live.
 
 **`--launched-by` follows continuations downward** (author proposal, D3).
@@ -1316,7 +1316,7 @@ Serves: FMON-AREQ5, FMON-AREQ8.
    from the last line it read (at-least-once: a crash between a line being written and
    the caller reading it repeats that line, and the cursor makes the repeat
    recognizable).
-5. **Reader.** `ah agent monitor` talks to its local daemon, auto-spawned as for
+5. **Reader.** `ah agent notifications` talks to its local daemon, auto-spawned as for
    every `ah session` command. **Sandboxed readers:** a sandbox hides the daemon
    database and serves a monitor only its own session (channel spec § The command).
    A fleet scope therefore needs a daemon route authorized by the session's
@@ -1533,7 +1533,7 @@ launcher exception is evaluated on.
   ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)).
 - **Reader identity (author proposal, D1).** The decision's first argument is the
   authenticated principal of the reader: for a person at a terminal, the user; for a
-  **session-bound monitor** (the bootstrapped one, or any `ah agent monitor` run
+  **session-bound monitor** (the bootstrapped one, or any `ah agent notifications` run
   inside a session) the principal the session runs as, which is the launching user
   carrying the session's capability token, **together with its own session id**. A
   session never gains rule grants of its own; it presents its launching user's. The
@@ -1554,8 +1554,9 @@ launcher exception is evaluated on.
   **incognito**; an incognito session is visible only to its **incognito audience**
   (Vocabulary). Rule 2 replaces only the resource checks (steps 2 and 3 of the access
   model); it does **not** bypass the team gate (step 1): a non-member of the session's
-  team does not see it, and a resource-less personal session (no team) is visible to
-  its own user and to no other. A session that later becomes resource-bearing is
+  team does not see it, and a resource-less session in a personal profile is visible
+  to whom [Resource Ownership](Organizations-and-Teams.md#resource-ownership) says.
+  A session that later becomes resource-bearing is
   governed by Rule 1 from then on.
 - **Incognito composes with Rule 1 (author proposal, D1).** Incognito narrows the
   audience, it never widens it: visibility is "in the incognito audience **and**
@@ -1603,8 +1604,9 @@ session's consent boundary and the person's role grants) and
 Suggest). The operator approved this design (2026-11-04, FMON-AREQ21): a reader may see a session when all three hold:
 
 1. **Team gate.** The reader is a member of the session's team at `viewer` or above
-   (`team_members`, resolved at the `grantee_resolver` seam). A session with no team
-   (a personal workspace) passes this gate for its own user.
+   (`team_members`, resolved at the `grantee_resolver` seam). A session in a personal
+   profile passes this gate for its owner and for organization operators
+   ([Resource Ownership](Organizations-and-Teams.md#resource-ownership)).
 2. **Observation grant.** The reader's org role holds the request category
    **`session.observe`** (new) for **every project** the session touches. The
    session's projects come from its repositories (`HistoryExposedRepos(S)`), mapped to
@@ -1723,7 +1725,7 @@ Serves: FMON-AREQ12, FMON-AREQ16.
 ### The command
 
 ```text
-ah agent monitor [SELECTOR] [--session <ID>...] [--local | --hub <NAME>]
+ah agent notifications [SELECTOR] [--session <ID>...] [--local | --hub <NAME>]
                  [--focus <FOCUS>...]
                  [--since <CURSOR|start|now>] [--snapshot | --until-event]
                  [--format line|json | --json] [--database <PATH>]
@@ -1804,7 +1806,7 @@ sound choice is fine"). The shape follows the CLI specs that define a table, suc
 usage, then specific codes from 3), over the general `0` success / non-zero otherwise
 of [CLI/README.md](CLI/README.md) § General Exit Codes.
 
-| Status | `ah agent monitor`                                                                                                                                                                | `ah session prompt --answer`                                                                                                                                                                                                                      | `ah session complete`                                                                                                                                                                                                          |
+| Status | `ah agent notifications`                                                                                                                                                          | `ah session prompt --answer`                                                                                                                                                                                                                      | `ah session complete`                                                                                                                                                                                                          |
 | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 0      | `--snapshot` or `--until-event` printed; a stream ended because its scope ended (the single `--session`, or the own session in the default scope)                                 | the answer is in place: the keys were sent and landed, or `already_answered` (nothing sent)                                                                                                                                                       | every named session was marked complete (or, with `--undo`, unmarked)                                                                                                                                                          |
 | 1      | An error: an unreadable database, a daemon refusal not listed below, a `--session` the caller may not see ("no such session"), the sandbox route missing for an explicit selector | An error: no such session (including one the caller may not see), the daemon could not be reached                                                                                                                                                 | As `--answer`, for any named id that is unknown or invisible, or a stop of a running session that failed                                                                                                                       |
@@ -1834,7 +1836,7 @@ visibility).
 caller should retry. No existing Agent Harbor spec uses it or cites `sysexits.h`; it
 is chosen because it is the upstream convention for exactly that meaning, and a
 supervisor can tell "restart me" from an error. **Compatibility:** today's
-`ah agent monitor` (`crates/ah-cli/src/agent/monitor.rs`) returns an `anyhow` error
+`ah agent notifications` (`crates/ah-cli/src/agent/monitor.rs`) returns an `anyhow` error
 on a failed read or a refusal, which the CLI maps to status 1, and exits 0 when the
 session ends; a supervisor that restarts on any non-zero status keeps working, and
 one that distinguishes 1 from 75 can now tell a transient loss from a fault. `3`
@@ -1845,7 +1847,7 @@ non-zero without a number).
 **Monitors coexist.** There are no reader names. Any number of monitors may run
 over one scope, including inside one session, and each independently receives every
 event matching its scope (the operator's question: what is the issue with everyone
-getting the events they request?). A hand-started `ah agent monitor` beside the
+getting the events they request?). A hand-started `ah agent notifications` beside the
 proxy-bootstrapped one is not a conflict and nothing exits, takes over or
 flaps. The caller's cost is the duplicate lines (§ One-liners). Because the
 bootstrapped monitor already covers a session in Agent Harbor, the agent has nothing
@@ -1856,7 +1858,7 @@ first-response bootstrap needs to know whether **at least one** live monitor cov
 the session, and the Active Proxy note needs to know which events a monitor has
 already put in front of the agent. The channel spec records one heartbeat row per
 queue, reader `monitor`
-([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § `ah agent monitor`:
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § `ah agent notifications`:
 a heartbeat every 5 seconds, withdrawn when the stream ends, stale after 30
 seconds), **and** one delivery row, `monitor-delivered` (`MONITOR_DELIVERED_READER`
 and `MonitorPresence::record_delivery_above` in
@@ -1895,7 +1897,7 @@ unchanged machine form. What the repository showed when this was written:
   simply becomes cheaper. The command string does not change.
 - The only parsers of the default output in the repository are tests, which decode
   one JSON object per line: `crates/ah-cli/tests/monitor_bootstrap_harness.rs`
-  (the `one event per line` check) and the `ah agent monitor` tests in
+  (the `one event per line` check) and the `ah agent notifications` tests in
   `crates/ah-cli/tests/agent_monitor.rs`. They pass `--format json` after this
   change (§ Tests to add, item 15).
 - **This is a breaking change for any external script** that parses the default
@@ -2082,11 +2084,11 @@ show`). Never cut: ids, the cursor, option ids, `+K` and the `follow_up`. A line
 
 | Harness                                           | Command                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code in Agent Harbor                       | Nothing: the bootstrapped monitor covers the sessions it launched. A hand-started `ah agent monitor` of the same scope runs beside it and receives the same events                                                                                                                                                                           |
-| Claude Code outside Agent Harbor                  | Monitor tool, `ah agent monitor --launched-by <ALIAS\|ID>`, persistent                                                                                                                                                                                                                                                                       |
+| Claude Code in Agent Harbor                       | Nothing: the bootstrapped monitor covers the sessions it launched. A hand-started `ah agent notifications` of the same scope runs beside it and receives the same events                                                                                                                                                                     |
+| Claude Code outside Agent Harbor                  | Monitor tool, `ah agent notifications --launched-by <ALIAS\|ID>`, persistent                                                                                                                                                                                                                                                                 |
 | Hook-delivered agents (Codex, Gemini CLI, Cline…) | Nothing: `ah agent notification-hook` drains the same scope as reader `hook:<session>`, and defers to an attached monitor stream of that session by its presence record (fleet notices are a distinct projection added to the hook with a protocol bump, since the drain notice refuses unknown keys; the hook needs the same sandbox route) |
-| Any agent with a background-command facility      | Background command `ah agent monitor --launched-by <ALIAS\|ID> --until-event [--since <cursor of the last line read>]`; its exit wakes the agent, which re-runs it with the new last cursor (without `--since` the run returns at once while anything is actionable, § Resumption)                                                           |
-| Any agent with a scheduler                        | Each wake: `ah agent monitor --launched-by <ALIAS\|ID> --snapshot`; to follow on without a gap, `--until-event --since <cursor on the snapshot line>`                                                                                                                                                                                        |
+| Any agent with a background-command facility      | Background command `ah agent notifications --launched-by <ALIAS\|ID> --until-event [--since <cursor of the last line read>]`; its exit wakes the agent, which re-runs it with the new last cursor (without `--since` the run returns at once while anything is actionable, § Resumption)                                                     |
+| Any agent with a scheduler                        | Each wake: `ah agent notifications --launched-by <ALIAS\|ID> --snapshot`; to follow on without a gap, `--until-event --since <cursor on the snapshot line>`                                                                                                                                                                                  |
 
 Two monitors over one scope deliver each event twice, once to each; that is the caller's choice and costs tokens.
 
@@ -2595,7 +2597,7 @@ request for the verified key send, beside the requests of Auto-Daemonization ite
 the widened list of what a hub learns in that item (the spec says "server") (resource ids, launcher id,
 incognito flag; § Architecture, step 2); the capability-token route in
 `Sensitive-Data-Sources.md`; per-instance monitor presence rows in the channel spec (a heartbeat per
-monitor, withdrawn per monitor; the proxy bootstrap reads "any row fresh"); the full synopsis of `ah agent monitor` in the channel
+monitor, withdrawn per monitor; the proxy bootstrap reads "any row fresh"); the full synopsis of `ah agent notifications` in the channel
 spec; the hook protocol bump; new kinds in the Triggers table's immediate list; four
 amendments to the team ACL specs, made 2026-11-05: [Organizational-Context.md](Organizational-Context.md)
 (§ Request categories gains `session.observe` and `session.complete`; § Consent-boundary
@@ -3289,7 +3291,7 @@ object is faked.
    no agent-contributed property is read anywhere (the selectors work with none
    set).
 2. **Selector parity:** one fixture fleet; the three selectors choose the same
-   sessions in `ah session list` and in `ah agent monitor --snapshot`, and the
+   sessions in `ah session list` and in `ah agent notifications --snapshot`, and the
    sessions of the items `ah inbox list` returns are a subset of them. `--status` is
    evaluated at event time on a stream and at call time in `list`/`--snapshot`; a
    test pins both, and the `ended` event of a formerly running session passes a
@@ -3493,7 +3495,7 @@ object is faked.
 20. **Refusals:** no selector outside a session lists the options; `--database` with
     a fleet scope other than the lone own-session form; a bare integer `--since`
     with a selector.
-21. **Coexistence:** the bootstrapped monitor and a hand-started `ah agent monitor`
+21. **Coexistence:** the bootstrapped monitor and a hand-started `ah agent notifications`
     of the same scope both run and each receives every matching event once; neither
     exits, takes over or is restarted in a loop; killing one leaves the other
     streaming. **Heartbeat:** with two own monitors of one session, killing one
@@ -3731,7 +3733,7 @@ object is faked.
 44. **No multiplexer (FMON-AREQ7):** the detectors and the monitor run with `tmux` and
     `screen` replaced on `PATH` by a shim that fails the test when executed; nothing
     invokes it, and the recognizers read the recorded PTY stream.
-45. **One vocabulary (FMON-AREQ9):** the help text and output of `ah agent monitor` and
+45. **One vocabulary (FMON-AREQ9):** the help text and output of `ah agent notifications` and
     the help text of the selector flags on `ah session list` and `ah inbox list|watch`
     use _executor_ and _hub_, take `--hub <NAME>` (the spelling of FOBS-AREQ16: until it
     lands the test asserts instead that the three commands spell the option alike, as
@@ -3824,7 +3826,7 @@ object is faked.
     attention upsert a daemon admits, including `info` kinds and `trust: external`
     summaries, reaches the hub (nothing is withheld by the executor), and the hub's
     visibility decision, not the executor, narrows what a reader gets.
-57. **`--hub <NAME>`:** `ah agent monitor --hub b` reads only hub b's feed with a
+57. **`--hub <NAME>`:** `ah agent notifications --hub b` reads only hub b's feed with a
     cursor of one hub entry; an unknown name exits 1 naming the choices; the same
     option parses identically in `ah session list` and `ah inbox list|watch` (gated on
     FOBS-AREQ16 like test 45: before it lands the test runs with `--server`).

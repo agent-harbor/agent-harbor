@@ -5823,7 +5823,7 @@ the archived resume).
   =config/session-import.json= has been on for every host, home-pc
   included, since 2026-11-17 (=560ff6d=, operator). On gpu-server-002 the
   timer ran last at 2026-12-01 02:03 and finished cleanly.
-- [ ] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
+- [x] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
   step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
   pull= still works from one host.
   — 2026-12-01: the hub runs pin 25.3 (=f7b0ea0c78=, infra branch
@@ -5833,6 +5833,17 @@ the archived resume).
   needs a host with an enrolled vault; gpu-server-002 has none (=no vault
   on this device=). On vault hosts =home-switch= runs the pull and logs
   =credentials pulled from macbook-2012= or =FAILED=.
+  — 2026-12-01 (later): pending on agent-upgrades' rollout of the client
+  pin (operator, relayed by fsa-mgr). No host's
+  =~/.local/state/agent-harbor/credentials-pull.log= has an entry after the
+  hub's 00:54 restart yet, so the check runs once a vault host's
+  =home-switch= has pulled against the upgraded hub.
+  — 2026-12-06: done. After the 0.6.22 client-pin rollout (dotfiles
+  =1e89b38=), arch's =~/.local/state/agent-harbor/credentials-pull.log=
+  records =2026-12-06T16:21:07+0200 rc=0= with
+  =ah=/nix/store/5zxmi6ad…-agent-harbor-cli-0.6.22/bin/ah=: a vault host
+  pulled its credentials from the upgraded hub (operator, relayed by
+  fsa-mgr).
 - [x] The session index on FTS5 (operator decision 2026-11-25): coding
   sessions and chat history in one FTS index on both backends, index
   features configurable, identifier parts indexed (Encrypted-Chat-History-Database.md
@@ -5882,11 +5893,51 @@ the archived resume).
   close (the lookup itself would have to change). The PostgreSQL latency
   issue for (b) stays open. Recorded in Encrypted-Chat-History-Database.md
   "The default is option (b)". FSA8 now waits only on the hub pin.
-- [ ] Backfill: =ah session import --upload --all= on every host except
-  home-pc (home-pc too, if the operator approves). For each host, the
+- [ ] Backfill: =ah session import --upload --all= on every host, home-pc
+  included (operator decision 2026-11-17, dotfiles =560ff6d=). For each host, the
   server's session counts reconcile with the host's store census, with
   exclusions accounted for. The reconciliation table and the stored size
   against the native size go in Implementation Details.
+  — 2026-12-01 (status): the server side of the reconciliation is
+  =ah server import-census --db-path <daemon.sqlite> [--json]= (operator
+  decision 2026-12-01: a read-only command, no REST route): imported
+  sessions and native bytes per =org_id=, =origin_node=, =origin_host= and
+  =agent=, opening the file read-only and keyed as =backup-database= does
+  (Fleet-Session-Archive.md §3 "The server's census of imports").
+  agent-upgrades runs it on the hub once a hub pin carries it. Pending
+  outside this milestone's code: the Macs (m1, m3, m4) reach no hub from
+  the hourly import ("No route to host", macOS Local Network privacy,
+  =issues/2026-12-01-the-macos-hourly-session-import-cannot-reach-the-hub-no-route-to-host.org=),
+  routed to agent-upgrades; the Macs stay on the hub's LAN name (operator,
+  2026-12-01). The hub's bulk failures under the fleet's backfill:
+  =issues/2026-12-01-fleet-session-imports-fail-by-the-thousand-with-transport-errors-and-pool-timeouts-on-the-hub.org=.
+  — 2026-12-05 (status): the deferred finalize landed on =agents=
+  (01f6336c4c7e; Fleet-Session-Archive.md §3 step 5 and §4): a session
+  whose native file changed in the last 6 h is uploaded unfinalized, and
+  =ah session import --count= reports it as =growing= (finalize deferred),
+  its own class in the totals, per agent and in the table (schema still
+  =ah.session-import-count.v1=; =local= is now the sum of five classes).
+  The reconciliation counts =growing= as its own class and subtracts it
+  from the host's missing sessions; a session is =growing= only when its
+  deferred record matches the server's =acknowledged_seq=, converter,
+  =native_len= and =sha256=. The fleet's hourly import is paused by
+  operator decision (dotfiles 2c148ba) until hub hff17 is verified, so the
+  backfill resumes only after that.
+  — 2026-12-06 (status): the dry run reports a deferred-finalize session as
+  action =growing= with =finalize_deferred: true=, never =would-upload=
+  (f3265662c9e2; §3 "Bulk import"); its detail is absent (nothing to do),
+  =changed= (new frames would upload) or =finalize= (quiet, a run would
+  finalize). The reconciliation counts it as held, not missing. m4's dry
+  run of 2026-12-05 (=ah= 0.6.21) predates the class.
+  — 2026-12-08 (status, operator via fsa-mgr): the hub census waits on
+  the next full hub build (Build H): production runs the 0.6.18 hotfix
+  line, which has no =ah server import-census=. The reconciliation is done
+  from the client side as far as it goes (every reachable host's read-only
+  dry run and =--count=, in Implementation Details); the server-side
+  comparison is the one open item, waiting on Build H. The hourly import's
+  precondition, hub hff17, is verified on the hub; resuming the import
+  waits on hub-perf's OK and the operator's go, and session-search-mgr
+  makes the switch.
 
 *** Verification
 - test_name: ah session import --upload --all --dry-run
@@ -5913,10 +5964,173 @@ dry run (=ah session import --upload --all --dry-run --server macbook-2012
 The two =would-upload= are sessions changed after the last hourly run;
 the next run takes them. A dry run contacts no server (=unchanged= is the
 host's own per-file state), so this is the host side of the
-reconciliation. Open: the server side, the hub's =imported_sessions= count
-per origin, which no route or command reports today (put to fsa-mgr
-2026-12-01: a read-only count on the hub, or a reconcile mode in =ah
-session import=); and the other hosts' dry runs.
+reconciliation. The server side is =ah server import-census= (built
+2026-12-01, operator decision: a read-only command, no route), which
+agent-upgrades runs on the hub once a hub pin carries it; then the rows of
+this host's =origin_node= reconcile against the table above.
+
+*2026-12-05, m4: the backfill's census on m4.* A full dry run over ssh as
+=m4.home.arpa= (plain =ssh m4= resolves to an address that times out;
+operator, relayed by fsa-mgr): =nice -n 19 taskpolicy -b ah session import
+--upload --all --dry-run --server macbook-2012 --json=, the installed =ah=
+0.6.21. It contacts no server and writes nothing; the JSON is kept on
+gpu-server-002 as =~/.local/state/fsa/fsa8/m4-dry-run.json=.
+
+| outcome                                   | sessions |
+|-------------------------------------------+----------|
+| discovered (in scope)                     |   15,033 |
+| =unchanged= (uploaded and acknowledged)   |    5,027 |
+| =would-upload= (all =claude-code=)        |       25 |
+| =unconvertible=                           |        5 |
+| =excluded= =test-pollution:temporary-cwd= |    8,417 |
+| =excluded= =test-pollution:mock-agent-originator= | 1,434 |
+| =excluded= =empty=                        |       68 |
+| =excluded= =recorded-by-agent-harbor=     |       43 |
+| =excluded= =test-pollution:test-dataset-cwd= |    14 |
+| left out at discovery (=empty= 32,682, =duplicate-copy= 8,769, not a session 1,130, =active= 4, =empty-store= 2) | 42,587 |
+
+=unchanged= by agent: claude-code 3,507, codex 930, goose 377, anti-gravity
+56, copilot-chat 54, opencode 43, cursor 24, grok 18, gemini 13, windsurf 3,
+copilot 1, qwen 1. The 25 =would-upload= are sessions written since m4's
+last successful upload: m4's hourly import reaches no hub (the macOS Local
+Network issue above), so they wait for that fix or for the operator's
+resumption of the paused import.
+
+The five =unconvertible= are three defects, each read from record
+structure only (record types and field paths, an =ah session-file audit=
+of claude-code, codex and zcode on m4):
+- *ZCode, 1:* the one =.zcode/cli/db/db.sqlite= store was sniffed as
+  JSONL and refused as =sqlite-not-jsonl=: =reads_jsonl= exempted
+  OpenCode's SQLite stores but not ZCode's, so every ZCode store on any
+  host was refused. Fixed (ZCode exempt; Native-Session-Migration.md R2
+  amended to name it); tests
+  =a_zcode_store_is_read_through_its_watcher_not_sniffed_as_jsonl= and
+  =sqlite_native_stores_are_exempt_from_jsonl_sniffing=.
+- *Codex, 3:* early scenario-mock rollouts from 2025-10-27 (=originator=
+  =mock-agent= 0.1.0 under =payload.meta=, a test-dataset working
+  directory, flat =reasoning= and =agent_message= records), which convert
+  to no conversation event. They are test pollution, but the import read
+  pollution facts only from a successful conversion. Fixed: a session
+  whose conversion fails is classified from its native records (§3
+  "Exclusions" amended); test
+  =a_mock_agent_rollout_that_does_not_convert_is_excluded_as_test_pollution=.
+- *Claude Code, 1:* a metadata-only transcript (=mode=, =permission-mode=,
+  =session-owner=, two =system= =local_command=, =cost-state=) that would
+  be =empty= but for =session-owner=, a record type of Claude Code
+  2.1.300+ not in the reader's vocabulary. Fixed without a converter-version
+  bump (operator decision 2026-12-06: the reason stored with a raw record is
+  diagnostic, §3 "=converter_version="); the transcript is now =empty=.
+  Tests =session_owner_records_are_session_metadata= and
+  =a_session_with_nothing_to_import_is_excluded_as_empty=;
+  =issues/2026-12-06-claude-code-2-1-300-session-owner-records-are-not-understood-so-a-metadata-only-transcript-is-unconvertible.org=
+  is resolved.
+
+  So none of m4's five =unconvertible= is left once a host runs an =ah=
+  carrying these fixes.
+
+eli-gpu-laptop is the operator's laptop and may stay offline (operator,
+2026-12-05): its census is recorded as not taken, and its sessions stay
+out of the reconciliation until it is online, rather than holding FSA8
+open for it.
+
+*2026-12-08, every reachable host: the client side of the reconciliation.*
+On each host over ssh, read-only, with the =ah= it has installed: =ah
+session import --upload --all --dry-run --server macbook-2012 --json=
+(=nice -n 19=, and =taskpolicy -b= on the Macs), which contacts no server
+and writes nothing. The JSON is kept on gpu-server-002 under
+=~/.local/state/fsa/fsa8/census-2026-12-08/=, and
+=~/.local/state/fsa/fsa8/summarize-census.sh= prints this table.
+=--count= cannot run yet: its held lookup
+(=POST /api/v1/sessions/import/held=) answers =404= on the hub, whose
+0.6.18 hotfix line predates it (arch, 2026-12-08). That lookup is the
+server side of each host's count, so it waits on Build H with =ah server
+import-census=. No host has a =growing= session: the hourly import has been
+paused since 2026-12-05, so no run has deferred a finalize.
+
+| host              | =ah=   | in scope | unchanged | would-upload | unconvertible | excluded | left out |
+|-------------------+--------+----------+-----------+--------------+---------------+----------+----------|
+| arch              | 0.6.22 |   11,557 |     2,995 |           94 |             0 |    8,468 |       27 |
+| eli-pc            | 0.6.16 |    3,763 |         0 |        2,612 |             0 |    1,151 |       66 |
+| gpu-server-001    | 0.6.22 |   16,443 |     1,302 |           31 |             0 |   15,110 |       63 |
+| gpu-server-002    | 0.6.22 |    4,571 |     2,537 |           57 |             0 |    1,977 |      245 |
+| high-mem-server   | 0.6.22 |   10,550 |     3,406 |          692 |             4 |    6,448 |    6,841 |
+| m1                | 0.6.17 |    3,897 |        12 |        2,109 |             1 |    1,775 |      335 |
+| m3                | 0.6.20 |    2,219 |     1,803 |           11 |             0 |      405 |    1,060 |
+| m4                | 0.6.23 |   15,044 |     5,021 |           38 |             1 |    9,984 |   42,594 |
+| nixos-ci-bare-001 | 0.6.22 |    3,277 |     2,304 |          145 |             0 |      828 |      352 |
+| nixos-ci-bare-002 | 0.6.22 |    3,439 |     2,633 |           80 |             0 |      726 |      294 |
+| nixos-ci-bare-003 | 0.6.22 |    6,318 |     4,567 |          541 |             0 |    1,210 |      186 |
+| nixos-ci-bare-004 | 0.6.20 |    6,118 |     2,442 |            1 |             0 |    3,675 |      463 |
+| home-pc           | 0.6.22 |   64,944 |     5,081 |        2,952 |             3 |   56,908 |  232,331 |
+
+home-pc's dry run took 10 h 7 min (01:16 to 11:23 EET), most of it in its
+OpenCode store, at 2,000 to 4,000 sessions an hour; it was checked at 98%
+of one CPU midway, so it was slow and not stuck. Its =excluded= are =empty=
+18,561, =test-pollution:temporary-cwd= 36,447,
+=test-pollution:mock-agent-originator= 1,654, =recorded-by-agent-harbor=
+244 and =test-pollution:test-dataset-cwd= 2; =left out= is mostly
+=empty= 148,535 and =duplicate-copy= 80,932. Its =would-upload=: goose
+1,114, codex 1,093, claude-code 465, cursor 101, copilot-chat 86, opencode
+72, anti-gravity 12, gemini 6, grok 3. home-pc imports like every other
+host (operator decision 2026-11-17, dotfiles =560ff6d=; =excludeHosts= is
+empty), so these wait only on the hourly import's resumption.
+
+=would-upload= by agent: arch claude-code 93, codex 1; eli-pc claude-code
+1,846, codex 503, opencode 241, anti-gravity 22; gpu-server-001
+claude-code 31; gpu-server-002 claude-code 57; high-mem-server codex 645,
+anti-gravity 24, claude-code 17, copilot 6; m1 claude-code 1,312, codex
+621, anti-gravity 149, grok 10, opencode 9, goose 8; m3 claude-code 11; m4
+claude-code 37, anti-gravity 1; nixos-ci-bare-001 claude-code 144,
+anti-gravity 1; nixos-ci-bare-002 claude-code 80; nixos-ci-bare-003
+claude-code 541; nixos-ci-bare-004 claude-code 1. They are sessions written
+or changed since each host's last successful upload. Two hosts have almost
+nothing uploaded: m1, whose hourly import reaches no hub (the macOS Local
+Network issue above), and eli-pc, which runs =ah= 0.6.16 from a dev checkout
+(=4d40c22243b0=) and has no session =unchanged=. Every =would-upload= waits
+for the hourly import to resume (hub-perf's OK and the operator's go;
+session-search-mgr makes the switch), and on m1 and eli-pc for the client
+pin's rollout too.
+
+The =excluded= column is =empty=, =recorded-by-agent-harbor= and the
+=test-pollution:*= classes, as in the earlier tables; =left out= is
+discovery's =empty=, =active=, =duplicate-copy=, =empty-store= and
+=not-a-session:*=.
+
+The nine =unconvertible=, read from structure only (=ah session-file audit=
+by agent, the store's table row counts):
+- *m1, ZCode, 1:* =sqlite-not-jsonl=. m1's =ah= 0.6.17 predates the ZCode
+  fix of 2026-12-06 above.
+- *m4, ZCode, 1:* =read:no-events= on 0.6.23, which has that fix. The store
+  holds 24 =schema_migration= rows and no =session=, =message= or =part=
+  row: ZCode created it and never ran a session. A store with no session is
+  =empty-store= for every other agent, and ZCode's was not, because
+  discovery planned it as a job without looking inside. Fixed: discovery
+  counts a ZCode store with no session as =empty-store=, and one whose most
+  recently updated session (the one it is read as) holds no message as
+  =empty= (Native-Session-Migration.md R2, Fleet-Session-Archive.md §6
+  amended); tests =a_zcode_store_without_a_session_is_an_empty_store= and
+  =a_zcode_store_is_empty_only_when_its_latest_session_has_no_message=.
+- *high-mem-server, Gemini, 4:* =convert:no-conversation-events:all-known-records=,
+  four 228-byte files of one record each, the metadata record Gemini CLI
+  writes when a session starts, under =~/.gemini/tmp/ah-m12-native-real-gemini-<pid>/=
+  (sessions an Agent Harbor test started on 2026-07-05 and never prompted).
+  Gemini's record vocabulary was not pinned, so a file of known records with
+  no conversation event was refused as the wrong file. Fixed: the vocabulary
+  is pinned (R2 amended; a =user= or =gemini= message that converts to no
+  event is never part of an empty session), so the files are =empty=; test
+  =fsa8_gemini_session_of_its_metadata_record_is_an_empty_session=.
+- *home-pc, Codex 2 and Goose 1:* files of 0 bytes (two rollouts of
+  2026-02-28 and 2026-05-22, a Goose log of 2025-06-25), which the agents
+  created and never wrote. The audit counts a file with no line =empty=;
+  the upload's converter refused it as =no conversation events= from 0
+  records. Fixed: a session file of no bytes is an empty session in every
+  line format (R2 amended), while one whose only line has no newline yet
+  is still refused; test
+  =fsa8_a_session_file_of_no_bytes_is_an_empty_session=.
+
+eli-pc, observed while running its census and not touched (read-only):
+about 25 =ah= processes have run since 2026-11-25, some with about 27,000
+CPU-seconds each. Reported to fsa-mgr.
 
 *2026-10-29, gpu-server-002: no session left =unconvertible=.* A dry run
 (=ah session import --upload --dry-run --all --server hms --json=) of the
@@ -7594,3 +7808,47 @@ integrating session runs; not committed).*
 - test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server macbook-2012
   description: Returns m3:7e1ec050 (creator) and high-mem-server:9c88e054 (closer); the 50-PR comparison table in Implementation Details shows every baseline creator and closer found, or the difference explained
   status: pending
+
+*** Implementation Details
+*2026-12-03, gpu-server-002: the baseline* (operator go-ahead relayed by
+fsa-mgr, read-only, no transcript content kept outside the stores). In
+=~/.local/state/fsa/baseline/= on gpu-server-002:
+- =census.tsv=: =fleet-session-search census= (open PRs and PRs closed
+  without merging, 120 days), 437 PRs.
+- =sample.tsv= and =sample.method=: the 50 PRs, the seven pilot PRs of the
+  dotfiles' =docs/unmerged-pr-triage.md= (none of them is in the census
+  window any more, so they are added by URL) plus 22 open and 21 closed
+  PRs created 2026-10-01..2026-11-25, drawn with a fixed seed.
+- =find/<owner>-<repo>-<n>.tsv=: =fleet-session-search find= for each, over
+  every POSIX and Windows host (this host as =local=), with the operator's
+  forwarded SSH agent (m1, m3, m4 and nixos-ci-bare-002 accept no other
+  key; a first run without it reported them unreachable and is kept aside
+  as =find-incomplete-no-agent/=).
+- =baseline-summary.tsv=: per PR, rows, non-triage rows and the hosts of
+  =LINKED=/=CREATED= sessions. 41 of the 50 have a creator candidate; nine
+  have none (agent-harbor#640, #643, #646, blocktracer#104,
+  devops-modules#847, infra#2032, infra#2435, isonim-tui#12, dotfiles#5);
+  for #643 the pilot already found only later readers.
+- infra#1917 matches the pilot and the Verification entry: creator
+  =m3:7e1ec050= (=LINKED= 1 s after creation), closer
+  =high-mem-server:9c88e054= (=LINKED= at the close).
+
+Gaps: eli-gpu-laptop was unreachable throughout, and m4 for 32 of the 50
+(=m4-rerun.list=; m4 itself stopped answering ssh during the run).
+=rerun-m4.sh= fills m4's rows in once it answers. The comparison with
+=ah search --sessions= waits for FSA8's backfill.
+
+*2026-12-05, gpu-server-002: m4's rows.* Plain =ssh m4= resolves through
+=~/.ssh/config='s =Match= blocks to an address that times out; m4 answers
+as =m4.home.arpa= (operator, relayed by fsa-mgr). =rerun-m4.sh= now
+queries =m4.home.arpa= and records the rows under the host name =m4=; it
+merged m4's rows for all 32 PRs. =baseline-summary.tsv= is regenerated by
+=summarize.sh= (the earlier one is kept as =baseline-summary.pre-m4.tsv=):
+339 rows, 244 not triage; 42 of the 50 PRs have a creator candidate (was
+41). blocktracer#104 gains its only one on m4, and infra#2477 gains m4
+beside arch. Eight have none: agent-harbor#640, #643 and #646,
+devops-modules#847, infra#2032, infra#2435, isonim-tui#12 and dotfiles#5.
+eli-gpu-laptop is the operator's laptop and may stay offline (operator,
+2026-12-05): the baseline records it as unreachable for all 50 PRs rather
+than waiting for it, and the comparison treats a session only it holds as
+out of reach on both sides.

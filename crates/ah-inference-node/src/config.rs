@@ -31,10 +31,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::catalog::{Capability, Catalog, CatalogError};
+use crate::catalog::{Capability, Catalog, CatalogError, ModelEntry};
 
 /// The control API's default port (Inference-Node.md § Components).
 pub const DEFAULT_CONTROL_PORT: u16 = 8769;
@@ -50,6 +51,100 @@ pub struct ConfigFile {
     pub node: NodeConfig,
 }
 
+/// Whether the node serves internal-only traffic or public / multi-tenant
+/// customer traffic (Inference-Node.md IN-AREQ13).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExposureMode {
+    /// Internal / operator-owned workloads only (default).
+    #[default]
+    Internal,
+    /// Public / multi-tenant SaaS hosting; any model with
+    /// `public_hosting_requires_license = true` requires an active, verified
+    /// commercial license attestation before its engine may start.
+    Public,
+}
+
+impl ExposureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExposureMode::Internal => "internal",
+            ExposureMode::Public => "public",
+        }
+    }
+}
+
+/// A commercial license attestation enabling public / multi-tenant hosting
+/// for a license-gated catalog model (Inference-Node.md IN-AREQ13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommercialLicenseRecord {
+    /// The catalog `id` of the licensed model (e.g. `"drama-3-int4"`).
+    #[serde(alias = "model-id")]
+    pub model_id: String,
+    /// Reference identifier of the executed commercial license agreement.
+    #[serde(alias = "agreement-ref")]
+    pub agreement_ref: String,
+    /// Legal entity named as licensee on the agreement.
+    pub licensee: String,
+    /// Expiration timestamp (RFC-3339 timestamp or `YYYY-MM-DD` UTC date).
+    #[serde(alias = "expires-at")]
+    pub expires_at: String,
+    /// Path to a readable, non-empty vaulted commercial license artifact on disk.
+    #[serde(alias = "license-file")]
+    pub license_file: PathBuf,
+}
+
+/// Result of evaluating the fail-closed commercial license gate for a model
+/// under a node's [`ExposureMode`] (Inference-Node.md IN-AREQ13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LicenseGateVerdict {
+    /// Model is permitted for both internal and public / multi-tenant hosting
+    /// (either its license does not require a commercial agreement, or a valid
+    /// non-expired commercial license attestation is present).
+    Allowed,
+    /// Model requires a commercial license for public hosting, but the node is
+    /// in `exposure = "internal"` mode: the engine may run locally while
+    /// advertising `public_hosting_allowed = false` in `GET /v1/node`.
+    InternalOnly { reason: String },
+    /// Node is in `exposure = "public"` mode and the model lacks a valid,
+    /// non-expired commercial license attestation with a readable non-empty
+    /// `license_file`: the engine must NOT start (`state = "license-required"`).
+    Blocked { reason: String },
+}
+
+impl LicenseGateVerdict {
+    /// Whether Hub / platform routers may route public / multi-tenant customer
+    /// traffic to this model (`GET /v1/node` `public_hosting_allowed`).
+    pub fn public_hosting_allowed(&self) -> bool {
+        matches!(self, LicenseGateVerdict::Allowed)
+    }
+
+    /// Whether this node is allowed to start the engine for this model.
+    pub fn may_start(&self) -> bool {
+        !matches!(self, LicenseGateVerdict::Blocked { .. })
+    }
+}
+
+/// Parses an RFC-3339 timestamp or `YYYY-MM-DD` UTC date into `DateTime<Utc>`.
+/// A bare date is interpreted as the end of that UTC day (`23:59:59Z`).
+pub fn parse_expires_at(raw: &str) -> Result<DateTime<Utc>, String> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let end_of_day = NaiveTime::from_hms_opt(23, 59, 59).expect("valid time");
+        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(
+            date.and_time(end_of_day),
+            Utc,
+        ));
+    }
+    Err(format!(
+        "expires_at {raw:?} must be an RFC-3339 timestamp or YYYY-MM-DD date"
+    ))
+}
+
 /// The `[inference-node]` table.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -60,6 +155,10 @@ pub struct NodeConfig {
     /// The control API's port.
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Exposure posture for the commercial license gate (IN-AREQ13):
+    /// `"internal"` (default) or `"public"`.
+    #[serde(default)]
+    pub exposure: ExposureMode,
     /// The file that holds the bearer key (IN-AREQ9). Required whenever
     /// `listen` is not a loopback address; checked by [`NodeConfig::validate`].
     #[serde(default)]
@@ -86,10 +185,15 @@ pub struct NodeConfig {
     /// it names no budget of its own: the fleet's llm-serve preflight value.
     #[serde(default = "default_foreign_gpu_mib")]
     pub default_foreign_gpu_mib: u64,
-    /// The program each engine kind runs (`llama-cpp`, `voice-talker`),
+    /// The program each engine kind runs (`llama-cpp`, `voice-talker`,
+    /// `speaches`, `kokoro`, `vllm`, `sglang`, `vllm-omni`, `sglang-omni`),
     /// when it is not the default found on `PATH`.
     #[serde(default)]
     pub programs: BTreeMap<String, PathBuf>,
+    /// Commercial license attestations for models with
+    /// `public_hosting_requires_license = true` (IN-AREQ13).
+    #[serde(default, alias = "commercial_licenses", alias = "commercial-license")]
+    pub commercial_licenses: Vec<CommercialLicenseRecord>,
     /// The engines this node runs.
     #[serde(default, rename = "engine")]
     pub engines: Vec<EngineConfig>,
@@ -222,6 +326,32 @@ impl NodeConfig {
                 self.listen
             ));
         }
+        for rec in &self.commercial_licenses {
+            if rec.model_id.trim().is_empty() {
+                return invalid("commercial_licenses: model_id must not be empty".into());
+            }
+            if rec.agreement_ref.trim().is_empty() {
+                return invalid(format!(
+                    "commercial_licenses[{:?}]: agreement_ref must not be empty",
+                    rec.model_id
+                ));
+            }
+            if rec.licensee.trim().is_empty() {
+                return invalid(format!(
+                    "commercial_licenses[{:?}]: licensee must not be empty",
+                    rec.model_id
+                ));
+            }
+            parse_expires_at(&rec.expires_at).map_err(|reason| {
+                ConfigError::Invalid(format!("commercial_licenses[{:?}]: {reason}", rec.model_id))
+            })?;
+            if rec.license_file.as_os_str().is_empty() {
+                return invalid(format!(
+                    "commercial_licenses[{:?}]: license_file must not be empty",
+                    rec.model_id
+                ));
+            }
+        }
         let mut ports = BTreeMap::new();
         ports.insert(self.port, "the control API".to_string());
         let mut names = std::collections::BTreeSet::new();
@@ -323,6 +453,111 @@ impl NodeConfig {
     pub fn enabled_models(&self) -> std::collections::BTreeSet<String> {
         self.engines.iter().map(|e| e.model.clone()).collect()
     }
+
+    /// Evaluates the fail-closed commercial license gate for `entry` at time
+    /// `now` (Inference-Node.md IN-AREQ13).
+    pub fn evaluate_license_gate(
+        &self,
+        entry: &ModelEntry,
+        now: DateTime<Utc>,
+    ) -> LicenseGateVerdict {
+        if !entry.public_hosting_requires_license {
+            return LicenseGateVerdict::Allowed;
+        }
+        let matching: Vec<&CommercialLicenseRecord> =
+            self.commercial_licenses.iter().filter(|rec| rec.model_id == entry.id).collect();
+        let mut failures = Vec::new();
+        for rec in &matching {
+            match verify_commercial_record(rec, now) {
+                Ok(()) => return LicenseGateVerdict::Allowed,
+                Err(reason) => failures.push(reason),
+            }
+        }
+        let detail = if matching.is_empty() {
+            format!(
+                "model {:?} ({}) requires an active commercial license for public hosting (IN-AREQ13); none configured",
+                entry.id, entry.license
+            )
+        } else {
+            format!(
+                "model {:?} ({}) commercial license check failed (IN-AREQ13): {}",
+                entry.id,
+                entry.license,
+                failures.join("; ")
+            )
+        };
+        match self.exposure {
+            ExposureMode::Internal => LicenseGateVerdict::InternalOnly { reason: detail },
+            ExposureMode::Public => LicenseGateVerdict::Blocked { reason: detail },
+        }
+    }
+
+    /// Strict license validation: fails if any configured engine (or extra
+    /// model) is blocked by the commercial license gate at time `now`
+    /// (Inference-Node.md IN-AREQ13).
+    pub fn validate_strict_licenses(
+        &self,
+        catalog: &Catalog,
+        now: DateTime<Utc>,
+    ) -> Result<(), ConfigError> {
+        for engine in &self.engines {
+            for model_id in std::iter::once(&engine.model).chain(&engine.extra_models) {
+                let Some(entry) = catalog.get(model_id) else {
+                    continue;
+                };
+                if let LicenseGateVerdict::Blocked { reason } =
+                    self.evaluate_license_gate(entry, now)
+                {
+                    return Err(ConfigError::Invalid(reason));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_commercial_record(
+    rec: &CommercialLicenseRecord,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    if rec.agreement_ref.trim().is_empty() {
+        return Err("agreement_ref is empty".into());
+    }
+    if rec.licensee.trim().is_empty() {
+        return Err("licensee is empty".into());
+    }
+    let expires = parse_expires_at(&rec.expires_at)?;
+    if expires <= now {
+        return Err(format!(
+            "agreement {:?} expired at {}",
+            rec.agreement_ref, rec.expires_at
+        ));
+    }
+    let meta = std::fs::metadata(&rec.license_file).map_err(|e| {
+        format!(
+            "license_file {} is not readable: {e}",
+            rec.license_file.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "license_file {} is not a regular file",
+            rec.license_file.display()
+        ));
+    }
+    let bytes = std::fs::read(&rec.license_file).map_err(|e| {
+        format!(
+            "license_file {} could not be read: {e}",
+            rec.license_file.display()
+        )
+    })?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(format!(
+            "license_file {} is empty",
+            rec.license_file.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -332,6 +567,50 @@ mod tests {
     fn parse(text: &str) -> Result<(), ConfigError> {
         let file: ConfigFile = toml::from_str(text)?;
         file.node.validate(&Catalog::builtin()?)
+    }
+
+    /// IN-AREQ9: on a node reachable from the network every engine is
+    /// fronted, including those that check a key themselves, because their
+    /// own checks leave endpoints open (llama-server's /health and
+    /// /v1/models). A loopback node, or one with no key, fronts nothing.
+    #[test]
+    fn a_networked_keyed_node_fronts_every_engine_and_a_loopback_one_none() {
+        let engines = [
+            ("llm", "llama-cpp", "qwen3guard-gen-0.6b-q8", 8774),
+            ("stt", "speaches", "faster-whisper-large-v3", 8771),
+        ];
+        let mut body = String::new();
+        for (cap, engine, model, port) in engines {
+            body.push_str(&format!(
+                "[[inference-node.engine]]\ncapability = \"{cap}\"\nengine = \"{engine}\"\nmodel = \"{model}\"\nport = {port}\n"
+            ));
+        }
+        let networked: ConfigFile = toml::from_str(&format!(
+            "[inference-node]\nlisten = \"0.0.0.0\"\napi-key-file = \"/run/key\"\n{body}"
+        ))
+        .unwrap();
+        networked.node.validate(&Catalog::builtin().unwrap()).unwrap();
+        for e in &networked.node.engines {
+            assert!(
+                crate::front::needs_front(&networked.node, e),
+                "{} is not fronted",
+                e.engine
+            );
+            let (inner, listen) = crate::front::effective(&networked.node, e);
+            assert_eq!(listen, "127.0.0.1", "{} binds beyond loopback", e.engine);
+            assert_eq!(inner.port, e.port + crate::front::INTERNAL_PORT_OFFSET);
+        }
+        let loopback: ConfigFile = toml::from_str(&format!(
+            "[inference-node]\nlisten = \"127.0.0.1\"\napi-key-file = \"/run/key\"\n{body}"
+        ))
+        .unwrap();
+        for e in &loopback.node.engines {
+            assert!(
+                !crate::front::needs_front(&loopback.node, e),
+                "{} is fronted on loopback",
+                e.engine
+            );
+        }
     }
 
     #[test]
@@ -392,5 +671,186 @@ mod tests {
     #[test]
     fn unknown_keys_are_refused() {
         assert!(parse("[inference-node]\nlisten-adress = \"127.0.0.1\"\n").is_err());
+    }
+
+    #[test]
+    fn public_exposure_blocks_drama3_without_a_valid_commercial_license() {
+        let catalog = Catalog::builtin().unwrap();
+        let drama = catalog.get("drama-3-int4").unwrap();
+        let qwen_tts = catalog.get("qwen3-tts-1.7b-customvoice").unwrap();
+        let kokoro = catalog.get("kokoro-82m-v1.0").unwrap();
+        let now = parse_expires_at("2026-12-02T12:00:00Z").unwrap();
+
+        let file: ConfigFile = toml::from_str(
+            r#"[inference-node]
+exposure = "public"
+[[inference-node.engine]]
+capability = "tts"
+engine = "sglang-omni"
+model = "drama-3-int4"
+port = 8774
+"#,
+        )
+        .unwrap();
+        file.node.validate(&catalog).unwrap();
+
+        let verdict = file.node.evaluate_license_gate(drama, now);
+        assert!(
+            matches!(verdict, LicenseGateVerdict::Blocked { .. }),
+            "{verdict:?}"
+        );
+        assert!(!verdict.public_hosting_allowed());
+        assert!(!verdict.may_start());
+        let strict_err = file.node.validate_strict_licenses(&catalog, now).unwrap_err();
+        assert!(
+            strict_err.to_string().contains("drama-3-int4"),
+            "{strict_err}"
+        );
+
+        // Permissive Apache-2.0 models are allowed in public exposure mode.
+        assert_eq!(
+            file.node.evaluate_license_gate(qwen_tts, now),
+            LicenseGateVerdict::Allowed
+        );
+        assert_eq!(
+            file.node.evaluate_license_gate(kokoro, now),
+            LicenseGateVerdict::Allowed
+        );
+    }
+
+    #[test]
+    fn public_exposure_blocks_expired_or_missing_or_empty_license_files() {
+        let catalog = Catalog::builtin().unwrap();
+        let drama = catalog.get("drama-3-int4").unwrap();
+        let now = parse_expires_at("2026-12-02T12:00:00Z").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let valid_file = dir.path().join("fish-license.json");
+        std::fs::write(&valid_file, r#"{"agreement":"FISH-2026-001"}"#).unwrap();
+
+        let empty_file = dir.path().join("empty.json");
+        std::fs::write(&empty_file, "   \n").unwrap();
+
+        let missing_file = dir.path().join("does-not-exist.json");
+
+        // Expired license
+        let expired: ConfigFile = toml::from_str(&format!(
+            r#"[inference-node]
+exposure = "public"
+[[inference-node.commercial_licenses]]
+model_id = "drama-3-int4"
+agreement_ref = "FISH-2025-OLD"
+licensee = "Example Corp"
+expires_at = "2026-12-01T23:59:59Z"
+license_file = "{}"
+"#,
+            valid_file.display()
+        ))
+        .unwrap();
+        expired.node.validate(&catalog).unwrap();
+        let v = expired.node.evaluate_license_gate(drama, now);
+        assert!(
+            matches!(&v, LicenseGateVerdict::Blocked { reason } if reason.contains("expired")),
+            "{v:?}"
+        );
+
+        // Missing license_file
+        let missing: ConfigFile = toml::from_str(&format!(
+            r#"[inference-node]
+exposure = "public"
+[[inference-node.commercial_licenses]]
+model_id = "drama-3-int4"
+agreement_ref = "FISH-2026-001"
+licensee = "Example Corp"
+expires_at = "2027-12-31"
+license_file = "{}"
+"#,
+            missing_file.display()
+        ))
+        .unwrap();
+        let v = missing.node.evaluate_license_gate(drama, now);
+        assert!(
+            matches!(&v, LicenseGateVerdict::Blocked { reason } if reason.contains("not readable")),
+            "{v:?}"
+        );
+
+        // Empty license_file
+        let empty: ConfigFile = toml::from_str(&format!(
+            r#"[inference-node]
+exposure = "public"
+[[inference-node.commercial_licenses]]
+model_id = "drama-3-int4"
+agreement_ref = "FISH-2026-001"
+licensee = "Example Corp"
+expires_at = "2027-12-31"
+license_file = "{}"
+"#,
+            empty_file.display()
+        ))
+        .unwrap();
+        let v = empty.node.evaluate_license_gate(drama, now);
+        assert!(
+            matches!(&v, LicenseGateVerdict::Blocked { reason } if reason.contains("empty")),
+            "{v:?}"
+        );
+
+        // Valid, non-expired license with readable non-empty license_file -> Allowed!
+        let valid: ConfigFile = toml::from_str(&format!(
+            r#"[inference-node]
+exposure = "public"
+[[inference-node.commercial_licenses]]
+model_id = "drama-3-int4"
+agreement_ref = "FISH-2026-001"
+licensee = "Example Corp"
+expires_at = "2027-12-31T23:59:59Z"
+license_file = "{}"
+[[inference-node.engine]]
+capability = "tts"
+engine = "sglang-omni"
+model = "drama-3-int4"
+port = 8774
+"#,
+            valid_file.display()
+        ))
+        .unwrap();
+        valid.node.validate(&catalog).unwrap();
+        assert_eq!(
+            valid.node.evaluate_license_gate(drama, now),
+            LicenseGateVerdict::Allowed
+        );
+        valid.node.validate_strict_licenses(&catalog, now).unwrap();
+    }
+
+    #[test]
+    fn internal_exposure_allows_drama3_locally_with_public_hosting_disallowed() {
+        let catalog = Catalog::builtin().unwrap();
+        let drama = catalog.get("drama-3-int4").unwrap();
+        let qwen_tts = catalog.get("qwen3-tts-1.7b-customvoice").unwrap();
+        let kokoro = catalog.get("kokoro-82m-v1.0").unwrap();
+        let now = parse_expires_at("2026-12-02T12:00:00Z").unwrap();
+
+        let file: ConfigFile = toml::from_str(
+            r#"[inference-node]
+[[inference-node.engine]]
+capability = "tts"
+engine = "sglang-omni"
+model = "drama-3-int4"
+port = 8774
+"#,
+        )
+        .unwrap();
+        assert_eq!(file.node.exposure, ExposureMode::Internal);
+        let verdict = file.node.evaluate_license_gate(drama, now);
+        assert!(
+            matches!(verdict, LicenseGateVerdict::InternalOnly { .. }),
+            "{verdict:?}"
+        );
+        assert!(verdict.may_start());
+        assert!(!verdict.public_hosting_allowed());
+        file.node.validate_strict_licenses(&catalog, now).unwrap();
+
+        // Permissive models remain public_hosting_allowed == true even in internal mode.
+        assert!(file.node.evaluate_license_gate(qwen_tts, now).public_hosting_allowed());
+        assert!(file.node.evaluate_license_gate(kokoro, now).public_hosting_allowed());
     }
 }

@@ -275,12 +275,21 @@ fn approx_eq(a: f64, b: f64) -> bool {
 }
 
 /// The pool's supplies by resource name, the operator only when present
-/// (it is optional until Operator-Capacity.md is approved).
+/// (it is optional until Operator-Capacity.md is approved) and the backlog
+/// only when known: a `null` backlog (no source of ready work, decided
+/// 2026-11-27) takes no part in the minimum, as an absent operator does.
 fn supplies(pool: &Value) -> Result<BTreeMap<&'static str, f64>, String> {
     let mut out = BTreeMap::new();
-    for resource in ["backlog", "compute", "inference"] {
+    for resource in ["compute", "inference"] {
         let supply = num(pool, resource).ok_or_else(|| format!("no numeric {resource}"))?;
         out.insert(resource, supply);
+    }
+    match pool.get("backlog") {
+        Some(Value::Null) => {}
+        _ => {
+            let backlog = num(pool, "backlog").ok_or("no numeric or null backlog")?;
+            out.insert("backlog", backlog);
+        }
     }
     if let Some(operator) = num(pool, "operator") {
         out.insert("operator", operator);
@@ -372,7 +381,8 @@ fn check_pool(pool: &Value, snapshot: &Value, errors: &mut Vec<String>) {
 }
 
 /// Balance-Model.md: `unknown` when more than the unknown limit of the
-/// executors or accounts are unknown, or the operator verdict is unknown.
+/// executors or accounts are unknown, or the operator verdict is unknown, or
+/// the backlog is unknown (decided 2026-11-27).
 fn unknown_reason_holds(pool: &Value, snapshot: &Value) -> Result<(), String> {
     let unknown = &pool["unknown"];
     let ratio = |count: Option<f64>, of: f64| match count {
@@ -389,12 +399,17 @@ fn unknown_reason_holds(pool: &Value, snapshot: &Value) -> Result<(), String> {
     let executors_ratio = ratio(unknown["executors"].as_f64(), executors);
     let operator_unknown = snapshot["operator"]["verdict"].as_str() == Some("unknown")
         || unknown["operator"].as_u64() == Some(1);
-    if accounts_ratio > UNKNOWN_LIMIT || executors_ratio > UNKNOWN_LIMIT || operator_unknown {
+    let backlog_unknown = unknown["backlog"].as_u64() == Some(1);
+    if accounts_ratio > UNKNOWN_LIMIT
+        || executors_ratio > UNKNOWN_LIMIT
+        || operator_unknown
+        || backlog_unknown
+    {
         Ok(())
     } else {
         Err(format!(
             "state unknown without a reason: accounts {accounts_ratio:.2}, executors \
-             {executors_ratio:.2}, operator verdict not unknown"
+             {executors_ratio:.2}, operator verdict not unknown, backlog known"
         ))
     }
 }
@@ -403,6 +418,11 @@ fn check_total(snapshot: &Value, errors: &mut Vec<String>) {
     let pools = snapshot["pools"].as_array().cloned().unwrap_or_default();
     let total = &snapshot["total"];
     for field in ["compute", "inference", "backlog", "throughput"] {
+        // An unknown backlog is null in every pool and the total
+        // (check_backlog_unknown), so there is no sum to compare.
+        if field == "backlog" && total[field].is_null() {
+            continue;
+        }
         let sum: f64 = pools.iter().filter_map(|p| num(p, field)).sum();
         match num(total, field) {
             Some(t) if approx_eq(t, sum) => {}
@@ -441,9 +461,11 @@ fn check_total(snapshot: &Value, errors: &mut Vec<String>) {
 }
 
 /// Quota entries first, largest `session_hours` first; then compute entries,
-/// largest `idle_hours` first (Balance-Model.md, Snapshot additions).
+/// largest `idle_hours` first (Balance-Model.md, Snapshot additions). Each
+/// compute entry's projection follows [`check_projected_idle_hours`].
 fn check_perishable(snapshot: &Value, errors: &mut Vec<String>) {
     let entries = snapshot["perishable"].as_array().cloned().unwrap_or_default();
+    let at = time_field(snapshot, "at");
     let mut seen_compute = false;
     let mut last_quota = f64::INFINITY;
     let mut last_idle = f64::INFINITY;
@@ -472,8 +494,67 @@ fn check_perishable(snapshot: &Value, errors: &mut Vec<String>) {
                     ));
                 }
                 last_idle = hours;
+                check_projected_idle_hours(i, entry, hours, at, errors);
             }
             other => errors.push(format!("perishable[{i}]: unknown kind {other:?}")),
+        }
+    }
+}
+
+/// A field read as an RFC 3339 time, `None` when absent, `null` or not a
+/// time.
+fn time_field(value: &Value, field: &str) -> Option<DateTime<Utc>> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// A rented compute entry's `projected_idle_hours` (decided by the operator
+/// 2026-11-27, Balance-Model.md, Perishable surplus): `null` exactly when
+/// `auto_stop_at` is, and otherwise the elapsed `idle_hours` plus the hours
+/// from the snapshot's `at` to the auto-stop (none when it has passed), to
+/// the two decimals the fixtures round to. It is never below `idle_hours`.
+fn check_projected_idle_hours(
+    i: usize,
+    entry: &Value,
+    idle_hours: f64,
+    at: Option<DateTime<Utc>>,
+    errors: &mut Vec<String>,
+) {
+    let projected = &entry["projected_idle_hours"];
+    let stop = &entry["auto_stop_at"];
+    match (projected.as_f64(), stop.is_null()) {
+        (None, true) if projected.is_null() => {}
+        (Some(_), true) => errors.push(format!(
+            "perishable[{i}]: projected_idle_hours {projected} without an auto_stop_at"
+        )),
+        (None, _) => errors.push(format!(
+            "perishable[{i}]: projected_idle_hours {projected} is not a number while \
+             auto_stop_at is {stop}"
+        )),
+        (Some(projected), false) => {
+            if projected < idle_hours - EPSILON {
+                errors.push(format!(
+                    "perishable[{i}]: projected_idle_hours {projected} is below idle_hours \
+                     {idle_hours}"
+                ));
+            }
+            let (Some(at), Some(stop)) = (at, time_field(entry, "auto_stop_at")) else {
+                errors.push(format!(
+                    "perishable[{i}]: no at or auto_stop_at to project to"
+                ));
+                return;
+            };
+            let ahead = ((stop - at).num_milliseconds() as f64 / 3_600_000.0).max(0.0);
+            let expected = idle_hours + ahead;
+            if (projected - expected).abs() > ROUNDING {
+                errors.push(format!(
+                    "perishable[{i}]: projected_idle_hours {projected} is not idle_hours \
+                     {idle_hours} + {ahead:.2} hours to the auto-stop"
+                ));
+            }
         }
     }
 }
@@ -558,12 +639,15 @@ fn check_inputs(snapshot: &Value, errors: &mut Vec<String>) {
 
     let running = work["running"].as_f64().unwrap_or(f64::NAN);
     let ready = work["ready"].as_f64().unwrap_or(f64::NAN);
-    match num(total, "backlog") {
-        Some(b) if approx_eq(b, running + ready) => {}
-        other => errors.push(format!(
-            "total.backlog {other:?} is not fleet.work.running + ready = {}",
-            running + ready
-        )),
+    // With the backlog unknown both sides are null (check_backlog_unknown).
+    if !(total["backlog"].is_null() && work["ready"].is_null()) {
+        match num(total, "backlog") {
+            Some(b) if approx_eq(b, running + ready) => {}
+            other => errors.push(format!(
+                "total.backlog {other:?} is not fleet.work.running + ready = {}",
+                running + ready
+            )),
+        }
     }
     if !num(total, "compute").is_some_and(|c| c + EPSILON >= running) {
         errors.push(format!(
@@ -671,6 +755,64 @@ fn check_inputs(snapshot: &Value, errors: &mut Vec<String>) {
     }
 }
 
+/// An unknown backlog (Balance-Model.md, Backlog supply `B` and Snapshot
+/// additions, `unknown`, decided 2026-11-27): `unknown.backlog` is
+/// fleet-wide, the same in every pool and the total (absent reads as 0, the
+/// field being optional for older snapshots). When it is 1, every pool's
+/// `backlog`, the total's and `fleet.work.ready` are `null` and every pool's
+/// state is `unknown`; when it is 0 they are all numbers, never `null`.
+fn check_backlog_unknown(snapshot: &Value, errors: &mut Vec<String>) {
+    let pools = snapshot["pools"].as_array().cloned().unwrap_or_default();
+    let total = &snapshot["total"];
+    let flag = |unknown: &Value| match &unknown["backlog"] {
+        Value::Null => Some(0),
+        value => value.as_u64(),
+    };
+    let flags: BTreeSet<Option<u64>> = pools
+        .iter()
+        .map(|p| flag(&p["unknown"]))
+        .chain([flag(&total["unknown"])])
+        .collect();
+    if flags.len() != 1 {
+        errors.push(format!(
+            "unknown.backlog differs between the pools and the total: {flags:?}"
+        ));
+        return;
+    }
+    let unknown = match flags.into_iter().next().flatten() {
+        Some(0) => false,
+        Some(1) => true,
+        other => {
+            errors.push(format!("unknown.backlog {other:?} is not 0 or 1"));
+            return;
+        }
+    };
+    let ready = &snapshot["fleet"]["work"]["ready"];
+    let places = pools
+        .iter()
+        .map(|p| (format!("pool {}", p["pool"]), &p["backlog"]))
+        .chain([("total".to_string(), &total["backlog"])])
+        .chain([("fleet.work.ready".to_string(), ready)]);
+    for (place, value) in places {
+        if value.is_null() != unknown {
+            errors.push(format!(
+                "{place}: backlog {value} while unknown.backlog is {}",
+                u8::from(unknown)
+            ));
+        }
+    }
+    if unknown {
+        for pool in &pools {
+            if pool["state"] != "unknown" {
+                errors.push(format!(
+                    "pool {}: state {} while the backlog is unknown",
+                    pool["pool"], pool["state"]
+                ));
+            }
+        }
+    }
+}
+
 /// Every Balance-Model.md rule the fixtures must follow; the findings, empty
 /// when the snapshot is consistent.
 fn arithmetic_findings(snapshot: &Value) -> Vec<String> {
@@ -683,6 +825,7 @@ fn arithmetic_findings(snapshot: &Value) -> Vec<String> {
         check_pool(pool, snapshot, &mut errors);
     }
     check_total(snapshot, &mut errors);
+    check_backlog_unknown(snapshot, &mut errors);
     check_perishable(snapshot, &mut errors);
     check_fleet(snapshot, &mut errors);
     check_inputs(snapshot, &mut errors);
@@ -766,6 +909,32 @@ fn arithmetic_check_rejects_wrong_totals_ordering_and_fleet_counts() {
         |s| s["perishable"].as_array_mut().expect("perishable list").swap(1, 2),
         "a quota entry after a compute entry",
     );
+    // projected_idle_hours (operator, 2026-11-27): idle_hours plus the hours
+    // to the auto-stop, null exactly without one. managed-tee-1 is idle 0.75
+    // hours at 10:15 with its auto-stop at 12:00.
+    assert_mutation_is_caught(
+        "perishable-surplus.json",
+        |s| s["perishable"][2]["projected_idle_hours"] = Value::from(0.75),
+        "is not idle_hours 0.75 + 1.75 hours to the auto-stop",
+    );
+    assert_mutation_is_caught(
+        "perishable-surplus.json",
+        |s| {
+            s["perishable"][2]["idle_hours"] = Value::from(3.0);
+            s["perishable"][2]["projected_idle_hours"] = Value::from(2.5);
+        },
+        "is below idle_hours",
+    );
+    assert_mutation_is_caught(
+        "perishable-surplus.json",
+        |s| s["perishable"][2]["projected_idle_hours"] = Value::Null,
+        "is not a number while auto_stop_at",
+    );
+    assert_mutation_is_caught(
+        "perishable-surplus.json",
+        |s| s["perishable"][3]["projected_idle_hours"] = Value::from(0.5),
+        "without an auto_stop_at",
+    );
     assert_mutation_is_caught(
         "two-binding.json",
         |s| s["fleet"]["machines"]["room"] = Value::from(4),
@@ -834,10 +1003,57 @@ fn arithmetic_check_rejects_inputs_that_contradict_the_supplies() {
         |s| {
             s["perishable"] = serde_json::json!([{
                 "kind": "rented_compute_idling", "executor": "nowhere-1",
-                "ownership": "managed", "idle_hours": 2.0, "auto_stop_at": null
+                "ownership": "managed", "idle_hours": 2.0,
+                "projected_idle_hours": null, "auto_stop_at": null
             }]);
         },
         "is not in fleet.machines.executors",
+    );
+}
+
+#[test]
+fn arithmetic_check_rejects_a_backlog_read_as_zero_or_mixed() {
+    // A pool reporting a number while the backlog is unknown.
+    assert_mutation_is_caught(
+        "backlog-unknown.json",
+        |s| s["pools"][0]["backlog"] = Value::from(6),
+        "backlog 6 while unknown.backlog is 1",
+    );
+    // fleet.work.ready read as zero.
+    assert_mutation_is_caught(
+        "backlog-unknown.json",
+        |s| s["fleet"]["work"]["ready"] = Value::from(0),
+        "fleet.work.ready: backlog 0 while unknown.backlog is 1",
+    );
+    // A pool claiming a state while the backlog is unknown.
+    assert_mutation_is_caught(
+        "backlog-unknown.json",
+        |s| {
+            s["pools"][1]["state"] = Value::from("compute");
+            s["pools"][1]["deficit_sessions"] = Value::from(17.25);
+        },
+        "state \"compute\" while the backlog is unknown",
+    );
+    // unknown.backlog is fleet-wide.
+    assert_mutation_is_caught(
+        "backlog-unknown.json",
+        |s| s["pools"][1]["unknown"]["backlog"] = Value::from(0),
+        "unknown.backlog differs between the pools and the total",
+    );
+    // A known backlog is never null.
+    assert_mutation_is_caught(
+        "backlog-binding.json",
+        |s| s["fleet"]["work"]["ready"] = Value::Null,
+        "fleet.work.ready: backlog null while unknown.backlog is 0",
+    );
+    // An unknown state needs a reason; a known backlog is none.
+    assert_mutation_is_caught(
+        "backlog-binding.json",
+        |s| {
+            s["pools"][1]["state"] = Value::from("unknown");
+            s["pools"][1]["deficit_sessions"] = Value::Null;
+        },
+        "backlog known",
     );
 }
 

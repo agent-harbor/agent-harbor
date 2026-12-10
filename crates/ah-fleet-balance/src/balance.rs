@@ -70,7 +70,17 @@ impl BalanceModel {
         let computed = compute(&self.config, inputs, now)?;
         let mut pools = Vec::with_capacity(computed.pools.len());
         for pool in computed.pools {
-            let state = self.hysteresis.observe(&pool.id, pool.current_state, now);
+            let held = self.hysteresis.observe(&pool.id, pool.current_state, now);
+            // An unknown backlog is reported at once: a held state such as
+            // `backlog` cannot stand beside a `null` backlog, and no deficit
+            // can be computed from it (Balance-Model.md, Backlog supply `B`,
+            // decided 2026-11-27). The hysteresis still records the
+            // observation, so the held state returns at once with the source.
+            let state = if pool.supplies.backlog.is_none() {
+                BalanceState::Unknown
+            } else {
+                held
+            };
             pools.push(PoolBalance {
                 deficit_sessions: deficit_sessions(state, &pool.supplies).map(round2),
                 state,
@@ -89,9 +99,7 @@ impl BalanceModel {
         Ok(FleetBalanceSnapshot {
             at: now,
             horizon_hours: self.config.horizon_hours(),
-            // `validate` refuses an interval that does not fit.
-            sample_interval_seconds: u32::try_from(self.config.sample_interval.num_seconds())
-                .unwrap_or(u32::MAX),
+            sample_interval_seconds: whole_seconds_at_least_one(self.config.sample_interval),
             pools,
             total: computed.total,
             perishable: computed.perishable,
@@ -103,6 +111,19 @@ impl BalanceModel {
             away_waste: None,
         })
     }
+}
+
+/// `interval` in whole seconds, rounded up and at least 1, as the snapshot
+/// serves `sample_interval_seconds`: the schema's minimum is 1
+/// (`specs/Schemas/fleet-balance-snapshot.v1.schema.json`), and the event
+/// throttle reads 0 as no interval at all. A sub-second interval, which only
+/// tests configure, is served as 1 (verifier finding F4, 2026-12-09).
+/// `validate` refuses an interval whose seconds do not fit a `u32`.
+fn whole_seconds_at_least_one(interval: chrono::Duration) -> u32 {
+    let millis = interval.num_milliseconds().max(1);
+    // `millis` is positive, so this is the ceiling of `millis / 1000`.
+    let seconds = (millis + 999) / 1000;
+    u32::try_from(seconds).unwrap_or(u32::MAX)
 }
 
 /// One pool before the hysteresis.
@@ -146,14 +167,13 @@ impl PoolAcc {
     /// The pools reported: `any`, and every class with ready, running or
     /// waiting work, or with a member executor.
     ///
-    /// This deviates from the wording of Balance-Model.md, Capacity pools
-    /// ("every pool that has ready work or executors") by also reporting a
-    /// pool whose only work waits on the operator. Leaving it out would make
-    /// `total.waiting_on_operator` larger than the pools' sum, which the
-    /// contract checker (`ah-rest-api-contract`'s `fleet_balance_fixtures`
-    /// test, `check_total`) and the schema's `fleet.work.waiting_on_operator`
-    /// rule require to be equal. Such a pool has no supply, so its state is
-    /// `balanced` by the ordinary rules.
+    /// A pool whose only work waits on the operator is reported too, as
+    /// Balance-Model.md, Capacity pools, says since the operator's decision
+    /// of 2026-11-27, so `total.waiting_on_operator` and
+    /// `fleet.work.waiting_on_operator` stay the sums over the pools (the
+    /// contract checker's `check_total` in `ah-rest-api-contract`'s
+    /// `fleet_balance_fixtures` test holds them equal). Such a pool has no
+    /// supply, so its state is `balanced` by the ordinary rules.
     fn reported(&self) -> bool {
         self.class.is_any()
             || self.ready > 0
@@ -162,7 +182,11 @@ impl PoolAcc {
             || self.executors > 0
     }
 
-    /// The weight of the pool's share of the fleet-wide supplies.
+    /// The weight of the pool's share of the fleet-wide supplies: its
+    /// running and ready work, `B`. While the ready work is unknown its
+    /// `ready` was not read (it is 0 here), so the weight is the running
+    /// work alone, the part of `B` that is known; the pool's `backlog` is
+    /// then reported as `null`, not as this weight ([`compute`]).
     fn work(&self) -> f64 {
         f64::from(self.running) + f64::from(self.ready)
     }
@@ -183,6 +207,7 @@ fn compute(
         full_memory: config.full_memory,
     };
 
+    let ready_known = inputs.ready_work_known;
     let mut pools = pools_of(inputs)?;
 
     // Compute: running sessions count in their own class's pool; spare
@@ -278,6 +303,7 @@ fn compute(
     let demand = f64::from(running_total) + f64::from(waiting_sum(waiting_total));
     let operator = operator_supply(&inputs.operator, demand, horizon, &config.operator)?;
     let operator_unknown = u32::from(inputs.operator.verdict == OperatorVerdict::Unknown);
+    let backlog_unknown = u32::from(!ready_known);
 
     // Only the reported pools take part from here on.
     pools.retain(PoolAcc::reported);
@@ -285,7 +311,10 @@ fn compute(
     // Fleet-wide supplies are rounded once and shared by running and ready
     // work, so the total is the fleet-wide supply exactly and the pools'
     // shares sum to it (Snapshot additions, `total` and `operator`); with no
-    // work anywhere, the pool `any` holds them.
+    // work anywhere, the pool `any` holds them. While the ready work is
+    // unknown the shares follow the running work alone (`PoolAcc::work`):
+    // the spec gives no other basis, and every pool's state is `unknown`, so
+    // no state or deficit is read from them.
     let work_total: f64 = pools.iter().map(PoolAcc::work).sum();
     let weights: Vec<f64> = pools
         .iter()
@@ -315,20 +344,28 @@ fn compute(
         let supplies = Supplies {
             compute: compute[k],
             inference: inference[k],
-            backlog: pool.work(),
+            backlog: ready_known.then(|| pool.work()),
             operator: operator_shares.as_ref().map(|o| o[k]),
         };
         let unknown = UnknownInputs {
             executors: pool.unknown_executors,
             accounts: unknown_accounts,
             operator: Some(operator_unknown),
+            backlog: Some(backlog_unknown),
         };
         // The executors' share is per pool: of the executors that satisfy
-        // this pool. The accounts' share is fleet-wide, as inference is.
+        // this pool. The accounts' share is fleet-wide, as inference is. An
+        // unknown operator verdict counts only once a source of the operator
+        // signals exists (`OperatorInput::source_present`; Balance-Model.md,
+        // Binding resource and state, design choice of agent-upgrades
+        // 2026-12-07): without one it is reported under `unknown.operator`
+        // alone, and the state is read from the other supplies (`O` is
+        // `None`, so `classify` leaves it out).
         let too_many_unknown =
             exceeds(pool.unknown_executors, pool.executors, config.unknown_limit)
                 || exceeds(unknown_accounts, in_rotation, config.unknown_limit)
-                || operator_unknown == 1;
+                || (operator_unknown == 1 && inputs.operator.source_present)
+                || backlog_unknown == 1;
         let current_state = if too_many_unknown {
             BalanceState::Unknown
         } else {
@@ -347,6 +384,8 @@ fn compute(
     let total = TotalBalance {
         compute: compute_total,
         inference: inference_total,
+        // `None` exactly when every pool's backlog is: they are known or
+        // unknown together.
         backlog: computed_pools.iter().map(|p| p.supplies.backlog).sum(),
         operator: operator_total,
         throughput: round2(computed_pools.iter().map(|p| p.supplies.throughput()).sum()),
@@ -355,6 +394,7 @@ fn compute(
             executors: unknown_executors_total,
             accounts: unknown_accounts,
             operator: Some(operator_unknown),
+            backlog: Some(backlog_unknown),
         },
     };
 
@@ -366,7 +406,7 @@ fn compute(
         accounts: accounts_row(inputs, in_rotation),
         work: FleetWork {
             running: running_total,
-            ready: ready_total,
+            ready: ready_known.then_some(ready_total),
             waiting_on_operator: waiting_sum(waiting_total),
         },
     };
@@ -443,7 +483,13 @@ fn pools_of(inputs: &BalanceInputs) -> Result<Vec<PoolAcc>, ModelError> {
     for work in &inputs.work {
         if let Some(acc) = by_class.get_mut(&work.class) {
             acc.running = acc.running.saturating_add(work.running);
-            acc.ready = acc.ready.saturating_add(work.ready);
+            // Without a source of ready work the counts are not read
+            // (`BalanceInputs::ready_work_known`): a class with only ready
+            // work is then not reported, and spare compute is not split by
+            // ready work no one counted (`split_spare` gives it to `any`).
+            if inputs.ready_work_known {
+                acc.ready = acc.ready.saturating_add(work.ready);
+            }
             acc.waiting = add(acc.waiting, work.waiting);
         }
     }
@@ -508,24 +554,27 @@ fn exceeds(unknown: u32, of: u32, limit: f64) -> bool {
 }
 
 /// Rented executors with no session for at least `fleet.balance.window`.
+/// Owned executors are never perishable.
 ///
-/// `idle_hours` is read as the idle time so far plus the time to the
-/// auto-stop, if any: "the hours it has run with no session in the last
-/// `fleet.balance.window`, projected to its auto-stop". Owned executors are
-/// never perishable.
+/// The two measures follow the operator's decision of 2026-11-27
+/// (Balance-Model.md, Perishable surplus): `idle_hours` is the elapsed idle
+/// time only, and `projected_idle_hours` is `idle_hours` plus the time left
+/// until the auto-stop (none once it has passed), `null` without an
+/// auto-stop. Each is rounded to two decimals on its own, from the exact
+/// durations. The entries are ordered by `idle_hours`, largest first, ties
+/// by executor name (Snapshot additions, Perishable entries).
 ///
-/// **Open question** (Perishable surplus, Rented compute idling): the
-/// sentence can also be read as the idle hours within the last window only,
-/// or as the projection alone. Two choices here are this crate's, kept until
-/// the question is settled: the elapsed idle time plus the projection to the
-/// auto-stop, and the gate that an executor qualifies only once it has been
-/// idle for at least the window.
+/// The gate is this crate's: an executor qualifies only once it has been
+/// idle for at least the window, so a brief pause between sessions is not
+/// reported as surplus. The popup applies its own "more than an hour" rule
+/// on top.
 fn rented_compute_idling(
     executors: &[ExecutorInput],
     config: &BalanceConfig,
     now: DateTime<Utc>,
 ) -> Vec<PerishableSurplus> {
-    let mut entries: Vec<(f64, &ExecutorInput, RentedOwnership)> = Vec::new();
+    // (idle_hours, executor name, entry): sorted by the first two.
+    let mut entries: Vec<(f64, &str, PerishableSurplus)> = Vec::new();
     for executor in executors {
         let ownership = match executor.ownership {
             ExecutorOwnership::Owned => continue,
@@ -539,21 +588,24 @@ fn rented_compute_idling(
         if idle < config.window || seconds(idle) <= 0.0 {
             continue;
         }
-        let ahead = executor.auto_stop_at.map_or(0.0, |stop| hours(stop - now).max(0.0));
-        entries.push((round2(hours(idle) + ahead), executor, ownership));
-    }
-    entries.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    entries
-        .into_iter()
-        .map(
-            |(idle_hours, executor, ownership)| PerishableSurplus::RentedComputeIdling {
+        let elapsed = hours(idle);
+        let projected_idle_hours =
+            executor.auto_stop_at.map(|stop| round2(elapsed + hours(stop - now).max(0.0)));
+        let idle_hours = round2(elapsed);
+        entries.push((
+            idle_hours,
+            &executor.name,
+            PerishableSurplus::RentedComputeIdling {
                 executor: executor.name.clone(),
                 ownership,
                 idle_hours,
+                projected_idle_hours,
                 auto_stop_at: executor.auto_stop_at,
             },
-        )
-        .collect()
+        ));
+    }
+    entries.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    entries.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 fn machines(executors: &[ExecutorInput]) -> FleetMachines {

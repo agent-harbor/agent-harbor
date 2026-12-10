@@ -1,0 +1,57 @@
+launch arguments:
+environment:
+  GEMINI_CLI_SYSTEM_SETTINGS_PATH=<root>/session/session-settings/gemini-system-settings.json
+  SAC_M7_PROBE=on
+default model: (none)
+files:
+  -- <root>/workspace/.gemini/settings.json (Workspace)
+     {
+       "context": {
+         "fileName": [
+           "GEMINI.md",
+           "AGENTS.md"
+         ]
+       }
+     }
+  -- <root>/session/session-settings/gemini-ignore (LaunchArgument)
+     # Agent Harbor agent-config context.ignore for this session
+     /secrets/
+     *.pem
+  -- <root>/session/session-settings/gemini-system-settings.json (LaunchArgument)
+     {
+       "context": {
+         "fileFiltering": {
+           "customIgnoreFilePaths": [
+             "<root>/session/session-settings/gemini-ignore"
+           ],
+           "respectGitIgnore": false
+         }
+       },
+       "experimental": {
+         "autoMemory": false
+       },
+       "general": {
+         "enableNotifications": false
+       },
+       "privacy": {
+         "usageStatisticsEnabled": false
+       },
+       "ui": {
+         "autoThemeSwitching": false,
+         "theme": "Default"
+       }
+     }
+managed-home settings merged key by key:
+report:
+  instructions.agents-md | partial | context.fileName in the workspace's .gemini/settings.json lists AGENTS.md in <root>/workspace/.gemini/settings.json (workspace, excluded from git for the session); Gemini CLI reads workspace settings only in a folder it trusts (a non-interactive launch trusts it, an interactive one asks)
+  effort | unsupported | Gemini CLI has no effort setting (only a raw `thinkingConfig` model override)
+  env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
+  context.ignore /secrets/ | delivered | in a session-private ignore file listed in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  context.ignore *.pem | delivered | in a session-private ignore file listed in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  context.respect-gitignore | delivered | `context.fileFiltering.respectGitIgnore` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  telemetry | delivered | `privacy.usageStatisticsEnabled` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  auto-memory | delivered | `experimental.autoMemory` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  commit-attribution | delivered | holds with no setting: the agent adds no attribution to its commits
+  ui.theme | delivered | `ui.theme` = "Default" in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH), `ui.autoThemeSwitching` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  ui.notifications | delivered | `general.enableNotifications` = false in the session's Gemini CLI system settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH)
+  ui.status-line | unsupported | Gemini CLI has no status-line command (only `ui.footer.items`)

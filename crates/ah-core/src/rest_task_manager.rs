@@ -628,6 +628,12 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::BudgetConstraintExpired(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: crate::local_task_manager::budget_constraint_expired_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         ah_rest_api_contract::SessionEvent::DispatcherRestarted(event) => SessionEvent::Log {
             level: LogLevel::Info,
             message: format!(
@@ -659,6 +665,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         // and the TUI holds no counting rule of its own.
         ah_rest_api_contract::SessionEvent::PreventedHalts(event) => SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         },
         ah_rest_api_contract::SessionEvent::SessionLeadershipMigrated(event) => SessionEvent::Log {
@@ -872,6 +879,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::ProxyRateLimitAbsorbedReason(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Debug,
+                message: format!("proxy rate-limit absorbed, reason: {:?}", event.reason),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionResumedKind(event) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: format!("session resumed after wait kind: {:?}", event.kind),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // Badge attribution facts (Public-Telemetry-Badges) feed analytics,
         // not the timeline; they are logged at debug level.
         ah_rest_api_contract::SessionEvent::SessionGitCommitAttributed(_)
@@ -919,6 +940,91 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         ah_rest_api_contract::SessionEvent::LlmUsageTiming(_) => SessionEvent::Log {
             level: LogLevel::Debug,
             message: "a usage record's first-usage time".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A supervision record (Agent Session Supervision §10.1): a view
+        // notes its phase.
+        ah_rest_api_contract::SessionEvent::SessionSupervision(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "supervision: {} ({})",
+                String::from_utf8_lossy(&event.phase),
+                String::from_utf8_lossy(&event.subject)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A runner's report to its daemon (Agent Session Supervision §3.3),
+        // never served; one that reaches a client is only noted.
+        ah_rest_api_contract::SessionEvent::RunnerReport(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "a runner report".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::ProxyOverloadHold(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "provider-overload({} {} hand-offs, held {} ms)",
+                String::from_utf8_lossy(&event.phase),
+                event.handoffs,
+                event.held_ms
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::OverloadResume(event) => SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "overload-resume({} {})",
+                String::from_utf8_lossy(&event.state),
+                String::from_utf8_lossy(&event.reason)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // The session's account handoff, which a migration or a seed reads
+        // from the recording; a view only notes it.
+        ah_rest_api_contract::SessionEvent::SessionAccountHandoff(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "the session's account handoff".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A command handed to a person and its return (ICH1 D0): the inbox
+        // folds them into its `interactive_command` item; a client's timeline
+        // notes them, like the other waits on a person above.
+        ah_rest_api_contract::SessionEvent::CommandHandedToPerson(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "command {} handed to a person: {}",
+                String::from_utf8_lossy(&event.command.id),
+                String::from_utf8_lossy(&event.command.reason)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::CommandReturned(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: match (event.outcome, event.exit_status) {
+                (ah_rest_api_contract::CommandReturnOutcome::Exited, Some(status)) => format!(
+                    "command {} exited with status {status} while with a person",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+                (ah_rest_api_contract::CommandReturnOutcome::Exited, None) => format!(
+                    "command {} exited while with a person",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+                (ah_rest_api_contract::CommandReturnOutcome::HandedBack, _) => format!(
+                    "command {} handed back to the agent",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+                (ah_rest_api_contract::CommandReturnOutcome::Killed, _) => format!(
+                    "command {} was terminated while with a person",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+            },
             tool_execution_id: None,
             ts: datetime_ts,
         },
@@ -998,8 +1104,20 @@ pub fn create_task_request_for_launch(
     };
 
     // Build sandbox configuration from task launch parameters.
-    // Only include sandbox config if any sandbox-related options are specified.
-    let sandbox = if params.allow_egress().is_some()
+    //
+    // A launch that names `disabled` (the TUI's choice, or a caller that
+    // needs the host) says so as `sandbox.profile`: a task with no `sandbox`
+    // runs under the executor launcher's default profile, `local`
+    // (`specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags,
+    // decided 2026-12-01), so leaving it out no longer means "unsandboxed".
+    // Otherwise a sandbox config is sent only when a sandbox option is set.
+    let disabled = crate::agent_executor::DISABLED_SANDBOX_PROFILE;
+    let sandbox = if params.sandbox_profile() == Some(disabled) {
+        Some(ah_rest_api_contract::SandboxConfig {
+            profile: Some(disabled.to_string()),
+            ..ah_rest_api_contract::SandboxConfig::default()
+        })
+    } else if params.allow_egress().is_some()
         || params.allow_containers().is_some()
         || params.allow_vms().is_some()
     {
@@ -1066,6 +1184,7 @@ pub fn create_task_request_for_launch(
         priority: None,
         origin_front_end: params.origin_front_end().cloned(),
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -1142,10 +1261,16 @@ where
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
         match self.client.list_sessions(None).await {
             Ok(response) => {
+                // SH-AREQ6: the handles in full when the list holds more than
+                // one scope, short otherwise.
+                let full = ah_rest_api_contract::SessionHandleView::listing_is_full(
+                    response.items.iter().filter_map(|session| session.handle.as_ref()),
+                );
                 let tasks: Vec<TaskExecution> = response
                     .items
                     .into_iter()
                     .map(|session| TaskExecution {
+                        handle: session.handle.as_ref().map(|handle| handle.shown(full)),
                         id: session.id,
                         repository: session.vcs.repo_url.unwrap_or_else(|| "unknown".to_string()),
                         branch: session.vcs.branch.unwrap_or_else(|| "main".to_string()),
@@ -1262,8 +1387,10 @@ impl RestApiClient for ah_rest_client::RestClient {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        // The TUI follows the session live: resume when the hub ends the
+        // stream, rather than lose the rest of its events.
         let stream = self
-            .stream_session_events(session_id)
+            .follow_session_events(session_id, None)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         let mapped_stream = stream
@@ -1540,6 +1667,39 @@ mod tests {
             b"auto_selector=auto:https://github.com/example/repo.git\nauto_repo=https://github.com/example/repo.git\nlocal_auto=auto:/workspaces/local-repo\nspecific=sp-artifact-sha256-specific\n",
         )
         .expect("write rest task manager test result log");
+    }
+
+    /// Sandbox Profiles SBP-M3, decision B (2026-12-01): a REST task with no
+    /// `sandbox` runs under the launcher's default, `local`, so a launch that
+    /// names `disabled` must say so in the request (`sandbox.profile`), and one
+    /// that names nothing still sends no `sandbox`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_disabled_launch_names_its_profile_in_the_rest_request() {
+        let params = |profile: Option<&str>| {
+            let mut builder = TaskLaunchParams::builder()
+                .starting_point(StartingPoint::FilesystemSnapshot {
+                    snapshot_id: "auto:/workspaces/local-repo".to_string(),
+                })
+                .working_copy_mode(crate::WorkingCopyMode::InPlace)
+                .description("sandbox request".to_string())
+                .agents(vec![rest_task_manager_test_agent()])
+                .agent_type(AgentSoftware::Claude)
+                .task_id("task-sbp-m3-disabled".to_string());
+            if let Some(profile) = profile {
+                builder = builder.sandbox_profile(profile.to_string());
+            }
+            builder.build().expect("valid task launch params")
+        };
+        let disabled = create_task_request_for_launch(&params(Some("disabled")));
+        assert_eq!(
+            disabled.sandbox.as_ref().and_then(|sandbox| sandbox.profile.as_deref()),
+            Some("disabled"),
+            "{:?}",
+            disabled.sandbox
+        );
+        // Negative control: no request sends no `sandbox` (the default).
+        assert_eq!(create_task_request_for_launch(&params(None)).sandbox, None);
     }
 
     #[tokio::test]

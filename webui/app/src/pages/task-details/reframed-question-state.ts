@@ -16,6 +16,7 @@ import { createEffect, createMemo, createSignal, on, type Accessor } from 'solid
 import type { FeedbackResponseItem, InboxItem, SessionStatus } from '@agent-harbor/rest-client';
 import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { hasSession } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 import type { InboxContextValue } from '../../contexts/InboxContext';
 import {
@@ -47,8 +48,14 @@ export interface ReframedQuestionDeps {
    */
   focusedAgentId: Accessor<string | null | undefined>;
   setFocusedAgentId: (id: string) => void;
-  openTerminal: () => void;
-  openRawLlm: () => void;
+  /** The centre column's view (GUI, TUI or LLM). */
+  centerView: Accessor<SessionViewKind>;
+  /**
+   * Shows a view of a session on this page: its TUI and LLM views are created
+   * the first time (the page's per-session models; nothing for a session the
+   * page does not show).
+   */
+  openView: (sessionId: string, view: SessionViewKind) => void;
 }
 
 export function createReframedQuestionState(deps: ReframedQuestionDeps) {
@@ -65,7 +72,8 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
   const [focusFormOf, setFocusFormOf] = createSignal<string | null>(null);
   createEffect(() => {
     const item = inbox?.current();
-    if (!item || !deps.active() || !inbox?.arrivedByNavigation()) return;
+    // A task page's question belongs to a session's item; a note's item has none.
+    if (!item || !hasSession(item) || !deps.active() || !inbox?.arrivedByNavigation()) return;
     if (landedOn === item.id) return;
     const questions = deps.focusedFeedbackRequests();
     const question =
@@ -104,8 +112,8 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     original(reframed)?.createdAt ?? reframedItem(reframed)?.enteredAt ?? reframed.createdAt;
   const askerId = (reframed: FeedbackResponseItem): string =>
     reframed.reframes?.sessionId ?? reframed.sessionId ?? '';
-  // Whether the asker is the session this page reads (its feed, terminal and
-  // LLM traffic); on another page (the Manager's own, say) it is not.
+  // Whether the asker is the page's focused session, whose viewer can move
+  // into the form; on another page (the Manager's own, say) it is not.
   const askerFocused = (reframed: FeedbackResponseItem) =>
     askerId(reframed) === deps.focusedSessionId();
   const askerLabel = (reframed: FeedbackResponseItem): string => {
@@ -129,11 +137,12 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
   };
   // The embedded view opens on the view the operator last used, the GUI first.
   const [embeddedView, setEmbeddedView] = createSignal<SessionViewKind>('activity');
-  // The embedded view's terminal and LLM views use the page's: mount them.
+  // The embedded view is the asking session's own viewer: its view opens the
+  // asker's terminal or LLM traffic.
   createEffect(() => {
-    if (!embeddedOpen()) return;
-    if (embeddedView() === 'terminal') deps.openTerminal();
-    if (embeddedView() === 'raw-llm') deps.openRawLlm();
+    const reframed = reframedShown();
+    if (!reframed || !embeddedOpen()) return;
+    deps.openView(askerId(reframed), embeddedView());
   });
 
   // ── The Manager beside the asker: one session focus ──
@@ -185,6 +194,13 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     ),
   );
   const managerTranscriptShown = () => !!reframedShown() && pairedTranscript() === 'manager';
+  // The Manager's transcript in the column shows the column's view of the
+  // Manager's own session: its terminal and LLM traffic open the first time
+  // they are shown (TDP-AREQ26).
+  createEffect(() => {
+    const manager = managerSessionId();
+    if (manager && managerTranscriptShown()) deps.openView(manager, deps.centerView());
+  });
 
   // The page's own viewer of the asking session (its one feed, terminal and
   // LLM view) moves into the form while the form shows the asker and the

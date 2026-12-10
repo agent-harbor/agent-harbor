@@ -96,6 +96,43 @@ pub fn cost_popup_content(
         widget: None,
         target: Some(PopupAction::ToggleRealCost),
     }];
+    // The account in use, its limits and their resets, right below the
+    // checkbox so they are in view when the popup opens (SVSB-AREQ17).
+    if let Some(account) = &model.account {
+        rows.push(PopupRow {
+            line: row_line(
+                BreakdownRow::figure("Account", account.account.clone()),
+                width,
+                theme,
+            ),
+            widget: None,
+            // Where the account popup is offered, the row opens it.
+            target: model.account_popup_offered.then_some(PopupAction::OpenAccountPopup),
+        });
+        if let Some(limits) = &account.limits {
+            // The windows on one row when they fit, else each window's part
+            // on its own row, right-aligned under the first (a narrow screen,
+            // or a limited window's longer text).
+            let one_row = "Limits".width() + 1 + limits.text.width() <= width;
+            let parts: Vec<String> = if one_row {
+                vec![limits.text.clone()]
+            } else {
+                limits.text.split(" \u{b7} ").map(str::to_string).collect()
+            };
+            for (index, part) in parts.into_iter().enumerate() {
+                let label = if index == 0 { "Limits" } else { "" };
+                let mut line = row_line(BreakdownRow::figure(label, part), width, theme);
+                if limits.limited {
+                    // A limited window: the value in the error color, as the
+                    // runway segment of a limited account.
+                    if let Some(value) = line.spans.last_mut() {
+                        value.style = Style::default().fg(theme.error);
+                    }
+                }
+                rows.push(PopupRow::text(line));
+            }
+        }
+    }
     let text = |row: BreakdownRow| PopupRow::text(row_line(row, width, theme));
     rows.extend(model.rows.iter().cloned().map(text));
     rows.push(PopupRow::text(Line::from(Span::styled(

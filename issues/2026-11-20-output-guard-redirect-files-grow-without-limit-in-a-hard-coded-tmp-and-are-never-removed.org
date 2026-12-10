@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved (2026-11-26, budget 2026-11-27): logs are capped, held to a per-writer budget, removed at normal exit and swept after their writer dies; the hard-coded /tmp and the output_dir and retention keys remain M23, see Resolution
+  :status: resolved (2026-11-26, budget 2026-11-27, out of /tmp 2026-12-06): logs are capped, held to a per-writer budget, removed at normal exit, swept after their writer dies, and written under the user's cache directory; the output_dir and retention keys remain M23, see Resolution
   :recorded: 2026-11-20
   :observed_in: agent-harbor @ 5b9246cdf89 (origin/agents); arch Linux host, long-running =ah claude= sessions
   :area: =crates/ah-output-guard/src/guard.rs= (=generate_temp_path=, =process_redirecting=);
@@ -68,6 +68,20 @@
   The first writer shows that a per-log cap alone is not enough. A
   long-lived session keeps adding logs, so even capped ones add up on a
   shared tmpfs. The 2026-11-27 change below adds a per-writer budget.
+
+* Recurrence (2026-12-06, arch)
+
+  One =ah claude= session on arch (pid 4141029, =back-office-db@main-manager=)
+  wrote 2.1-2.3 GB redirect logs into =/tmp= four times in a day. They pushed
+  the user over the per-user quota of arch's 32 GB tmpfs, and other lanes'
+  compiles failed with =Disk quota exceeded=. The writer ran 0.6.17, which
+  predates the cap and the budget above: those had landed on =agents= but
+  not reached that build. On 2026-12-06 its remaining logs in =/tmp= were
+  small (0.1-5 MB) and =/tmp= stood at 22 of 32 GB.
+
+  Even within the bounds, a tmpfs holds the logs in RAM and counts them
+  against the same quota the user's builds write to. The logs therefore
+  moved out of =/tmp= (see Resolution).
 
 * Cause
 
@@ -165,11 +179,22 @@
   considered and not done: the agent must be able to read the path it is
   given, and a sandboxed agent may not see the state directory.
 
-  Not changed: logs still go to =/tmp= unless the embedder sets
-  =redirect_dir=. The configurable =output_dir=, =retention_hours= and
+  2026-12-06: the logs leave =/tmp=. A generated log now goes to
+  =agent-harbor/output-guard= under the user's cache directory
+  (=${XDG_CACHE_HOME:-$HOME/.cache}=, =%LOCALAPPDATA%= on Windows), which the
+  guard creates =0700= if missing; it falls back to the system temporary
+  directory only when there is no cache directory or it cannot be created.
+  =guard::default_redirect_dir=. This reverses the 2026-11-27 decision: the
+  cache directory is under =$HOME=, which the sandbox leaves readable
+  outside the workspace, and a managed agent home keeps the launcher's
+  =XDG_CACHE_HOME=, so the agent can still read the path it is given.
+  Starting a log also sweeps =/tmp= for dead writers' logs, so those of
+  builds before the move do not stay there.
+
+  Not changed: the configurable =output_dir=, =retention_hours= and
   =max_total_size= remain M23. A dead writer whose pid has been reused
   looks live, so its logs wait until that process ends. Windows gets only
-  the cap: it has neither =kill(pid, 0)= nor the exit hook.
+  the cap and the budget: it has neither =kill(pid, 0)= nor the exit hook.
 
 * Cleaning up logs left by older builds
 

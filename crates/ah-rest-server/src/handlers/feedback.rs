@@ -36,8 +36,8 @@ use ah_rest_api_contract::{
     FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackDeliveryFeed,
     FeedbackDeliveryFeedItem, FeedbackDeliveryFeedQuery, FeedbackDeliveryState,
     FeedbackExploration, FeedbackFilterQuery, FeedbackLinks, FeedbackListResponse,
-    FeedbackResponse, FeedbackType, RespondToFeedbackRequest, RespondToFeedbackResponse,
-    SessionEvent, SessionLogLevel, WithdrawFeedbackResponse,
+    FeedbackReframes, FeedbackResponse, FeedbackType, RespondToFeedbackRequest,
+    RespondToFeedbackResponse, SessionEvent, SessionLogLevel, WithdrawFeedbackResponse,
 };
 use axum::{
     Extension, Json,
@@ -166,6 +166,7 @@ pub(crate) fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResp
         feedback_type,
         question: record.question.clone(),
         options,
+        questions: parse_record_questions(record),
         attachments,
         context: record.context.clone(),
         content_dir: record.content_dir.clone(),
@@ -183,7 +184,17 @@ pub(crate) fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResp
         origin: crate::feedback_channels::recorded_origin(record),
         delivery: crate::feedback_channels::recorded_delivery(record),
         exploration: recorded_exploration(record),
+        reframes: recorded_reframes(record),
     }
+}
+
+/// The item a request reframes, as its creator sent it, read back as the
+/// wire type; absent, like the other JSON columns, when it does not parse.
+fn recorded_reframes(record: &FeedbackRequestRecord) -> Option<FeedbackReframes> {
+    record
+        .reframes
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
 /// The exploration stored on a request, read back as the wire type.
@@ -226,6 +237,16 @@ fn parse_record_options(
 ) -> Option<Vec<ah_rest_api_contract::FeedbackOption>> {
     record.options.as_ref().and_then(|value| {
         serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackOption>>(value.clone()).ok()
+    })
+}
+
+/// The related questions recorded on a request (`specs/Agent-Feedback.md`
+/// § "Related options"); `None` on a request that asks none.
+pub(crate) fn parse_record_questions(
+    record: &FeedbackRequestRecord,
+) -> Option<Vec<ah_rest_api_contract::FeedbackQuestion>> {
+    record.questions.as_ref().and_then(|value| {
+        serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackQuestion>>(value.clone()).ok()
     })
 }
 
@@ -843,6 +864,7 @@ pub async fn create_feedback_for_task(
         links,
         origin: Some(origin),
         delivery: crate::feedback_channels::recorded_delivery(&record),
+        reframes: recorded_reframes(&record),
     }))
 }
 
@@ -853,6 +875,11 @@ pub async fn create_feedback_for_task(
 /// (`handlers::operations`), so a wait raises exactly the request a Manager
 /// would: the same validation, the same recorded origin (refused, never
 /// defaulted, when the task has none), the same channel delivery.
+///
+/// A `reframes` the caller sends is stored as sent, once the inbox item it
+/// names is an item of the caller's organization (`400` otherwise;
+/// `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Nothing
+/// else about it is checked.
 pub(crate) async fn create_task_feedback(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -863,6 +890,15 @@ pub(crate) async fn create_task_feedback(
     ah_rest_api_contract::channels::ChannelOrigin,
 )> {
     request.validate_contract().map_err(ServerError::BadRequest)?;
+    if let Some(reframes) = request.reframes.as_ref() {
+        let item = &reframes.inbox_item_id;
+        if !crate::handlers::inbox::item_in_organization(state, tenant_ctx, item).await? {
+            return Err(ServerError::BadRequest(format!(
+                "`reframes` names inbox item {item}, which is not an item of this \
+                 organization's inbox"
+            )));
+        }
+    }
     let task_id = task_id.to_string();
 
     // The request returns on the channel its task arrived on. The origin is
@@ -882,13 +918,17 @@ pub(crate) async fn create_task_feedback(
 
     // Convert options from Vec<FeedbackOption> to serde_json::Value
     let options_json = serialize_optional_json(request.options.as_ref(), "options")?;
+    let questions_json = serialize_optional_json(request.questions.as_ref(), "questions")?;
     let attachments_json = serialize_optional_json(request.attachments.as_ref(), "attachments")?;
 
     let params = CreateFeedbackRequestParams {
         task_id: task_id.clone(),
         feedback_type: contract_to_db_feedback_type(&request.feedback_type),
-        question: request.question.clone(),
+        // A related-options request may leave `question` out; it is listed
+        // under its first question's text.
+        question: request.display_question(),
         options: options_json,
+        questions: questions_json,
         attachments: attachments_json,
         context: request.context.clone(),
         session_id: request.session_id.clone(),
@@ -899,7 +939,14 @@ pub(crate) async fn create_task_feedback(
     };
 
     let store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
-    let record = store.create(&params).await?;
+    let record = match request.reframes.as_ref() {
+        Some(reframes) => {
+            let reframes_json = serde_json::to_value(reframes)
+                .map_err(|e| ServerError::Internal(format!("Failed to serialize reframes: {e}")))?;
+            store.create_reframing(&params, &reframes_json).await?
+        }
+        None => store.create(&params).await?,
+    };
     let record = crate::feedback_channels::deliver(
         &delivery_ctx,
         tenant_ctx,
@@ -941,6 +988,7 @@ pub async fn list_feedback_for_task(
         origin_channel: None,
         limit: filters.limit,
         offset: filters.offset,
+        ..FeedbackRequestFilter::default()
     };
 
     let records = store.list(&filter).await?;
@@ -982,6 +1030,7 @@ pub(crate) async fn feedback_of_sessions(
             origin_channel: None,
             limit: None,
             offset: None,
+            ..FeedbackRequestFilter::default()
         };
         records.extend(store.list(&filter).await?);
     }
@@ -1145,8 +1194,12 @@ pub async fn respond_to_feedback(
 
     let feedback_type = db_to_contract_feedback_type(&existing.feedback_type);
     let options = parse_record_options(&existing);
+    // A related-options request's answers are checked against its questions'
+    // requirements, and a broken one is refused naming the requirement
+    // (specs/Agent-Feedback.md § "Related options").
+    let questions = parse_record_questions(&existing);
     request
-        .validate_for_feedback(feedback_type, options.as_deref())
+        .validate_for_request(feedback_type, options.as_deref(), questions.as_deref())
         .map_err(ServerError::BadRequest)?;
 
     // Annotations (`response.annotations`) are resolved against the request

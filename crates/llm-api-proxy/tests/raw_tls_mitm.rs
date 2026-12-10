@@ -1627,3 +1627,276 @@ async fn raw_tls_mitm_local_connect_passthrough_unchanged() {
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     mitm_task.abort();
 }
+
+/// Complete a TLS handshake with the listener at `addr` for `server_name`,
+/// trusting only `ca_pem`, and return the DER of the leaf it presented.
+async fn handshake_leaf(
+    addr: SocketAddr,
+    server_name: &str,
+    ca_pem: &str,
+) -> std::io::Result<Vec<u8>> {
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut ca_pem.as_bytes()) {
+        roots.add(cert.expect("CA PEM")).expect("trust the CA");
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("client tls protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await?;
+    let name = ServerName::try_from(server_name.to_string()).expect("server name");
+    let tls = timeout(
+        Duration::from_secs(10),
+        TlsConnector::from(Arc::new(config)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("TLS handshake timed out"))??;
+    let leaf = tls.get_ref().1.peer_certificates().expect("a peer certificate")[0].to_vec();
+    Ok(leaf)
+}
+
+/// The local capture listener with one route, `api.githubcopilot.test`, as
+/// the shared-address tests below use it (`collection_mode` set for the
+/// collection-mode variant).
+async fn bind_shared_address_mitm(
+    ca_cert_path: std::path::PathBuf,
+    ca_key_path: std::path::PathBuf,
+    collection_mode: Option<Arc<llm_api_proxy::collection_mode::CollectionGuard>>,
+) -> TlsMitmProxy {
+    TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path,
+        ca_key_path,
+        routes: HashMap::from([(
+            "api.githubcopilot.test".to_string(),
+            MitmRoute {
+                upstream_base_url: "https://localhost:9".to_string(),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: None,
+        enable_http2: true,
+        capture_tx: None,
+        event_tx: None,
+        request_shield_runtime: None,
+        response_rehydrator: None,
+        telemetry: None,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        allowlist: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
+        request_record_tee: None,
+        capture_attribution: Default::default(),
+        account_cache: Default::default(),
+        monitor_bootstrap: None,
+        spend_gate: None,
+        notification_injector: None,
+        task_tracker: None,
+        collection_mode,
+    })
+    .await
+    .expect("bind mitm")
+}
+
+/// Two host names served at one address, as Copilot CLI's
+/// `api.githubcopilot.com` and `api.individual.githubcopilot.com` are: the
+/// command-trace shim redirects by address, so a connection for the host
+/// with no route reaches the listener too. Each must get a certificate for
+/// its own name: the routed host the listener's leaf, verified against the
+/// capture CA; the unrouted one its own server's certificate, verified
+/// against that server's CA, because the listener routes the connection by
+/// its SNI and relays it unopened
+/// (`issues/2026-12-08-copilot-cli-fails-tls-under-transparent-capture-on-the-individual-plan-host.org`).
+/// Before the fix the second handshake failed: the listener answered every
+/// SNI with the routed host's certificate ("hostname mismatch").
+#[tokio::test]
+async fn raw_tls_mitm_gives_each_sni_on_a_shared_address_its_own_certificate() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    // The unrouted host's own TLS server, under a CA of its own.
+    let other_ca = generate_ca("other-host-test-ca").expect("generate other ca");
+    let other_leaf = issue_server_certificate(
+        &other_ca.cert_pem,
+        &other_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue the other host's leaf");
+    let other_leaf_der = other_leaf.cert_der.clone();
+    let other_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("other tls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from(other_leaf.cert_der),
+                CertificateDer::from(other_ca.cert_der.clone()),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(other_leaf.key_der)),
+        )
+        .expect("other tls config");
+    let other_acceptor = TlsAcceptor::from(Arc::new(other_config));
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let other_task = tokio::spawn(async move {
+        let (stream, _) = other.accept().await.expect("accept the relayed connection");
+        let _tls = other_acceptor.accept(stream).await.expect("the other host's handshake");
+    });
+
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, None)
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    // The routed name: the listener's own leaf, valid for that name.
+    let routed = handshake_leaf(mitm_addr, "api.githubcopilot.test", &mitm_ca.cert_pem)
+        .await
+        .expect("the routed host's handshake verifies against the capture CA");
+    assert_ne!(routed, other_leaf_der);
+
+    // The other name at the same address: its own server's leaf.
+    let unrouted = handshake_leaf(mitm_addr, "localhost", &other_ca.cert_pem)
+        .await
+        .expect("the unrouted host's handshake verifies against its own CA");
+    assert_eq!(
+        unrouted, other_leaf_der,
+        "the unrouted host presented its own certificate"
+    );
+    timeout(Duration::from_secs(10), other_task)
+        .await
+        .expect("the other host timed out")
+        .expect("the other host panicked");
+
+    // Negative control: the unrouted name never gets the capture CA's leaf.
+    let refused = handshake_leaf(mitm_addr, "localhost", &mitm_ca.cert_pem).await;
+    assert!(
+        refused.is_err(),
+        "the unrouted host is not intercepted: {refused:?}"
+    );
+    mitm_task.abort();
+}
+
+/// Collection mode forwards nothing it cannot inspect, so a redirected
+/// connection whose SNI names an unrouted host is refused, never relayed:
+/// the handshake fails, the refusal is counted as a `CONNECT` to that host,
+/// and the host's own server is never dialled
+/// (`specs/LLM-Request-Capture.md` § Transparent interpose/MITM path, step 4).
+#[tokio::test]
+async fn raw_tls_mitm_collection_mode_refuses_an_unrouted_sni() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let guard = Arc::new(
+        llm_api_proxy::collection_mode::CollectionGuard::new("codex", None)
+            .expect("collection guard"),
+    );
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, Some(guard.clone()))
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let refused = handshake_leaf(mitm_addr, "localhost", &mitm_ca.cert_pem).await;
+    assert!(refused.is_err(), "the unrouted SNI is refused: {refused:?}");
+    let refusals = guard.refused();
+    assert!(
+        refusals.iter().any(|entry| entry.host == "localhost"),
+        "the refusal is counted for the SNI's host: {refusals:?}"
+    );
+    assert!(
+        timeout(Duration::from_millis(500), other.accept()).await.is_err(),
+        "collection mode never dials the unrouted host"
+    );
+    // The routed name is still intercepted.
+    handshake_leaf(mitm_addr, "api.githubcopilot.test", &mitm_ca.cert_pem)
+        .await
+        .expect("the routed host's handshake verifies against the capture CA");
+    mitm_task.abort();
+}
+
+/// A client that starts a ClientHello and never finishes it does not hold a
+/// listener task forever: the SNI read is bounded (10 s) and the connection
+/// is then closed without being relayed or intercepted.
+#[tokio::test]
+async fn raw_tls_mitm_closes_a_stalled_client_hello() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, None)
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let mut client = TcpStream::connect(mitm_addr).await.expect("connect");
+    // A handshake record announcing 512 bytes, of which only 9 are sent.
+    client
+        .write_all(&[22, 3, 1, 2, 0, 1, 0, 1, 252])
+        .await
+        .expect("write a partial ClientHello");
+    let mut buffer = [0_u8; 64];
+    let read = timeout(Duration::from_secs(20), client.read(&mut buffer))
+        .await
+        .expect("the listener closes a stalled ClientHello within its bound");
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "the connection is closed, not answered: {read:?}"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), other.accept()).await.is_err(),
+        "a stalled connection is not relayed"
+    );
+    mitm_task.abort();
+}
+
+/// A client that connects and sends nothing, or stops inside the `CONNECT `
+/// prefix, does not hold a listener task forever either: the deadline that
+/// bounds the ClientHello covers the first bytes (10 s from accept), and the
+/// connection is then closed without being relayed or intercepted.
+#[tokio::test]
+async fn raw_tls_mitm_closes_a_connection_that_sends_no_prefix() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+    let other = TcpListener::bind("127.0.0.1:0").await.expect("bind the other host");
+    let other_port = other.local_addr().expect("other addr").port();
+    let mitm = bind_shared_address_mitm(mitm_ca_cert_path, mitm_ca_key_path, None)
+        .await
+        .with_unrouted_tls_port(other_port);
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    // One client sends nothing at all (the first `peek` blocks); the other
+    // sends the start of a `CONNECT` request and stops (every `peek` returns
+    // the same short read at once). Both run against the same bound.
+    let mut silent = TcpStream::connect(mitm_addr).await.expect("connect silent");
+    let mut partial = TcpStream::connect(mitm_addr).await.expect("connect partial");
+    partial.write_all(b"CONN").await.expect("write a partial prefix");
+    for (name, client) in [("silent", &mut silent), ("partial prefix", &mut partial)] {
+        let mut buffer = [0_u8; 64];
+        let read = timeout(Duration::from_secs(20), client.read(&mut buffer))
+            .await
+            .unwrap_or_else(|_| panic!("the listener closes the {name} client within its bound"));
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the {name} connection is closed, not answered: {read:?}"
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(200), other.accept()).await.is_err(),
+        "a connection without a prefix is not relayed"
+    );
+    mitm_task.abort();
+}

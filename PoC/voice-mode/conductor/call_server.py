@@ -81,7 +81,10 @@ the loopback only. One call at a time, labs or engine.
       {"type": "prepare", "kind": "urgent"|"call_request"|"inbox", "talker"?, "title", "situation"?,
        "why_now"?, "questions"?, "brief", "summary", "identifiers"?, "terms"?, "summary_bg"?,
        "items"?: [{"title", "brief", "summary", "situation"?, "identifiers"?, "terms"?}],
-       "arm"?: "reset"|"long", "order"?: [permutation], "record"?: {"keep_audio": bool}}
+       "arm"?: "reset"|"long", "order"?: [permutation], "record"?: {"keep_audio": bool},
+       "delegated"?: bool}              items take "delegated"? too. true: the user has delegated
+                                        the decision (a standing authorization the hub holds), so
+                                        a verdict that records one is sent as decided
                                         when the call starts ringing: the talker is warmed and the
                                         opening made; "brief" goes to the thinking assistant, "summary"
                                         to the talker, "identifiers" and "terms" to the STT prompt; an
@@ -89,7 +92,10 @@ the loopback only. One call at a time, labs or engine.
                                         recorded); no talker: the cascade
       {"type": "answer"}                the call starts; audio is taken only after it
       binary: microphone PCM16 mono at 16 kHz
-      {"type": "hangup"}                before the answer it ends the ring; after, the call (client_closed)
+      {"type": "hangup", "reason"?}     before the answer it ends the ring; after, the call, with
+                                        "reason" when it is one of the call's end reasons (the hub
+                                        sends user_requested for the user's Hang up, API.md), else
+                                        client_closed
       {"type": "ping", "id", "t"} | {"type": "player_stats", ...}   the answering surface's, as the page's
       {"type": "verdict_answer", "n", "action": "confirm"|"discard", "text"?}   kept in the record
       {"type": "next"|"back"|"skip"}    the inbox commands, ignored until approved (call-surfaces question 2)
@@ -98,8 +104,12 @@ the loopback only. One call at a time, labs or engine.
        "preparing"|"ready"|"failed"|"none", "secs"?, "opening_secs"?, "error"?}
       the call's events, as the page gets them (state, transcript, finding, brain, timing with
       prepared on the opening's, decision, open, item, item_done, ended), and pong
-      {"type": "verdict", "n": null|item, "state": "written"|"failed", "text"?, "error"?}
-                                        after the end, once the verdict is written (if the socket is open)
+      {"type": "verdict", "n": null|item, "state": "written"|"failed", "text"?, "error"?,
+       "confidence"?: null|{"level": "high"|"medium"|"low", "turns": [n]}, "delegated"?: bool}
+                                        after the end, once the verdict is written (if the socket is open);
+                                        a written one carries its confidence (null when it states no
+                                        level) and delegated: true when the call or item was delegated
+                                        and the verdict records a decision (verdict_fields.py)
       {"type": "error", "message"}      a frame refused; the call goes on
       binary: the talker's audio, PCM16 mono at 24 kHz, 20 ms per message
     The socket closing ends the ring (hub_closed) or the call (client_closed). A
@@ -128,11 +138,12 @@ from typing import Awaitable, Callable
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from audio_io import FRAME_BYTES
-from call_mode import LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
+from call_mode import END_REASONS, LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
 from talker_prompts import brief_item
 from call_record import CallRecord
 from talker_choices import BUILT_IN, find, public
 from talker_choices import DEFAULT as DEFAULT_TALKER
+from verdict_fields import verdict_fields
 
 # The live responders the page can choose per call (answers of 2026-11-25,
 # Q2 (c)): the built-in ones, plus any from --talkers (talker_choices.py; VMP's
@@ -208,6 +219,10 @@ class Brief:
     # the glossary prompt.
     terms: list = field(default_factory=list)
     summary_bg: str | None = None  # the summary in Bulgarian, for a Bulgarian talker (summary_for)
+    # The user has delegated this decision (Voice-Channel.md, "How it ends": a narrow
+    # standing authorization), so a verdict that records one is sent as decided
+    # (verdict_fields.py). Only the hub knows it; prepare's "delegated", default false.
+    delegated: bool = False
 
 
 @dataclass
@@ -721,7 +736,7 @@ class CallServer:
             elif kind == "hangup":
                 if self.ring is ring:
                     if ring.answered_by is ws:
-                        await self._finish("client_closed")
+                        await self._finish(_hangup_reason(m))
                     else:
                         await self._end_ring("hub_hangup")
             elif kind == "verdict_answer":
@@ -1116,9 +1131,14 @@ class CallServer:
             if reply.get("status") != "completed" or not text:
                 raise RuntimeError(reply.get("error") or f"no verdict (status {reply.get('status')})")
             ring.record.write_verdict(text + "\n", item=item)
-            outcome.update(status="written", secs=round(time.time() - started, 3))
+            # The review's confidence and "Recorded as decided" (WCALL-AREQ5), read from the
+            # verdict; delegation is the brief's, the call's or this item's (n is 1-based).
+            brief = ring.brief if item is None else ring.items[item - 1]
+            fields = verdict_fields(text, brief.delegated)
+            outcome.update(status="written", secs=round(time.time() - started, 3), **fields)
             self.log(f"{ring.call_id}: {name} written")
-            await self._tell_engine(ring, {"type": "verdict", "n": item, "state": "written", "text": text + "\n"})
+            await self._tell_engine(ring, {"type": "verdict", "n": item, "state": "written", "text": text + "\n",
+                                           **fields})
         except Exception as e:  # noqa: BLE001 - recorded; the call has already ended
             outcome.update(status="failed", error=f"{type(e).__name__}: {e}"[:300],
                            secs=round(time.time() - started, 3))
@@ -1167,6 +1187,17 @@ def _is_loopback(remote) -> bool:
         return False
 
 
+def _hangup_reason(m) -> str:
+    """The end reason of the hub's `hangup` after the answer: the frame's `reason`
+    when it is one of the call's end reasons (call_mode.END_REASONS), else
+    client_closed. The hub sends user_requested for the user's Hang up
+    (specs/REST-Service/API.md, `POST /api/v1/voice/calls/{callId}/hangup`); a
+    frame without a reason, or with one the call does not know, keeps the
+    behaviour before reasons were read, so a hang-up always ends the call."""
+    reason = m.get("reason")
+    return reason if isinstance(reason, str) and reason in END_REASONS else "client_closed"
+
+
 def _engine_brief(m, kind, where) -> Brief:
     """A Brief from a `prepare` frame or one of its items; ValueError naming the field."""
     if not isinstance(m, dict):
@@ -1195,7 +1226,10 @@ def _engine_brief(m, kind, where) -> Brief:
     # publisher gave none. Without one, null or empty, the talker is briefed with
     # the whole brief (call-surfaces question 3).
     summary = text("summary", required=False) or markdown
-    return Brief(kind=kind, title=text("title"), situation=text("situation", required=False) or "",
+    delegated = m.get("delegated", False)
+    if not isinstance(delegated, bool):
+        raise ValueError(f"{where}delegated must be true or false")
+    return Brief(delegated=delegated, kind=kind, title=text("title"), situation=text("situation", required=False) or "",
                  questions=questions, markdown=markdown, summary=summary,
                  why_now=text("why_now", required=False), identifiers=strings("identifiers"),
                  terms=strings("terms"), summary_bg=text("summary_bg", required=False))
