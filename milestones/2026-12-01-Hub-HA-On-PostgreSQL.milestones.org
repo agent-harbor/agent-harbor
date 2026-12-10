@@ -595,18 +595,22 @@
    :END:
 
 *** Deliverables
-    - [ ] G1: startup reconciliation interrupts only the sessions whose lease names this node, and adopts sessions whose owner's lease has expired. Running sessions are leased in =server_nodes= with database time (M4 leases; M18's reconnecting-lease rule).
+    - [X] G1: startup reconciliation interrupts only the sessions whose lease names this node, and adopts sessions whose owner's lease has expired. Running sessions are leased in =server_nodes= with database time (M4 leases; M18's reconnecting-lease rule).
+      Ownership follows the claiming executor: the replica whose executor claims a queued session owns it, in the claim's own transaction, whichever replica inserted it; until a claim, the inserting replica owns it. Both startup passes, the database reconciliation and the recording aggregator's, are limited to owned sessions. A node with no lease row counts as expired. Running, provisioning and resuming sessions with no owner, which a single-node hub leaves after a cutover (it records none), are adopted by the first replica to start, exactly once, and reconciled after the reconnect grace if still owned then. A resume takes ownership as a claim does.
     - [ ] G5 and FHA-AREQ8: each singleton job under a lease with a fencing term, through M14's explicit mode switch set to DB-claimed active-active and M11's =DbClaimedShardExecutor=. M17's =inventory_leases= is a prerequisite and is pulled forward.
+      The lease is a row of a dedicated =singleton_leases= table, fenced on =(owner_node, term)= with database-time deadlines, not M11's =DbClaimedShardExecutor=, which only appends session events: a singleton kept as a =shards= row would be taken over by the crash-recovery loop as a crashed session shard (accepted by hub-ha, 2026-12-01).
     - [ ] G7: =AH_NODE_ID= and =AH_DEPLOYMENT_ID= required (refused when missing) in multi-replica mode. The PID file and volume check are per node.
-    - [ ] Pre-warm dedupe by a unique key instead of list-then-create.
+    - [X] Pre-warm dedupe by a unique key instead of list-then-create (=prewarm_claims=; test =two_prewarmers_on_one_database_warm_each_fire_once=).
 
 *** Verification
     - test_name: restarting_one_replica_leaves_the_others_sessions_running
       description: Two ah server processes on one PostgreSQL database each run sessions; restarting B leaves A's sessions running and B's sessions are re-adopted or resumed, never marked interrupted while their lease is live.
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/hub_ha_replicas.rs
     - test_name: each_singleton_runs_once_across_two_replicas
       description: With two replicas, each singleton job's effects carry a single fencing term at a time; killing the holder moves the job to the other replica within one lease period.
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/hub_ha_replicas.rs
 
 ** FHA-M9: Requests reach the daemon or executor wherever it is connected
    :PROPERTIES:
