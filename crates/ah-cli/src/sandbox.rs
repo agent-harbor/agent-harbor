@@ -9762,8 +9762,19 @@ mod tests {
         config: &ah_config_types::sandbox_profiles::EffectiveConfig,
         host: SandboxHostCapacity,
     ) -> SandboxConfig {
+        let resolved = resolved_for_test(args, config, host);
+        SandboxRunArgs::admitted_config(&resolved).expect("lowers").settings
+    }
+
+    /// The spec `args` resolves to on `host`, against `config` and no
+    /// environment.
+    fn resolved_for_test(
+        args: &SandboxRunArgs,
+        config: &ah_config_types::sandbox_profiles::EffectiveConfig,
+        host: SandboxHostCapacity,
+    ) -> crate::sandbox_selection::ResolvedSandbox {
         let extra = args.extra_selections();
-        let resolved = crate::sandbox_selection::resolve_invocation_on(
+        crate::sandbox_selection::resolve_invocation_on(
             crate::sandbox_selection::SandboxInvocation {
                 selection: &args.selection,
                 overrides: &args.overrides,
@@ -9775,8 +9786,7 @@ mod tests {
             &|_| None,
             host,
         )
-        .expect("resolves");
-        SandboxRunArgs::admitted_config(&resolved).expect("lowers").settings
+        .expect("resolves")
     }
 
     /// The delegated-scope relaunch passes ah's own argv through
@@ -10345,22 +10355,77 @@ mod tests {
         effective.validate().expect("default sandbox CLI config should validate");
     }
 
+    /// The admission refusal `args` gets from `ah sandbox`
+    /// (`sandbox_field_not_enforced`), which must name `field`.
+    #[cfg(target_os = "linux")]
+    fn assert_refused_naming(args: &SandboxRunArgs, field: &str) {
+        let resolved = resolved_for_test(args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+        let refused = SandboxRunArgs::admitted_config(&resolved)
+            .expect_err("a value no Linux local launcher enforces is refused");
+        assert_eq!(
+            refused.ids(),
+            vec![crate::sandbox_selection::NOT_ENFORCED_ID]
+        );
+        assert!(
+            refused.to_string().contains(&format!("`{field}`")),
+            "{refused}"
+        );
+    }
+
+    /// Explicit `--allow-containers`, `--allow-vms` and `--allow-kvm` values
+    /// reach the lowered settings in place of the profile's defaults
+    /// (`--allow-kvm yes` against its default off). On Linux `local`,
+    /// `--allow-containers no` and `--allow-vms no` are refused before they
+    /// are lowered, since no launcher enforces them (SBP-M4), so there each
+    /// is checked to be refused naming its field; elsewhere they are lowered
+    /// as given.
     #[test]
     #[serial_test::parallel(env)]
     fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
         let mut args = sandbox_run_args_for_test();
-        args.overrides.allow_containers = Some(false);
-        args.overrides.allow_vms = Some(false);
-        args.overrides.allow_kvm = Some(false);
+        args.overrides.allow_containers = Some(true);
+        args.overrides.allow_vms = Some(true);
+        args.overrides.allow_kvm = Some(true);
 
         let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
-        assert_eq!(effective.containers, Some(false));
-        assert_eq!(effective.vm, Some(false));
-        assert_eq!(effective.allow_kvm, Some(false));
-        effective.validate().expect("explicit VM disable should validate");
+        assert_eq!(effective.containers, Some(true));
+        assert_eq!(effective.vm, Some(true));
+        assert_eq!(effective.allow_kvm, Some(true));
+        effective.validate().expect("explicit nesting overrides should validate");
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_containers = Some(false);
+            assert_refused_naming(&args, "nesting.containers");
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_vms = Some(false);
+            assert_refused_naming(&args, "nesting.vms");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_containers = Some(false);
+            args.overrides.allow_vms = Some(false);
+            args.overrides.allow_kvm = Some(false);
+
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+
+            assert_eq!(effective.containers, Some(false));
+            assert_eq!(effective.vm, Some(false));
+            assert_eq!(effective.allow_kvm, Some(false));
+            effective.validate().expect("explicit VM disable should validate");
+        }
     }
 
+    /// `--allow-kvm yes` implies VM workloads even under `--allow-vms no`.
+    /// On Linux `local`, `--allow-vms no` is refused before it is lowered
+    /// (no launcher reads it, SBP-M4), so there the pair is checked to be
+    /// refused naming `nesting.vms`; the implication itself is checked on
+    /// the lowering by `sandbox_selection`'s
+    /// `kvm_implies_vms_in_the_lowered_settings`.
     #[test]
     #[serial_test::parallel(env)]
     fn sandbox_run_allow_kvm_implies_allow_vms() {
@@ -10368,15 +10433,21 @@ mod tests {
         args.overrides.allow_vms = Some(false);
         args.overrides.allow_kvm = Some(true);
 
-        let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+        #[cfg(target_os = "linux")]
+        assert_refused_naming(&args, "nesting.vms");
+        #[cfg(not(target_os = "linux"))]
+        {
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
-        assert_eq!(
-            effective.vm,
-            Some(true),
-            "--allow-kvm yes should imply VM workloads are allowed"
-        );
-        assert_eq!(effective.allow_kvm, Some(true));
-        effective.validate().expect("kvm with implied vm validates");
+            assert_eq!(
+                effective.vm,
+                Some(true),
+                "--allow-kvm yes should imply VM workloads are allowed"
+            );
+            assert_eq!(effective.allow_kvm, Some(true));
+            effective.validate().expect("kvm with implied vm validates");
+        }
     }
 
     #[test]

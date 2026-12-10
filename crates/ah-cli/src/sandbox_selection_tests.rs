@@ -228,6 +228,29 @@ fn every_override_flag_reaches_the_spec() {
     assert_eq!(again.overrides, cli.overrides);
 }
 
+/// Exposing `/dev/kvm` implies VM workloads in the lowered `[sandbox]`
+/// settings, whatever `--allow-vms` says, as the `[sandbox]` validation
+/// (`allow-kvm` requires `vm`) expects. Checked on the lowering itself,
+/// since Linux `local` admission refuses `--allow-vms no` before it lowers
+/// (SBP-M4). Control: without `--allow-kvm yes`, `--allow-vms no` lowers to
+/// `vm` off, so the `vm` on is the implication.
+#[test]
+fn kvm_implies_vms_in_the_lowered_settings() {
+    let resolved = resolve(&["--allow-vms", "no", "--allow-kvm", "yes"]).expect("resolves");
+    assert!(!resolved.spec.nesting.vms && resolved.spec.nesting.kvm);
+    let settings = sandbox_settings(&resolved.spec, &sensitive_data_paths());
+    assert_eq!(
+        settings.vm,
+        Some(true),
+        "--allow-kvm yes implies VM workloads"
+    );
+    assert_eq!(settings.allow_kvm, Some(true));
+    settings.validate().expect("kvm with implied vm validates");
+    let resolved = resolve(&["--allow-vms", "no"]).expect("resolves");
+    let settings = sandbox_settings(&resolved.spec, &sensitive_data_paths());
+    assert_eq!(settings.vm, Some(false), "control: --allow-vms no alone");
+}
+
 #[test]
 fn a_tighten_only_profile_refuses_a_widening_flag_naming_it() {
     let refused = resolve(&[
