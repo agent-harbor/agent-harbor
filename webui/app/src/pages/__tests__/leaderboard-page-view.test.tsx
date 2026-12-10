@@ -1,0 +1,144 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The leaderboard page as rendered: the production View over the production
+ * ViewModel and the stand-in services (WTA-AREQ3). Its loading, error and
+ * empty states are distinct (ARENA-28, ARENA-29), its headers sort with
+ * `aria-sort` (ARENA-22), and coding has a task-type filter (ARENA-21).
+ */
+
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  CODING_RATINGS,
+  RESEARCH_RATINGS,
+  STAND_IN_LEADERBOARDS,
+  createStandInLeaderboardServices,
+  type StandInLeaderboardOptions,
+} from '../../stand-ins/arena';
+import { LeaderboardPageView } from '../leaderboard/LeaderboardPageView';
+import {
+  createLeaderboardPageVM,
+  type LeaderboardPageOptions,
+} from '../leaderboard/leaderboard-page-vm';
+import type { LeaderboardServices } from '../leaderboard/services';
+
+afterEach(cleanup);
+
+/** Each test's own log, written on every run (AGENTS.md "Test writing guidelines"). */
+function writeTestLog(name: string, lines: string[]): string {
+  const dir = resolve(process.cwd(), 'test-results', 'logs');
+  mkdirSync(dir, { recursive: true });
+  const path = resolve(dir, `leaderboard-page-view-${name}-${randomUUID()}.log`);
+  writeFileSync(path, `${lines.join('\n')}\n`);
+  return path;
+}
+
+function renderPage(
+  options: LeaderboardPageOptions = {},
+  services: LeaderboardServices | StandInLeaderboardOptions = {},
+) {
+  const resolved =
+    'readLeaderboard' in services ? services : createStandInLeaderboardServices(services);
+  return render(() => {
+    const vm = createLeaderboardPageVM(resolved, options);
+    return <LeaderboardPageView {...vm} />;
+  });
+}
+
+const headerOf = (label: string) => screen.getByRole('columnheader', { name: new RegExp(label) });
+
+describe('LeaderboardPageView', () => {
+  it('a failed read shows the error banner with Retry, never the empty board', async () => {
+    let fail = true;
+    renderPage(
+      { category: 'coding' },
+      {
+        readLeaderboard: async () => {
+          if (fail) throw new Error('The hub answered 503');
+          return STAND_IN_LEADERBOARDS.coding!;
+        },
+      },
+    );
+    const banner = await screen.findByTestId('leaderboard-error');
+    writeTestLog('error', [banner.textContent ?? '']);
+    expect(banner.getAttribute('role')).toBe('alert');
+    expect(banner.textContent).toContain('The hub answered 503');
+    expect(screen.queryByText('No battles yet')).toBeNull();
+    expect(screen.queryByTestId('leaderboard-table')).toBeNull();
+
+    fail = false;
+    fireEvent.click(within(banner).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByTestId('leaderboard-error')).toBeNull());
+    expect(screen.getAllByRole('row')).toHaveLength(CODING_RATINGS.length + 1);
+
+    // A failed later read keeps the rows under the banner, marked stale with their time.
+    fail = true;
+    // Away to another period and back: the return reads again, and that read fails.
+    fireEvent.change(screen.getByLabelText('Period'), { target: { value: '30d' } });
+    fireEvent.change(screen.getByLabelText('Period'), { target: { value: 'all' } });
+    const stale = await screen.findByTestId('leaderboard-error');
+    expect(stale.textContent).toContain(STAND_IN_LEADERBOARDS.coding!.lastUpdated);
+    expect(screen.getByTestId('leaderboard-table').hasAttribute('data-stale')).toBe(true);
+    expect(screen.queryByText('No battles yet')).toBeNull();
+  });
+
+  it('shows skeleton rows while the first read runs, and the empty board only after an empty read', async () => {
+    renderPage({ category: 'coding' }, { pending: true });
+    const table = screen.getByTestId('leaderboard-table');
+    expect(table.getAttribute('aria-busy')).toBe('true');
+    expect(table.querySelectorAll('[data-skeleton]').length).toBeGreaterThan(0);
+    expect(screen.queryByText('No battles yet')).toBeNull();
+    cleanup();
+
+    // Control: a read that succeeds with no ratings is the empty board.
+    renderPage({ category: 'coding' }, { empty: true });
+    expect(await screen.findByText('No battles yet')).toBeTruthy();
+    expect(screen.queryByTestId('leaderboard-error')).toBeNull();
+  });
+
+  it('sorts by a clicked header, which names its direction in aria-sort', async () => {
+    renderPage({ category: 'coding' });
+    await screen.findByText(CODING_RATINGS[0]!.modelName);
+    expect(headerOf('ELO').getAttribute('aria-sort')).toBe('descending');
+    expect(headerOf('Win rate').hasAttribute('aria-sort')).toBe(false);
+
+    fireEvent.click(within(headerOf('Win rate')).getByRole('button'));
+    expect(headerOf('Win rate').getAttribute('aria-sort')).toBe('descending');
+    expect(headerOf('ELO').hasAttribute('aria-sort')).toBe(false);
+    const rows = screen.getAllByRole('row').slice(1);
+    const rate = (r: (typeof CODING_RATINGS)[number]) => r.wins / r.battles;
+    const best = [...CODING_RATINGS].sort((a, b) => rate(b) - rate(a))[0]!;
+    expect(rows[0]!.getAttribute('data-model-id')).toBe(best.modelId);
+    // The row keeps its ELO rank.
+    const rank = CODING_RATINGS.indexOf(best) + 1;
+    expect(within(rows[0]!).getByLabelText(`Rank ${rank}`)).toBeTruthy();
+
+    fireEvent.click(within(headerOf('Win rate')).getByRole('button'));
+    expect(headerOf('Win rate').getAttribute('aria-sort')).toBe('ascending');
+  });
+
+  it('filters coding by task type; Research has its own ratings and no coding filters', async () => {
+    renderPage({ category: 'coding' });
+    await screen.findByText(CODING_RATINGS[0]!.modelName);
+    const taskType = screen.getByLabelText('Task type') as HTMLSelectElement;
+    expect([...taskType.options].map(o => o.value)).toEqual([
+      'all',
+      'bug-fix',
+      'feature',
+      'refactor',
+      'test-writing',
+    ]);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Research' }));
+    expect(await screen.findByText(RESEARCH_RATINGS[0]!.modelName)).toBeTruthy();
+    expect(screen.queryByLabelText('Task type')).toBeNull();
+    expect(screen.queryByLabelText('Language')).toBeNull();
+  });
+});

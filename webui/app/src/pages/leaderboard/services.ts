@@ -9,12 +9,16 @@
  */
 
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
+import type { CodingTaskType } from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
 
 import type { LeaderboardTimeRange } from './LeaderboardPageView';
 
 export interface LeaderboardFilters {
   category: ArenaCategory;
+  /** A programming language, or `all`; the coding category's only (ARENA-21). */
   language: string;
+  /** A task type, or `all`; the coding category's only (ARENA-21). */
+  taskType: CodingTaskType;
   timeRange: LeaderboardTimeRange;
 }
 

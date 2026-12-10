@@ -40,6 +40,21 @@ export const CODING_LANGUAGES = [
 ] as const;
 
 /**
+ * The coding leaderboard's task types (specs/ArenaMode.md, Coding
+ * Sub-Categories), `all` first, with their labels.
+ */
+export const CODING_TASK_TYPES = [
+  { id: 'all', label: 'All task types' },
+  { id: 'bug-fix', label: 'Bug fix' },
+  { id: 'feature', label: 'Feature' },
+  { id: 'refactor', label: 'Refactor' },
+  { id: 'test-writing', label: 'Test writing' },
+] as const;
+
+/** A coding task type's id, `all` for every task type. */
+export type CodingTaskType = (typeof CODING_TASK_TYPES)[number]['id'];
+
+/**
  * All leaderboard categories in display order.
  */
 export const LEADERBOARD_CATEGORIES: ArenaCategory[] = [

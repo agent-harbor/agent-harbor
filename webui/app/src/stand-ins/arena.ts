@@ -241,12 +241,60 @@ export const DEEP_THINKING_RATINGS: ModelRating[] = [
   },
 ];
 
+export const RESEARCH_RATINGS: ModelRating[] = [
+  {
+    modelId: 'gemini-deep-research',
+    modelName: 'Gemini Deep Research',
+    provider: 'Google',
+    elo: 1631,
+    battles: 118,
+    wins: 76,
+    losses: 34,
+    ties: 8,
+    trend: 11,
+  },
+  {
+    modelId: 'chatgpt-deep-research',
+    modelName: 'ChatGPT Deep Research',
+    provider: 'OpenAI',
+    elo: 1618,
+    battles: 131,
+    wins: 81,
+    losses: 41,
+    ties: 9,
+    trend: 4,
+  },
+  {
+    modelId: 'claude-research',
+    modelName: 'Claude Research',
+    provider: 'Anthropic',
+    elo: 1596,
+    battles: 104,
+    wins: 61,
+    losses: 36,
+    ties: 7,
+    trend: 7,
+  },
+  {
+    modelId: 'perplexity-deep-research',
+    modelName: 'Perplexity Deep Research',
+    provider: 'Perplexity',
+    elo: 1552,
+    battles: 92,
+    wins: 47,
+    losses: 39,
+    ties: 6,
+    trend: -3,
+  },
+];
+
 const LAST_UPDATED = '2026-04-16 10:30 UTC';
 
 /** Each category's leaderboard. */
 export const STAND_IN_LEADERBOARDS: Partial<Record<ArenaCategory, LeaderboardData>> = {
   coding: { ratings: CODING_RATINGS, totalBattles: 2203, lastUpdated: LAST_UPDATED },
   chat: { ratings: CHAT_RATINGS, totalBattles: 1708, lastUpdated: LAST_UPDATED },
+  research: { ratings: RESEARCH_RATINGS, totalBattles: 445, lastUpdated: LAST_UPDATED },
   'deep-thinking': {
     ratings: DEEP_THINKING_RATINGS,
     totalBattles: 558,
@@ -254,17 +302,32 @@ export const STAND_IN_LEADERBOARDS: Partial<Record<ArenaCategory, LeaderboardDat
   },
 };
 
-/** The leaderboard's stand-in: each category's ratings, or none at all (`empty`). */
+/** How the leaderboard's stand-in answers a read. */
+export interface StandInLeaderboardOptions {
+  /** Every read succeeds with no ratings. */
+  empty?: boolean;
+  /** Every read fails, with this message. */
+  failWith?: string;
+  /** No read ever answers: the page stays loading. */
+  pending?: boolean;
+}
+
+/** The leaderboard's stand-in: each category's ratings, none, a failure, or no answer. */
 export function createStandInLeaderboardServices(
-  options: { empty?: boolean } = {},
+  options: StandInLeaderboardOptions = {},
 ): LeaderboardServices {
   return {
-    readLeaderboard: async ({ category }) =>
-      (options.empty ? undefined : STAND_IN_LEADERBOARDS[category]) ?? {
-        ratings: [],
-        totalBattles: 0,
-        lastUpdated: '',
-      },
+    readLeaderboard: async ({ category }) => {
+      if (options.pending) return new Promise<LeaderboardData>(() => {});
+      if (options.failWith !== undefined) throw new Error(options.failWith);
+      return (
+        (options.empty ? undefined : STAND_IN_LEADERBOARDS[category]) ?? {
+          ratings: [],
+          totalBattles: 0,
+          lastUpdated: '',
+        }
+      );
+    },
   };
 }
 

@@ -2,27 +2,74 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The leaderboard page's ViewModel (WTA-AREQ3): the chosen category, language
- * and time range, and the ratings its services read for them. Choosing a
- * category resets the language, as a language belongs to the coding
- * category's ratings.
+ * The leaderboard page's ViewModel (WTA-AREQ3): the chosen category,
+ * language, task type and time range, the ratings its services read for
+ * them, and the table's sort (specs/Design-System/WebUI/arena-leaderboard.md
+ * ARENA-20..29). Choosing a category resets the language and the task type,
+ * as both belong to the coding category's ratings.
+ *
+ * A read is in one of four states (ARENA-28, ARENA-29): `loading` while a
+ * filter's first read runs, `error` when a read failed (with Retry, never
+ * the empty board; rows from an earlier read of the same filter stay,
+ * marked stale), `empty` when a read succeeded with no ratings, and `ready`.
  */
 
-import type { ArenaCategory } from '@agent-harbor/rest-client';
-import { createResource, createSignal } from 'solid-js';
+import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
+import type { CodingTaskType } from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
+import { batch, createEffect, createMemo, createSignal, on } from 'solid-js';
 
-import type { LeaderboardPageViewProps, LeaderboardTimeRange } from './LeaderboardPageView';
-import type { LeaderboardData, LeaderboardServices } from './services';
+import type {
+  LeaderboardPageViewProps,
+  LeaderboardSort,
+  LeaderboardSortColumn,
+  LeaderboardStatus,
+  LeaderboardTimeRange,
+} from './LeaderboardPageView';
+import type { LeaderboardData, LeaderboardFilters, LeaderboardServices } from './services';
 
 export interface LeaderboardPageOptions {
   category?: ArenaCategory;
   language?: string;
+  taskType?: CodingTaskType;
   timeRange?: LeaderboardTimeRange;
+  /** The table's initial sort; ELO descending by default (ARENA-22). */
+  sort?: LeaderboardSort;
 }
 
-const EMPTY: LeaderboardData = { ratings: [], totalBattles: 0, lastUpdated: '' };
-
 export type LeaderboardPageVM = LeaderboardPageViewProps;
+
+const DEFAULT_SORT: LeaderboardSort = { column: 'elo', direction: 'descending' };
+
+/** A column's first direction: numbers from the highest, names and ranks from the top. */
+const FIRST_DIRECTION: Record<LeaderboardSortColumn, LeaderboardSort['direction']> = {
+  rank: 'ascending',
+  model: 'ascending',
+  provider: 'ascending',
+  elo: 'descending',
+  battles: 'descending',
+  winRate: 'descending',
+  trend: 'descending',
+};
+
+const winRate = (rating: ModelRating) => (rating.battles > 0 ? rating.wins / rating.battles : 0);
+
+/** A column's value of a row, for the sort. */
+const VALUE: Record<LeaderboardSortColumn, (rating: ModelRating, rank: number) => number | string> =
+  {
+    rank: (_, rank) => rank,
+    model: rating => rating.modelName,
+    provider: rating => rating.provider,
+    elo: rating => rating.elo,
+    battles: rating => rating.battles,
+    winRate,
+    trend: rating => rating.trend,
+  };
+
+const filtersKey = (filters: LeaderboardFilters) =>
+  [filters.category, filters.language, filters.taskType, filters.timeRange].join('\u0000');
+
+const messageOf = (error: unknown) =>
+  error instanceof Error ? error.message : typeof error === 'string' ? error : 'unavailable';
 
 export function createLeaderboardPageVM(
   services: LeaderboardServices,
@@ -30,12 +77,68 @@ export function createLeaderboardPageVM(
 ): LeaderboardPageVM {
   const [category, setCategory] = createSignal<ArenaCategory>(options.category ?? 'coding');
   const [language, setLanguage] = createSignal(options.language ?? 'all');
+  const [taskType, setTaskType] = createSignal<CodingTaskType>(options.taskType ?? 'all');
   const [timeRange, setTimeRange] = createSignal<LeaderboardTimeRange>(options.timeRange ?? 'all');
-  const [data] = createResource(
-    () => ({ category: category(), language: language(), timeRange: timeRange() }),
-    filters => services.readLeaderboard(filters),
+  const [sort, setSort] = createSignal<LeaderboardSort>(options.sort ?? DEFAULT_SORT);
+
+  const filters = createMemo(
+    (): LeaderboardFilters => ({
+      category: category(),
+      language: language(),
+      taskType: taskType(),
+      timeRange: timeRange(),
+    }),
+    undefined,
+    { equals: (a, b) => filtersKey(a) === filtersKey(b) },
   );
-  const current = () => (data.state === 'ready' ? data() : (data.latest ?? EMPTY));
+
+  // The last successful read of each filter, so a failed later read keeps its rows.
+  const [reads, setReads] = createSignal<ReadonlyMap<string, LeaderboardData>>(new Map());
+  const [error, setError] = createSignal<string>();
+  // Only the newest read may answer: a filter changed or a retry supersedes the rest.
+  let generation = 0;
+  const read = (wanted: LeaderboardFilters) => {
+    const mine = ++generation;
+    setError(undefined);
+    services.readLeaderboard(wanted).then(
+      data => {
+        if (mine !== generation) return;
+        setReads(previous => new Map(previous).set(filtersKey(wanted), data));
+      },
+      (failure: unknown) => {
+        if (mine !== generation) return;
+        setError(messageOf(failure));
+      },
+    );
+  };
+  createEffect(on(filters, read));
+
+  const earlier = () => reads().get(filtersKey(filters()));
+  const status = (): LeaderboardStatus => {
+    if (error() !== undefined) return 'error';
+    const data = earlier();
+    if (!data) return 'loading';
+    return data.ratings.length === 0 ? 'empty' : 'ready';
+  };
+
+  /** Each model's rank: its place in the read, which is ELO order (ARENA-22). */
+  const ranks = createMemo(
+    () => new Map((earlier()?.ratings ?? []).map((rating, index) => [rating, index + 1])),
+  );
+  const rankOf = (rating: ModelRating) => ranks().get(rating) ?? 0;
+  const sorted = createMemo(() => {
+    const { column, direction } = sort();
+    const value = VALUE[column];
+    const sign = direction === 'ascending' ? 1 : -1;
+    return [...(earlier()?.ratings ?? [])].sort((a, b) => {
+      const x = value(a, rankOf(a));
+      const y = value(b, rankOf(b));
+      const order =
+        typeof x === 'string' && typeof y === 'string' ? x.localeCompare(y) : Number(x) - Number(y);
+      // Ties keep rank order, in either direction.
+      return order !== 0 ? sign * order : rankOf(a) - rankOf(b);
+    });
+  });
 
   // The View's props, as getters so the View follows the state.
   return {
@@ -45,23 +148,52 @@ export function createLeaderboardPageVM(
     get language() {
       return language();
     },
+    get taskType() {
+      return taskType();
+    },
     get timeRange() {
       return timeRange();
     },
+    get status() {
+      return status();
+    },
+    get error() {
+      return error();
+    },
+    get stale() {
+      return error() !== undefined && earlier() !== undefined;
+    },
     get ratings() {
-      return current().ratings;
+      return sorted();
+    },
+    rankOf,
+    get sort() {
+      return sort();
     },
     get totalBattles() {
-      return current().totalBattles;
+      return earlier()?.totalBattles ?? 0;
     },
     get lastUpdated() {
-      return current().lastUpdated;
+      return earlier()?.lastUpdated ?? '';
     },
-    onCategoryChange: next => {
-      setCategory(next);
-      setLanguage('all');
-    },
+    onCategoryChange: next =>
+      batch(() => {
+        setCategory(next);
+        setLanguage('all');
+        setTaskType('all');
+      }),
     onLanguageChange: setLanguage,
+    onTaskTypeChange: setTaskType,
     onTimeRangeChange: setTimeRange,
+    onSort: column =>
+      setSort(current =>
+        current.column === column
+          ? {
+              column,
+              direction: current.direction === 'ascending' ? 'descending' : 'ascending',
+            }
+          : { column, direction: FIRST_DIRECTION[column] },
+      ),
+    onRetry: () => read(filters()),
   };
 }
