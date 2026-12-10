@@ -22,6 +22,13 @@
 //! registration is refused that way and an enrollment of this host connects
 //! to the same server, the import continues with the enrollment's token
 //! ([`ImportTarget::enrollment_fallback`]).
+//!
+//! The chat-history import (`ah chat-history sync`,
+//! `specs/Hub-Synced-Session-Search.md` § "How a device obtains the import
+//! token") resolves its hub and credential the same way, with the
+//! enrollment's `chat_history_import` token instead
+//! ([`EnrollmentTokenScope::ChatHistoryImport`],
+//! `crate::chat_history_hub_credentials`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,10 +57,43 @@ pub(crate) struct ImportTarget {
     pub(crate) credential: CredentialKind,
 }
 
+/// Which token the enrollment daemon is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EnrollmentTokenScope {
+    /// `session_import`: the session import routes and their recordings
+    /// (`{"verb": "import-token"}`).
+    #[default]
+    SessionImport,
+    /// `chat_history_import`: the hub's chat-history ingestion route only
+    /// (`{"verb": "chat-import-token"}`).
+    ChatHistoryImport,
+}
+
+impl EnrollmentTokenScope {
+    /// The token's name in messages.
+    fn what(self) -> &'static str {
+        match self {
+            Self::SessionImport => "session-import",
+            Self::ChatHistoryImport => "chat-history import",
+        }
+    }
+
+    /// The control request that asks `enrollment` for this token.
+    fn request(self, enrollment: &str) -> ControlRequest {
+        let name = Some(enrollment.to_string());
+        match self {
+            Self::SessionImport => ControlRequest::ImportToken { name },
+            Self::ChatHistoryImport => ControlRequest::ChatImportToken { name },
+        }
+    }
+}
+
 /// The enrollment daemon's control socket, and how to ask it for tokens.
 #[derive(Debug, Clone)]
 pub(crate) struct EnrollmentDaemon {
     pub(crate) socket: PathBuf,
+    /// The token [`Self::import_token`] asks for.
+    pub(crate) scope: EnrollmentTokenScope,
 }
 
 /// `url` without a trailing slash, for comparing server URLs.
@@ -103,25 +143,34 @@ impl EnrollmentDaemon {
             .map(|(name, _, _)| name))
     }
 
-    /// Ask for a `session_import` token of `enrollment`: the token and the
-    /// server it is valid on.
+    /// Ask for the [`Self::scope`] token of `enrollment`: the token and the
+    /// server it is valid on. An answer of the other scope is refused.
     pub(crate) async fn import_token(&self, enrollment: &str) -> Result<(String, String)> {
-        let request = ControlRequest::ImportToken {
-            name: Some(enrollment.to_string()),
-        };
-        match send_request(&self.socket, &request)
+        let what = self.scope.what();
+        let answer = send_request(&self.socket, &self.scope.request(enrollment))
             .await
-            .context("asking the enrollment daemon for a session-import token")?
-        {
-            ControlResponse::ImportToken {
-                token,
-                remote_server,
-                ..
-            } => Ok((token.0, remote_server)),
-            ControlResponse::Error { message } => {
-                bail!("the enrollment daemon issued no session-import token: {message}")
+            .with_context(|| format!("asking the enrollment daemon for a {what} token"))?;
+        match (self.scope, answer) {
+            (
+                EnrollmentTokenScope::SessionImport,
+                ControlResponse::ImportToken {
+                    token,
+                    remote_server,
+                    ..
+                },
+            )
+            | (
+                EnrollmentTokenScope::ChatHistoryImport,
+                ControlResponse::ChatImportToken {
+                    token,
+                    remote_server,
+                    ..
+                },
+            ) => Ok((token.0, remote_server)),
+            (_, ControlResponse::Error { message }) => {
+                bail!("the enrollment daemon issued no {what} token: {message}")
             }
-            other => bail!("unexpected answer from the enrollment daemon: {other:?}"),
+            (_, other) => bail!("unexpected answer from the enrollment daemon: {other:?}"),
         }
     }
 
@@ -147,8 +196,8 @@ impl EnrollmentDaemon {
     }
 }
 
-/// Asks the daemon for a new `session_import` token when the server refuses
-/// the current one (an expired token), once per refused token.
+/// Asks the daemon for a new token of its scope when the server refuses the
+/// current one (an expired token), once per refused token.
 struct DaemonTokenRenewal {
     daemon: EnrollmentDaemon,
     enrollment: String,
@@ -259,6 +308,7 @@ pub(crate) fn enrollment_daemon(resolved: &serde_json::Value) -> Result<Enrollme
         .context("resolving the enrollment daemon's control socket")?;
     Ok(EnrollmentDaemon {
         socket: paths.control_socket,
+        scope: EnrollmentTokenScope::SessionImport,
     })
 }
 

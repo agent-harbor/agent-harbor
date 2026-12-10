@@ -54,6 +54,18 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// Ask for a recording-upload token with the `chat_history_import`
+    /// scope, for `ah chat-history sync` and the creation-time send of
+    /// `ah ask` (`specs/Hub-Synced-Session-Search.md` § "How a device obtains
+    /// the import token"). The daemon obtains it over the enrollment's fleet
+    /// connection (`IssueChatHistoryImportToken`); `name` is the enrollment,
+    /// the default one when absent. Wire form:
+    /// `{"verb": "chat-import-token", "name": <optional>}`.
+    #[serde(rename = "chat-import-token")]
+    ChatImportToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +89,19 @@ pub enum ControlResponse {
     /// form: `{"kind": "import-token", ...}`.
     #[serde(rename = "import-token")]
     ImportToken {
+        enrollment: String,
+        remote_server: String,
+        token: ImportTokenSecret,
+        expires_in_secs: u64,
+    },
+    /// The answer to [`ControlRequest::ChatImportToken`]: the
+    /// `chat_history_import` token (presented as
+    /// `Authorization: AhRecordingToken <token>` on the hub's chat-history
+    /// import route only), its lifetime, and the enrollment's
+    /// `remote_server`, the hub the token is valid on. Wire form:
+    /// `{"kind": "chat-import-token", ...}`.
+    #[serde(rename = "chat-import-token")]
+    ChatImportToken {
         enrollment: String,
         remote_server: String,
         token: ImportTokenSecret,
@@ -349,18 +374,43 @@ async fn handle_connection(
             shutdown.notify_waiters();
             ControlResponse::Ok
         }
-        ControlRequest::ImportToken { name } => import_token(&state, name.as_deref()).await,
+        ControlRequest::ImportToken { name } => {
+            enrollment_token(&state, name.as_deref(), EnrollmentTokenKind::SessionImport).await
+        }
+        ControlRequest::ChatImportToken { name } => {
+            enrollment_token(
+                &state,
+                name.as_deref(),
+                EnrollmentTokenKind::ChatHistoryImport,
+            )
+            .await
+        }
     };
 
     write_frame(&mut stream, &response).await?;
     Ok(())
 }
 
-/// Answer [`ControlRequest::ImportToken`]: the enrollment `name` (else the
-/// default one) asks its hub for a `session_import` token over its live
-/// connection. `Error` when there is no such enrollment, it is not connected,
-/// or the hub refused.
-async fn import_token(state: &DaemonState, name: Option<&str>) -> ControlResponse {
+/// Which token an enrollment asks its hub for on a local client's behalf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnrollmentTokenKind {
+    /// `session_import` ([`ControlRequest::ImportToken`]).
+    SessionImport,
+    /// `chat_history_import` ([`ControlRequest::ChatImportToken`]).
+    ChatHistoryImport,
+}
+
+/// Answer [`ControlRequest::ImportToken`] or
+/// [`ControlRequest::ChatImportToken`]: the enrollment `name` (else the
+/// default one) asks its hub for the `kind` of token over its live
+/// connection, trying a transport failure three times; the hub's refusal is
+/// final. `Error` when there is no such enrollment, it is not connected, or
+/// the hub refused.
+async fn enrollment_token(
+    state: &DaemonState,
+    name: Option<&str>,
+    kind: EnrollmentTokenKind,
+) -> ControlResponse {
     let name = match name {
         Some(name) => name.to_string(),
         None => match state.pool.current_default().await {
@@ -378,8 +428,28 @@ async fn import_token(state: &DaemonState, name: Option<&str>) -> ControlRespons
             message: format!("enrollment '{name}' not found"),
         };
     };
-    match crate::server::recording_credentials::request_session_import_token(&handle.live).await {
-        Ok(issued) => {
+    let issued = match kind {
+        EnrollmentTokenKind::SessionImport => {
+            crate::server::recording_credentials::request_session_import_token(&handle.live).await
+        }
+        EnrollmentTokenKind::ChatHistoryImport => {
+            crate::server::recording_credentials::request_chat_history_import_token(&handle.live)
+                .await
+        }
+    };
+    let issued = match issued {
+        Ok(issued) => issued,
+        Err(message) => {
+            return ControlResponse::Error {
+                message: format!("enrollment '{name}': {message}"),
+            };
+        }
+    };
+    let remote_server = handle.entry.remote_server.clone();
+    let token = ImportTokenSecret(issued.token);
+    let expires_in_secs = issued.expires_in_secs;
+    match kind {
+        EnrollmentTokenKind::SessionImport => {
             info!(
                 component = "ah-enrollment-daemon",
                 enrollment = %name,
@@ -387,14 +457,24 @@ async fn import_token(state: &DaemonState, name: Option<&str>) -> ControlRespons
             );
             ControlResponse::ImportToken {
                 enrollment: name,
-                remote_server: handle.entry.remote_server.clone(),
-                token: ImportTokenSecret(issued.token),
-                expires_in_secs: issued.expires_in_secs,
+                remote_server,
+                token,
+                expires_in_secs,
             }
         }
-        Err(message) => ControlResponse::Error {
-            message: format!("enrollment '{name}': {message}"),
-        },
+        EnrollmentTokenKind::ChatHistoryImport => {
+            info!(
+                component = "ah-enrollment-daemon",
+                enrollment = %name,
+                "issued a chat-history import token to a local client"
+            );
+            ControlResponse::ChatImportToken {
+                enrollment: name,
+                remote_server,
+                token,
+                expires_in_secs,
+            }
+        }
     }
 }
 
@@ -469,6 +549,55 @@ mod tests {
         let parsed: ControlResponse = serde_json::from_value(answer).unwrap();
         assert!(
             !format!("{parsed:?}").contains("t0ken"),
+            "Debug redacts the token"
+        );
+    }
+
+    /// HSS6: the chat-history import verb and its answer have the spec's
+    /// wire form (`specs/Hub-Synced-Session-Search.md` § "How a device obtains
+    /// the import token"), distinct from the session import's, and the token
+    /// never shows in `Debug`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_chat_import_token_verb_has_its_spec_wire_form() {
+        let named = serde_json::to_value(ControlRequest::ChatImportToken {
+            name: Some("hub".to_string()),
+        })
+        .unwrap();
+        assert_eq!(
+            named,
+            serde_json::json!({"verb": "chat-import-token", "name": "hub"})
+        );
+        let default = serde_json::to_value(ControlRequest::ChatImportToken { name: None }).unwrap();
+        assert_eq!(default, serde_json::json!({"verb": "chat-import-token"}));
+        let parsed: ControlRequest =
+            serde_json::from_value(serde_json::json!({"verb": "chat-import-token"})).unwrap();
+        assert!(matches!(
+            parsed,
+            ControlRequest::ChatImportToken { name: None }
+        ));
+
+        let answer = serde_json::to_value(ControlResponse::ChatImportToken {
+            enrollment: "hub".to_string(),
+            remote_server: "http://127.0.0.1:1".to_string(),
+            token: ImportTokenSecret("ch4t-t0ken".to_string()),
+            expires_in_secs: 3600,
+        })
+        .unwrap();
+        assert_eq!(
+            answer,
+            serde_json::json!({
+                "kind": "chat-import-token",
+                "enrollment": "hub",
+                "remote_server": "http://127.0.0.1:1",
+                "token": "ch4t-t0ken",
+                "expires_in_secs": 3600,
+            })
+        );
+        let parsed: ControlResponse = serde_json::from_value(answer).unwrap();
+        assert!(matches!(parsed, ControlResponse::ChatImportToken { .. }));
+        assert!(
+            !format!("{parsed:?}").contains("ch4t-t0ken"),
             "Debug redacts the token"
         );
     }

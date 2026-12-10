@@ -52,7 +52,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use oss_hub_harness::{ExecutorHost, Hub, TestLog, server_db, wait_for_connection};
+use oss_hub_harness::{
+    ExecutorHost, Hub, TestLog, provision_operator_ca, server_db, wait_for_connection,
+};
 
 const SUITE: &str = "oss-hub-durable-identity-m3";
 
@@ -75,35 +77,6 @@ async fn issued_svids(db_path: &Path, executor_id: &str) -> Result<(Option<Strin
     .context("query issued_svids")?;
     pool.close().await;
     Ok((rows.first().map(|row| row.0.clone()), rows.len() as i64))
-}
-
-/// Wait until the executor holds a gateway lease with `epoch > after_epoch`
-/// on the given SVID serial (any serial when `serial` is `None`); returns
-/// `(serial, epoch)`.
-/// `--server-identity files` setup (generated here, never printed).
-fn provision_operator_ca(cert_path: &Path, key_path: &Path) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    params.distinguished_name.push(rcgen::DnType::CommonName, "Operator Fleet CA");
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        rcgen::KeyUsagePurpose::KeyCertSign,
-        rcgen::KeyUsagePurpose::CrlSign,
-        rcgen::KeyUsagePurpose::DigitalSignature,
-    ];
-    let key = rcgen::KeyPair::generate()?;
-    let cert = params.self_signed(&key)?;
-    for (path, contents) in [(key_path, key.serialize_pem()), (cert_path, cert.pem())] {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents.as_bytes())?;
-    }
-    Ok(())
 }
 
 fn ca_spki(pem: &str) -> Result<Vec<u8>> {

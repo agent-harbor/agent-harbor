@@ -382,6 +382,35 @@ impl Hub {
     }
 }
 
+/// Write a self-signed operator fleet CA (certificate and key, both `0600`)
+/// to `cert_path` and `key_path`, as an operator provisions one for the
+/// `--server-identity files` setup (generated here, never printed). A hub
+/// started with it keeps its executors' SVIDs valid across restarts.
+pub fn provision_operator_ca(cert_path: &Path, key_path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, "Operator Fleet CA");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let key = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key)?;
+    for (path, contents) in [(key_path, key.serialize_pem()), (cert_path, cert.pem())] {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// A read-only view of the hub's SQLite database.
 pub async fn server_db(db_path: &Path) -> Result<sqlx::AnyPool> {
     sqlx::any::install_default_drivers();

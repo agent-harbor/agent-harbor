@@ -725,6 +725,13 @@ pub enum ControlMessage {
     /// [`ControlMessage::RecordingUploadTokenRefused`].
     IssueSessionImportToken(IssueSessionImportToken),
 
+    /// Executor→server: issue a `chat_history_import` token for sending this
+    /// device's chats to its hub's chat-history ingestion route. See
+    /// [`IssueChatHistoryImportToken`]. The gateway answers with
+    /// [`ControlMessage::RecordingUploadTokenIssued`] or
+    /// [`ControlMessage::RecordingUploadTokenRefused`].
+    IssueChatHistoryImportToken(IssueChatHistoryImportToken),
+
     /// Executor→server: store one batch of this executor's account-limit
     /// observations (Account Limits AL17). The gateway answers on the same
     /// stream with [`ControlMessage::AccountLimitObservationsReported`] or
@@ -1043,6 +1050,22 @@ pub struct IssueRecordingUploadToken {
 #[serde(rename_all = "camelCase")]
 pub struct IssueSessionImportToken {}
 
+/// Ask the gateway for a recording-upload token with the
+/// `chat_history_import` scope (`specs/Hub-Synced-Session-Search.md` § "How a
+/// device obtains the import token").
+///
+/// Sent by the executor on a fresh bidirectional stream of its own
+/// SVID-authenticated connection; the gateway answers with
+/// [`RecordingUploadTokenIssued`] or [`RecordingUploadTokenRefused`] on the
+/// same stream. It has no fields: the token names no session, and the gateway
+/// takes the executor id and the organization from the connection's validated
+/// SVID, never from the peer. The token admits the hub's chat-history
+/// ingestion route (`POST /api/v1/chat-history/import`) and nothing else; a
+/// multi-tenant server, which does not serve that route, refuses it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueChatHistoryImportToken {}
+
 /// The token an [`IssueRecordingUploadToken`] produced, presented as
 /// `Authorization: AhRecordingToken <token>` on the session's recording
 /// append/finalize routes only.
@@ -1165,6 +1188,7 @@ impl ControlMessage {
             ControlMessage::RecordingUploadTokenIssued(_) => None,
             ControlMessage::RecordingUploadTokenRefused(_) => None,
             ControlMessage::IssueSessionImportToken(_) => None,
+            ControlMessage::IssueChatHistoryImportToken(_) => None,
             // Bound to the connection's validated SVID, like a redemption: the
             // gateway stores the observations under the SVID's organization.
             ControlMessage::ReportAccountLimitObservations(_) => None,
@@ -1231,6 +1255,7 @@ impl ControlMessage {
             ControlMessage::RecordingUploadTokenIssued(_) => Ok(()),
             ControlMessage::RecordingUploadTokenRefused(_) => Ok(()),
             ControlMessage::IssueSessionImportToken(_) => Ok(()),
+            ControlMessage::IssueChatHistoryImportToken(_) => Ok(()),
             ControlMessage::ReportAccountLimitObservations(_) => Ok(()),
             ControlMessage::AccountLimitObservationsReported(_) => Ok(()),
             ControlMessage::AccountLimitObservationsRefused(_) => Ok(()),
@@ -1336,6 +1361,27 @@ mod tests {
         assert_eq!(json, r#"{"type":"issue-session-import-token"}"#);
         assert_eq!(
             serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            ask
+        );
+        assert_eq!(ask.org_id(), None);
+        assert!(ask.validate_tenant("any-org").is_ok());
+    }
+
+    /// HSS6: the chat-history import token request has no fields and carries
+    /// no tenant; its wire tag is stable and differs from the session
+    /// import's.
+    #[test]
+    fn chat_history_import_token_request_round_trips_without_fields() {
+        let ask = ControlMessage::IssueChatHistoryImportToken(IssueChatHistoryImportToken {});
+        let json = serde_json::to_string(&ask).expect("serialize");
+        assert_eq!(json, r#"{"type":"issue-chat-history-import-token"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            ask
+        );
+        assert_ne!(
+            serde_json::from_str::<ControlMessage>(r#"{"type":"issue-session-import-token"}"#)
+                .expect("decode"),
             ask
         );
         assert_eq!(ask.org_id(), None);

@@ -55,7 +55,11 @@
 //! other. It names no session; its claims are those of a `session_import`
 //! token ([`RecordingUploadTokens::mint_chat_history_import`]). The tenant
 //! middleware accepts it on a single-user server only, where the route is
-//! served; a multi-tenant server does not serve the route (`501`).
+//! served; a multi-tenant server does not serve the route (`501`). An
+//! executor asks for it with `ControlMessage::IssueChatHistoryImportToken`
+//! ([`issue_chat_history_import_token`]), which a multi-tenant server's
+//! gateway refuses (`specs/Hub-Synced-Session-Search.md` § "How a device
+//! obtains the import token").
 //!
 //! The token is an HS256 JWT signed with a key derived (HMAC-SHA256,
 //! domain-separated) from the hub's session signing secret (`AH_JWT_SECRET`,
@@ -639,6 +643,8 @@ pub enum RecordingUploadRefusal {
          behalf of a user"
     )]
     NoOwner,
+    #[error("a multi-tenant server does not serve the chat-history import")]
+    ChatImportNotServed,
     #[error("{0}")]
     Internal(String),
 }
@@ -741,6 +747,54 @@ pub async fn issue_session_import_token(
                 executor_id,
                 org_id,
                 owner_user_id: owner_user_id.as_deref(),
+            },
+            RECORDING_UPLOAD_TOKEN_TTL,
+        )
+        .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?;
+    Ok((token, RECORDING_UPLOAD_TOKEN_TTL.as_secs()))
+}
+
+/// Whether a gateway over `database` serves a multi-tenant server: a
+/// PostgreSQL store that the hub did not open in the single-owner mode
+/// (`Database::open_single_owner_postgres`). This is how the gateway
+/// recognises a hosted server for `session_import` (a PostgreSQL store,
+/// `authoritative_executor_tenant` in the access point), refined by the one
+/// single-user hub that also runs on PostgreSQL: a single-owner hub shares
+/// its own database with its gateway and serves the chat-history import.
+fn gateway_serves_multi_tenant(
+    backend: ah_local_db::connection::DatabaseBackend,
+    single_owner_postgres: bool,
+) -> bool {
+    backend == ah_local_db::connection::DatabaseBackend::Postgres && !single_owner_postgres
+}
+
+/// Issue a `chat_history_import` token to the executor of a fleet connection
+/// (`specs/Hub-Synced-Session-Search.md` § "How a device obtains the import
+/// token"). `executor_id` and `org_id` MUST be the connection's SVID-proven
+/// identity. Returns the token and its lifetime in seconds.
+///
+/// The token names no session and no owner: the chats it sends belong to the
+/// single-user hub's one member, whatever owner the SVID names. A
+/// multi-tenant server ([`gateway_serves_multi_tenant`]) refuses, because it
+/// does not serve the chat-history ingestion route (`501`); so does a
+/// gateway without a durable store, which cannot tell which server it is.
+pub async fn issue_chat_history_import_token(
+    database: Option<&Database>,
+    tokens: Option<&RecordingUploadTokens>,
+    executor_id: &str,
+    org_id: &str,
+) -> Result<(String, u64), RecordingUploadRefusal> {
+    let tokens = tokens.ok_or(RecordingUploadRefusal::NoSigningKey)?;
+    let database = database.ok_or(RecordingUploadRefusal::NoDatabase)?;
+    if gateway_serves_multi_tenant(database.backend(), database.is_single_owner_postgres()) {
+        return Err(RecordingUploadRefusal::ChatImportNotServed);
+    }
+    let token = tokens
+        .mint_chat_history_import(
+            SessionImportGrant {
+                executor_id,
+                org_id,
+                owner_user_id: None,
             },
             RECORDING_UPLOAD_TOKEN_TTL,
         )
@@ -1309,5 +1363,56 @@ mod tests {
             );
         }
         assert!(!text.contains(&token), "the token is never logged");
+    }
+
+    /// HSS6: the gateway refuses the chat-history import token on a
+    /// multi-tenant server (a PostgreSQL store not opened single-owner) and
+    /// issues it on a SQLite hub and on a single-owner PostgreSQL hub.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_multi_tenant_gateway_refuses_the_chat_history_import() {
+        use ah_local_db::connection::DatabaseBackend;
+        assert!(gateway_serves_multi_tenant(
+            DatabaseBackend::Postgres,
+            false
+        ));
+        assert!(!gateway_serves_multi_tenant(
+            DatabaseBackend::Postgres,
+            true
+        ));
+        assert!(!gateway_serves_multi_tenant(DatabaseBackend::Sqlite, false));
+    }
+
+    /// HSS6: on a SQLite hub the gateway issues a `chat_history_import` token
+    /// for the SVID's executor and organization, naming no session and no
+    /// owner; without a signer, or without a store, it refuses.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sqlite_hub_issues_a_chat_history_import_token() {
+        let database = Database::open_in_memory().await.expect("database");
+        let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
+        let (token, ttl) =
+            issue_chat_history_import_token(Some(&database), Some(&tokens), "exec-a", "org-1")
+                .await
+                .expect("issued");
+        assert_eq!(ttl, RECORDING_UPLOAD_TOKEN_TTL.as_secs());
+        let claims = tokens.validate(&token).expect("valid");
+        assert_eq!(
+            claims.scope_kind(),
+            Some(RecordingUploadScope::ChatHistoryImport)
+        );
+        assert_eq!(claims.executor_id, "exec-a");
+        assert_eq!(claims.org_id, "org-1");
+        assert!(claims.sid.is_empty());
+        assert_eq!(claims.owner_user_id, None);
+
+        assert!(matches!(
+            issue_chat_history_import_token(Some(&database), None, "exec-a", "org-1").await,
+            Err(RecordingUploadRefusal::NoSigningKey)
+        ));
+        assert!(matches!(
+            issue_chat_history_import_token(None, Some(&tokens), "exec-a", "org-1").await,
+            Err(RecordingUploadRefusal::NoDatabase)
+        ));
     }
 }

@@ -72,3 +72,8 @@ async fn chat_import_route_keeps_500_for_a_store_failure() {
 async fn chat_import_route_refuses_a_rest_credential_without_rest_auth() {
     chat_import::refuses_a_rest_credential_without_rest_auth().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_import_route_records_the_uploader() {
+    chat_import::records_the_uploader(Backend::Sqlite).await;
+}
