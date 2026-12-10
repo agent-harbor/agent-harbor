@@ -1875,4 +1875,36 @@ mod tests {
             .expect("retract");
         assert_eq!(retracted, Some(out.notification.id));
     }
+
+    /// `specs/Notification-Routing.md` § "Level-triggered (condition-mirrored)
+    /// notifications": "the router treats a publish whose `correlation_id`
+    /// matches a live notification as an in-place update". A source that
+    /// calls plain `publish` for a level-triggered kind is redirected to that
+    /// update, not refused and not given a second item.
+    #[tokio::test]
+    async fn router_plain_publish_of_a_level_triggered_kind_updates_in_place() {
+        let (router, store, _tmp) = fresh_router().await;
+        let first = router.publish(condition_body("pass 1")).await.expect("pass 1");
+        assert!(!first.state.is_terminal(), "got {:?}", first.state);
+
+        let second = router.publish(condition_body("pass 2")).await.expect("pass 2");
+        assert_eq!(
+            second.id, first.id,
+            "the live item is updated, not duplicated"
+        );
+        assert_eq!(second.payload.title, "pass 2");
+
+        assert_eq!(all_for_recipient(&store).await.len(), 1);
+        let deliveries = store.list_deliveries(first.id).await.expect("deliveries");
+        assert_eq!(deliveries.len(), 1, "no re-alert: {deliveries:?}");
+
+        // The redirect is for level-triggered kinds only: an ordinary kind
+        // published twice under one correlation id is two notifications.
+        let mut ordinary = sample_body();
+        ordinary.correlation_id = Some("thread:1".to_string());
+        let a = router.publish(ordinary.clone()).await.expect("a");
+        let b = router.publish(ordinary).await.expect("b");
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.state, NotificationState::Completed);
+    }
 }
