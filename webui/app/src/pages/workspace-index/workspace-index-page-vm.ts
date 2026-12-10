@@ -184,8 +184,6 @@ export function createWorkspaceIndexPageVM(
     workspaceId: opts.workspaceId,
     tab: opts.tab,
     setTab,
-    issueList: issuesLoaded,
-    areqList: areqsLoaded,
     /**
      * The current tab's list answer stopped at the index's bound
      * (`truncated`, WSI-13): other files of the workspace are not indexed.
