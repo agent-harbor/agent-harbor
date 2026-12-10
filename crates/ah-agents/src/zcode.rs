@@ -29,11 +29,26 @@
 //! A launch sets `HOME`, `USERPROFILE` and `ZCODE_DATA_BASE_DIR` to
 //! [`AgentLaunchConfig::home_dir`] — the handbook's own isolation recipe
 //! (`docs/usage/13-automation.md`); `ZCODE_STORAGE_DIR` alone is not enough.
-//! The inherited `ZCODE_CREDENTIAL_SECRET[_FILE]` is removed, so the
-//! operator's secret never unlocks a credential file inside a launch home,
-//! and the legacy `ZCODE_API_KEY` / `ZCODE_MODEL` / `ZCODE_BASE_URL`
-//! variables are removed too (the new config format ignores the first two,
-//! and the third moves ZCode's *product* endpoint, not the model API).
+//!
+//! The variables that relocate ZCode's credentials, provider file, storage,
+//! session store or product endpoint are never inherited — and never left
+//! unset either. ZCode fills every variable a launch leaves unset from the
+//! nearest `.env` file up the tree from its working directory (`dotenv` with
+//! `override: false`, `apps/zcode-cli/packages/cli/src/env.ts`), so an unset
+//! one is one the repository chooses. Each is therefore pinned (`STRIPPED_ENV`):
+//! a location to ZCode's own default inside the launch home, and the rest to
+//! the empty string ZCode reads as "not configured" — the inherited
+//! `ZCODE_CREDENTIAL_SECRET[_FILE]` (the operator's secret must never unlock a
+//! credential file inside a launch home), the legacy `ZCODE_API_KEY` /
+//! `ZCODE_MODEL` (the new config format ignores them) and `ZCODE_BASE_URL`
+//! (ZCode's *product* endpoint, not the model API).
+//!
+//! ZCode reads more `ZCODE_*` variables than a launch can pin — a proxy and a
+//! CA for its model traffic, aliases of the session store and of the endpoint,
+//! and whatever a later release adds — so a launch is refused while any
+//! `.env` up the tree defines a `ZCODE_*` key: the "no stray `.env`" step of
+//! the spec's synthetic HOME recipe. A `.env` with only other keys is the
+//! project's own and is left alone.
 //!
 //! ## Model endpoint
 //!
@@ -104,18 +119,74 @@ const PLACEHOLDER_API_KEY: &str = "agent-harbor-placeholder";
 pub const HEADLESS_DISALLOWED_TOOLS: &[&str] =
     &["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"];
 
-/// Variables a launch never inherits (see the module docs).
-const STRIPPED_ENV: &[&str] = &[
-    "ZCODE_CREDENTIAL_SECRET",
-    "ZCODE_CREDENTIAL_SECRET_FILE",
-    "ZCODE_CREDENTIALS_FILE",
-    "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
-    "ZCODE_STORAGE_DIR",
-    "ZCODE_SESSION_DB_PATH",
-    "ZCODE_API_KEY",
-    "ZCODE_MODEL",
-    "ZCODE_BASE_URL",
+/// The value a launch gives one of the variables it never inherits
+/// ([`STRIPPED_ENV`]).
+///
+/// None is left unset: ZCode fills every unset variable from the nearest
+/// `.env` up the tree from its working directory (see the module docs), so an
+/// unset variable is one a repository can choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pinned {
+    /// This path under the launch HOME: ZCode's own default location for the
+    /// variable there, so the launch behaves as if it were absent.
+    InHome(&'static str),
+    /// The empty string. Every read of these variables in ZCode 0.18.0 tests
+    /// them for truthiness or trims them (`systemCredentialCipher.ts`,
+    /// `credentialFile.ts`, `zcodeEndpoint.ts` `readRuntimeEnvValue`), so an
+    /// empty one means "not configured" and ZCode's own default applies.
+    /// They have no in-home location; pinning the secret file to its default
+    /// path would even make ZCode demand that file instead of falling back to
+    /// the OS credential store.
+    Empty,
+}
+
+/// Variables a launch never inherits — from the operator's environment, the
+/// launch's own `env_vars` or a `.env` file — each with the value the launch
+/// sets it to (see the module docs).
+const STRIPPED_ENV: &[(&str, Pinned)] = &[
+    // The secret that unlocks a sealed `credentials.json`.
+    ("ZCODE_CREDENTIAL_SECRET", Pinned::Empty),
+    ("ZCODE_CREDENTIAL_SECRET_FILE", Pinned::Empty),
+    // The sealed login, and the provider file with its plaintext API keys.
+    ("ZCODE_CREDENTIALS_FILE", Pinned::InHome(CREDENTIALS_FILE)),
+    (
+        "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
+        Pinned::InHome(PROVIDER_CONFIG),
+    ),
+    // The storage root and the session store (`DefaultRuntimeConfig.storage`:
+    // `~/.zcode` and `~/.zcode/cli/db/db.sqlite`). ZCode's env config takes
+    // any value of these as the path itself, empty included. A beta build
+    // (`ZCODE_BETA=1`, `ZCODE_ENV=beta`, a `zcode-beta` binary) would default
+    // to `~/.zcode-beta` instead (`applyBetaStorageDefault`); pinned, it uses
+    // the `.zcode` this adapter writes to and imports sessions from.
+    ("ZCODE_STORAGE_DIR", Pinned::InHome(ZCODE_ROOT)),
+    (
+        "ZCODE_SESSION_DB_PATH",
+        Pinned::InHome(crate::zcode_session::STORE_RELATIVE),
+    ),
+    // Legacy variables the new config format ignores.
+    ("ZCODE_API_KEY", Pinned::Empty),
+    ("ZCODE_MODEL", Pinned::Empty),
+    // ZCode's product endpoint (login, plan gateway), not the model API.
+    ("ZCODE_BASE_URL", Pinned::Empty),
 ];
+
+/// The file ZCode loads variables from, looked for in its working directory
+/// and then in each parent up to the root (`findDotenv` in
+/// `apps/zcode-cli/packages/cli/src/env.ts`; a directory of that name is
+/// skipped).
+const DOTENV_FILE: &str = ".env";
+
+/// The prefix of ZCode's own environment surface (`parseEnvConfig` in
+/// `apps/zcode-cli/packages/adapters/src/config/env-config.adapter.ts`, and
+/// [`STRIPPED_ENV`]). A `.env` key is matched against it ignoring ASCII case:
+/// a Windows environment is case-insensitive.
+const ZCODE_ENV_PREFIX: &str = "ZCODE_";
+
+/// The most of one `.env` file the launch guard reads. A real `.env` is a few
+/// kilobytes; a larger one is refused rather than read whole or checked only
+/// in part.
+const DOTENV_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Credential locations relative to [`AgentLaunchConfig::home_dir`]: the
 /// sealed OAuth login and the provider file that holds API keys in plain
@@ -576,15 +647,177 @@ impl ZcodeAgent {
 
     /// True when `name` is one of the variables a launch never inherits.
     pub fn is_stripped_env(name: &str) -> bool {
-        STRIPPED_ENV.contains(&name)
+        STRIPPED_ENV.iter().any(|(stripped, _)| *stripped == name)
+    }
+
+    /// Each variable a launch never inherits, with the value a launch whose
+    /// HOME is `home` sets it to: an in-home path, or the empty string.
+    fn pinned_env(home: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+        STRIPPED_ENV
+            .iter()
+            .map(|&(name, pinned)| {
+                let value = match pinned {
+                    Pinned::InHome(relative) => home.join(relative).into_os_string(),
+                    Pinned::Empty => std::ffi::OsString::new(),
+                };
+                (name, value)
+            })
+            .collect()
+    }
+
+    /// The directories ZCode looks for a `.env` in: the directory it resolves
+    /// its `--cwd` to, then each parent up to the root.
+    ///
+    /// The launch starts ZCode in `working_dir` and passes the same path as
+    /// `--cwd`, which ZCode resolves against its own working directory with
+    /// Node's `path.resolve` (`resolveCliCwd` in
+    /// `apps/zcode-cli/packages/cli/src/cwd.ts`): `.` and `..` are resolved
+    /// by name, symbolic links are not followed. An absolute `working_dir`
+    /// (what [`AgentLaunchConfig`] defaults to) is that directory; a relative
+    /// one resolves inside itself, so the directories above
+    /// `working_dir/working_dir` are listed too.
+    fn dotenv_search_dirs(working_dir: &Path) -> Vec<PathBuf> {
+        fn resolve(base: &Path, path: &Path) -> PathBuf {
+            let mut resolved = PathBuf::new();
+            for component in base.join(path).components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    other => resolved.push(other),
+                }
+            }
+            resolved
+        }
+        let start = resolve(&std::env::current_dir().unwrap_or_default(), working_dir);
+        let mut starts = vec![start.clone()];
+        if working_dir.is_relative() {
+            starts.push(resolve(&start, working_dir));
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for dir in starts.iter().flat_map(|start| start.ancestors()) {
+            if !dirs.iter().any(|seen| seen == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+        dirs
+    }
+
+    /// The `ZCODE_*` keys a `.env` file's `contents` define, each once, as
+    /// written.
+    ///
+    /// The `dotenv` ZCode uses takes a key only as the first word of a line,
+    /// after optional whitespace and one optional `export`: its `LINE`
+    /// pattern is `^\s*(?:export\s+)?([\w.-]+)(?:\s*=…|:\s…)` with the `m`
+    /// flag, after `\r\n?` became `\n`. This reads the first word of every
+    /// line the same way — splitting at every line break JavaScript's `^`
+    /// honours, skipping every character its `\s` matches, and any number of
+    /// `export`s — so it finds every key `dotenv` would, and possibly more (a
+    /// line inside a multi-line quoted value, a word with no `=` after it):
+    /// the launch guard may refuse more than ZCode would load, never less.
+    fn dotenv_zcode_keys(contents: &str) -> Vec<String> {
+        // JavaScript's `\s` is Unicode White_Space plus U+FEFF (a BOM).
+        let is_space = |c: char| c.is_whitespace() || c == '\u{feff}';
+        let mut keys: Vec<String> = Vec::new();
+        for line in contents.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            let mut rest = line.trim_start_matches(is_space);
+            while let Some(after) = rest.strip_prefix("export") {
+                if !after.starts_with(is_space) {
+                    break;
+                }
+                rest = after.trim_start_matches(is_space);
+            }
+            // `[\w.-]+` in a JavaScript pattern without the `u` flag: ASCII.
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+                .unwrap_or(rest.len());
+            let key = &rest[..end];
+            let is_zcode = key
+                .get(..ZCODE_ENV_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ZCODE_ENV_PREFIX));
+            if is_zcode && !keys.iter().any(|seen| seen == key) {
+                keys.push(key.to_string());
+            }
+        }
+        keys
+    }
+
+    /// The text of the `.env` at `path`, decoded as Node decodes it (UTF-8,
+    /// invalid sequences replaced), or why the launch guard cannot check it.
+    fn read_dotenv(path: &Path) -> Result<String, String> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(DOTENV_MAX_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("cannot be read ({e})"))?;
+        if bytes.len() as u64 > DOTENV_MAX_BYTES {
+            return Err(format!(
+                "is larger than {DOTENV_MAX_BYTES} bytes, too large to check"
+            ));
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Refuse a launch while a `.env` up the tree from `working_dir` defines a
+    /// `ZCODE_*` key, or cannot be checked.
+    ///
+    /// ZCode fills every variable a launch leaves unset from the nearest
+    /// `.env` up the tree. The launch pins the variables it knows
+    /// ([`STRIPPED_ENV`]), but ZCode reads many more under the same prefix:
+    /// the proxy and CA its model traffic goes through (`ZCODE_HTTP_PROXY`,
+    /// `ZCODE_AGENT_CA_CERT`), aliases of the session store and of the
+    /// product endpoint (`ZCODE_SESSION_DB`, `ZCODE_ENDPOINT_ORIGIN`), and
+    /// whatever a later release adds. So no `ZCODE_*` key may come from a
+    /// `.env`. Every `.env` up the tree is checked, not only the nearest one
+    /// ZCode 0.18.0 loads, so the guard does not depend on which one a release
+    /// picks. A `.env` that defines only other keys is the project's own and
+    /// is left alone. The refusal names files and keys, never values.
+    fn refuse_stray_dotenv(working_dir: &Path) -> AgentResult<()> {
+        let mut findings = Vec::new();
+        for dir in Self::dotenv_search_dirs(working_dir) {
+            let path = dir.join(DOTENV_FILE);
+            // ZCode loads only a regular file (`statSync(…).isFile()`, which
+            // follows symbolic links) and skips a path it cannot stat.
+            if !std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            match Self::read_dotenv(&path) {
+                Ok(contents) => {
+                    let keys = Self::dotenv_zcode_keys(&contents);
+                    if !keys.is_empty() {
+                        findings.push(format!("{} defines {}", path.display(), keys.join(", ")));
+                    }
+                }
+                Err(reason) => findings.push(format!("{} {reason}", path.display())),
+            }
+        }
+        if findings.is_empty() {
+            return Ok(());
+        }
+        warn!(
+            findings = ?findings,
+            "Refusing a ZCode launch: a .env up the tree from its working directory sets ZCode \
+             variables"
+        );
+        Err(AgentError::ConfigurationError(format!(
+            "refusing to launch ZCode: {}. ZCode loads `.env` files from its working directory \
+             upward and takes every variable the launch has not set from them, so a `ZCODE_*` \
+             key there could move the launch's credentials, provider, session store or \
+             endpoint outside its home. Remove those keys, or launch from a directory without \
+             them",
+            findings.join("; ")
+        )))
     }
 
     /// The environment every ZCode launch gets (see the module docs), then
     /// the launch's own `env_vars` minus the stripped variables.
     fn apply_env(cmd: &mut Command, config: &AgentLaunchConfig) {
         let home = &config.home_dir;
-        for name in STRIPPED_ENV {
-            cmd.env_remove(name);
+        // Set, never removed: ZCode fills a variable the launch leaves unset
+        // from a `.env` up the tree from its working directory.
+        for (name, value) in Self::pinned_env(home) {
+            cmd.env(name, value);
         }
         cmd.env("HOME", home);
         cmd.env("USERPROFILE", home);
@@ -623,6 +856,11 @@ impl ZcodeAgent {
                     .to_string(),
             ));
         }
+        // Before anything is written into the home.
+        let working_dir = config.working_dir.clone();
+        tokio::task::spawn_blocking(move || Self::refuse_stray_dotenv(&working_dir))
+            .await
+            .map_err(|e| AgentError::ConfigurationError(format!("The .env check failed: {e}")))??;
         Self::prepare_home(&config).await?;
 
         let mut cmd = binary_resolver::agent_command(&self.binary_path);
@@ -1251,9 +1489,26 @@ mod tests {
                 &format!("{var} is the launch home"),
             );
         }
-        for var in STRIPPED_ENV {
-            log.check(env.get(*var) == Some(&None), &format!("{var} is removed"));
+        // Each is set, never removed: ZCode fills an unset one from a `.env`
+        // up the tree (the `.env` cases are in `tests/zcode_stray_env_guard.rs`).
+        for (var, value) in ZcodeAgent::pinned_env(home.path()) {
+            let want = value.to_string_lossy().into_owned();
+            log.check(
+                env.get(var) == Some(&Some(want.clone())),
+                &format!("{var} is set to {want:?}, neither inherited nor removed"),
+            );
         }
+        log.check(
+            env.get("ZCODE_CREDENTIAL_SECRET") == Some(&Some(String::new())),
+            "the launch's own ZCODE_CREDENTIAL_SECRET does not pass",
+        );
+        log.check(
+            env.get("ZCODE_CREDENTIALS_FILE")
+                == Some(&Some(
+                    home.path().join(CREDENTIALS_FILE).to_string_lossy().into_owned(),
+                )),
+            "the credential file is the launch home's",
+        );
         log.check(
             env.get("KEEP_ME") == Some(&Some("1".to_string())),
             "launch env passes",

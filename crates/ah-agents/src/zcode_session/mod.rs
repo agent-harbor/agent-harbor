@@ -24,5 +24,8 @@
 mod schema_template;
 mod session_writer;
 
+/// The session store, relative to the launch HOME; the ZCode adapter pins
+/// `ZCODE_SESSION_DB_PATH` to it.
+pub(crate) use schema_template::STORE_RELATIVE;
 pub use schema_template::{SCHEMA_TEMPLATE_TIMEOUT, schema_template_from_binary};
 pub use session_writer::{INTERRUPTED_TOOL_RESULT, ZcodeSessionWriter, map_tool_name_to_zcode};
