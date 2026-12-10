@@ -1,0 +1,57 @@
+#+TITLE: The participant join announcement omits who authorized the participant and their drive scope
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-api-contract/src/types.rs= (=render_join_announcement=)
+  :severity: low
+  :END:
+
+* Observed
+
+  #+begin_example
+  pub fn render_join_announcement(p: &Participant) -> String {
+      let role = p.role_label().unwrap_or_else(|| p.kind.wire_tag());
+      format!(
+          "[participant joined] {} ({}) can now send messages in this session.",
+          sanitize_inline(&p.display_name),
+          role,
+      )
+  }
+  #+end_example
+
+  The note names the participant and their role, and nothing else.
+  =Participant= / =ParticipantOrigin= have no field for the authorizing
+  owner or the grant's drive scope, so the renderer could not add them
+  even if it tried.
+
+* Expected
+
+  [[file:../specs/Multi-Participant-Sessions.md][Multi-Participant-Sessions.md]] §"2. Join and leave announcements":
+
+  #+begin_quote
+  [participant joined] Bob (guest, invited by Alice) can now send messages in this
+  session. Bob has drive access; their messages are advisory alongside the owner's.
+
+  Announcements are terse and declarative. They carry the participant's
+  =display_name=, =kind=, who authorized them (for collaborators), and their drive
+  scope, so the agent can weight subsequent messages appropriately.
+  #+end_quote
+
+* Evidence
+
+  Inferred from source at =agents= 18049258: =render_join_announcement=,
+  =Participant= and =ParticipantOrigin= in
+  =crates/ah-rest-api-contract/src/types.rs=. =rg 'invited by' crates=
+  finds nothing.
+
+  Test idea: render the join announcement for a =Collaborator= admitted
+  by owner "Alice" with a drive grant, and assert that it contains
+  =invited by Alice= and the drive scope. It fails today.
+
+* Suggested direction
+
+  Carry the grant's authorizer and scope on the participant when
+  Session Sharing admits a collaborator, and render them. Or, if the
+  agent does not need them, drop the sentence from the spec.
