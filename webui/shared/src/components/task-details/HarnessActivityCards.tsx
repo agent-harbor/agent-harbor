@@ -182,6 +182,8 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
         <div class="h-1 w-full rounded-full bg-surface-hover overflow-hidden">
           <div
             class="h-full rounded-full bg-[var(--lane-9)] transition-all duration-slow"
+            /* A mark: in a row after a pending fork it fades as a whole (FEED-40). */
+            data-mark
             style={{
               width:
                 props.totalSubAgents > 0

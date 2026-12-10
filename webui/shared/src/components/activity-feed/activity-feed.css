@@ -91,105 +91,194 @@
    */
   --af-dimmed-fade: 0.45;
   --af-dimmed-pct: calc(var(--af-dimmed-fade) * 100%);
-  --af-dimmed-surface: color-mix(in oklch, var(--af-surface) var(--af-dimmed-pct), transparent);
-  --af-dimmed-surface-2: color-mix(in oklch, var(--af-surface-2) var(--af-dimmed-pct), transparent);
-  --af-dimmed-edge: color-mix(in oklch, var(--af-edge) var(--af-dimmed-pct), transparent);
-  --af-dimmed-guide: color-mix(in oklch, var(--af-guide) var(--af-dimmed-pct), transparent);
+  --af-dimmed-surface: color-mix(in oklab, var(--af-surface) var(--af-dimmed-pct), transparent);
+  --af-dimmed-surface-2: color-mix(in oklab, var(--af-surface-2) var(--af-dimmed-pct), transparent);
+  --af-dimmed-edge: color-mix(in oklab, var(--af-edge) var(--af-dimmed-pct), transparent);
+  --af-dimmed-guide: color-mix(in oklab, var(--af-guide) var(--af-dimmed-pct), transparent);
   --af-dimmed-pipe-panel-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--af-pipe-panel-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-pipe-panel-edge: color-mix(
-    in oklch,
+    in oklab,
     var(--af-pipe-panel-edge) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-surface-hover: color-mix(
-    in oklch,
+    in oklab,
     var(--surface-hover) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-surface-inset: color-mix(
-    in oklch,
+    in oklab,
     var(--surface-inset) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-surface-overlay: color-mix(
-    in oklch,
+    in oklab,
     var(--surface-overlay) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-border-default: color-mix(
-    in oklch,
+    in oklab,
     var(--border-default) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-border-subtle: color-mix(
-    in oklch,
+    in oklab,
     var(--border-subtle) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-border-interactive: color-mix(
-    in oklch,
+    in oklab,
     var(--border-interactive) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-brand-light: color-mix(
-    in oklch,
+    in oklab,
     var(--brand-light) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-question-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--question-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-question-border: color-mix(
-    in oklch,
+    in oklab,
     var(--question-border) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-question-chip-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--question-chip-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-diff-add-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--diff-add-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-diff-del-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--diff-del-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-output-error-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--output-error-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-color-status-error-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--color-status-error-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-color-status-success-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--color-status-success-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-color-status-waiting-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--color-status-waiting-bg) var(--af-dimmed-pct),
     transparent
   );
   --af-dimmed-color-status-warning-bg: color-mix(
-    in oklch,
+    in oklab,
     var(--color-status-warning-bg) var(--af-dimmed-pct),
     transparent
   );
+  --af-dimmed-hover: color-mix(in oklab, var(--af-hover) var(--af-dimmed-pct), transparent);
+  --af-dimmed-question-bg-open: color-mix(
+    in oklab,
+    var(--question-bg-open) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-cmd-inlay-bg: color-mix(
+    in oklab,
+    var(--cmd-inlay-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-cmd-stop-bg: color-mix(
+    in oklab,
+    var(--cmd-stop-bg) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-cmd-stop-border: color-mix(
+    in oklab,
+    var(--cmd-stop-border) var(--af-dimmed-pct),
+    transparent
+  );
+  /*
+   * Tailwind's solid colours (a status dot, a progress fill, `bg-status-x/15`
+   * tints mixed from them): faded here, swapped in by the dimmed rule, and
+   * swapped back inside a mark, which fades as a whole instead. The row's
+   * text is --text-muted whatever colour these give it.
+   */
+  --af-dimmed-color-brand-primary: color-mix(
+    in oklab,
+    var(--color-brand-primary) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-active: color-mix(
+    in oklab,
+    var(--color-status-active) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-queued: color-mix(
+    in oklab,
+    var(--color-status-queued) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-waiting: color-mix(
+    in oklab,
+    var(--color-status-waiting) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-waiting-fill: color-mix(
+    in oklab,
+    var(--color-status-waiting-fill) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-warning: color-mix(
+    in oklab,
+    var(--color-status-warning) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-error: color-mix(
+    in oklab,
+    var(--color-status-error) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-success: color-mix(
+    in oklab,
+    var(--color-status-success) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-paused: color-mix(
+    in oklab,
+    var(--color-status-paused) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-skipped: color-mix(
+    in oklab,
+    var(--color-status-skipped) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-status-neutral: color-mix(
+    in oklab,
+    var(--color-status-neutral) var(--af-dimmed-pct),
+    transparent
+  );
+  --af-dimmed-color-question-edge: color-mix(
+    in oklab,
+    var(--color-question-edge) var(--af-dimmed-pct),
+    transparent
+  );
+  /* A mark's edge drawn with the theme's interactive edge, at full strength. */
+  --af-raw-border-interactive: var(--border-interactive);
 }
 
 /* ---- The feed ------------------------------------------------------------ */
@@ -1682,6 +1771,30 @@ button.af-divider-label:hover {
   --color-status-success-bg: var(--af-dimmed-color-status-success-bg);
   --color-status-waiting-bg: var(--af-dimmed-color-status-waiting-bg);
   --color-status-warning-bg: var(--af-dimmed-color-status-warning-bg);
+  /* A hover fill, a code gutter, a command line's tints. */
+  --af-hover: var(--af-dimmed-hover);
+  --af-code-rule: color-mix(in oklch, var(--text-primary) calc(13% * var(--af-fill)), transparent);
+  --question-bg-open: var(--af-dimmed-question-bg-open);
+  --cmd-inlay-bg: var(--af-dimmed-cmd-inlay-bg);
+  --cmd-stop-bg: var(--af-dimmed-cmd-stop-bg);
+  --cmd-stop-border: var(--af-dimmed-cmd-stop-border);
+  --color-question-bg-open: var(--question-bg-open);
+  --color-cmd-inlay-bg: var(--cmd-inlay-bg);
+  --color-cmd-stop-bg: var(--cmd-stop-bg);
+  --color-cmd-stop-border: var(--cmd-stop-border);
+  /* Tailwind's solid colours, and the tints mixed from them. */
+  --color-brand-primary: var(--af-dimmed-color-brand-primary);
+  --color-status-active: var(--af-dimmed-color-status-active);
+  --color-status-queued: var(--af-dimmed-color-status-queued);
+  --color-status-waiting: var(--af-dimmed-color-status-waiting);
+  --color-status-waiting-fill: var(--af-dimmed-color-status-waiting-fill);
+  --color-status-warning: var(--af-dimmed-color-status-warning);
+  --color-status-error: var(--af-dimmed-color-status-error);
+  --color-status-success: var(--af-dimmed-color-status-success);
+  --color-status-paused: var(--af-dimmed-color-status-paused);
+  --color-status-skipped: var(--af-dimmed-color-status-skipped);
+  --color-status-neutral: var(--af-dimmed-color-status-neutral);
+  --color-question-edge: var(--af-dimmed-color-question-edge);
 }
 
 /*
@@ -1707,13 +1820,45 @@ button.af-divider-label:hover {
   opacity: var(--af-dimmed-fade);
 }
 
+/* A mark draws in the full-strength colours; its opacity fades it once. */
+.af[data-dimmed] :is(.af-mark, .af-lead, .af-pipe-note-dot, [data-mark]) {
+  --color-bdr-interactive: var(--af-raw-border-interactive);
+  --color-brand-primary: var(--brand-primary);
+  --color-status-active: var(--status-active);
+  --color-status-queued: var(--status-queued);
+  --color-status-waiting: var(--status-waiting);
+  --color-status-waiting-fill: var(--status-waiting-fill);
+  --color-status-warning: var(--status-warning);
+  --color-status-error: var(--status-error);
+  --color-status-success: var(--status-success);
+  --color-status-paused: var(--status-paused);
+  --color-status-skipped: var(--status-skipped);
+  --color-status-neutral: var(--status-neutral);
+  --color-question-edge: var(--question-edge);
+}
+
+/*
+ * Nothing else in the row fades by an opacity of its own: it would multiply
+ * into --text-muted and take it under 4.5:1 (an answered question's other
+ * choices, a low-priority plan entry). A sub-agent's drill-down tint is
+ * mixed from a lane colour, which marks use too, so it fades here.
+ */
+.af[data-dimmed] .af-choice:disabled,
+.af[data-dimmed] [data-testid^='plan-entry-'][data-priority='low'] {
+  opacity: 1;
+}
+
+.af[data-dimmed] [data-testid='sub-agent-drill-down'] {
+  background-color: color-mix(in oklab, var(--lane-10) calc(10% * var(--af-fill)), transparent);
+}
+
 /* A choice's edge in its own colour (chosen, recommended) fades like the other edges. */
 .af[data-dimmed] .af-choice[data-chosen] {
-  border-color: color-mix(in oklch, var(--status-success) var(--af-dimmed-pct), transparent);
+  border-color: color-mix(in oklab, var(--status-success) var(--af-dimmed-pct), transparent);
 }
 
 .af[data-dimmed] .af-choice[data-recommended]:not([data-chosen]) {
-  border-color: color-mix(in oklch, var(--question-edge) var(--af-dimmed-pct), transparent);
+  border-color: color-mix(in oklab, var(--question-edge) var(--af-dimmed-pct), transparent);
 }
 
 /*
