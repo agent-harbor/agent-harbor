@@ -9308,22 +9308,7 @@ mod session_credential_isolation_tests {
             ("sk-session-a", CREDENTIAL_A),
             ("sk-session-b", CREDENTIAL_B),
         ] {
-            manager
-                .prepare_session(
-                    api_key.to_string(),
-                    vec![ProviderDefinition {
-                        name: "anthropic".into(),
-                        base_url: "http://127.0.0.1:9".into(),
-                        headers: HashMap::from([("x-api-key".into(), credential.to_string())]),
-                        auth_mode: Default::default(),
-                        cloaking: false,
-                        browser_backend: None,
-                    }],
-                    vec![],
-                    "anthropic".into(),
-                )
-                .await
-                .expect("prepare the session");
+            prepare_on_manager(&manager, api_key, credential).await;
         }
         let binding = |account: &str| SessionAccountBinding {
             session_id: Some(format!("ses-{account}")),
@@ -9354,12 +9339,113 @@ mod session_credential_isolation_tests {
             );
         }
 
-        // Ending one session leaves the other's configuration in place.
+        // Ending one session frees its configuration, credential included,
+        // and leaves the other's in place.
         manager.end_session("sk-session-a").await.expect("end session a");
+        assert_eq!(
+            cached_credentials(&manager).await,
+            [CREDENTIAL_B.to_string()],
+            "only session b's configuration remains after session a ends"
+        );
         let config = manager.get_session_config("sk-session-b").await.expect("session b remains");
         assert_eq!(
             config.providers["anthropic"].headers.get("x-api-key").map(String::as_str),
             Some(CREDENTIAL_B)
+        );
+        manager.end_session("sk-session-b").await.expect("end session b");
+        assert!(
+            cached_credentials(&manager).await.is_empty(),
+            "no configuration outlives its session"
+        );
+    }
+
+    /// Prepare a non-switching session of `manager` whose only provider is
+    /// `anthropic`, authenticated with `credential`.
+    async fn prepare_on_manager(manager: &SessionManager, api_key: &str, credential: &str) {
+        manager
+            .prepare_session(
+                api_key.to_string(),
+                vec![ProviderDefinition {
+                    name: "anthropic".into(),
+                    base_url: "http://127.0.0.1:9".into(),
+                    headers: HashMap::from([("x-api-key".into(), credential.to_string())]),
+                    auth_mode: Default::default(),
+                    cloaking: false,
+                    browser_backend: None,
+                }],
+                vec![],
+                "anthropic".into(),
+            )
+            .await
+            .expect("prepare the session");
+    }
+
+    /// The `x-api-key` credentials of every configuration `manager` still
+    /// holds, sorted.
+    async fn cached_credentials(manager: &SessionManager) -> Vec<String> {
+        let mut credentials: Vec<String> = manager
+            .config_cache
+            .read()
+            .await
+            .values()
+            .filter_map(|(config, _)| {
+                config.providers["anthropic"].headers.get("x-api-key").cloned()
+            })
+            .collect();
+        credentials.sort();
+        credentials
+    }
+
+    /// Re-preparing an API key replaces its session: the old configuration
+    /// and its credential are freed, the key's requests use the new one, and
+    /// ending the session leaves nothing behind.
+    #[tokio::test]
+    async fn test_proxy_re_preparing_a_session_frees_its_previous_configuration() {
+        let manager = SessionManager::new();
+        prepare_on_manager(&manager, "sk-session-a", CREDENTIAL_A).await;
+        prepare_on_manager(&manager, "sk-session-a", CREDENTIAL_B).await;
+
+        assert_eq!(
+            cached_credentials(&manager).await,
+            [CREDENTIAL_B.to_string()],
+            "the replaced configuration is freed"
+        );
+        let config =
+            manager.get_session_config("sk-session-a").await.expect("the session is known");
+        assert_eq!(
+            config.providers["anthropic"].headers.get("x-api-key").map(String::as_str),
+            Some(CREDENTIAL_B),
+            "the re-prepared session uses its new credential"
+        );
+
+        manager.end_session("sk-session-a").await.expect("end the session");
+        assert!(
+            cached_credentials(&manager).await.is_empty(),
+            "no configuration outlives its session"
+        );
+    }
+
+    /// Expired sessions free their configurations, credentials included.
+    #[tokio::test]
+    async fn test_proxy_expired_sessions_free_their_configurations() {
+        // Every session is expired as soon as it is prepared.
+        let manager = SessionManager {
+            session_timeout: Duration::ZERO,
+            ..SessionManager::new()
+        };
+        prepare_on_manager(&manager, "sk-session-a", CREDENTIAL_A).await;
+        prepare_on_manager(&manager, "sk-session-b", CREDENTIAL_B).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        assert_eq!(
+            manager.cleanup_expired_sessions().await,
+            2,
+            "both sessions expire"
+        );
+        assert_eq!(manager.session_count().await, 0);
+        assert!(
+            cached_credentials(&manager).await.is_empty(),
+            "expired sessions leave no configuration behind"
         );
     }
 }
