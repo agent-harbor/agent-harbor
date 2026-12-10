@@ -1,0 +1,53 @@
+#+TITLE: Manager-Agent-Invocations.md still resumes stale conversations by forking the retired canonical Manager session, and marks the built conversation kick-off ☐
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =specs/Manager-Agent-Invocations.md= (situation table; §"☐ Stale conversation resumption")
+  :severity: low
+  :spec_refs: specs/Manager-Agent-Invocations.md:104@18049258 specs/Manager-Agent-Invocations.md:106@18049258 specs/Manager-Agent-Invocations.md:417@18049258 specs/Manager-Agent.md:312@18049258
+  :code_refs: ah-lib/agents/manager/Conversation-Kickoff.md:1@18049258 crates/ah-rest-server/src/manager_conversation_reply.rs:34@18049258
+  :END:
+
+* Observed
+
+  §"☐ Stale conversation resumption" says the resumption "Runs as a
+  fresh fork of the *current canonical Manager session* (so it holds
+  the latest Workspace Index, Manager Behavior Files, and Manager
+  Journal in its warm cache)". It is triggered when the conversation's
+  "parent canonical Manager session has since rolled over or
+  accumulated =ah agent notifications= deltas", and it uses a
+  =manager/Resume-Stale-Conversation.md= template, which does not
+  exist. The situation table describes the same design ("Fork the
+  latest canonical Manager state …").
+
+  §"Planned Changes: In-Prefix Workspace Index Superseding Separate
+  =@spec-index= Hop" repeats the same retired design: "a long-lived
+  Manager session loads the *Workspace Index* … and receives
+  incremental diff hunks via =ah agent notifications=".
+
+  The neighbouring "☐ Conversation kick-off" row (FM-AREQ27, FM-AREQ47)
+  is marked not built. But =ah-lib/agents/manager/Conversation-Kickoff.md=
+  exists, and the server renders it with the conversation's last turns
+  (=kickoff_turns= in =crates/ah-rest-server/src/manager_conversation_reply.rs=).
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ25: "There is *no long-lived Manager
+  session that accumulates events*". FM-AREQ23 retires
+  =ah agent notifications= delivery to such a session. FM-AREQ47
+  continues a stale conversation with a fresh fork seeded from the
+  journal plus the conversation kick-off. Manager-Agent-Invocations.md
+  should describe that path, drop or redirect the canonical-session
+  resumption, and mark the kick-off row as built.
+
+* Evidence
+
+  =rg -n canonical specs/Manager-Agent-Invocations.md= and
+  =ls ah-lib/agents/manager/= at 18049258.
+
+* Related
+
+  - =issues/2026-12-10-the-managers-shared-prompt-still-describes-a-long-lived-canonical-session-fed-by-notification-deltas.org=
+    (the same retired design, surviving in the role prompt).

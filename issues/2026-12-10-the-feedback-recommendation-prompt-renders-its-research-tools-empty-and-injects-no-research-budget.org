@@ -1,0 +1,56 @@
+#+TITLE: The Feedback-Recommendation prompt renders =RESEARCH_TOOLS= empty and injects no research budget or recommendation timing
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-manager-agent/src/decision/prompt.rs= (template substitution); =crates/ah-manager-agent/src/decision/recommendation.rs= (=ResearchQuery=)
+  :severity: medium
+  :spec_refs: specs/Manager-Agent-Invocations.md:258@18049258
+  :code_refs: crates/ah-manager-agent/src/decision/prompt.rs:416@18049258 crates/ah-manager-agent/src/decision/recommendation.rs:52@18049258 ah-lib/agents/manager/Feedback-Recommendation.md:1@18049258
+  :END:
+
+* Observed
+
+  The substitution table fills the template variable with an empty
+  marker:
+
+  #+begin_example
+  // New-task-triage / channel variables not modelled at M0 render as
+  // explicit empty markers so no placeholder is left dangling.
+  ...
+  ("RESEARCH_TOOLS", empty.clone()),
+  #+end_example
+
+  =ah-lib/agents/manager/Feedback-Recommendation.md= uses
+  =CURRENT_PLAN=, =QUESTION=, =RESEARCH_TOOLS=, =SPEC_ROOT= and
+  =USER_PREFERENCES=. The recommendation path's input
+  (=ResearchQuery=) carries only =request_id=, =question= and
+  =spec_root=. No research budget and no recommendation timing or
+  configuration reach the prompt. A Manager told to "conduct heavy web
+  research" is not told which research tools it has or how much it may
+  spend.
+
+* Expected
+
+  [[file:../specs/Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]] §"Feedback recommendation":
+  "*Injected context.* The question + options; authoritative
+  requirements; the web-research tools and budget; the recommendation
+  timing/config." Its context-sufficiency check ("A recommendation
+  needs the question + goals + research tools — all …") relies on the
+  tools being injected. The situation table lists Feedback
+  recommendation without a ☐ marker.
+
+* Evidence
+
+  Read from source at 18049258. Test idea: assemble the
+  =FeedbackRecommendation= prompt with a context that configures
+  research tools, and assert the rendered prompt names them and a
+  budget. Today the =RESEARCH_TOOLS= slot is the empty marker whatever
+  the configuration.
+
+* Suggested direction
+
+  Model the research tools, budget and timing on the decision context
+  and fill them, or mark this part of the situation ☐ in the spec until
+  it exists.

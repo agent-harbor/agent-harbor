@@ -23,6 +23,8 @@ Classes: OK (as specified) · DIFFERS · MISSING · UNSPECIFIED · CONTRADICTS.
 | Modular-Nix-Configuration-Guidelines.md | 501 | done (style guide; tree conforms) | 0 | 0 | 0 | 0 | 0 |
 | Milestones-Files.md (= ah-lib/specs/Milestones-Files.md, a symlink) | 1473 | done | 8 | 2 | 7 | 4 | 14 |
 | Manager-Agent.md part 1 (lines 1–1402, FM-AREQ*) | 1402 | done | 5 | 1 | 5 | 1 | 7 |
+| Managed-Agent-Sandbox-Executor.md | 891 | done (almost all ☐ planned) | 0 | 1 | 0 | 0 | 1 |
+| Manager-Agent-Invocations.md | 492 | done | 1 | 0 | 0 | 1 | 2 |
 
 ## Findings
 
@@ -174,6 +176,36 @@ report (Opus 5.5).
   multi-tenant hub.
 - Could not check: FM-AREQ11 and FM-AREQ15 (cross-cutting); FM-AREQ9/12/17/18/20/21 (other specs);
   FM-AREQ32..37 (live-run observations); whether agy's ACP home already excludes user MCP servers.
+
+### Managed-Agent-Sandbox-Executor.md
+
+- PLANNED: everything except the experimental flag (status ☐, Discovery PoC; tracks MS1–MS6).
+  No `ah-managed-sandbox` crate, `sandbox-attach` handler or `inject-into-parent` command
+  exists, as the status says.
+- MISSING (low): the experimental flag `--experimental-features managed-sandbox` is marked ✓, but
+  `ExperimentalFeature` has no such variant, and §Implementation points at unrelated code →
+  `issues/2026-12-10-managed-agent-sandbox-executor-marks-a-managed-sandbox-experimental-flag-implemented-that-no-code-accepts.org`
+
+### Manager-Agent-Invocations.md
+
+- OK: every non-☐ template exists in `ah-lib/agents/manager/` (New-Task-Triage, Heartbeat-Decision,
+  Answer-Implementer-Question, Channel-Message, Personal-Assistant-Message, Feedback-Recommendation,
+  plus Draft-Answer, Distill-Operator-Message, Conversation-Kickoff, Summarize-Conversation and
+  Executive-Trajectory-Review). The mode prompts are `ah-lib/workflows/manager-{transparent,opaque}-mode.md`.
+  The prompt assembler (`ah-manager-agent/src/decision/prompt.rs`) refuses an unfilled `{{VAR}}`.
+  Heartbeat and Answer variables match the spec's injected-context lists (`AUTONOMY_BIAS`,
+  `OPERATOR_RESPONSE_LATENCY`, `CONCURRENT_USER_SESSIONS`, `RECOMMENDATION`, …). Channel-Message
+  carries `WORKSPACE_ID` and `WORKSPACE_PROJECT_SUMMARY`.
+- PLANNED (☐, no template): Refresh-Executive-Summary, Write-Executive-Turn-Summary, Initiative-Intake,
+  Fleet-Wake, Resume-Stale-Conversation; the evaluation prompt.
+- DIFFERS (medium): `RESEARCH_TOOLS` renders empty, and no research budget or timing is injected →
+  `issues/2026-12-10-the-feedback-recommendation-prompt-renders-its-research-tools-empty-and-injects-no-research-budget.org`
+- CONTRADICTS (low): stale-conversation resumption and the in-prefix index plan rely on the retired
+  canonical session; the kick-off row is ☐ though built →
+  `issues/2026-12-10-manager-agent-invocations-still-resumes-stale-conversations-by-forking-the-retired-canonical-manager-session.org`
+- Not checked: whether New-Task-Triage's `TASK_DESCRIPTION`/`RELEVANT_CONTEXT`/`MODE_PROMPT` are
+  filled on a real triage path. `prompt.rs` renders them empty for the decision situations, and
+  the triage caller was not traced.
 
 ## Could not check
 
