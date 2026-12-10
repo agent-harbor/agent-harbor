@@ -1739,13 +1739,18 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        // Configure MCP servers if specified
+        // Configure MCP servers if specified. In a managed home the file is
+        // written without following a link the agent could have planted at
+        // its name (`crate::mcp_config::write_launch_mcp_config`).
         if !mcp_servers.is_empty() {
-            let mcp_config_path = config.home_dir.join("mcp-config.json");
-
-            crate::mcp_config::write_mcp_config_file(&mcp_servers, &mcp_config_path).map_err(
-                |e| AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e)),
-            )?;
+            let mcp_config_path = crate::mcp_config::write_launch_mcp_config(
+                &mcp_servers,
+                &config.home_dir,
+                config.uses_isolated_home(),
+            )
+            .map_err(|e| {
+                AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e))
+            })?;
 
             cmd.arg("--mcp-config");
             cmd.arg(&mcp_config_path);
@@ -7270,5 +7275,89 @@ mod tests {
             std::fs::read_dir(redirected_home.path()).unwrap().next().is_none(),
             "a host-home launch wrote into the caller's HOME"
         );
+    }
+
+    /// The `mcp-config.json` a launch names with `--mcp-config` is written
+    /// into the launch home. In an Agent Harbor-managed home, which the
+    /// agent's sessions share and the agent writes, a plain `std::fs::write`
+    /// followed a symbolic link an earlier session left at that name: the
+    /// launch, running outside the agent's sandbox with the operator's rights,
+    /// wrote the MCP server definitions (commands, environment, headers, the
+    /// safety-prompt relay) into whatever file the link names, or created the
+    /// file a dangling link names. The launch is refused, and nothing behind
+    /// the link is rewritten or created.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn claude_never_writes_mcp_config_through_a_link_planted_in_a_managed_home() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        // The file a planted link names: the operator's own settings.
+        const OUTSIDE: &str = "{\n  \"theme\": \"the operator's own\"\n}\n";
+
+        // The preflight passes on an exported key, the Keychain is not read,
+        // and the hook command does not depend on the caller's recorder.
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        // What the link at `~/mcp-config.json` names below `outside/`: a file
+        // that exists, and one that does not.
+        for names in ["settings.json", "absent.json"] {
+            let root = TempDir::new().unwrap();
+            let work = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let outside = root.path().join("outside");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let outside_settings = outside.join("settings.json");
+            std::fs::write(&outside_settings, OUTSIDE).unwrap();
+            std::os::unix::fs::symlink(outside.join(names), home.join("mcp-config.json")).unwrap();
+
+            let mut config = snapshot_hook_launch_config(&home, work.path());
+            config.mcp_servers = vec![ah_domain_types::McpServerConfig {
+                name: "the-session-own-server".to_string(),
+                transport_type: ah_domain_types::McpTransportType::Stdio,
+                command: Some("true".to_string()),
+                args: None,
+                url: None,
+                env: None,
+                headers: None,
+                timeout: None,
+                tools: None,
+            }];
+            assert!(
+                config.uses_isolated_home(),
+                "the temp home must stand for a managed home"
+            );
+            let agent = ClaudeAgent {
+                binary_path: "true".to_string(),
+            };
+            let result = agent.prepare_launch(config).await;
+
+            assert_eq!(
+                std::fs::read_to_string(&outside_settings).unwrap(),
+                OUTSIDE,
+                "~/mcp-config.json -> outside/{names}: the launch rewrote the file behind the link"
+            );
+            let mut behind: Vec<String> = std::fs::read_dir(&outside)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            behind.sort();
+            assert_eq!(
+                behind,
+                ["settings.json"],
+                "~/mcp-config.json -> outside/{names}: the launch created a file behind the link"
+            );
+            let Err(error) = result else {
+                panic!("~/mcp-config.json -> outside/{names}: the launch must be refused");
+            };
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "~/mcp-config.json -> outside/{names}: the refusal must name the link: {error}"
+            );
+        }
     }
 }

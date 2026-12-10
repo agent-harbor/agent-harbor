@@ -7,7 +7,7 @@
 //! MCP server configurations. The core types are defined in `ah-domain-types::mcp`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // Re-export MCP types from ah-domain-types
 pub use ah_domain_types::{
@@ -64,20 +64,25 @@ pub fn load_mcp_config_file(path: &Path) -> Result<Vec<McpServerConfig>, String>
     Ok(servers)
 }
 
+/// The file a launch writes its MCP servers into and names on the agent's
+/// command line (Claude Code `--mcp-config <file>`, GitHub Copilot CLI
+/// `--additional-mcp-config @<file>`), relative to the launch home.
+pub const LAUNCH_MCP_CONFIG_FILE: &str = "mcp-config.json";
+
+/// `servers` as the standard `mcpServers` JSON document, compatible with all
+/// major agent CLIs.
+fn render_mcp_config(servers: &[McpServerConfig]) -> Result<String, String> {
+    let mcp_servers: HashMap<_, _> =
+        servers.iter().map(|server| (server.name.clone(), server.to_entry())).collect();
+    serde_json::to_string_pretty(&McpServersConfig { mcp_servers })
+        .map_err(|e| format!("Failed to serialize MCP config: {}", e))
+}
+
 /// Write MCP servers to a config file
 ///
 /// Writes the servers in the standard JSON format compatible with all major agent CLIs.
 pub fn write_mcp_config_file(servers: &[McpServerConfig], path: &Path) -> Result<(), String> {
-    let mut mcp_servers = HashMap::new();
-
-    for server in servers {
-        mcp_servers.insert(server.name.clone(), server.to_entry());
-    }
-
-    let config = McpServersConfig { mcp_servers };
-
-    let content = serde_json::to_string_pretty(&config)
-        .map_err(|e| format!("Failed to serialize MCP config: {}", e))?;
+    let content = render_mcp_config(servers)?;
 
     std::fs::write(path, content).map_err(|e| {
         format!(
@@ -88,6 +93,46 @@ pub fn write_mcp_config_file(servers: &[McpServerConfig], path: &Path) -> Result
     })?;
 
     Ok(())
+}
+
+/// Write `servers` as the launch's [`LAUNCH_MCP_CONFIG_FILE`] in `home`, and
+/// return the path the agent's command line names.
+///
+/// `managed_home` is [`crate::traits::AgentLaunchConfig::uses_isolated_home`].
+/// An Agent Harbor-managed home is shared by the agent's sessions and written
+/// by the agent, while the launcher runs outside the agent's sandbox with the
+/// operator's rights, so the file goes through [`crate::managed_home_files`]:
+/// a symbolic link on the way or at the file is refused rather than followed,
+/// and the file is owner-only (`0600`), since a server definition can carry
+/// header and environment values.
+///
+/// A launch in the caller's own home still writes `<home>/mcp-config.json`
+/// with a plain write. That home offers no session-private location for a
+/// file the launch names: Shared Agent Configuration's rule 1 puts such a
+/// file in the session's own directory (`$AH_HOME/agent-config/sessions/…`,
+/// `specs/Shared-Agent-Configuration/README.md` § "Delivery: where translated
+/// artifacts go"), which the launch configuration does not carry. Nor can the
+/// file be left out: Claude Code's carries the safety-prompt relay that
+/// `--permission-prompt-tool` names. Where it goes instead is still open.
+pub fn write_launch_mcp_config(
+    servers: &[McpServerConfig],
+    home: &Path,
+    managed_home: bool,
+) -> Result<PathBuf, String> {
+    let path = home.join(LAUNCH_MCP_CONFIG_FILE);
+    if managed_home {
+        let content = render_mcp_config(servers)?;
+        crate::managed_home_files::write_with_mode(
+            home,
+            Path::new(LAUNCH_MCP_CONFIG_FILE),
+            content.as_bytes(),
+            0o600,
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        write_mcp_config_file(servers, &path)?;
+    }
+    Ok(path)
 }
 
 /// Merge MCP servers into an existing config file (or create it if it doesn't exist)
