@@ -1,0 +1,123 @@
+#+TITLE: Any user can list, read, acknowledge, answer and reassign another user's notifications in the same tenant
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on =claude/ah-notification-auth-check-281h4d= (base =agents= =644311274=); landing held for the operator (security)
+  :security: notification recipient check
+  :severity: high (security)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run); reproduced at =644311274= (run, below)
+  :area: =crates/ah-notification-routing/src/handlers.rs:701-779= (=list_notifications=), =get_notification=, =acknowledge_notification= (:881), =respond_notification= (:959), =reassign_notification= (:1128)
+  :spec: =specs/Notification-Routing.md:876-905= (Notifications REST; no access rule stated), compare :942-946 (push routes refuse another user)
+  :class: UNSPECIFIED
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  =GET /api/v1/notifications= takes =?recipient_user=<id>= and lists that
+  user's inbox for any caller of the tenant (handlers.rs:710-735). The
+  caller's own id is used only when the parameter is absent. =GET
+  /notifications/{id}=, =/acknowledge=, =/respond=, =/reassign= and
+  =/deliveries= look a notification up by tenant and id and never compare its
+  recipient with the calling user. The one exception is the person-answer gate
+  for person-answered notifications.
+
+  A member can therefore read another member's notifications (which can carry
+  draft text, 2FA prompts or session details), answer them on that user's
+  behalf (an =Approve= on a =DraftApproval= the other user owns), or reassign
+  them to themselves.
+
+  The spec states no rule for this, although the push-subscription routes on
+  the same page refuse "an authenticated caller naming another user"
+  (:942-946).
+
+* Expected
+
+  With REST authentication on, the notification routes act only on the
+  caller's own notifications (recipient user = caller), or on a role inbox the
+  caller holds (=recipient_role=). An admin may be allowed more, by an
+  explicit rule. Anything else gets =404= (or =403=). The spec states the rule
+  next to the push routes' rule.
+
+* Reproduction / test idea
+
+  Exploit shape (REST test, no live system): users Alice and Bob in one
+  tenant. A =DraftApproval= is published to Alice. Bob calls =GET
+  /api/v1/notifications?recipient_user=alice= and gets the draft with its id.
+  He then calls =POST /api/v1/notifications/{id}/respond= with
+  ={"kind":"draft_decision","decision":"approve"}=, or =/reassign= to himself.
+  Today both succeed and Alice's waiting =publish_and_await= receives Bob's
+  approval. The test expects an empty list and =404= on both.
+
+* Confirmation (2026-12-10, reproduced at =agents= =644311274=)
+
+  =crates/ah-notification-routing/tests/notification_recipient_access.rs=
+  serves the real =notifications_router= twice over one SQLite store, once
+  with =CallingUser { user_id: "alice@acme.dev" }= and once as
+  ="bob@acme.dev"=, and publishes a notification to Bob. At the base commit
+  (tests added, handlers unchanged) every attack succeeded:
+
+  | operation (as Alice, on Bob's notification) | base =644311274= | expected |
+  |---------------------------------------------+------------------+----------|
+  | =GET /notifications?recipient_user=bob=     | 200, Bob's rows  | 403      |
+  | =GET /notifications/{id}= (+ =/deliveries=, =/correlated=) | 200, full row | 404 |
+  | =POST /notifications/{id}/acknowledge=      | 204              | 404      |
+  | =POST /notifications/{id}/respond=          | 200, completed   | 404      |
+  | =POST /notifications/{id}/reassign= to Alice | 200, now Alice's | 404     |
+
+  =cargo test -p ah-notification-routing --test notification_recipient_access=
+  at the base: 6 failed (the five above, plus "a reassigned notification
+  belongs to its new recipient only"), 2 passed (the controls: Bob on his own
+  notifications; a single-user daemon naming =?recipient_user==).
+
+* Resolution
+
+  =crates/ah-notification-routing/src/handlers.rs=:
+
+  - =caller_may_access= / =load_notification_for_caller=: an authenticated
+    caller (=CallingUser.user_id= set) reads and acts only on a notification
+    whose recipient is =User(<that id>)=. Another user's notification is
+    answered =404=, the same as an id that does not exist, so an id does not
+    reveal that someone else's notification exists (as the push routes answer
+    another user's subscription id). Every refusal is audited
+    (=ah_audit=, =notification_recipient_refused=, with the operation).
+    Used by =get_notification=, =get_notification_deliveries=,
+    =get_correlated_notifications=, =acknowledge_notification=,
+    =respond_notification= and =reassign_notification= (the current recipient
+    hands a notification on; the new recipient may be anyone, as before).
+  - =list_notifications=: an authenticated caller naming another user with
+    =?recipient_user== is refused =403=, as the push routes refuse an
+    authenticated caller naming another user (spec :940-943).
+  - Unchanged: a single-user daemon (no authenticated user) names the
+    recipient and acts by id, as the spec keeps it; =Role=, =Service= and
+    =Session= recipients stay with the tenant gate (the calling user carries
+    no role to compare), and a person-answered request still needs the
+    person's credential. The spec states no admin rule for these routes, so
+    no admin override was added.
+
+  =tests/agent_session_inbound.rs= answered, as =alice@acme.dev=, a
+  notification addressed to =alice=; with the check that is another user's
+  notification (=404=), so its fixture now addresses the notification to the
+  user who answers it. Its assertions are unchanged.
+
+  Falsifying mutations, each run once on the fixed tree:
+  - the by-id check disabled (=if false && !caller_may_access(..)=): get,
+    acknowledge, respond, reassign and after-reassign red (5), the rest green;
+  - the listing check disabled (=if false && me != named=): the list test red.
+
+* Open
+
+  - The spec (=specs/Notification-Routing.md= § Notifications) still states no
+    access rule for these routes; it should state the one implemented here,
+    and whether a tenant admin may read or act on other users' notifications.
+  - =?recipient_role== lists any role's inbox for any caller of the tenant;
+    the calling user carries no role membership to check against.
+  - =ah agent command reply <id>= reads a notification by id. On a
+    multi-user hub, a session that messaged a different user than the one its
+    CLI authenticates as is now answered =404=; whether the raiser of a
+    notification may read its response is a spec decision.
+  - =crates/ah-cli/tests/single_owner_postgres_hub.rs= lists
+    =?recipient_user=user-1= with an API key; if that key's user is not
+    =user-1=, the listing is now =403=. Not run here (ah-cli is not built in
+    this container).

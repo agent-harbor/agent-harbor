@@ -389,6 +389,60 @@ fn parse_notification_id(s: &str) -> Result<NotificationId, HandlerError> {
         .map_err(|_| HandlerError::BadRequest(format!("invalid notification id: {s}")))
 }
 
+/// Whether `caller` may read or act on a notification addressed to
+/// `recipient` (Security: notification recipient check).
+///
+/// An authenticated caller reads and acts on the notifications addressed to
+/// them only: a notification addressed to another user is not theirs to list,
+/// read, acknowledge, answer or reassign. A single-user daemon authenticates
+/// no user (`user_id` is `None`); there the request names the recipient, as
+/// `?recipient_user=` does (`specs/Notification-Routing.md` § Push
+/// subscriptions), so nothing narrows it. A role, service or session
+/// recipient is not a user's own inbox, and the calling user carries no role
+/// to compare it with; those stay with the tenant gate (and a person-answered
+/// request with the person's credential, `crate::person_answer`). The spec
+/// states no admin rule for these routes, so none is granted here.
+fn caller_may_access(caller: &CallingUser, recipient: &NotificationRecipient) -> bool {
+    match (caller.user_id.as_deref(), recipient) {
+        (None, _) => true,
+        (Some(me), NotificationRecipient::User(user)) => me == user,
+        (
+            Some(_),
+            NotificationRecipient::Role { .. }
+            | NotificationRecipient::Service { .. }
+            | NotificationRecipient::Session { .. },
+        ) => true,
+    }
+}
+
+/// Load notification `id` of `org_id` for `caller`: `404` when it does not
+/// exist, and the same `404` when it is another user's
+/// ([`caller_may_access`]), so an id never tells a caller that someone else's
+/// notification exists (as another user's push subscription id is answered,
+/// `specs/Notification-Routing.md` § Push subscriptions). The refusal is
+/// audited.
+async fn load_notification_for_caller(
+    state: &NotificationApiState,
+    org_id: &str,
+    id: NotificationId,
+    caller: &CallingUser,
+    operation: &'static str,
+) -> Result<Notification, HandlerError> {
+    let not_found = || HandlerError::NotFound(format!("notification {id} not found"));
+    let notif = state.store.get_notification(org_id, id).await?.ok_or_else(not_found)?;
+    if !caller_may_access(caller, &notif.recipient) {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "notification_recipient_refused",
+            notification_id = %id,
+            operation,
+            "refused a caller access to a notification addressed to another user"
+        );
+        return Err(not_found());
+    }
+    Ok(notif)
+}
+
 // ============================================================================
 // A.2 — /api/v1/notifications surface
 // ============================================================================
@@ -726,6 +780,22 @@ async fn list_notifications(
             }
         }
         (None, user) => {
+            // An authenticated caller lists their own inbox only: naming
+            // another user is refused, as on the push routes
+            // ([`caller_may_access`]).
+            if let (Some(me), Some(named)) = (caller.user_id.as_deref(), user.as_deref()) {
+                if me != named {
+                    tracing::warn!(
+                        target: "ah_audit",
+                        event = "notification_recipient_refused",
+                        operation = "list",
+                        "refused a caller the listing of another user's inbox"
+                    );
+                    return Err(HandlerError::Forbidden(
+                        "a user lists only their own notifications".to_string(),
+                    ));
+                }
+            }
             let recipient_id = user.or_else(|| caller.user_id.clone()).ok_or_else(|| {
                 HandlerError::BadRequest(
                     "no recipient: supply ?recipient_user=<id>, ?recipient_role=<role> or \
@@ -780,16 +850,14 @@ async fn list_notifications(
 
 async fn get_notification(
     Extension(tenant): Extension<TenantId>,
+    caller: Option<Extension<CallingUser>>,
     person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
 ) -> Result<Json<NotificationWithDeliveries>, HandlerError> {
     let id = parse_notification_id(&id_str)?;
-    let mut notif = state
-        .store
-        .get_notification(&tenant.0, id)
-        .await?
-        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let caller = caller.map(|Extension(c)| c).unwrap_or_default();
+    let mut notif = load_notification_for_caller(&state, &tenant.0, id, &caller, "get").await?;
     if person.is_none() {
         redact_person_only_extras(&mut notif);
     }
@@ -811,16 +879,16 @@ async fn get_notification(
 /// "What the agent sees"). Reads only.
 async fn get_correlated_notifications(
     Extension(tenant): Extension<TenantId>,
+    caller: Option<Extension<CallingUser>>,
     person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
 ) -> Result<Json<Vec<Notification>>, HandlerError> {
     let id = parse_notification_id(&id_str)?;
-    let notif = state
-        .store
-        .get_notification(&tenant.0, id)
-        .await?
-        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let caller = caller.map(|Extension(c)| c).unwrap_or_default();
+    // The earlier rows listed below share this one's recipient, so the
+    // check on it covers them.
+    let notif = load_notification_for_caller(&state, &tenant.0, id, &caller, "correlated").await?;
     // The earlier open notifications printed with it: for a session
     // recipient, every one of its kind addressed to the same reference,
     // whichever session the reference resolved to then (ANC-AREQ3: "every
@@ -864,16 +932,14 @@ async fn get_correlated_notifications(
 
 async fn get_notification_deliveries(
     Extension(tenant): Extension<TenantId>,
+    caller: Option<Extension<CallingUser>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
 ) -> Result<Json<Vec<Delivery>>, HandlerError> {
     let id = parse_notification_id(&id_str)?;
-    // Existence check (also enforces tenant scoping).
-    state
-        .store
-        .get_notification(&tenant.0, id)
-        .await?
-        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let caller = caller.map(|Extension(c)| c).unwrap_or_default();
+    // Existence check (also enforces tenant and recipient scoping).
+    load_notification_for_caller(&state, &tenant.0, id, &caller, "deliveries").await?;
     let deliveries = state.store.list_deliveries(id).await?;
     Ok(Json(deliveries))
 }
@@ -888,12 +954,9 @@ async fn acknowledge_notification(
 ) -> Result<StatusCode, HandlerError> {
     let id = parse_notification_id(&id_str)?;
     let caller = caller.map(|Extension(c)| c).unwrap_or_default();
-    // Existence check first so we don't ack a missing row silently.
-    let notif = state
-        .store
-        .get_notification(&tenant.0, id)
-        .await?
-        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // Existence check first so we don't ack a missing row silently, nor
+    // another user's.
+    let notif = load_notification_for_caller(&state, &tenant.0, id, &caller, "acknowledge").await?;
     // Acknowledging moves a delivery to a terminal state: on a request only
     // the person answers, that would take it out of the person's inbox, so
     // it is the person's to do.
@@ -966,12 +1029,9 @@ async fn respond_notification(
 ) -> Result<Response, HandlerError> {
     let id = parse_notification_id(&id_str)?;
 
-    // Existence check.
-    let notif = state
-        .store
-        .get_notification(&tenant.0, id)
-        .await?
-        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // Existence check: and only the recipient answers it.
+    let calling = caller.as_ref().map(|Extension(c)| c.clone()).unwrap_or_default();
+    let notif = load_notification_for_caller(&state, &tenant.0, id, &calling, "respond").await?;
 
     // Schema validation when the notification carries a response_schema.
     if let Some(schema) = notif.response_schema.as_ref() {
@@ -1127,17 +1187,16 @@ async fn respond_notification(
 ///    the WebUI can deep-link to the new deliveries list.
 async fn reassign_notification(
     Extension(tenant): Extension<TenantId>,
+    caller: Option<Extension<CallingUser>>,
     person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     Json(body): Json<ReassignBody>,
 ) -> Result<Response, HandlerError> {
     let id = parse_notification_id(&id_str)?;
-    let notif = state
-        .store
-        .get_notification(&tenant.0, id)
-        .await?
-        .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let caller = caller.map(|Extension(c)| c).unwrap_or_default();
+    // Only the current recipient hands a notification on.
+    let notif = load_notification_for_caller(&state, &tenant.0, id, &caller, "reassign").await?;
     // Moving a request only the person answers moves its deliveries, and the
     // response below carries the request: only the person may do it, as only
     // they may answer it (crate::person_answer). Otherwise any caller could
