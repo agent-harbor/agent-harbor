@@ -139,8 +139,9 @@ clicks/keystrokes_ can reach a secret: DevTools disabled by the mandatory
 Chrome policy `DeveloperToolsAvailability=2` (`DeveloperToolsDisallowed`, see
 [Kiosk lock policy](#kiosk-lock-policy)), remote debugging disabled beside it
 by the mandatory policy `RemoteDebuggingAllowed=false`, a launcher that refuses
-the `--remote-debugging-port`, `--remote-debugging-address` and
-`--remote-debugging-socket-name` switches (see
+every `remote-debugging-*` switch, `--remote-debugging-port`,
+`--remote-debugging-address`, `--remote-debugging-socket-name` and
+`--remote-debugging-pipe` among them (see
 [No remote debugging](#no-remote-debugging)), URL
 blocklist for `javascript:`/`view-source:`/`chrome://`/`file:`, no extensions, no
 address-bar scripting, downloads routed to the broker path. This closes the
@@ -233,22 +234,22 @@ Acceptance criteria:
 
 A CDP endpoint is DevTools without the window. A client on it reads every
 cookie of the profile, `HttpOnly` ones included, with `Storage.getCookies` on
-the browser target, and runs script in a page with `Runtime.evaluate`, so it
-gets past the lock without DevTools ever opening. A debugging port has no
-authentication: any process that reaches its address drives the browser.
-Where the domain boundary is a separate UID on the same host
-([open question 4](#open-questions)), the loopback interface the port listens
-on is the agent's too.
+the browser target, so it gets past the lock without DevTools ever opening;
+without value `2` it also attaches to a page and runs script there with
+`Runtime.evaluate`. A debugging port has no authentication: any process that
+reaches its address drives the browser. Where the domain boundary is a separate
+UID sharing the host's network namespace ([open question 4](#open-questions)),
+the loopback interface the port listens on is the agent's too.
 
 `DeveloperToolsAvailability=2` does not close this. Chromium's policy
 definition says that `RemoteDebuggingAllowed` "controls whether remote
 debugging can start", while `DeveloperToolsAvailability` "restricts whether
 individual targets can be inspected even when remote debugging is running".
-With value `2` alone and `--remote-debugging-port`, Chrome for Testing
-158.0.8127.88 (the build Playwright ships) started the endpoint, answered
-`Storage.getCookies` on the browser target with an `HttpOnly` cookie and opened
-a tab for `Target.createTarget`. It refused only the attachment to a page
-(`Not allowed`).
+Tested on 2026-12-10 with value `2` alone and `--remote-debugging-port`, Chrome
+for Testing 158.0.8127.88 started the endpoint, answered `Storage.getCookies` on
+the browser target with an `HttpOnly` cookie and opened a tab for
+`Target.createTarget`. Of the calls tried, it refused only the attachment to a
+page (`Not allowed`).
 
 The lock therefore also holds all of these:
 
@@ -262,88 +263,139 @@ The lock therefore also holds all of these:
   stayed closed, the pipe answered nothing, and the browser logged
   `DevTools remote debugging is disallowed by the system admin.` The string
   `"false"` and the integer `0` are not booleans: Chrome marked either one
-  `Expected boolean value`, ignored it and opened the port. The file sits in
-  the directory the launched browser reads, which depends on its branding:
-  that build reads `/etc/opt/chrome_for_testing/policies/managed/` and ignored
-  a file in `/etc/chromium/policies/managed/`.
-- **The kiosk launcher refuses every switch that opens a debugging endpoint:**
-  `--remote-debugging-port`, `--remote-debugging-address` and
-  `--remote-debugging-socket-name`, in either spelling (`--switch=value` and
+  `Expected boolean value`, ignored it and opened the port.
+- **The kiosk's managed policy directory is read by no other browser, and
+  holds the generated file alone.** Which directory a browser reads depends on
+  its branding, not on its profile: the build above reads
+  `/etc/opt/chrome_for_testing/policies/managed/` and ignored a file in
+  `/etc/chromium/policies/managed/`. Every browser of that branding on the
+  host reads the same directory, and Chrome applies `RemoteDebuggingAllowed`
+  to the whole browser, not to one profile (`per_profile: false`). The
+  full-access browsers the harness drives over the protocol
+  (`crates/ah-cli/src/cloud_coding.rs`, `crates/ah-credentials/src/cdp_mint.rs`,
+  `ah browser`'s Playwright backend in the M0 guest) would lose their endpoint
+  there, and a policy file written for them would reach the kiosk. So the
+  kiosk's browser runs where no full-access browser of its branding runs: in a
+  browser domain with its own root filesystem, or under a branding that no
+  full-access browser on the host uses
+  ([open question 6](#open-questions)). Chrome merges the policy files it finds
+  in the directory, so a second file there could set `RemoteDebuggingAllowed`
+  back to `true`: the browser domain refuses to start a restricted instance
+  while the directory holds any file but the one it generated.
+- **A probe launch proves the policy is in force.** The browser domain pins
+  the kiosk's browser binary and the managed directory that binary reads. When
+  it starts, and after the binary or the policy file changes, it starts that
+  binary once, past the launcher, in a throwaway profile, with
+  `--remote-debugging-port=0`. It serves no restricted instance unless the
+  browser logs that remote debugging is disallowed and, once its start page
+  has loaded, has written no `DevToolsActivePort` and listens on no TCP port. A
+  build that words the log line differently fails closed: nothing is served
+  until the pin is updated.
+- **The kiosk launcher refuses every switch whose name begins
+  `remote-debugging-`.** That covers `--remote-debugging-port` and
+  `--remote-debugging-pipe`, which open an endpoint,
+  `--remote-debugging-address`, which says where the port listens, and
+  `--remote-debugging-socket-name`, which names the socket Android builds
+  listen on. It refuses them in either spelling (`--switch=value` and
   `--switch value`), wherever the switch stands on the command line, those a
-  caller or a profile adds included. A refused switch stops the launch before
-  the browser starts. This is the rule of `refuse_debugging_port` in
-  `crates/ah-approval-surface/src/browser.rs`, which refuses the same switches
-  for the approval surface's browser (APR-AREQ6 of
-  `Interactive-Login-Requests.md`), and the kiosk launcher shares it rather
-  than copying it. **The rule also refuses the single-dash spelling.**
+  caller or a profile adds included. The second spelling opened no port on the
+  build above, and is refused against a build that reads it differently. The
+  launcher checks the final argument list, the start URL included, as
   Chromium's command-line parser
   ([`base/command_line.cc`](https://chromium.googlesource.com/chromium/src/+/main/base/command_line.cc))
-  takes `-` as a switch prefix as well as `--`, and on Windows `/` too, with
-  the switch name in any letter case; `-remote-debugging-port=9334` opened a
-  port on the build above. `refuse_debugging_port` matches only the two-dash
-  names today, so that spelling gets past it; the shared rule closes the gap
-  for both browsers. The policy and the refusal do not depend on each
-  other: the refusal stops a bad command line even where the browser does not
-  read the policy file, and the policy holds for a switch that reaches the
-  browser some other way, such as a distribution's wrapper script.
+  reads it: it trims the surrounding whitespace, strips one `--`, `-` or `/`
+  prefix, takes the name before the first `=`, and compares it in any letter
+  case, on every host. The parser takes `-` as a switch prefix as well as
+  `--`, and on Windows it also takes `/` and lowercases the switch name;
+  `-remote-debugging-port=9334` opened a port on the build above. A refused
+  switch stops the launch before the browser starts. The launcher starts the
+  browser with no inherited file descriptor above 2.
+- **The kiosk launcher shares the rule of `refuse_debugging_port`** in
+  `crates/ah-approval-surface/src/browser.rs`, which refuses
+  `--remote-debugging-port`, `--remote-debugging-address` and
+  `--remote-debugging-socket-name` for the approval surface's browser
+  (APR-AREQ6 of `Interactive-Login-Requests.md`), rather than copying it.
+  **The rule also refuses the single-dash spelling.** `refuse_debugging_port`
+  matches those three names with two dashes and in lower case only today, so
+  the single-dash spelling, the `/` prefix, another letter case and the pipe
+  get past it; the shared rule closes the gap for both browsers. The policy and
+  the refusal do not depend on each other: the refusal stops a bad command line
+  even where the browser does not read the policy file, and the policy holds
+  for a switch that reaches the browser some other way, such as a
+  distribution's wrapper script.
 - **No CDP endpoint is reachable from the agent domain.** Before a launch the
-  launcher removes a `DevToolsActivePort` file left in the profile. After it,
-  the browser domain stops the instance if a browser process listens on a TCP
-  port, or if the browser writes `DevToolsActivePort`, which it does when it
-  picks the debugging port itself (`--remote-debugging-port=0`). The agent
-  domain reaches the browser domain only through the restricted RPC, which
-  relays no protocol message (M1's `test_browser_domain_isolation_no_cdp_port`).
+  launcher removes a `DevToolsActivePort` file left in the profile. Once the
+  browser's start page has loaded, before the restricted RPC serves the
+  instance, and at intervals while it runs, the browser domain stops the
+  instance if a browser process listens on a TCP port, or if the browser
+  writes `DevToolsActivePort`, which it does when it picks the debugging port
+  itself (`--remote-debugging-port=0`). The agent domain reaches the browser
+  domain only through the restricted RPC, which omits raw CDP (M1's
+  deliverable).
 - **The pipe's file descriptors stay in the browser domain.**
-  `--remote-debugging-pipe` opens no endpoint: the browser speaks the protocol
-  on its file descriptors 3 and 4, which only the process that started it
-  holds. `RemoteDebuggingAllowed=false` turns the pipe off as well, so the
-  broker does not drive the kiosk over it, as
-  [Kiosk lock policy](#kiosk-lock-policy) already requires. If the owner
-  reopens the pipe for the broker ([open question 5](#open-questions)), its
-  descriptors, the browser's ends and the broker's, stay in the browser domain
-  and never reach the agent: no process of the agent domain inherits, receives
-  or relays them, and the agent still gets only the restricted RPC.
+  `--remote-debugging-pipe` opens no endpoint: the browser reads the protocol
+  from its file descriptor 3 and writes it to its file descriptor 4, and only a
+  process that holds the other ends of those pipes drives it.
+  `RemoteDebuggingAllowed=false` turns the pipe off as well and the launcher
+  refuses the switch, so the broker does not drive the kiosk over it, as
+  [Kiosk lock policy](#kiosk-lock-policy) already requires. The policy turns
+  the port and the pipe off together, so reopening the pipe for the broker
+  ([open question 5](#open-questions)) means giving up
+  `RemoteDebuggingAllowed=false`, which takes an amendment of this section. If
+  the owner makes one, the pipe's descriptors, the browser's ends and the
+  broker's, stay in the browser domain and never reach the agent: the broker
+  creates them for that one launch, no process of the agent domain inherits,
+  receives or relays them, and the agent still gets only the restricted RPC.
 
 The browser domain refuses to start a restricted instance whose managed policy
 file does not hold `RemoteDebuggingAllowed=false`, as it refuses one without
 `DeveloperToolsAvailability=2`.
 
-| ID        | Threat                                                                                                                                                                                                                                                                                | Answer                                                                                                                                                                                 | Acceptance                      |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| KIOSK-T7  | The agent opens a CDP endpoint instead of DevTools: a `--remote-debugging-port`, `--remote-debugging-address` or `--remote-debugging-socket-name` switch reaches the kiosk's command line, or the browser listens on a port, and the agent reads the cookie with `Storage.getCookies` | `RemoteDebuggingAllowed=false` keeps remote debugging from starting, the launcher refuses the three switches in every spelling, and no CDP endpoint is reachable from the agent domain | KIOSK-AC4 to KIOSK-AC7          |
-| KIOSK-T8  | The broker's DevTools pipe reaches the agent: a descriptor the agent domain inherits or receives, or a relay of its messages                                                                                                                                                          | The policy turns the pipe off; if the owner reopens it for the broker, its descriptors stay in the browser domain                                                                      | KIOSK-AC5, KIOSK-AC7            |
-| KIOSK-T9  | `DeveloperToolsAvailability=2` is taken for the whole lock, and the endpoint starts with it                                                                                                                                                                                           | Value `2` refuses only the attachment to a page; `RemoteDebuggingAllowed=false` is what keeps the endpoint from starting, and a restricted instance does not start without it          | KIOSK-AC5, KIOSK-AC7            |
-| KIOSK-T10 | `RemoteDebuggingAllowed` is written as the string `"false"` or the integer `0`, or in a directory the browser's branding does not read, and Chrome ignores it                                                                                                                         | The JSON boolean `false`, in the directory the launched browser reads; the launcher's refusal does not depend on the policy                                                            | KIOSK-AC5, KIOSK-AC6, KIOSK-AC7 |
+| ID        | Threat                                                                                                                                                                                                                                                                                | Answer                                                                                                                                                                                                | Acceptance                      |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| KIOSK-T7  | The agent opens a CDP endpoint instead of DevTools: a `--remote-debugging-port`, `--remote-debugging-address` or `--remote-debugging-socket-name` switch reaches the kiosk's command line, or the browser listens on a port, and the agent reads the cookie with `Storage.getCookies` | `RemoteDebuggingAllowed=false` keeps remote debugging from starting, the launcher refuses every `remote-debugging-*` switch in every spelling, and no CDP endpoint is reachable from the agent domain | KIOSK-AC4 to KIOSK-AC7          |
+| KIOSK-T8  | A DevTools pipe reaches the agent: a `--remote-debugging-pipe` launch whose descriptors the agent domain inherits or receives, or a relay of its messages                                                                                                                             | The policy turns the pipe off and the launcher refuses the switch; reopening it takes an amendment, and its descriptors stay in the browser domain                                                    | KIOSK-AC5 to KIOSK-AC7          |
+| KIOSK-T9  | `DeveloperToolsAvailability=2` is taken for the whole lock, and the endpoint starts with it                                                                                                                                                                                           | Value `2` refuses only the attachment to a page; `RemoteDebuggingAllowed=false` is what keeps the endpoint from starting, and a restricted instance does not start without it                         | KIOSK-AC5, KIOSK-AC7            |
+| KIOSK-T10 | `RemoteDebuggingAllowed` is written as the string `"false"` or the integer `0`, or in a directory the browser's branding does not read, and Chrome ignores it                                                                                                                         | The JSON boolean `false`, in the pinned directory the launched browser reads, which the probe launch proves; the launcher's refusal does not depend on the policy                                     | KIOSK-AC5, KIOSK-AC6, KIOSK-AC7 |
+| KIOSK-T11 | Another browser shares the kiosk's managed directory: a full-access browser loses its endpoint there, a policy file written for it reaches the kiosk, or a second file sets `RemoteDebuggingAllowed` back to `true`                                                                   | No full-access browser of the kiosk's branding runs where the kiosk's browser runs, and the directory holds the generated file alone                                                                  | KIOSK-AC5, KIOSK-AC7            |
 
 Acceptance criteria:
 
 - **KIOSK-AC4.** The kiosk paragraph names `RemoteDebuggingAllowed=false` and
   the refused `--remote-debugging-port`, `--remote-debugging-address` and
   `--remote-debugging-socket-name`, this section and milestone M2 hold them,
-  and no file in the tree gives `RemoteDebuggingAllowed` another value.
-  `tests/security_spec_amendments_test.py` checks this and fails on the wording
-  before this section.
+  and no file in the tree gives `RemoteDebuggingAllowed` another value in the
+  shapes the check reads (a prose, JSON, YAML, Nix or Python assignment, a
+  `reg add` command and a `.reg` line). `tests/security_spec_amendments_test.py`
+  checks this and fails on the wording before this section.
 - **KIOSK-AC5.** M2's `test_kiosk_policy_disallows_remote_debugging`: the
   managed policy the browser domain generates holds
   `"RemoteDebuggingAllowed": false` as a JSON boolean, beside
-  `"DeveloperToolsAvailability": 2`, in the managed policy directory of the
-  launched browser's branding. The value `true`, the string `"false"`, the
-  integer `0`, a missing key and a file in another branding's directory each
-  make the test fail and keep a restricted instance from starting.
+  `"DeveloperToolsAvailability": 2`, as the only file in the pinned managed
+  directory of the launched browser's branding. The value `true`, the string
+  `"false"`, the integer `0`, a missing key, a file in another branding's
+  directory and a second file in the directory that sets `true` each make the
+  test fail and keep a restricted instance from starting.
 - **KIOSK-AC6.** M2's `test_kiosk_launcher_refuses_remote_debugging_switches`:
-  `--remote-debugging-port`, `--remote-debugging-address` and
-  `--remote-debugging-socket-name`, each in both spellings (`--switch=value`
-  and `--switch value`) and with a single leading dash, are refused, and no
-  browser starts. The control launch, the same command line without the
-  refused switch, succeeds.
+  `--remote-debugging-port`, `--remote-debugging-address`,
+  `--remote-debugging-socket-name` and `--remote-debugging-pipe`, each in both
+  spellings (`--switch=value` and `--switch value`), with a single leading
+  dash, with a `/` prefix, in upper case, with surrounding whitespace and as
+  the start URL, are refused, and no browser starts. The control launch, the
+  same command line without the refused switch, succeeds, and the browser it
+  starts inherits no file descriptor above 2.
 - **KIOSK-AC7.** M2's `e2e_kiosk_no_clickpath_reveals_cookie` covers a CDP
   attempt. From the agent domain no DevTools endpoint answers
-  (`GET /json/version` on the loopback interface and on the browser domain's
-  addresses), and no `DevToolsActivePort` file is readable. With the generated
-  policy in force, a kiosk browser the test starts itself, past the launcher,
-  with `--remote-debugging-port=0` opens no port, and one started with
-  `--remote-debugging-pipe` answers nothing on it. The cookie never reaches
-  the agent.
+  (`GET /json/version` on every address and port a browser-domain process
+  listens on), and no `DevToolsActivePort` file is readable. With the generated
+  policy in force, the pinned kiosk browser started by the test itself, past
+  the launcher, with `--remote-debugging-port=0` logs that remote debugging is
+  disallowed and opens no port, one started with `--remote-debugging-pipe`
+  answers no `Browser.getVersion` within 5 seconds, and the probe launch
+  passes. The cookie never reaches the agent. The negative control: without
+  the policy file the same launch writes `DevToolsActivePort` and
+  `/json/version` answers, the pipe answers, the endpoint check stops the
+  instance, and the probe launch serves nothing.
 
 ## Security domains
 
@@ -557,8 +609,16 @@ tier** (all an agent gets on a restricted instance):
    channel? Re-enabling DevTools for any URL is not an answer.
    `RemoteDebuggingAllowed=false` ([No remote debugging](#no-remote-debugging))
    turns `--remote-debugging-pipe` off as well, so a pipe the broker holds is
-   no answer either unless the owner reopens it, and then its descriptors stay
-   in the browser domain.
+   no answer either: reopening it means giving up the policy, which takes an
+   amendment, and then its descriptors stay in the browser domain.
+6. **Where the kiosk's browser policy lives** (Proposed, 2026-12-10).
+   `RemoteDebuggingAllowed=false` and `DeveloperToolsAvailability=2` hold for
+   every browser that reads the kiosk's managed policy directory
+   ([No remote debugging](#no-remote-debugging)), and the full-access browsers
+   the harness drives need the DevTools protocol. Does the browser domain get
+   its own root filesystem on every host (a VM, a container or a mount
+   namespace), or does the kiosk run a branding no full-access browser on the
+   host uses, and which branding on each platform?
 
 ## Milestones
 
