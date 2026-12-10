@@ -28,10 +28,18 @@
 //!   every principal's table and column privileges are exactly the ones the
 //!   convergence grants, and "—" where it grants nothing.
 //!
+//! The expectations come from the constants the `GRANT`s are issued from.
+//! The few grants `lib.rs` writes inline instead (the maintenance read, and
+//! the column grants of `INLINE_COLUMN_GRANTS`) are read from its source, so
+//! a changed inline grant fails too.
+//!
 //! Out of their reach: the notes column (additional policies, sequence
-//! grants), and the grants of the platform-converged class P rows, which this
-//! crate does not issue. The catalog itself is checked against the same
-//! posture by the real-hosted boot checks (`crates/ah-rest-server/src/dependencies.rs`).
+//! grants) and the remarks other than `gated` (notes on the policies), the
+//! grants of the platform-converged class P rows, which this crate does not
+//! issue, and which relation each convergence statement reaches (a constant
+//! moved to another statement). The catalog itself is checked against the
+//! same posture by the real-hosted boot checks
+//! (`crates/ah-rest-server/src/dependencies.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,6 +87,49 @@ const KNOWN_CLASSES: [char; 10] = ['P', 'L', 'R', 'S', 'G', 'B', 'U', 'N', 'K', 
 /// by"). A row of one of them must name a relation this crate converges; the
 /// other classes are the platform's.
 const CONVERGED_CLASSES: [char; 6] = ['L', 'R', 'S', 'G', 'B', 'U'];
+
+/// The remark of the maintenance read (`S (gated)`): SELECT only through the
+/// gated `ah_maintenance_read` policy. No other grant may carry it.
+const GATED_REMARK: &str = "gated";
+
+/// This crate's source. Most grants are issued from constants the tests
+/// import; the ones `lib.rs` writes inline in its SQL (the maintenance read
+/// and the column grants of [`INLINE_COLUMN_GRANTS`]) are read from here, so
+/// a changed inline grant fails the privileges test instead of passing
+/// unseen.
+const CONVERGENCE_SOURCE: &str = include_str!("../lib.rs");
+
+/// The column grants `lib.rs` writes inline, privilege keyword included,
+/// rather than from a constant: (keyword, columns placeholder, table
+/// placeholder, grantee placeholder) of each
+/// `GRANT <keyword> ({columns}) ON TABLE {table} TO {grantee}`.
+/// [`converged_relations`] takes each keyword from here
+/// ([`inline_column_privilege`]), and [`inline_grant_problems`] holds the
+/// source to exactly this list.
+const INLINE_COLUMN_GRANTS: [(&str, &str, &str, &str); 6] = [
+    // `task_operations`: the background login's column-only read.
+    (
+        "SELECT",
+        "background_columns",
+        "task_operations",
+        "delivery_worker",
+    ),
+    // `workflow_runs`: the background login's column-only read.
+    ("SELECT", "run_columns", "workflow_runs", "delivery_worker"),
+    // The vault relations: the request role's column-only UPDATE.
+    ("UPDATE", "columns", "table", "request"),
+    // `commands`: the gateway's column-only UPDATE.
+    ("UPDATE", "update_columns", "commands", "gateway"),
+    // `executor_credential_grants`: the gateway's burn of a grant.
+    ("UPDATE", "burn_columns", "credential_grants", "gateway"),
+    // `executor_features`: the gateway's column-only UPDATE.
+    (
+        "UPDATE",
+        "gateway_columns",
+        "executor_features_table",
+        "gateway",
+    ),
+];
 
 /// A database principal the registry gives a privilege column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -237,11 +288,13 @@ impl Grant {
 
     /// The maintenance read every forced floor carries: SELECT, only through
     /// the gated `ah_maintenance_read` policy (§ "The forced tenant floor").
+    /// [`maintenance_grant_problems`] holds every inline maintenance `GRANT`
+    /// of `lib.rs` to this SELECT.
     fn gated_select() -> Self {
         Self {
             table: BTreeSet::from([Privilege::Select]),
             columns: BTreeMap::new(),
-            remark: Some("gated".to_string()),
+            remark: Some(GATED_REMARK.to_string()),
         }
     }
 
@@ -252,7 +305,9 @@ impl Grant {
     /// Whether this registry cell states the converged grant `converged`:
     /// the same table privileges, the same column grants (a column list the
     /// cell gives by count must have that many columns), and the remark the
-    /// converged grant requires, if any.
+    /// converged grant requires, if any. A cell may carry another remark (a
+    /// note on the policies, as `(two policies)`), but never the maintenance
+    /// gate's on a grant that has no gate.
     fn states(&self, converged: &Self) -> bool {
         let columns_agree = self.columns.len() == converged.columns.len()
             && converged.columns.iter().all(|(privilege, columns)| {
@@ -266,7 +321,7 @@ impl Grant {
             });
         let remark_agrees = match &converged.remark {
             Some(remark) => self.remark.as_ref() == Some(remark),
-            None => true,
+            None => self.remark.as_deref() != Some(GATED_REMARK),
         };
         self.table == converged.table && columns_agree && remark_agrees
     }
@@ -508,7 +563,10 @@ fn is_separator(cells: &[String]) -> bool {
 
 /// Every row of every registry table in `spec`: the tables under
 /// [`REGISTRY_HEADING`], up to the next level-2 heading, whose first column
-/// is one of [`RELATION_HEADERS`]. A malformed row is an error, not a skip.
+/// is one of [`RELATION_HEADERS`]. A malformed table or row is an error, not
+/// a skip: a table line that does not start a table with a separator under
+/// its header, as the rows after a blank line inside a table do, would
+/// otherwise drop those rows unseen.
 fn registry_rows(spec: &str) -> Result<Vec<Row>, String> {
     let lines: Vec<&str> = spec.lines().collect();
     let start = lines
@@ -522,15 +580,26 @@ fn registry_rows(spec: &str) -> Result<Vec<Row>, String> {
     let mut rows = Vec::new();
     let mut index = start + 1;
     while index < end {
-        let header = table_cells(lines[index]);
-        let separator = lines.get(index + 1).and_then(|line| table_cells(line));
-        let (Some(header), Some(separator)) = (header, separator) else {
+        if !lines[index].trim_start().starts_with('|') {
             index += 1;
             continue;
-        };
-        if !is_separator(&separator) || separator.len() != header.len() {
-            index += 1;
-            continue;
+        }
+        // A table line here starts a table: the rows of the tables before it
+        // were consumed below. It is a header, and the separator under it
+        // has one cell per header.
+        let header_line = index + 1;
+        let header = table_cells(lines[index])
+            .ok_or_else(|| format!("spec line {header_line}: a table line must end with `|`"))?;
+        let separated = lines
+            .get(index + 1)
+            .and_then(|line| table_cells(line))
+            .is_some_and(|separator| is_separator(&separator) && separator.len() == header.len());
+        if !separated {
+            return Err(format!(
+                "spec line {header_line}: a table line with no `| --- |` separator of {} cells \
+                 under it, so it heads no table (a blank line inside a table splits it)",
+                header.len()
+            ));
         }
         let header: Vec<String> = header.iter().map(|cell| cell.replace('`', "")).collect();
         let is_registry_table = RELATION_HEADERS.contains(&header[0].as_str());
@@ -697,7 +766,7 @@ fn converged_relations() -> Result<Vec<Converged>, String> {
             (
                 DeliveryWorker,
                 Grant::default().with_columns(
-                    Privilege::Select,
+                    inline_column_privilege("background_columns")?,
                     &ah_local_db::HOSTED_BACKGROUND_OPERATION_COLUMNS,
                 ),
             ),
@@ -713,7 +782,7 @@ fn converged_relations() -> Result<Vec<Converged>, String> {
             (
                 DeliveryWorker,
                 Grant::default().with_columns(
-                    Privilege::Select,
+                    inline_column_privilege("run_columns")?,
                     &ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS,
                 ),
             ),
@@ -832,8 +901,10 @@ fn converged_relations() -> Result<Vec<Converged>, String> {
             "HOSTED_VAULT_RELATIONS",
             vec![(
                 Request,
-                table(relation.request_privileges)?
-                    .with_columns(Privilege::Update, relation.request_update_columns),
+                table(relation.request_privileges)?.with_columns(
+                    inline_column_privilege("columns")?,
+                    relation.request_update_columns,
+                ),
             )],
         ));
     }
@@ -849,7 +920,7 @@ fn converged_relations() -> Result<Vec<Converged>, String> {
             (
                 Gateway,
                 table(EXECUTOR_FEATURES_GATEWAY_PRIVILEGES)?.with_columns(
-                    Privilege::Update,
+                    inline_column_privilege("gateway_columns")?,
                     &ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS,
                 ),
             ),
@@ -885,7 +956,7 @@ fn converged_relations() -> Result<Vec<Converged>, String> {
             (
                 Gateway,
                 table(CREDENTIAL_GRANTS_GATEWAY_PRIVILEGES)?.with_columns(
-                    Privilege::Update,
+                    inline_column_privilege("burn_columns")?,
                     &ah_local_db::HOSTED_CREDENTIAL_GRANTS_GATEWAY_UPDATE_COLUMNS,
                 ),
             ),
@@ -904,7 +975,7 @@ fn converged_relations() -> Result<Vec<Converged>, String> {
         vec![(
             Gateway,
             table(COMMANDS_GATEWAY_PRIVILEGES)?.with_columns(
-                Privilege::Update,
+                inline_column_privilege("update_columns")?,
                 &ah_local_db::HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
             ),
         )],
@@ -975,6 +1046,165 @@ fn converged_relations() -> Result<Vec<Converged>, String> {
         }
     }
     Ok(relations)
+}
+
+/// An inline column grant of `lib.rs`: (keyword, columns placeholder, table
+/// placeholder, grantee placeholder).
+type InlineColumnGrant = (String, String, String, String);
+
+/// The privilege `lib.rs` grants inline on the columns its `{columns}`
+/// placeholder names, as [`INLINE_COLUMN_GRANTS`] records it.
+fn inline_column_privilege(columns: &str) -> Result<Privilege, String> {
+    let mut keywords = INLINE_COLUMN_GRANTS
+        .iter()
+        .filter(|(_, placeholder, _, _)| *placeholder == columns)
+        .map(|(keyword, ..)| *keyword);
+    match (keywords.next(), keywords.next()) {
+        (Some(keyword), None) => Privilege::from_keyword(keyword),
+        _ => Err(format!(
+            "INLINE_COLUMN_GRANTS has no single grant on `{{{columns}}}`"
+        )),
+    }
+}
+
+/// `source` with every Rust string continuation removed, as the compiler
+/// removes it: a `\` that ends a line, the line break and the next line's
+/// leading whitespace. A `GRANT` written over several lines then reads as one.
+fn join_string_continuations(source: &str) -> String {
+    let mut joined = String::with_capacity(source.len());
+    let mut characters = source.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\\' && characters.peek() == Some(&'\n') {
+            characters.next();
+            while characters.next_if(|next| next.is_whitespace()).is_some() {}
+            continue;
+        }
+        joined.push(character);
+    }
+    joined
+}
+
+/// The fragments of `joined` (a [`join_string_continuations`] text) that
+/// contain `needle`, cut at every `;` and `"` and with their whitespace
+/// collapsed: one SQL statement of a format string each, or the part of one
+/// before an escaped quote.
+fn sql_fragments(joined: &str, needle: &str) -> Vec<String> {
+    joined
+        .split([';', '"'])
+        .filter(|fragment| fragment.contains(needle))
+        .map(|fragment| fragment.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// Whether `name` is a format placeholder's name (`table`, `audit_table`).
+fn is_placeholder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+}
+
+/// Every inline grant of `source` to `{maintenance}` is the gated read
+/// [`Grant::gated_select`] models, `GRANT SELECT ON TABLE {table} TO
+/// {maintenance}`; the placeholder's one other use is the
+/// `ah_maintenance_read` policy that gates it. Any other statement naming
+/// the placeholder is reported, and so is a source with no such grant.
+fn maintenance_grant_problems(source: &str) -> Vec<String> {
+    let joined = join_string_continuations(source);
+    let mut problems = Vec::new();
+    let mut grants = 0usize;
+    for fragment in sql_fragments(&joined, "{maintenance}") {
+        if fragment.starts_with("CREATE POLICY ah_maintenance_read ON {") {
+            continue;
+        }
+        let table = fragment
+            .strip_prefix("GRANT SELECT ON TABLE {")
+            .and_then(|rest| rest.strip_suffix("} TO {maintenance}"));
+        if table.is_some_and(is_placeholder_name) {
+            grants += 1;
+        } else {
+            problems.push(format!(
+                "lib.rs: `{fragment}` names the maintenance role, but the registry's \
+                 maintenance read is only `GRANT SELECT ON TABLE {{table}} TO {{maintenance}}`"
+            ));
+        }
+    }
+    if grants == 0 {
+        problems.push(
+            "lib.rs: no `GRANT SELECT ON TABLE {table} TO {maintenance}` found, so the \
+             maintenance read the registry states was not read from it"
+                .to_string(),
+        );
+    }
+    problems
+}
+
+/// The inline column grants of `source`: each
+/// `GRANT <keyword> ({columns}) ON TABLE {table} TO {grantee}`. A statement
+/// that opens like one (`GRANT ` and then ` ({`) but does not parse is an
+/// error.
+fn inline_column_grants(source: &str) -> Result<BTreeSet<InlineColumnGrant>, String> {
+    let joined = join_string_continuations(source);
+    let mut grants = BTreeSet::new();
+    for fragment in sql_fragments(&joined, " ({") {
+        let Some(rest) = fragment.strip_prefix("GRANT ") else {
+            continue;
+        };
+        let parsed = rest.split_once(" ({").and_then(|(keyword, rest)| {
+            let (columns, rest) = rest.split_once("}) ON TABLE {")?;
+            let (table, grantee) = rest.split_once("} TO {")?;
+            Some((keyword, columns, table, grantee.strip_suffix('}')?))
+        });
+        let Some((keyword, columns, table, grantee)) = parsed else {
+            return Err(format!(
+                "lib.rs: `{fragment}` is not a `GRANT <privilege> ({{columns}}) ON TABLE \
+                 {{table}} TO {{grantee}}`"
+            ));
+        };
+        grants.insert((
+            keyword.to_string(),
+            columns.to_string(),
+            table.to_string(),
+            grantee.to_string(),
+        ));
+    }
+    Ok(grants)
+}
+
+/// The grants `source` writes inline, held to the model the registry is
+/// compared with: every maintenance grant the gated read, and the column
+/// grants exactly [`INLINE_COLUMN_GRANTS`].
+fn inline_grant_problems(source: &str) -> Vec<String> {
+    let mut problems = maintenance_grant_problems(source);
+    let expected: BTreeSet<InlineColumnGrant> = INLINE_COLUMN_GRANTS
+        .iter()
+        .map(|(keyword, columns, table, grantee)| {
+            (
+                (*keyword).to_string(),
+                (*columns).to_string(),
+                (*table).to_string(),
+                (*grantee).to_string(),
+            )
+        })
+        .collect();
+    match inline_column_grants(source) {
+        Ok(found) => {
+            for (keyword, columns, table, grantee) in found.difference(&expected) {
+                problems.push(format!(
+                    "lib.rs grants {keyword} on `{{{columns}}}` of `{{{table}}}` to \
+                     `{{{grantee}}}`, which INLINE_COLUMN_GRANTS does not list"
+                ));
+            }
+            for (keyword, columns, table, grantee) in expected.difference(&found) {
+                problems.push(format!(
+                    "INLINE_COLUMN_GRANTS lists {keyword} on `{{{columns}}}` of `{{{table}}}` \
+                     to `{{{grantee}}}`, which lib.rs does not grant"
+                ));
+            }
+        }
+        Err(error) => problems.push(error),
+    }
+    problems
 }
 
 /// The registry's rows and this crate's relations, both parsed, with the
@@ -1059,8 +1289,11 @@ fn registry_lists_every_relation_ah_migrate_converges() {
                         forced.unwrap_or_default()
                     ));
                 }
+                // Exactly the floor's column, backticked; a remark such as
+                // `(nullable)` may follow it, a second column may not.
                 let scope = row.cell("Tenant column").or_else(|| row.cell("Scope column"));
-                if scope.and_then(first_identifier) != Some(column) {
+                let keyed = format!("`{column}`");
+                if scope.map(|cell| split_remark(cell).0) != Some(keyed.as_str()) {
                     problems.push(format!(
                         "{name} (spec line {line}): tenant column `{}`, but its floor keys on \
                          `{column}`",
@@ -1083,12 +1316,33 @@ fn registry_lists_every_relation_ah_migrate_converges() {
     let converged_names: BTreeSet<&str> =
         converged.iter().map(|relation| relation.relation).collect();
     for row in &rows {
-        let Some(Ok(classes)) = row.cell("Class").map(parse_classes) else {
-            continue;
+        let is_converged = converged_names.contains(row.relation.as_str());
+        let classes = match row.cell("Class").map(parse_classes) {
+            Some(Ok(classes)) => classes,
+            // A converged relation's class is checked above.
+            Some(Err(error)) if !is_converged => {
+                problems.push(format!(
+                    "{} (spec line {}): {error}",
+                    row.relation, row.line
+                ));
+                continue;
+            }
+            Some(Err(_)) => continue,
+            // A table without a Class column lists relations this crate
+            // converges without a class (the ones without a tenant column).
+            None => {
+                if !is_converged {
+                    problems.push(format!(
+                        "{} (spec line {}): its table has no Class column, as only the                          relations ah-migrate converges without a class have, but no                          ah-migrate constant names it",
+                        row.relation, row.line
+                    ));
+                }
+                continue;
+            }
         };
         let claimed: Vec<char> =
             classes.into_iter().filter(|class| CONVERGED_CLASSES.contains(class)).collect();
-        if !claimed.is_empty() && !converged_names.contains(row.relation.as_str()) {
+        if !claimed.is_empty() && !is_converged {
             problems.push(format!(
                 "{} (spec line {}): listed as class {}, which ah-migrate converges, but no \
                  ah-migrate constant names it",
@@ -1165,6 +1419,9 @@ fn registry_privileges_match_ah_migrate_grants() {
             }
         }
     }
+    // The grants lib.rs writes inline rather than from a constant, held to
+    // the model the cells were compared with.
+    problems.extend(inline_grant_problems(CONVERGENCE_SOURCE));
     log.record(&format!("{compared} principal cells compared"));
     for problem in &problems {
         log.record(problem);
@@ -1287,6 +1544,86 @@ fn registry_cell_notation_parses_every_form_and_refuses_others() {
     assert!(registry_rows("## Registry\n\n| Table | Class |\n| - | - |\n| a | R |\n").is_err());
     assert!(registry_rows("## Registry\n\n| Table | Class |\n| - | - |\n| `a` |\n").is_err());
     assert!(registry_rows("## Elsewhere\n").is_err());
+    // A blank line inside a table, a separator of another width, a table
+    // line without its closing pipe: each is an error, never rows dropped.
+    for malformed in [
+        "## Registry\n\n| Table | Class |\n| - | - |\n| `a` | R |\n\n| `b` | R |\n",
+        "## Registry\n\n| Table | Class |\n| - | - | - |\n| `a` | R |\n",
+        "## Registry\n\n| Table | Class\n| - | - |\n| `a` | R |\n",
+        "## Registry\n\n| Table | Class |\n| `a` | R |\n",
+    ] {
+        assert!(
+            registry_rows(malformed).is_err(),
+            "{malformed:?} must be refused"
+        );
+    }
+
+    // The maintenance gate's remark belongs to the maintenance read alone.
+    assert!(
+        !parse_cell("S/I (gated)")
+            .expect("a remark")
+            .states(&Grant::of_table("SELECT, INSERT").expect("a grant"))
+    );
+    assert!(
+        parse_cell("S/I (one policy)")
+            .expect("a remark")
+            .states(&Grant::of_table("SELECT, INSERT").expect("a grant"))
+    );
+    assert!(!parse_cell("S (ungated)").expect("a remark").states(&Grant::gated_select()));
+
+    // The inline grants of the source: read across string continuations,
+    // the maintenance read only in its exact form, the column grants parsed
+    // with their keywords.
+    assert_eq!(join_string_continuations("\"a \\\n      b\""), "\"a b\"");
+    let source = r#"
+        sqlx::raw_sql(&format!(
+            "GRANT {privileges} ON TABLE {table} TO {request}; \
+             GRANT SELECT ON TABLE {table} \
+               TO {maintenance}"
+        ));
+        sqlx::query(&format!(
+            "CREATE POLICY ah_maintenance_read ON {table} FOR SELECT TO {maintenance} \
+             USING (true)"
+        ));
+        sqlx::query(&format!(
+            "GRANT SELECT ({run_columns}) ON TABLE {workflow_runs} \
+               TO {delivery_worker}"
+        ));
+    "#;
+    assert_eq!(maintenance_grant_problems(source), Vec::<String>::new());
+    assert_eq!(
+        inline_column_grants(source),
+        Ok(BTreeSet::from([(
+            "SELECT".to_string(),
+            "run_columns".to_string(),
+            "workflow_runs".to_string(),
+            "delivery_worker".to_string(),
+        )]))
+    );
+    for widened in [
+        r#""GRANT SELECT, UPDATE ON TABLE {table} TO {maintenance}""#,
+        r#""GRANT ALL ON TABLE {table} TO {maintenance}""#,
+        r#""GRANT SELECT ON TABLE {table} TO {worker}, {maintenance}""#,
+        r#""GRANT SELECT ON TABLE \"t\" TO {maintenance}""#,
+        r#""GRANT SELECT ({columns}) ON TABLE {table} TO {maintenance}""#,
+    ] {
+        assert!(
+            !maintenance_grant_problems(widened).is_empty(),
+            "`{widened}` must be reported"
+        );
+    }
+    assert!(
+        !maintenance_grant_problems(r#""GRANT SELECT ON TABLE {table} TO {request}""#).is_empty(),
+        "a source without the maintenance read is reported"
+    );
+    assert!(inline_column_grants(r#""GRANT UPDATE ({columns}) ON {table} TO {gateway}""#).is_err());
+    assert!(
+        !inline_grant_problems(source).is_empty(),
+        "five listed column grants are missing"
+    );
+    assert_eq!(inline_column_privilege("run_columns"), Ok(Select));
+    assert_eq!(inline_column_privilege("burn_columns"), Ok(Update));
+    assert!(inline_column_privilege("no_such_columns").is_err());
     log.record("every notation form parsed and every malformed one refused");
     log.pass();
 }
