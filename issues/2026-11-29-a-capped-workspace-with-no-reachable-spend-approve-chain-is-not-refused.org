@@ -107,7 +107,7 @@
 
 * Resolution (2026-12-09, Spend Circuit-Breakers round O)
 
-  Commit: (to be filled by the reviewer). Taken up by the Spend
+  Commit: 251dfd6a992. Taken up by the Spend
   Circuit-Breakers coordinator on the operator's decision M7-2 (a), in the
   Workspace Templates code and spec it belongs to.
 

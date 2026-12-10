@@ -675,13 +675,13 @@
     - spec: specs/Workspace-Templates.md, specs/Spend-Circuit-Breakers.md
       sections: Workspace Templates § "How the Zero-Human Keys Are Consumed" (the 2026-11-29 note's last sentence; the fail-closed paragraph's ceiling rule and what "reachable" means); Spend § "Workspace-Template Circuit Breaker" item 10, "Nobody to page"
       summary: Round O, the operator's answer M7-2 (a) of 2026-11-29 (relayed by fm-mgr) carried out: a workspace with a breaker ceiling (either option, or the [org.spend] envelope standing in for the monthly one) and no reachable spend.approve (or default) chain is refused when its configuration is resolved, whatever its autonomy mode, so its org-chart answers 422 and every dispatch into it 500. Reachable is the question's own definition ("no chain (or nobody in its chain bound to an account)", operator-questions-2026-11-28.md M7-2): a person who holds a role of the chain and is bound to an account (ah-user-ids).
-      commits: (round O, uncommitted)
+      commits: 251dfd6a992
       approval: approved 2026-11-29 by ZK (relayed by fm-mgr)
 
     - spec: specs/Workspace-Templates.md, specs/CLI/workspace.md
       sections: Workspace Templates § "How the Zero-Human Keys Are Consumed" (the "Pending the operator's review" paragraph); CLI § "ah workspace org-chart" (a newly initialized workspace's chart, the refusal list)
       summary: Round O implementer decisions under M7-2 (a), and the questions it leaves open. Decided by the implementer: the refusal's error is at org.escalation.spend.approve and its reason names one of three cases (no chain; the chain's roles held by nobody; nobody holding them bound to an account); the CLI page states that a workspace newly initialized from a template with a ceiling is refused until a bound person holds a role of its chain. Consequence of the decision, for the operator's attention: a template declares roles and no people, so five of the six shipped templates (solo-full-company, finance-and-legal, engineering-department, zero-human-company, zero-human-maintainer; marketing-and-docs has no ceiling) are refused when applied, and no command seats a person: today the only way is a hand-written [[org.people]] entry with ah-user-ids in .agents/workspace.toml or the workspace's database configuration layer. Open, not decided: (1) seating at init and apply: (a) ah workspace init --template and the template apply take the approver's person and account and seat them, refusing a capped template without one; (b) they ask for the approver interactively (the CLI prompt, the WebUI picker's form) and the workspace stays refused if none is given; (c) nothing is seated, and the org-chart's 422 names what is missing. (2) existing capped workspaces that the rule now refuses: (a) no migration, the next org-chart request or dispatch reports the refusal; (b) the server reports each refused workspace once to the organization's administrators (a log line or a notification) when it first resolves it.
-      commits: (round O, uncommitted)
+      commits: 251dfd6a992
       approval: pending
 
     - spec: specs/Workspace-Templates.md

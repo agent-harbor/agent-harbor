@@ -1369,7 +1369,7 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Workspace-Template Circuit Breaker" item 10, "Nobody to page"
       summary: Round O, the operator's answer M7-2 (a) of 2026-11-29 (relayed by fm-mgr) carried out in Workspace Templates' OrgContext::with_governance_from_config: a workspace with a breaker ceiling and nobody reachable on its spend.approve (or default) chain is refused when its configuration is resolved, whatever its autonomy mode (org-chart 422, dispatch 500), so a breaker that can trip always has someone to page. Reachable is the question's own definition: a person who holds a role of the chain and is bound to an account.
-      commits: (round O, uncommitted)
+      commits: 251dfd6a992
       approval: approved 2026-11-29 by ZK (relayed by fm-mgr)
 
 *** Outstanding Tasks
