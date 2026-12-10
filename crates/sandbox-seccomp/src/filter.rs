@@ -71,6 +71,61 @@ impl SeccompFilter {
         Ok(())
     }
 
+    /// Exports the filter as classic-BPF instructions, ready for
+    /// `seccomp(SECCOMP_SET_MODE_FILTER, flags, &struct sock_fprog)`.
+    ///
+    /// [`Self::install`] loads the filter through libseccomp, which asks the
+    /// kernel for a listener (`SECCOMP_FILTER_FLAG_NEW_LISTENER`) only for the
+    /// first filter with notify rules a process loads and keeps that one
+    /// listener for itself. A caller that installs the exported program with
+    /// `SECCOMP_FILTER_FLAG_NEW_LISTENER` gets a listener of its own for each
+    /// installation, and can serve it with
+    /// [`crate::NotificationHandler::handle_next`]. The export needs no kernel
+    /// privileges. The instructions are the array of `struct sock_filter` that
+    /// `seccomp_export_bpf` writes, in native byte order
+    /// (<https://www.kernel.org/doc/html/latest/networking/filter.html>).
+    pub fn export_bpf(&self) -> Result<Vec<libc::sock_filter>> {
+        use std::io::Read as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        /// `sizeof(struct sock_filter)`: u16 code, u8 jt, u8 jf, u32 k.
+        const INSN_LEN: usize = 8;
+
+        // SAFETY: a valid NUL-terminated name and flags; the result is checked.
+        let raw = unsafe { libc::memfd_create(c"sandbox-seccomp-bpf".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw < 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `memfd_create` returned a descriptor nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `self.ctx` is a live filter context and `fd` is open.
+        let ret = unsafe { seccomp_export_bpf(self.ctx as const_scmp_filter_ctx, fd.as_raw_fd()) };
+        if ret != 0 {
+            return Err(Error::FilterInstall(format!(
+                "seccomp_export_bpf failed: {ret}"
+            )));
+        }
+        let mut file = std::fs::File::from(fd);
+        std::io::Seek::rewind(&mut file)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() % INSN_LEN != 0 {
+            return Err(Error::FilterInstall(format!(
+                "exported seccomp program has an invalid size of {} bytes",
+                bytes.len()
+            )));
+        }
+        Ok(bytes
+            .chunks_exact(INSN_LEN)
+            .map(|insn| libc::sock_filter {
+                code: u16::from_ne_bytes([insn[0], insn[1]]),
+                jt: insn[2],
+                jf: insn[3],
+                k: u32::from_ne_bytes([insn[4], insn[5], insn[6], insn[7]]),
+            })
+            .collect())
+    }
+
     /// Export the filter as Pseudo Filter Code (PFC) for inspection/debugging.
     ///
     /// PFC is a human-readable representation of the seccomp filter rules.

@@ -357,6 +357,34 @@ impl NotificationHandler {
         }
     }
 
+    /// Prepares the handler to answer notifications from a listener the
+    /// caller owns ([`Self::handle_next`]): opens the path resolver's root.
+    ///
+    /// [`Self::run`] does this itself, on its own copy of the resolver.
+    pub fn initialize(&mut self) -> Result<()> {
+        self.path_resolver.initialize()
+    }
+
+    /// Receives one notification from `listener`, a seccomp listener
+    /// (`SECCOMP_FILTER_FLAG_NEW_LISTENER`) the caller owns, and answers it.
+    ///
+    /// This is the step [`Self::run`] repeats on the listener it asks
+    /// libseccomp for. It serves a caller that installs the filter and keeps
+    /// the listener itself, such as a test that runs the filtered workload in
+    /// a child process. Call [`Self::initialize`] first.
+    pub async fn handle_next(&self, listener: RawFd) -> Result<()> {
+        self.handle_notification(listener, &self.path_resolver).await
+    }
+
+    /// Answers `request`, a notification the caller received from
+    /// `listener` itself (`SECCOMP_IOCTL_NOTIF_RECV`).
+    ///
+    /// [`Self::handle_next`] is this step after receiving the notification.
+    /// Call [`Self::initialize`] first.
+    pub async fn handle_received(&self, listener: RawFd, request: &seccomp_notif) -> Result<()> {
+        self.answer_notification(listener, request, &self.path_resolver).await
+    }
+
     /// Run the notification handler loop
     pub async fn run(mut self) -> Result<()> {
         info!("Starting seccomp notification handler");
@@ -410,7 +438,7 @@ impl NotificationHandler {
             }
 
             if n > 0 && (events[0].events & libc::EPOLLIN as u32) != 0 {
-                if let Err(e) = self.handle_notification(&path_resolver).await {
+                if let Err(e) = self.handle_notification(notify_fd, &path_resolver).await {
                     warn!("Failed to handle notification: {}", e);
                 }
             }
@@ -432,7 +460,11 @@ impl NotificationHandler {
     /// However, `handle_open_request` may use ADDFD with `SECCOMP_ADDFD_FLAG_SEND`, which
     /// atomically injects the fd AND completes the notification. In that case, it returns
     /// `None` to indicate no separate response should be sent.
-    async fn handle_notification(&self, path_resolver: &PathResolver) -> Result<()> {
+    async fn handle_notification(
+        &self,
+        notify_fd: RawFd,
+        path_resolver: &PathResolver,
+    ) -> Result<()> {
         let mut req = seccomp_notif {
             id: 0,
             pid: 0,
@@ -446,7 +478,7 @@ impl NotificationHandler {
         };
 
         // Receive the notification
-        let ret = unsafe { seccomp_notify_receive(self.notify_fd.unwrap(), &mut req) };
+        let ret = unsafe { seccomp_notify_receive(notify_fd, &mut req) };
         if ret != 0 {
             return Err(Error::Notification(format!(
                 "Failed to receive seccomp notification: {}",
@@ -454,6 +486,17 @@ impl NotificationHandler {
             )));
         }
 
+        self.answer_notification(notify_fd, &req, path_resolver).await
+    }
+
+    /// Dispatches a received notification to its handler and sends the
+    /// handler's response.
+    async fn answer_notification(
+        &self,
+        notify_fd: RawFd,
+        req: &seccomp_notif,
+        path_resolver: &PathResolver,
+    ) -> Result<()> {
         debug!(
             "Received seccomp notification: syscall={}, pid={}",
             req.data.nr, req.pid
@@ -472,15 +515,17 @@ impl NotificationHandler {
         // Other handlers always return `Some(resp)` wrapped in `Ok(Some(...))`.
         let maybe_response: Option<seccomp_notif_resp> =
             match notified_syscall_kind(libc::c_long::from(req.data.nr)) {
-                Some(FsSyscallKind::Open) => self.handle_open_request(&req, path_resolver).await?,
+                Some(FsSyscallKind::Open) => {
+                    self.handle_open_request(notify_fd, req, path_resolver).await?
+                }
                 Some(FsSyscallKind::Stat) => {
-                    Some(self.handle_stat_request(&req, path_resolver).await?)
+                    Some(self.handle_stat_request(req, path_resolver).await?)
                 }
                 Some(FsSyscallKind::Access) => {
-                    Some(self.handle_access_request(&req, path_resolver).await?)
+                    Some(self.handle_access_request(req, path_resolver).await?)
                 }
                 Some(FsSyscallKind::Exec) => {
-                    Some(self.handle_exec_request(&req, path_resolver).await?)
+                    Some(self.handle_exec_request(req, path_resolver).await?)
                 }
                 None => {
                     // Unknown syscall - deny
@@ -498,7 +543,7 @@ impl NotificationHandler {
         // If `maybe_response` is `None`, the notification was already completed
         // by `inject_fd_for_path` using ADDFD with SECCOMP_ADDFD_FLAG_SEND.
         if let Some(mut response) = maybe_response {
-            let ret = unsafe { seccomp_notify_respond(self.notify_fd.unwrap(), &mut response) };
+            let ret = unsafe { seccomp_notify_respond(notify_fd, &mut response) };
             if ret != 0 {
                 return Err(Error::Notification(format!(
                     "Failed to send seccomp response: {}",
@@ -553,6 +598,7 @@ impl NotificationHandler {
     ///   `RESOLVE_NO_MAGICLINKS` and `RESOLVE_NO_SYMLINKS` flags.
     async fn handle_open_request(
         &self,
+        notify_fd: RawFd,
         req: &seccomp_notif,
         path_resolver: &PathResolver,
     ) -> Result<Option<seccomp_notif_resp>> {
@@ -622,7 +668,7 @@ impl NotificationHandler {
             // Access approved - perform ADDFD injection
             // We use SECCOMP_ADDFD_FLAG_SEND to atomically inject the fd and respond
             // to the notification, preventing TOCTOU attacks.
-            match self.inject_fd_for_path(req.id, &resolved_path, open_flags).await {
+            match self.inject_fd_for_path(notify_fd, req.id, &resolved_path, open_flags).await {
                 Ok(injected_fd) => {
                     debug!(
                         "Successfully injected fd {} for path {:?} into pid {}",
@@ -802,6 +848,7 @@ impl NotificationHandler {
     ///
     /// ## Arguments
     ///
+    /// - `notify_fd`: The seccomp listener the notification came from
     /// - `notif_id`: The seccomp notification ID from the intercepted syscall
     /// - `path`: The resolved filesystem path to open
     /// - `open_flags`: The open flags from the original syscall (O_RDONLY, O_WRONLY, etc.)
@@ -828,14 +875,11 @@ impl NotificationHandler {
     /// - `SECCOMP_ADDFD_FLAG_SEND`: Linux 5.9+
     async fn inject_fd_for_path(
         &self,
+        notify_fd: RawFd,
         notif_id: u64,
         path: &std::path::Path,
         open_flags: i32,
     ) -> Result<i32> {
-        let notify_fd = self.notify_fd.ok_or_else(|| {
-            Error::FdInjection("Notification handler not initialized (no notify_fd)".into())
-        })?;
-
         // First, verify the notification is still valid. This helps detect if the
         // target process has exited or been signaled (e.g., by another thread calling exit()).
         // See: https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html
