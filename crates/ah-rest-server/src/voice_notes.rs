@@ -345,6 +345,29 @@ impl NoteStore {
         }
     }
 
+    /// The audio of `user`'s note ([`NoteRecord::user`]). Another user's
+    /// note answers [`NoteStoreError::NotFound`], as a note the store does not
+    /// have does, so an id never tells whether someone else holds it.
+    pub fn audio_of(&self, id: &str, user: Option<&str>) -> Result<Vec<u8>, NoteStoreError> {
+        self.owned(id, user)?;
+        self.audio(id)
+    }
+
+    /// Delete `user`'s note; another user's answers
+    /// [`NoteStoreError::NotFound`] and stays.
+    pub fn delete_of(&self, id: &str, user: Option<&str>) -> Result<(), NoteStoreError> {
+        self.owned(id, user)?;
+        self.delete(id)
+    }
+
+    /// `Ok` when the store holds note `id` and it is `user`'s.
+    fn owned(&self, id: &str, user: Option<&str>) -> Result<(), NoteStoreError> {
+        match self.get(id)? {
+            Some(note) if note.user.as_deref() == user => Ok(()),
+            _ => Err(NoteStoreError::NotFound(id.to_string())),
+        }
+    }
+
     /// Delete a note: its record and its audio.
     pub fn delete(&self, id: &str) -> Result<(), NoteStoreError> {
         validate_id(id)?;
@@ -555,6 +578,26 @@ mod tests {
         assert_eq!(ids(Some("bob")), vec![ID_B]);
         assert!(ids(None).is_empty());
         assert_eq!(store.list(NoteFilter::All).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn another_users_note_is_not_found_for_audio_or_delete() {
+        let (_root, store) = store();
+        store.put(by("alice", note(ID_A, 1)), now(), |_| Ok("a".into())).unwrap();
+        for user in [Some("bob"), None] {
+            assert!(matches!(
+                store.audio_of(ID_A, user),
+                Err(NoteStoreError::NotFound(_))
+            ));
+            assert!(matches!(
+                store.delete_of(ID_A, user),
+                Err(NoteStoreError::NotFound(_))
+            ));
+        }
+        assert!(store.get(ID_A).unwrap().is_some(), "her note stays");
+        assert!(store.audio_of(ID_A, Some("alice")).is_ok());
+        store.delete_of(ID_A, Some("alice")).unwrap();
+        assert!(store.get(ID_A).unwrap().is_none());
     }
 
     #[test]

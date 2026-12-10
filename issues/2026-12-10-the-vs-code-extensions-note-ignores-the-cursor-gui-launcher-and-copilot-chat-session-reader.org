@@ -1,0 +1,50 @@
+#+TITLE: The VS Code extensions note says to use the Cursor and Copilot CLIs "not the extension", ignoring Agent Harbor's Cursor GUI launcher and Copilot Chat session reader
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/VS-Code-Extensions-Note.md= (§ "Cursor VS Code Extension", § "GitHub Copilot VS Code Extension")
+  :END:
+
+* Observed
+
+  The note's per-extension guidance reads as if Agent Harbor has no IDE
+  integration for either product: "*Agent Harbor integration*: Use
+  cursor-cli, not the VS Code extension." and, for Copilot, "*Agent Harbor
+  integration*: Use standalone CLI, not extension."
+
+  At 0abed1535a29 Agent Harbor integrates both IDE products:
+
+  - =AgentSoftware::Cursor= ("Cursor GUI agent") is a direct launcher
+    (=has_direct_launcher()= in =crates/ah-domain-types/src/agent.rs=),
+    exposed as =ah cursor-gui= (=crates/ah-cli/src/agent_launchers.rs=,
+    =crates/ah-cli/src/main.rs=), and =specs/3rd-Party-Agents/Cursor.md=
+    documents it.
+  - =AgentType::CopilotChat= (=crates/ah-core/src/observed_events.rs=) and
+    =crates/ah-agents/src/session_watchers/copilot_chat.rs= read VS Code
+    Copilot Chat sessions (read-only ingestion).
+
+  The note mentions neither.
+
+* Expected
+
+  Not specified. Proposed: the two sections name what Agent Harbor does
+  with each IDE today (Cursor: launched by =ah cursor-gui= per
+  =Cursor.md=; Copilot Chat: sessions read, not launched) and link to the
+  owning specs, keeping the CLI recommendation for headless use.
+
+* Evidence
+
+  - =grep -n 'Agent Harbor integration' specs/3rd-Party-Agents/VS-Code-Extensions-Note.md=
+  - =grep -n 'Cursor GUI' crates/ah-domain-types/src/agent.rs=
+  - =ls crates/ah-agents/src/session_watchers/copilot_chat.rs=
+
+  Severity: low (documentation).
+
+* Related
+
+  - The ah-cli-a audit's
+    =2026-12-10-gui-class-launchers-run-under-the-local-sandbox-and-accept-sandbox-type-and-non-interactive.org=
+    concerns =ah cursor-gui='s sandbox flags, a different defect.
+  - =2026-12-10-the-vs-code-extensions-note-counts-windsurf-crush-and-groq-among-twelve-integrated-cli-agents.org=

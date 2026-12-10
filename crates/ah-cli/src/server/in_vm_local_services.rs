@@ -4923,6 +4923,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::PriorityChanged(_)
         | RestSessionEvent::LlmTrafficCapReached(_)
         | RestSessionEvent::ProxySilence(_)
+        | RestSessionEvent::ProxyOverloadHold(_)
+        | RestSessionEvent::OverloadResume(_)
         | RestSessionEvent::InvestigationVerdict(_)
         | RestSessionEvent::SessionAwaitingInputKind(_)
         | RestSessionEvent::ProxyRateLimitAbsorbedReason(_)

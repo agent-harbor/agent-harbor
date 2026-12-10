@@ -17,9 +17,7 @@
 //!   rule syntax, neutral tool names), run by the loader on every layer;
 //! - [`resolve`]: the section's merge over every layer, the consent gate for
 //!   the security-critical values a repository or workspace layer introduces,
-//!   and the `--explain` text;
-//! - [`defaults`]: the check of the defaults that ship in ah-lib (the model
-//!   tiers), merged into the built-in defaults layer by the loader.
+//!   and the `--explain` text.
 //!
 //! Every key of the section is **task-scoped**
 //! (`specs/Configuration.md` § "Key scopes: daemon-wide and task-scoped
@@ -28,7 +26,6 @@
 //! for the scope table CKS-M1 introduces.
 
 pub mod agents;
-pub mod defaults;
 pub mod launcher_env;
 pub mod launcher_owned;
 pub mod resolve;

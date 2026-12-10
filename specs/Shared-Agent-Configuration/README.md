@@ -606,11 +606,12 @@ SAC-M4 (subagents and the neutral tool vocabulary) is implemented:
   single `--agents` launch argument); `DeliveryPlanner::pass_arguments`
   delivers a rule-1 value carried inline by the launch;
 - `crates/ah-agents/src/agent_config/model_tiers.rs`: the one model-tier
-  resolver commands and subagents share, and a report line per
-  `model-tiers` value after every emitter ran;
-- the shipped model-tier defaults, `ah-lib/agent-config/model-tiers.toml`,
-  checked by `ah_config_types::agent_config::defaults` and merged into the
-  built-in defaults layer by `crates/ah-cli/src/config.rs`;
+  resolver commands and subagents share (the configured `model-tiers` value,
+  else ah-lib's world data, `ah-lib/world-data/providers/<provider>.toml`,
+  limited to the agent version's built-in model catalog,
+  `ah_scenario_format::agent_question::config_facet::model_catalog`; SAC-M14),
+  and the report lines of the configured values, the world-data tier models
+  used and the world-data copies refused, after every emitter ran;
 - the configuration facet's `subagents` records, their `Subagent` native form
   (`SubagentFile` and `ToolRestriction`) and features, and the commands
   records' `subagent` feature (a command run in its subagent), in
@@ -763,9 +764,9 @@ SAC-M4: `sac_m4_tool_mapping_round_trip`,
 `crates/ah-agents/tests/golden/agent_config/subagents/`);
 `sac_m4_subagent_reaches_the_launched_agent` and
 `sac_m4_shipped_model_tiers_reach_the_launched_agent`
-(`crates/ah-cli/tests/agent_config_sac_m4.rs`);
-`shipped_model_tiers_are_the_lowest_layer`
-(`crates/config-core/tests/builtin_model_tiers.rs`).
+(`crates/ah-cli/tests/agent_config_sac_m4.rs`). The shipped tiers are world
+data since SAC-M14, which retired `model-tiers.toml` and its
+`shipped_model_tiers_are_the_lowest_layer` test.
 
 SAC-M6: `sac_m6_unattended_launch_unchanged_without_config` and
 `sac_m6_deny_rule_translated_per_agent`
