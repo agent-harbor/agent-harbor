@@ -38,15 +38,15 @@ above `stopped`, `interrupted` and `ended`
 ([§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session),
 operator decision, 2026-11-10).
 
-| State                   | Holds when                                                                                                                                                                                                                                                                                                                         | Needs input |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work, also after the session was stopped or interrupted | **yes**     |
-| `stopped`               | an operator, a manager or policy stopped the session deliberately (status `stopped`); it is resumed on request                                                                                                                                                                                                                     | no          |
-| `interrupted`           | the session's execution was lost without anyone deciding to stop it: its host crashed, restarted or went away, its recorder vanished, or its agent process crashed (status `interrupted`); it is expected to resume                                                                                                                | no          |
-| `ended`                 | the session's work has ended: a final status other than `stopped` and `interrupted` (`completed`, `failed`, `cancelled`, `finished`, `reclaimed`), which the REST server keeps beside the state                                                                                                                                    | no          |
-| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                                                                      | no          |
-| `working`               | a turn is running                                                                                                                                                                                                                                                                                                                  | no          |
-| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                                                                         | no          |
+| State                   | Holds when                                                                                                                                                                                                                                                                                                                                                                                                     | Needs input |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, or the agent's login has expired ([§ An expired login](#an-expired-login)), **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work, also after the session was stopped or interrupted | **yes**     |
+| `stopped`               | an operator, a manager or policy stopped the session deliberately (status `stopped`); it is resumed on request                                                                                                                                                                                                                                                                                                 | no          |
+| `interrupted`           | the session's execution was lost without anyone deciding to stop it: its host crashed, restarted or went away, its recorder vanished, or its agent process crashed (status `interrupted`); it is expected to resume                                                                                                                                                                                            | no          |
+| `ended`                 | the session's work has ended: a final status other than `stopped` and `interrupted` (`completed`, `failed`, `cancelled`, `finished`, `reclaimed`), which the REST server keeps beside the state                                                                                                                                                                                                                | no          |
+| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                                                                                                                                                  | no          |
+| `working`               | a turn is running                                                                                                                                                                                                                                                                                                                                                                                              | no          |
+| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                                                                                                                                                     | no          |
 
 The recorder publishes `ended` when the agent process exits (rule T6). That
 is a fact about one execution, not about the session: the REST server reads
@@ -136,6 +136,97 @@ whatever its recorder publishes. A multi-tenant server keeps no such rows,
 and its session list carries none of these fields (same section). A question on a session that will not be resumed stays an inbox
 item until the session is deleted
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
+
+### An expired login
+
+> _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr. Serves
+> [NI-AREQ3](WebUI-PRD.md#needs-input-authoritative-requirements).
+
+When a turn ends because the provider no longer accepts the agent's login, the
+session waits on the operator with the wait reason `login_expired`. This is a
+wait of kind (a): it holds whatever else runs and outlives the agent process,
+as an open question does ([§ A question outlives its agent](#a-question-outlives-its-agent)),
+because no work the agent resumes by itself can succeed without a login.
+
+**What the detector reads.** The runner sets `login_expired` at the turn end
+when either of the following signals was seen in that turn:
+
+- **The agent's own expired-login message.** For Claude Code this is a main-transcript
+  `assistant` line with `model: "<synthetic>"`, `isApiErrorMessage: true` and
+  `error: "authentication_failed"`, an API-error turn end (§ Turn starts).
+  The detector keys on the `error` field, not on the wording, because the
+  wording changes between releases. Measured examples:
+  - Claude Code 2.1.322 writes "Login reached its time limit · Please run
+    /login" (four home-pc sessions, 2026-12-08).
+  - Claude Code 2.1.198 writes "Not logged in · Please run /login".
+  - The provider's `401` body behind both reads `authentication_error`,
+    "OAuth token has expired."
+    ([Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md), Q2).
+
+  Each other agent's expired-login message is recognised from captures, one
+  recognizer per agent, beside its other turn-end signals
+  ([§ Other agents](#other-agents)). An agent with no recognised message uses
+  the proxy's signal alone.
+
+- **The `401` the LLM proxy passed to the agent.** The proxy, remote or local,
+  records a provider `401` that it passes on to the agent for the session's
+  request ([Remote-LLM-Proxy-Account-Selection.md § What each state does](Remote-LLM-Proxy-Account-Selection.md#what-each-state-does)).
+  A `401` the proxy detoured to an alternate account and answered with a
+  success does not count. Neither do the proxy's own `401`/`407` answers, nor
+  the `401` the switch coordinator sends to make the agent re-read its
+  login (M1′), because the agent's next request succeeds
+  ([§ What counts as a `401`](Remote-LLM-Proxy-Account-Selection.md#what-counts-as-a-401)).
+  The proxy's `403` organization refusal is not an expired login; it keeps
+  its own handling ([§ The organization refusal](Remote-LLM-Proxy-Account-Selection.md#the-organization-refusal)).
+
+A turn that ends on any other API error (a rate limit, a lost connection, a
+refused proxy tunnel) is an ended turn, as before.
+
+**How it travels.** The recorder parks with the `SessionAwaitingInputKind`
+refinement `login_expired`, which is appended to `AwaitingInputKind` under
+rule 3 of
+[Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union).
+A peer that predates it reads the wait as a park of unknown kind, so the
+session still needs input. The recorder also publishes `session.activity.state`
+with `reason: "login_expired"`, and when it knows the session's account
+(`<agent>:<name>`, as the proxy keys it), it adds `account`. The session view
+and the inbox read it as `state_reason` (§ Where the state is computed and how
+it travels).
+
+**Credential rotation.** The item is not answered with text. The inbox hands
+it to credential rotation, which tries these remedies in order:
+
+1. **Switch the account.** If the session's policy permits another account and
+   the session is not named to one account, the session is switched to it.
+   This is the switch an unhealthy account triggers
+   (`account_switched`, reason `account_unhealthy`).
+2. **Renew the login.** Otherwise the account is re-authenticated
+   (`ah credentials reauth <account>`,
+   [Credentials-Management.md](Credentials-Management.md#ah-credentials-reauth)).
+   Where this needs a person, it raises a `login_request`.
+
+Once the session has a working login, rotation resumes it automatically
+(`SessionResumed`) with a continuation prompt, so the interrupted turn runs
+again. No one confirms the resume (operator decision, 2026-12-10).
+
+A Manager may run the whole rotation on a session it manages: the switch to a
+permitted alternate account, and `ah credentials reauth`. A reauth that needs
+a person raises its `login_request` to the operator, as it does for any other
+caller (operator decision, 2026-12-10).
+
+When rotation cannot act, the item stays with the operator and offers the
+actions it has:
+
+- for an account that Agent Harbor does not hold, such as the agent's own
+  login in the operator's home, it offers to send `/login` to the session,
+  after which the agent's sign-in is an
+  [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`;
+- for an account that rotation tried to renew and failed, it offers to
+  re-authenticate that account.
+
+**Release.** The wait is released as a question's is: by a resume, by a
+published state other than `waiting_on_operator` and `ended`, or by
+`cancelled` or `reclaimed`.
 
 ### A stop or a lost execution does not end a session
 
@@ -227,10 +318,18 @@ outcome would end the session and release its turn end's wait:
   own failure settles the row `failed` and exits non-zero, and the recorder
   that wraps it reads that exit as a crash (decision 2). A later status of
   any other kind still decides, as before.
-- A session whose recorder process (`ah agent record --session-id <id>`)
-  still runs reads `running` even when its row or recording says it ended,
-  because a row can be stale while its recorder records on. That does not
-  apply to a `failed` session, nor to an `interrupted` one whose recording
+- A session whose recorder process still runs reads `running` even when
+  its row or recording says it ended, because a row can be stale while its
+  recorder records on. The recorder is known by either of two facts: the
+  process the daemon attested when it registered the session's control link
+  (its record in the session's recording directory and the live-recorder
+  index beside the recordings, with the process's start time where the
+  system reports it, so a reused pid is not taken for it), or a command line
+  `ah agent record --session-id <id>`. The first is what names an
+  `ah <agent>` launch's recorder, which records in-process and whose command
+  line names no session (issue
+  `2026-12-08-the-session-view-never-sees-an-ah-lite-recorder-as-live-because-it-matches-only-agent-record-session-id-command-lines`).
+  That does not apply to a `failed` session, nor to an `interrupted` one whose recording
   holds its agent's exit since its latest start (the `[exit] status=N` or
   `[pty:exit] code=N` the daemon logs for the exit its recorder reported, or
   a published `ended` state): that recorder reported its own agent's end and
@@ -401,7 +500,7 @@ that publishes no state at all.
     the notification channel
     ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)): the
     server publishes it into the parent's queue in its notification store
-    (the queue the parent's `ah agent monitor` reads) with source
+    (the queue the parent's `ah agent notifications` reads) with source
     `agent_harbor:session_deletion`, under an allowlist that arms
     `session.finished` alone, and mirrors it into the parent's workspace
     feed. It is published once the session is deleted, and a failure to
@@ -745,6 +844,7 @@ transcripts of 214 sessions on one host (§ Evidence).
 | the main transcript `<native id>.jsonl` and every sub-agent transcript `<native id>/subagents/agent-<id>.jsonl` | `sub_agents`, `background`, `watchers`, `schedules` (the task ledger below) |
 | a user entry's `origin.kind` (`human`, `task-notification`, `peer`, `coordinator`, `auto-continuation`)         | that a turn started, and who started it (§ Turn starts)                     |
 | the agent process exiting                                                                                       | every task of that process ends (rule T6)                                   |
+| a `<synthetic>` API-error line with `error: "authentication_failed"`, or a proxy-passed `401` in the turn       | `waiting_on_operator`, reason `login_expired` (§ An expired login)          |
 
 `SubagentStop` fires when a sub-agent finishes, but no hook announces that
 a background task or Monitor started or ended, and none carries the task's
@@ -775,13 +875,26 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   recording also needs the ledger rebuilt from it (T10) before its classes
   are known.
 
+  They stay known only while the watcher keeps following. A watcher that
+  fails closed after following the main transcript (a second launch-valid
+  session it cannot attribute, a source whose ownership changed, a lost
+  lease or root, a resumed transcript rewritten under it) stops reading it,
+  so the ledger's last counts would go stale: the classes return to
+  unobservable from then on, and are never reported at those counts. They
+  do not become known again while the agent runs: the lines the watcher no
+  longer reads could open or end any task. Once the agent has exited they
+  are known and empty, as T6 says, whichever came first.
+
+  _Approved 2026-12-05 by ZK (T0: counts unobservable after the watcher fails closed)._
+
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
   > counts zero and nothing unobservable, while their screens showed
   > Monitors, shells, sub-agents and a pending wakeup. They were resumed
   > launches (`ah claude -- --resume <id>`) on builds that left the resumed
   > transcript in the watcher's baseline, so no line reached the ledger
-  > ([issue](../issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org)).
+  > (issue 2026-11-11, ledger-sourced sessions report no background work
+  > their screens show; closed by 45ac9ee5b9).
   > c628f94e5b6 hands the resumed transcript to the watcher; this rule
   > closes the fail-open state wherever the watcher still follows none.
   > A live upgrade's resume is confirmed on this record unchanged
@@ -910,14 +1023,14 @@ against (`crates/ah-agent-activity/tests/ledger_projection.rs`, and every
 session-state scenario). It is a JSON object
 with the line's `type`, `timestamp` and `isSidechain`, and:
 
-| Line                                  | Kept                                                                                                                                                                                                                                                                                                            |
-| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `assistant`                           | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
-| `user` with tool results              | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
-| `user` prompt                         | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
-| `queue-operation`                     | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
-| `system`                              | `subtype`                                                                                                                                                                                                                                                                                                       |
-| `attachment` of type `queued_command` | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
+| Line                                              | Kept                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assistant`                                       | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
+| `user` with tool results                          | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
+| `user` prompt                                     | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
+| `queue-operation`                                 | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
+| `system` (`scheduled_task_fire`, `turn_duration`) | `subtype`                                                                                                                                                                                                                                                                                                       |
+| `attachment` of type `queued_command`             | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
 
 A queue `content` or a queued command's `prompt` is reduced to one
 `<task-notification>` block per block that names a task, with only its
@@ -957,6 +1070,16 @@ Turn ends without a `Stop`: an interrupt (`[Request interrupted by user`,
 as a prompt or inside a pending tool call's result) ends the turn and its
 pending tool executions, and a `<synthetic>` assistant message (an API
 error such as a rate limit, `isApiErrorMessage`) ends the turn.
+
+A main-transcript `system` line with subtype `turn_duration` ends the
+turn: Claude Code writes it once a turn is over and its `Stop` hooks have
+run. After an ordinary `Stop` it ends the turn again at its own, later
+time, and later evidence starts the next turn as usual. It is the only end of a
+turn whose `Stop` hook blocked it until Claude Code's block cap overrode
+the hook (the `/goal` feature's "Goal paused"): each block's `Stop hook
+feedback` line is written after the `Stop` hook reached the runner and
+continues the turn, and no `Stop` follows the last one. Without this
+rule the session stays `working` until the operator writes again.
 
 Every time is the line's own `timestamp`, never the time the runner read
 it, so a transcript read again after a restart gives the same deadlines.
@@ -1060,6 +1183,7 @@ gains a sub-agent report moves that agent onto the full rule.
   | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
   | `state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator`, `stopped`, `interrupted` or `ended` (§ States)                                                                                                                                                                                                                |
   | `state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's status: `stopped`, `interrupted` or `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
+  | `state_reason`       | ☐ for `waiting_on_operator`, the wait's reason, named as the inbox item's `kind` (`blocked_question`, `permission_gate`, `login_request`, `login_expired`, `ended_turn`, …; [§ An expired login](#an-expired-login))                                                                                                             |
   | `state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                                    |
   | `state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                                                 |
   | `state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                                                  |
@@ -1487,6 +1611,7 @@ The required scenarios:
 | `agent_exit_ends_its_tasks.yaml`               | the agent process exits with tasks in the ledger: they end and the session is `ended` (T6)                                      |
 | `unobservable_background_end.yaml`             | a background command that never notifies stops hiding the session after the NI-OD3 bound (T8)                                   |
 | `stop_hook_feedback_continues_the_turn.yaml`   | a `Stop` hook's feedback, and peer and auto-continuation messages, continue the turn: not a wait                                |
+| `stop_hook_block_cap_ends_the_turn.yaml`       | a turn whose `Stop` hook blocked it until Claude Code's cap overrode the hook ("Goal paused") ends at `turn_duration`           |
 | `late_transcript_line_after_stop.yaml`         | a line written before the `Stop` and read after it does not restart the turn                                                    |
 | `local_command_and_interrupt.yaml`             | a local command is not a turn; an interrupt ends the turn and its pending tool calls                                            |
 | `subagent_revived_by_send_message.yaml`        | a finished sub-agent messaged again runs again, and the session waits on it until it notifies again                             |

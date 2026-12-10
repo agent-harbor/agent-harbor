@@ -1,0 +1,116 @@
+#+TITLE: A recorded Claude Code's terminal turns canonical with echo mid-session, so mouse reports show as text and keys never reach it
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-12-09) by MACSB-AREQ5, in the commit that adds =crates/ah-macos-launcher/tests/terminal_modes.rs=; live with the next release
+  :recorded: 2026-12-07
+  :observed_in: ah 0.6.23 on macOS (m4), the Manager's operator fork launched by =ah manager tui=; Claude Code 2.1.322, fullscreen
+  :area: the macOS Seatbelt profile of =--sandbox-profile local= (=crates/ah-sandbox-macos=, =crates/ah-macos-launcher=, =configure_macos_launcher= in =crates/ah-cli/src/sandbox.rs=)
+  :END:
+
+* Observed
+
+  In the operator's fork of the Manager (tmux =management:1= on m4, session
+  =24bea9da-ce13-4b92-ab7e-b51dc2649d89=), about 140 SGR motion reports
+  (=^[[<35;x;yM=) showed in Claude Code's input box. tmux had any-motion SGR
+  tracking on for the pane. Claude Code run directly in another pane was fine.
+
+  The chain on the pane: the 0.6.23 recorder (live viewer) reads the pane, and
+  its PTY carries =__ah-supervise-command-tree=, the inner
+  =ah claude --no-record=, =llm-api-proxy raw-tls-mitm-launch= and =claude=.
+
+  The session's =recording.ahr= (copied off m4, decoded) shows:
+
+  - Claude Code itself enabled full mouse tracking: =?1000h ?1002h ?1003h
+    ?1006h= at 20:03:09, on the alternate screen, and again after each resize
+    (20:48:58, 21:50:05). The recorder's mouse mirror followed it correctly
+    (=specs/ah-agent-record.md= §6.0.5 LRK-AREQ8).
+  - Each =^[[<35;x;yM= is a separate small output record, written as the
+    report arrived, with no styling or cursor movement of Claude Code's
+    around it. That is the terminal's line discipline echoing input with
+    =ECHOCTL=, not Claude Code drawing composer text.
+  - The operator's Backspace presses produced =\b \b= records (=ECHOE=), and
+    bursts of =\a= (=IMAXBEL=: the canonical line buffer was full).
+  - No keystroke of the operator's reached Claude Code during the session:
+    every user turn came from the launcher's argument or from Claude Code's
+    own monitors.
+
+  So the agent's PTY was in canonical mode with echo (=icanon echo echoe
+  echoctl=) while Claude Code's fullscreen UI was on it. Claude Code never
+  read the reports. The echo first shows at 20:48:59, one second after the
+  operator's client resized the pane, which is when the operator came back
+  to it; the session had been idle since 20:33.
+
+  The title's "mid-session" is wrong: the terminal was never raw (see Cause).
+
+* Expected
+
+  The agent's terminal keeps the modes the agent set
+  (=specs/ah-agent-record.md= §4.1 "Relay guarantees"). Nothing but the agent
+  changes it while the agent runs.
+
+* Not the cause (checked on nixos-ci-bare-003, Linux)
+
+  - The relay and the mouse mirror. 140 motion reports sent as fast as a
+    tmux client takes them, and 1500 sent while the recorder was stopped,
+    reached a tracking stand-in agent whole and in order (ah 0.6.22).
+  - Claude Code's parsing of mouse reports. Real Claude Code 2.1.322 in
+    fullscreen, written to through a minimal PTY relay, took every one of
+    these as mouse events and put no text in its composer: reports one per
+    write; 30, 180 and 1200 in one write; a CR before or after them in the
+    same write; a report split after its =ESC= or mid-way, across two
+    writes; reports inside a bracketed paste; coordinates outside the
+    screen. The same held with its mouse tracking off.
+  - Resizes. Claude Code (fullscreen, and on its onboarding screen) stayed in
+    raw mode through three resizes, plain and under =ah claude= (0.6.22).
+  - The 0.5 s TUI-injection hold of operator input
+    (=specs/Agent-Notification-Channel.md= § "TUI injection"). It glues the
+    held bytes into one write, but Claude Code handles glued reports (above).
+
+* Cause
+
+  The Manager launches the operator's fork with =--sandbox-profile local=.
+  On macOS that runs the agent under a Seatbelt profile that starts with
+  =(deny default)=, which covers the =file-ioctl= operation, and nothing
+  allowed it. Every terminal mode change is an ioctl (=tcsetattr(3)= is
+  =TIOCSETA=), so Claude Code's switch to raw mode was refused and its
+  terminal kept the kernel's defaults: canonical mode with echo. Measured on
+  m4 (macOS, ah 0.6.23, 2026-12-08):
+
+  - =ah claude --sandbox-profile local --allow-network true=, plain, with no
+    fork, resume or watches: the agent PTY is =icanon isig echo= from the
+    first sample, and typed text and SGR motion reports show as kernel echo.
+    The same launch with =--no-sandbox= stays =-icanon -isig -echo= through
+    idle, a resize, mouse motion and typing.
+  - The live Manager fork of 2026-12-08 (=ttys309=) was the only cooked PTY
+    among 77 live Claude Code sessions on m4; the other 76 run with
+    =--no-sandbox=. Its termios equalled a fresh PTY's exactly
+    (=iflag=2b02 lflag=5cb=).
+  - =sandbox-exec= with =(deny default)= and file reads, exec and fork
+    allowed: =stty raw -echo= fails with =TIOCGETD: Operation not
+    permitted=. With =(allow file-ioctl (literal "<the tty>"))= it
+    succeeds; a terminal opened as =/dev/tty= needs that name allowed too.
+  - Claude Code keeps raw mode through SIGTSTP, SIGSTOP and SIGCONT, a
+    group-wide SIGTSTP, and SIGTTOU and SIGTTIN (Linux, 2.1.322), so job
+    control is not involved.
+
+  The stopped =/usr/bin/security=, =zsh=, =ssh= and watch shells in the
+  fork's process group follow from it rather than cause it: with =isig= on,
+  a Ctrl-Z typed into the pane stops every process of the group that does
+  not handle it. The 401 "OAuth access token has expired" both forks showed
+  is not explained here and was not investigated; the profile also denies
+  the user's Keychains (SDS-AREQ16), where Claude Code keeps its
+  credentials.
+
+* Resolution
+
+  MACSB-AREQ5 (=specs/Sandboxing/Local-Sandboxing-on-macOS.md=, proposed):
+  the profile allows the terminal-mode ioctls (=tcgetattr=, =tcsetattr=, the
+  window size and a few read-only queries, never =TIOCSTI=) on the terminal
+  the workload inherits, by exact path (the device behind each standard
+  stream that is a terminal, and =/dev/tty=), and on no other.
+  =crates/ah-macos-launcher/tests/terminal_modes.rs= runs =stty raw -echo=
+  under the real profile on a pseudo-terminal, and checks it is refused
+  without the rule, succeeds with it, and stays refused on a second terminal;
+  =TIOCEXCL= and =TIOCSTI= stay refused on the allowed one. The root daemon's approach-1
+  launch builds its own profile and does not carry the rule yet.

@@ -796,7 +796,7 @@ pub enum SinkKind {
     /// Email-Channel adapter.  See [`crate::sinks::EmailSink`].
     Email,
     /// Agent-Notification-Channel M1: appends one typed event to a coding
-    /// agent session's queue, which `ah agent monitor` and the per-agent
+    /// agent session's queue, which `ah agent notifications` and the per-agent
     /// hook drainers read.  Default-deny: see
     /// [`crate::sinks::AgentSessionSink`].
     AgentSession,

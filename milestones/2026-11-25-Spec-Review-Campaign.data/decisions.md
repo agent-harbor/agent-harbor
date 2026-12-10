@@ -1,4 +1,4 @@
-<!-- cspell:ignore thier -->
+<!-- cspell:ignore thier CPATH uninjectable -->
 
 <!-- cspell:words Qubes decentralised dockable -->
 
@@ -342,3 +342,91 @@ turns the new files into review bundles afterwards.
 - 2026-12-02 — Q-1117: a prevented halt counts only when the stalled command or its exact re-run exits 0 (not the recommendation).
 - 2026-12-02 — Q-1118: a branch stays active in the AREQ ledger until it has landed.
 - 2026-12-02 — Q-1119: AREQ card numbers are allocated workspace-wide, and colliding cards are flagged.
+- 2026-12-02 — Q-1113: a Jules `--parallel N` submission returns every session id.
+- 2026-12-02 — Q-1115: after an idle checkpoint upgrade, the resume summary is sent at once when a schedule or watcher would not be re-armed; this amends OD-17's "never starts a turn".
+- 2026-12-02 — Q-1120: a capped full listing resumes from its continuation to reach the tail.
+- 2026-12-02 — Q-1121: the chat-history blob AAD moves to v2 and binds `session_kind`.
+- 2026-12-02 — The campaign branch keeps its repro.lock (it pins the same reprobuild-packages commit as agents); the guard refuses any campaign commit that changes repro.lock, and the operator's sibling checkout is not moved again (coordinator, option 1).
+- 2026-12-02 — Q-1122: `repro infra apply` refuses an undeclared host and always base-checks.
+- 2026-12-02 — Q-1123: Nim Mode B runs a package's nimble build hooks through `nim e` as a monitored action with declared outputs (not the recommendation).
+- 2026-12-02 — Q-1124: `.envrc` authorization binds every sourced input by default, as a configurable setting; the operator's referenced spec was not found, so the setting is drafted as a proposal.
+- 2026-12-02 — Q-1125: checking runner availability before a run is the fleet tooling's job.
+- 2026-12-03 — Q-1127: the compiler step clears the inherited `CPATH`; declared include directories are passed with `--passC:-I`.
+- 2026-12-03 — Q-1128: the operator (Zahary Karadjov) approves `Trace-Writer-Shared-Library-Producer.md` and its amendment as implemented.
+- 2026-12-03 — Q-1130: the 69 µs writer pause budget holds with a spare core.
+- 2026-12-03 — Q-1131: conformance qualification (every MUST checked non-vacuously, plus a writer×reader matrix) is a release gate.
+- 2026-12-03 — Q-1132: `meta.dat` totals stay reserved; readers derive the counts.
+- 2026-12-03 — Q-1126: the Cargo target slot is not retired while any Cargo lock in it is held.
+- 2026-12-03 — Q-1129: a trace with unknown event kinds is refused, never decoded partially; the product says it needs a newer CodeTracer, and the forward-compatibility claim is corrected.
+- 2026-12-03 — Q-1124 (confirmed): no setting was implemented, so `[foreign_env] envrc_binding = "sourced" | "tracked"` (default "sourced") is the decision.
+- 2026-12-03 — Q-1010: `safety-prompts` alone does not permit the Manager to `continue` a session.
+- 2026-12-03 — Q-1011 (standing rule, the operator's): a "keep" answer for a Proposed commit is the operator's approval; the marker becomes "Approved — Zahary Karadjov, <date>" (2026-11-30 for Q-702's and Q-712's commits).
+- 2026-12-03 — Q-1012: the example-recordings lane calls its workflow at `@dev` and reads codetracer's revision from a pin file (not the recommendation).
+- 2026-12-03 — Q-1136: a partner link reaches the checkout as `mcl_ref` plus a 30-day last-click cookie, passed to billing as `metadata.partner_link`.
+- 2026-12-03 — Q-1013: once a production release ships, every released build's local SQLite stores move only by forward migrations.
+- 2026-12-03 — Q-1014: platform's issues move to their own pm repository, not agent-harbor-pm (not the recommendation).
+- 2026-12-03 — Q-1015: the recorder issues no internal calls at hook depth after bootstrap, so the recorder-internal band goes; stub-page placement stays open.
+<!-- cspell:ignore thier -->
+- 2026-11-30 — Q-615: an io-mon-monitored process that dies by a signal grades the capture incomplete (event loss); accepted cost: lost cache hits for tools that kill their helpers, and battery D run A's expectation changes. (superseded 2026-12-03 by Q-1016)
+- 2026-12-03 — Q-1016 (supersedes Q-615): the io-mon shim sets a per-thread in-flight word in shared memory around each hooked call; a death with the word set is event loss, and a death by signal alone is not.
+- 2026-12-03 — Q-1134: a trace embeds each active filter file as `filters/<sha256>` (how filters apply to memory recorders is being researched).
+- 2026-12-03 — Q-1135: `ct shell` uses instruction-0 injection to see every build child; uninjectable macOS binaries (hardened runtime without get-task-allow) are reported as uninstrumented.
+- 2026-12-03 — Q-1018: reprobuild build-body bindings are exported with Nim's `*` marker (`let x* = ...`).
+- 2026-12-03 — Q-1019: until A20 lands, high-stakes hosts are not admitted through the full engine's agent at stages 2–3; others may be.
+- 2026-12-03 — Q-1020: a stale `RUNQUOTA_PARENT_LEASE` falls back to a host lease; a daemon below `SubLeaseMinor` is refused (exit 1, names the upgrade).
+- 2026-12-03 — Q-1134 (follow-up): trace filters apply only to materialized traces (MCR/rr recordings are not filtered); Trace-Filters.md is renamed to say so and opens by explaining the scope.
+- 2026-12-03 — Q-1017: spawn helpers and RunQuota's kqueue tree tracker move into one shared process library (RunQuota, ct test, reprobuild, io-mon); unmonitored macOS runs tear down by its member list.
+- 2026-12-03 — Q-1151: H1 records a per-bucket out-of-turn split depth in the bucket block's reserved bytes, keeping the per-insert bound.
+- 2026-12-03 — Q-1022: `repro anywhere --mode addon` asks on a real TTY when the plan id changes (unless disabled), otherwise hands over to `repro infra apply --plan <id>`.
+- 2026-12-03 — Q-1341: a launch with its own LLM endpoint is captured and forwarded to that endpoint, not left uncaptured.
+- 2026-12-03 — Q-1342: an organization may set a per-member cap; the lower of the member's and the user's own cap applies.
+- 2026-12-03 — Q-1343: the captcha overcharge proposal (count, audit, suspend the provider until re-enabled) is approved by the operator.
+- 2026-12-03 — Q-1344: compute idleness alone suspends a hosted CodeTracer session; an open tab does not hold compute (narrows Q-1203).
+- 2026-12-03 — Q-1310: `--verify` reports replay fidelity: complete when the replayed exit equals the recorded exit.
+- 2026-12-04 — Q-1021: a lost sequence floor is recovered from the evidence sink's record, else a producer-signed nonce-bound response; A19 builds both.
+- 2026-12-04 — Q-1312: acceptance runs refuse an overridden `bb`; developer precedence is unchanged.
+- 2026-12-04 — Q-1313: every number a caption displays must agree with the data; positioned subjects get an exact census.
+- 2026-12-04 — Q-1314 (partial): divergence sampling takes final blocks only; whether anything is keyed on block height is being checked.
+- 2026-12-04 — Q-1314: production samples are pinned by block hash (never height), only final blocks are sampled, and orphaned samples never count as divergent; the rate is divergent / (divergent + matched).
+- 2026-12-04 — Q-1311: a per-object recording refuses processes with uninstrumented atomic sites at record time.
+- 2026-12-04 — Q-1315: the GPUI capture lane waits a bounded time, then escalates and fails as `hung app`.
+- 2026-12-04 — Q-1316: glibc 2.31 is the floor for Agent Harbor's portable tarball and, as a metacraft-dev-guidelines policy, for all distributed Linux software.
+- 2026-12-04 — Q-1317: a new one-host failure counts against the change unless it also fails at the base revision on that host.
+- 2026-12-04 — Q-1314a: a chain is marked debug-down when its divergence rate over 24 h exceeds a configurable threshold (default 10%); any non-zero rate is shown on its info page.
+- 2026-12-04 — Q-1318: the shared-memory consumer parks with a mandatory bound and never busy-polls.
+- 2026-12-04 — Q-1319: nim-shm-queue reservations carry their owner, and a ticket unpublished past a short deadline is skipped and counted (dead or wedged writer).
+- 2026-12-04 — Q-1320: a workspace page's crumb shows that page's workspace.
+- 2026-12-04 — Q-1321: the inbox explanation strip stays in the status bar, as built.
+- 2026-12-04 — Q-1323: operator supply counts the load the eligible people can serve.
+- 2026-12-04 — Q-1324: VCS metrics read only the commit's `.gitattributes` (global and system attributes ignored).
+- 2026-12-04 — Q-1325: Agent Harbor publishes prices in every currency; a bundle's floor is the published price in its currency (no exchange-rate rule).
+- 2026-12-04 — Q-1326: the Partner liability cap counts every commission earned, however settled.
+- 2026-12-04 — Q-1327: commission on a prepaid annual sale is earned a twelfth per month of service.
+- 2026-12-04 — Q-1328: at a Partner's exit customers migrate only by their own choice, via a per-customer token.
+- 2026-12-04 — Q-1322: away-work remedies are verified only by a real fall in the share; other clears are `inconclusive`.
+- 2026-12-04 — Q-1329: the first error of a new aggregation key in an hour is reported at once (after a short random delay).
+- 2026-12-04 — Q-1331: D6 (source posture) stays open; the source-posture pages stay held and `5f0cebc`'s Partner Program text is reverted.
+- 2026-12-04 — Q-1332: the $15 Enterprise tier is bought self-serve; "Talk to us" stays for the custom tier.
+- 2026-12-04 — Q-1333: a stale explicit `X-AH-Team` is refused with 403; only the stored hint falls back.
+- 2026-12-04 — Q-1334: vault audit rows are written through an outbox in the request's own transaction (supersedes the 2026-09-24 ordering for this rule).
+- 2026-12-04 — Q-1330: password sign-in is limited per account and source IP, with a higher per-IP ceiling.
+- 2026-12-04 — Q-1336: background-grant consent rejects obvious errors; every background start re-checks and alerts the grant's owner on failure.
+- 2026-12-04 — Q-1338: a static design review does not end refinement; only a rendered review can.
+- 2026-12-04 — Q-1335: owner quorums scale with the number of owners; a sole owner acts alone with step-up 2FA and a hardware-key break-glass credential.
+- 2026-12-04 — Q-1339: the executor gateway and badge service roles get EXECUTE on the tenant read accessors only.
+- 2026-12-04 — Q-1340: hosted PostgreSQL gets a pg_dump corpus and a three-release rollback test (reverses the 2026-10-25 exclusion).
+- 2026-12-04 — Q-1000: commit 84f7cf69 is kept, approved by the operator.
+- 2026-12-04 — Q-1337: the session's AHR is the notification queue's durable log; the SQLite queue is rebuilt from it.
+- 2026-12-04 — Q-1001: commit 528058d0 is kept, approved by the operator.
+- 2026-12-04 — Q-1008: imported passkeys sign under a hub signing lease (one holder, fencing number), so counters never regress.
+- 2026-12-04 — Q-1023: secrets are never passed on argv in any profile; typed delivery only.
+- 2026-12-04 — Q-1024: provisioned secrets use authenticated HPKE with the sender key pinned in the measured configuration.
+- 2026-12-04 — Q-1026: the canonical trace classifier takes a scope descriptor (file, package, code object).
+- 2026-12-04 — Q-1027: calls and returns across a skipped scope attach to the nearest traced ancestor.
+- 2026-12-04 — Q-1028: the JS recorder records a return only on completion after `finally`; unwinding stays Phase 2+.
+- 2026-12-04 — Q-1025: trace filter value policies compose by appending; relaxing an earlier redaction must be explicit.
+- 2026-12-04 — Q-1031: at a usage-window reset, carried spend is charged to the next window.
+- 2026-12-04 — Q-1032: credential policy classes are planned jointly over shared accounts.
+- 2026-12-04 — Q-1033: `os=` and `role:` recipient selectors resolve within the sender's workspace or campaign.
+- 2026-12-04 — Q-1029: every shell-recorder event line carries its producer id and a sequence number, mapped to a CTFS thread.
+- 2026-12-04 — Q-1030: a shell recording ends at the root script's exit; late events get a bounded drain, then are dropped and counted.

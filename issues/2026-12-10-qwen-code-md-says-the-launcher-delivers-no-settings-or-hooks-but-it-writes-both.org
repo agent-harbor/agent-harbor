@@ -1,0 +1,41 @@
+#+TITLE: Qwen-Code.md says Agent Harbor's Qwen launcher delivers none of its configuration surfaces, but it writes settings and hooks
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/Qwen-Code.md= (§ Configuration preamble, § Hooks); =crates/ah-agents/src/qwen.rs=; =crates/ah-agents/src/agent_config/hooks/=
+  :END:
+
+* Observed
+
+  =Qwen-Code.md=: "Agent Harbor's Qwen launcher delivers none of these today
+  (=supports_skills()= is =false=, no MCP delivery)". "These" are the
+  section's surfaces, which include permissions and hooks.
+
+  At 0abed1535a29 the launcher writes =~/.qwen/settings.json= with
+  =tools.approvalMode: "yolo"= and the privacy/telemetry/UI/IDE automation
+  keys (=write_automation_settings=), merges Shared Agent Configuration's
+  session settings into it (added by =ccc7b04566=, 2026-12-06, the day after
+  the spec line), and merges =UserPromptSubmit=, =Stop= and =StopFailure=
+  notification hooks (=notification_capability/tui.rs=). Hooks are also
+  delivered as a =~/.qwen/extensions/<name>/= extension
+  (=agent_config/hooks/registration.rs=), a source the spec's Hooks section
+  does not list.
+
+* Expected
+
+  The sentence names what is delivered today (settings, approval mode,
+  hooks, the extension) and what is not (skills, MCP), and the Hooks
+  section lists extensions as a source.
+
+* Evidence
+
+  - =grep -n 'delivers none of these' specs/3rd-Party-Agents/Qwen-Code.md=
+  - =grep -n 'approvalMode\|split_launcher_settings' crates/ah-agents/src/qwen.rs=
+
+  Severity: low (documentation).
+
+* Related
+
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).

@@ -1,0 +1,48 @@
+{
+  "comment": "Shared fixtures of windows_update_verdict_parity: install/install.ps1 (Pester) and ah-update-helper (cargo test, and `verdict sums|compare|signature` on Windows) must give these verdicts with these exact reason texts. `sums`: ConvertFrom-AhSha256Sums then Select-AhRelease -RequestedVersion latest on sha256sums/<file>; `noUpdate` marks the one refusal the updater treats as no update. `compare`: Compare-AhVersion. `signature`: Get-AhSignatureVerdict on a signature with these facts (status, signer subject, signer EKUs, timestamp present).",
+  "sums": [
+    { "file": "valid-both.txt", "arch": "x64", "ok": true, "fileName": "AgentHarbor-0.7.1-x64.msi", "version": "0.7.1", "hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+    { "file": "valid-both.txt", "arch": "arm64", "ok": true, "fileName": "AgentHarbor-0.7.1-arm64.msi", "version": "0.7.1", "hash": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" },
+    { "file": "valid-x64-only.txt", "arch": "x64", "ok": true, "fileName": "AgentHarbor-0.7.1-x64.msi", "version": "0.7.1", "hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+    { "file": "valid-x64-only.txt", "arch": "arm64", "ok": false, "noUpdate": true, "reason": "SHA256SUMS: no arm64 MSI is listed" },
+    { "file": "valid-binary-marker-prerelease.txt", "arch": "x64", "ok": true, "fileName": "AgentHarbor-0.8.0-rc.1-x64.msi", "version": "0.8.0-rc.1", "hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
+    { "file": "malformed-line.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: line 2 is malformed" },
+    { "file": "malformed-uppercase-hash.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: line 1 is malformed" },
+    { "file": "malformed-path-line-3.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: line 3 is malformed" },
+    { "file": "dotdot-leading.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: line 2 is malformed" },
+    { "file": "dotdot-inside.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: line 1 names a path" },
+    { "file": "duplicate.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: AgentHarbor-0.7.1-x64.msi is listed twice" },
+    { "file": "duplicate-other-case.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: agentharbor-0.7.1-X64.MSI is listed twice" },
+    { "file": "empty.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: the file lists no file" },
+    { "file": "two-x64.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: more than one x64 MSI is listed" },
+    { "file": "two-x64.txt", "arch": "arm64", "ok": false, "noUpdate": true, "reason": "SHA256SUMS: no arm64 MSI is listed" },
+    { "file": "version-latest.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: AgentHarbor-latest-x64.msi carries no valid version" },
+    { "file": "version-v-prefix.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: AgentHarbor-v0.7.1-x64.msi carries no valid version" },
+    { "file": "version-two-numbers.txt", "arch": "x64", "ok": false, "noUpdate": false, "reason": "SHA256SUMS: AgentHarbor-0.7-x64.msi carries no valid version" },
+    { "file": "no-msi.txt", "arch": "x64", "ok": false, "noUpdate": true, "reason": "SHA256SUMS: no x64 MSI is listed" }
+  ],
+  "compare": [
+    { "left": "0.7.0", "right": "0.7.1", "result": -1 },
+    { "left": "0.7.1", "right": "0.7.0", "result": 1 },
+    { "left": "0.7.1", "right": "0.7.1.0", "result": 0 },
+    { "left": "0.7.1-rc.1", "right": "0.7.1", "result": 0 },
+    { "left": "v0.7.1", "right": "0.7.1", "result": 0 },
+    { "left": "0.10.0", "right": "0.9.9", "result": 1 },
+    { "left": "1", "right": "1.0.0", "result": 0 },
+    { "left": "1.x.3", "right": "1.0.3", "result": 0 },
+    { "left": "0.7.2.0", "right": "0.7.10", "result": -1 }
+  ],
+  "signature": [
+    { "name": "valid", "status": "Valid", "subject": "CN=Agent Harbor, O=Schelling Point Labs Inc, C=US", "ekus": ["1.3.6.1.5.5.7.3.3", "1.3.6.1.4.1.311.97.1.0"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": true, "reason": "" },
+    { "name": "quoted organization", "status": "Valid", "subject": "CN=x, O=\"Schelling Point Labs Inc\", C=US", "ekus": ["1.3.6.1.4.1.311.97.1.0"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": true, "reason": "" },
+    { "name": "unsigned", "status": "NotSigned", "subject": null, "ekus": [], "timestamped": false, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": false, "reason": "status NotSigned" },
+    { "name": "tampered", "status": "HashMismatch", "subject": "CN=Agent Harbor, O=Schelling Point Labs Inc, C=US", "ekus": ["1.3.6.1.4.1.311.97.1.0"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": false, "reason": "status HashMismatch" },
+    { "name": "explicitly distrusted", "status": "NotTrusted", "subject": "CN=Agent Harbor, O=Schelling Point Labs Inc, C=US", "ekus": ["1.3.6.1.4.1.311.97.1.0"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": false, "reason": "status NotTrusted" },
+    { "name": "other publisher", "status": "Valid", "subject": "CN=Mallory, O=\"Other, Inc\", C=US", "ekus": ["1.3.6.1.4.1.311.97.1.0"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": false, "reason": "signed by O=Other, Inc" },
+    { "name": "no organization", "status": "Valid", "subject": "CN=Agent Harbor", "ekus": ["1.3.6.1.4.1.311.97.1.0"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": false, "reason": "signed by O=" },
+    { "name": "identity EKU unknown", "status": "Valid", "subject": "CN=Agent Harbor, O=Schelling Point Labs Inc, C=US", "ekus": ["1.3.6.1.4.1.311.97.1.0"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "", "noEkuCheck": false, "ok": false, "reason": "this install script does not know the publisher's signing identity yet, because no signed Windows release exists" },
+    { "name": "no identity EKU", "status": "Valid", "subject": "CN=Agent Harbor, O=Schelling Point Labs Inc, C=US", "ekus": ["1.3.6.1.5.5.7.3.3"], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": false, "reason": "the certificate lacks the publisher's identity EKU" },
+    { "name": "no timestamp", "status": "Valid", "subject": "CN=Agent Harbor, O=Schelling Point Labs Inc, C=US", "ekus": ["1.3.6.1.4.1.311.97.1.0"], "timestamped": false, "organization": "Schelling Point Labs Inc", "identityEku": "1.3.6.1.4.1.311.97.1.0", "noEkuCheck": false, "ok": false, "reason": "the signature has no timestamp" },
+    { "name": "no EKU check", "status": "Valid", "subject": "CN=Agent Harbor, O=Schelling Point Labs Inc, C=US", "ekus": [], "timestamped": true, "organization": "Schelling Point Labs Inc", "identityEku": "", "noEkuCheck": true, "ok": true, "reason": "" }
+  ]
+}

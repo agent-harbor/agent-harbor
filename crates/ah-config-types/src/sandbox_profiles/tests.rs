@@ -1313,6 +1313,58 @@ fn third_party_profile_constants_match_the_conformance_gate() {
         THIRD_PARTY_SANDBOX_PROFILE,
         ah_sandbox::THIRD_PARTY_PROFILE_NAME
     );
+    // M8: the approved-call profile is restated the same way.
+    assert_eq!(
+        crate::policy_floor::THIRD_PARTY_APPROVED_CALL_SANDBOX_PROFILE,
+        ah_sandbox::THIRD_PARTY_PROFILE_V2_NAME
+    );
+    // And no configuration names `_v2`: it is not a built-in profile, so no layer can
+    // select it as a session's profile (Sandbox-Profiles.md, the M8 note).
+    assert!(!BUILTIN_PROFILES.contains(&ah_sandbox::THIRD_PARTY_PROFILE_V2_NAME));
+}
+
+/// The policy floor's per-confinement pin and the grant router's selection rule are two
+/// statements of one rule (Sandbox-Profiles.md, the M8 note; TPWI rule 7), in two crates
+/// that cannot share it (`ah-sandbox` may not depend on this crate). Swept over the
+/// subjects on both sides of the binding-count boundary, so the two cannot drift.
+#[test]
+fn the_floor_and_the_grant_router_choose_the_same_confinement_profile() {
+    use crate::policy_floor::ThirdPartyConfinement;
+    use ah_sandbox::grant_router::ConfinementSubject;
+    let pairs = [
+        (ThirdPartyConfinement::Session, ConfinementSubject::Session),
+        (
+            ThirdPartyConfinement::ApprovedConnectorCall {
+                frozen_binding_count: 0,
+            },
+            ConfinementSubject::ApprovedConnectorCall {
+                frozen_binding_count: 0,
+            },
+        ),
+        (
+            ThirdPartyConfinement::ApprovedConnectorCall {
+                frozen_binding_count: 1,
+            },
+            ConfinementSubject::ApprovedConnectorCall {
+                frozen_binding_count: 1,
+            },
+        ),
+        (
+            ThirdPartyConfinement::ApprovedConnectorCall {
+                frozen_binding_count: 5,
+            },
+            ConfinementSubject::ApprovedConnectorCall {
+                frozen_binding_count: 5,
+            },
+        ),
+    ];
+    for (floor, router) in pairs {
+        assert_eq!(
+            floor.required_sandbox_profile(),
+            router.profile().name(),
+            "{floor:?}"
+        );
+    }
 }
 
 /// The hidden paths of a resolved spec, as strings.
@@ -1442,4 +1494,38 @@ fn an_unrepresentable_sensitive_path_fails_resolution() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].message.contains("cannot be hidden"), "{errors:?}");
     assert_eq!(errors[0].profile.as_deref(), Some("local"), "{errors:?}");
+}
+
+/// Sandbox Profiles SBP-M3, decision A (2026-12-01): a command's own default
+/// profile applies only when nothing selects one. `ah ssh` / `ah winrm`
+/// default to `disabled`; a flag and a configured `sandbox.profile` still
+/// select over it, and every other command keeps `local`.
+#[test]
+fn a_commands_default_profile_applies_only_when_nothing_selects() {
+    let remote = SandboxRequest {
+        default_profile: REMOTE_SESSION_DEFAULT_PROFILE.to_string(),
+        ..SandboxRequest::default()
+    };
+    let unselected = resolve(&remote, Vec::new()).expect("the remote default resolves");
+    assert_eq!(unselected.origin.profile.as_str(), "disabled");
+    // Negative control: the same request with the shared default is `local`,
+    // so the `disabled` above is the field, not the resolver's constant.
+    let shared = resolve(&SandboxRequest::default(), Vec::new()).expect("local");
+    assert_eq!(shared.origin.profile.as_str(), DEFAULT_PROFILE);
+    // A flag selects over the command's default.
+    let flagged = SandboxRequest {
+        default_profile: REMOTE_SESSION_DEFAULT_PROFILE.to_string(),
+        ..select("local")
+    };
+    assert_eq!(
+        resolve(&flagged, Vec::new()).expect("flag").origin.profile.as_str(),
+        "local"
+    );
+    // So does a configured `sandbox.profile`.
+    let configured = resolve(
+        &remote,
+        vec![user(json!({ "sandbox": { "profile": "default-tight" } }))],
+    )
+    .expect("configured");
+    assert_eq!(configured.origin.profile.as_str(), "default-tight");
 }

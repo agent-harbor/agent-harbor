@@ -57,10 +57,8 @@ import {
   createSessionPriority,
 } from '../../components/task-details/TaskPriorityLight';
 import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
-import {
-  PageTopBar,
-  TopBarSearch,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import {
   PageStatusBar,
   StatusBarDivider,
@@ -68,6 +66,7 @@ import {
 import { SessionViewSwitch } from './SessionViewSwitch';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
+import { sessionNameTitle } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
@@ -354,10 +353,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     feedbackRetrying,
     retryFeedbackRespond,
     handleHealthChipActivate,
+    handleHaltsPopupOpen,
     handleLoadFullFile,
     handleOpenFileLink,
-    searchCompletions,
-    openSearchCompletion,
+    searchSources,
+    searchValues,
+    openSearchHit,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -450,7 +451,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     timelineSeek,
     upgradeState,
     workspaceName,
-    workspacePath,
     branchName,
     branchCopy,
     copyBranchName,
@@ -749,6 +749,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // The activity feed's verbosity (AFP-AREQ4): the user's setting
   // (`ui.activity.verbosity`); the knob's change holds for this session's view
   // until another session is shown, unless it is saved.
+  // The page's prompt-derived title; a fork's name is part of it (operator,
+  // 2026-11-21). The header shows it when the session holds no handle, and in
+  // the title's tooltip when it does (SH-AREQ6).
+  const promptTitle = () =>
+    forkDisplayTitle(
+      promptDisplayTitle(task()?.prompt, `Task ${focusedSessionId() ?? taskId()}`, 160),
+      forkTitleName(),
+    );
   const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
   const [verbosity, setVerbosity] = createSignal<Verbosity>(savedVerbosity());
   createEffect(on(focusedSessionId, () => setVerbosity(untrack(savedVerbosity)), { defer: true }));
@@ -991,6 +999,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             ? {
                 segment: accountPopup.segment() ?? null,
                 rows: accountPopup.rows() ?? [],
+                costRows: accountPopup.costRows() ?? null,
                 button: accountPopup.button() ?? null,
                 notes: accountPopup.notes() ?? [],
                 picker: accountPopup.picker() ?? null,
@@ -1013,6 +1022,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <TaskHealthChips
             chips={healthChips()!}
             onActivate={handleHealthChipActivate}
+            onHaltsPopupOpen={handleHaltsPopupOpen}
             only="halts"
             hideEmpty
           />
@@ -1216,21 +1226,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               <div class="flex min-w-0 flex-1 items-center gap-1">
                 {/* Title › pie › priority (operator, 2026-11-24: "We can also
                     move the title before the progress bar circle and the
-                    priority setter"; TOP-63). */}
-                <div class="min-w-0">
+                    priority setter"; TOP-63). On a touch screen the title
+                    keeps its 44 px target, so it does not run under the pie
+                    and the priority (WebUI-PRD.md WUI-PHONE-AREQ1). */}
+                <div class="min-w-0 pointer-coarse:min-w-[var(--touch-target)]">
                   <SessionBreadcrumbs
                     sessionPath={[
                       {
                         id: focusedSessionId() ?? taskId() ?? 'task',
-                        // A fork's name is part of its title (operator, 2026-11-21).
-                        name: forkDisplayTitle(
-                          promptDisplayTitle(
-                            task()?.prompt,
-                            `Task ${focusedSessionId() ?? taskId()}`,
-                            160,
-                          ),
-                          forkTitleName(),
-                        ),
+                        // The focused session's full handle when it holds one
+                        // (SH-AREQ6; operator, 2026-11-30), with its prompt
+                        // title in the tooltip; otherwise that title.
+                        name: sessionNameTitle(focusedSessionHandle(), promptTitle(), 'full'),
+                        ...(sessionNameTitle(focusedSessionHandle(), '', 'full')
+                          ? { tooltip: promptTitle() }
+                          : {}),
                         isActive: true,
                       },
                     ]}
@@ -1359,16 +1369,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           actions={
             <>
-              {/* The "Search specs, tasks, sessions…" box of the April design
-                  (⌘K / Ctrl+K); its completions drop down under it as the
-                  operator types (the operator, 2026-11-19). */}
-              <TopBarSearch
-                complete={searchCompletions}
-                onSelect={openSearchCompletion}
-                disabled={!workspacePath()}
-                bindShortcut={active()}
-                {...(workspacePath() ? {} : { title: 'No workspace path available' })}
-                testId="semantic-search-toggle"
+              {/* The top bar's search box (specs/Hub-Synced-Session-Search.md,
+                  HSS4): the hub's sessions and the workspace's documents, the
+                  `?` filter language, Ctrl/⌘+K and Ctrl/⌘+Shift+K; its hits
+                  drop down under it (the operator, 2026-11-19: no modal). */}
+              <SessionSearchBox
+                sources={searchSources()}
+                {...(searchValues ? { values: searchValues } : {})}
+                navigate={openSearchHit}
+                bindShortcuts={active()}
+                testId="session-search"
               />
             </>
           }

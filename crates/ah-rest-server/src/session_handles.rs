@@ -266,19 +266,19 @@ pub async fn rename(
 /// free in that name's scope: a superseded session never takes a name back
 /// (SH-AREQ5), and a name another live session holds here is not taken over,
 /// as a first registration's is not. In both cases the session keeps the
-/// name it has, and the registration's answer carries that one. Returns
-/// whether the name changed.
+/// name it has, and the registration's answer carries that one. Returns the
+/// session's new binding when the name changed, `None` when it did not.
 pub async fn follow_registered_name(
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
     session_id: &str,
     name: &SessionName,
-) -> ah_local_db::Result<bool> {
+) -> ah_local_db::Result<Option<HandleBinding>> {
     let Some(current) = SessionHandles::current_for(conn, org_id, session_id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if current.handle.name == *name || !current.holder_live {
-        return Ok(false);
+        return Ok(None);
     }
     // Under a savepoint: a refusal the store reaches after releasing the old
     // name (a claim racing in) is rolled back to it, so the registration's
@@ -286,15 +286,27 @@ pub async fn follow_registered_name(
     // without a name.
     let mut savepoint = sqlx::Connection::begin(&mut *conn).await?;
     match SessionHandles::rename_on(savepoint.as_mut(), org_id, session_id, name, false).await {
-        Ok(_) => {
+        Ok(binding) => {
             savepoint.commit().await?;
-            Ok(true)
+            Ok(Some(binding))
         }
         Err(ah_local_db::Error::SessionNameHeld { .. } | ah_local_db::Error::Conflict(_)) => {
             savepoint.rollback().await?;
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Announce a rename on the lifecycle feed (SH-AREQ8, WSID-AREQ1): a
+/// follower's session list, the WebUI sidebar among them, reads the sessions
+/// once and then follows the feed (OBS-M16), so without a frame a renamed
+/// session would keep its old name there until the next resync. Call it after
+/// the rename's transaction committed. A server without a lifecycle journal,
+/// or a session the journal has not published as active, announces nothing.
+pub fn announce_rename(state: &AppState, session_id: &str, binding: &HandleBinding) {
+    if let Some(journal) = state.session_store.session_lifecycle() {
+        journal.handle_changed(session_id, SessionHandleView::of(&binding.handle));
     }
 }
 
@@ -1192,6 +1204,11 @@ impl AmbiguousSessionPath {
 /// The routes under `/api/v1/sessions/` whose first segment is not a session.
 const STATIC_SESSION_SEGMENTS: [&str; 2] = ["resolve", "import"];
 
+/// The static routes two segments deep under `/api/v1/sessions/`, whose first
+/// segment is no session reference either: the held lookup of the import
+/// (`POST /api/v1/sessions/import/held`).
+const STATIC_SESSION_PATHS: [&str; 1] = ["import/held"];
+
 /// The routes under `/api/v1/sessions/{id}` through which a machine
 /// addresses its session by the id it chose: its registration and its
 /// recording uploads (a daemon resumes an upload from what `append`
@@ -1222,6 +1239,9 @@ fn is_plain_path_segment(id: &str) -> bool {
 /// that must see the id exactly as sent ([`ID_AS_SENT_TAILS`]).
 fn session_path_reference(path: &str) -> Option<(String, &str)> {
     let rest = path.strip_prefix("/api/v1/sessions/")?;
+    if STATIC_SESSION_PATHS.contains(&rest) {
+        return None;
+    }
     let (segment, tail) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, ""),
@@ -1400,6 +1420,7 @@ mod tests {
             format!("/api/v1/sessions/{uuid}.corner-cases/logs"),
             "/api/v1/sessions/resolve".to_string(),
             "/api/v1/sessions/import".to_string(),
+            "/api/v1/sessions/import/held".to_string(),
             "/api/v1/sessions/s-1/direct".to_string(),
             "/api/v1/sessions/s-1/recording/append".to_string(),
             "/api/v1/sessions".to_string(),

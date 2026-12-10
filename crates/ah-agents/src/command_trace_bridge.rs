@@ -1466,7 +1466,7 @@ mod tests {
             }
         }
 
-        /// A daemon database with the session `ah agent monitor` reads (its
+        /// A daemon database with the session `ah agent notifications` reads (its
         /// `sessions` row) and the notification queue, migrated.
         pub(super) struct SessionDatabase {
             pub(super) dir: tempfile::TempDir,
@@ -1634,17 +1634,33 @@ mod tests {
                 &events,
                 &mut store,
             );
+            // It lands in the leaf of the stall type the monitor diagnosed
+            // (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their
+            // names"), which is a `stall.*` leaf.
+            let leaf = match &events[0] {
+                RecordedSessionEvent::AntiHaltingResumeConfirmed(event) => {
+                    ah_analytics::prevented_halts::leaf::for_stall_type(&String::from_utf8_lossy(
+                        &event.stall_type,
+                    ))
+                }
+                other => panic!("expected AntiHaltingResumeConfirmed, got {other:?}: {log}"),
+            };
+            assert_eq!(
+                leaf.group,
+                ah_analytics::prevented_halts::leaf::GROUP_STALL,
+                "a diagnosed stall: {log}"
+            );
             let counted = store.counter(
                 &ah_analytics::Scope::Session("ses_resume".to_string()),
                 &ah_analytics::Metric::PreventedHalt,
-                &format!("kind={}", ah_analytics::prevented_halts::kind::ANTI_HALTING),
+                &ah_analytics::prevented_halts::leaf::counter_bucket(leaf.key),
             );
-            assert_eq!(counted, 1, "one prevented halt of kind anti_halting: {log}");
+            assert_eq!(counted, 1, "one prevented halt, in {}: {log}", leaf.key);
 
             bridge.shutdown().await;
         }
 
-        /// The read side of a real `ah agent monitor` process: every line it
+        /// The read side of a real `ah agent notifications` process: every line it
         /// prints, as it prints it.
         struct MonitorReader {
             child: std::process::Child,
@@ -1671,7 +1687,7 @@ mod tests {
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
                     .spawn()
-                    .expect("spawn ah agent monitor");
+                    .expect("spawn ah agent notifications");
                 let stdout = child.stdout.take().expect("monitor stdout");
                 let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
                 let sink = std::sync::Arc::clone(&lines);
@@ -1723,7 +1739,7 @@ mod tests {
 
         /// A command that stalls under the bridge with the monitor live
         /// publishes **exactly one** `stall.concluded` into the session's
-        /// queue — read back by a real `ah agent monitor` process — whose
+        /// queue — read back by a real `ah agent notifications` process — whose
         /// `follow_up` resolves, through the real `ah agent evidence show`,
         /// to the bundle the monitor persisted. Nothing is published while
         /// the ladder escalates (the bundle records the levels the ladder
@@ -1737,7 +1753,7 @@ mod tests {
         #[serial_test::parallel(env)]
         async fn test_live_monitor_conclusion_reaches_the_session_queue() {
             let mut log = TestLog::new("test_live_monitor_conclusion_reaches_the_session_queue");
-            // The workspace `ah` binary (`ah agent monitor`, `ah agent
+            // The workspace `ah` binary (`ah agent notifications`, `ah agent
             // evidence show`) is located the standard way, and before anything
             // is started: when it has not been built the test stops here with
             // the lookup's own instructions rather than part-way through.
@@ -1767,7 +1783,7 @@ mod tests {
             .await;
             log.line(format!("first line: {first:?}"));
             let Some(first) = first else {
-                panic!("ah agent monitor printed the stall's conclusion: {log}");
+                panic!("ah agent notifications printed the stall's conclusion: {log}");
             };
             assert_eq!(first["kind"], STALL_CONCLUDED, "{log}");
             assert_eq!(first["retracted"], false, "{log}");

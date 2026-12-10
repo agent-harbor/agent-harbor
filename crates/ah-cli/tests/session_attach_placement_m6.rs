@@ -2173,6 +2173,7 @@ async fn test_agent_start_split_without_attach_is_refused() -> Result<()> {
         &[
             "agent",
             "start",
+            "--no-sandbox",
             "--server",
             SERVER_NAME,
             "--agent",
@@ -2496,6 +2497,7 @@ async fn test_agent_start_attach_places_the_new_session() -> Result<()> {
         &[
             "agent",
             "start",
+            "--no-sandbox",
             "--server",
             SERVER_NAME,
             "--agent",

@@ -8,7 +8,12 @@
 //! - `POST /api/v1/manager/call-requests/{requestId}/accept` and `/decline`.
 //! - `POST /api/v1/manager/urgent-calls`: place an urgent call; it rings.
 //! - `POST /api/v1/manager/urgent-calls/{callId}/respond`.
-//! - `GET /api/v1/voice/rings` and `GET /api/v1/voice/rings/events`.
+//! - `GET /api/v1/voice/rings` and `GET /api/v1/voice/rings/events`
+//!   (`?surface=<id>` refreshes when that surface was last seen).
+//! - `PUT /api/v1/voice/surfaces/{surfaceId}` and `GET /api/v1/voice/surfaces`:
+//!   the user's surfaces and their capabilities (VCP-M1i; the registry is
+//!   [`crate::voice_surfaces`]). Every response to a ring declares its
+//!   surface too.
 //!
 //! Every response names the surface that gives it, and only the first
 //! response to a ringing ring wins; a later one gets `409` with the outcome
@@ -26,7 +31,7 @@ use std::time::Duration;
 use ah_local_db::TenantContext;
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -43,9 +48,10 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::state::AppState;
 use crate::voice_engine::EngineBrief;
 use crate::voice_rings::{
-    Ring, RingDraft, RingEvent, RingKind, RingOutcome, RingRefusal, RingResponse, RingStartRefusal,
-    Surface,
+    CallOrigin, Ring, RingDraft, RingEvent, RingKind, RingOutcome, RingRefusal, RingResponse,
+    RingStartRefusal, Surface,
 };
+use crate::voice_surfaces::SurfaceCapabilities;
 
 /// How often the ring stream says it is alive between frames.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -142,10 +148,70 @@ fn brief(value: Option<String>) -> Result<Option<String>, Refusal> {
     }
 }
 
+/// `origin` as a create body names it (API.md): `{ "conversation": "<id>" }`
+/// or `{ "session": "<id>" }`. Both fields are optional here so that every
+/// malformed origin (neither, both, an unknown field) reaches
+/// [`origin_checked`] and is refused there with the same `422`, rather than
+/// as a JSON rejection whose status depends on how serde classifies it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginBody {
+    #[serde(default)]
+    pub conversation: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// The origin a call names (API.md `origin`), exactly one of its two fields,
+/// its id trimmed: an origin conversation must be one of the caller's, since
+/// its confirmed verdict is posted there. A session origin is taken as named.
+fn origin_checked(
+    state: &AppState,
+    tenant: &TenantContext,
+    origin: Option<OriginBody>,
+) -> Result<Option<CallOrigin>, Refusal> {
+    let Some(origin) = origin else {
+        return Ok(None);
+    };
+    let origin = match (origin.conversation, origin.session) {
+        (Some(id), None) => CallOrigin::Conversation(id),
+        (None, Some(id)) => CallOrigin::Session(id),
+        _ => {
+            return Err(unprocessable(
+                "`origin` names exactly one of `conversation` or `session`",
+            ));
+        }
+    };
+    match origin {
+        CallOrigin::Conversation(id) => {
+            let id = required_line("origin.conversation", Some(id))?;
+            if !state.config.manager_conversations.exists(Some(&tenant_key(tenant)), &id) {
+                return Err(unprocessable(format!("no conversation `{id}`")));
+            }
+            Ok(Some(CallOrigin::Conversation(id)))
+        }
+        CallOrigin::Session(id) => Ok(Some(CallOrigin::Session(required_line(
+            "origin.session",
+            Some(id),
+        )?))),
+    }
+}
+
 fn surface_checked(surface: Surface) -> Result<Surface, Refusal> {
     let id = required_line("surface.id", Some(surface.id))?;
     let label = required_line("surface.label", Some(surface.label))?;
     Ok(Surface { id, label })
+}
+
+/// A surface as a response or a declaration names it: its id and label, and
+/// any of its capabilities (`specs/Voice-Channel.md` § Surface capabilities).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeclaredSurface {
+    pub id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub capabilities: SurfaceCapabilities,
 }
 
 /// Starts the ring, and asks the call engine to prepare it (VCP-M1b).
@@ -240,6 +306,9 @@ pub struct CallRequestCreate {
     #[serde(default)]
     pub questions: Vec<String>,
     pub brief: Option<String>,
+    /// The conversation or session that raises it (approved 2026-12-05 by ZK).
+    #[serde(default)]
+    pub origin: Option<OriginBody>,
 }
 
 /// `POST /api/v1/manager/call-requests`: a call request, which rings.
@@ -253,8 +322,13 @@ pub async fn create_call_request(
         Ok(talker) => talker,
         Err(refusal) => return refusal.into_response(),
     };
+    let origin = match origin_checked(&state, &tenant, body.origin.clone()) {
+        Ok(origin) => origin,
+        Err(refusal) => return refusal.into_response(),
+    };
     let draft = (|| {
         Ok::<_, Refusal>(RingDraft {
+            origin,
             kind: RingKind::CallRequest,
             title: required_line("title", body.title)?,
             situation: required_line("situation", body.situation)?,
@@ -293,6 +367,9 @@ pub struct UrgentCallCreate {
     #[serde(default)]
     pub questions: Vec<String>,
     pub brief: Option<String>,
+    /// The conversation or session that raises it (approved 2026-12-05 by ZK).
+    #[serde(default)]
+    pub origin: Option<OriginBody>,
 }
 
 /// `POST /api/v1/manager/urgent-calls`: an urgent call, which rings.
@@ -304,6 +381,10 @@ pub async fn create_urgent_call(
     let questions = body.questions.clone();
     let talker = match talker_brief(body.summary.clone(), body.identifiers.clone()) {
         Ok(talker) => talker,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let origin = match origin_checked(&state, &tenant, body.origin.clone()) {
+        Ok(origin) => origin,
         Err(refusal) => return refusal.into_response(),
     };
     let draft = (|| {
@@ -319,6 +400,7 @@ pub async fn create_urgent_call(
             return Err(unprocessable("`urgency` must be `high` or `critical`"));
         }
         Ok::<_, Refusal>(RingDraft {
+            origin,
             kind: RingKind::UrgentCall,
             title: required_line("title", body.title)?,
             situation: required_line("situation", body.situation)?,
@@ -351,13 +433,24 @@ async fn respond(
     ring_id: &str,
     kind: RingKind,
     response: RingResponse,
-    surface: Surface,
+    declared: DeclaredSurface,
 ) -> Response {
-    let surface = match surface_checked(surface) {
+    let surface = match surface_checked(Surface {
+        id: declared.id,
+        label: declared.label,
+    }) {
         Ok(surface) => surface,
         Err(refusal) => return refusal.into_response(),
     };
     let tenant = tenant_key(tenant);
+    // Every response declares the surface that gives it, won or not.
+    state.voice_rings.surfaces.declare(
+        &tenant,
+        &surface.id,
+        &surface.label,
+        declared.capabilities,
+        Utc::now(),
+    );
     match state.voice_rings.rings.respond(&tenant, ring_id, kind, response, surface) {
         Ok(won) => {
             if won.call_id.is_some() {
@@ -389,7 +482,7 @@ async fn respond(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallRequestAccept {
-    pub surface: Surface,
+    pub surface: DeclaredSurface,
 }
 
 /// `POST /api/v1/manager/call-requests/{requestId}/accept`.
@@ -421,7 +514,7 @@ pub struct Later {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallRequestDecline {
-    pub surface: Surface,
+    pub surface: DeclaredSurface,
     #[serde(default)]
     pub later: Option<Later>,
 }
@@ -454,7 +547,7 @@ pub async fn decline_call_request(
 #[serde(rename_all = "camelCase")]
 pub struct UrgentCallRespond {
     pub response: RingResponse,
-    pub surface: Surface,
+    pub surface: DeclaredSurface,
     /// For `later`: until when.
     #[serde(default)]
     pub later_until: Option<DateTime<Utc>>,
@@ -479,6 +572,119 @@ pub async fn respond_urgent_call(
 }
 
 /// `GET /api/v1/voice/rings`: what rings now.
+/// `GET /voice/call-records`'s query: the oldest ring time to list.
+#[derive(Debug, Default, Deserialize)]
+pub struct CallRecordsQuery {
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// The user's call records, newest first (API.md `GET /voice/call-records`).
+pub async fn list_call_records(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<CallRecordsQuery>,
+) -> Response {
+    let since_ms = query.since.map_or(0, |since| since.timestamp_millis());
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .list_since(
+            &tenant_key(&tenant),
+            since_ms,
+            ah_local_db::MAX_CALL_RECORDS_PER_READ,
+        )
+        .await
+    {
+        Ok(records) => Json(json!({
+            "records": records.iter().map(crate::call_records::record_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the call records could not be read");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the call records could not be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /manager/urgent-calls/{callId}/mark`'s body.
+#[derive(Debug, Deserialize)]
+pub struct UrgentMark {
+    pub mark: String,
+}
+
+/// The user's "was this urgent?" mark of an urgent call: `yes` or `no`
+/// (Voice-Channel.md § Records; WebUI-PRD.md WCALL-AREQ7).
+pub async fn mark_urgent_call(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Json(body): Json<UrgentMark>,
+) -> Response {
+    if body.mark != "yes" && body.mark != "no" {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "mark must be yes or no" })),
+        )
+            .into_response();
+    }
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .set_urgent_mark(&tenant_key(&tenant), &call_id, &body.mark)
+        .await
+    {
+        Ok(true) => Json(json!({ "recordId": call_id, "urgentMark": body.mark })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such urgent call" })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the urgent call's mark was not written");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the mark could not be written" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The urgent-call records, newest first (API.md `GET /manager/urgent-calls`).
+pub async fn list_urgent_calls(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<CallRecordsQuery>,
+) -> Response {
+    let since_ms = query.since.map_or(0, |since| since.timestamp_millis());
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .list_since(
+            &tenant_key(&tenant),
+            since_ms,
+            ah_local_db::MAX_CALL_RECORDS_PER_READ,
+        )
+        .await
+    {
+        Ok(records) => Json(json!({
+            "records": records
+                .iter()
+                .filter(|record| record.kind == "urgent_call")
+                .map(crate::call_records::record_json)
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the urgent-call records could not be read");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the urgent-call records could not be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub async fn list_rings(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -499,14 +705,28 @@ fn frame(event: &RingEvent) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
+/// The ring stream's query: the surface that subscribes, declared before.
+#[derive(Debug, Default, Deserialize)]
+pub struct RingStreamQuery {
+    #[serde(default)]
+    pub surface: Option<String>,
+}
+
 /// `GET /api/v1/voice/rings/events`: first a `ring_started` for every ring
 /// still ringing, then every change of the caller's rings. A subscriber too
 /// slow to keep up is disconnected; it reconnects and gets the snapshot.
+/// `?surface=<id>` names the subscribing surface, which refreshes when it was
+/// last seen; a surface not declared yet is declared with
+/// `PUT /voice/surfaces/{surfaceId}` first.
 pub async fn stream_ring_events(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
+    Query(query): Query<RingStreamQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let tenant = tenant_key(&tenant);
+    if let Some(surface) = query.surface.as_deref().filter(|surface| !surface.is_empty()) {
+        state.voice_rings.surfaces.seen(&tenant, surface, Utc::now());
+    }
     let (snapshot, receiver) = state.voice_rings.rings.subscribe(&tenant);
     let snapshot = snapshot.into_iter().map(|ring| Ok(frame(&RingEvent::RingStarted { ring })));
     let live = stream::unfold((receiver, tenant), |(mut receiver, tenant)| async move {
@@ -525,4 +745,58 @@ pub async fn stream_ring_events(
         }
     });
     Sse::new(stream::iter(snapshot).chain(live)).keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+}
+
+/// The body of `PUT /api/v1/voice/surfaces/{surfaceId}`: the label and any of
+/// the capabilities; an `id`, when given, is the path's.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceDeclaration {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub capabilities: SurfaceCapabilities,
+}
+
+/// `PUT /api/v1/voice/surfaces/{surfaceId}`: declare or correct a surface.
+/// A capability left out keeps the one declared before.
+pub async fn declare_surface(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(surface_id): Path<String>,
+    Json(body): Json<SurfaceDeclaration>,
+) -> Response {
+    let checked = (|| {
+        let id = required_line("surfaceId", Some(surface_id))?;
+        if body.id.as_deref().is_some_and(|named| named.trim() != id) {
+            return Err(unprocessable(
+                "the body names another surface than the path",
+            ));
+        }
+        let label = required_line("label", body.label)?;
+        Ok::<_, Refusal>((id, label))
+    })();
+    match checked {
+        Ok((id, label)) => {
+            let surface = state.voice_rings.surfaces.declare(
+                &tenant_key(&tenant),
+                &id,
+                &label,
+                body.capabilities,
+                Utc::now(),
+            );
+            Json(json!({ "surface": surface })).into_response()
+        }
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// `GET /api/v1/voice/surfaces`: the user's surfaces, the one seen last first.
+pub async fn list_surfaces(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> Response {
+    Json(json!({ "surfaces": state.voice_rings.surfaces.list(&tenant_key(&tenant)) }))
+        .into_response()
 }

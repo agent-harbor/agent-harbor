@@ -66,7 +66,51 @@ const RATE_LIMIT_MAX_HOLDS_PER_REQUEST: u32 = 2;
 /// overload budget, so the credential-switching loop does not retry it
 /// again. Never sent to the agent: the error relay copies only the
 /// content type and `Retry-After`.
+///
+/// Its value is the hand-off itself ([`encode_overload_handoff`]), which the
+/// transport handler reads back ([`overload_handoff_of_error`]) to publish the
+/// held sequence's notice once it has relayed the error
+/// (`crate::overload_sequence`).
 const OVERLOAD_HANDOFF_MARKER: &str = "x-agent-harbor-overload-handoff";
+
+/// The [`OVERLOAD_HANDOFF_MARKER`] value of a hand-off:
+/// `attempts;waited_ms;retry_after_secs;hold_started_at_ns` (the last 0 when
+/// the hold began with the hand-off).
+fn encode_overload_handoff(handoff: &crate::overload_sequence::HandOff) -> String {
+    let hold_started_at_ns = handoff
+        .hold_started_at
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    format!(
+        "{};{};{};{hold_started_at_ns}",
+        handoff.attempts,
+        handoff.waited.as_millis(),
+        handoff.retry_after_secs
+    )
+}
+
+/// The overload hand-off an [`Error::Provider`] carries, when
+/// `send_provider_request_absorbing_overload` handed it over at the end of
+/// its budget; `None` for every other error.
+pub fn overload_handoff_of_error(error: &Error) -> Option<crate::overload_sequence::HandOff> {
+    let Error::Provider { headers, .. } = error else {
+        return None;
+    };
+    let mut fields = headers.get(OVERLOAD_HANDOFF_MARKER)?.split(';');
+    let mut next = || fields.next().and_then(|field| field.parse::<u64>().ok());
+    let attempts = u32::try_from(next()?).ok()?;
+    let waited = Duration::from_millis(next()?);
+    let retry_after_secs = next()?;
+    let hold_started_at = next()
+        .filter(|ns| *ns > 0)
+        .map(|ns| std::time::UNIX_EPOCH + Duration::from_nanos(ns));
+    Some(crate::overload_sequence::HandOff {
+        attempts,
+        waited,
+        retry_after_secs,
+        hold_started_at,
+    })
+}
 
 /// The per-request overload state `send_provider_request_absorbing_overload`
 /// works with: the request's one overload budget (shared with the
@@ -202,6 +246,60 @@ fn upstream_path_suffix(provider_format: ApiFormat, client_format: ApiFormat) ->
     }
 }
 
+/// The URL a request of the agent's `client_format` goes to at `provider`
+/// when the proxy sends it with the provider's own key (neither a
+/// subscription login, a browser backend nor OpenRouter).
+fn plain_provider_url(provider: &ProviderInfo, client_format: ApiFormat) -> String {
+    let path_suffix = upstream_path_suffix(provider.api_format, client_format);
+    if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
+        format!(
+            "{}{}",
+            provider.base_url.trim_end_matches('/').to_string() + "/",
+            path_suffix,
+        )
+    } else {
+        format!("{}/v1/{}", provider.base_url, path_suffix)
+    }
+}
+
+/// The credential header [`outbound_provider_headers`] sets for `provider`'s
+/// own key, in the provider's format; `None` without a key.
+fn plain_provider_credential(provider: &ProviderInfo) -> Option<(&'static str, String)> {
+    provider.api_key.as_ref().map(|api_key| match provider.api_format {
+        ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+            ("authorization", format!("Bearer {api_key}"))
+        }
+        ApiFormat::Anthropic => ("x-api-key", api_key.clone()),
+    })
+}
+
+/// The headers of a request sent to the ChatGPT backend with `provider`'s
+/// subscription login `api_key`, in the order they are set: the forged
+/// client's own ([`subscription_mode::build_openai_chatgpt_headers`], under a
+/// fresh session id), then the provider's configured headers except those
+/// that would name another credential or client.
+fn chatgpt_subscription_headers(provider: &ProviderInfo, api_key: &str) -> Vec<(String, String)> {
+    let account_id = provider.headers.get("chatgpt-account-id").map(|s| s.as_str());
+    let session_id = format!("session-{}", uuid::Uuid::new_v4());
+    let mut headers: Vec<(String, String)> =
+        subscription_mode::build_openai_chatgpt_headers(api_key, account_id, &session_id)
+            .into_iter()
+            .collect();
+    headers.extend(
+        provider
+            .headers
+            .iter()
+            .filter(|(key, _)| {
+                let key_lower = key.to_lowercase();
+                key_lower != "authorization"
+                    && key_lower != "chatgpt-account-id"
+                    && key_lower != "user-agent"
+            })
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    headers
+}
+
 fn header_value_case_insensitive<'a>(
     headers: &'a HashMap<String, String>,
     wanted: &str,
@@ -308,6 +406,38 @@ pub fn is_connection_or_framing_header(name: &str) -> bool {
             | "accept-encoding"
     ) || name.starts_with("proxy-")
         || name.starts_with("sec-websocket-")
+}
+
+/// The beta a Responses WebSocket handshake names in `OpenAI-Beta` (Codex
+/// sends `responses_websockets=2026-02-06`, `codex-rs/core/src/client.rs`;
+/// an older build `responses_websockets_v2`): it describes the socket, and
+/// says nothing of an HTTP request.
+const RESPONSES_WEBSOCKET_BETA: &str = "responses_websockets";
+
+/// One header of a WebSocket handshake as it goes on an HTTP request the
+/// proxy makes from that handshake's headers (the MITM's provider probe of a
+/// Responses WebSocket turn, `specs/Halt-Discovery.md` → "The probe
+/// request"): `None` when the header describes only the connection or the
+/// socket, and otherwise the value to send.
+///
+/// The connection's and the WebSocket handshake's own headers are
+/// [`is_connection_or_framing_header`]'s, the list the request-rewriting
+/// proxy drops from what an agent sent it. The Responses WebSocket's beta is
+/// the one header of the handshake that names the WebSocket in its value:
+/// it is dropped from `OpenAI-Beta`, which keeps any other beta it names.
+pub fn http_header_from_websocket_handshake(name: &str, value: &str) -> Option<String> {
+    if is_connection_or_framing_header(name) {
+        return None;
+    }
+    if !name.eq_ignore_ascii_case("openai-beta") {
+        return Some(value.to_string());
+    }
+    let kept: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|beta| !beta.is_empty() && !beta.starts_with(RESPONSES_WEBSOCKET_BETA))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(", "))
 }
 
 /// Whether `name` is an account the agent claims or a session it carries
@@ -2477,7 +2607,7 @@ pub struct LlmApiProxy {
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
     /// Agent Notification Channel M9: each prepared session's first-response
-    /// `ah agent monitor` bootstrap, keyed by the session's API key. Kept
+    /// `ah agent notifications` bootstrap, keyed by the session's API key. Kept
     /// apart from [`SessionConfig`], which identical routing configurations
     /// share: the bootstrap's at-most-once latch belongs to one session.
     monitor_bootstraps:
@@ -2506,6 +2636,10 @@ pub struct LlmApiProxy {
     /// Provider overload absorption for OpenAI Responses traffic
     /// ([`crate::overload`]), fixed at construction from [`ProxyConfig::overload`].
     overload_policy: crate::overload::OverloadPolicy,
+    /// The held overload sequences of the sessions this proxy serves
+    /// (`crate::overload_sequence`), which the transport handlers report
+    /// each Responses answer to.
+    overload_sequences: crate::overload_sequence::OverloadHoldSequences,
     /// Decision Q95: when provider `401`s move a session to another account.
     account_health: Arc<LocalAccountHealth>,
     /// What observes every exchange this proxy serves: the session's full
@@ -2593,6 +2727,7 @@ impl LlmApiProxy {
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
             spend_gates: Arc::new(RwLock::new(HashMap::new())),
             overload_policy,
+            overload_sequences: crate::overload_sequence::OverloadHoldSequences::default(),
             account_health: Arc::default(),
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             telemetry: None,
@@ -2616,6 +2751,12 @@ impl LlmApiProxy {
     /// What observes this proxy's exchanges.
     pub fn exchange_monitors(&self) -> &crate::traffic_capture::ExchangeMonitors {
         &self.monitors
+    }
+
+    /// The held overload sequences of the sessions this proxy serves
+    /// (`crate::overload_sequence`).
+    pub fn overload_sequences(&self) -> &crate::overload_sequence::OverloadHoldSequences {
+        &self.overload_sequences
     }
 
     /// Check if scenario mode is enabled
@@ -2831,7 +2972,7 @@ impl LlmApiProxy {
         Ok(())
     }
 
-    /// Bootstrap `ah agent monitor` on the first qualifying request of the
+    /// Bootstrap `ah agent notifications` on the first qualifying request of the
     /// session whose API key is `api_key` (Agent Notification Channel M9,
     /// [`crate::monitor_bootstrap`]). The spec's ledger must be writable by
     /// this proxy; a bootstrap that cannot be audited is refused. The spec
@@ -3141,7 +3282,21 @@ impl LlmApiProxy {
         // The waits the proxy absorbs inside this request, kept here (not in
         // the response) so a request that ends in an error still reports
         // them on its span.
-        let mut wait_timing = RequestWaitTiming::default();
+        let mut wait_timing = RequestWaitTiming {
+            // A re-send of a turn the proxy already handed back: the cap on
+            // the turn's total overload hold counts from the turn's first
+            // overload (HD-AREQ7). This proxy's sequences carry no session
+            // id (`crate::overload_sequence`).
+            overload_turn_held_since: self.overload_sequences.held_since(
+                "",
+                &request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            ..RequestWaitTiming::default()
+        };
         let result = match request.mode {
             ProxyMode::Live => self.handle_live_request(&request, &mut wait_timing, record).await,
             ProxyMode::Scenario => {
@@ -3151,6 +3306,18 @@ impl LlmApiProxy {
         };
         record.wait_ms =
             wait_timing.credential_wait_ms.saturating_add(wait_timing.rate_limit_wait_ms);
+        // HD-AREQ6: a request whose overload was handed back leaves the
+        // session's held sequence the request to probe the provider with,
+        // whichever way the answer is relayed. This proxy's sequences carry
+        // no session id (`crate::overload_sequence`).
+        if let Some(template) = wait_timing.overload_probe.take() {
+            let role_headers: Vec<(String, String)> = request
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            self.overload_sequences.refresh_probe_template("", &role_headers, template);
+        }
 
         // Record response metrics
         let duration = start_time.elapsed();
@@ -3400,7 +3567,8 @@ impl LlmApiProxy {
                         converted_request,
                         request.client_format,
                         OverloadAccounting {
-                            budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
+                            budget: &mut crate::overload::OverloadRetry::new(self.overload_policy)
+                                .in_turn_held_since(wait_timing.overload_turn_held_since),
                             timing: wait_timing,
                         },
                     )
@@ -3423,6 +3591,7 @@ impl LlmApiProxy {
         final_response.serving_credential_account = serving_credential_account;
         final_response.rate_limit_absorbed =
             wait_timing.prevented_halts.rate_limit_absorbed.clone();
+        final_response.overload_delivery = wait_timing.overload_delivery;
 
         Ok(final_response)
     }
@@ -3668,7 +3837,9 @@ impl LlmApiProxy {
             let mut player = player.write().await;
             let response = player.play_request(request).await?;
             let hold = player.request_post_response_hold_handle(request, &response);
-            let delay = player.response_delay_for_request(request);
+            // A role's `responseDelayMs` and the served response's own `hold`
+            // (Scenario-Format.md): the longer of the two applies.
+            let delay = player.response_delay_for_request(request).max(player.take_response_hold());
             (response, hold, delay)
         };
         if let Some(hold) = terminal_hold {
@@ -3799,30 +3970,18 @@ impl LlmApiProxy {
         // (e.g., a test mock) would be POSTed at the wrong path and the
         // mock would auto-detect format from the URL as OpenAI — the
         // response shape comes back unparseable to the agent.
-        let path_suffix = upstream_path_suffix(provider.api_format, client_format);
-        let url = if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
-            format!(
-                "{}{}",
-                provider.base_url.trim_end_matches('/').to_string() + "/",
-                path_suffix,
-            )
-        } else {
-            format!("{}/v1/{}", provider.base_url, path_suffix)
-        };
+        let url = plain_provider_url(provider, client_format);
 
         // The agent's headers, the configured ones and the credential, each
         // replacing a same-named header of the one before, so exactly one
         // credential is sent (decision Q6).
-        let credential = provider.api_key.as_ref().map(|api_key| match provider.api_format {
-            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
-                ("authorization", format!("Bearer {api_key}"))
-            }
-            ApiFormat::Anthropic => ("x-api-key", api_key.clone()),
-        });
         let response = self
             .http_client
             .post(&url)
-            .headers(outbound_provider_headers(provider, credential))
+            .headers(outbound_provider_headers(
+                provider,
+                plain_provider_credential(provider),
+            ))
             .json(&request)
             .send()
             .await?;
@@ -3943,7 +4102,16 @@ impl LlmApiProxy {
                                 .unwrap_or(Duration::from_secs(retry.handoff_retry_after_secs()));
                             let retry_after_secs = retry_after.as_secs().max(1);
                             headers.insert("retry-after".to_string(), retry_after_secs.to_string());
-                            headers.insert(OVERLOAD_HANDOFF_MARKER.to_string(), "1".to_string());
+                            let handoff =
+                                crate::overload_sequence::HandOff::of(retry, retry_after_secs);
+                            headers.insert(
+                                OVERLOAD_HANDOFF_MARKER.to_string(),
+                                encode_overload_handoff(&handoff),
+                            );
+                            timing.overload_delivery =
+                                Some(crate::overload_sequence::Delivered::HandOff(handoff));
+                            timing.overload_probe =
+                                self.overload_probe_template(provider, &request, client_format);
                             // As a retryable server error, so the agent's own
                             // retries apply ([`crate::overload::RETRYABLE_HANDOFF_CODE`]).
                             let message = crate::overload::retryable_overload_error_body(
@@ -4013,13 +4181,28 @@ impl LlmApiProxy {
                                 // transparently until success",
                                 // `specs/Prevented-Halts-Metric.md`).
                                 timing.prevented_halts.rate_limit_absorbed = None;
+                                timing.overload_delivery =
+                                    Some(crate::overload_sequence::Delivered::HandOff(
+                                        crate::overload_sequence::HandOff::of(
+                                            retry,
+                                            retry_after_secs,
+                                        ),
+                                    ));
+                                timing.overload_probe =
+                                    self.overload_probe_template(provider, &request, client_format);
                             } else {
                                 warn!(
                                     provider = %provider.name,
                                     retry_after_secs,
                                     "Overload after output; rewrote response.failed with a retry delay so the agent re-sends"
                                 );
-                                timing.add_rate_limit_absorb_attempt(0);
+                                // A Responses overload `response.failed`.
+                                timing.add_rate_limit_absorb_attempt(
+                                    0,
+                                    ah_rest_api_contract::ProxyHoldReason::Overload,
+                                );
+                                timing.overload_delivery =
+                                    Some(crate::overload_sequence::Delivered::RewrittenAfterOutput);
                             }
                         }
                         response.sse_data = Some(sse);
@@ -4036,9 +4219,68 @@ impl LlmApiProxy {
                 "Provider overloaded (server_is_overloaded); holding the request and retrying"
             );
             timing.add_rate_limit_wait(wait);
-            timing.add_rate_limit_absorb_attempt(wait.as_millis() as u64);
+            // `server_is_overloaded`, as a `503` or a `response.failed`.
+            timing.add_rate_limit_absorb_attempt(
+                wait.as_millis() as u64,
+                ah_rest_api_contract::ProxyHoldReason::Overload,
+            );
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// The probe template of a Responses request `request` that was sent
+    /// to `provider` and whose overload is handed back to the agent
+    /// (`crate::overload_probe`): the URL and headers
+    /// [`Self::send_provider_request`] sends it with, the credential
+    /// included, and the request reduced to a probe. `None` for a provider
+    /// path the probe does not send (a browser backend, OpenRouter, a
+    /// subscription login that may not be cloaked or is not the ChatGPT
+    /// backend): a probe of such a session reports `failed`, and the
+    /// recorder sends no prompt.
+    fn overload_probe_template(
+        &self,
+        provider: &ProviderInfo,
+        request: &serde_json::Value,
+        client_format: ApiFormat,
+    ) -> Option<crate::overload_probe::ProbeTemplate> {
+        if provider.auth_mode == AuthMode::BrowserBackend || provider.name == "openrouter" {
+            return None;
+        }
+        let (url, headers) = if provider.auth_mode == AuthMode::OAuthSubscription {
+            if !provider.cloaking
+                || !matches!(
+                    provider.api_format,
+                    ApiFormat::OpenAI | ApiFormat::OpenAIResponses
+                )
+            {
+                return None;
+            }
+            let api_key = provider.api_key.as_deref().unwrap_or("");
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (name, value) in chatgpt_subscription_headers(provider, api_key) {
+                if let (Ok(name), Ok(value)) = (
+                    reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&value),
+                ) {
+                    headers.append(name, value);
+                }
+            }
+            (
+                subscription_mode::CHATGPT_BACKEND_API_URL.to_string(),
+                headers,
+            )
+        } else {
+            (
+                plain_provider_url(provider, client_format),
+                outbound_provider_headers(provider, plain_provider_credential(provider)),
+            )
+        };
+        crate::overload_probe::ProbeTemplate::new(
+            self.http_client.clone(),
+            url.parse().ok()?,
+            headers,
+            request,
+        )
     }
 
     /// [`Self::send_provider_request`], recording the limit headers of the
@@ -4169,7 +4411,8 @@ impl LlmApiProxy {
                     request,
                     client_format,
                     OverloadAccounting {
-                        budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
+                        budget: &mut crate::overload::OverloadRetry::new(self.overload_policy)
+                            .in_turn_held_since(timing.overload_turn_held_since),
                         timing,
                     },
                 )
@@ -4195,7 +4438,8 @@ impl LlmApiProxy {
         // request whose overloads alternate between the two shapes is still
         // held for at most one budget (`specs/Halt-Discovery.md` § "Provider
         // overload absorption").
-        let mut overload_retry = crate::overload::OverloadRetry::new(self.overload_policy);
+        let mut overload_retry = crate::overload::OverloadRetry::new(self.overload_policy)
+            .in_turn_held_since(timing.overload_turn_held_since);
         // RAR5: an in-flight hold in progress (the account it waits on), and
         // the hold time this request has already spent.
         let mut holding_on: Option<String> = None;
@@ -4349,7 +4593,12 @@ impl LlmApiProxy {
                 // Objective prevented-halt evidence: one absorbed-throttle
                 // attempt for this request. All attempts fold into one episode
                 // (Session-Analytics M1, dedup key = upstream_request_id).
-                timing.add_rate_limit_absorb_attempt(wait.as_millis() as u64);
+                // Whether the held answer was a rate limit or an overload is
+                // read from it (Session-Analytics M7 D2).
+                timing.add_rate_limit_absorb_attempt(
+                    wait.as_millis() as u64,
+                    crate::overload::hold_reason(status, &message),
+                );
                 tokio::time::sleep(wait).await;
                 continue;
             }
@@ -4942,36 +5191,10 @@ impl LlmApiProxy {
                 // Route to ChatGPT backend API for subscription mode
                 let url = subscription_mode::CHATGPT_BACKEND_API_URL;
 
-                // Extract account_id from provider headers if present
-                let account_id = provider.headers.get("chatgpt-account-id").map(|s| s.as_str());
-
-                // Generate a session ID for this request
-                let session_id = format!("session-{}", uuid::Uuid::new_v4());
-
-                // Build ChatGPT subscription headers
-                let chatgpt_headers = subscription_mode::build_openai_chatgpt_headers(
-                    api_key,
-                    account_id,
-                    &session_id,
-                );
-
                 let mut request_builder =
                     self.http_client.post(url).header("Content-Type", "application/json");
-
-                // Add ChatGPT headers
-                for (key, value) in &chatgpt_headers {
+                for (key, value) in chatgpt_subscription_headers(provider, api_key) {
                     request_builder = request_builder.header(key, value);
-                }
-
-                // Add any additional provider headers (except auth-related ones)
-                for (key, value) in &provider.headers {
-                    let key_lower = key.to_lowercase();
-                    if key_lower != "authorization"
-                        && key_lower != "chatgpt-account-id"
-                        && key_lower != "user-agent"
-                    {
-                        request_builder = request_builder.header(key, value);
-                    }
                 }
 
                 let response = request_builder.json(&request).send().await?;
@@ -5109,7 +5332,7 @@ impl LlmApiProxy {
         let config = self.config.read().await;
         let default_provider = &config.routing.default_provider;
 
-        let models = if config.scenario.agent_type.as_deref() == Some("grok") {
+        let mut models = if config.scenario.agent_type.as_deref() == Some("grok") {
             vec![ah_domain_types::model_defaults::provider_model("xai")]
         } else if let Some(provider) = config.providers.get(default_provider) {
             if !provider.models.is_empty() {
@@ -5125,8 +5348,22 @@ impl LlmApiProxy {
             )]
         };
 
-        let model_objects: Vec<serde_json::Value> =
-            models.iter().map(|m| Self::build_model_info(m)).collect();
+        for extra in &config.scenario.catalog_models {
+            if !models.contains(extra) {
+                models.push(extra.clone());
+            }
+        }
+        let copilot = config.scenario.agent_type.as_deref() == Some("copilot");
+        let model_objects: Vec<serde_json::Value> = models
+            .iter()
+            .map(|m| {
+                let mut info = Self::build_model_info(m);
+                if copilot {
+                    Self::add_copilot_model_fields(&mut info, m);
+                }
+                info
+            })
+            .collect();
 
         Ok(ProxyResponse::with_defaults(
             200,
@@ -5139,6 +5376,51 @@ impl LlmApiProxy {
             HashMap::new(),
             None,
         ))
+    }
+
+    /// Add the fields a GitHub Copilot model catalog entry has to a catalog
+    /// entry, for a Copilot CLI client: the chat capability with its limits
+    /// and supports, an enabled policy and the model picker. Copilot CLI
+    /// 1.0.105 given `--model` for a model its catalog did not list ran
+    /// another (SAC-M8, 2026-12-09), so a scenario server that should serve
+    /// a Copilot CLI launch its configured model lists that model
+    /// (`--catalog-model`) in the shape of a Copilot catalog entry.
+    fn add_copilot_model_fields(info: &mut serde_json::Value, model_slug: &str) {
+        let Some(object) = info.as_object_mut() else {
+            return;
+        };
+        object.insert("name".into(), model_slug.into());
+        object.insert("vendor".into(), "agent-harbor".into());
+        object.insert("version".into(), model_slug.into());
+        object.insert("preview".into(), false.into());
+        object.insert("model_picker_enabled".into(), true.into());
+        object.insert(
+            "capabilities".into(),
+            serde_json::json!({
+                "family": model_slug,
+                "object": "model_capabilities",
+                "type": "chat",
+                "tokenizer": "o200k_base",
+                "limits": {
+                    "max_context_window_tokens": 128000,
+                    "max_output_tokens": 16384,
+                    "max_prompt_tokens": 128000
+                },
+                "supports": {
+                    "streaming": true,
+                    "tool_calls": true,
+                    "parallel_tool_calls": true
+                }
+            }),
+        );
+        object.insert(
+            "policy".into(),
+            serde_json::json!({ "state": "enabled", "terms": "" }),
+        );
+        object.insert(
+            "supported_endpoints".into(),
+            serde_json::json!(["/chat/completions"]),
+        );
     }
 
     /// Build a model info object compatible with the Codex `ModelInfo` struct.
@@ -5427,6 +5709,12 @@ pub struct ProxyResponse {
     /// when there were none. The transport handler turns it into the
     /// prevented-halt notification the recorder writes to the AHR file.
     pub rate_limit_absorbed: Option<RateLimitAbsorbed>,
+    /// An overload of this request that reached the agent as a hand-off with
+    /// a retry delay or as a rewrite after output
+    /// (`RequestWaitTiming::overload_delivery`); `None` otherwise. The
+    /// transport handler reports the delivery to the session's held overload
+    /// sequence (`crate::overload_sequence`).
+    pub overload_delivery: Option<crate::overload_sequence::Delivered>,
     /// The spend signals of the turn this response settled
     /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3): a warning
     /// at the soft threshold, a breaker trip at the hard one. Empty when the
@@ -5465,6 +5753,7 @@ impl ProxyResponse {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         }
     }
 
@@ -5549,6 +5838,21 @@ pub struct RequestWaitTiming {
     /// counts (Session-Analytics M1, see
     /// `specs/Prevented-Halts-Metric.md`).
     pub prevented_halts: PreventedHaltEvidence,
+    /// An overload of this Responses request that reached the agent as the
+    /// hand-off or as a rewrite after output (`crate::overload_sequence`):
+    /// the transport handler reports it to the session's held sequence once
+    /// the answer is relayed. `None` when neither happened.
+    pub overload_delivery: Option<crate::overload_sequence::Delivered>,
+    /// The probe template of the request, when its overload was handed
+    /// back to the agent ([`LlmApiProxy::overload_probe_template`]): kept
+    /// for the session's held sequence, which a recorder's provider probe
+    /// reads (`crate::overload_probe`).
+    pub overload_probe: Option<crate::overload_probe::ProbeTemplate>,
+    /// When the agent turn this request belongs to began to be held, when
+    /// it is a re-send of a turn whose overload the proxy handed back (the
+    /// start of the session's open held sequence): the cap on one turn's
+    /// total hold counts from it ([`crate::overload::OverloadRetry::in_turn_held_since`]).
+    pub overload_turn_held_since: Option<std::time::SystemTime>,
     /// Each wait above as a wall-clock interval, in the order it happened:
     /// the `ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait` child
     /// spans of the request's LLM span (`specs/OpenTelemetry-Observability-Export.md`).
@@ -5586,12 +5890,18 @@ pub struct CredentialRotation {
 }
 
 /// The absorbed 429/529 capacity-throttle episode for one request (objective).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitAbsorbed {
     /// Number of throttle attempts absorbed for this request.
     pub attempts: u32,
     /// Cumulative wall-clock the proxy held the request open, ms.
     pub cumulative_wait_ms: u64,
+    /// What the held answer that opened the episode was: a rate limit or an
+    /// overload ([`crate::overload::hold_reason`]). The prevented-halts
+    /// metric counts the episode as `proxy.rate_limit` or `proxy.overload`
+    /// by it (Session-Analytics M7 D2). The first held answer decides: it is
+    /// the one that made the proxy hold the request.
+    pub reason: ah_rest_api_contract::ProxyHoldReason,
 }
 
 impl RequestWaitTiming {
@@ -5621,14 +5931,20 @@ impl RequestWaitTiming {
         self.prevented_halts.rotations.push(rotation);
     }
 
-    /// Record one absorbed throttle attempt for this request. The first call
-    /// opens the episode; subsequent calls accumulate into the same episode so
-    /// all retries of one request fold into a single prevented-halt count.
-    pub fn add_rate_limit_absorb_attempt(&mut self, wait_ms: u64) {
-        let episode = self
-            .prevented_halts
-            .rate_limit_absorbed
-            .get_or_insert_with(RateLimitAbsorbed::default);
+    /// Record one absorbed throttle attempt for this request, whose held
+    /// answer was `reason`. The first call opens the episode (and its reason
+    /// is the episode's); subsequent calls accumulate into the same episode
+    /// so all retries of one request fold into a single prevented-halt count.
+    pub fn add_rate_limit_absorb_attempt(
+        &mut self,
+        wait_ms: u64,
+        reason: ah_rest_api_contract::ProxyHoldReason,
+    ) {
+        let episode = self.prevented_halts.rate_limit_absorbed.get_or_insert(RateLimitAbsorbed {
+            attempts: 0,
+            cumulative_wait_ms: 0,
+            reason,
+        });
         episode.attempts = episode.attempts.saturating_add(1);
         episode.cumulative_wait_ms = episode.cumulative_wait_ms.saturating_add(wait_ms);
     }
@@ -5662,11 +5978,14 @@ impl PreventedHaltEvidence {
             );
         }
         if let Some(absorbed) = &self.rate_limit_absorbed {
-            events.push(
-                ah_rest_api_contract::SessionEvent::proxy_rate_limit_absorbed(
+            // The hold, then the reason that refines it (Session-Analytics
+            // M7 D2).
+            events.extend(
+                ah_rest_api_contract::SessionEvent::proxy_rate_limit_absorbed_pair(
                     upstream_request_id,
                     absorbed.attempts,
                     absorbed.cumulative_wait_ms,
+                    absorbed.reason,
                     timestamp,
                 ),
             );
@@ -5945,6 +6264,50 @@ mod tests {
     use super::*;
     use crate::config::ProxyConfig;
 
+    /// A WebSocket handshake's headers on an HTTP request made from them
+    /// (HD-AREQ6, the MITM's probe of a Responses WebSocket turn): the
+    /// handshake's and the connection's own go, and so does the Responses
+    /// WebSocket's beta, while every other beta and header stays.
+    #[test]
+    fn an_http_request_from_a_websocket_handshake_drops_its_handshake_headers() {
+        for (name, value) in [
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("sec-websocket-version", "13"),
+            ("Upgrade", "websocket"),
+            ("connection", "Upgrade"),
+            ("host", "api.openai.com"),
+            ("OpenAI-Beta", "responses_websockets=2026-02-06"),
+            ("openai-beta", "responses_websockets_v2"),
+        ] {
+            assert_eq!(
+                http_header_from_websocket_handshake(name, value),
+                None,
+                "{name}: {value}"
+            );
+        }
+        assert_eq!(
+            http_header_from_websocket_handshake(
+                "openai-beta",
+                "responses_websockets=2026-02-06, assistants=v2"
+            )
+            .as_deref(),
+            Some("assistants=v2"),
+            "another beta stays"
+        );
+        for (name, value) in [
+            ("authorization", "Bearer token"),
+            ("chatgpt-account-id", "account"),
+            ("originator", "codex_cli_rs"),
+            ("x-codex-turn-metadata", "{}"),
+        ] {
+            assert_eq!(
+                http_header_from_websocket_handshake(name, value).as_deref(),
+                Some(value),
+                "{name} stays"
+            );
+        }
+    }
+
     // =========================================================================
     // M9 Verification: Error Classification Tests
     // =========================================================================
@@ -5964,6 +6327,42 @@ mod tests {
             ids,
             vec![ah_domain_types::model_defaults::provider_model("xai")]
         );
+    }
+
+    /// `--catalog-model`: the catalog lists each extra model once after the
+    /// default one, and for a Copilot CLI client each entry carries a Copilot
+    /// catalog entry's chat capability and enabled policy (SAC-M8: Copilot
+    /// CLI ran another model when its catalog lacked the configured one).
+    #[tokio::test]
+    async fn scenario_models_list_the_catalog_models_in_copilot_shape() {
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.agent_type = Some("copilot".to_string());
+        config.scenario.catalog_models = vec![
+            "claude-haiku-4.5".to_string(),
+            "claude-haiku-4.5".to_string(),
+        ];
+        let proxy = LlmApiProxy::new(config).await.expect("proxy");
+        let response = proxy.list_models_scenario().await.expect("models");
+        let data = response.payload["data"].as_array().expect("data array");
+        let ids: Vec<_> = data.iter().filter_map(|model| model["id"].as_str()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(ids[1], "claude-haiku-4.5");
+        for model in data {
+            assert_eq!(model["capabilities"]["type"], "chat");
+            assert_eq!(model["policy"]["state"], "enabled");
+            assert_eq!(model["model_picker_enabled"], true);
+        }
+
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.agent_type = Some("codex".to_string());
+        config.scenario.catalog_models = vec!["gpt-6-luna".to_string()];
+        let proxy = LlmApiProxy::new(config).await.expect("proxy");
+        let response = proxy.list_models_scenario().await.expect("models");
+        let data = response.payload["data"].as_array().expect("data array");
+        assert_eq!(data.last().unwrap()["slug"], "gpt-6-luna");
+        assert!(data.iter().all(|model| model.get("capabilities").is_none()));
     }
 
     /// AL9 verification: a 429 that names no reset time falls back to the
@@ -6507,6 +6906,34 @@ mod tests {
             overload_retry_wait(503, "Service unavailable", None),
             None,
             "503 without Retry-After should fall through to existing transient handling"
+        );
+    }
+
+    /// Session-Analytics M7 D2: what a held answer was. Capacity answers
+    /// (`529`, `503`, a body naming an overload, `server_is_overloaded`) are
+    /// overloads; a `429` naming none is a rate limit.
+    #[test]
+    fn hold_reason_tells_an_overload_from_a_rate_limit() {
+        use crate::overload::hold_reason;
+        use ah_rest_api_contract::ProxyHoldReason::{Overload, RateLimit};
+        assert_eq!(hold_reason(529, ""), Overload);
+        assert_eq!(hold_reason(503, "Service unavailable"), Overload);
+        assert_eq!(
+            hold_reason(503, r#"{"error":{"code":"server_is_overloaded"}}"#),
+            Overload
+        );
+        assert_eq!(
+            hold_reason(429, r#"{"error":{"type":"overloaded_error"}}"#),
+            Overload
+        );
+        assert_eq!(
+            hold_reason(429, "API Error: Server is temporarily limiting requests"),
+            Overload
+        );
+        assert_eq!(hold_reason(429, "Too many requests"), RateLimit);
+        assert_eq!(
+            hold_reason(429, r#"{"error":{"type":"rate_limit_error"}}"#),
+            RateLimit
         );
     }
 
@@ -7304,6 +7731,22 @@ mod tests {
     async fn spawn_overload_provider(
         retry_after_secs: u64,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        spawn_throttle_provider(
+            retry_after_secs,
+            serde_json::json!({
+                "error": {
+                    "message": "Server is temporarily limiting requests"
+                }
+            }),
+        )
+        .await
+    }
+
+    /// [`spawn_overload_provider`] whose `429` carries `body`.
+    async fn spawn_throttle_provider(
+        retry_after_secs: u64,
+        body: serde_json::Value,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::http::{HeaderMap, HeaderValue, StatusCode};
         use axum::response::IntoResponse;
         use axum::{Json, Router, routing::post};
@@ -7317,6 +7760,7 @@ mod tests {
             post(move |headers: HeaderMap| {
                 let handler_seen = handler_seen.clone();
                 let handler_call_count = handler_call_count.clone();
+                let body = body.clone();
                 async move {
                     let authorization = headers
                         .get("authorization")
@@ -7331,15 +7775,7 @@ mod tests {
                             "Retry-After",
                             HeaderValue::from_str(&retry_after_secs.to_string()).unwrap(),
                         );
-                        (
-                            StatusCode::TOO_MANY_REQUESTS,
-                            response_headers,
-                            Json(serde_json::json!({
-                                "error": {
-                                    "message": "Server is temporarily limiting requests"
-                                }
-                            })),
-                        )
+                        (StatusCode::TOO_MANY_REQUESTS, response_headers, Json(body))
                             .into_response()
                     } else {
                         (StatusCode::OK, Json(openai_success_payload())).into_response()
@@ -7556,6 +7992,71 @@ mod tests {
             let absorbed = response.rate_limit_absorbed.expect("absorbed episode");
             assert_eq!(absorbed.attempts, 2, "auto_switch={auto_switch}");
         }
+    }
+
+    /// Session-Analytics M7 D2: the absorbed episode records what the held
+    /// answer was, which the prevented-halts metric counts as
+    /// `proxy.overload` or `proxy.rate_limit`. A `529` (the credential
+    /// loop's capacity hold), a `503 server_is_overloaded` (the Responses
+    /// absorption, with and without credential switching) and a `429` whose
+    /// body names Anthropic's capacity throttle are overloads; a `429` that
+    /// names no overload is a rate limit.
+    #[tokio::test]
+    async fn absorbed_hold_records_whether_it_was_a_rate_limit_or_an_overload() {
+        use ah_rest_api_contract::ProxyHoldReason;
+        let ok = responses_sse(&[sse_created(), sse_delta(), sse_completed()]);
+        let capacity = r#"{"error":{"type":"overloaded_error","message":"capacity"}}"#;
+
+        let (base_url, _) = spawn_responses_provider(vec![
+            (529, "application/json", capacity.to_string()),
+            (200, "text/event-stream", ok.clone()),
+        ])
+        .await;
+        let (proxy, key) = proxy_for_responses(base_url, true, fast_overload_policy()).await;
+        let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| (episode.attempts, episode.reason)),
+            Some((1, ProxyHoldReason::Overload)),
+            "a 529 capacity hold"
+        );
+
+        for auto_switch in [false, true] {
+            let (base_url, _) = spawn_responses_provider(vec![
+                (503, "application/json", OVERLOAD_503_BODY.to_string()),
+                (200, "text/event-stream", ok.clone()),
+            ])
+            .await;
+            let (proxy, key) =
+                proxy_for_responses(base_url, auto_switch, fast_overload_policy()).await;
+            let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+            assert_eq!(
+                response.rate_limit_absorbed.map(|episode| episode.reason),
+                Some(ProxyHoldReason::Overload),
+                "a 503 server_is_overloaded, auto_switch={auto_switch}"
+            );
+        }
+
+        let (base_url, _) = spawn_throttle_provider(
+            1,
+            serde_json::json!({"error": {"type": "rate_limit_error", "message": "Too many requests"}}),
+        )
+        .await;
+        let (proxy, key) = proxy_with_switching_session(base_url).await;
+        let response = proxy.proxy_request(switch_test_request(&key)).await.unwrap();
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| (episode.attempts, episode.reason)),
+            Some((1, ProxyHoldReason::RateLimit)),
+            "a 429 that names no overload"
+        );
+
+        let (base_url, _) = spawn_overload_provider(1).await;
+        let (proxy, key) = proxy_with_switching_session(base_url).await;
+        let response = proxy.proxy_request(switch_test_request(&key)).await.unwrap();
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| episode.reason),
+            Some(ProxyHoldReason::Overload),
+            "a 429 naming Anthropic's capacity throttle"
+        );
     }
 
     /// The hold-back on the buffered path: an overload `response.failed`
@@ -8187,9 +8688,11 @@ mod tests {
         use ah_rest_api_contract::SessionEvent;
 
         let mut timing = RequestWaitTiming::default();
-        // Two absorbed throttle attempts of ONE request → one episode.
-        timing.add_rate_limit_absorb_attempt(1000);
-        timing.add_rate_limit_absorb_attempt(2000);
+        // Two absorbed throttle attempts of ONE request → one episode, whose
+        // reason is the first held answer's.
+        timing.add_rate_limit_absorb_attempt(1000, ah_rest_api_contract::ProxyHoldReason::Overload);
+        timing
+            .add_rate_limit_absorb_attempt(2000, ah_rest_api_contract::ProxyHoldReason::RateLimit);
         // One successful transparent rotation.
         timing.add_rotation(CredentialRotation {
             provider: "anthropic".to_string(),
@@ -8204,9 +8707,31 @@ mod tests {
             .expect("an absorbed-throttle episode was opened");
         assert_eq!(absorbed.attempts, 2);
         assert_eq!(absorbed.cumulative_wait_ms, 3000);
+        assert_eq!(
+            absorbed.reason,
+            ah_rest_api_contract::ProxyHoldReason::Overload
+        );
 
         let events = timing.prevented_halts.to_session_events("req-42", 500);
-        assert_eq!(events.len(), 2, "one rotation event + one rate-limit event");
+        assert_eq!(
+            events.len(),
+            3,
+            "one rotation event + one rate-limit event + its reason"
+        );
+        // The reason follows the hold it refines (Session-Analytics M7 D2).
+        match &events[1..] {
+            [
+                SessionEvent::ProxyRateLimitAbsorbed(_),
+                SessionEvent::ProxyRateLimitAbsorbedReason(reason),
+            ] => {
+                assert_eq!(reason.upstream_request_id, b"req-42");
+                assert_eq!(
+                    reason.reason,
+                    ah_rest_api_contract::ProxyHoldReason::Overload
+                );
+            }
+            other => panic!("expected the hold, then its reason: {other:?}"),
+        }
 
         let rotated = events
             .iter()

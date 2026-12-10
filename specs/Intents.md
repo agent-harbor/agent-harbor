@@ -199,6 +199,10 @@ in the relay notice's place for 10 seconds, and opens nothing.
   answered in 60 seconds is cancelled. While one confirmation from `os` is
   open, a further intent from `os` is refused and logged, so a page cannot
   stack dialogs. There is no "always allow" for `os` ([D2](#decisions)).
+  With no surface to show it in (no viewer, no app), `ah open` asks on its own
+  terminal under the same rules, and `ah-url-handler`, which has none, refuses
+  with a notification (operator 2026-12-04,
+  [Handling-AH-URL-Scheme.md AUL-AREQ5](Handling-AH-URL-Scheme.md#aul-areq5-a-confirmation-with-no-surface-to-show-it-in-asks-on-ah-opens-terminal-or-refuses)).
 - **Refusing.** A refused intent runs nothing. The sender is told why when it
   can be told (an Extension gets a result code), and the refusal is logged
   with the origin, the form and the reason. A user-visible refusal from `os`
@@ -379,9 +383,15 @@ must ask first.
   daemon's viewer registry (`ah session popup <id> <popup>`, or `ah session
 switch-account <id> [--to <account>]` for Switch Account): the viewer most
   recently focused takes it, and the answer is `delivered` or `no-viewer`.
-  `no-viewer` opens the task page with the matching `?panel=`. The live
+  `no-viewer` opens the task page with the matching `?panel=`: in the app when
+  it is installed, else in the browser on a running WebUI, else nowhere, with a
+  notification naming `ah tui` and `ah webui`; no WebUI is started for a link
+  (operator 2026-12-04,
+  [Handling-AH-URL-Scheme.md AUL-AREQ4](Handling-AH-URL-Scheme.md#aul-areq4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one)). The live
   viewers are `ah session view` (which registers, and shows the popup or the
-  Switch Account confirmation with the account preselected). The replay
+  Switch Account confirmation with the account preselected; a viewer in a
+  sandbox registers only when its sandbox profile allows it,
+  [Sandbox-Profiles.md SBP-AREQ7](Sandbox-Profiles.md#sbp-areq7-whether-a-sandboxed-process-may-use-agent-harbors-own-surfaces-is-a-permission-of-its-profile)). The replay
   viewer is to register under the recording's session id; until it does, a
   popup for a replayed session falls back to the task page. `ah session attach`
   does not register: it is a terminal passthrough with no popup, so an intent

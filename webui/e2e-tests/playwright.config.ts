@@ -109,12 +109,27 @@ const nixBrowserLaunchOptions = useFirefox
       }
     : {};
 
+// Worker count. Without a RunQuota lease this is the suite's own choice (one
+// worker in CI, two elsewhere). The `webui-test*` recipes run the suite under
+// `runquota run` (the Justfile's `rq-webui` bridge), which sets
+// RUNQUOTA_RUN_WIDTH to the granted width; the config caps the workers by it.
+// The bridge's Playwright adapter cannot pass `--workers` itself here:
+// start-servers.sh runs `yarn test`, whose script is
+// `node ../../node_modules/playwright/cli.js test` (package.json), and the
+// bridge only sees the outer command, which no adapter recognises.
+const defaultWorkers = process.env.CI ? 1 : 2;
+const runQuotaWidth = Number.parseInt(process.env.RUNQUOTA_RUN_WIDTH ?? '', 10);
+const workers =
+  Number.isInteger(runQuotaWidth) && runQuotaWidth > 0
+    ? Math.min(defaultWorkers, runQuotaWidth)
+    : defaultWorkers;
+
 export default defineConfig({
   testDir: '.',
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 1 : 2,
+  workers,
   reporter: [['./reporters/minimal-reporter'], ['junit', { outputFile: 'results.xml' }]],
   use: {
     baseURL: process.env.BASE_URL || 'http://localhost:3002',
@@ -201,6 +216,9 @@ export default defineConfig({
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
         '**/history-sidebar-filters.spec.ts',
+        // HSS4 (specs/Hub-Synced-Session-Search.md): the top bar's search box on the
+        // dashboard and task details, with GET /api/v1/search/sessions stubbed.
+        '**/session-search-box.spec.ts',
         // WebUI-PRD § Home (WHOME-AREQ1..WHOME-AREQ4, FM18): the conversation page,
         // its tree, the full-screen dashboard and the Send to dialog.
         '**/home-conversation.spec.ts',

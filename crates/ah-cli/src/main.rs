@@ -182,6 +182,16 @@ const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_se
 /// (`ReaperHookMissing`). On Windows (no reaper: a kill-on-close Job contains
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
+    // A runner started as a transient user service takes its environment from
+    // the file its launcher wrote (`ah_proc_contain::runner_env`,
+    // specs/Live-Upgrades.md § Who starts the runner, rule 2): this re-exec
+    // reads and deletes the file, then executes the runner in place under that
+    // environment, so it precedes everything else, and it returns only when
+    // the file or the exec failed.
+    #[cfg(unix)]
+    if let Some(status) = ah_proc_contain::runner_env::run_if_requested() {
+        std::process::exit(status);
+    }
     // A runner's agent joins its session cgroup before it executes anything
     // (`ah_proc_contain::session_join`, Agent Session Supervision §5): this
     // re-exec of this executable writes `0` to the cgroup and then executes
@@ -253,6 +263,12 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // The gate link a recorder handed this launcher
+    // (`specs/Sandboxing/Sudo-Broker.md` § Approval transport): connected and
+    // its address removed before anything is started, so nothing this
+    // process starts, the agent included, can take it. Still the only thread.
+    #[cfg(unix)]
+    ah_recorder::gate_link::take_at_process_start();
     // The front-end this launch was started from (FES-AREQ10), taken out of
     // the environment unless it is `manager`, so a session an agent starts
     // does not inherit `ah-lite`. Still the only thread.
@@ -289,11 +305,19 @@ fn main() -> Result<()> {
     // variables; `run` uses this parse.
     if ah_cli::preparse_command_line(&arguments) {
         ah_proc_contain::server_secrets::take_at_server_start();
-        // The server's heap bound (`ah_rest_server::allocator`), here because
-        // it bounds only the arenas created after it: set once the runtime's
-        // workers had started, it left each of them the arena it had taken,
-        // and the daemon's peak while indexing was that of no bound (FSA13,
-        // `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+    }
+    // The heap bound of every long-lived `ah` process, the daemon and the
+    // agent wrappers (`ah_rest_server::allocator`;
+    // `specs/Process-Memory-Bounds.md` PMB-AREQ5): the commands whose
+    // runtime is sized for a session or the host. Here, before the runtime,
+    // because it bounds only the arenas created after it: set once the
+    // runtime's workers had started, it left each of them the arena it had
+    // taken, and the daemon's peak while indexing was that of no bound
+    // (FSA13, `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+    // `mallopt` changes this process only: the agent a wrapper executes
+    // starts with its own allocator's defaults, and no `MALLOC_ARENA_MAX`
+    // is exported for it.
+    if ah_cli::preparsed_runtime_size() != ah_cli::RuntimeSize::Small {
         ah_rest_server::allocator::bound_malloc_arenas();
     }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
@@ -391,6 +415,28 @@ fn main() -> Result<()> {
                 let _ = writeln!(std::io::stderr(), "Error: {failed}");
             }
             std::process::exit(failed.exit_status());
+        }
+        // A refused sandbox selection or resolution exits 2, naming the key,
+        // the flag or layer, and the profile (`specs/CLI/sandbox.md` § Sandbox
+        // Profile Selection).
+        if let Some(refused) =
+            error.downcast_ref::<ah_cli::sandbox_selection::SandboxSelectionRefused>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {refused}");
+            std::process::exit(ah_cli::sandbox_selection::SandboxSelectionRefused::EXIT_STATUS);
+        }
+        // `ah search --sessions` and `ah session show --around` end with the
+        // statuses of specs/CLI/search.md § "Exit status": 3 for no hits, 2
+        // for a refused query, 1 for a failed request they already reported
+        // as JSON. They printed their output; only a message is left.
+        if let Some(exit) = error.downcast_ref::<ah_cli::session_search_cmd::SessionSearchExit>() {
+            use std::io::Write as _;
+            if let Some(message) = &exit.message {
+                let _ = writeln!(std::io::stderr(), "Error: {message}");
+            }
+            let _ = std::io::stdout().flush();
+            std::process::exit(exit.status);
         }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
@@ -1073,20 +1119,36 @@ async fn run() -> Result<()> {
                     args.terminal_status = Some(settlement.recorder_status());
                     settlement.own_run_directory();
                 }
-                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
-                    args.session_id.as_deref(),
-                    args.no_monitoring,
-                    args.repo.as_deref().map(std::path::Path::new),
-                    &ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
+                let anti_halting_settings =
+                    ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
                         ah_cli::live_anti_halting::settings_from_resolved(
                             &config_result.resolved_json,
                         ),
                         args.process_timeouts_mode.as_deref(),
-                    ),
+                    );
+                // HD-AREQ6: the recording's overload-resume rule runs under
+                // `[anti_halting.overload_resume]`.
+                args.overload_resume =
+                    Some(ah_cli::live_anti_halting::floored_overload_resume_config(
+                        &config_result,
+                        &anti_halting_settings,
+                    ));
+                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
+                    args.session_id.as_deref(),
+                    args.no_monitoring,
+                    args.repo.as_deref().map(std::path::Path::new),
+                    &anti_halting_settings,
                     args.agent_software.as_deref(),
                 )
                 .await
                 .map(Box::new);
+                // HD-AREQ2/HD-AREQ6: the session's Class 1 publisher, for its
+                // silence incidents and its exhausted overload resumes.
+                if args.proxy_silence_notifier.is_none() {
+                    args.proxy_silence_notifier =
+                        ah_cli::live_anti_halting::recording_notifier(args.session_id.as_deref())
+                            .await;
+                }
                 // LRC-AREQ1: a recorded agent in remote-proxy mode has its
                 // usage records from the hub that vouches for the proxy. A
                 // direct launcher that runs the recorder in-process hands it
@@ -1239,6 +1301,8 @@ async fn run() -> Result<()> {
             #[cfg(unix)]
             AgentCommands::Kill(ref args) => args.run(cli.json),
             #[cfg(unix)]
+            AgentCommands::AskUser(ref args) => args.run(cli.json),
+            #[cfg(unix)]
             AgentCommands::ListBackground(ref args) => args.run(cli.json),
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
@@ -1278,11 +1342,20 @@ async fn run() -> Result<()> {
             args.run(&repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::Design(args)) => args.run(&config_result.config, &ah_lib).await,
-        Some(Commands::Sandbox(ref args)) if ah_cli::sandbox_jobs::wants_daemon(args) => {
-            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
+        // `--print-sandbox-spec` answers before anything is launched, the
+        // daemon route included. The spec resolves against the layers of the
+        // repository the command runs in (`--repo`, else the current one).
+        Some(Commands::Sandbox(ref args))
+            if args.selection.print_sandbox_spec || !ah_cli::sandbox_jobs::wants_daemon(args) =>
+        {
+            let effective = ah_cli::sandbox_selection::load_effective_config_with(
+                cli.repo.as_deref().map(std::path::Path::new),
+                cli.config.as_deref(),
+            )?;
+            args.clone().run(cli.fs_snapshots, &effective).await
         }
         Some(Commands::Sandbox(ref args)) => {
-            args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
+            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
         }
         Some(Commands::ShowSandboxExecution(args)) => args.run().await,
         Some(Commands::Tui(args)) => {
@@ -1296,7 +1369,9 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Health(args)) => args.run(cli.fs_snapshots).await,
         Some(Commands::Onboard(args)) => args.run(&config_result).await,
-        Some(Commands::Open(args)) => args.run(&config_result.config).await,
+        Some(Commands::Open(args)) => {
+            args.run(&config_result.config, &config_result.resolved_json).await
+        }
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
         Some(Commands::Credentials(args)) => match args.run(&config_result).await {
@@ -1340,6 +1415,12 @@ async fn run() -> Result<()> {
         },
         Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extensions(args)) => args.run(&config_result).await,
+        Some(Commands::AgentConfig(args)) => {
+            args.run(cli.repo.clone(), cli.config.as_deref(), cli.json).await
+        }
+        // Normally answered on the argv fast path before this point; the
+        // full path runs the same function (with `AH_HOOK_FAST_PATH=0`).
+        Some(Commands::AgentHook(args)) => std::process::exit(args.run()),
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
@@ -1452,6 +1533,7 @@ async fn run() -> Result<()> {
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
         Some(Commands::Capabilities(args)) => args.run(&config_result.config).await,
+        Some(Commands::Approvals(args)) => args.run(&config_result.config).await,
         Some(Commands::Profile(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {

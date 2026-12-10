@@ -977,9 +977,10 @@ pub type VcsActivityMetricsLayer = HostSectionLayer<VcsActivityMetricsConfig>;
 pub type ResolvedVcsActivityMetrics = ResolvedHostSection<VcsActivityMetricsSettings>;
 
 /// Resolve the daemon's `[vcs-activity-metrics]` from its configuration's
-/// layers (lowest precedence first): only the system, managed and user files
-/// are read ([`resolve_host_section`]), every other layer's value is listed
-/// as ignored, and a refused value is the error.
+/// layers (lowest precedence first, [`resolve_host_section`]). Every key is
+/// `host` scope ([`crate::key_scopes`]), so the loader has already removed a
+/// value any layer but the system, managed and user files set; a refused
+/// value is the error.
 pub fn resolve_vcs_activity_metrics(
     layers: &[VcsActivityMetricsLayer],
 ) -> Result<ResolvedVcsActivityMetrics, SectionKeyError> {

@@ -65,6 +65,7 @@ use ah_recorder::{
 };
 use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
 use ah_scenario_format::agent_question::question_agent_from_software;
+use ah_server::producer_account_handoff::{PendingHandoff, ProducerAccountHandoff};
 use anyhow::{Context, Result};
 
 /// Scan a recorded terminal for file-path links (Session-Viewer-UI-Extensions
@@ -490,27 +491,35 @@ fn traffic_source_event_from_wire(
     event
 }
 
-/// The declaration that this recorder reads the capture's
-/// `LlmUsageTiming` frames on its notification endpoints
-/// ([`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`]), for
-/// the environment of the command it records; `None` without an endpoint,
-/// and for a recorder nested in an enclosing capture. The capture may be
-/// another build than the recorder, so it sends the frame only where a
-/// reader declared it: here (`ExpectedEventsClient` folds the time into the
-/// call it precedes, for the spending rate of LRC-AREQ2). A nested
-/// recorder's command runs no capture of its own (the enclosing one records
-/// its traffic), and the enclosing recorder declared what it reads; a nested
+/// The declarations that this recorder reads the capture's frames that an
+/// older recorder cannot decode, on its notification endpoints, for the
+/// environment of the command it records: `LlmUsageTiming`
+/// ([`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`]),
+/// `OverloadHold` (HD-AREQ6,
+/// [`ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV`]) and
+/// `RateLimitAbsorbedReason` (Session-Analytics M7 D2,
+/// [`ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV`]).
+/// Empty without an endpoint, and for a recorder nested in an enclosing
+/// capture. The capture may be another build than the recorder, so it sends
+/// each such frame only where a reader declared it: here
+/// (`ExpectedEventsClient` folds the time into the call it precedes, for the
+/// spending rate of LRC-AREQ2, and the reason into the absorbed episode it
+/// precedes, which this recorder writes as the hold and its reason; the
+/// overload notices become `ProxyOverloadHold` events). A nested recorder's
+/// command runs no capture of its own (the enclosing one records its
+/// traffic), and the enclosing recorder declared what it reads; a nested
 /// recorder that reads the enclosing one's socket declares nothing for it.
-/// An older nested recorder reading a newer enclosing recorder's socket would
-/// still be sent the frame, which it cannot decode; that pairing is not
-/// guarded (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
-fn usage_timing_declaration(
+/// An older nested recorder reading a newer enclosing recorder's socket
+/// would still be sent the frames, which it cannot decode; that pairing is
+/// not guarded
+/// (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+fn notification_reads_declaration(
     socket: Option<&str>,
     sink: Option<&Path>,
     nested: bool,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     if nested {
-        return None;
+        return Vec::new();
     }
     let endpoints: Vec<PathBuf> = socket
         .map(PathBuf::from)
@@ -518,46 +527,73 @@ fn usage_timing_declaration(
         .chain(sink.map(Path::to_path_buf))
         .collect();
     if endpoints.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let declared = env::join_paths(&endpoints).ok()?;
-    Some((
-        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
-        declared.to_string_lossy().into_owned(),
-    ))
+    let Ok(declared) = env::join_paths(&endpoints) else {
+        return Vec::new();
+    };
+    let declared = declared.to_string_lossy().into_owned();
+    [
+        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV,
+        ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV,
+        ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV,
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), declared.clone()))
+    .collect()
 }
 
 /// What the recorder declares to the capture it records
-/// ([`usage_timing_declaration`]); no mocks, the function alone.
+/// ([`notification_reads_declaration`]); no mocks, the function alone.
 #[cfg(test)]
-mod usage_timing_declaration_tests {
+mod notification_reads_declaration_tests {
     use super::*;
+
+    /// Every declaration, naming the same endpoints.
+    fn declared(endpoints: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
+                endpoints.to_string(),
+            ),
+            (
+                ah_core::expected_events_client::NOTIFICATION_OVERLOAD_HOLD_ENV.to_string(),
+                endpoints.to_string(),
+            ),
+            (
+                ah_core::expected_events_client::NOTIFICATION_HOLD_REASON_ENV.to_string(),
+                endpoints.to_string(),
+            ),
+        ]
+    }
 
     #[test]
     fn the_recorder_declares_the_endpoints_it_reads_and_a_nested_one_none() {
-        let name = ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string();
         let both = env::join_paths(["/run/notify/events.sock", "/run/notify/sink.sock"])
             .expect("a path list")
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            usage_timing_declaration(
+            notification_reads_declaration(
                 Some("/run/notify/events.sock"),
                 Some(Path::new("/run/notify/sink.sock")),
                 false,
             ),
-            Some((name.clone(), both))
+            declared(&both)
         );
         assert_eq!(
-            usage_timing_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
-            Some((name, "/run/notify/sink.sock".to_string()))
+            notification_reads_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
+            declared("/run/notify/sink.sock")
         );
-        assert_eq!(usage_timing_declaration(None, None, false), None);
+        assert_eq!(
+            notification_reads_declaration(None, None, false),
+            Vec::new()
+        );
         // A recorder nested in an enclosing capture reads that capture's
         // socket, which the enclosing recorder declared or not.
         assert_eq!(
-            usage_timing_declaration(Some("/run/notify/events.sock"), None, true),
-            None
+            notification_reads_declaration(Some("/run/notify/events.sock"), None, true),
+            Vec::new()
         );
     }
 }
@@ -925,9 +961,25 @@ async fn forward_captured_request(
         // An overload the capture absorbed: the prevented halt the foreground
         // recorder records too (`specs/Prevented-Halts-Metric.md`), counted
         // in `ah.anti_halting.recoveries`.
-        Ok(Request::RateLimitAbsorbed(data)) => (
-            session_event_from_rate_limit_absorbed(&data),
-            "an absorbed provider overload",
+        Ok(Request::RateLimitAbsorbed(data)) => {
+            // The hold, then its reason when the capture sent one
+            // (Session-Analytics M7 D2).
+            for event in session_events_from_rate_limit_absorbed(&data) {
+                let tag = ah_recorder::format::session_event_kind_tag(&event);
+                if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await
+                {
+                    warn!(%error, "Failed to record an absorbed provider overload");
+                    return ControlFlow::Break(());
+                }
+            }
+            return ControlFlow::Continue(());
+        }
+        // HD-AREQ6: a hand-off the proxy delivered, or the answer that ended
+        // its held sequence; `forward_passthrough_session_event` opens the
+        // overload-resume episode when the turn then ends.
+        Ok(Request::OverloadHold(data)) => (
+            session_event_from_overload_hold(&data),
+            "an overload hand-off",
         ),
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
@@ -1460,196 +1512,7 @@ fn native_session_entry_kind(entry: &ah_agents::SessionEntryType) -> &'static st
 }
 
 #[cfg(test)]
-mod native_event_projection_tests {
-    use super::{
-        agent_software_to_watcher_agent_type, fusion_feed_from_session_file_event,
-        should_forward_native_event_to_api,
-    };
-    use ah_agents::{SessionEntryType, SessionFileEvent};
-    use ah_core::observed_events::AgentType;
-    use ah_domain_types::AgentSoftware;
-    use ah_rest_api_contract::SessionEvent;
-    use std::collections::{HashMap, HashSet};
-    use std::io::Write as _;
-
-    #[test]
-    fn antigravity_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "antigravity-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::AntiGravity);
-        std::fs::write(&log_path, format!("mapped={mapped:?}\n"))?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::AntiGravity),
-            "AntiGravity bypassed the shared recorder watcher; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn copilot_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "copilot-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Copilot);
-        std::fs::write(&log_path, format!("mapped={mapped:?}\n"))?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Copilot),
-            "Copilot bypassed the shared recorder watcher; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test output reports the full-log path.
-    fn gemini_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "gemini-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Gemini);
-        let log_contents = format!("mapped={mapped:?}\n");
-        std::fs::write(&log_path, &log_contents)?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Gemini),
-            "Gemini bypassed the shared recorder watcher; log={} ({} bytes)",
-            log_path.display(),
-            log_contents.len()
-        );
-        println!("test log: {}", log_path.display());
-        Ok(())
-    }
-
-    #[test]
-    fn qwen_uses_shared_recorder_watcher() -> anyhow::Result<()> {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "qwen-shared-watcher-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::Qwen);
-        let log_contents = format!("mapped={mapped:?}\n");
-        std::fs::write(&log_path, &log_contents)?;
-        anyhow::ensure!(
-            mapped == Some(AgentType::Qwen),
-            "Qwen bypassed the shared recorder watcher; log={} ({} bytes)",
-            log_path.display(),
-            log_contents.len()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rest_projection_stays_bounded_while_ahr_fusion_retains_native_payload() -> anyhow::Result<()>
-    {
-        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/test-logs/native-event-projection");
-        std::fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join(format!(
-            "bounded-rest-full-ahr-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        let mut log = std::fs::File::create(&log_path)?;
-        let hidden_tail = "NATIVE_PAYLOAD_AFTER_REST_BOUND";
-        let content = format!(
-            "{}{}",
-            "x".repeat(ah_agents::NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS + 1),
-            hidden_tail
-        );
-        let tool_result = SessionFileEvent::new(
-            "tool-result".to_owned(),
-            SessionEntryType::ToolResult {
-                tool_id: "read:call-1".to_owned(),
-                content: content.clone(),
-                is_error: false,
-            },
-            0,
-            AgentType::Codex,
-        );
-
-        let (fusion_event, _, _, _) =
-            fusion_feed_from_session_file_event(&tool_result, &mut HashMap::new())
-                .expect("tool result must enter AHR fusion");
-        let api_event = ah_agents::native_session_file_event_to_api_event(&tool_result)
-            .expect("tool result must enter the REST projection");
-        let SessionEvent::ToolResult(fusion_result) = fusion_event else {
-            anyhow::bail!(
-                "AHR projection was not ToolResult; log={}",
-                log_path.display()
-            );
-        };
-        let SessionEvent::ToolResult(api_result) = api_event else {
-            anyhow::bail!(
-                "REST projection was not ToolResult; log={}",
-                log_path.display()
-            );
-        };
-        let fusion_output = String::from_utf8(fusion_result.tool_output)?;
-        let api_output = String::from_utf8(api_result.tool_output)?;
-
-        let user = |id: &str| {
-            SessionFileEvent::new(
-                id.to_owned(),
-                SessionEntryType::UserMessage {
-                    content: "replayed prompt".to_owned(),
-                },
-                0,
-                AgentType::Codex,
-            )
-        };
-        let mut seen = HashSet::new();
-        let first_user =
-            should_forward_native_event_to_api(&AgentType::Codex, &user("user-1"), &mut seen);
-        let duplicate_user =
-            should_forward_native_event_to_api(&AgentType::Codex, &user("user-2"), &mut seen);
-        writeln!(
-            log,
-            "fusion_chars={} api_chars={} first_user={} duplicate_user={}",
-            fusion_output.chars().count(),
-            api_output.chars().count(),
-            first_user,
-            duplicate_user
-        )?;
-
-        anyhow::ensure!(
-            fusion_output.contains(hidden_tail),
-            "AHR fusion lost the complete native payload; log={}",
-            log_path.display()
-        );
-        anyhow::ensure!(
-            api_output.contains("truncated native session tool output")
-                && !api_output.contains(hidden_tail),
-            "REST projection exceeded its historical bound; log={}",
-            log_path.display()
-        );
-        anyhow::ensure!(
-            first_user && !duplicate_user,
-            "Codex replayed-user de-duplication regressed; log={}",
-            log_path.display()
-        );
-        Ok(())
-    }
-}
+mod native_event_projection_tests;
 
 /// Feed one watcher-parsed session-file event into the recorder's
 /// [`EventFusionBuffer`] (via [`RecordingSession::feed_session_event`]), so the
@@ -1955,6 +1818,7 @@ mod session_metadata_tests {
     /// Tests override only the fields they care about.
     pub(super) fn minimal_record_args() -> RecordArgs {
         RecordArgs {
+            launcher_child: false,
             before_teardown: None,
             otel: None,
             anti_halting: None,
@@ -1998,6 +1862,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            stop_signal_handover: Default::default(),
             ah_version: None,
             passthrough: false,
             cmd: None,
@@ -2019,7 +1884,27 @@ mod session_metadata_tests {
             silence_investigator: None,
             unattended_launch: false,
             one_shot_agent: None,
+            overload_resume: None,
         }
+    }
+
+    /// M16 (SVSB-AREQ16, ACM-AREQ2): the live recorder asks the capability
+    /// model what its agent's screen shows at the version the launcher
+    /// probed: agy 1.3.5 shows its model; Claude Code shows none; an agy
+    /// launch whose version is unknown has no record, so nothing is hidden.
+    #[test]
+    fn m16_the_recorded_agent_and_version_name_its_screen_facts() {
+        use ah_scenario_format::agent_question::ScreenFact;
+        let facts = |software: &str, version: Option<&str>| {
+            let mut args = minimal_record_args();
+            args.agent_software = Some(software.to_string());
+            args.agent_version = version.map(str::to_string);
+            super::recorded_status_row_facts(&args).agent_screen_facts
+        };
+        assert_eq!(facts("agy", Some("1.3.5")), &[ScreenFact::Model]);
+        assert_eq!(facts("agy", Some("1.6.0")), &[ScreenFact::Model]);
+        assert!(facts("agy", None).is_empty());
+        assert!(facts("claude", Some("2.1.312")).is_empty());
     }
 
     #[test]
@@ -2662,6 +2547,20 @@ pub async fn recorded_usage_event_feed_with_lineage(
     Some(rx)
 }
 
+/// Record an overload-resume event the driver produced
+/// (`overload_resume_driver`) in the AHR, as the next agent event.
+fn record_overload_resume_event(
+    session: &RecordingSession,
+    event: &SessionEvent,
+    event_idx: &mut u32,
+) {
+    let tag = ah_recorder::format::session_event_kind_tag(event);
+    if let Err(error) = write_session_event_record(session, event, *event_idx, tag) {
+        warn!(%error, "Failed to record an overload-resume event");
+    }
+    *event_idx = event_idx.saturating_add(1);
+}
+
 fn write_session_event_record(
     session: &RecordingSession,
     event: &SessionEvent,
@@ -2679,7 +2578,16 @@ fn write_session_event_record(
         event_idx,
         event_kind_tag,
         payload,
-    )))
+    )))?;
+    // HD-AREQ6: a turn that ends after an overload hand-off opens an
+    // overload-resume episode, written right after the event that ended it
+    // (`ah_recorder::overload_resume`). The episode event opens nothing
+    // further, so this does not recurse past one level.
+    if let Some(episode) = session.overload_resume().observe(event) {
+        let tag = ah_recorder::format::session_event_kind_tag(&episode);
+        write_session_event_record(session, &episode, event_idx, tag)?;
+    }
+    Ok(())
 }
 
 /// Write one event of the notification listener (an `LlmRequest`, a body
@@ -3261,19 +3169,79 @@ fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCall
     at_ns / 1_000_000_000
 }
 
-/// The AHR `ProxyRateLimitAbsorbed` prevented-halt event for one request
-/// whose provider overload the proxy absorbed (`specs/Halt-Discovery.md` §
-/// "Provider overload absorption"; `specs/Prevented-Halts-Metric.md`,
-/// "Rate-limit absorbed").
-fn session_event_from_rate_limit_absorbed(
+/// The AHR events of one request whose provider overload the proxy absorbed
+/// (`specs/Halt-Discovery.md` § "Provider overload absorption";
+/// `specs/Prevented-Halts-Metric.md`, "Rate-limit absorbed"): the
+/// `ProxyRateLimitAbsorbed` prevented-halt event, then the
+/// `ProxyRateLimitAbsorbedReason` that says whether the held answer was a
+/// rate limit or an overload (Session-Analytics M7 D2). The reason is left
+/// out when the capture did not send one (an older proxy, or an unknown
+/// code): the metric then counts the hold as the rate limit it proves.
+fn session_events_from_rate_limit_absorbed(
     data: &ah_core::expected_events_client::RateLimitAbsorbedData,
+) -> Vec<SessionEvent> {
+    use ah_core::expected_events_client::hold_reasons;
+    let upstream_request_id = String::from_utf8_lossy(&data.upstream_request_id).into_owned();
+    let timestamp = data.received_at_ns / 1_000_000_000;
+    let reason = match data.reason {
+        hold_reasons::RATE_LIMIT => Some(ah_rest_api_contract::ProxyHoldReason::RateLimit),
+        hold_reasons::OVERLOAD => Some(ah_rest_api_contract::ProxyHoldReason::Overload),
+        _ => None,
+    };
+    match reason {
+        Some(reason) => SessionEvent::proxy_rate_limit_absorbed_pair(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            reason,
+            timestamp,
+        ),
+        None => vec![SessionEvent::proxy_rate_limit_absorbed(
+            upstream_request_id,
+            data.attempts,
+            data.cumulative_wait_ms,
+            timestamp,
+        )],
+    }
+}
+
+/// The AHR `ProxyOverloadHold` event of one held-overload-sequence notice
+/// (HD-AREQ6, `specs/Halt-Discovery.md` § "Resuming after an overload the
+/// proxy could not absorb"). An unknown phase or outcome, from a newer
+/// proxy, is written as `unknown` rather than dropped. Its timestamp is the
+/// proxy's, in milliseconds.
+fn session_event_from_overload_hold(
+    data: &ah_core::expected_events_client::OverloadHoldData,
 ) -> SessionEvent {
-    SessionEvent::proxy_rate_limit_absorbed(
-        String::from_utf8_lossy(&data.upstream_request_id).into_owned(),
-        data.attempts,
-        data.cumulative_wait_ms,
-        data.received_at_ns / 1_000_000_000,
-    )
+    use ah_core::expected_events_client::{overload_hold_outcomes, overload_hold_phases};
+    let (phase, outcome) = match data.phase {
+        overload_hold_phases::HANDED_OFF => {
+            (ah_rest_api_contract::OVERLOAD_HOLD_PHASE_HANDED_OFF, "")
+        }
+        overload_hold_phases::FAILED => (ah_rest_api_contract::OVERLOAD_HOLD_PHASE_FAILED, ""),
+        overload_hold_phases::ENDED => (
+            ah_rest_api_contract::OVERLOAD_HOLD_PHASE_ENDED,
+            match data.outcome {
+                overload_hold_outcomes::ANSWERED => {
+                    ah_rest_api_contract::OVERLOAD_HOLD_OUTCOME_ANSWERED
+                }
+                _ => "unknown",
+            },
+        ),
+        _ => ("unknown", ""),
+    };
+    SessionEvent::ProxyOverloadHold(ah_rest_api_contract::SessionProxyOverloadHoldEvent {
+        sequence_id: data.sequence_id.clone(),
+        phase: phase.as_bytes().to_vec(),
+        outcome: outcome.as_bytes().to_vec(),
+        transport: data.transport_label().as_bytes().to_vec(),
+        attempts: data.attempts,
+        waited_ms: data.waited_ms,
+        retry_after_secs: data.retry_after_secs,
+        handoffs: data.handoffs,
+        held_ms: data.held_ms(),
+        timestamp: data.sent_at_ns / 1_000_000,
+    })
 }
 
 /// The AHR spend event of one spend signal
@@ -3446,6 +3414,9 @@ struct RecorderSilencePolicy {
     /// recorded but not published). Only a recorded period gets a `closed`
     /// event, and only a published one is retracted.
     raised: std::collections::HashMap<Vec<u8>, bool>,
+    /// The session's overload-resume rule: an open episode or held sequence
+    /// that explains a silence is linked like an open stall (H7 D6).
+    overload_resume: ah_recorder::overload_resume::OverloadResumeMonitor,
 }
 
 /// Whether an open Anti-Halting Monitor stall incident can explain a silence
@@ -3524,7 +3495,17 @@ impl RecorderSilencePolicy {
             unattended,
             open_incidents,
             raised: std::collections::HashMap::new(),
+            overload_resume: Default::default(),
         }
+    }
+
+    /// Link silences to `rule`'s open episode or held sequence.
+    fn with_overload_resume(
+        mut self,
+        rule: ah_recorder::overload_resume::OverloadResumeMonitor,
+    ) -> Self {
+        self.overload_resume = rule;
+        self
     }
 
     /// Whether a human typed into the session after `at_ns`.
@@ -3647,13 +3628,21 @@ impl RecorderSilencePolicy {
                         "a session silence is linked to an open anti-halting incident"
                     );
                 }
+                // Else the overload the session is held or stopped on
+                // (`OverloadResumeTracker::silence_link`), prefixed by kind,
+                // on the recorder's clock, as the tracker keeps the hold.
+                let at_ms = overload_resume_driver::now_ms();
                 let linked_id =
-                    linked.as_ref().map(|open| open.intervention_id.clone()).unwrap_or_default();
+                    linked.as_ref().map(|open| open.intervention_id.clone()).or_else(|| {
+                        self.overload_resume.with_tracker(|rule| rule.silence_link(class, at_ms))
+                    });
+                let linked = linked_id.is_some();
+                let linked_id = linked_id.unwrap_or_default();
                 let detail = String::from_utf8_lossy(&data.detail).into_owned();
                 // Linked: the monitor's own `stall.concluded` already told the
                 // reader what is wrong, so this is recorded with the link and
                 // raises nothing of its own.
-                let channel = match linked.is_some() {
+                let channel = match linked {
                     true => SilenceChannelAction::Silent,
                     false => SilenceChannelAction::Publish(ah_notification_routing::ProxySilence {
                         incident_id: incident_id.clone(),
@@ -4126,168 +4115,10 @@ fn usage_event_from_llm_api_call(
 /// a usage record", LRC-AREQ1).
 pub const LIVE_USAGE_LOG_TARGET: &str = "ah::live_usage";
 
-/// How long the recorder keeps reading the hub's usage feed once the agent
-/// exited, after the last record (LRC-AREQ1): the remote proxy posts a record
-/// when its response completes, and the hub forwards it within a round trip.
-const REMOTE_USAGE_DRAIN_IDLE: Duration = Duration::from_millis(1500);
-/// The longest that read lasts in all.
-const REMOTE_USAGE_DRAIN_MAX: Duration = Duration::from_secs(10);
-
-/// Read the hub's feed of the remote proxy's usage records for `session_id`
-/// into a channel the recorder's loop takes them from (LRC-AREQ1); `None`
-/// when the launcher gave no feed or the session has no id.
-fn spawn_remote_usage_feed(
-    feed: Option<&crate::live_usage_feed::RemoteUsageFeed>,
-    session_id: Option<&str>,
-) -> Option<mpsc::Receiver<ah_rest_api_contract::SessionLlmUsageEvent>> {
-    let (feed, session_id) = (feed?, session_id?);
-    let mut records = feed.0.records(session_id.to_string());
-    let (tx, rx) = mpsc::channel(1024);
-    tokio::spawn(async move {
-        use futures::StreamExt as _;
-        while let Some(record) = records.next().await {
-            if tx.send(record).await.is_err() {
-                break;
-            }
-        }
-    });
-    Some(rx)
-}
-
-/// A usage record on its way to the passthrough recorder's live usage feed
-/// ([`run_passthrough_usage_feed`], LRC-AREQ1).
-#[derive(Debug)]
-enum PassthroughUsageInput {
-    /// The device's own capture read the call (local MITM).
-    Proxy(ah_rest_api_contract::SessionLlmUsageEvent),
-    /// The agent's transcript recorded it (the fallback).
-    Transcript(ah_rest_api_contract::SessionLlmUsageEvent),
-}
-
-/// The headless passthrough recorder's live usage feed (LRC-AREQ1): the same
-/// [`crate::live_usage_feed::LiveUsageFeed`] the foreground recorder runs in
-/// its loop, here in a task of its own, since the passthrough recorder's
-/// producers are tasks. It takes the device's capture's records and the
-/// transcript's from `inputs` and the remote proxy's from `remote` (the hub's
-/// feed, [`spawn_remote_usage_feed`]), and writes what it passes on to the
-/// recording (`feed`) and the session's event sink (`sink`: the daemon or
-/// the REST task manager), each provider request once.
-///
-/// Once the recorder signals `stop` (the agent exited), it takes what the
-/// producers still send until they close and, at the same time, the remote
-/// proxy's last records until the hub's feed is quiet for
-/// [`REMOTE_USAGE_DRAIN_IDLE`], within [`REMOTE_USAGE_DRAIN_MAX`] of the stop
-/// in all, then passes on the
-/// transcript records no proxy reported. The recorder waits for `feed` to
-/// close for longer than that (its coordinated drain), so the last records
-/// reach the recording before it is finalized.
-async fn run_passthrough_usage_feed(
-    mut inputs: mpsc::UnboundedReceiver<PassthroughUsageInput>,
-    mut remote: Option<mpsc::Receiver<ah_rest_api_contract::SessionLlmUsageEvent>>,
-    feed: PassthroughFeed,
-    sink: Option<mpsc::Sender<SessionEvent>>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut usage = crate::live_usage_feed::LiveUsageFeed::new();
-    let pass_on = |event: SessionEvent| {
-        let feed = feed.clone();
-        let sink = sink.clone();
-        async move {
-            let tag = ah_recorder::format::session_event_kind_tag(&event);
-            if let Err(error) =
-                forward_passthrough_session_event(&feed, sink.as_ref(), event, tag).await
-            {
-                warn!(%error, "Failed to record a usage record");
-            }
-        }
-    };
-    let mut inputs_open = true;
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // While the session runs.
-    while !stop.load(Ordering::SeqCst) && (inputs_open || remote.is_some()) {
-        tokio::select! {
-            input = inputs.recv(), if inputs_open => match input {
-                Some(PassthroughUsageInput::Proxy(record)) => {
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                Some(PassthroughUsageInput::Transcript(record)) => {
-                    usage.offer_transcript(record, std::time::Instant::now());
-                }
-                None => inputs_open = false,
-            },
-            record = async {
-                match remote.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => future::pending().await,
-                }
-            } => match record {
-                Some(record) => {
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                None => remote = None,
-            },
-            _ = tick.tick() => {
-                for event in usage.due(std::time::Instant::now()) {
-                    pass_on(event).await;
-                }
-            }
-        }
-    }
-    // The agent exited: the producers' last records and the hub's, read
-    // together, until the producers closed and the hub's feed has been quiet
-    // for `REMOTE_USAGE_DRAIN_IDLE`, within `REMOTE_USAGE_DRAIN_MAX`.
-    let deadline = tokio::time::Instant::now() + REMOTE_USAGE_DRAIN_MAX;
-    let mut remote_quiet_since = tokio::time::Instant::now();
-    loop {
-        let now = tokio::time::Instant::now();
-        let remote_quiet_until = remote_quiet_since + REMOTE_USAGE_DRAIN_IDLE;
-        if now >= deadline || (!inputs_open && (remote.is_none() || now >= remote_quiet_until)) {
-            break;
-        }
-        // While the producers are open the wait is theirs; then the hub's.
-        let wake = if inputs_open {
-            deadline
-        } else {
-            remote_quiet_until.min(deadline)
-        };
-        tokio::select! {
-            input = inputs.recv(), if inputs_open => match input {
-                Some(PassthroughUsageInput::Proxy(record)) => {
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                Some(PassthroughUsageInput::Transcript(record)) => {
-                    usage.offer_transcript(record, std::time::Instant::now());
-                }
-                None => inputs_open = false,
-            },
-            record = async {
-                match remote.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => future::pending().await,
-                }
-            } => match record {
-                Some(record) => {
-                    remote_quiet_since = tokio::time::Instant::now();
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                None => remote = None,
-            },
-            () = tokio::time::sleep_until(wake) => {}
-        }
-    }
-    for event in usage.flush() {
-        pass_on(event).await;
-    }
-}
+// The hub's usage feed and the passthrough recorder's live usage feed
+// (LRC-AREQ1) live in `record/remote_usage_feed.rs`.
+mod remote_usage_feed;
+use self::remote_usage_feed::*;
 
 /// Write one usage record the live usage feed passed on to the recording,
 /// and send it to the live view and the daemon (LRC-AREQ1).
@@ -4316,6 +4147,12 @@ fn transcript_usage_record(
 
 #[cfg(test)]
 mod request_capture_record_tests;
+
+#[cfg(test)]
+mod prevented_halts_leaves_tests;
+
+#[cfg(test)]
+mod state_feed_withdraw_tests;
 
 #[cfg(unix)]
 fn signal_recorded_child_process(agent_pid: Option<u32>, signal: u32) -> Result<()> {
@@ -4693,18 +4530,16 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // New conversation opens its session in Agent Harbor's own tmux, so it is
+    // offered only when this session runs inside that server, not in the
+    // operator's own multiplexer (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ18, the operator's decision of 2026-12-02).
+    session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux());
     // Next in inbox brings an item's own pane to the front before following
     // it here: a marked pane of the enclosing multiplexer, else the user's
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
     // § External focus commands).
     session.set_pane_navigator(Some(crate::external_focus::PaneNavigator::for_this_host()));
-    // The workspace tools behind leader `t`, `g` and `e` (`specs/TUI-PRD.md`
-    // § Task Window and Workspace Tools, TWT-AREQ2). No `[workspace-tools]`
-    // implementation is wired yet, so every tool reports that it is not
-    // configured and names the key to set; the TUI-Workspace-Tools plan's M3
-    // replaces this with the port that reads `[workspace-tools]` and runs the
-    // tool through `ah session run`.
-    session.set_workspace_tools(Box::new(crate::workspace_tools::UnconfiguredWorkspaceTools));
     session
 }
 
@@ -4838,10 +4673,17 @@ fn recorded_agent_software(args: &RecordArgs) -> Option<AgentSoftware> {
 fn recorded_status_row_facts(
     args: &RecordArgs,
 ) -> crate::session_viewer_deps::SessionStatusRowFacts {
+    let agent_software = recorded_agent_software(args);
     crate::session_viewer_deps::SessionStatusRowFacts {
-        agent_software: recorded_agent_software(args),
+        agent_software,
         fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode::from_selector(
             args.fs_snapshots.as_deref(),
+        ),
+        // What the agent's own screen shows at the version the launcher
+        // probed (ACM-AREQ2), hidden from the native row (SVSB-AREQ16).
+        agent_screen_facts: crate::view::status_bar::agent_screen_facts(
+            agent_software,
+            args.agent_version.as_deref(),
         ),
     }
 }
@@ -4873,6 +4715,11 @@ fn recorded_session_non_interactive(explicit: bool) -> bool {
 /// Record an agent session with PTY capture
 #[derive(Parser, Debug, Clone)]
 pub struct RecordArgs {
+    /// Whether the recorded command is a launcher whose broker reports gates
+    /// (a direct launcher, such as `ah claude`, recording its own re-run): it
+    /// may take the recording's gate link ([`records_launcher`]).
+    #[arg(skip)]
+    pub launcher_child: bool,
     /// Launcher-owned observation before recording teardown destroys process evidence.
     #[arg(skip)]
     pub before_teardown: Option<ah_recorder::passthrough_recorder::SessionExitObserver>,
@@ -4891,6 +4738,13 @@ pub struct RecordArgs {
     /// arguments are a variant of the CLI's command enum.
     #[arg(skip)]
     pub anti_halting: Option<Box<ah_agents::LiveAntiHaltingSetup>>,
+    /// `[anti_halting.overload_resume]` (HD-AREQ6, `specs/Halt-Discovery.md`
+    /// § "Resuming after an overload the proxy could not absorb" →
+    /// Configuration), resolved and validated by the launcher the way
+    /// `anti_halting` is. The recording's overload-resume rule runs under it;
+    /// `max_attempts = 0` opens no episode. `None` runs the spec's defaults.
+    #[arg(skip)]
+    pub overload_resume: Option<ah_recorder::overload_resume::OverloadResumeConfig>,
     /// Command to execute
     #[arg(required_unless_present = "adopt", default_value = "")]
     pub command: String,
@@ -5139,6 +4993,14 @@ pub struct RecordArgs {
     /// agent ([`RecorderTerminalStatus`]); set in process, never a flag.
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
+
+    /// The launch's stop-signal handling, to take over once this recorder's
+    /// own is installed ([`StopSignalHandover`]); set in process, never a
+    /// flag. A recorded foreground launch handles stop signals from before it
+    /// registers its row, so a signal before the recorder handles them
+    /// settles the row instead of leaving it `running` (G5).
+    #[arg(skip)]
+    pub stop_signal_handover: StopSignalHandover,
 
     /// The version line of the `ah` binary that runs this recorder, as
     /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
@@ -5855,15 +5717,21 @@ impl PassthroughSessionEventForwarder {
             }
             let session_id = session_id.to_owned();
             let emitted = Arc::clone(&emitted);
+            let mut account_handoff = ProducerAccountHandoff::from_environment(&session_id);
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
-                    send_daemon_session_event_best_effort(
-                        &mut client,
-                        event,
-                        &emitted,
-                        "queued passthrough event",
-                    )
-                    .await;
+                    let pending = account_handoff.refresh(&event).await;
+                    for (event, handoff) in PendingHandoff::in_order(pending, event) {
+                        let what = match handoff {
+                            Some(_) => "account handoff",
+                            None => "queued passthrough event",
+                        };
+                        send_daemon_session_event_best_effort(&mut client, event, &emitted, what)
+                            .await;
+                        if let Some(handoff) = handoff {
+                            account_handoff.numbered(handoff);
+                        }
+                    }
                 }
                 if let Err(error) = client.close().await {
                     warn!(
@@ -6151,6 +6019,20 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         .ok()
         .and_then(|raw| raw.parse::<u16>().ok())
         .unwrap_or(ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT);
+    // The boot the pid and start time count in: a supervisor reading this
+    // manifest after a host restart knows the process is gone.
+    #[cfg(target_os = "linux")]
+    let host_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    #[cfg(not(target_os = "linux"))]
+    let host_boot_id: Option<String> = None;
+    // Every field below is identity, path or version, never a secret (Agent
+    // Session Supervision M4 deliverable 4, `specs/Daemon-Hot-Upgrades.md`
+    // § Session Runner Manifest): the agent's arguments are redacted as a
+    // launch capsule's are, so an inline key or token on the command line is
+    // absent, and no environment value is written.
     let manifest = serde_json::json!({
         "schema": "agent-harbor.runner-manifest.v1",
         "pid": std::process::id(),
@@ -6158,14 +6040,29 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         // time), so a reused pid is not mistaken for the runner.
         "process_start_ticks": ah_server::session_adoption::RecorderProcess::of(std::process::id())
             .start_ticks,
+        "host_boot_id": host_boot_id,
         "session_id": args.session_id,
+        // The supervised execution this runner serves, as the daemon's launch
+        // handed it: written before the agent starts, so a daemon that lost
+        // its memory validates a reconnecting runner against the obligation's
+        // current epoch and published execution (§4 step 3).
+        "execution_epoch": args.supervision.execution_epoch,
+        "execution_id": args.supervision.execution_id,
+        // A runner is a local process: it has no native or remote substrate
+        // identity (a VM, container or provider job) of its own.
+        "substrate": { "kind": "local_process" },
         "payload_version": runtime_version,
         "payload_root": runtime_root,
         "runner_protocol_version": runner_protocol_version,
         "executable": current_exe,
         "command": args.command,
-        "args": args.args,
+        "args": ah_local_db::redact_launch_arguments(&args.args),
         "task_manager_socket": args.task_manager_socket,
+        // The daemon's stable task-manager socket, the address the control
+        // link reconnects to once `task_manager_socket` no longer answers
+        // (Agent Session Supervision §4, operator decision 2026-12-06,
+        // requirement 2); absent when the launch passed none.
+        "daemon_socket": args.supervision.daemon_socket,
         "session_socket": args.session_socket,
         // The runner's generation, and whether it is still writing: a
         // replacement starts only once this one's manifest says `final`
@@ -6225,12 +6122,24 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+mod gate;
+pub mod overload_probe;
+mod overload_resume_adoption;
+mod overload_resume_driver;
+mod overload_resume_notices;
 pub mod runner_supervision;
 mod session_containment;
 mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod passthrough_events;
+use self::passthrough_events::*;
+mod stop_signal_handover;
+pub use self::stop_signal_handover::StopSignalHandover;
+mod hand_over;
+mod memory_warning;
+use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
 use self::passthrough_questions::{bridge_questions, spawn_question_events};
 use self::terminal_status::{RecorderStop, settle_terminal_status};
@@ -6379,6 +6288,10 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
 /// number the stream has spent, including those of events still queued behind
 /// one that is stalled on a slow daemon (`specs/Live-Upgrades.md` § Stop and
 /// resume, step 5).
+///
+/// [`Self::send`] never waits for the daemon; at an account-handoff refresh
+/// point (never a terminal byte) it waits at most `ROW_READ_TIMEOUT` for one
+/// read of the session's row ([`ah_server::producer_account_handoff`]).
 struct DaemonEventForwarder {
     tx: tokio::sync::mpsc::Sender<(u64, SessionEvent)>,
     worker: tokio::task::JoinHandle<()>,
@@ -6392,6 +6305,9 @@ struct DaemonEventForwarder {
     /// first.
     accepted: Arc<std::sync::atomic::AtomicU64>,
     settled: Arc<std::sync::atomic::AtomicU64>,
+    /// The session's account handoff, numbered into this stream (boxed: the
+    /// forwarder travels by value).
+    account_handoff: Box<ProducerAccountHandoff>,
 }
 
 impl DaemonEventForwarder {
@@ -6403,6 +6319,9 @@ impl DaemonEventForwarder {
         if let Some(last_emitted) = continue_from {
             client.continue_from(last_emitted);
         }
+        let account_handoff = Box::new(ProducerAccountHandoff::from_environment(
+            client.session_id(),
+        ));
         let emitted = Arc::new(std::sync::atomic::AtomicU64::new(
             client.last_assigned_seq(),
         ));
@@ -6436,6 +6355,7 @@ impl DaemonEventForwarder {
             emitted,
             accepted,
             settled,
+            account_handoff,
         }
     }
 
@@ -6458,7 +6378,22 @@ impl DaemonEventForwarder {
         Arc::clone(&self.emitted)
     }
 
+    /// Number `event` and queue it, with the account handoff when it changed.
     fn send(&mut self, event: SessionEvent) {
+        let pending = self.account_handoff.refresh_blocking(&event);
+        for (event, handoff) in PendingHandoff::in_order(pending, event) {
+            // A handoff dropped for backpressure is not counted as written.
+            if self.queue(event) {
+                if let Some(handoff) = handoff {
+                    self.account_handoff.numbered(handoff);
+                }
+            }
+        }
+    }
+
+    /// Number `event` and queue it for the worker; `false` when the queue was
+    /// full and it was dropped (its number stays spent).
+    fn queue(&mut self, event: SessionEvent) -> bool {
         let seq = self.emitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if self.tx.try_send((seq, event)).is_err() {
             self.dropped += 1;
@@ -6468,8 +6403,10 @@ impl DaemonEventForwarder {
                     "Daemon live projection backpressure; events remain in AHR"
                 );
             }
+            false
         } else {
             self.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         }
     }
 
@@ -6649,7 +6586,16 @@ mod prevented_halts_publication_tests {
         let first = rx.try_recv().expect("the source event");
         assert!(matches!(first, SessionEvent::AntiHaltingResumeConfirmed(_)));
         let second = rx.try_recv().expect("its publication");
-        assert_eq!(second, SessionEvent::prevented_halts(1, 10));
+        assert_eq!(
+            second,
+            SessionEvent::prevented_halts(
+                vec![ah_rest_api_contract::SessionPreventedHaltLeafCount::new(
+                    "stall.interactive",
+                    1
+                )],
+                10
+            )
+        );
     }
 }
 
@@ -6850,13 +6796,21 @@ pub enum InjectedInputOrigin {
     /// a human, and known not to be, because nothing outside this process
     /// can produce it.
     OwnReplay,
+    /// The resume prompt this recorder types into a session a provider
+    /// overload stopped, and its submit key (HD-AREQ6,
+    /// `record::overload_resume_driver`). Agent Harbor's own, like
+    /// [`Self::OwnReplay`]: it neither makes the session attended nor ends
+    /// the overload-resume episode as a human's input would.
+    OverloadResume,
 }
 
 impl InjectedInputOrigin {
     fn source(self) -> OperatorInputSource {
         match self {
             InjectedInputOrigin::Remote => OperatorInputSource::Human,
-            InjectedInputOrigin::OwnReplay => OperatorInputSource::AgentHarbor,
+            InjectedInputOrigin::OwnReplay | InjectedInputOrigin::OverloadResume => {
+                OperatorInputSource::AgentHarbor
+            }
         }
     }
 }
@@ -7038,6 +6992,77 @@ fn read_input_burst() -> std::io::Result<Vec<Event>> {
     Ok(events)
 }
 
+/// Send the answers for delivered prompts the TUI injection host holds up the
+/// recorder's control link, as `PromptDeliveryAck`
+/// (`specs/Session-Lifecycle.md` § Unified Delivery). With no link there is
+/// nobody to answer: the answers are dropped, as no prompt can have arrived.
+fn send_prompt_acks(
+    tui_injection: &mut crate::notification_inject::TuiInjectionHost,
+    link: Option<&crate::recorder_control_link::RecorderControlLink>,
+) {
+    use crate::notification_inject::PromptOutcome;
+    use ah_core::task_manager_wire::{
+        PROMPT_ACK_AMBIGUOUS, PROMPT_ACK_DELIVERED, PROMPT_ACK_NOT_DELIVERED, PROMPT_ACK_PROCESSED,
+        PROMPT_ACK_UNCONFIRMED, PromptDeliveryAckPayload,
+    };
+    for ack in tui_injection.take_prompt_acks() {
+        // The launch's own prompt is no operation of the server's: its
+        // answer is this recording's to log (`specs/Configuration.md` § "The
+        // launch prompt of an `assembly` launch").
+        if ack.operation_id == crate::notification_inject::LAUNCH_PROMPT_OPERATION_ID {
+            log_launch_prompt_outcome(&ack.outcome);
+            continue;
+        }
+        let Some(link) = link else {
+            continue;
+        };
+        let (accepted, detail) = match ack.outcome {
+            PromptOutcome::Delivered => (PROMPT_ACK_DELIVERED, String::new()),
+            PromptOutcome::NotDelivered(why) => (PROMPT_ACK_NOT_DELIVERED, why),
+            PromptOutcome::Ambiguous(why) => (PROMPT_ACK_AMBIGUOUS, why),
+            PromptOutcome::Processed => (PROMPT_ACK_PROCESSED, String::new()),
+            PromptOutcome::Unconfirmed => (PROMPT_ACK_UNCONFIRMED, String::new()),
+        };
+        // Never dropped: a lost answer leaves the server holding the
+        // operation, and every later message to the session behind it.
+        link.queue_frame(TaskManagerMessage::PromptDeliveryAck(
+            PromptDeliveryAckPayload {
+                operation_id: ack.operation_id.into_bytes(),
+                accepted,
+                detail: detail.into_bytes(),
+            },
+        ));
+    }
+}
+
+/// Log what became of the launch prompt the recorder typed into the agent
+/// ([`crate::notification_inject::TuiInjectionHost::enqueue_launch_prompt`]).
+/// A prompt that was never typed, or whose submit is not confirmed, is a
+/// warning: the person who launched the session has to type it again.
+fn log_launch_prompt_outcome(outcome: &crate::notification_inject::PromptOutcome) {
+    use crate::notification_inject::PromptOutcome;
+    match outcome {
+        PromptOutcome::Delivered | PromptOutcome::Processed | PromptOutcome::Unconfirmed => info!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            ?outcome,
+            "the launch prompt was typed into the agent as a user message of its own"
+        ),
+        PromptOutcome::NotDelivered(reason) => warn!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            %reason,
+            "the launch prompt was not typed into the agent; it has to be typed again"
+        ),
+        PromptOutcome::Ambiguous(reason) => warn!(
+            component = "ah-tui",
+            operation = "launch_prompt",
+            %reason,
+            "the launch prompt was pasted into the agent, and its submit is not confirmed"
+        ),
+    }
+}
+
 /// The half of [`write_operator_input`] that does not need a PTY: stamp the
 /// attended clock, then run the composer model and say what to write.
 ///
@@ -7130,10 +7155,168 @@ fn note_human_attention(attended: &std::sync::atomic::AtomicU64) {
 fn tui_injection_screen_facts(
     session: &RecordingSession,
     question_pipe: Option<&crate::native_tui_question_pipe::RecorderQuestionPipe>,
+    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
 ) -> crate::notification_inject::ScreenFacts {
     crate::notification_inject::ScreenFacts {
         bracketed_paste: session.term_features().bracketed_paste_2004,
         question_on_screen: question_pipe.is_some_and(|pipe| pipe.question_on_screen()),
+        composer: composer_on_screen(session, declaration),
+    }
+}
+
+/// The agent's composer as its screen shows it, read by its declaration the
+/// way a live upgrade's safe checkpoint reads it ([`composer_reading`]: a dim
+/// suggestion in an empty composer reads as empty). With no declaration, or a
+/// screen it cannot read whole, the screen says nothing.
+fn composer_on_screen(
+    session: &RecordingSession,
+    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
+) -> crate::notification_inject::ComposerOnScreen {
+    use crate::notification_inject::ComposerOnScreen;
+    let Some(declaration) = declaration else {
+        return ComposerOnScreen::Unknown;
+    };
+    composer_on_screen_text(declaration, &session.visible_texts())
+}
+
+/// [`composer_on_screen`] for a screen's texts already taken.
+fn composer_on_screen_text(
+    declaration: &ah_agent_activity::LiveUpgradeDeclaration,
+    screen: &ah_recorder::screen_snapshot::ScreenText,
+) -> crate::notification_inject::ComposerOnScreen {
+    use crate::notification_inject::ComposerOnScreen;
+    match composer_reading(Some(declaration), Some(screen)) {
+        ah_agent_activity::Draft::Empty => ComposerOnScreen::Empty,
+        ah_agent_activity::Draft::Text(_) => ComposerOnScreen::Text,
+        ah_agent_activity::Draft::Unreadable => ComposerOnScreen::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod composer_on_screen_tests {
+    use super::composer_on_screen_text;
+    use crate::notification_inject::ComposerOnScreen;
+    use ah_recorder::screen_snapshot::ScreenText;
+
+    const RULE: &str = "────────────────────────────────────────";
+
+    fn screen(plain: &[&str], undimmed: &[&str]) -> ScreenText {
+        ScreenText {
+            plain: plain.join("\n"),
+            undimmed: undimmed.join("\n"),
+        }
+    }
+
+    /// The gate's screen reading (`specs/Agent-Notification-Channel.md`
+    /// § TUI injection, "The operator is not composing"): a draft the
+    /// keystroke model never saw, such as one restored after a resume, holds
+    /// injections back, and Claude Code's dim suggested prompt in an empty
+    /// composer does not, or an idle session would hold its notices and
+    /// prompts for ever.
+    #[test]
+    fn a_restored_draft_holds_and_a_dim_suggestion_does_not() {
+        let claude = ah_agent_activity::declaration_for("claude-code").expect("claude-code");
+        let restored = ["❯ fix the flaky test", RULE, "  ? for shortcuts"];
+        let restored = [&[RULE][..], &restored[..]].concat();
+        assert_eq!(
+            composer_on_screen_text(claude, &screen(&restored, &restored)),
+            ComposerOnScreen::Text,
+            "a restored draft is text in the composer"
+        );
+        let ghost = [
+            RULE,
+            "❯ Try \"refactor the auth module\"",
+            RULE,
+            "  ? for shortcuts",
+        ];
+        let ghost_undimmed = [RULE, "❯", RULE, "  ? for shortcuts"];
+        assert_eq!(
+            composer_on_screen_text(claude, &screen(&ghost, &ghost_undimmed)),
+            ComposerOnScreen::Empty,
+            "a dim suggestion is not typed text"
+        );
+        let empty = [RULE, "❯", RULE, "  ? for shortcuts"];
+        assert_eq!(
+            composer_on_screen_text(claude, &screen(&empty, &empty)),
+            ComposerOnScreen::Empty
+        );
+    }
+
+    /// Grok's boxed composer as the gate reads it after the folder-trust
+    /// dialog was answered and the preamble's turn ended (the SAC-M8 Grok run
+    /// of 2026-12-10, `issues/2026-12-09-a-key-that-answers-an-agents-startup-dialog-holds-the-typed-launch-prompt.org`):
+    /// empty, though the preamble's echo above it starts with the prompt
+    /// glyph, so the dialog's `y` the composer model still counts holds
+    /// nothing; and text in the box holds the gate.
+    #[test]
+    fn grok_s_boxed_composer_reads_empty_after_the_first_turn() {
+        let grok = ah_agent_activity::declaration_for("grok").expect("grok");
+        let wall = "─".repeat(60);
+        let top = format!("  ╭{wall}╮");
+        let bottom = format!("  ╰{wall}╯");
+        let after_turn = |input: &str| {
+            let input = format!("  │ {input:<59}│");
+            [
+                "     ❯ # Agent Harbor Environment System Instructions (Lite)",
+                "     Ready.",
+                "",
+                "     Worked for 0.7s",
+                top.as_str(),
+                input.as_str(),
+                bottom.as_str(),
+                "  Shift+Tab:mode  │  Ctrl+x:shortcuts",
+            ]
+            .join("\n")
+        };
+        let empty = after_turn("❯");
+        assert_eq!(
+            composer_on_screen_text(grok, &screen(&[&empty], &[&empty])),
+            ComposerOnScreen::Empty
+        );
+        let typed = after_turn("❯ y");
+        assert_eq!(
+            composer_on_screen_text(grok, &screen(&[&typed], &[&typed])),
+            ComposerOnScreen::Text
+        );
+    }
+
+    /// Cursor CLI 2026.11.10-731fb78's composer as the gate reads it, on the
+    /// screens the SAC-M8 harness captured after its workspace-trust dialog
+    /// was answered `a` and the preamble's turn ended (2026-12-10; the
+    /// fixtures of `ah-agent-activity`): the placeholder `Add a follow-up` is
+    /// an empty composer, so the dialog's `a` the composer model still counts
+    /// holds nothing; a typed line holds the gate; the slash-command menu
+    /// and the dialog itself cannot be read, so the model's count stands.
+    /// The undimmed text is the plain text here: Cursor CLI's draft is read
+    /// from the screen's text alone (`DraftSource::ScreenPlaceholder`).
+    #[test]
+    fn cursor_s_padded_composer_reads_empty_after_the_first_turn() {
+        let cursor = ah_agent_activity::declaration_for_software("cursor-cli").expect("cursor");
+        let read = |fixture: &str| composer_on_screen_text(cursor, &screen(&[fixture], &[fixture]));
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/idle-prompts/cursor-after-turn.screen"
+            )),
+            ComposerOnScreen::Empty
+        );
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/drafts/cursor-draft1.screen"
+            )),
+            ComposerOnScreen::Text
+        );
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/idle-prompts/cursor-slash-menu.screen"
+            )),
+            ComposerOnScreen::Unknown
+        );
+        assert_eq!(
+            read(include_str!(
+                "../../ah-agent-activity/tests/fixtures/dialogs/cursor-trust.screen"
+            )),
+            ComposerOnScreen::Unknown
+        );
     }
 }
 
@@ -9132,6 +9315,11 @@ fn deep_research_event(
 struct PassthroughFeed {
     sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
     telemetry: Option<ah_recorder::RecorderTelemetry>,
+    /// The recording's overload-resume rule (HD-AREQ6), shared by every
+    /// clone of the feed: [`forward_passthrough_session_event`] runs each
+    /// event through it, as `write_session_event_record` does on the
+    /// foreground path.
+    overload_resume: ah_recorder::overload_resume::OverloadResumeMonitor,
 }
 
 impl PassthroughFeed {
@@ -9139,7 +9327,21 @@ impl PassthroughFeed {
         sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
         telemetry: Option<ah_recorder::RecorderTelemetry>,
     ) -> Self {
-        Self { sender, telemetry }
+        Self {
+            sender,
+            telemetry,
+            overload_resume: Default::default(),
+        }
+    }
+
+    /// Run the feed's overload-resume rule under `config`
+    /// (`[anti_halting.overload_resume]`, [`RecordArgs::overload_resume`]).
+    fn with_overload_resume(
+        mut self,
+        config: ah_recorder::overload_resume::OverloadResumeConfig,
+    ) -> Self {
+        self.overload_resume = ah_recorder::overload_resume::OverloadResumeMonitor::new(config);
+        self
     }
 }
 
@@ -9158,44 +9360,12 @@ impl Drop for FinishTelemetryOnDrop {
     }
 }
 
-async fn forward_passthrough_activity(
-    feed: &PassthroughFeed,
-    events: Option<&mpsc::Sender<SessionEvent>>,
-    event: SessionEvent,
-) -> Result<()> {
-    forward_passthrough_session_event(feed, events, event, EVENT_TAG_AGENT_MESSAGE).await
-}
-
-/// Record `event` in the passthrough recording (under `event_kind_tag`) and
-/// send it to the session's event sink (the REST task-manager socket).
-async fn forward_passthrough_session_event(
-    feed: &PassthroughFeed,
-    events: Option<&mpsc::Sender<SessionEvent>>,
-    event: SessionEvent,
-    event_kind_tag: u8,
-) -> Result<()> {
-    // OpenTelemetry (M3): every event the passthrough recording records
-    // drives the session's turn model and prevented-halts count, as
-    // `write_session_event_record` does on the foreground path.
-    if let Some(telemetry) = feed.telemetry.as_ref() {
-        telemetry.observe_session_event(&event);
-    }
-    feed.sender
-        .send(ah_recorder::passthrough_recorder::SessionEventFeed {
-            tool_use_id: None,
-            event_kind_tag,
-            payload: serde_json::to_vec(&event)?,
-            expects_snapshot: false,
-        })
-        .await
-        .context("Passthrough activity feed closed")?;
-    if let Some(events) = events {
-        events.send(event).await.context("Passthrough daemon event feed closed")?;
-    }
-    Ok(())
-}
-
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // This backend runs only on Windows (`recording_backend` in ah-cli),
+    // where a launch has no stop-signal handling to hand over; release it
+    // anyway, so a launch's handling never outlives the start of its
+    // recorder on any backend.
+    args.stop_signal_handover.release().await;
     let terminal_status_sink = args.terminal_status.clone();
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
@@ -9279,7 +9449,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         ));
     }
     // Every process of a session carries its id, whatever launched the
-    // recording. It is what `ah agent monitor`, `ah agent list-background`
+    // recording. It is what `ah agent notifications`, `ah agent list-background`
     // and the rest resolve the session from without a flag, and it is the
     // tag the crash-recovery sweep matches in a process's **kernel**
     // environment when a descendant has double-forked away from every other
@@ -9331,7 +9501,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             capture_sink.path.to_string_lossy().into_owned(),
         ));
     }
-    env_vars.extend(usage_timing_declaration(
+    env_vars.extend(notification_reads_declaration(
         passthrough_notification_socket.as_deref(),
         passthrough_capture_sink.as_ref().map(|sink| sink.path.as_path()),
         passthrough_nested,
@@ -9582,6 +9752,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         "AH_RECORDER_IPC_SOCKET".into(),
         hook_socket.to_string_lossy().into_owned(),
     ));
+    // The gate link, for a launcher child only (`gate::link_env`); none for
+    // a remote command-exec recording, whose command cannot reach it.
+    #[cfg(unix)]
+    let gate_link_child = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(unix)]
+    if remote_command_socket.is_none() {
+        let depth = ah_recorder::gate_link::LauncherDepth::PtyChild;
+        env_vars.extend(gate::link_env(&hook_server, &args, depth, &gate_link_child));
+    }
 
     // The `#!/usr/bin/env NAME` agent the shim was injected for starts as
     // `env` would start it (see `env_script_spawn` above).
@@ -9628,6 +9807,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     &supervision,
                     args.runner_manifest.as_deref(),
                     session_id,
+                    args.supervision.daemon_sockets(),
                 ),
                 questions: None,
             })
@@ -9645,6 +9825,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         None
     };
 
+    // HD-AREQ6: episodes the recorder before this one left open.
+    let abandoned_resumes = overload_resume_adoption::left_open(
+        args.out_file.as_deref(),
+        args.adoption.adopted.is_some(),
+    );
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
@@ -9704,6 +9889,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             .await
             .context("Failed to start passthrough recorder")?,
     };
+    #[cfg(unix)]
+    if let Some(pid) = recorder.child_pid() {
+        gate_link_child.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
     if local_agent {
         session_containment.adopt(recorder.child_pid());
     }
@@ -9821,7 +10010,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             Some(session_watcher_stop_notice.clone()),
         ),
         passthrough_telemetry.clone(),
-    );
+    )
+    .with_overload_resume(args.overload_resume.clone().unwrap_or_default());
     // The start profile above claims no request capture, because none is
     // attached yet; the forwarder records the capturing profile once one is.
     let attached_capability = (!passthrough_no_monitoring).then(|| {
@@ -9839,19 +10029,28 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // proxy's as the hub forwards them, and the agent's transcript's (the
     // fallback).
     let (usage_input_tx, usage_input_rx) = mpsc::unbounded_channel::<PassthroughUsageInput>();
+    // The transcript fallback reads Claude Code's `message.usage`.
+    let transcript_usage = matches!(
+        recorder_watcher_agent_type,
+        Some(ah_core::AgentType::ClaudeCode)
+    );
+    // Each usage record the recorder sees itself tells the hub's feed of a
+    // request; only an agent whose transcript is read has such records in a
+    // remote launch, so only it waits on them.
+    let local_requests = transcript_usage.then(crate::live_usage_feed::LocalRequests::new);
     let usage_feed_task = tokio::spawn(run_passthrough_usage_feed(
         usage_input_rx,
-        spawn_remote_usage_feed(args.remote_usage.as_ref(), args.session_id.as_deref()),
+        spawn_remote_usage_feed(
+            args.remote_usage.as_ref(),
+            args.session_id.as_deref(),
+            local_requests.clone(),
+        ),
         feed_tx.clone(),
         event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
         session_watcher_stop.clone(),
+        local_requests,
     ));
-    // The transcript fallback reads Claude Code's `message.usage`.
-    let transcript_usage_tx = matches!(
-        recorder_watcher_agent_type,
-        Some(ah_core::AgentType::ClaudeCode)
-    )
-    .then(|| usage_input_tx.clone());
+    let transcript_usage_tx = transcript_usage.then(|| usage_input_tx.clone());
     let llm_request_forwarder = passthrough_notification_socket.map(|socket| {
         tokio::spawn(forward_captured_llm_requests(
             socket,
@@ -9907,6 +10106,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
             None;
         let activity = hook_activity;
+        forward_overload_resume_closes(&hook_feed, hook_events.as_ref(), abandoned_resumes).await;
         // LRC-AREQ2: a launch whose own arguments name the session it
         // continues (`codex resume <uuid>`, `opencode --session <id>`)
         // reports that id now, marked as coming from the launch arguments,
@@ -9937,6 +10137,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     });
                     events.extend(hook_attribution.take_events());
                     forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
+                    // HD-AREQ6: an episode past its schedule's span.
+                    let overdue = hook_feed.overload_resume.abandon_overdue();
+                    forward_overload_resume_closes(&hook_feed, hook_events.as_ref(), overdue).await;
                 },
                 command = hook_rx.recv() => match command {
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
@@ -10002,6 +10205,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             "the passthrough recorder hosts no TUI injection; queued events stay queued".into(),
                         ));
                     }
+                    Some(ah_recorder::ipc::IpcCommand::LaunchPrompt { response_tx, .. }) => {
+                        // Nothing here can type at the agent's prompt
+                        // boundary: refused, so the launch keeps the prompt
+                        // in the agent's first turn.
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the passthrough recorder types no launch prompt".into(),
+                        ));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::LaunchPromptAgentStarted { response_tx, .. }) => {
+                        // It held no launch prompt (above), so there is no
+                        // hold to start.
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the passthrough recorder holds no launch prompt".into(),
+                        ));
+                    }
                     Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
                         // A deep-research brief of this session
                         // (Public-Telemetry-Badges), under the recorder's own
@@ -10054,6 +10272,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                 ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns())
                             }
                             Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::Gate { report, response_tx }) => {
+                        // A report from the gate link (`gate`).
+                        let event = ah_recorder::ipc::gate_event(&report, gate::now_ms());
+                        let response = match event {
+                            Ok(event) => match forward_passthrough_session_event(&hook_feed, hook_events.as_ref(), event, EVENT_TAG_SESSION_INFO).await {
+                                Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
+                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                            },
+                            Err(reason) => {
+                                warn!(%reason, "gate report refused");
+                                ah_recorder::ipc::Response::error(reason)
+                            }
                         };
                         let _ = response_tx.send(response);
                     }
@@ -10291,6 +10524,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             break;
                         }
                     }
+                    // T0, once more after the watcher's channel closed: a
+                    // watcher that failed closed clears its follow flag only
+                    // a moment before it closes the channel, which a tick
+                    // rarely lands in. Every event it sent has been applied.
+                    let state_events = apply_to_state_feed(
+                        watcher_state_feed.as_deref(),
+                        &codex_activity,
+                        |feed, _| feed.observe_followed(true),
+                    );
+                    forward_state_feed_events(&feed_tx, structured_event_tx.as_ref(), state_events)
+                        .await;
                     // Rule 3's decisions taken in the watcher's last passes,
                     // after the agent exited and the hook task stopped
                     // draining them; they go with the transcript's last events.
@@ -10305,51 +10549,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         }
     }
 
-    // M10: record the live monitor's session events (resume confirmations)
-    // in the recording and on the REST socket. The recorder stops native
-    // producers when the child exits (`session_watcher_stop`) and waits for
-    // their feed senders to close, so this one closes on the same signal.
+    // M10: record the live monitor's session events (resume confirmations,
+    // hand-overs) in the recording and on the REST socket, until the stop
+    // signal (`hand_over::spawn_anti_halting_forwarder`).
     let anti_halting_forwarder = anti_halting_bridge.as_ref().map(|_| {
-        let mut events = anti_halting_events_rx;
-        let feed = feed_tx.clone();
-        let sink = event_forwarder.as_ref().map(|forwarder| forwarder.sender());
-        let stop = session_watcher_stop.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(100));
-            loop {
-                tokio::select! {
-                    event = events.recv() => match event {
-                        Some(event) => {
-                            if let Err(error) = forward_passthrough_session_event(
-                                &feed,
-                                sink.as_ref(),
-                                event,
-                                EVENT_TAG_SESSION_INFO,
-                            )
-                            .await
-                            {
-                                warn!(%error, "Failed to record an anti-halting session event");
-                            }
-                        }
-                        None => break,
-                    },
-                    _ = tick.tick() => {
-                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            while let Ok(event) = events.try_recv() {
-                                let _ = forward_passthrough_session_event(
-                                    &feed,
-                                    sink.as_ref(),
-                                    event,
-                                    EVENT_TAG_SESSION_INFO,
-                                )
-                                .await;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        })
+        hand_over::spawn_anti_halting_forwarder(
+            anti_halting_events_rx,
+            feed_tx.clone(),
+            event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
+            session_watcher_stop.clone(),
+            anti_halting_input.clone(),
+        )
     });
 
     // Passthrough mode has its own event loop and therefore must install the
@@ -10603,10 +10813,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let exit_state = apply_to_state_feed(state_feed.as_deref(), &activity, |_, _| {
         vec![ah_agent_activity::Signal::AgentExited]
     });
-    let terminal_status = settle_terminal_status(
+    // A supervised session's exit 0 is published as a wait for the manager
+    // (Agent Session Supervision SS-15): the wait's events precede the status.
+    let terminal_end = settle_terminal_status(
         result.exit_status.code,
         result.exit_status.signaled,
         passthrough_stopped_because.get().copied(),
+        args.supervision.serves_supervised_launch(),
         terminal_status_sink.as_ref(),
     );
     if let Some(forwarder) = &event_forwarder {
@@ -10615,11 +10828,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         for event in exit_state.into_iter().filter(|event| !is_recording_only(event)) {
             forwarder.send(event, "exit activity state").await;
         }
-        let event = SessionEvent::status(
-            terminal_status,
-            chrono::Utc::now().timestamp_millis() as u64,
-        );
-        forwarder.send(event, "terminal status event").await;
+        for event in terminal_end.events(chrono::Utc::now().timestamp_millis() as u64) {
+            forwarder.send(event, "terminal status event").await;
+        }
     }
     if let Some(forwarder) = event_forwarder {
         forwarder.finish().await;
@@ -11410,6 +11621,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         "Output configuration"
     );
 
+    // HD-AREQ6: episodes the recorder before this one left open.
+    let abandoned_resumes =
+        overload_resume_adoption::left_open(out_file.as_deref(), args.adoption.adopted.is_some());
     // Create AHR writer (only if output file is specified)
     let writer = if let Some(ref path) = out_file {
         let writer_config = WriterConfig::default().with_brotli_quality(args.brotli_q);
@@ -11428,6 +11642,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Set up IPC server for snapshot notifications (always needed for UI interaction)
     let (scoped_ipc_socket, socket_path, ipc_server, mut ipc_rx) =
         setup_recorder_ipc_socket(current_byte_offset.clone()).await?;
+    // The token the launch this recorder wraps presents with its launch
+    // prompt (`ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV`): handed to the
+    // child through the environment, which `ah agent start` removes before
+    // the agent starts, so only that launch can have a prompt typed.
+    let launch_prompt_token = uuid::Uuid::new_v4().simple().to_string();
+    env::set_var(
+        ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV,
+        &launch_prompt_token,
+    );
 
     info!("IPC server started, socket: {:?}", socket_path);
     debug!(
@@ -11458,10 +11681,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     if let Some(socket_path) = notification_socket_path.as_ref() {
         pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));
     }
-    pty_config.env_vars.extend(usage_timing_declaration(
+    pty_config.env_vars.extend(notification_reads_declaration(
         notification_socket_path.as_deref(),
         capture_notification_sink.as_ref().map(|sink| sink.path.as_path()),
         notification_nested,
+    ));
+    // HD-AREQ7: this recorder resumes, so it declares the turn-hold cap.
+    pty_config.env_vars.extend(overload_resume_driver::max_turn_hold_declaration(
+        notification_socket_path.is_some() || capture_notification_sink.is_some(),
+        notification_nested,
+        args.overload_resume.as_ref(),
     ));
     let tool_result_snapshot_delay_ms = env::var("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS")
         .ok()
@@ -11832,6 +12061,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Inbound answers for a parked native-TUI question: a human's (M14) or the
     // Manager's, each tagged with who gave it.
     let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<QuestionAnswer>();
+    // `InterruptTurn` from the task manager: type the agent's interrupt keys
+    // (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    let (tm_interrupt_tx, mut tm_interrupt_rx) = mpsc::unbounded_channel::<()>();
+    // `SendPromptOperation` from the task manager: a delivered message to type
+    // at the agent's prompt boundary (`specs/Session-Lifecycle.md` § Unified
+    // Delivery), through the TUI injection gate.
+    let (tm_prompt_tx, mut tm_prompt_rx) =
+        mpsc::unbounded_channel::<ah_core::task_manager_wire::PromptOperationPayload>();
+    let interrupt_keys = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(|software| software.interrupt_keys());
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
@@ -11893,6 +12135,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // launched the recording.
     if let Some(session_id) = args.session_id.as_ref() {
         pty_config.env_vars.push(("AH_SESSION_ID".into(), session_id.clone()));
+    }
+    // The gate link, for a launcher child only (`gate::link_env`), whom the
+    // command supervisor (the PTY child) starts.
+    #[cfg(unix)]
+    let gate_link_child = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(unix)]
+    {
+        let depth = ah_recorder::gate_link::LauncherDepth::UnderPtyChild;
+        let link = gate::link_env(&ipc_server, &args, depth, &gate_link_child);
+        pty_config.env_vars.extend(link);
     }
     // OpenTelemetry export (M1): see the passthrough path above.
     if let Some(trace) = ah_recorder::trace_context::SessionTrace::from_process_env() {
@@ -11958,7 +12210,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 use crate::recorder_control_link as link;
                 let manifest = args.runner_manifest.as_deref();
                 let spool = runner_supervision::report_spool(&supervision, manifest, session_id);
-                Some(link::RecorderControlLink::spawn_reporting(
+                Some(link::RecorderControlLink::spawn_supervised(
                     link::LinkConfig {
                         socket: PathBuf::from(task_manager_socket),
                         session_id: session_id.clone(),
@@ -11973,8 +12225,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         resize: session_resize_tx.clone(),
                         prepare: tm_prepare_tx.clone(),
                         answer: tm_answer_tx.clone(),
+                        interrupt: tm_interrupt_tx.clone(),
+                        prompt: Some(tm_prompt_tx.clone()),
                     },
                     spool,
+                    args.supervision.daemon_sockets(),
                 ))
             }
             (Some(_), None) => {
@@ -12027,6 +12282,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // the main loop on their own channel so they are written with
     // `EVENT_TAG_SESSION_INFO`, like the monitor's own events.
     let (silence_event_tx, mut silence_event_rx) = mpsc::unbounded_channel::<SessionEvent>();
+    // The guard's soft-limit warning is a session fact too (memory_warning.rs).
+    let _memory_warning_listener = record_memory_warnings(silence_event_tx.clone());
     // Authoritative question content the proxy extracted upfront (the earliest
     // signal): the notification listener forwards `QuestionAsked` notifications
     // here, and the main loop hands them to the native-TUI question pipe so it
@@ -12045,6 +12302,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // knows whether a wrapper can be built. See
     // `superseding_monitoring_capability`.
     let notification_capture_attached = Arc::new(AtomicBool::new(false));
+    // HD-AREQ6: the overload-resume driver's way to the capture's provider
+    // probe, over the notification connection the listener below makes.
+    let overload_probe_link = overload_probe::OverloadProbeLink::default();
+    // H7 D6: the one overload-resume rule, shared with the silence policy;
+    // an episode it closes as exhausted is published on the channel.
+    let overload_resume_rule = overload_resume_notices::rule(args.overload_resume.as_ref());
+    overload_resume_notices::spawn_exhaustion_alarm(
+        &overload_resume_rule,
+        args.proxy_silence_notifier.as_ref().map(ProxySilenceNotifierHandle::notifier),
+    );
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -12062,7 +12329,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             Arc::clone(&attended_at_ns),
             unattended_session_reason,
             open_stall_incidents.clone(),
-        );
+        )
+        .with_overload_resume(overload_resume_rule.clone());
         let silence_event_tx = silence_event_tx.clone();
         let silence_notifier = args
             .proxy_silence_notifier
@@ -12089,6 +12357,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .map(|repo| repo.join(ah_command_trace_server::anti_halting::DEFAULT_EVIDENCE_DIR));
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let notification_capture_attached = notification_capture_attached.clone();
+        let overload_probe_link = overload_probe_link.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
         let defer_tool_results_to_gemini_tui_boundaries =
@@ -12108,8 +12377,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     client.responder(),
                 ));
             }
-            if client.is_some() {
+            if let Some(client) = client.as_ref() {
                 notification_capture_attached.store(true, Ordering::SeqCst);
+                overload_probe_link.attach(client.overload_prober());
             } else {
                 warn!("Failed to attach to the request capture's notification socket or sink");
             }
@@ -12351,8 +12621,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             let _ = llm_request_event_tx.send(usage);
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
-                            let _ = llm_request_event_tx
-                                .send(session_event_from_rate_limit_absorbed(&data));
+                            for event in session_events_from_rate_limit_absorbed(&data) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
+                        }
+                        // HD-AREQ6: a hand-off the proxy delivered, or the
+                        // answer that ended its held sequence. Written in
+                        // order with the LLM requests; the writer opens the
+                        // overload-resume episode when the turn then ends.
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::OverloadHold(data)) => {
+                            let _ = llm_request_event_tx.send(session_event_from_overload_hold(&data));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
                             if let Some(event) = session_event_from_spend_signal(&data)
@@ -12603,6 +12881,34 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     };
 
+    // A recorded launch fed from a pipe gives the agent that pipe itself
+    // (specs/CLI/direct-launchers.md § "One-shot launches fail fast"): a
+    // caller such as a warm one-shot session writes its questions there.
+    // portable-pty would close it on the way to the PTY child, so it is
+    // offered on a private socket the supervisor takes it from
+    // (`ah_proc_contain::stdin_handoff`). A `--non-interactive` launch keeps
+    // its closed stdin, and a terminal, `/dev/null` or a file is not handed
+    // over: the agent keeps the terminal as its input, as before.
+    #[cfg(unix)]
+    if !args.non_interactive {
+        use std::os::fd::AsFd as _;
+        let stdin = std::io::stdin();
+        if ah_proc_contain::stdin_handoff::is_a_stream_from_a_caller(stdin.as_fd()) {
+            let address = ah_proc_contain::stdin_handoff::offer(stdin.as_fd())
+                .context("offer the recorded launch's piped standard input to its agent")?;
+            match address.to_str() {
+                Some(address) => pty_config.env_vars.push((
+                    ah_proc_contain::stdin_handoff::STDIN_HANDOFF_ENV.to_owned(),
+                    address.to_owned(),
+                )),
+                None => anyhow::bail!(
+                    "the recorded launch's standard input socket path is not UTF-8: {}",
+                    address.display()
+                ),
+            }
+        }
+    }
+
     // The baseline of the session cgroup is taken, and recorded, before the
     // agent starts; the PTY child joins the cgroup before it executes.
     pty_config.session_cgroup_join = session_containment.prepare();
@@ -12614,6 +12920,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         } else {
             "Failed to spawn command in PTY"
         })?;
+    #[cfg(unix)]
+    if let Some(pid) = recorder.child_pid() {
+        gate_link_child.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
     session_containment.adopt(recorder.child_pid());
 
     info!("Command spawned, starting capture");
@@ -13037,6 +13347,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         writer,
         Some(recording_terminal_state.clone()),
     );
+    // HD-AREQ6: the overload-resume rule runs under the launcher's
+    // `[anti_halting.overload_resume]`, set before any session event is
+    // written through it.
+    session.set_overload_resume(overload_resume_rule);
     session.attach_backlog(pty_backlog);
     #[cfg(unix)]
     if let Some(channel) = supervisor_stop {
@@ -13462,11 +13776,27 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             live_config,
             recorded_agent_short_name(&args),
         );
+        // The workspace tools behind leader `t`, `g` and `e`
+        // (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2):
+        // `[workspace-tools]`, each tool run through `ah session run` in this
+        // session, opened in the multiplexer this pane runs in (or hosted by
+        // the viewer without one). The workspace is the post-record viewer's
+        // (`recorded_session_workspace`: `--repo`, else the working
+        // directory); a recording with no session id gets a port that
+        // reports every tool not configured.
+        switchable.set_workspace_tools(crate::workspace_tools::workspace_tools_for_session(
+            &deps.settings,
+            args.session_id.as_deref(),
+            crate::workspace_tools::recorded_session_workspace(args.repo.as_deref()),
+        ));
         // The status row's gutter matches the agent's own rows and its
         // changes segment follows the launch's snapshot mode
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
+        // A built-in indicator the agent already shows on its own screen is
+        // hidden from the native row (SVSB-AREQ16, ACM-AREQ2).
+        switchable.set_agent_screen_facts(facts.agent_screen_facts);
         // A contributed status row widget's plugin is told the recorded
         // session (`specs/Plugin-Framework.md` § Per-viewer slot content).
         switchable.set_viewed_session(args.session_id.clone());
@@ -13603,6 +13933,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
         .context("Failed to set up SIGHUP handler")?;
+    // This recorder handles the stop signals from here on: take them over
+    // from the launch, which handled them from before it registered the
+    // session row (G5). Released only now, so no stop signal in between has
+    // its default action and leaves the row `running`.
+    args.stop_signal_handover.release().await;
     // The old runner's request to stand down (`SIGUSR1`): only a runner that
     // adopted a session reads it, so a plain runner keeps the default
     // disposition.
@@ -13745,6 +14080,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // RA-M4b: no timer of its own. The loop sleeps to the model's next look
     // (the poll's deadline or the countdown's minute) and wakes on an answer.
 
+    // Pumps the panes of workspace tools the live viewer hosts itself.
+    let mut hosted_view_tick = tokio::time::interval(std::time::Duration::from_millis(30));
+    hosted_view_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
@@ -13757,6 +14096,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         &mut daemon_client,
         initial_attribution,
     );
+    for closed in &abandoned_resumes {
+        record_overload_resume_event(&session, closed, &mut agent_event_idx);
+    }
     // The last cache report recorded; a repeat of it is not recorded again.
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
     let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
@@ -13801,8 +14143,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // agent's transcript is the fallback.
     let mut usage_feed = crate::live_usage_feed::LiveUsageFeed::new();
     let usage_session_id = args.session_id.clone();
-    let mut remote_usage_rx =
-        spawn_remote_usage_feed(args.remote_usage.as_ref(), args.session_id.as_deref());
+    // Each transcript record tells the hub's feed of a request (see
+    // `spawn_remote_usage_feed`).
+    let local_requests = transcript_usage_agent.then(crate::live_usage_feed::LocalRequests::new);
+    let mut remote_usage_rx = spawn_remote_usage_feed(
+        args.remote_usage.as_ref(),
+        args.session_id.as_deref(),
+        local_requests.clone(),
+    );
+    // Whether the hub's feed delivered a record (the drain's idle wait).
+    let mut remote_usage_delivered = false;
     let mut usage_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut llm_request_events_written: usize = 0;
@@ -13815,6 +14165,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // `recv_until_closed`.
     let mut tm_inject_open = true;
     let mut tm_answer_open = true;
+    let mut tm_interrupt_open = true;
     let mut tm_signal_open = true;
     let mut session_resize_open = true;
     let mut silence_event_open = true;
@@ -13827,6 +14178,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // are drawn at most once per `LIVE_FRAME_INTERVAL`, whatever has arrived
     // by then, and the loop spends the time between them on the next events.
     let mut frame_pacer = crate::frame_pacer::FramePacer::new(LIVE_FRAME_INTERVAL);
+    // HD-AREQ6: the overload-resume episodes of this session, driven from
+    // this loop: the schedule's wakes, the provider probe, the prompt typed
+    // as Agent Harbor's input, and the human-input and session-end stops
+    // (`overload_resume_driver`).
+    let mut overload_resume = overload_resume_driver::OverloadResumeDriver::new(
+        session.overload_resume().clone(),
+        overload_probe_link.clone(),
+        Duration::from_millis(initial_input_submit_delay_ms),
+    );
     'relay: loop {
         trace!("Main loop tick start");
         if !std::mem::take(&mut quiet_wake) {
@@ -13857,11 +14217,44 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             break;
         }
 
+        // HD-AREQ6: input a human typed (the last round's arm stamped the
+        // attended clock) ends an open overload-resume episode.
+        if let Some(closed) = overload_resume.observe_attention(
+            attended_at_ns.load(Ordering::Acquire),
+            overload_resume_driver::now_ms(),
+        ) {
+            record_overload_resume_event(&session, &closed, &mut agent_event_idx);
+        }
+
         // Handle all events in unified tokio select (truly event-driven). The
         // flush sleep follows the current block's first-record timestamp, so its
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
+        // Answers for delivered prompts go up the control link as soon as
+        // any arm of the previous pass produced them.
+        send_prompt_acks(&mut tui_injection, control_link.as_ref());
+        // A launch prompt that was not typed says so on the session's status
+        // row (`specs/Configuration.md` § "The launch prompt of an
+        // `assembly` launch"), until the person submits something.
+        if let Some((switchable, _, _)) = viewer_setup.as_mut() {
+            if switchable.set_launch_prompt_notice(tui_injection.launch_prompt_notice()) {
+                needs_redraw = true;
+            }
+        }
+        // Operator input held while a prompt's submit was confirmed, when a
+        // turn start confirmed it.
+        let released = tui_injection.take_released_input();
+        if !released.is_empty() {
+            write_operator_input(
+                &mut session,
+                &mut tui_injection,
+                &attended_at_ns,
+                OperatorInputSource::Human,
+                &released,
+            );
+        }
         let tui_submit_due = tui_injection.submit_due();
+        let tui_verify_due = tui_injection.verify_due();
         // While the relay defers a frame for a terminal still taking the last
         // one, the `drained` arm brings the loop back instead: waking it each
         // interval would only have the frame deferred again. Once the
@@ -14287,6 +14680,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         // every row but the status bar's.
                                         viewer_config.terminal_cols = width;
                                         viewer_config.terminal_rows = height;
+                                        // A tool the viewer hosts follows the
+                                        // terminal too (no-op without one).
+                                        switchable.resize_interactive_panes(width, height);
                                         let view_model = switchable.native_mut();
                                         view_model.terminal_cols = width;
                                         view_model.terminal_rows = height;
@@ -14534,15 +14930,43 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // queue may hold something unoffered or the daemon holds no wait
                     // for it (RA-M4).
                     _ = tui_offer_tick.tick(), if tui_injection.needs_offer_ticks() => {
-                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                        // A delivered prompt goes first; the offer waits while
+                        // one does (`TuiInjectionHost::maybe_offer`).
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
+                        if let Some((paste, pending)) =
+                            tui_injection.next_prompt_paste(std::time::Instant::now(), screen)
+                        {
+                            if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                                let view_model = switchable.native_mut();
+                                view_model.refocus_on_agent_input();
+                                update_row_metadata_with_autofollow(view_model, viewer_config);
+                                needs_redraw = true;
+                            }
+                            let written = session.write_input(&paste).is_ok();
+                            tui_injection.prompt_paste_outcome(pending, written, tokio::time::Instant::now());
+                        }
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
                         tui_injection.maybe_offer(std::time::Instant::now(), screen);
+                    }
+                    // A delivered message for the agent: held for its prompt
+                    // boundary and typed by the arm above.
+                    Some(prompt) = tm_prompt_rx.recv() => {
+                        match String::from_utf8(prompt.operation_id) {
+                            Ok(operation_id) => {
+                                let text = String::from_utf8_lossy(&prompt.prompt).into_owned();
+                                tui_injection.enqueue_prompt(operation_id, text, std::time::Instant::now());
+                            }
+                            Err(error) => {
+                                warn!(component = "ah-tui", operation = "tui_inject", %error, "ignoring a prompt operation whose id is not UTF-8");
+                            }
+                        }
                     }
                     // TUI injection: the injector claimed a notice. It is typed only if
                     // the gate is still open now — checked and written in this one
                     // step of the loop, so no operator keystroke lands in between —
                     // and on the same InjectInput path task-manager frames take.
                     Some(event) = tui_injection.next_event() => {
-                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
                         if let Some((paste, pending)) =
                             tui_injection.handle_event(event, std::time::Instant::now(), screen)
                         {
@@ -14564,6 +14988,43 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     } => {
                         tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
+                    }
+                    // HD-AREQ6: an overload-resume wake is due, its probe
+                    // answered, or its prompt's submit key is due.
+                    step = overload_resume.next_step() => {
+                        let bracketed_paste = session.term_features().bracketed_paste_2004;
+                        for action in overload_resume.on_step(
+                            step,
+                            overload_resume_driver::now_ms(),
+                            bracketed_paste,
+                        ) {
+                            match action {
+                                overload_resume_driver::ResumeAction::Record(event) => {
+                                    record_overload_resume_event(&session, &event, &mut agent_event_idx);
+                                }
+                                overload_resume_driver::ResumeAction::Type(bytes) => {
+                                    write_injected_input(
+                                        &mut session,
+                                        &mut tui_injection,
+                                        &attended_at_ns,
+                                        InjectedInputOrigin::OverloadResume,
+                                        &bytes,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // A delivered prompt's submit is confirmed by its composer,
+                    // as `fleet-campaign send` confirms its Enter: the submit key
+                    // again while the text stays, up to three presses.
+                    _ = async {
+                        match tui_verify_due {
+                            Some(due) => tokio::time::sleep_until(due).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        let composer = composer_on_screen(&session, recorded_declaration);
+                        tui_injection.verify(std::time::Instant::now(), composer, |bytes| session.write_input(bytes).is_ok());
                     }
                     // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
                     injected = recv_until_closed(&mut tm_inject_rx, &mut tm_inject_open, "task manager inject") => {
@@ -14616,6 +15077,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                                 None => {
                                     warn!(?deliverer, "this recording has no native-TUI question pipe for the answer");
+                                }
+                            }
+                        }
+                    }
+                    // An interrupt of the agent's turn: its interrupt keys, typed as a
+                    // person's ("Esc to interrupt"). An agent with none is not sent a
+                    // guess; the task manager does not send one for it.
+                    interrupt = recv_until_closed(&mut tm_interrupt_rx, &mut tm_interrupt_open, "task manager interrupt") => {
+                        if interrupt.is_some() {
+                            match interrupt_keys {
+                                Some(keys) => {
+                                    debug!("interrupting the agent's turn with its interrupt keys");
+                                    write_operator_input(
+                                        &mut session,
+                                        &mut tui_injection,
+                                        &attended_at_ns,
+                                        OperatorInputSource::Human,
+                                        keys,
+                                    );
+                                }
+                                None => {
+                                    warn!("an interrupt of the turn arrived for an agent with no known interrupt keys; nothing was typed");
                                 }
                             }
                         }
@@ -14858,7 +15341,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     } => {
                         match remote_usage {
                             Some(record) => {
-                                if let Some(event) = usage_feed.offer_proxy(record) {
+                                remote_usage_delivered = true;
+                                // LRC-AREQ1, "Record numbers": a hole in the
+                                // remote proxy's numbers is written as a gap
+                                // marker first.
+                                for event in usage_feed.offer_remote(record) {
                                     write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
                             }
@@ -14909,6 +15396,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 if let Some(record) =
                                     transcript_usage_record(&ev, usage_session_id.as_deref())
                                 {
+                                    if let Some(requests) = &local_requests {
+                                        requests.seen();
+                                    }
                                     usage_feed.offer_transcript(record, std::time::Instant::now());
                                 }
                             }
@@ -15339,15 +15829,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                                 }
 
-                                let terminal_status = settle_terminal_status(code, signaled, recorder_stop, terminal_status_sink.as_ref());
+                                // A supervised session's exit 0 is published as a wait for
+                                // the manager (Agent Session Supervision SS-15): the wait's
+                                // events precede the status.
+                                let terminal_end = settle_terminal_status(code, signaled, recorder_stop, args.supervision.serves_supervised_launch(), terminal_status_sink.as_ref());
                                 // Send exit status event if SSE streaming is enabled
                                 if daemon_client.daemon.is_some() {
-                                    let status_event = SessionEvent::status(
-                                        terminal_status,
-                                        recorder_event_timestamp(),
-                                    );
-                                    if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
-                                        warn!("Failed to send exit status event: {}", e);
+                                    for status_event in terminal_end.events(recorder_event_timestamp()) {
+                                        if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
+                                            warn!("Failed to send exit status event: {}", e);
+                                        }
                                     }
                                 }
 
@@ -15909,6 +16400,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             needs_redraw |= switchable.tick_account();
                         }
                     }
+                    // A workspace tool the viewer hosts itself (no external
+                    // multiplexer, `specs/TUI-PRD.md` § Task Window and
+                    // Workspace Tools): its PTY is drained into its view, and
+                    // the view closes once its process has ended and its last
+                    // frame was drawn. The tick runs only while one is hosted.
+                    _ = hosted_view_tick.tick(), if viewer_setup
+                        .as_ref()
+                        .is_some_and(|(switchable, _, _)| switchable.has_hosted_views()) => {
+                        if let Some((switchable, _, _)) = &mut viewer_setup {
+                            needs_redraw |= switchable.pump_and_reap_editors();
+                        }
+                    }
                     // An answer or a pushed change: the redraw below takes the flag.
                     _ = async {
                         match &account_answers {
@@ -16119,6 +16622,57 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             };
                             let _ = response_tx.send(response);
                         }
+                            Some(ah_recorder::ipc::IpcCommand::LaunchPrompt { token, text, response_tx }) => {
+                                // The launch's own prompt (`ah agent start`,
+                                // before the agent starts): typed at the
+                                // boundary after the agent's first turn, by the
+                                // delivered-prompt arm of this loop. Only from
+                                // the launch this recorder handed its token to.
+                                let taken = tui_injection.enqueue_launch_prompt(&launch_prompt_token, &token, text);
+                                let response = match taken {
+                                    Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                    Err(reason) => {
+                                        warn!(component = "ah-tui", operation = "launch_prompt", %reason, "refused a launch prompt");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::LaunchPromptAgentStarted { token, response_tx }) => {
+                                // The launch that handed over the launch
+                                // prompt starts the agent: the prompt's hold
+                                // bound starts now, not at the hand-over.
+                                let response = match tui_injection.launch_prompt_agent_started(&launch_prompt_token, &token, std::time::Instant::now()) {
+                                    Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                    Err(reason) => {
+                                        warn!(component = "ah-tui", operation = "launch_prompt", %reason, "refused the agent's start report");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::Gate { report, response_tx }) => {
+                                // A report from the gate link (`gate`), sent
+                                // on to the daemon like every session event.
+                                let response = match ah_recorder::ipc::gate_event(&report, gate::now_ms()) {
+                                    Ok(event) => {
+                                        let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
+                                        agent_event_idx = agent_event_idx.saturating_add(1);
+                                        match written {
+                                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                                Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                            },
+                                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        warn!(%reason, "gate report refused");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
                             Some(ah_recorder::ipc::IpcCommand::Shutdown) => {
                                 info!("Received IPC shutdown command");
                                 break;
@@ -16272,23 +16826,38 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     .await;
     // LRC-AREQ1: the remote proxy's last records may still be on their way
     // through the hub; take them until the feed is quiet, then count the
-    // transcript records no proxy reported.
+    // transcript records no proxy reported. A feed that waits on the
+    // recorder's requests asks the hub now, and is given longer before its
+    // first record (`REMOTE_USAGE_FIRST_DRAIN_IDLE`).
     if let Some(mut rx) = remote_usage_rx.take() {
+        if let Some(requests) = &local_requests {
+            requests.ending();
+        }
         let deadline = tokio::time::Instant::now() + REMOTE_USAGE_DRAIN_MAX;
         while let Ok(Some(record)) = tokio::time::timeout(
-            REMOTE_USAGE_DRAIN_IDLE
+            remote_usage_drain_idle(local_requests.is_some(), remote_usage_delivered)
                 .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
             rx.recv(),
         )
         .await
         {
-            if let Some(event) = usage_feed.offer_proxy(record) {
+            remote_usage_delivered = true;
+            for event in usage_feed.offer_remote(record) {
                 write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
             }
         }
     }
     for event in usage_feed.flush() {
         write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
+    }
+    // HD-AREQ6: the session ended, after the notices queued before the end
+    // were recorded (an answer among them closes the episode for what it
+    // is): an episode still open closes as `session_ended`. A hand-over is
+    // not the session's end; the next runner records the rest.
+    if !handed_over {
+        if let Some(closed) = overload_resume.session_ended(overload_resume_driver::now_ms()) {
+            record_overload_resume_event(&session, &closed, &mut agent_event_idx);
+        }
     }
     llm_request_events_written =
         llm_request_events_written.saturating_add(drained_llm_request_events);
@@ -16535,6 +17104,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     }
 
+    // Prompts still held were not delivered; say so before the link closes.
+    tui_injection.abandon_prompts();
+    send_prompt_acks(&mut tui_injection, control_link.as_ref());
+
     // The end record (§3.3) goes with the last frames.
     runner_supervision::stop_heartbeats(runner_heartbeats).await;
     let end_report = session_containment.finish_and_report();
@@ -16609,12 +17182,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // M5: workspace root for the post-record click-to-open viewer. Recomputed
         // here because the earlier `workspace_root` binding is moved into the
         // session-event forwarding task above.
-        let viewer_workspace_root: Option<PathBuf> = args
-            .repo
-            .as_deref()
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .and_then(|p| p.canonicalize().ok());
+        let viewer_workspace_root: Option<PathBuf> =
+            crate::workspace_tools::recorded_session_workspace(args.repo.as_deref());
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,
@@ -16667,6 +17236,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 Vec::new()
             },
             workspace_root: viewer_workspace_root.clone(),
+            // The recorded session's workspace tools, opened from the status
+            // row's chips in its workspace (`viewer_workspace_root`), as the
+            // live recorder opens them: the session ended, but its workspace
+            // stays the tools' working directory until branch cleanup
+            // (`specs/TUI-PRD.md` § Task Window and Workspace Tools).
+            workspace_tools_session_id: args.session_id.clone(),
             // Post-record playback is a local session with no REST server, so the
             // Share popup (M12) has no live mint/list/revoke seam here.
             session_share_api: None,
@@ -18313,6 +18888,7 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
             account_popup: false,
+            new_conversation: true,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
@@ -19033,282 +19609,7 @@ mod session_backlog_tests {
 mod session_socket_tests;
 
 #[cfg(test)]
-mod paste_payload_tests {
-    use super::{build_paste_payload, decode_initial_input, split_initial_input_submit};
-    use std::io::Write;
-
-    /// Create a per-user test log file to avoid PermissionDenied errors when
-    /// multiple users run tests on the same machine. The `/tmp` sticky bit
-    /// prevents overwriting files owned by other users, so we isolate logs
-    /// into a user-specific subdirectory.
-    fn create_test_log(name: &str) -> std::fs::File {
-        let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-        let dir = format!("/tmp/ah-test-logs-{}", user);
-        std::fs::create_dir_all(&dir).expect("create per-user test log directory");
-        std::fs::File::create(format!("{}/{}.log", dir, name)).expect("create test log file")
-    }
-
-    /// DS-141: When the agent has enabled bracketed paste (ESC[?2004h),
-    /// the payload must be wrapped in ESC[200~ / ESC[201~ markers.
-    #[test]
-    fn bracketed_paste_wraps_in_markers() {
-        let mut log = create_test_log("paste_payload_bracketed");
-
-        let payload = build_paste_payload("hello\nworld", true);
-
-        writeln!(log, "Payload bytes: {:?}", payload).unwrap();
-        writeln!(log, "Payload len: {}", payload.len()).unwrap();
-
-        // ESC[200~ = 6 bytes, "hello\nworld" = 11 bytes, ESC[201~ = 6 bytes
-        assert_eq!(payload.len(), 6 + 11 + 6);
-        assert!(
-            payload.starts_with(b"\x1b[200~"),
-            "must start with ESC[200~"
-        );
-        assert!(payload.ends_with(b"\x1b[201~"), "must end with ESC[201~");
-
-        // The inner content must be the raw text bytes (no transformation)
-        let inner = &payload[6..payload.len() - 6];
-        assert_eq!(inner, b"hello\nworld");
-
-        writeln!(log, "PASS: bracketed paste wraps correctly").unwrap();
-    }
-
-    /// DS-141: When the agent has NOT enabled bracketed paste, the payload
-    /// is just the raw text bytes with no markers.
-    #[test]
-    fn no_bracket_sends_raw_text() {
-        let mut log = create_test_log("paste_payload_raw");
-
-        let payload = build_paste_payload("hello\nworld", false);
-
-        writeln!(log, "Payload: {:?}", payload).unwrap();
-
-        assert_eq!(payload, b"hello\nworld");
-        // Must NOT contain ESC[200~ or ESC[201~
-        assert!(
-            !payload.windows(6).any(|w| w == b"\x1b[200~" || w == b"\x1b[201~"),
-            "raw payload must not contain bracketed paste markers"
-        );
-
-        writeln!(log, "PASS: no-bracket sends raw text").unwrap();
-    }
-
-    #[test]
-    fn initial_input_decodes_control_byte_escapes() {
-        let mut log = create_test_log("initial_input_decoding");
-
-        let payload = decode_initial_input("\\r\\n\\t\\\\\\x1b");
-        writeln!(log, "Decoded payload: {:?}", payload).unwrap();
-
-        assert_eq!(payload, b"\r\n\t\\\x1b");
-    }
-
-    #[test]
-    fn initial_input_splits_trailing_submit_key() {
-        let (text, submit) = split_initial_input_submit(b"hello\r".to_vec());
-        assert_eq!(text, b"hello");
-        assert_eq!(submit, Some(b'\r'));
-
-        let (text, submit) = split_initial_input_submit(b"hello".to_vec());
-        assert_eq!(text, b"hello");
-        assert_eq!(submit, None);
-    }
-
-    /// DS-142: Empty paste text must not crash. With bracketed mode, the
-    /// payload should contain just the two markers (12 bytes). Without
-    /// bracketed mode, the payload should be empty.
-    #[test]
-    fn empty_paste_produces_empty_or_markers_only() {
-        let mut log = create_test_log("paste_payload_empty");
-
-        let bracketed = build_paste_payload("", true);
-        writeln!(
-            log,
-            "Bracketed empty: {:?} (len={})",
-            bracketed,
-            bracketed.len()
-        )
-        .unwrap();
-        assert_eq!(bracketed, b"\x1b[200~\x1b[201~");
-        assert_eq!(bracketed.len(), 12);
-
-        let raw = build_paste_payload("", false);
-        writeln!(log, "Raw empty: {:?} (len={})", raw, raw.len()).unwrap();
-        assert!(raw.is_empty());
-
-        writeln!(log, "PASS: empty paste handled correctly").unwrap();
-    }
-
-    /// DS-141: Pre-allocation must be tight — no wasted capacity for the
-    /// non-bracketed path, and exactly +12 for the bracketed path.
-    #[test]
-    fn large_paste_pre_allocation() {
-        let mut log = create_test_log("paste_payload_prealloc");
-
-        let text = "x".repeat(4096);
-
-        let bracketed = build_paste_payload(&text, true);
-        writeln!(log, "Bracketed len: {}", bracketed.len()).unwrap();
-        assert_eq!(bracketed.len(), 4096 + 12);
-
-        let raw = build_paste_payload(&text, false);
-        writeln!(log, "Raw len: {}", raw.len()).unwrap();
-        assert_eq!(raw.len(), 4096);
-
-        writeln!(log, "PASS: pre-allocation correct for large paste").unwrap();
-    }
-
-    /// DS-143: Both terminal setup paths enable bracketed paste.
-    ///
-    /// `TerminalConfig::minimal()` has `bracketed_paste: false` by default,
-    /// but record.rs overrides it to `true` before calling `setup_terminal()`.
-    /// `TerminalConfig::default()` (used by the dashboard loop) has
-    /// `bracketed_paste: true` out of the box.
-    ///
-    /// This test verifies both paths to prevent a regression where bracketed
-    /// paste would silently stop working on one of the two launch paths.
-    #[test]
-    fn bracketed_paste_enabled_on_both_terminal_paths() {
-        let mut log = create_test_log("paste_both_paths");
-
-        // Path 1: TerminalConfig::default() — used by dashboard_loop.rs
-        let default_config = crate::terminal::TerminalConfig::default();
-        writeln!(
-            log,
-            "default config bracketed_paste={}",
-            default_config.bracketed_paste
-        )
-        .unwrap();
-        assert!(
-            default_config.bracketed_paste,
-            "TerminalConfig::default() must have bracketed_paste=true"
-        );
-
-        // Path 2: TerminalConfig::minimal() + override — used by record.rs
-        // record.rs explicitly sets `config.bracketed_paste = true` after
-        // creating a minimal config. Verify the minimal base starts false
-        // and that the override makes it true.
-        let minimal_config = crate::terminal::TerminalConfig::minimal();
-        writeln!(
-            log,
-            "minimal config bracketed_paste={}",
-            minimal_config.bracketed_paste
-        )
-        .unwrap();
-        assert!(
-            !minimal_config.bracketed_paste,
-            "TerminalConfig::minimal() must start with bracketed_paste=false"
-        );
-
-        let mut record_config = crate::terminal::TerminalConfig::minimal();
-        record_config.bracketed_paste = true;
-        writeln!(
-            log,
-            "record config (after override) bracketed_paste={}",
-            record_config.bracketed_paste
-        )
-        .unwrap();
-        assert!(
-            record_config.bracketed_paste,
-            "record.rs path must enable bracketed_paste after override"
-        );
-
-        writeln!(log, "PASS: both terminal paths enable bracketed paste").unwrap();
-    }
-
-    /// DS-141: Multi-byte UTF-8 content (e.g. emoji, CJK) must be forwarded
-    /// without corruption. The payload length is in bytes, not characters.
-    #[test]
-    fn multi_byte_utf8_content() {
-        let mut log = create_test_log("paste_payload_utf8");
-
-        // "Hello 🌍" = 6 ASCII bytes + 4 bytes (U+1F30D) = 10 bytes
-        let text = "Hello 🌍";
-        assert_eq!(text.len(), 10, "sanity check: UTF-8 byte length");
-
-        let bracketed = build_paste_payload(text, true);
-        writeln!(log, "Bracketed UTF-8 payload len: {}", bracketed.len()).unwrap();
-        assert_eq!(bracketed.len(), 10 + 12);
-
-        // Verify the inner bytes decode back to the original string
-        let inner = &bracketed[6..bracketed.len() - 6];
-        let decoded = std::str::from_utf8(inner).expect("inner must be valid UTF-8");
-        assert_eq!(decoded, text);
-
-        let raw = build_paste_payload(text, false);
-        let decoded_raw = std::str::from_utf8(&raw).expect("raw must be valid UTF-8");
-        assert_eq!(decoded_raw, text);
-
-        writeln!(log, "PASS: multi-byte UTF-8 forwarded correctly").unwrap();
-    }
-
-    /// DS-132: Large paste (~3KB) completes without freeze or timeout.
-    ///
-    /// `build_paste_payload` must handle payloads up to several kilobytes
-    /// efficiently. This test generates a ~3KB paste payload and verifies
-    /// the payload is constructed within a reasonable time.
-    #[test]
-    fn large_paste_completes_without_timeout() {
-        let mut log = create_test_log("paste_large_3kb");
-
-        // Generate ~3KB of paste content (60-char lines × 50 lines ≈ 3KB).
-        let line = "A".repeat(60);
-        let content: String = (0..50).map(|i| format!("{}{:03}\n", &line[..57], i)).collect();
-        let content_len = content.len();
-        writeln!(log, "Content size: {} bytes", content_len).unwrap();
-        assert!(
-            (2500..=4000).contains(&content_len),
-            "test content should be ~3KB, got {} bytes",
-            content_len
-        );
-
-        let start = std::time::Instant::now();
-
-        // Build bracketed payload.
-        let bracketed = build_paste_payload(&content, true);
-        let bracketed_elapsed = start.elapsed();
-
-        // Build raw payload.
-        let raw = build_paste_payload(&content, false);
-        let total_elapsed = start.elapsed();
-
-        writeln!(
-            log,
-            "Bracketed: {} bytes in {:?}, Raw: {} bytes, Total: {:?}",
-            bracketed.len(),
-            bracketed_elapsed,
-            raw.len(),
-            total_elapsed
-        )
-        .unwrap();
-
-        // Verify correctness.
-        assert_eq!(
-            bracketed.len(),
-            content_len + 12,
-            "bracketed payload = content + 12 bytes of ESC markers"
-        );
-        assert_eq!(raw.len(), content_len, "raw payload = content bytes only");
-
-        // Verify content is intact.
-        let inner = &bracketed[6..bracketed.len() - 6];
-        assert_eq!(
-            inner,
-            content.as_bytes(),
-            "bracketed inner must match content"
-        );
-
-        // Verify timing — must complete within 1 second (generous).
-        assert!(
-            total_elapsed < std::time::Duration::from_secs(1),
-            "3KB paste must complete in < 1s, took {:?}",
-            total_elapsed
-        );
-
-        writeln!(log, "PASS: large paste completed in {:?}", total_elapsed).unwrap();
-    }
-}
+mod paste_payload_tests;
 
 #[cfg(test)]
 mod headless_pane_filter_tests {
@@ -20109,638 +20410,10 @@ mod passthrough_session_event_forwarder_tests {
 }
 
 #[cfg(test)]
-mod daemon_session_client_migration_tests {
-    //! N2b coverage: the migrated `send_sse_event` routes `SessionEvent`s
-    //! through the M9 `DaemonSessionClient` and the events land in the
-    //! daemon's `events.ahr`. Reverting the migration breaks this test
-    //! because the legacy code path bypasses the daemon entirely.
+mod daemon_session_client_migration_tests;
 
-    use super::{daemon_spawn_args_for_recording, send_sse_event};
-    use ah_rest_api_contract::types::{SessionEvent, SessionStatus};
-    use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
-    use ah_server::client::EnsureDaemonOptions;
-    use ah_server::pidfile::{DaemonPidFile, write_pid_file_atomic};
-    use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
-    use chrono::Utc;
-    use std::path::PathBuf;
-    use std::time::Duration;
-
-    #[test]
-    fn test_daemon_spawn_args_launch_unified_daemon_child() {
-        let (spawn_args, _spawn_env) = daemon_spawn_args_for_recording();
-        let args = spawn_args
-            .iter()
-            .map(|arg| arg.to_string_lossy().to_string())
-            .collect::<Vec<_>>();
-
-        assert!(
-            args.windows(3).any(|window| window[0] == "daemon"
-                && window[1] == "serve"
-                && window[2] == "--daemon-child"),
-            "daemon session client must spawn the unified daemon, got {args:?}"
-        );
-        assert!(
-            args.windows(2).any(|window| window[0] == "--log-file" && !window[1].is_empty()),
-            "daemon child spawn args should include a log file"
-        );
-        assert!(
-            args.windows(2).any(|window| window[0] == "--rest-port" && window[1] == "0"),
-            "recording auto-daemons should use an OS-assigned REST port, got {args:?}"
-        );
-        assert!(
-            args.windows(2).any(|window| window[0] == "--pid-file" && !window[1].is_empty()),
-            "daemon child spawn args should pin the PID file path"
-        );
-        assert!(
-            args.windows(2)
-                .any(|window| window[0] == "--control-sock" && !window[1].is_empty()),
-            "daemon child spawn args should pin the control socket path"
-        );
-        assert!(
-            args.windows(2)
-                .any(|window| window[0] == "--task-manager-sock" && !window[1].is_empty()),
-            "daemon child spawn args should pin the task-manager socket path"
-        );
-    }
-
-    struct InProcDaemon {
-        _tmp: tempfile::TempDir,
-        pid_file: PathBuf,
-        control_sock: PathBuf,
-        task_manager_sock: PathBuf,
-        recordings_dir: PathBuf,
-    }
-
-    impl InProcDaemon {
-        fn new() -> Self {
-            let tmp = tempfile::tempdir().expect("tmpdir");
-            let pid_file = tmp.path().join("daemon.pid");
-            let control_sock = tmp.path().join("daemon.sock");
-            let task_manager_sock = tmp.path().join("tm.sock");
-            let recordings_dir = tmp.path().join("recordings");
-            std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
-            Self {
-                _tmp: tmp,
-                pid_file,
-                control_sock,
-                task_manager_sock,
-                recordings_dir,
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    struct InProcDaemonHandles {
-        pid_file: PathBuf,
-        control_sock: PathBuf,
-        task_manager_sock: PathBuf,
-        recordings_dir: PathBuf,
-    }
-
-    impl From<&InProcDaemon> for InProcDaemonHandles {
-        fn from(d: &InProcDaemon) -> Self {
-            Self {
-                pid_file: d.pid_file.clone(),
-                control_sock: d.control_sock.clone(),
-                task_manager_sock: d.task_manager_sock.clone(),
-                recordings_dir: d.recordings_dir.clone(),
-            }
-        }
-    }
-
-    async fn run_inproc_daemon(env: InProcDaemonHandles) -> anyhow::Result<()> {
-        let InProcDaemonHandles {
-            pid_file,
-            control_sock,
-            task_manager_sock,
-            recordings_dir,
-        } = env;
-        let aggregator = RecordingAggregator::new(recordings_dir);
-        let mut control_listener = ah_ipc::IpcListener::bind(&control_sock)?;
-        let mut tm_listener = ah_ipc::IpcListener::bind(&task_manager_sock)?;
-
-        // On Unix, `IpcListener::bind` creates a socket file at the given
-        // path, so the daemon-client's `read_pid_file` poll - which waits
-        // for `task_manager_sock.exists()` before dialing - observes the
-        // socket coming online. On Windows the listener is a named pipe and
-        // no file is ever created at the filesystem path, so that poll would
-        // spin until timeout. Drop placeholder marker files so the poll sees
-        // the sockets as published, faithfully emulating the Unix daemon.
-        #[cfg(windows)]
-        {
-            let _ = std::fs::File::create(&control_sock);
-            let _ = std::fs::File::create(&task_manager_sock);
-        }
-
-        let pid_contents = DaemonPidFile {
-            pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            started_at: Utc::now().to_rfc3339(),
-            control_sock: control_sock.clone(),
-            task_manager_sock: Some(task_manager_sock.clone()),
-            ..Default::default()
-        };
-        write_pid_file_atomic(&pid_file, &pid_contents)?;
-
-        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
-
-        tokio::spawn(async move {
-            while let Ok(stream) = tm_listener.accept().await {
-                let agg = aggregator.clone();
-                tokio::spawn(async move {
-                    let _ = agg.handle_connection(stream).await;
-                });
-            }
-        });
-
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        Ok(())
-    }
-
-    fn make_inproc_client(env: &InProcDaemon, session_id: &str) -> DaemonSessionClient {
-        let handles = InProcDaemonHandles::from(env);
-        DaemonSessionClient::open_for_tests(
-            session_id.to_string(),
-            env.pid_file.clone(),
-            env.control_sock.clone(),
-            move |_opts: EnsureDaemonOptions| {
-                let handles = handles.clone();
-                Box::pin(async move {
-                    let _ = run_inproc_daemon(handles).await;
-                    Ok(())
-                })
-            },
-        )
-    }
-
-    async fn wait_for_event_count(
-        events_path: &std::path::Path,
-        expected: usize,
-        timeout: Duration,
-    ) -> Vec<SessionEvent> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if events_path.exists() {
-                if let Ok(events) = reconstruct_session_events(events_path) {
-                    if events.len() >= expected {
-                        return events;
-                    }
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                let got = if events_path.exists() {
-                    reconstruct_session_events(events_path).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                panic!(
-                    "timed out waiting for {expected} events at {}; got {} so far",
-                    events_path.display(),
-                    got.len()
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// The fake child only supplies PTY ownership; watcher parsing, fusion,
-    /// IPC transport and the daemon AHR writer are real.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn record_direct_fusion_routes_tool_use_into_daemon_events_ahr() {
-        use ah_recorder::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
-        let env = InProcDaemon::new();
-        let session_id = "sess-direct-fusion";
-        let mut client = Some(super::DaemonEventForwarder::new(
-            make_inproc_client(&env, session_id),
-            None,
-        ));
-        let writer = AhrWriter::create(
-            env._tmp.path().join("recording.ahr"),
-            WriterConfig::default(),
-        )
-        .unwrap();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PtyEvent>();
-        drop(tx);
-        let mut session = RecordingSession::new(
-            None,
-            std::thread::spawn(|| Ok(())),
-            Box::new(super::fm1_recorder_fusion_tests::NoopChildKiller),
-            rx,
-            Some(writer),
-            None,
-        );
-        session.enable_fusion_buffer(super::FusionConfig::default());
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/dual_ui/codex.rollout.jsonl");
-        let events = super::fm1_recorder_fusion_tests::drain_codex_events(fixture).await;
-        assert!(!events.is_empty());
-        let mut tool_names = std::collections::HashMap::new();
-        let mut projector = ah_agents::NativeSessionApiProjector::default();
-        for event in &events {
-            super::feed_direct_session_file_event(
-                &mut session,
-                &mut tool_names,
-                &mut projector,
-                &mut client,
-                event,
-            )
-            .await;
-        }
-        session.flush_fusion_all().unwrap();
-        session.finalize().await.unwrap();
-        send_sse_event(
-            &mut client,
-            SessionEvent::status(
-                SessionStatus::Completed,
-                Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await
-        .unwrap();
-        client.take().unwrap().close().await.unwrap();
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        let events = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let events = reconstruct_session_events(&events_path).unwrap_or_default();
-                if matches!(events.last(), Some(SessionEvent::Status(status)) if status.status == SessionStatus::Completed) { break events; }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }).await.expect("daemon must persist final status barrier");
-        let log = super::session_metadata_tests::write_test_log(
-            "record_direct_fusion_routes_tool_use_into_daemon_events_ahr",
-            &format!("{events:#?}"),
-        );
-        assert!(
-            events.iter().any(|event| matches!(event, SessionEvent::ToolUse(tool)
-            if tool.timestamp > 1_000_000_000_000)),
-            "tool_use in milliseconds missing; log={}",
-            log.display()
-        );
-        assert!(
-            events.iter().any(|event| matches!(event, SessionEvent::Log(_))),
-            "agent log missing; log={}",
-            log.display()
-        );
-    }
-
-    /// The native old runner of a failed hand-over keeps its daemon connection
-    /// until the outcome is known (so the daemon's disconnected-recorder grace
-    /// does not stop the session while the new runner starts), says why it
-    /// failed with a reason code on that connection, and then closes it and
-    /// exits `EX_TEMPFAIL`. The daemon is the real aggregator and event writer.
-    ///
-    /// The rollback that follows the failure (§ Failure and rollback) has
-    /// nothing to restore here (no state directory), so it fails at once; the
-    /// daemon is then told why, with the command that resumes the agent's own
-    /// session by hand, and that the session ended `interrupted`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client() {
-        let env = InProcDaemon::new();
-        let session_id = "sess-handover-failed";
-        let mut forwarder =
-            super::DaemonEventForwarder::new(make_inproc_client(&env, session_id), None);
-        let emitted = forwarder.emitted_counter();
-        forwarder.send(SessionEvent::status(SessionStatus::Running, 1));
-        // What the manifest's last sequence is read from: the queue has reached
-        // the client, and the connection is still open.
-        forwarder.drain().await;
-        assert!(emitted.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-
-        let outcome = super::SuccessorOutcome::Failed(
-            crate::runner_handover::HandoverFailure::SuccessorExited,
-            Vec::new(),
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let context = crate::runner_handover::HandoverContext {
-            session_id: session_id.into(),
-            generation: 1,
-            manifest_path: dir.path().join("s.json"),
-            environment: Vec::new(),
-            session_socket: dir.path().join("s.sock"),
-            recording: None,
-            pty: (80, 24),
-            workspace: None,
-            command: "ah".into(),
-            args: Vec::new(),
-            software: "claude".into(),
-            recorder: Default::default(),
-            resume_launch: None,
-            launch_sandbox: None,
-            own_exe: None,
-            rollback: false,
-        };
-        let plan = crate::runner_handover::StopPlan {
-            handoff_file: dir.path().join("s.handoff.json"),
-            quit: Vec::new(),
-            clear_input: Vec::new(),
-            program: "ah".into(),
-            native_session_id: "native-1".into(),
-            previous_agent: None,
-        };
-        let slot = super::RecorderTerminalStatus::default();
-        let error = super::conclude_native_handover(
-            &context,
-            &plan,
-            &[],
-            Some(forwarder),
-            outcome,
-            Some(&slot),
-        )
-        .await
-        .expect_err("a failed hand-over is an error");
-        // The rollback failed too, so the session ended: the launch hosting
-        // this runner keeps the terminal status `interrupted` and is not told
-        // the session went on under another runner.
-        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
-        assert!(
-            !slot.handed_over(),
-            "a failed rollback leaves no hand-over mark"
-        );
-        let exit = error
-            .downcast_ref::<crate::runner_handover::RunnerExit>()
-            .expect("it ends the runner with EX_TEMPFAIL");
-        assert_eq!(exit.code, crate::runner_handover::EX_TEMPFAIL);
-
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        let events = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let events = reconstruct_session_events(&events_path).unwrap_or_default();
-                if events.iter().any(|event| matches!(event,
-                    SessionEvent::SessionActivityObservation(o) if o.name == b"session.upgrade.failed"))
-                {
-                    break events;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the daemon must record the failure");
-        let payload = events
-            .iter()
-            .find_map(|event| match event {
-                SessionEvent::SessionActivityObservation(o)
-                    if o.name == b"session.upgrade.failed" =>
-                {
-                    Some(o.payload.clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
-            serde_json::json!({ "reason": "successor-exited" })
-        );
-
-        // The rollback could not go on: the daemon is told, and the session
-        // ends `interrupted`.
-        let events = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let events = reconstruct_session_events(&events_path).unwrap_or_default();
-                if events.iter().any(|event| {
-                    matches!(event,
-                    SessionEvent::Status(status) if status.status == SessionStatus::Interrupted)
-                }) {
-                    break events;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the daemon must record that the session ended interrupted");
-        let failed = events
-            .iter()
-            .find_map(|event| match event {
-                SessionEvent::SessionActivityObservation(o)
-                    if o.name == b"session.upgrade.rollback_failed" =>
-                {
-                    Some(o.payload.clone())
-                }
-                _ => None,
-            })
-            .expect("the rollback's failure is recorded");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&failed).unwrap(),
-            serde_json::json!({
-                "reason": "native-files-not-restored",
-                "resume_command": "claude --resume native-1",
-            })
-        );
-    }
-
-    /// A daemon that accepts the recorder's connections and never reads them:
-    /// one too slow to read (a blocked event loop). The only stand-in in the
-    /// test below: it is the real client over a real socket, and what is
-    /// under test is how the runner reads its own numbering while the daemon
-    /// stalls it.
-    async fn run_stalled_daemon(env: InProcDaemonHandles) -> anyhow::Result<()> {
-        let InProcDaemonHandles {
-            pid_file,
-            control_sock,
-            task_manager_sock,
-            ..
-        } = env;
-        let mut control_listener = ah_ipc::IpcListener::bind(&control_sock)?;
-        let mut tm_listener = ah_ipc::IpcListener::bind(&task_manager_sock)?;
-        write_pid_file_atomic(
-            &pid_file,
-            &DaemonPidFile {
-                pid: std::process::id(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                started_at: Utc::now().to_rfc3339(),
-                control_sock: control_sock.clone(),
-                task_manager_sock: Some(task_manager_sock.clone()),
-                ..Default::default()
-            },
-        )?;
-        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok(stream) = tm_listener.accept().await {
-                held.push(stream);
-            }
-        });
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        Ok(())
-    }
-
-    /// `last_emitted_frame_seq` is exact: it covers an event whose send is
-    /// stalled on a daemon that does not read, because the event is numbered
-    /// when it is queued. Read after the flush, as it was, the count lagged by
-    /// the event in flight, the successor's first event took that event's
-    /// number, and the daemon, which drops a sequence it has seen, lost one of
-    /// the two (the "drain() undercount" of the LU-M6 hand-off).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn last_emitted_frame_seq_counts_an_event_whose_send_is_stalled() {
-        let env = InProcDaemon::new();
-        let handles = InProcDaemonHandles::from(&env);
-        let client = DaemonSessionClient::open_for_tests(
-            "sess-stalled".to_string(),
-            env.pid_file.clone(),
-            env.control_sock.clone(),
-            move |_opts: EnsureDaemonOptions| {
-                let handles = handles.clone();
-                Box::pin(async move {
-                    let _ = run_stalled_daemon(handles).await;
-                    Ok(())
-                })
-            },
-        );
-        let mut forwarder = super::DaemonEventForwarder::new(client, None);
-        let emitted = forwarder.emitted_counter();
-        // Larger than the socket's buffers, so its write cannot finish while
-        // the daemon does not read.
-        let big = "x".repeat(32 * 1024 * 1024);
-        forwarder.send(SessionEvent::log(
-            ah_rest_api_contract::SessionLogLevel::Info,
-            big,
-            None,
-            1,
-        ));
-        // What the hand-over waits for before it reads the number: the queue to
-        // be sent, which a stalled daemon does not allow, so it gives up at its
-        // bound and not after a fixed pause.
-        let started = std::time::Instant::now();
-        forwarder.drain().await;
-        assert!(
-            started.elapsed() >= Duration::from_secs(4),
-            "{:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            emitted.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the event in flight is numbered: the successor must start after it"
-        );
-    }
-
-    /// The count covers the events still queued behind a stalled one, not only
-    /// the one in flight: they are numbered when accepted, so the successor
-    /// starts after all of them even though the worker never reached them and
-    /// `drain` gave up.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn last_emitted_frame_seq_counts_events_queued_behind_a_stalled_one() {
-        let env = InProcDaemon::new();
-        let handles = InProcDaemonHandles::from(&env);
-        let client = DaemonSessionClient::open_for_tests(
-            "sess-stalled-queue".to_string(),
-            env.pid_file.clone(),
-            env.control_sock.clone(),
-            move |_opts: EnsureDaemonOptions| {
-                let handles = handles.clone();
-                Box::pin(async move {
-                    let _ = run_stalled_daemon(handles).await;
-                    Ok(())
-                })
-            },
-        );
-        let mut forwarder = super::DaemonEventForwarder::new(client, Some(10));
-        let emitted = forwarder.emitted_counter();
-        let big = "x".repeat(32 * 1024 * 1024);
-        forwarder.send(SessionEvent::log(
-            ah_rest_api_contract::SessionLogLevel::Info,
-            big,
-            None,
-            1,
-        ));
-        // Let the worker take the first and stall in its flush.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        forwarder.send(SessionEvent::status(SessionStatus::Running, 2));
-        forwarder.send(SessionEvent::status(SessionStatus::Running, 3));
-        assert_eq!(
-            emitted.load(std::sync::atomic::Ordering::SeqCst),
-            13,
-            "10 from the predecessor, then the stalled event and the two queued behind it"
-        );
-    }
-
-    /// `drain` waits for the queue to be sent and no longer than that: with a
-    /// healthy daemon it returns as soon as the events are through, with no
-    /// fixed pause.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn drain_returns_once_the_queued_events_are_sent() {
-        let env = InProcDaemon::new();
-        let session_id = "sess-drain-prompt";
-        let mut forwarder =
-            super::DaemonEventForwarder::new(make_inproc_client(&env, session_id), None);
-        for n in 1..=3 {
-            forwarder.send(SessionEvent::status(SessionStatus::Running, n));
-        }
-        let started = std::time::Instant::now();
-        forwarder.drain().await;
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            forwarder.emitted_counter().load(std::sync::atomic::Ordering::SeqCst),
-            3
-        );
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        wait_for_event_count(&events_path, 3, Duration::from_secs(10)).await;
-    }
-
-    /// A deliberately unread bounded channel models a stalled socket writer;
-    /// the producer's real queue path must stay nonblocking and count overflow.
-    #[tokio::test]
-    async fn recorder_daemon_backpressure_never_blocks_the_producer() {
-        let log = std::env::temp_dir().join(format!(
-            "recorder-backpressure-{}.log",
-            uuid::Uuid::new_v4()
-        ));
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let mut client = super::DaemonEventForwarder {
-            tx,
-            worker: tokio::spawn(async {}),
-            dropped: 0,
-            emitted: Default::default(),
-            accepted: Default::default(),
-            settled: Default::default(),
-        };
-        for _ in 0..100 {
-            client.send(SessionEvent::status(SessionStatus::Running, 1));
-        }
-        std::fs::write(&log, format!("dropped={}\n", client.dropped)).unwrap();
-        assert_eq!(client.dropped, 99, "{}", log.display());
-        client.close().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
-        let env = InProcDaemon::new();
-        let session_id = "sess-record-1";
-        let mut client = Some(super::DaemonEventForwarder::new(
-            make_inproc_client(&env, session_id),
-            None,
-        ));
-
-        let status_event =
-            SessionEvent::status(SessionStatus::Running, Utc::now().timestamp_millis() as u64);
-        send_sse_event(&mut client, status_event).await.expect("send");
-
-        let completed_event = SessionEvent::status(
-            SessionStatus::Completed,
-            Utc::now().timestamp_millis() as u64,
-        );
-        send_sse_event(&mut client, completed_event).await.expect("send");
-
-        // Drain pending events to disk.
-        if let Some(c) = client.take() {
-            c.close().await.expect("close");
-        }
-
-        let events_path = events_ahr_path(&env.recordings_dir, session_id);
-        let events = wait_for_event_count(&events_path, 2, Duration::from_secs(10)).await;
-        assert_eq!(events.len(), 2, "expected exactly two status events");
-        match (&events[0], &events[1]) {
-            (SessionEvent::Status(first), SessionEvent::Status(second)) => {
-                assert_eq!(first.status, SessionStatus::Running);
-                assert_eq!(second.status, SessionStatus::Completed);
-            }
-            other => panic!("unexpected event variants: {other:?}"),
-        }
-    }
-}
+#[cfg(test)]
+mod hand_over_recording_tests;
 
 #[cfg(test)]
 mod fm1_recorder_fusion_tests {
@@ -21291,6 +20964,12 @@ struct SessionStateFeed {
     /// Whether the ledger's classes have been made known: once the watcher
     /// follows the agent's main transcript (Session-Activity-States.md T0).
     classes_observed: bool,
+    /// Whether the watcher's flag has been seen set: a flag that clears
+    /// after it means the watcher stopped following (it failed closed).
+    seen_followed: bool,
+    /// Whether the ledger's classes have been withdrawn because the watcher
+    /// stopped following the main transcript (T0): for good.
+    classes_withdrawn: bool,
     /// What to write to the recording only, before the next events the feed
     /// emits: each applied line's ledger projection, and the rebuild's
     /// report (Session-Activity-States.md T10).
@@ -21458,6 +21137,8 @@ impl SessionStateFeed {
             last_tick_ms: 0,
             followed,
             classes_observed: false,
+            seen_followed: false,
+            classes_withdrawn: false,
             to_record: Vec::new(),
             incomplete_rebuild: None,
         };
@@ -21541,11 +21222,29 @@ impl SessionStateFeed {
     /// A runner whose rebuild is incomplete (T10) makes them known only at a
     /// quiescent turn end, which the step this runs in checks against the
     /// session's record ([`Self::step`]); here it only arms that check.
+    ///
+    /// A watcher that stops following after it followed (it failed closed and
+    /// cleared its flag) has the classes withdrawn, once and for good: they
+    /// return to unobservable rather than keep the ledger's last counts, and
+    /// nothing here makes them known again.
     fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
-        if self.classes_observed
-            || !drained
-            || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.classes_withdrawn {
+            return Vec::new();
+        }
+        let following = self.followed.load(std::sync::atomic::Ordering::Relaxed);
+        if self.seen_followed && !following {
+            self.classes_withdrawn = true;
+            self.incomplete_rebuild = None;
+            warn!(
+                "the session watcher no longer follows the agent's main transcript; the task \
+                 ledger's classes are unobservable from here"
+            );
+            return vec![ah_agent_activity::Signal::ClassesWithdrawn(
+                ah_agent_activity::ClaudeTaskLedger::observability(),
+            )];
+        }
+        self.seen_followed |= following;
+        if self.classes_observed || !drained || !following {
             return Vec::new();
         }
         if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
@@ -22498,6 +22197,71 @@ mod deep_research_event_tests {
                 "{missing:?}"
             );
         }
+    }
+}
+
+/// The recorder's mapping of the proxy's held-sequence notices to the AHR
+/// `ProxyOverloadHold` event (HD-AREQ6): each phase keeps its spelling, an
+/// `ended` notice carries its `answered` outcome, and a `failed` notice (an
+/// error that answered a request of a sequence that goes on) has no
+/// outcome. A phase or an outcome a newer proxy adds is written as
+/// `unknown`.
+#[cfg(test)]
+mod overload_hold_mapping_tests {
+    use super::*;
+    use ah_core::expected_events_client::{
+        OverloadHoldData, overload_hold_outcomes, overload_hold_phases,
+    };
+
+    fn mapped(phase: u8, outcome: u8) -> (String, String) {
+        let data = OverloadHoldData {
+            sequence_id: b"seq".to_vec(),
+            phase,
+            outcome,
+            transport: 0,
+            handoffs: 1,
+            sequence_started_at_ns: 1_000_000_000,
+            sent_at_ns: 3_000_000_000,
+            ..OverloadHoldData::default()
+        };
+        match session_event_from_overload_hold(&data) {
+            SessionEvent::ProxyOverloadHold(event) => {
+                assert_eq!(event.sequence_id, b"seq");
+                assert_eq!(event.held_ms, 2_000);
+                (
+                    String::from_utf8(event.phase).expect("UTF-8"),
+                    String::from_utf8(event.outcome).expect("UTF-8"),
+                )
+            }
+            other => panic!("expected a ProxyOverloadHold event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_notice_phase_maps_to_its_ahr_phase() {
+        let pair = |phase: &str, outcome: &str| (phase.to_string(), outcome.to_string());
+        assert_eq!(
+            mapped(overload_hold_phases::HANDED_OFF, 0),
+            pair("handed_off", "")
+        );
+        assert_eq!(mapped(overload_hold_phases::FAILED, 0), pair("failed", ""));
+        assert_eq!(
+            mapped(
+                overload_hold_phases::ENDED,
+                overload_hold_outcomes::ANSWERED
+            ),
+            pair("ended", "answered")
+        );
+        assert_eq!(
+            mapped(overload_hold_phases::ENDED, 7),
+            pair("ended", "unknown"),
+            "an outcome a newer proxy adds"
+        );
+        assert_eq!(
+            mapped(9, 0),
+            pair("unknown", ""),
+            "a phase a newer proxy adds"
+        );
     }
 }
 

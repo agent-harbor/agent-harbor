@@ -11,18 +11,21 @@ use async_trait::async_trait;
 pub mod conformance;
 pub mod error;
 pub mod grant_router;
+pub mod linux_local;
 pub mod path_classifier;
 pub mod path_policy_builder;
+pub mod spec_admission;
 
 pub use conformance::{
     ConformanceOs, ConformanceResult, ConformanceTrustRoot, DemonstratedDenial, IsolationMechanism,
-    SandboxConformanceArtifact, THIRD_PARTY_PROFILE_NAME, THIRD_PARTY_PROFILE_VERSION, UnixMillis,
+    SandboxConformanceArtifact, THIRD_PARTY_PROFILE_NAME, THIRD_PARTY_PROFILE_V2_NAME,
+    THIRD_PARTY_PROFILE_V2_VERSION, THIRD_PARTY_PROFILE_VERSION, ThirdPartyProfile, UnixMillis,
     UnverifiedArtifact, VerifiedArtifact,
 };
 pub use grant_router::{
-    GateRefusal, GenericProfile, GrantRouterPolicy, HostFacts, NativeRoutingWitness,
-    ProfileSelection, RoutingDecision, StrongerExecutor, gate_native_routing,
-    route_third_party_grant,
+    ApprovedConnectorCallSelection, ConfinementSubject, GateRefusal, GenericProfile,
+    GrantRouterPolicy, HostFacts, NativeRoutingWitness, ProfileSelection, RoutingDecision,
+    StrongerExecutor, gate_native_routing, route_third_party_grant, select_third_party_confinement,
 };
 pub use path_classifier::{PathCategory, PathClassifier, PathClassifierBuilder};
 pub use path_policy_builder::PathPolicyBuilder;

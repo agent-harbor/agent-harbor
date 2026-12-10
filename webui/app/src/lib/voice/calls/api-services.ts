@@ -16,10 +16,18 @@
 import { parseVoiceRingEvent, VOICE_RING_SSE_EVENTS } from '@agent-harbor/rest-client';
 import type { ApiClient } from '@agent-harbor/rest-client';
 
+import { CALL_AUDIO } from './media';
+import { createDeviceNameService, readDeviceName, type DeviceNameService } from './device-name';
+import {
+  browserSurfaceCapabilities,
+  readBrowserEnvironment,
+  type SurfaceEnvironment,
+} from './surface-declaration';
 import type { CallsServices, MicrophoneResult, Surface } from './rings';
 
 /** The REST client's methods the services use. */
-export type CallsApi = Pick<ApiClient, 'voiceRingEventsUrl' | 'respondToVoiceRing'>;
+export type CallsApi = Pick<ApiClient, 'voiceRingEventsUrl' | 'respondToVoiceRing'> &
+  Partial<Pick<ApiClient, 'declareVoiceSurface'>>;
 
 export interface ApiCallsServicesOptions {
   /** The `EventSource` constructor; absent, no ring stream is followed. */
@@ -32,6 +40,14 @@ export interface ApiCallsServicesOptions {
   mediaDevices?: MediaDevices;
   /** Whether the page is a secure context (`getUserMedia` needs one). */
   secureContext?: boolean;
+  /** "This device's name" (Settings → Calls); absent: the browser and the OS. */
+  deviceName?: string | undefined;
+  /**
+   * What the browser tells about this tab, for its surface's capabilities
+   * (VCP-M1i); with it, and a client that can declare, the tab declares its
+   * surface before it follows the ring stream.
+   */
+  environment?: SurfaceEnvironment | undefined;
 }
 
 /** The key of this tab's surface id in its `sessionStorage`. */
@@ -93,14 +109,17 @@ export function surfaceLabel(userAgent: string): string {
   return system ? `${browser} on ${system}` : browser;
 }
 
-/** Asks for the microphone; tells a refusal from a missing device.
+/** Asks for the microphone as the call will use it, and keeps the stream for
+ * the call's capture, so it is opened once; tells a refusal from a missing
+ * device.
  * https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia#exceptions */
 async function askMicrophone(mediaDevices: MediaDevices | undefined): Promise<MicrophoneResult> {
   if (!mediaDevices?.getUserMedia) return { granted: false, reason: 'unavailable' };
   try {
-    const stream = await mediaDevices.getUserMedia({ audio: true });
+    const stream = await mediaDevices.getUserMedia({ audio: CALL_AUDIO });
     return {
       granted: true,
+      stream,
       release: () => {
         for (const track of stream.getTracks()) track.stop();
       },
@@ -118,27 +137,48 @@ export function createApiCallsServices(
   api: CallsApi,
   options: ApiCallsServicesOptions = {},
 ): CallsServices {
-  const surface = tabSurface(options.storage, options.userAgent ?? '');
+  const tab = tabSurface(options.storage, options.userAgent ?? '');
+  const surface = options.deviceName ? { ...tab, label: options.deviceName } : tab;
   return {
     surface,
     secureContext: options.secureContext ?? true,
     subscribeRings(onEvent) {
       const Source = options.EventSource;
       if (!Source) return () => undefined;
-      const source = new Source(api.voiceRingEventsUrl());
       let open = true;
-      for (const name of Object.values(VOICE_RING_SSE_EVENTS)) {
-        source.addEventListener(name, event => {
-          if (!open) return;
-          const frame = parseVoiceRingEvent(name, (event as MessageEvent<string>).data);
-          if (frame) onEvent(frame);
-        });
+      let source: EventSource | undefined;
+      const follow = (url: string) => {
+        if (!open) return;
+        const opened = new Source(url);
+        source = opened;
+        for (const name of Object.values(VOICE_RING_SSE_EVENTS)) {
+          opened.addEventListener(name, event => {
+            if (!open) return;
+            const frame = parseVoiceRingEvent(name, (event as MessageEvent<string>).data);
+            if (frame) onEvent(frame);
+          });
+        }
+      };
+      // The tab declares its surface first, so the hub knows it when the
+      // stream names it (Voice-Channel.md § Surface capabilities). A refused
+      // declaration still rings: the stream does not depend on it.
+      const declare = api.declareVoiceSurface;
+      if (declare && options.environment) {
+        void declare
+          .call(api, surface.id, {
+            label: surface.label,
+            ...browserSurfaceCapabilities(options.environment),
+          })
+          .catch(() => undefined)
+          .then(() => follow(api.voiceRingEventsUrl(surface.id)));
+      } else {
+        follow(api.voiceRingEventsUrl());
       }
       // On a dropped connection the EventSource reconnects by itself, and the
       // stream starts again with what still rings (API.md: the snapshot first).
       return () => {
         open = false;
-        source.close();
+        source?.close();
       };
     },
     respond: (ring, response, laterUntil) =>
@@ -158,11 +198,44 @@ export function createBrowserCallsServices(api: CallsApi): CallsServices {
   } catch {
     storage = undefined;
   }
+  let browserStorage: Storage | undefined;
+  try {
+    browserStorage = browser ? window.localStorage : undefined;
+  } catch {
+    browserStorage = undefined;
+  }
   return createApiCallsServices(api, {
     ...(browser && typeof EventSource !== 'undefined' ? { EventSource } : {}),
     ...(storage ? { storage } : {}),
+    deviceName: readDeviceName(browserStorage),
+    environment: readBrowserEnvironment(),
     userAgent: browser ? navigator.userAgent : '',
     ...(browser && navigator.mediaDevices ? { mediaDevices: navigator.mediaDevices } : {}),
     secureContext: browser ? window.isSecureContext : false,
+  });
+}
+
+/**
+ * "This device's name" for Settings → Calls: kept in the browser's
+ * `localStorage`, and declared to the hub as this tab's surface's label when
+ * it is saved (`lib/voice/calls/device-name.ts`).
+ */
+export function createBrowserDeviceNameService(
+  api: Pick<ApiClient, 'declareVoiceSurface'>,
+): DeviceNameService {
+  const browser = typeof window !== 'undefined';
+  let local: Storage | undefined;
+  let session: Storage | undefined;
+  try {
+    local = browser ? window.localStorage : undefined;
+    session = browser ? window.sessionStorage : undefined;
+  } catch {
+    local = undefined;
+  }
+  const tab = tabSurface(session, browser ? navigator.userAgent : '');
+  return createDeviceNameService({
+    storage: local,
+    defaultName: tab.label,
+    declare: label => api.declareVoiceSurface(tab.id, { label }),
   });
 }

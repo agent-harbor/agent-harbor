@@ -157,8 +157,8 @@ async fn test_unregistered_kind_is_refused_by_default() {
     );
 
     // The same kind, registered, is admitted — and the class it is
-    // registered in does not change that, so all three of the spec's
-    // classes are usable and no fourth group exists to register into.
+    // registered in does not change that, so all four of the spec's
+    // classes are usable and no fifth group exists to register into.
     for class in AdmissionClass::ALL {
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(kind(FINISHED), class);
@@ -1013,7 +1013,7 @@ async fn test_a_replacement_reaches_live_readers_once_and_late_readers_alone() {
 /// call that wrote it, read back by a stream reader (also from the start and
 /// once a coalescing refresh has updated a replacement in place), drained by a
 /// hook, projected into the notice every rendering reader prints, and on the
-/// JSON wire `ah agent monitor` writes. An ordinary event says nothing.
+/// JSON wire `ah agent notifications` writes. An ordinary event says nothing.
 ///
 /// The discriminator is the reserved retraction source, so a publisher
 /// claiming it — appending, or replacing — is refused and changes nothing.
@@ -1312,6 +1312,51 @@ async fn a_foreign_queue_write_wakes_its_sessions_waiters() {
         .expect("join");
     assert!(woken.changed, "an unattributable change wakes every waiter");
     assert_eq!(signals.entries(), 0);
+    log.record("result=ok");
+}
+
+/// The daemon looks for queue rows other connections added once a second
+/// (`queue_signal::ForeignQueueWrites`), so the look must read only the rows
+/// past the last one it saw. Written plainly, SQLite answers its `GROUP BY
+/// org_id, session_id` from the covering index on those columns and walks
+/// every row of the queue to test `rowid > ?` on each: on bare-003, 2026-12-03,
+/// that look took up to 1 s, every second, and grew with the table, which no
+/// code prunes. Its plan must be a range on the rowid
+/// (<https://www.sqlite.org/eqp.html>).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_look_for_foreign_writes_reads_only_the_rows_past_the_last_seen() {
+    use ah_notification_routing::queue_signal::FOREIGN_ROWS_SQL;
+    let mut log = TestLog::new("agent-queue-foreign-writes-plan");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let pool = harness.store.pool().clone();
+    for n in 0..50 {
+        harness
+            .queue
+            .append(ORG, &format!("ses_{n}"), event(FINISHED, "a row"))
+            .await
+            .expect("append");
+    }
+    sqlx::query("ANALYZE").execute(&pool).await.expect("analyze");
+    let plan: Vec<String> = {
+        use sqlx::Row;
+        sqlx::query(&format!("EXPLAIN QUERY PLAN {FOREIGN_ROWS_SQL}"))
+            .bind(0_i64)
+            .fetch_all(&pool)
+            .await
+            .expect("explain the look")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    };
+    log.record(format!("plan={plan:?}"));
+    assert!(
+        plan.iter().any(|step| step.contains("INTEGER PRIMARY KEY (rowid>?)")),
+        "the look must be a range on the rowid; plan: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN agent_session_events")),
+        "the look must not walk the whole queue; plan: {plan:?}"
+    );
     log.record("result=ok");
 }
 

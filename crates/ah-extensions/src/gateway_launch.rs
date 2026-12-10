@@ -23,9 +23,10 @@
 //! sandbox in cleartext, and there a connector with write-gated tools that
 //! declares a credential is refused outright
 //! ([`refuse_cleartext_write_gated_credentials`] with
-//! [`ConnectorCredentialDelivery::Cleartext`]); a connector with write-gated
-//! tools launched without a session is refused on every path
-//! ([`require_session_for_write_gated`]).
+//! [`ConnectorCredentialDelivery::Cleartext`]); a connector launched without
+//! a session is refused on every path ([`require_session_for_connectors`]),
+//! and no gateway is ever started without `--session`
+//! ([`wrap_connector_servers`]).
 //!
 //! The wrapper fails closed: a connector server the proxy cannot sit in front of
 //! (an `http`/`sse` endpoint, or a stdio entry with no command) refuses the
@@ -61,15 +62,38 @@ pub enum ConnectorOrigin {
     Installed,
 }
 
-/// The variable through which the REST server's task launch hands its
-/// credentialed connectors to the `ah agent start` it spawns (Department SaaS
-/// Connectors M7d): their Extension directories, as a platform path list
-/// (`std::env::join_paths`). The server resolves and materializes a task's
-/// Extensions itself and holds no vault; the launcher it spawns starts the
-/// session's egress broker for these connectors, materializes their
-/// credentials as broker placeholders and gives their servers (which reach
-/// it in its `--mcp-config`) the broker's proxy and CA.
+/// The variable through which the REST server's task launch hands connectors
+/// of the task's own set to the launcher it spawns (`ah <agent>`, `ah agent
+/// start` or `ah acp client`): their Extension directories, as a platform path
+/// list (`std::env::join_paths`). Which connectors are handed over is
+/// [`is_handed_off_connector`].
+///
+/// The server resolves and materializes a task's Extensions itself, holds no
+/// vault and runs no LLM proxy; the launcher does both. For a connector that
+/// declares credentials it starts the session's egress broker, materializes
+/// the credentials as broker placeholders and gives the connector's servers
+/// (which reach it in its `--mcp-config`) the broker's proxy and CA
+/// (Department SaaS Connectors M7d). For a connector that declares
+/// `shield_patterns` it resolves them ([`connector_shield_patterns`]) and
+/// hands their union to the session's LLM proxy, refusing the launch when the
+/// agent's LLM traffic would not pass through that proxy (M7f, operator
+/// decision E). The name predates M7f, when only credentialed connectors were
+/// handed over; it is kept because it is the contract between the two
+/// processes.
 pub const HANDED_OFF_CONNECTORS_ENV: &str = "AH_BROKERED_CONNECTOR_EXTENSIONS";
+
+/// Whether a REST server's task launch hands the Extension `manifest` to the
+/// launcher it spawns ([`HANDED_OFF_CONNECTORS_ENV`]): a connector
+/// (`[connector_policy]`) that declares a session credential (`[[credentials]]`,
+/// which only the launcher's broker may hold) or at least one
+/// `shield_patterns` entry (which only the session's LLM proxy, started by the
+/// launcher, can apply). Executor credentials are not counted: they are never
+/// bound into the session.
+pub fn is_handed_off_connector(manifest: &ExtensionManifest) -> bool {
+    manifest.connector_policy.as_ref().is_some_and(|policy| {
+        !manifest.credentials.is_empty() || !policy.shield_patterns.is_empty()
+    })
+}
 
 /// The subcommand words that reach the gateway: `ah extensions
 /// connector-gateway`.
@@ -130,14 +154,15 @@ pub enum GatewayLaunchError {
         /// The first credential it declares.
         credential: String,
     },
-    /// A connector with write-gated tools is launched without a session the
-    /// daemon knows ([`require_session_for_write_gated`]).
+    /// A connector is launched without a session
+    /// ([`require_session_for_connectors`], [`wrap_connector_servers`]).
     #[error(
-        "refusing to launch: connector '{extension}' has write-gated tools, and this launch has \
-         no Agent Harbor session id. A write-gated call is held as an approval proposal for the \
-         session that made it, and the daemon refuses a proposal without a session it knows. \
-         Launch through `ah <agent>` (which registers the session with the local daemon) or \
-         pass `--session-id` / AH_SESSION_ID naming a session the daemon knows"
+        "refusing to launch: connector '{extension}' needs an Agent Harbor session, and this \
+         launch has no Agent Harbor session id. Every connector call belongs to a session: the \
+         session's capability policy decides its reads, and a write-gated call is held as an \
+         approval proposal for it. Launch through `ah <agent>` (which registers the session with \
+         the local daemon) or pass `--session-id` / AH_SESSION_ID naming a session the daemon \
+         knows"
     )]
     NoSession {
         /// The connector Extension.
@@ -162,6 +187,15 @@ pub enum GatewayLaunchError {
         patterns: Vec<String>,
         /// What routes the launch's LLM traffic around the shielding proxy.
         why: String,
+    },
+    /// A connector declares a `shield_patterns` name that is not in the
+    /// department registry ([`connector_shield_patterns`]).
+    #[error("refusing to launch: connector '{connector}' declares {unknown}")]
+    UnknownShieldPattern {
+        /// The connector Extension.
+        connector: String,
+        /// The registry's refusal, naming the pattern and the known names.
+        unknown: ah_active_proxy::shield::UnknownShieldPattern,
     },
     /// A `third_party_no_store` session enables connectors that declare
     /// credentials, session or executor
@@ -244,7 +278,10 @@ pub fn refuse_credentialed_connectors_in_third_party_session<'m>(
 /// and on to the provider untokenized while the connector appears shielded, so
 /// each such path calls this with `why`, a description of what routes the
 /// traffic around the proxy, before anything is translated, materialized or
-/// started. A launch whose connectors declare no pattern is allowed.
+/// started: the local launch on an unshielded route, a REST server's task that
+/// may be handed off without its Extension selection, a role's set, and the
+/// remote-executor delivery. A launch whose connectors declare no pattern is
+/// allowed.
 pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
     manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     why: &str,
@@ -276,6 +313,41 @@ pub fn refuse_shield_patterns_without_a_shielding_proxy<'m>(
         patterns,
         why: why.to_string(),
     })
+}
+
+/// The union of the connectors' `shield_patterns` among `manifests`, resolved
+/// in the department registry, in first-seen order and without duplicates
+/// (Department SaaS Connectors M7f, operator decision E;
+/// `specs/Outbound-Secret-Shielding.md` § Department pattern registry).
+///
+/// This is the one resolution every launch path runs before anything is
+/// materialized: the local `ah <agent>` launch over its own set and over the
+/// connectors a REST server's task launch handed it
+/// ([`HANDED_OFF_CONNECTORS_ENV`]), and the REST server over the task's set
+/// before it is materialized into the workspace. Fails closed: a name outside
+/// the registry refuses the launch, naming the connector and the pattern. An
+/// Extension without a `[connector_policy]` contributes nothing.
+pub fn connector_shield_patterns<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
+) -> Result<Vec<ah_active_proxy::shield::ShieldPattern>, GatewayLaunchError> {
+    let mut union: Vec<ah_active_proxy::shield::ShieldPattern> = Vec::new();
+    for (name, manifest) in manifests {
+        let Some(policy) = manifest.connector_policy.as_ref() else {
+            continue;
+        };
+        let resolved = ah_active_proxy::shield::resolve_patterns(&policy.shield_patterns).map_err(
+            |unknown| GatewayLaunchError::UnknownShieldPattern {
+                connector: name.to_string(),
+                unknown,
+            },
+        )?;
+        for pattern in resolved {
+            if !union.contains(&pattern) {
+                union.push(pattern);
+            }
+        }
+    }
+    Ok(union)
 }
 
 /// How a launch path delivers a connector's credentials to the session
@@ -312,24 +384,27 @@ fn has_write_gated_tools(manifest: &ExtensionManifest) -> bool {
         .is_some_and(|policy| !policy.write_gated_tools.is_empty())
 }
 
-/// Refuse a launch of a connector with write-gated tools that has no session
-/// id (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", "Which
-/// workspace").
+/// Refuse a launch of any connector (an Extension with a `[connector_policy]`)
+/// that has no session id (`specs/Department-SaaS-Connectors.md` § "Every
+/// connector call has a session", item 1, which widens operator decision B
+/// from the connectors with write-gated tools to every connector).
 ///
-/// The server holds a write-gated call only for a session it knows, and takes
-/// the proposal's workspace from its own record of that session (operator
-/// decision B). A launch without a session could never hold a call, so it is
-/// refused up front with a clear reason instead of failing every write-gated
-/// call later. A blank id counts as none. Whether the id names a session the
-/// daemon knows is the server's check, at `POST /api/v1/proposals`.
-pub fn require_session_for_write_gated<'m>(
+/// A connector call always belongs to a session: the gateway decides a read
+/// from the session's effective capability policy (APR-AREQ11), and the
+/// server holds a write-gated call only for a session it knows, taking the
+/// proposal's workspace from its own record of it (decision B). A launch
+/// without a session is refused up front, naming the first connector, before
+/// anything is translated, written or injected. A blank id counts as none.
+/// Whether the id names a session the daemon knows is the server's check.
+/// A set with no connector needs no session.
+pub fn require_session_for_connectors<'m>(
     manifests: impl IntoIterator<Item = (&'m str, &'m ExtensionManifest)>,
     session: Option<&str>,
 ) -> Result<(), GatewayLaunchError> {
     if session.is_some_and(|id| !id.trim().is_empty()) {
         return Ok(());
     }
-    match manifests.into_iter().find(|(_, manifest)| has_write_gated_tools(manifest)) {
+    match manifests.into_iter().find(|(_, manifest)| manifest.connector_policy.is_some()) {
         Some((name, _)) => Err(GatewayLaunchError::NoSession {
             extension: name.to_string(),
         }),
@@ -497,12 +572,16 @@ pub fn connector_servers<'m>(
 ///
 /// `connectors` maps each connector Extension to the names of its declared MCP
 /// servers ([`connector_servers`]). A listed server in `servers` is rewritten to
-/// run `<ah> extensions connector-gateway --extension <ext> [--session <id>]
+/// run `<ah> extensions connector-gateway --extension <ext> --session <id>
 /// [--session-trust-class third-party-no-store] -- <its command> <its args>`,
-/// keeping its environment. The session id, when the launch has one, is what
-/// every proposal the gateway holds is bound to: the server takes the
-/// proposal's workspace from its record of that session, so no workspace is
-/// passed. A server that is not a connector's is left alone.
+/// keeping its environment. The session id is what the gateway reads the
+/// capability policy of and binds every proposal it holds to: the server
+/// takes the proposal's workspace from its record of that session, so no
+/// workspace is passed. A connector's server is never rewritten without a
+/// non-blank session: that refuses the launch with
+/// [`GatewayLaunchError::NoSession`] and leaves `servers` unchanged
+/// (§ "Every connector call has a session", items 1 and 2). A server that is
+/// not a connector's is left alone.
 ///
 /// `grant` is the launch's third-party grant marker. Under a grant the gateway
 /// is told the session is `third-party-no-store`, where it refuses a tool call
@@ -517,6 +596,7 @@ pub fn wrap_connector_servers(
     session: Option<&str>,
     grant: ThirdPartyGrantPresence,
 ) -> Result<(), GatewayLaunchError> {
+    let session = session.map(str::trim).filter(|id| !id.is_empty());
     for server in servers.iter_mut() {
         let Some((extension, _)) = connectors
             .iter()
@@ -528,10 +608,16 @@ pub fn wrap_connector_servers(
             (McpTransportType::Stdio | McpTransportType::Local, Some(command)) => {
                 let mut args: Vec<String> =
                     GATEWAY_SUBCOMMAND.iter().map(ToString::to_string).collect();
+                // No gateway without a session. The first connector server
+                // refuses it, so none was rewritten before (`servers` is
+                // unchanged).
+                let Some(session) = session else {
+                    return Err(GatewayLaunchError::NoSession {
+                        extension: extension.clone(),
+                    });
+                };
                 args.extend(["--extension".to_string(), extension.clone()]);
-                if let Some(session) = session {
-                    args.extend(["--session".to_string(), session.to_string()]);
-                }
+                args.extend(["--session".to_string(), session.to_string()]);
                 if grant == ThirdPartyGrantPresence::Present {
                     args.extend([
                         "--session-trust-class".to_string(),
@@ -858,14 +944,21 @@ mod tests {
         .expect("a connector with no credential of either kind launches under a grant");
     }
 
+    /// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", item 1: every connector, a read-only one included, is
+    /// refused without a session id, naming the first connector of the set;
+    /// a blank id counts as none. A set with no connector needs no session.
     #[test]
-    fn a_write_gated_connector_without_a_session_is_refused() {
+    fn every_connector_without_a_session_is_refused_naming_it() {
         use crate::test_support::MERCURY_TREASURY_TOML;
         let gated: ExtensionManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
         let read_only: ExtensionManifest = toml::from_str(MERCURY_TREASURY_TOML).unwrap();
+        let plain: ExtensionManifest =
+            toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
         for session in [None, Some(""), Some("  ")] {
-            let err = require_session_for_write_gated(
+            let err = require_session_for_connectors(
                 [
+                    ("plain", &plain),
                     ("mercury-brex-treasury", &read_only),
                     ("stripe-finance", &gated),
                 ],
@@ -875,15 +968,69 @@ mod tests {
             assert_eq!(
                 err,
                 GatewayLaunchError::NoSession {
+                    extension: "mercury-brex-treasury".to_string()
+                },
+                "{session:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("mercury-brex-treasury")
+                    && message.contains("no Agent Harbor session id"),
+                "{message}"
+            );
+            let err =
+                require_session_for_connectors([("mercury-brex-treasury", &read_only)], session)
+                    .expect_err("a read-only connector alone needs a session too");
+            assert_eq!(
+                err,
+                GatewayLaunchError::NoSession {
+                    extension: "mercury-brex-treasury".to_string()
+                },
+                "{session:?}"
+            );
+            require_session_for_connectors([("plain", &plain)], session)
+                .expect("a set without a connector needs no session");
+        }
+        require_session_for_connectors(
+            [
+                ("mercury-brex-treasury", &read_only),
+                ("stripe-finance", &gated),
+            ],
+            Some("s-1"),
+        )
+        .expect("a session id");
+    }
+
+    /// Item 2 of the same section, on the launch side: a connector's server is
+    /// never rewritten into a gateway command without `--session`, whatever
+    /// the caller checked before.
+    #[test]
+    fn a_connector_server_is_never_wrapped_without_a_session() {
+        let connectors = vec![("stripe-finance".to_string(), vec!["stripe".to_string()])];
+        for session in [None, Some(""), Some(" ")] {
+            let mut servers = vec![server(
+                "stripe",
+                McpTransportType::Stdio,
+                Some("ah-mcp-connector"),
+            )];
+            let before = servers.clone();
+            let err = wrap_connector_servers(
+                &mut servers,
+                &connectors,
+                Path::new("/opt/ah"),
+                session,
+                ThirdPartyGrantPresence::Absent,
+            )
+            .expect_err("no session");
+            assert_eq!(
+                err,
+                GatewayLaunchError::NoSession {
                     extension: "stripe-finance".to_string()
                 },
                 "{session:?}"
             );
+            assert_eq!(servers, before, "nothing was rewritten: {session:?}");
         }
-        require_session_for_write_gated([("stripe-finance", &gated)], Some("s-1"))
-            .expect("a session id");
-        require_session_for_write_gated([("mercury-brex-treasury", &read_only)], None)
-            .expect("a read-only connector needs no session");
     }
 
     #[test]
@@ -949,6 +1096,69 @@ mod tests {
             "capture is off",
         )
         .expect("connectors declaring no pattern are not refused");
+    }
+
+    /// M7f: the one resolution every launch path runs is the union of the
+    /// connectors' patterns in first-seen order without duplicates; an
+    /// unknown name refuses, naming the connector and the pattern; a
+    /// non-connector contributes nothing.
+    #[test]
+    fn connector_shield_patterns_are_the_resolved_union_and_refuse_unknown_names() {
+        use ah_active_proxy::shield::ShieldPattern;
+        let a = shield_manifest("ledger-a", &["iban", "routing_number"]);
+        let b = shield_manifest("ledger-b", &["routing_number", "tax_id_ein_ssn"]);
+        let plain: ExtensionManifest =
+            toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
+        let union =
+            connector_shield_patterns([("ledger-a", &a), ("plain", &plain), ("ledger-b", &b)])
+                .expect("known names resolve");
+        assert_eq!(
+            union,
+            vec![
+                ShieldPattern::Iban,
+                ShieldPattern::RoutingNumber,
+                ShieldPattern::TaxIdEinSsn
+            ]
+        );
+
+        let unknown = shield_manifest("crm-c", &["iban", "customer_email"]);
+        let err = connector_shield_patterns([("ledger-a", &a), ("crm-c", &unknown)])
+            .expect_err("an unknown name refuses");
+        let message = err.to_string();
+        assert!(
+            matches!(&err, GatewayLaunchError::UnknownShieldPattern { connector, unknown }
+                if connector == "crm-c" && unknown.name == "customer_email"),
+            "{err:?}"
+        );
+        assert!(
+            message.starts_with(
+                "refusing to launch: connector 'crm-c' declares shield pattern \"customer_email\""
+            ),
+            "{message}"
+        );
+    }
+
+    /// M7f: a REST server's task launch hands the launcher every connector
+    /// that declares a session credential or a shield pattern, and nothing
+    /// else.
+    #[test]
+    fn handed_off_connectors_are_the_credentialed_and_the_pattern_declaring_ones() {
+        let shielded = shield_manifest("ledger-a", &["iban"]);
+        let plain_connector = shield_manifest("ledger-plain", &[]);
+        let mut credentialed = shield_manifest("ledger-key", &[]);
+        credentialed.credentials = toml::from_str::<ExtensionManifest>(
+            "name = \"k\"\nversion = \"1.0.0\"\ndescription = \"x\"\n\
+             [[credentials]]\nname = \"ledger-key\"\nservice = \"ledger\"\nkind = \"api_key\"\n\
+             inject_as = { env = \"LEDGER_KEY\" }\n",
+        )
+        .unwrap()
+        .credentials;
+        let not_a_connector: ExtensionManifest =
+            toml::from_str("name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n").unwrap();
+        assert!(is_handed_off_connector(&shielded));
+        assert!(is_handed_off_connector(&credentialed));
+        assert!(!is_handed_off_connector(&plain_connector));
+        assert!(!is_handed_off_connector(&not_a_connector));
     }
 
     /// A fake installation: an `ah` file, and the built-in connector server

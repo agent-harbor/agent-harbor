@@ -30,7 +30,10 @@ import {
   spendByModelFromSummary,
   type ModelSwitchVMOptions,
 } from './session-models';
-import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  createSessionsSearchSource,
+  type SearchSource,
+} from '@agent-harbor/webui-shared/lib/session-search-results';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
@@ -50,6 +53,7 @@ import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
 import type {
   BranchMaintenanceStatusResponse,
   ExecutionContractRecord,
+  PreventedHaltLeafTable,
   StartingPointImageGcStatusResponse,
 } from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
@@ -71,9 +75,11 @@ import { type FilePreviewState } from '@agent-harbor/webui-shared/components/tas
 import { sharingPolicyFromCapabilities } from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import {
   deriveTaskHealthChips,
+  readPreventedHaltsLeaves,
   readPreventedHaltsPublication,
   type HealthChipNavIntent,
 } from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
+import type { PublishedLeaf } from '@agent-harbor/webui-shared/viewmodel/halts-popup-vm';
 import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
@@ -1073,6 +1079,7 @@ export function createTaskDetailsPageVM(
     available: accountPopupVm !== null,
     segment: trackAccount(vm => vm.segment()),
     rows: trackAccount(vm => vm.rows()),
+    costRows: trackAccount(vm => vm.costRows()),
     button: trackAccount(vm => vm.switchButton()),
     notes: trackAccount(vm => vm.notes()),
     picker: trackAccount(vm => vm.switchPicker),
@@ -1980,12 +1987,37 @@ export function createTaskDetailsPageVM(
   const [publishedPreventedHalts, setPublishedPreventedHalts] = createSignal<number | undefined>(
     undefined,
   );
+  // The leaves (keys and counts) the same publication carried: the halts
+  // popup's rows (SVSB-AREQ19), named from the server's leaf table below.
+  const [publishedHaltLeaves, setPublishedHaltLeaves] = createSignal<PublishedLeaf[]>([]);
   // A new focused session has its own count; drop the previous one so the chip
   // never shows another session's number.
   createEffect(() => {
     focusedSessionId();
     setPublishedPreventedHalts(undefined);
+    setPublishedHaltLeaves([]);
   });
+  // The leaf names, `GET /api/v1/analytics/prevented-halt-leaves`, which the
+  // server generates from the one table in code (`specs/Prevented-Halts-Metric.md`
+  // § "Leaf counters and their names"): asked when the halts popup first
+  // opens, as it is the same for every session, and again at an opening after
+  // a failed read. Until it arrives, or when it cannot be read, the popup
+  // lists the leaves by key.
+  const [leafTableWanted, setLeafTableWanted] = createSignal(false);
+  const [leafTable, { refetch: refetchLeafTable }] = createResource(
+    () => leafTableWanted() || undefined,
+    async (): Promise<PreventedHaltLeafTable | undefined> => {
+      try {
+        return await services.api.getPreventedHaltLeaves();
+      } catch {
+        return undefined;
+      }
+    },
+  );
+  const handleHaltsPopupOpen = () => {
+    if (!leafTableWanted()) setLeafTableWanted(true);
+    else if (!leafTable.loading && !leafTable.latest) void refetchLeafTable();
+  };
   createEffect(() => {
     if (isServer) return;
     const sessionId = liveFocusedSessionId();
@@ -1998,6 +2030,8 @@ export function createTaskDetailsPageVM(
       event => {
         const published = readPreventedHaltsPublication(event);
         if (published !== undefined) setPublishedPreventedHalts(published);
+        const leaves = readPreventedHaltsLeaves(event);
+        if (leaves !== undefined) setPublishedHaltLeaves(leaves);
       },
       { replayRecentEvents: true },
     );
@@ -2013,6 +2047,8 @@ export function createTaskDetailsPageVM(
     return deriveTaskHealthChips({
       sessionId,
       preventedHalts: preventedHaltsCount(),
+      preventedHaltLeaves: publishedHaltLeaves(),
+      ...(leafTable.latest ? { leafTable: leafTable.latest } : {}),
       changesRecorded: footprint?.snapshotCount ?? recordedChanges().length,
       diskBytes: footprint?.totalNominalBytes ?? 0,
       // The TUI's rule (SVSB-AREQ1): the chip follows whether the session
@@ -2612,26 +2648,49 @@ export function createTaskDetailsPageVM(
   });
 
   /**
-   * The top bar search's completions (the operator, 2026-11-19: a dropdown
-   * under the box, not a modal): the workspace's semantic index, through the
-   * injected API (the stand-in's index over the fixture in Storybook).
+   * The top bar search box's kinds of item (specs/Hub-Synced-Session-Search.md,
+   * HSS4; its hits drop down under the box, no modal, the operator
+   * 2026-11-19): the hub's sessions, and, for free text, the documents of the
+   * task's workspace from its semantic index (the stand-in's index over the
+   * fixture in Storybook). A document opens in the files view, as a link to
+   * it would.
    */
-  const searchCompletions = async (query: string): Promise<SearchCompletion[]> => {
-    const path = workspacePath();
-    if (!path) return [];
-    const response = await services.api.semanticSearch({ workspacePath: path, query, limit: 8 });
-    return response.results.map(result => ({
-      id: result.document.id,
-      title: result.document.title ?? result.document.sourcePath,
-      detail: result.snippet
-        ? `${result.document.sourcePath} · ${result.snippet}`
-        : result.document.sourcePath,
-      kind: result.document.docType,
-    }));
+  const sessionsSearchSource = services.search
+    ? createSessionsSearchSource(services.search.searchSessions)
+    : null;
+  const documentsSearchSource: SearchSource = {
+    id: 'documents',
+    items: 'documents',
+    label: 'Docs',
+    search: async request => {
+      const path = workspacePath();
+      if (!path) return [];
+      const response = await services.api.semanticSearch({
+        workspacePath: path,
+        query: request.query,
+        limit: 8,
+      });
+      return response.results.map(result => ({
+        key: `document:${result.document.id}`,
+        kind: result.document.docType,
+        title: result.document.title ?? result.document.sourcePath,
+        excerpt: result.snippet
+          ? `${result.document.sourcePath} · ${result.snippet}`
+          : result.document.sourcePath,
+        badges: [],
+        run: () => handleOpenFileLink({ path: result.document.id }),
+        links: [],
+      }));
+    },
   };
-  /** Opens a completion: its file, as a link to it would. */
-  const openSearchCompletion = (completion: SearchCompletion) =>
-    handleOpenFileLink({ path: completion.id });
+  const searchSources = createMemo((): SearchSource[] => [
+    ...(sessionsSearchSource ? [sessionsSearchSource] : []),
+    ...(workspacePath() ? [documentsSearchSource] : []),
+  ]);
+  /** The values the search box completes after `key:` (hosts, agents, repositories). */
+  const searchValues = services.search?.values;
+  /** Opens a search hit's page. */
+  const openSearchHit = (href: string) => navigate(href);
 
   // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
   // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
@@ -2798,11 +2857,13 @@ export function createTaskDetailsPageVM(
     retryFeedbackRespond,
     handleFileClick,
     handleHealthChipActivate,
+    handleHaltsPopupOpen,
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
-    searchCompletions,
-    openSearchCompletion,
+    searchSources,
+    searchValues,
+    openSearchHit,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,

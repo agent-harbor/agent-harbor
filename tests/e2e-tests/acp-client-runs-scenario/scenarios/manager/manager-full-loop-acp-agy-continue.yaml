@@ -1,0 +1,95 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The Manager's full loop in the ACP mode on agy, case 1: an ended turn is
+# continued (milestone M15 of
+# milestones/2026-10-14-Inbox-Prioritization.milestones.org; served by
+# tests/manager_full_loop_e2e.rs, an_ended_turn_is_continued_by_the_agy_manager).
+#
+# The same loop as manager-full-loop-native-continue.yaml, with agy as the
+# Manager (specs/Manager-Agent.md § The long-lived ACP agent host). One mock
+# serves both sides, routed by what each request says:
+#
+# - `leaf`: the leaf, a native TUI Claude Code session, on the Anthropic API.
+# - `feed`: the baseline's feeds. Unlike claude-code-acp's, agy's feeds are
+#   real model turns, so they reach this mock (on agy's Cloud Code routes):
+#   the seed's start, which carries the seed's workspace index, and any
+#   journal item. A fork's request carries the seed too, so `feed` is the
+#   request that does not carry the heartbeat prompt. With no journal yet
+#   there is one feed; the spare turns cover journal items that arrive
+#   before the evaluation.
+# - `manager`: the evaluation, an agy fork of the baseline
+#   (`ForkConversation`, then `session/load`), whose prompt is the heartbeat
+#   decision for the leaf's ended turn.
+name: manager_full_loop_acp_agy_continue
+server:
+  roles:
+    leaf:
+      promptContains: 'FULL-LOOP-LEAF'
+      promptExcludes:
+        - 'Heartbeat Decision'
+    feed:
+      promptContains: "The full-loop test's workspace."
+      promptExcludes:
+        - 'Heartbeat Decision'
+    manager:
+      promptContains: 'Heartbeat Decision'
+timeline:
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-LEAF-TASK'
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-TURN-1-DONE'
+      - usage:
+          inputTokens: 24
+          outputTokens: 8
+          cacheWrite5mTokens: 30000
+  - role: feed
+    userInputs:
+      - relativeTime: 0
+        input: "The full-loop test's workspace."
+  - role: feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-FEED-1-READ'
+  - role: feed
+    userInputs:
+      - relativeTime: 0
+        input: "The full-loop test's workspace."
+  - role: feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-FEED-2-READ'
+  - role: feed
+    userInputs:
+      - relativeTime: 0
+        input: "The full-loop test's workspace."
+  - role: feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-FEED-3-READ'
+  - role: manager
+    userInputs:
+      - relativeTime: 0
+        input: 'Heartbeat Decision'
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The leaf finished its first step. {"action":"continue","message":"FULL-LOOP-CONTINUE-1"}'
+  - role: leaf
+    userInputs:
+      - relativeTime: 0
+        input: 'FULL-LOOP-CONTINUE-1'
+  - role: leaf
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FULL-LOOP-LEAF-TURN-2-DONE'

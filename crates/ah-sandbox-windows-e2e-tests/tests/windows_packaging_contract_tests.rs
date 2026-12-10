@@ -13,7 +13,7 @@
 //! 1. **electron-builder.yml** declares every binary the spec requires
 //!    in its Windows `extraResources` section.
 //!
-//! 2. **msiWinFsp.cjs**, the MSI's project hook, references WinFsp
+//! 2. **msiProject.cjs**, the MSI's project hook, references WinFsp
 //!    (sandbox/AgentHarborFS hard dependency per
 //!    specs/Sandboxing/Local-Sandboxing-on-Windows.md §3
 //!    "Windows prerequisites"): the installer must detect WinFsp and warn
@@ -363,14 +363,14 @@ fn msi_winfsp_hook_checks_for_winfsp() {
     // WinFsp must be warned — otherwise AgentHarborFS mounts silently fail. electron-builder's `msi` target compiles a fixed
     // WiX template with no hook for a custom .wxs, so the WinFsp check is
     // spliced into the generated project.wxs by the `msiProjectCreated` hook
-    // build-resources/msiWinFsp.cjs.
+    // build-resources/msiProject.cjs.
     let p = workspace_root()
         .join("electron-app")
         .join("build-resources")
-        .join("msiWinFsp.cjs");
+        .join("msiProject.cjs");
     assert!(
         p.is_file(),
-        "MSI WinFsp hook missing at electron-app/build-resources/msiWinFsp.cjs \
+        "MSI WinFsp hook missing at electron-app/build-resources/msiProject.cjs \
          — the MSI installer has no WinFsp prerequisite check"
     );
     let content = read(&p);
@@ -379,7 +379,7 @@ fn msi_winfsp_hook_checks_for_winfsp() {
     // WinFsp is a hard prerequisite — the MSI must detect it.
     assert!(
         content.contains("WinFsp"),
-        "msiWinFsp.cjs does not reference WinFsp anywhere — the WinFsp \
+        "msiProject.cjs does not reference WinFsp anywhere — the WinFsp \
          dependency check required by the Windows sandbox prerequisites \
          is missing from the MSI installer"
     );
@@ -388,19 +388,19 @@ fn msi_winfsp_hook_checks_for_winfsp() {
     // string embeds the key with an escaped backslash (`SOFTWARE\\WinFsp`).
     assert!(
         content.contains("SOFTWARE\\\\WinFsp"),
-        "msiWinFsp.cjs does not search the SOFTWARE\\WinFsp registry key \
+        "msiProject.cjs does not search the SOFTWARE\\WinFsp registry key \
          that WinFsp installers create"
     );
     // It must emit a WiX <RegistrySearch> — that is the mechanism by which
     // the MSI probes the registry at install time.
     assert!(
         content.contains("RegistrySearch"),
-        "msiWinFsp.cjs does not emit a WiX <RegistrySearch> — the MSI has \
+        "msiProject.cjs does not emit a WiX <RegistrySearch> — the MSI has \
          no install-time WinFsp registry probe"
     );
     assert!(
         content.contains("https://winfsp.dev"),
-        "msiWinFsp.cjs does not surface the official WinFsp download URL \
+        "msiProject.cjs does not surface the official WinFsp download URL \
          (https://winfsp.dev) to users"
     );
     // The check must be non-fatal (warn, don't hard-block), so the app still
@@ -408,7 +408,7 @@ fn msi_winfsp_hook_checks_for_winfsp() {
     // install; the hook instead uses a custom action with Return="ignore".
     assert!(
         content.contains("Return=\"ignore\""),
-        "msiWinFsp.cjs WinFsp warning must be non-fatal (Return=\"ignore\") \
+        "msiProject.cjs WinFsp warning must be non-fatal (Return=\"ignore\") \
          so it warns without hard-blocking the install"
     );
 }
@@ -429,7 +429,7 @@ fn msi_hook_puts_the_cli_on_the_path_of_its_install_scope() {
         &workspace_root()
             .join("electron-app")
             .join("build-resources")
-            .join("msiWinFsp.cjs"),
+            .join("msiProject.cjs"),
     );
     for needle in [
         "<Environment",
@@ -448,7 +448,7 @@ fn msi_hook_puts_the_cli_on_the_path_of_its_install_scope() {
     ] {
         assert!(
             content.contains(needle),
-            "msiWinFsp.cjs lacks `{needle}`: the MSI must append its CLI directory to the \
+            "msiProject.cjs lacks `{needle}`: the MSI must append its CLI directory to the \
              Path of its install scope (the user's per user, the machine's per machine), \
              removed on uninstall, through components ProductFeature installs"
         );
@@ -460,19 +460,19 @@ fn electron_builder_yml_wires_msi_winfsp_hook() {
     // The MSI WinFsp check only runs if electron-builder is told to invoke
     // the hook. `msiProjectCreated` is a top-level electron-builder config
     // key (it receives the generated project.wxs); verify the yml wires it
-    // to build-resources/msiWinFsp.cjs.
+    // to build-resources/msiProject.cjs.
     let yml = workspace_root().join("electron-app").join("electron-builder.yml");
     let content = read(&yml);
 
     assert!(
         content.contains("msiProjectCreated:"),
         "electron-builder.yml does not set `msiProjectCreated` — the MSI \
-         WinFsp check hook (build-resources/msiWinFsp.cjs) will never run"
+         WinFsp check hook (build-resources/msiProject.cjs) will never run"
     );
     assert!(
-        content.contains("build-resources/msiWinFsp.cjs"),
+        content.contains("build-resources/msiProject.cjs"),
         "electron-builder.yml `msiProjectCreated` does not point at \
-         build-resources/msiWinFsp.cjs — the MSI WinFsp check is not wired in"
+         build-resources/msiProject.cjs — the MSI WinFsp check is not wired in"
     );
 }
 

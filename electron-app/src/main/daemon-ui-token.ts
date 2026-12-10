@@ -6,7 +6,8 @@
  * `specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented").
  *
  * The daemon's data endpoints (`/api/v1/chat-history/*`,
- * `/api/v1/account-limits/*`, and the reads of `/api/v1/credentials/*`)
+ * `/api/v1/account-limits/*`, and the reads of `/api/v1/credentials/*` and of
+ * the fleet balance, `/api/v1/fleet/balance` and `/api/v1/fleet/events`)
  * refuse callers that present no credential, even on loopback. The GUI obtains
  * a token over IPC: the main process runs `ah webui --gui-token`, whose
  * control-socket request the daemon answers only for an attested, unsandboxed
@@ -52,9 +53,19 @@ export const DATA_ENDPOINT_PATH_PREFIXES = [
  * mirroring the read-only trees of `data_endpoint_sources`. The Credentials
  * page's reads of `/api/v1/credentials` serve the `account-limits` source
  * (Account-Limits-Dashboard AL7); its actions (`POST`, `DELETE`) are not data
- * endpoints, so they are sent as before.
+ * endpoints, so they are sent as before. The fleet balance
+ * (`/api/v1/fleet/balance` and its event stream `/api/v1/fleet/events`,
+ * FBAL-M2) names the fleet's accounts and their verdicts, so its reads serve
+ * the same source; without the token the fleet pulse reads `401` and shows
+ * the balance as unavailable. Each prefix matches the path itself or a path
+ * under it, as the server's `under` does; the rest of `/api/v1/fleet` is not a
+ * data endpoint.
  */
-export const READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES = ['/api/v1/credentials'];
+export const READ_ONLY_DATA_ENDPOINT_PATH_PREFIXES = [
+  '/api/v1/credentials',
+  '/api/v1/fleet/balance',
+  '/api/v1/fleet/events',
+];
 
 /**
  * Path prefixes where the GUI token is the **person's** credential, beyond the

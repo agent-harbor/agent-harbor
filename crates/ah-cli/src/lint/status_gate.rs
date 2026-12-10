@@ -56,23 +56,16 @@ fn milestone_is_completed(raw: &str) -> bool {
     matches!(token, "completed" | "done")
 }
 
-/// The leading verb of a verification `status:`, with any trailing annotation
-/// (date / "N passed, M failed" counts) stripped. Mirrors the lint rule's
-/// `verification_status_token`.
-fn verification_status_token(raw: &str) -> &str {
-    raw.split_whitespace().next().unwrap_or("").trim_end_matches([',', ';', ':'])
-}
-
 /// `true` iff a verification status verb counts as "passing" for the gate.
 /// The accepted passing vocabulary is `passing`/`passed` and the
 /// `completed`/`done` aliases (all ≡ passing per the milestone spec). Anything
 /// else — `pending`, `failing`, `failed`, or an unrecognized verb — is NOT
-/// passing, so a `completed` milestone carrying it is a violation.
+/// passing, so a `completed` milestone carrying it is a violation. The rule is
+/// the one the server counts a served plan's tests by
+/// ([`ah_rest_server::milestone_parser::verification_outcome`]).
 pub(crate) fn verification_is_passing(raw: &str) -> bool {
-    matches!(
-        verification_status_token(raw),
-        "passing" | "passed" | "completed" | "done"
-    )
+    ah_rest_server::milestone_parser::verification_outcome(raw)
+        == Some(ah_rest_server::milestone_parser::VerificationOutcome::Passing)
 }
 
 /// Scan a single parsed milestone file and return every `completed`-milestone /

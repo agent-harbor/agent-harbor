@@ -47,7 +47,10 @@
 //!   during a turn steers it;
 //! - the operator is not composing: no input since the last submit is pending
 //!   in the agent's composer ([`ComposerModel`], conservative — an edit it
-//!   cannot follow keeps the composer counted as non-empty);
+//!   cannot follow keeps the composer counted as non-empty). Input typed
+//!   before the agent reported its first turn boundary may have answered a
+//!   startup dialog instead, so once that boundary is reported it holds the
+//!   gate only while the screen does not read the composer empty;
 //! - the operator has not typed for [`QUIET_AFTER_OPERATOR_INPUT`], and the
 //!   boundary is [`SETTLE_AFTER_BOUNDARY`] old;
 //! - the agent has bracketed-paste mode on, and no question or approval is on
@@ -68,11 +71,36 @@
 //! ## At most once
 //!
 //! The batch is peeked, rendered, claimed under [`TUI_INJECT_READER`] by
-//! compare-and-set (refused while the session's own `ah agent monitor` is
+//! compare-and-set (refused while the session's own `ah agent notifications` is
 //! attached, and once it, the Active Proxy note or the hook has delivered past
 //! the batch's start), and typed only if the gate is still open at that
 //! instant; otherwise the claim is released and the batch stays queued
 //! (`ah_notification_routing::agent_injection`).
+//!
+//! ## Delivered prompts share the gate
+//!
+//! A message the session's live delivery sends over the terminal arrives as
+//! `SendPromptOperation` on the recorder's control connection
+//! (`specs/Session-Lifecycle.md` § Unified Delivery). The host holds it in an
+//! ordered queue ([`TuiInjectionHost::enqueue_prompt`]) and types it through
+//! this same gate, paste and submit, as a turn of its own: never appended to
+//! text in the composer, never merged into a notice. A waiting prompt goes
+//! before a notice batch. The gate follows the agent's input and boundaries
+//! for the whole recording, armed for notices or not, so a session whose
+//! notices go elsewhere still takes its prompts at the boundary. Each prompt
+//! is answered once ([`PromptAck`]): delivered at its submit, not delivered
+//! when it waited [`PROMPT_HOLD`] or the recording ended, ambiguous when its
+//! submit key could not follow the paste, and processed when the turn it
+//! submitted started.
+//!
+//! The launch's own prompt takes the same path
+//! ([`TuiInjectionHost::enqueue_launch_prompt`]): for an interactive launch of
+//! an agent with no system-prompt channel, `ah agent start` hands it over
+//! before the agent starts, the agent's first turn carries only the session
+//! preamble, and the prompt is typed as a user message of its own at the
+//! boundary after that turn (`specs/Configuration.md` § "The launch prompt of
+//! an `assembly` launch"). Its answers are logged, not sent to the server,
+//! which holds no operation for it.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -80,7 +108,7 @@ use std::time::{Duration, Instant};
 use ah_domain_types::notification_readers::TUI_INJECT_FLOORS;
 use ah_domain_types::tui_inject::{
     INJECTION_ID_PREFIX, InjectionBoundary, MAX_EVENTS_PER_INJECTION, TUI_INJECT_READER,
-    TuiInjectDecision, render_injection,
+    TuiInjectDecision, paste_safe, render_injection,
 };
 use ah_notification_routing::drain_endpoint::{
     ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
@@ -353,6 +381,33 @@ impl ComposerModel {
     }
 }
 
+/// `bytes` without the keys that submit the composer, by
+/// [`ComposerModel`]'s own rule (a carriage return, a line feed, the kitty
+/// keyboard protocol's Enter), and how many were left out. Every other key,
+/// an escape sequence whole, and the text of a bracketed paste (whose line
+/// breaks submit nothing) are kept in order. An incomplete sequence at the
+/// end is kept.
+fn without_submit_keys(bytes: &[u8]) -> (Vec<u8>, usize) {
+    let mut model = ComposerModel::default();
+    let mut kept = Vec::with_capacity(bytes.len());
+    // The bytes of the key being read, until the parser is back between keys.
+    let mut key = Vec::new();
+    let mut dropped = 0;
+    for &byte in bytes {
+        key.push(byte);
+        if model.observe(&[byte]).submitted {
+            dropped += 1;
+            key.clear();
+            continue;
+        }
+        if matches!(model.parser, InputParser::Ground | InputParser::Paste(_)) {
+            kept.append(&mut key);
+        }
+    }
+    kept.append(&mut key);
+    (kept, dropped)
+}
+
 /// The characters (UTF-8 start bytes and ASCII) in `bytes`.
 fn count_chars(bytes: &[u8]) -> usize {
     bytes.iter().filter(|byte| !(0x80..=0xbf).contains(*byte)).count()
@@ -381,6 +436,21 @@ pub enum Hold {
     InFlight,
 }
 
+/// What the agent's composer shows on its screen, read by the agent's
+/// declaration (`ah_agent_activity::read_draft_undimmed`, the reading a live
+/// upgrade's safe checkpoint makes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComposerOnScreen {
+    /// The input line is empty.
+    Empty,
+    /// The input line holds text.
+    Text,
+    /// The screen cannot say: no declaration for the agent, a collapsed
+    /// paste, or no prompt in view. The composer model alone decides.
+    #[default]
+    Unknown,
+}
+
 /// What the recorder reads off the agent's terminal for the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenFacts {
@@ -388,6 +458,10 @@ pub struct ScreenFacts {
     pub bracketed_paste: bool,
     /// A question or approval the recognizer knows is on screen.
     pub question_on_screen: bool,
+    /// The composer as the screen shows it. Text there closes the gate even
+    /// when the composer model saw none (a draft restored after a resume, or
+    /// typed before this recorder started): nothing is ever appended to it.
+    pub composer: ComposerOnScreen,
 }
 
 /// Whether the agent's input is free for an injection right now (module docs,
@@ -402,6 +476,15 @@ pub struct PromptGate {
     at_prompt_since: Option<Instant>,
     last_injection: Option<Instant>,
     in_flight: bool,
+    /// The agent has reported a turn boundary (a start or an end) at least
+    /// once in this recording.
+    turn_reported: bool,
+    /// The composer model's text was all typed before the agent reported its
+    /// first turn boundary. Keys typed then may have answered a startup
+    /// dialog (Grok Build's folder-trust `y`, Cursor CLI's `a`) rather than
+    /// reached the composer, so the model's count is not trusted alone: the
+    /// screen decides ([`Self::check`]).
+    startup_input: bool,
 }
 
 impl PromptGate {
@@ -414,6 +497,8 @@ impl PromptGate {
             at_prompt_since: None,
             last_injection: None,
             in_flight: false,
+            turn_reported: false,
+            startup_input: false,
         }
     }
 
@@ -422,26 +507,42 @@ impl PromptGate {
         self.boundary
     }
 
-    /// Input written to the agent by anyone but the injector.
-    pub fn observe_operator_input(&mut self, bytes: &[u8], now: Instant) {
+    /// Input written to the agent by anyone but the injector. Returns
+    /// whether it submitted the composer.
+    pub fn observe_operator_input(&mut self, bytes: &[u8], now: Instant) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
         self.last_operator_input = Some(now);
-        if self.composer.observe(bytes).submitted {
+        // Input after the first turn boundary is composition the model
+        // counts; once any arrives, the model's count is trusted again.
+        self.startup_input = !self.turn_reported;
+        let submitted = self.composer.observe(bytes).submitted;
+        if submitted {
             // A submit starts a turn; the next boundary is that turn's end.
             self.at_prompt_since = None;
         }
+        submitted
     }
 
     /// The agent reported its turn end: it is at its prompt.
     pub fn observe_turn_ended(&mut self, now: Instant) {
         self.at_prompt_since = Some(now);
+        self.turn_reported = true;
     }
 
     /// The agent reported a turn start.
     pub fn observe_turn_started(&mut self) {
         self.at_prompt_since = None;
+        self.turn_reported = true;
+    }
+
+    /// Whether the composer model's count is not trusted alone: what it
+    /// counts was typed before the agent's first turn boundary, which the
+    /// agent has since reported, so a startup dialog may have taken it. Only
+    /// the screen can then say whether the composer holds it.
+    fn composer_unconfirmed(&self) -> bool {
+        self.startup_input && self.turn_reported && !self.composer.is_empty()
     }
 
     /// Whether the gate is open at `now`; why not when it is closed.
@@ -453,16 +554,42 @@ impl PromptGate {
         if screen.question_on_screen {
             return Err(Hold::QuestionShown);
         }
+        if screen.composer == ComposerOnScreen::Text {
+            return Err(Hold::Composing);
+        }
+        // Keys typed before the first turn boundary hold the gate unless the
+        // screen reads the composer empty: a screen that cannot say (no
+        // declaration for the agent, no prompt in view, a dialog still
+        // shown) leaves them counted, so nothing is ever typed after text
+        // the person left there.
+        if self.composer_unconfirmed() && screen.composer != ComposerOnScreen::Empty {
+            return Err(Hold::Composing);
+        }
         Ok(())
     }
 
+    /// Whether the agent's turn has ended and settled, whatever boundary
+    /// this gate opens at: the launch prompt is typed after the agent's first
+    /// turn even into a steering agent, so it is a turn of its own.
+    pub fn check_turn_ended(&self, now: Instant) -> Result<(), Hold> {
+        match self.at_prompt_since {
+            None => Err(Hold::NoBoundary),
+            Some(since) if now.saturating_duration_since(since) < SETTLE_AFTER_BOUNDARY => {
+                Err(Hold::Settling)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
     /// The part of [`Self::check`] that needs nothing from the screen, so a
-    /// caller can skip reading the screen while it already fails.
+    /// caller can skip reading the screen while it already fails. Text typed
+    /// before the agent's first turn boundary passes here and is decided by
+    /// the screen in [`Self::check`], which every caller then calls.
     pub fn check_input(&self, now: Instant) -> Result<(), Hold> {
         if self.in_flight {
             return Err(Hold::InFlight);
         }
-        if !self.composer.is_empty() {
+        if !self.composer.is_empty() && !self.composer_unconfirmed() {
             return Err(Hold::Composing);
         }
         if self
@@ -715,7 +842,7 @@ impl Injector {
                     component = COMPONENT,
                     operation = OPERATION,
                     session_id = %self.scope.session_id,
-                    "the session's own ah agent monitor is attached and delivers its events; \
+                    "the session's own ah agent notifications is attached and delivers its events; \
                      nothing typed"
                 );
                 return;
@@ -816,22 +943,264 @@ pub fn spawn_injector(
     (offer_tx, events_rx)
 }
 
-/// A notice pasted into the agent whose submit key is pending.
+/// How long the recorder holds a delivered prompt for the agent's prompt
+/// boundary before it answers that the prompt was not delivered
+/// (`specs/Session-Lifecycle.md` § Unified Delivery).
+pub const PROMPT_HOLD: Duration = Duration::from_secs(120);
+
+/// The operation id the recorder holds the launch's own prompt under
+/// ([`TuiInjectionHost::enqueue_launch_prompt`]). It names no operation of the
+/// server's: its answers are logged, never sent up the control connection
+/// (`specs/Configuration.md` § "The launch prompt of an `assembly` launch").
+/// A delivered prompt's id is the server's UUID, so it never equals this.
+pub const LAUNCH_PROMPT_OPERATION_ID: &str = "ah-launch-prompt";
+
+/// How long after a delivered prompt's submit key the recorder looks at the
+/// agent's composer to see that it was submitted, as `fleet-campaign send`
+/// does after its Enter.
+pub const VERIFY_AFTER_SUBMIT: Duration = Duration::from_secs(1);
+
+/// How many times the submit key is pressed for one delivered prompt whose
+/// text stays in the composer before it is answered as not delivered.
+pub const SUBMIT_ATTEMPTS: u8 = 3;
+
+/// How many answered prompt operations the recorder remembers, so a repeated
+/// operation is answered again rather than typed twice. Far more than one
+/// session sends within a recorder's life between two of its own restarts.
+const ANSWERED_PROMPTS_KEPT: usize = 1024;
+
+/// What the recorder answers for one delivered prompt operation
+/// (`PromptDeliveryAck`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptOutcome {
+    /// The carriage return after the paste was written: the agent's submit.
+    Delivered,
+    /// It was never pasted, for the reason given.
+    NotDelivered(String),
+    /// It was pasted and its submit is not confirmed: its carriage return
+    /// could not be written, or its text stayed in the composer after every
+    /// press. Never sent again on its own.
+    Ambiguous(String),
+    /// The agent started the turn the delivered prompt submitted.
+    Processed,
+    /// Pasted and its submit key written, and the screen could not show
+    /// whether the composer emptied: neither confirmed nor left in it.
+    Unconfirmed,
+}
+
+/// One answer for the recorder to send up its control connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptAck {
+    pub operation_id: String,
+    pub outcome: PromptOutcome,
+}
+
+/// A delivered prompt waiting for the agent's prompt boundary.
+#[derive(Debug)]
+struct QueuedPrompt {
+    operation_id: String,
+    text: String,
+    /// When it is answered as not delivered. `None` while its hold has not
+    /// started: the launch prompt's starts once the agent has started
+    /// ([`TuiInjectionHost::launch_prompt_agent_started`]).
+    expires_at: Option<Instant>,
+}
+
+/// A delivered prompt whose submit key was written, waiting for the look at
+/// the composer that confirms it was submitted.
+#[derive(Debug)]
+struct Verifying {
+    operation_id: String,
+    /// Submit keys written so far.
+    attempts: u8,
+    check_at: tokio::time::Instant,
+    /// Operator input that arrived meanwhile, written once the prompt is
+    /// confirmed (or given up), so no key of the operator's is ever submitted
+    /// by a retried Enter.
+    held_operator_input: Vec<u8>,
+    /// Whether it was submitted at the agent's prompt, between turns. Only
+    /// then is the next turn start the turn it submitted; a steering agent
+    /// takes one submitted mid-turn into the running turn.
+    at_prompt: bool,
+}
+
+/// The prompts the recorder was handed, in order, and what it answered.
+#[derive(Debug, Default)]
+struct BoundaryPrompts {
+    queue: std::collections::VecDeque<QueuedPrompt>,
+    /// The answer given for each operation, oldest first, bounded.
+    answered: std::collections::VecDeque<(String, PromptOutcome)>,
+    /// A delivered prompt whose turn start has not been seen yet.
+    awaiting_processed: Option<String>,
+    /// A second prompt was delivered while one still waited for its turn
+    /// start, so the next turn start may be either's: it is credited to
+    /// neither.
+    turn_start_unattributable: bool,
+    /// Answers not yet taken by the recorder loop.
+    outbox: Vec<PromptAck>,
+    /// Why the gate was last found closed while a prompt waited, for the
+    /// reason a prompt that expires is given.
+    last_hold: Option<Hold>,
+    /// Operator input held during a confirmation that ended outside
+    /// [`TuiInjectionHost::verify`] (a turn start), for the loop to write.
+    release: Vec<u8>,
+}
+
+impl BoundaryPrompts {
+    /// Whether a delivered prompt already waits for its turn start.
+    fn awaits_turn_start(&self) -> bool {
+        self.awaiting_processed.is_some() || self.turn_start_unattributable
+    }
+
+    /// `operation_id` was delivered, submitted at the agent's prompt when
+    /// `at_prompt`: the next turn start is its turn, unless another delivered
+    /// prompt still waits for one too.
+    fn delivered(&mut self, operation_id: String, at_prompt: bool) {
+        if at_prompt {
+            if self.awaits_turn_start() {
+                self.awaiting_processed = None;
+                self.turn_start_unattributable = true;
+            } else {
+                self.awaiting_processed = Some(operation_id.clone());
+            }
+        }
+        self.answer(operation_id, PromptOutcome::Delivered);
+    }
+
+    fn answer(&mut self, operation_id: String, outcome: PromptOutcome) {
+        // A processed answer follows a delivered one: the record keeps the
+        // delivered answer for a repeat (the operation was delivered).
+        if outcome != PromptOutcome::Processed {
+            if self.answered.len() >= ANSWERED_PROMPTS_KEPT {
+                self.answered.pop_front();
+            }
+            self.answered.push_back((operation_id.clone(), outcome.clone()));
+        }
+        self.outbox.push(PromptAck {
+            operation_id,
+            outcome,
+        });
+    }
+
+    fn answered(&self, operation_id: &str) -> Option<&PromptOutcome> {
+        self.answered
+            .iter()
+            .rev()
+            .find(|(id, _)| id == operation_id)
+            .map(|(_, outcome)| outcome)
+    }
+
+    fn holds(&self, operation_id: &str) -> bool {
+        self.queue.iter().any(|prompt| prompt.operation_id == operation_id)
+    }
+}
+
+/// Why a prompt that waited the whole hold was not delivered, by the last
+/// reason the gate gave.
+fn hold_reason(hold: Option<Hold>) -> String {
+    let why = match hold {
+        Some(Hold::Composing) => "the agent's composer kept text nobody submitted",
+        Some(Hold::OperatorTyping) => "someone kept typing at the agent's terminal",
+        Some(Hold::NoBoundary | Hold::Settling) => "the agent did not reach its prompt boundary",
+        Some(Hold::TooSoon | Hold::InFlight) => "earlier input kept the agent's prompt busy",
+        Some(Hold::NoBracketedPaste) => "the agent never enabled bracketed paste",
+        Some(Hold::QuestionShown) => "a question stayed on the agent's screen",
+        None => "the agent's prompt never became free",
+    };
+    format!("not delivered within {}s: {why}", PROMPT_HOLD.as_secs())
+}
+
+/// How many characters of a dropped launch prompt its notice quotes.
+const NOTICE_PROMPT_CHARS: usize = 60;
+
+/// The notice the session's status row shows for a launch prompt that was
+/// not typed (`specs/Configuration.md` § "The launch prompt of an `assembly`
+/// launch"): the person who launched the session has to type it again, and
+/// the log line alone would leave them waiting for it. The prompt is quoted
+/// on one line, cut at [`NOTICE_PROMPT_CHARS`] characters. `None` for any
+/// other outcome: a typed prompt needs no notice, and one whose submit is not
+/// confirmed is in the agent's composer, where they see it.
+pub fn launch_prompt_dropped_notice(prompt: &str, outcome: &PromptOutcome) -> Option<String> {
+    let PromptOutcome::NotDelivered(reason) = outcome else {
+        return None;
+    };
+    let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let quoted = if one_line.chars().count() > NOTICE_PROMPT_CHARS {
+        let cut: String = one_line.chars().take(NOTICE_PROMPT_CHARS).collect();
+        format!("{cut}\u{2026}")
+    } else {
+        one_line
+    };
+    Some(format!(
+        "launch prompt not typed ({reason}); type it again: {quoted}"
+    ))
+}
+
+/// A delivered prompt's text as it is pasted: line endings made line feeds
+/// (a carriage return would submit inside the paste), then every other
+/// control character replaced ([`paste_safe`]). Not made inert: it is the
+/// operator's own text.
+pub fn prompt_paste_text(text: &str) -> String {
+    paste_safe(&text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// What a pasted injection answers once its submit key is written.
+#[derive(Debug)]
+enum InFlightAnswer {
+    /// A notice: the injector's reply.
+    Notice(oneshot::Sender<bool>),
+    /// A delivered prompt: its operation id.
+    Prompt(String),
+}
+
+/// An injection pasted into the agent whose submit key is pending.
 #[derive(Debug)]
 pub struct InFlight {
     /// When to send the submit key.
     pub submit_at: tokio::time::Instant,
     /// Operator input that arrived meanwhile, written after the submit key.
     pub held_operator_input: Vec<u8>,
-    reply: oneshot::Sender<bool>,
+    answer: InFlightAnswer,
     injection_id: String,
 }
 
-/// The recorder loop's TUI-injection state: the one decision it accepts, and
-/// once armed, the gate, the injector's channels and the notice in flight.
-#[derive(Debug, Default)]
+/// The recorder loop's TUI-injection state: the prompt gate, which follows the
+/// agent's input and turn boundaries for the whole recording; the one notice
+/// decision it accepts and, once armed, the injector's channels; the prompts
+/// delivered to the session; and the injection in flight.
+#[derive(Debug)]
 pub struct TuiInjectionHost {
+    gate: PromptGate,
     state: HostState,
+    prompts: BoundaryPrompts,
+    in_flight: Option<InFlight>,
+    verifying: Option<Verifying>,
+    /// Whether this recording already took its launch prompt
+    /// ([`Self::enqueue_launch_prompt`]): it takes one.
+    launch_prompt_taken: bool,
+    /// The launch prompt's text, kept for the notice a dropped one shows.
+    launch_prompt_text: Option<String>,
+    /// What the session's status row says about a launch prompt that was
+    /// not typed ([`launch_prompt_dropped_notice`]), until the person at the
+    /// terminal submits something of their own.
+    launch_prompt_notice: Option<String>,
+}
+
+impl Default for TuiInjectionHost {
+    fn default() -> Self {
+        Self {
+            // A prompt lands at the next turn unless the launch armed notices
+            // for a steering agent (`accept`).
+            gate: PromptGate::new(InjectionBoundary::NextTurn),
+            state: HostState::default(),
+            prompts: BoundaryPrompts::default(),
+            in_flight: None,
+            verifying: None,
+            launch_prompt_taken: false,
+            launch_prompt_text: None,
+            launch_prompt_notice: None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -847,11 +1216,9 @@ enum HostState {
 
 #[derive(Debug)]
 struct Armed {
-    gate: PromptGate,
     offers: mpsc::Sender<()>,
     events: mpsc::UnboundedReceiver<InjectorEvent>,
     offer_outstanding: bool,
-    in_flight: Option<InFlight>,
     /// Why the gate was last found closed, so a change is logged once.
     last_hold: Option<Hold>,
     /// The queue may hold something not yet offered: at the start, after the
@@ -934,12 +1301,13 @@ impl TuiInjectionHost {
         let injector = Injector::new(scope, boundary);
         let idle = injector.idle_flag();
         let (offers, events) = spawn_injector(injector);
+        // What the gate has observed so far (the composer, the boundary) is
+        // kept; only the boundary it opens at follows the decision.
+        self.gate.boundary = boundary;
         self.state = HostState::Armed(Box::new(Armed {
-            gate: PromptGate::new(boundary),
             offers,
             events,
             offer_outstanding: false,
-            in_flight: None,
             last_hold: None,
             pending: true,
             idle,
@@ -958,43 +1326,98 @@ impl TuiInjectionHost {
 
     /// The agent reported its turn end.
     pub fn turn_ended(&mut self, now: Instant) {
-        if let HostState::Armed(armed) = &mut self.state {
-            armed.gate.observe_turn_ended(now);
-        }
+        self.gate.observe_turn_ended(now);
+        self.start_launch_prompt_hold(now, "the agent reported a turn boundary");
     }
 
-    /// The agent reported a turn start.
+    /// The agent reported a turn start. After a delivered prompt, that is the
+    /// turn it submitted: the prompt is processed.
     pub fn turn_started(&mut self) {
-        if let HostState::Armed(armed) = &mut self.state {
-            armed.gate.observe_turn_started();
+        self.turn_started_at(Instant::now());
+    }
+
+    /// [`Self::turn_started`] at `now`.
+    pub fn turn_started_at(&mut self, now: Instant) {
+        self.start_launch_prompt_hold(now, "the agent reported a turn boundary");
+        self.gate.observe_turn_started();
+        if self.in_flight.is_some() {
+            return;
+        }
+        // A turn that starts while the submit is being confirmed is the
+        // confirmation: the prompt was submitted, and, when it was submitted
+        // at the agent's prompt, this is its turn.
+        if let Some(verifying) = self.verifying.take() {
+            self.prompts.answer(verifying.operation_id.clone(), PromptOutcome::Delivered);
+            if verifying.at_prompt && !self.prompts.awaits_turn_start() {
+                self.prompts.answer(verifying.operation_id, PromptOutcome::Processed);
+            }
+            self.prompts.awaiting_processed = None;
+            self.prompts.turn_start_unattributable = false;
+            self.prompts.release = verifying.held_operator_input;
+            return;
+        }
+        let unattributable = std::mem::take(&mut self.prompts.turn_start_unattributable);
+        if let Some(operation_id) = self.prompts.awaiting_processed.take() {
+            if unattributable {
+                debug!(
+                    component = COMPONENT,
+                    operation = OPERATION,
+                    operation_id = %operation_id,
+                    "a turn started that more than one delivered prompt waited for; it is \
+                     credited to neither"
+                );
+            } else {
+                self.prompts.answer(operation_id, PromptOutcome::Processed);
+            }
         }
     }
 
     /// Route operator input: `Some(bytes)` to write to the PTY now, or `None`
-    /// when a notice's submit key is pending and the input is held until
+    /// when an injection's submit key is pending and the input is held until
     /// after it. Every byte written is fed to the composer model.
     pub fn operator_input<'a>(&mut self, bytes: &'a [u8], now: Instant) -> Option<&'a [u8]> {
-        let HostState::Armed(armed) = &mut self.state else {
-            return Some(bytes);
-        };
-        if let Some(in_flight) = armed.in_flight.as_mut() {
+        if let Some(in_flight) = self.in_flight.as_mut() {
             in_flight.held_operator_input.extend_from_slice(bytes);
             return None;
         }
-        armed.gate.observe_operator_input(bytes, now);
+        if let Some(verifying) = self.verifying.as_mut() {
+            verifying.held_operator_input.extend_from_slice(bytes);
+            return None;
+        }
+        self.operator_wrote(bytes, now);
         Some(bytes)
     }
 
-    /// Offer the injector a chance to deliver when the gate is open and no
-    /// offer is outstanding.
+    /// The operator's `bytes` are written to the agent now. A submit of
+    /// theirs starts a turn of their own, so a turn start a delivered prompt
+    /// still waits for may be theirs: it is credited to no prompt.
+    fn operator_wrote(&mut self, bytes: &[u8], now: Instant) {
+        let submitted = self.gate.observe_operator_input(bytes, now);
+        if submitted && self.prompts.awaits_turn_start() {
+            self.prompts.awaiting_processed = None;
+            self.prompts.turn_start_unattributable = true;
+        }
+        if submitted {
+            // The person typed something of their own (the dropped launch
+            // prompt again, or not): the notice has been seen.
+            self.launch_prompt_notice = None;
+        }
+    }
+
+    /// Offer the injector a chance to deliver when the gate is open, no offer
+    /// is outstanding and no delivered prompt waits (a prompt goes first).
     pub fn maybe_offer(&mut self, now: Instant, screen: impl FnOnce() -> ScreenFacts) {
         let HostState::Armed(armed) = &mut self.state else {
             return;
         };
-        if armed.offer_outstanding {
+        if armed.offer_outstanding || !self.prompts.queue.is_empty() {
             return;
         }
-        let verdict = armed.gate.check_input(now).and_then(|()| armed.gate.check(now, screen()));
+        let verdict = if self.in_flight.is_some() || self.verifying.is_some() {
+            Err(Hold::InFlight)
+        } else {
+            self.gate.check_input(now).and_then(|()| self.gate.check(now, screen()))
+        };
         let hold = verdict.err();
         if hold != armed.last_hold {
             debug!(
@@ -1013,8 +1436,12 @@ impl TuiInjectionHost {
 
     /// Whether the recorder must keep offering on its timer: the queue may
     /// hold something not yet offered, or the daemon does not hold a wait
-    /// that would say when it changes (the fallback poll).
+    /// that would say when it changes (the fallback poll). Delivered prompts
+    /// waiting for the boundary also need the timer.
     pub fn needs_offer_ticks(&self) -> bool {
+        if !self.prompts.queue.is_empty() {
+            return true;
+        }
         match &self.state {
             HostState::Armed(armed) => {
                 armed.pending || !armed.wake.as_ref().is_some_and(|wake| wake.holding())
@@ -1066,28 +1493,32 @@ impl TuiInjectionHost {
                 }
                 None
             }
-            InjectorEvent::Deliver(delivery) => match armed.gate.check(now, screen()) {
-                Ok(()) => {
-                    let mut paste = Vec::with_capacity(
-                        delivery.text.len() + PASTE_START.len() + PASTE_END.len(),
-                    );
-                    paste.extend_from_slice(PASTE_START);
-                    paste.extend_from_slice(delivery.text.as_bytes());
-                    paste.extend_from_slice(PASTE_END);
-                    Some((paste, PendingPaste(delivery)))
+            InjectorEvent::Deliver(delivery) => {
+                // A delivered prompt that arrived during the claim goes first;
+                // the batch's claim is given back and it stays queued.
+                let verdict = if !self.prompts.queue.is_empty()
+                    || self.in_flight.is_some()
+                    || self.verifying.is_some()
+                {
+                    Err(Hold::InFlight)
+                } else {
+                    self.gate.check(now, screen())
+                };
+                match verdict {
+                    Ok(()) => Some((paste_bytes(&delivery.text), PendingPaste(delivery))),
+                    Err(hold) => {
+                        debug!(
+                            component = COMPONENT,
+                            operation = OPERATION,
+                            injection_id = %delivery.injection_id,
+                            ?hold,
+                            "the prompt closed between the claim and the write; not typing"
+                        );
+                        let _ = delivery.reply.send(false);
+                        None
+                    }
                 }
-                Err(hold) => {
-                    debug!(
-                        component = COMPONENT,
-                        operation = OPERATION,
-                        injection_id = %delivery.injection_id,
-                        ?hold,
-                        "the prompt closed between the claim and the write; not typing"
-                    );
-                    let _ = delivery.reply.send(false);
-                    None
-                }
-            },
+            }
         }
     }
 
@@ -1099,65 +1530,495 @@ impl TuiInjectionHost {
         now: tokio::time::Instant,
     ) {
         let PendingPaste(delivery) = pending;
-        let HostState::Armed(armed) = &mut self.state else {
-            let _ = delivery.reply.send(false);
-            return;
-        };
         if !written {
             let _ = delivery.reply.send(false);
             return;
         }
-        armed.gate.paste_written();
-        armed.in_flight = Some(InFlight {
+        self.gate.paste_written();
+        self.in_flight = Some(InFlight {
             submit_at: now + SUBMIT_DELAY,
             held_operator_input: Vec::new(),
-            reply: delivery.reply,
+            answer: InFlightAnswer::Notice(delivery.reply),
             injection_id: delivery.injection_id,
         });
     }
 
-    /// When the pending submit key is due; `None` when nothing is in flight.
-    pub fn submit_due(&self) -> Option<tokio::time::Instant> {
-        match &self.state {
-            HostState::Armed(armed) => {
-                armed.in_flight.as_ref().map(|in_flight| in_flight.submit_at)
+    /// Take a prompt delivered to the session (`SendPromptOperation`) to type
+    /// at the agent's prompt boundary. An operation already answered is
+    /// answered again, and one already held is not queued twice
+    /// (`specs/Session-Lifecycle.md` § Unified Delivery, "At most once").
+    pub fn enqueue_prompt(&mut self, operation_id: String, text: String, now: Instant) {
+        if let Some(outcome) = self.prompts.answered(&operation_id).cloned() {
+            self.prompts.outbox.push(PromptAck {
+                operation_id,
+                outcome,
+            });
+            return;
+        }
+        let in_flight = matches!(
+            self.in_flight.as_ref().map(|in_flight| &in_flight.answer),
+            Some(InFlightAnswer::Prompt(id)) if *id == operation_id
+        );
+        let verifying = self
+            .verifying
+            .as_ref()
+            .is_some_and(|verifying| verifying.operation_id == operation_id);
+        if in_flight || verifying || self.prompts.holds(&operation_id) {
+            return;
+        }
+        info!(
+            component = COMPONENT,
+            operation = OPERATION,
+            operation_id = %operation_id,
+            queued = self.prompts.queue.len(),
+            "holding a delivered prompt for the agent's prompt boundary"
+        );
+        self.prompts.queue.push_back(QueuedPrompt {
+            operation_id,
+            text,
+            expires_at: Some(now + PROMPT_HOLD),
+        });
+    }
+
+    /// Take the launch's own prompt ([`ah_recorder::ipc::Request::LaunchPrompt`])
+    /// to type at the agent's prompt boundary, as a user message of its own
+    /// after the agent's first turn (`specs/Configuration.md` § "The launch
+    /// prompt of an `assembly` launch"). It goes first in the queue, under
+    /// [`LAUNCH_PROMPT_OPERATION_ID`], and is then typed, confirmed and
+    /// answered like a delivered prompt.
+    ///
+    /// Its hold bound ([`PROMPT_HOLD`]) does not start here: it starts once
+    /// the agent has started ([`Self::launch_prompt_agent_started`]), so the
+    /// time the launch spends before the agent runs does not use it up.
+    ///
+    /// `ah agent start` sends it before the agent starts, and the IPC socket
+    /// is reachable from the agent, so the request must carry `presented`,
+    /// the token this recording handed only the launch it records
+    /// (`expected`, [`ah_recorder::ipc::LAUNCH_PROMPT_TOKEN_ENV`]): one
+    /// without it is refused and does not use up the recording's one launch
+    /// prompt. A recording takes one: a second is refused, as is a blank
+    /// prompt.
+    ///
+    /// # Errors
+    ///
+    /// Why the prompt was refused; the launch then keeps it in the agent's
+    /// first turn.
+    pub fn enqueue_launch_prompt(
+        &mut self,
+        expected_token: &str,
+        presented_token: &str,
+        text: String,
+    ) -> Result<(), String> {
+        if !ah_recorder::ipc::launch_prompt_token_matches(expected_token, presented_token) {
+            return Err("the launch prompt does not carry this recording's token".to_string());
+        }
+        if self.launch_prompt_taken {
+            return Err("this recording already took its launch prompt".to_string());
+        }
+        if text.trim().is_empty() {
+            return Err("the launch prompt is blank".to_string());
+        }
+        self.launch_prompt_taken = true;
+        info!(
+            component = COMPONENT,
+            operation = OPERATION,
+            queued = self.prompts.queue.len(),
+            "holding the launch prompt for the agent's prompt boundary after its first turn"
+        );
+        self.launch_prompt_text = Some(text.clone());
+        self.prompts.queue.push_front(QueuedPrompt {
+            operation_id: LAUNCH_PROMPT_OPERATION_ID.to_string(),
+            text,
+            expires_at: None,
+        });
+        Ok(())
+    }
+
+    /// The launch that handed over the launch prompt is starting the agent
+    /// (`ah_recorder::ipc::Request::LaunchPromptAgentStarted`, with the
+    /// recording's token): the launch prompt's hold bound starts at `now`.
+    ///
+    /// # Errors
+    ///
+    /// A report without this recording's token is refused and changes
+    /// nothing.
+    pub fn launch_prompt_agent_started(
+        &mut self,
+        expected_token: &str,
+        presented_token: &str,
+        now: Instant,
+    ) -> Result<(), String> {
+        if !ah_recorder::ipc::launch_prompt_token_matches(expected_token, presented_token) {
+            return Err("the report does not carry this recording's token".to_string());
+        }
+        self.start_launch_prompt_hold(now, "the launch is starting the agent");
+        Ok(())
+    }
+
+    /// Start the launch prompt's hold bound at `now`, if the prompt is held
+    /// and its hold has not started yet. The launch reports when it starts
+    /// the agent; a turn boundary the agent reports is proof it runs, so it
+    /// starts the hold too when that report never came.
+    fn start_launch_prompt_hold(&mut self, now: Instant, why: &str) {
+        let Some(prompt) = self.prompts.queue.iter_mut().find(|prompt| {
+            prompt.operation_id == LAUNCH_PROMPT_OPERATION_ID && prompt.expires_at.is_none()
+        }) else {
+            return;
+        };
+        prompt.expires_at = Some(now + PROMPT_HOLD);
+        info!(
+            component = COMPONENT,
+            operation = OPERATION,
+            hold_secs = PROMPT_HOLD.as_secs(),
+            reason = why,
+            "the launch prompt's hold starts: the agent has started"
+        );
+    }
+
+    /// What the session's status row says about the launch prompt: that it
+    /// was not typed, until the person at the terminal submits something of
+    /// their own. `None` otherwise.
+    pub fn launch_prompt_notice(&self) -> Option<&str> {
+        self.launch_prompt_notice.as_deref()
+    }
+
+    /// The next delivered prompt to paste, when the gate is open: the bytes to
+    /// write to the PTY now, reported back with [`Self::prompt_paste_outcome`].
+    /// A prompt that waited past [`PROMPT_HOLD`] is answered as not delivered
+    /// first.
+    pub fn next_prompt_paste(
+        &mut self,
+        now: Instant,
+        screen: impl FnOnce() -> ScreenFacts,
+    ) -> Option<(Vec<u8>, PendingPrompt)> {
+        while self
+            .prompts
+            .queue
+            .front()
+            .is_some_and(|prompt| prompt.expires_at.is_some_and(|at| now >= at))
+        {
+            if let Some(prompt) = self.prompts.queue.pop_front() {
+                let reason = hold_reason(self.prompts.last_hold);
+                warn!(
+                    component = COMPONENT,
+                    operation = OPERATION,
+                    operation_id = %prompt.operation_id,
+                    %reason,
+                    "a delivered prompt was not typed"
+                );
+                self.prompts.answer(prompt.operation_id, PromptOutcome::NotDelivered(reason));
             }
-            _ => None,
+        }
+        self.prompts.queue.front()?;
+        let launch_prompt = self
+            .prompts
+            .queue
+            .front()
+            .is_some_and(|prompt| prompt.operation_id == LAUNCH_PROMPT_OPERATION_ID);
+        let verdict = if self.in_flight.is_some() || self.verifying.is_some() {
+            Err(Hold::InFlight)
+        } else if launch_prompt {
+            self.gate
+                .check_turn_ended(now)
+                .and_then(|()| self.gate.check_input(now))
+                .and_then(|()| self.gate.check(now, screen()))
+        } else {
+            self.gate.check_input(now).and_then(|()| self.gate.check(now, screen()))
+        };
+        if let Err(hold) = verdict {
+            if self.prompts.last_hold != Some(hold) {
+                debug!(
+                    component = COMPONENT,
+                    operation = OPERATION,
+                    ?hold,
+                    "a delivered prompt waits for the agent's prompt"
+                );
+            }
+            self.prompts.last_hold = Some(hold);
+            return None;
+        }
+        let prompt = self.prompts.queue.pop_front()?;
+        self.prompts.last_hold = None;
+        Some((
+            paste_bytes(&prompt_paste_text(&prompt.text)),
+            PendingPrompt(prompt.operation_id),
+        ))
+    }
+
+    /// Report whether the paste [`Self::next_prompt_paste`] returned was
+    /// written.
+    pub fn prompt_paste_outcome(
+        &mut self,
+        pending: PendingPrompt,
+        written: bool,
+        now: tokio::time::Instant,
+    ) {
+        let PendingPrompt(operation_id) = pending;
+        if !written {
+            self.prompts.answer(
+                operation_id,
+                PromptOutcome::NotDelivered("the agent's terminal refused the paste".to_string()),
+            );
+            return;
+        }
+        self.gate.paste_written();
+        self.in_flight = Some(InFlight {
+            submit_at: now + SUBMIT_DELAY,
+            held_operator_input: Vec::new(),
+            injection_id: operation_id.clone(),
+            answer: InFlightAnswer::Prompt(operation_id),
+        });
+    }
+
+    /// The answers for delivered prompts not yet sent, oldest first. A
+    /// launch prompt answered as not delivered leaves its notice
+    /// ([`Self::launch_prompt_notice`]).
+    pub fn take_prompt_acks(&mut self) -> Vec<PromptAck> {
+        let acks = std::mem::take(&mut self.prompts.outbox);
+        for ack in acks.iter().filter(|ack| ack.operation_id == LAUNCH_PROMPT_OPERATION_ID) {
+            if let Some(notice) = self
+                .launch_prompt_text
+                .as_deref()
+                .and_then(|text| launch_prompt_dropped_notice(text, &ack.outcome))
+            {
+                self.launch_prompt_notice = Some(notice);
+            }
+        }
+        acks
+    }
+
+    /// The recording is ending: every prompt still held is answered as not
+    /// delivered, and one whose submit key is pending as ambiguous.
+    pub fn abandon_prompts(&mut self) {
+        while let Some(prompt) = self.prompts.queue.pop_front() {
+            self.prompts.answer(
+                prompt.operation_id,
+                PromptOutcome::NotDelivered("the recording ended before it was typed".to_string()),
+            );
+        }
+        if let Some(InFlight {
+            answer: InFlightAnswer::Prompt(operation_id),
+            ..
+        }) = self.in_flight.take()
+        {
+            self.prompts.answer(
+                operation_id,
+                PromptOutcome::Ambiguous(
+                    "the recording ended after the paste, before its submit key".to_string(),
+                ),
+            );
+        }
+        if let Some(verifying) = self.verifying.take() {
+            self.prompts.answer(
+                verifying.operation_id,
+                PromptOutcome::Ambiguous(
+                    "the recording ended before the submit was confirmed".to_string(),
+                ),
+            );
         }
     }
 
+    /// When the look at the composer that confirms a delivered prompt's
+    /// submit is due; `None` when none is being confirmed.
+    pub fn verify_due(&self) -> Option<tokio::time::Instant> {
+        self.verifying.as_ref().map(|verifying| verifying.check_at)
+    }
+
+    /// Operator input held while a submit was confirmed and released by a
+    /// turn start, to write to the agent now.
+    pub fn take_released_input(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.prompts.release)
+    }
+
+    /// Confirm a delivered prompt's submit by its composer (`composer`, read
+    /// now), as `fleet-campaign send` does: an empty composer is a submitted
+    /// prompt; text still there gets the submit key again through `write`, up
+    /// to [`SUBMIT_ATTEMPTS`] presses, and then the prompt is answered as
+    /// ambiguous: it was pasted and is still in the composer, so it must not
+    /// be sent again. A composer the screen cannot read leaves the submit
+    /// unconfirmed. Operator input held meanwhile is written once the prompt
+    /// is settled. When the prompt's text is still in the composer, the
+    /// operator's keys join it there, visibly, without their carriage returns
+    /// and line feeds, so no Enter of theirs submits the two as one turn.
+    pub fn verify(
+        &mut self,
+        now: Instant,
+        composer: ComposerOnScreen,
+        mut write: impl FnMut(&[u8]) -> bool,
+    ) {
+        let Some(mut verifying) = self.verifying.take() else {
+            return;
+        };
+        let mut left_in_composer = false;
+        match composer {
+            ComposerOnScreen::Empty => {
+                info!(
+                    component = COMPONENT,
+                    operation = OPERATION,
+                    operation_id = %verifying.operation_id,
+                    attempts = verifying.attempts,
+                    "a delivered prompt was submitted"
+                );
+                self.prompts.delivered(verifying.operation_id, verifying.at_prompt);
+            }
+            ComposerOnScreen::Unknown => {
+                info!(
+                    component = COMPONENT,
+                    operation = OPERATION,
+                    operation_id = %verifying.operation_id,
+                    attempts = verifying.attempts,
+                    "a delivered prompt's submit key was written; the screen cannot show the \
+                     composer, so the submit is unconfirmed"
+                );
+                self.prompts.answer(verifying.operation_id, PromptOutcome::Unconfirmed);
+            }
+            ComposerOnScreen::Text if verifying.attempts < SUBMIT_ATTEMPTS => {
+                if write(SUBMIT) {
+                    verifying.attempts += 1;
+                    verifying.check_at = tokio::time::Instant::now() + VERIFY_AFTER_SUBMIT;
+                    debug!(
+                        component = COMPONENT,
+                        operation = OPERATION,
+                        operation_id = %verifying.operation_id,
+                        attempts = verifying.attempts,
+                        "a delivered prompt stayed in the composer; pressed its submit key again"
+                    );
+                    self.verifying = Some(verifying);
+                    return;
+                }
+                left_in_composer = true;
+                self.prompts.answer(
+                    verifying.operation_id,
+                    PromptOutcome::Ambiguous(
+                        "the text stayed in the agent's composer and the submit key could not be \
+                         written again"
+                            .to_string(),
+                    ),
+                );
+            }
+            ComposerOnScreen::Text => {
+                warn!(
+                    component = COMPONENT,
+                    operation = OPERATION,
+                    operation_id = %verifying.operation_id,
+                    "a delivered prompt stayed in the agent's composer after every submit key"
+                );
+                left_in_composer = true;
+                self.prompts.answer(
+                    verifying.operation_id,
+                    PromptOutcome::Ambiguous(format!(
+                        "the text stayed in the agent's composer after {SUBMIT_ATTEMPTS} presses \
+                         of the submit key"
+                    )),
+                );
+            }
+        }
+        if verifying.held_operator_input.is_empty() {
+            return;
+        }
+        let mut held = verifying.held_operator_input;
+        if left_in_composer {
+            // The operator's keys join the prompt's text in the composer,
+            // where they see both; only their submit keys are left out, so
+            // nothing of theirs submits the two as one turn unseen.
+            let dropped_submit_keys;
+            (held, dropped_submit_keys) = without_submit_keys(&held);
+            warn!(
+                component = COMPONENT,
+                operation = OPERATION,
+                dropped_submit_keys,
+                "a delivered prompt stayed in the composer; the operator's input typed meanwhile \
+                 is written after it without its submit keys"
+            );
+            if held.is_empty() {
+                return;
+            }
+        }
+        self.operator_wrote(&held, now);
+        let _ = write(&held);
+    }
+
+    /// When the pending submit key is due; `None` when nothing is in flight.
+    pub fn submit_due(&self) -> Option<tokio::time::Instant> {
+        self.in_flight.as_ref().map(|in_flight| in_flight.submit_at)
+    }
+
     /// Send the pending submit key through `write`, then the operator input
-    /// held meanwhile, and answer the injector.
+    /// held meanwhile, and answer the injector or the prompt's sender.
     pub fn submit(&mut self, now: Instant, mut write: impl FnMut(&[u8]) -> bool) {
-        let HostState::Armed(armed) = &mut self.state else {
+        let Some(in_flight) = self.in_flight.take() else {
             return;
         };
-        let Some(in_flight) = armed.in_flight.take() else {
-            return;
-        };
+        // Read before the submit moves the gate past the boundary.
+        let at_prompt = self.gate.at_prompt_since.is_some();
         let submitted = write(SUBMIT);
         if submitted {
-            armed.gate.injected(now);
+            self.gate.injected(now);
         } else {
-            armed.gate.injection_abandoned();
+            self.gate.injection_abandoned();
             warn!(
                 component = COMPONENT,
                 operation = OPERATION,
                 injection_id = %in_flight.injection_id,
-                "could not send the submit key after the pasted notice"
+                "could not send the submit key after the paste"
             );
         }
-        let _ = in_flight.reply.send(submitted);
+        match in_flight.answer {
+            InFlightAnswer::Notice(reply) => {
+                let _ = reply.send(submitted);
+            }
+            InFlightAnswer::Prompt(operation_id) => {
+                if submitted {
+                    debug!(
+                        component = COMPONENT,
+                        operation = OPERATION,
+                        operation_id = %operation_id,
+                        "typed a delivered prompt and its submit key; confirming the submit"
+                    );
+                    // The operator's input waits for the confirmation, so a
+                    // repeated submit key never sends text of theirs.
+                    self.verifying = Some(Verifying {
+                        operation_id,
+                        attempts: 1,
+                        check_at: tokio::time::Instant::now() + VERIFY_AFTER_SUBMIT,
+                        held_operator_input: in_flight.held_operator_input,
+                        at_prompt,
+                    });
+                    return;
+                } else {
+                    self.prompts.answer(
+                        operation_id,
+                        PromptOutcome::Ambiguous(
+                            "pasted, and its submit key could not be written".to_string(),
+                        ),
+                    );
+                }
+            }
+        }
         if !in_flight.held_operator_input.is_empty() {
-            armed.gate.observe_operator_input(&in_flight.held_operator_input, now);
+            self.operator_wrote(&in_flight.held_operator_input, now);
             let _ = write(&in_flight.held_operator_input);
         }
     }
 }
 
+/// `text` as one bracketed paste.
+fn paste_bytes(text: &str) -> Vec<u8> {
+    let mut paste = Vec::with_capacity(text.len() + PASTE_START.len() + PASTE_END.len());
+    paste.extend_from_slice(PASTE_START);
+    paste.extend_from_slice(text.as_bytes());
+    paste.extend_from_slice(PASTE_END);
+    paste
+}
+
 /// A paste [`TuiInjectionHost::handle_event`] asked the caller to write.
 #[derive(Debug)]
 pub struct PendingPaste(Delivery);
+
+/// A delivered prompt's paste [`TuiInjectionHost::next_prompt_paste`] asked
+/// the caller to write.
+#[derive(Debug)]
+pub struct PendingPrompt(String);
 
 /// Log that a recorder backend received a decision it cannot host.
 pub fn log_unhosted_decision(backend: &str) {
@@ -1180,7 +2041,882 @@ mod tests {
     const FREE: ScreenFacts = ScreenFacts {
         bracketed_paste: true,
         question_on_screen: false,
+        composer: ComposerOnScreen::Empty,
     };
+
+    /// A delivered prompt's answers, as the recorder sends them.
+    fn acks(host: &mut TuiInjectionHost) -> Vec<(String, PromptOutcome)> {
+        host.take_prompt_acks()
+            .into_iter()
+            .map(|ack| (ack.operation_id, ack.outcome))
+            .collect()
+    }
+
+    /// Paste and submit the next delivered prompt, returning every byte
+    /// written to the agent in order.
+    fn type_next_prompt(host: &mut TuiInjectionHost, now: Instant) -> Option<Vec<Vec<u8>>> {
+        let (paste, pending) = host.next_prompt_paste(now, || FREE)?;
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        let mut written = vec![paste];
+        host.submit(now, |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        assert!(host.verify_due().is_some(), "the submit is confirmed next");
+        host.verify(now, ComposerOnScreen::Empty, |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        Some(written)
+    }
+
+    /// The submit is confirmed by the composer, as `fleet-campaign send`
+    /// confirms its Enter: nothing is answered at the carriage return; an
+    /// empty composer confirms it; text that stays gets the submit key again,
+    /// up to three presses, and then the prompt is not delivered.
+    #[test]
+    fn a_prompt_is_delivered_only_once_its_submit_is_confirmed() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "hello".into(), start);
+        let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        let mut written = Vec::new();
+        host.submit(quiet(start), |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        assert!(
+            acks(&mut host).is_empty(),
+            "not delivered at the carriage return"
+        );
+        // Operator input while it is confirmed waits for it.
+        assert_eq!(
+            host.operator_input(b"typed\r\x1b[13u\x1b[D", quiet(start)),
+            None
+        );
+        // The text stays: the submit key again, twice more.
+        for press in 2..=SUBMIT_ATTEMPTS {
+            host.verify(quiet(start), ComposerOnScreen::Text, |bytes| {
+                written.push(bytes.to_vec());
+                true
+            });
+            assert!(acks(&mut host).is_empty(), "press {press}");
+        }
+        assert_eq!(
+            written,
+            vec![b"\r".to_vec(); usize::from(SUBMIT_ATTEMPTS)],
+            "three presses of the submit key, and never the operator's input"
+        );
+        host.verify(quiet(start), ComposerOnScreen::Text, |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        // notif-routing's review of step A (2026-12-08, defect 3): the text
+        // was pasted and is still in the composer, so it is not "not
+        // delivered" (a resend would type it twice). The operator's held keys
+        // are written after it, where they see them, but never their Enter,
+        // which would submit the two as one turn.
+        let answers = acks(&mut host);
+        assert!(
+            matches!(&answers[..], [(id, PromptOutcome::Ambiguous(why))] if id == "op-1" && why.contains("stayed")),
+            "{answers:?}"
+        );
+        let mut expected = vec![b"\r".to_vec(); usize::from(SUBMIT_ATTEMPTS)];
+        // Neither Enter (a carriage return, the kitty protocol's), and the
+        // other keys (a cursor key) whole.
+        expected.push(b"typed\x1b[D".to_vec());
+        assert_eq!(
+            written, expected,
+            "the held input follows a prompt left in the composer, without its submit key"
+        );
+        assert_eq!(host.verify_due(), None);
+        assert_eq!(host.take_released_input(), Vec::<u8>::new());
+    }
+
+    /// notif-routing's review of step A (2026-12-08, item 5): a composer the
+    /// screen cannot read does not confirm the submit. The prompt is
+    /// answered unconfirmed, which the server records as accepted (never
+    /// delivered, and never blocking the session's later prompts), and no
+    /// later turn start is taken as its processing. The operator's held
+    /// input is written: nothing shows the prompt is still in the composer.
+    #[test]
+    fn an_unreadable_composer_leaves_the_submit_unconfirmed() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "hello".into(), start);
+        let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        let mut written = Vec::new();
+        host.submit(quiet(start), |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        assert_eq!(host.operator_input(b"typed", quiet(start)), None);
+        host.verify(quiet(start), ComposerOnScreen::Unknown, |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".into(), PromptOutcome::Unconfirmed)]
+        );
+        assert_eq!(written, vec![b"\r".to_vec(), b"typed".to_vec()]);
+        host.turn_started();
+        assert_eq!(acks(&mut host), vec![], "no turn is credited to it");
+    }
+
+    /// notif-routing's review of step A (2026-12-08, item 4): for a steering
+    /// agent a prompt submitted while its turn runs is taken into that turn,
+    /// so the next turn start is not its processing. One submitted at the
+    /// agent's prompt is: the next turn start is the turn it submitted.
+    #[test]
+    fn a_turn_start_is_credited_only_to_a_prompt_submitted_at_the_prompt() {
+        let type_one = |host: &mut TuiInjectionHost, id: &str, now: Instant| {
+            host.enqueue_prompt(id.into(), "hello".into(), now);
+            let (_, pending) = host.next_prompt_paste(quiet(now), || FREE).expect("paste");
+            host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+            host.submit(quiet(now), |_| true);
+            host.verify(quiet(now), ComposerOnScreen::Empty, |_| true);
+        };
+        let start = Instant::now();
+
+        // Mid-turn: the agent started a turn and has not ended it.
+        let mut steering = TuiInjectionHost {
+            gate: PromptGate::new(InjectionBoundary::MidTurnSteer),
+            ..TuiInjectionHost::default()
+        };
+        steering.turn_started();
+        type_one(&mut steering, "op-steer", start);
+        assert_eq!(
+            acks(&mut steering),
+            vec![("op-steer".into(), PromptOutcome::Delivered)]
+        );
+        steering.turn_ended(start);
+        steering.turn_started();
+        assert_eq!(
+            acks(&mut steering),
+            vec![],
+            "a later turn is not its processing"
+        );
+
+        // At the prompt: the next turn start is its turn.
+        let mut idle = TuiInjectionHost {
+            gate: PromptGate::new(InjectionBoundary::MidTurnSteer),
+            ..TuiInjectionHost::default()
+        };
+        idle.turn_ended(start);
+        type_one(&mut idle, "op-idle", start);
+        assert_eq!(
+            acks(&mut idle),
+            vec![("op-idle".into(), PromptOutcome::Delivered)]
+        );
+        idle.turn_started();
+        assert_eq!(
+            acks(&mut idle),
+            vec![("op-idle".into(), PromptOutcome::Processed)]
+        );
+    }
+
+    /// The submit keys are left out by the composer model's rule: a pasted
+    /// line break submits nothing and stays, as does an incomplete sequence.
+    #[test]
+    fn only_the_keys_the_composer_model_submits_on_are_left_out() {
+        assert_eq!(
+            without_submit_keys(b"a\rb\nc\x1b[13ud\x1b[200~x\ry\x1b[201~\x1b[1"),
+            (b"abcd\x1b[200~x\ry\x1b[201~\x1b[1".to_vec(), 3)
+        );
+    }
+
+    /// An operator submit between a delivered prompt and its turn start
+    /// starts a turn of the operator's: the turn start that follows may be
+    /// either's, so the prompt is not credited with it.
+    #[test]
+    fn an_operator_submit_before_the_turn_start_takes_the_credit_away() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "hello".into(), start);
+        let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        host.submit(quiet(start), |_| true);
+        host.verify(quiet(start), ComposerOnScreen::Empty, |_| true);
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".into(), PromptOutcome::Delivered)]
+        );
+        assert!(host.operator_input(b"mine\r", quiet(start)).is_some());
+        host.turn_started();
+        assert_eq!(acks(&mut host), vec![]);
+    }
+
+    /// Two delivered prompts that both wait for their turn start: the one
+    /// that comes may be either's, so neither is credited with it, and the
+    /// first is not silently replaced by the second.
+    #[test]
+    fn a_turn_start_two_prompts_wait_for_is_credited_to_neither() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        for id in ["op-1", "op-2"] {
+            // A turn end with no turn start seen between (a missed hook).
+            host.turn_ended(start);
+            host.enqueue_prompt(id.into(), "hello".into(), start);
+            let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
+            host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+            host.submit(quiet(start), |_| true);
+            host.verify(quiet(start), ComposerOnScreen::Empty, |_| true);
+        }
+        assert_eq!(
+            acks(&mut host),
+            vec![
+                ("op-1".into(), PromptOutcome::Delivered),
+                ("op-2".into(), PromptOutcome::Delivered)
+            ]
+        );
+        host.turn_started();
+        assert_eq!(acks(&mut host), vec![]);
+    }
+
+    /// A turn that starts while the submit is being confirmed confirms it:
+    /// delivered, and processed.
+    #[test]
+    fn a_turn_start_confirms_the_submit() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "hello".into(), start);
+        let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        host.submit(quiet(start), |_| true);
+        assert_eq!(host.operator_input(b"x", quiet(start)), None, "held");
+        host.turn_started();
+        assert_eq!(
+            acks(&mut host),
+            vec![
+                ("op-1".into(), PromptOutcome::Delivered),
+                ("op-1".into(), PromptOutcome::Processed)
+            ]
+        );
+        assert_eq!(host.take_released_input(), b"x".to_vec());
+        assert_eq!(host.verify_due(), None);
+    }
+
+    /// Text the screen shows in the composer closes the gate even when the
+    /// composer model saw none (a draft restored after a resume): a prompt is
+    /// never appended to it.
+    #[test]
+    fn text_on_the_screen_closes_the_gate_the_model_would_open() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "hello".into(), start);
+        let draft_on_screen = ScreenFacts {
+            composer: ComposerOnScreen::Text,
+            ..FREE
+        };
+        assert!(host.next_prompt_paste(quiet(start), || draft_on_screen).is_none());
+        let unknown = ScreenFacts {
+            composer: ComposerOnScreen::Unknown,
+            ..FREE
+        };
+        assert!(
+            host.next_prompt_paste(quiet(start), || unknown).is_some(),
+            "a screen that cannot say leaves it to the model"
+        );
+    }
+
+    /// The defect agent-upgrades found (2026-12-08): a prompt to a session
+    /// whose composer held an unsent note was typed after the note and never
+    /// submitted. A delivered prompt waits while the composer holds text,
+    /// and once the person submits (or clears) it, is typed at the next
+    /// boundary as a paste of its own followed by the submit key: exactly
+    /// one turn, carrying exactly the prompt. Then the turn it started marks
+    /// it processed (`specs/Session-Lifecycle.md` § Unified Delivery).
+    #[test]
+    fn a_prompt_waits_while_the_composer_holds_text_and_is_then_one_turn_of_its_own() {
+        let mut host = TuiInjectionHost::default();
+        assert!(
+            !host.is_armed(),
+            "no notice decision: prompts still use the gate"
+        );
+        let start = Instant::now();
+        host.turn_ended(start);
+        assert_eq!(
+            host.operator_input(b"DRAFT-NOTE", start),
+            Some(&b"DRAFT-NOTE"[..])
+        );
+        host.enqueue_prompt("op-1".into(), "HUB-PROMPT".into(), start);
+        assert!(host.needs_offer_ticks(), "a waiting prompt keeps the timer");
+        assert!(
+            host.next_prompt_paste(quiet(start), || FREE).is_none(),
+            "the composer holds the note: nothing is typed"
+        );
+        assert!(acks(&mut host).is_empty());
+
+        // The person submits the note: its own turn, then the agent's turn end.
+        let later = quiet(start);
+        host.operator_input(b"\r", later);
+        assert!(
+            host.next_prompt_paste(quiet(later), || FREE).is_none(),
+            "the note's turn is running: no boundary yet"
+        );
+        let boundary = quiet(later);
+        host.turn_ended(boundary);
+        let written = type_next_prompt(&mut host, quiet(boundary)).expect("typed at the boundary");
+        assert_eq!(
+            written,
+            vec![b"\x1b[200~HUB-PROMPT\x1b[201~".to_vec(), b"\r".to_vec()],
+            "one paste of the prompt alone, then the submit key"
+        );
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".into(), PromptOutcome::Delivered)]
+        );
+        assert!(!host.needs_offer_ticks());
+
+        host.turn_started();
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".into(), PromptOutcome::Processed)]
+        );
+        host.turn_started();
+        assert!(acks(&mut host).is_empty(), "processed once");
+    }
+
+    /// A prompt whose boundary never comes within [`PROMPT_HOLD`] is answered
+    /// as not delivered, with the reason the gate last gave, and is never
+    /// typed afterwards.
+    #[test]
+    fn a_prompt_held_past_the_hold_is_not_delivered_and_never_typed() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.operator_input(b"unsent", start);
+        host.enqueue_prompt("op-late".into(), "late".into(), start);
+        assert!(host.next_prompt_paste(quiet(start), || FREE).is_none());
+        let expired = start + PROMPT_HOLD;
+        assert!(host.next_prompt_paste(expired, || FREE).is_none());
+        let answers = acks(&mut host);
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0].0, "op-late");
+        assert!(
+            matches!(&answers[0].1, PromptOutcome::NotDelivered(why) if why.contains("composer")),
+            "{answers:?}"
+        );
+        host.operator_input(b"\x15\r", expired);
+        host.turn_ended(expired);
+        assert!(
+            type_next_prompt(&mut host, quiet(expired)).is_none(),
+            "an expired prompt is gone"
+        );
+    }
+
+    /// At most once: an operation the recorder answered is answered again
+    /// and not typed, and one it holds is not queued twice.
+    #[test]
+    fn a_repeated_operation_is_answered_again_and_never_typed_twice() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "once".into(), start);
+        host.enqueue_prompt("op-1".into(), "once".into(), start);
+        let written = type_next_prompt(&mut host, quiet(start)).expect("typed");
+        assert_eq!(written[0], b"\x1b[200~once\x1b[201~".to_vec());
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".into(), PromptOutcome::Delivered)]
+        );
+        host.turn_started();
+        let _ = acks(&mut host);
+        host.turn_ended(quiet(start));
+        host.enqueue_prompt("op-1".into(), "once".into(), quiet(start));
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".into(), PromptOutcome::Delivered)],
+            "the repeat gets the same answer"
+        );
+        assert!(
+            type_next_prompt(&mut host, quiet(quiet(start))).is_none(),
+            "and is not typed again"
+        );
+    }
+
+    /// Prompts are typed in order, one boundary each: the second waits for
+    /// the turn the first started to end.
+    #[test]
+    fn prompts_are_typed_in_order_one_boundary_each() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-a".into(), "first".into(), start);
+        host.enqueue_prompt("op-b".into(), "second".into(), start);
+        let first = type_next_prompt(&mut host, quiet(start)).expect("first");
+        assert_eq!(first[0], b"\x1b[200~first\x1b[201~".to_vec());
+        assert!(
+            type_next_prompt(&mut host, quiet(quiet(start))).is_none(),
+            "the first prompt's turn runs"
+        );
+        host.turn_started();
+        let boundary = quiet(quiet(start));
+        host.turn_ended(boundary);
+        let second = type_next_prompt(&mut host, quiet(boundary)).expect("second");
+        assert_eq!(second[0], b"\x1b[200~second\x1b[201~".to_vec());
+        let ids: Vec<String> = acks(&mut host)
+            .into_iter()
+            .filter(|(_, outcome)| *outcome == PromptOutcome::Delivered)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec!["op-a".to_string(), "op-b".to_string()]);
+    }
+
+    /// The launch prompt (`specs/Configuration.md` § "The launch prompt of
+    /// an `assembly` launch") is typed after the agent's first turn, as a
+    /// user message of its own: never while that turn runs, even into a
+    /// steering agent whose gate takes delivered messages mid-turn, and
+    /// before a message delivered meanwhile, which waits for the next
+    /// boundary. Only a request carrying the recording's token is taken; a
+    /// recording takes one, and a blank one is refused. Its
+    /// answer carries [`LAUNCH_PROMPT_OPERATION_ID`], which the recorder logs
+    /// instead of sending.
+    #[test]
+    fn the_launch_prompt_is_typed_after_the_first_turn_once_and_first() {
+        const TOKEN: &str = "token-1";
+        let start = Instant::now();
+        for boundary in [InjectionBoundary::NextTurn, InjectionBoundary::MidTurnSteer] {
+            let mut host = TuiInjectionHost {
+                gate: PromptGate::new(boundary),
+                ..TuiInjectionHost::default()
+            };
+            // Only the launch the recording handed its token to: a request
+            // without it (a launch the agent makes of its own, which
+            // inherits the socket) is refused and takes nothing.
+            for wrong in ["", "token-2", "token-", "token-12"] {
+                assert!(
+                    host.enqueue_launch_prompt(TOKEN, wrong, "/evil".into()).is_err(),
+                    "{boundary:?}: token {wrong:?}"
+                );
+            }
+            assert!(
+                host.enqueue_launch_prompt("", "", "/evil".into()).is_err(),
+                "{boundary:?}: an empty token never matches"
+            );
+            assert!(
+                host.enqueue_launch_prompt(TOKEN, TOKEN, "  \n".into()).is_err(),
+                "blank"
+            );
+            host.enqueue_launch_prompt(TOKEN, TOKEN, "/review src/lib.rs".into())
+                .expect("taken");
+            assert!(
+                host.enqueue_launch_prompt(TOKEN, TOKEN, "/other".into()).is_err(),
+                "{boundary:?}: a recording takes one launch prompt"
+            );
+            host.enqueue_prompt("op-later".into(), "later".into(), start);
+
+            // The agent's first turn (the session preamble) runs.
+            host.turn_started();
+            assert!(
+                type_next_prompt(&mut host, quiet(start)).is_none(),
+                "{boundary:?}: nothing is typed while the first turn runs"
+            );
+            let ended = quiet(start);
+            host.turn_ended(ended);
+            let typed = type_next_prompt(&mut host, quiet(ended)).expect("the launch prompt");
+            assert_eq!(
+                typed,
+                vec![
+                    b"\x1b[200~/review src/lib.rs\x1b[201~".to_vec(),
+                    b"\r".to_vec()
+                ],
+                "{boundary:?}: the line as the user types it, then its submit"
+            );
+            assert_eq!(
+                acks(&mut host),
+                vec![(
+                    LAUNCH_PROMPT_OPERATION_ID.to_string(),
+                    PromptOutcome::Delivered
+                )],
+                "{boundary:?}"
+            );
+            if boundary == InjectionBoundary::NextTurn {
+                assert!(
+                    type_next_prompt(&mut host, quiet(quiet(ended))).is_none(),
+                    "the delivered message waits for the launch prompt's turn to end"
+                );
+            }
+        }
+    }
+
+    /// A host holding the launch prompt, with `before_first_turn` written
+    /// by the person at the terminal before the agent reports any turn
+    /// boundary, and the agent's first turn (the session preamble) run
+    /// since: started and ended at the returned instant.
+    fn launch_prompt_after_startup_input(before_first_turn: &[u8]) -> (TuiInjectionHost, Instant) {
+        const TOKEN: &str = "token-1";
+        let start = Instant::now();
+        let mut host = TuiInjectionHost::default();
+        host.enqueue_launch_prompt(TOKEN, TOKEN, "/review src/lib.rs".into())
+            .expect("taken");
+        assert!(host.operator_input(before_first_turn, start).is_some());
+        let turn = quiet(start);
+        host.turn_started_at(turn);
+        host.turn_ended(turn);
+        (host, turn)
+    }
+
+    /// The defect the SAC-M8 Grok run found (2026-12-09,
+    /// `issues/2026-12-09-a-key-that-answers-an-agents-startup-dialog-holds-the-typed-launch-prompt.org`):
+    /// Grok Build's folder-trust dialog, answered with `y` before the
+    /// agent's first turn, held the launch prompt for the whole session,
+    /// because the composer model counted the `y` as unsent text. A key
+    /// typed before the agent's first turn boundary may have answered a
+    /// startup dialog, so it holds the prompt only while the screen does not
+    /// read the composer empty (`specs/Agent-Notification-Channel.md`
+    /// § TUI injection, "The operator is not composing"). A screen that
+    /// cannot say (an agent with no declaration, or a dialog still shown)
+    /// or shows text still holds it.
+    #[test]
+    fn a_key_that_answered_a_startup_dialog_does_not_hold_the_launch_prompt() {
+        for answer in [&b"y"[..], b"a", b"\x1b[B"] {
+            let (mut host, turn) = launch_prompt_after_startup_input(answer);
+            let unknown = ScreenFacts {
+                composer: ComposerOnScreen::Unknown,
+                ..FREE
+            };
+            assert!(
+                host.next_prompt_paste(quiet(turn), || unknown).is_none(),
+                "{answer:?}: a screen that cannot read the composer leaves the key counted"
+            );
+            assert_eq!(host.prompts.last_hold, Some(Hold::Composing));
+            let text = ScreenFacts {
+                composer: ComposerOnScreen::Text,
+                ..FREE
+            };
+            assert!(
+                host.next_prompt_paste(quiet(turn), || text).is_none(),
+                "{answer:?}: the key is in the composer"
+            );
+            let typed = type_next_prompt(&mut host, quiet(turn))
+                .unwrap_or_else(|| panic!("{answer:?}: the composer reads empty: typed"));
+            assert_eq!(
+                typed,
+                vec![
+                    b"\x1b[200~/review src/lib.rs\x1b[201~".to_vec(),
+                    b"\r".to_vec()
+                ],
+                "{answer:?}: the launch prompt alone, as its own turn"
+            );
+        }
+    }
+
+    /// What the person types into the composer and leaves unsent still holds
+    /// the launch prompt, whatever the screen reads: text typed after the
+    /// agent's first turn boundary (during its first turn, or at its prompt
+    /// after it), including text typed after a key that answered a startup
+    /// dialog. The prompt is typed once they submit it, at the boundary after
+    /// their turn.
+    #[test]
+    fn genuine_unsent_text_still_holds_the_launch_prompt() {
+        let at_prompt = |host: &mut TuiInjectionHost, turn: Instant| {
+            host.next_prompt_paste(quiet(turn), || FREE).is_none()
+                && host.prompts.last_hold == Some(Hold::Composing)
+        };
+
+        // Typed during the first turn, after the dialog's `y`.
+        let start = Instant::now();
+        let mut host = TuiInjectionHost::default();
+        host.enqueue_launch_prompt("t", "t", "/review src/lib.rs".into())
+            .expect("taken");
+        host.operator_input(b"y", start);
+        host.turn_started_at(quiet(start));
+        host.operator_input(b"half a thought", quiet(start));
+        let turn = quiet(quiet(start));
+        host.turn_ended(turn);
+        assert!(at_prompt(&mut host, turn), "typed during the first turn");
+
+        // Typed at the prompt after the first turn.
+        let (mut host, turn) = launch_prompt_after_startup_input(b"y");
+        host.operator_input(b"draft", turn);
+        assert!(
+            at_prompt(&mut host, quiet(turn)),
+            "typed after the first turn"
+        );
+        // Erasing the draft is not enough while the model still counts the
+        // `y` and the last input came after the first turn: the model is
+        // trusted again, and it fails closed. Erased down to an empty line,
+        // nothing holds it.
+        let erased = quiet(quiet(turn));
+        host.operator_input(b"\x7f\x7f\x7f\x7f\x7f", erased);
+        assert!(
+            at_prompt(&mut host, erased),
+            "the model still counts the `y`"
+        );
+        host.operator_input(b"\x7f", erased);
+        assert!(
+            type_next_prompt(&mut host, quiet(erased)).is_some(),
+            "erased to an empty line: the composer is empty"
+        );
+
+        // Submitted, the prompt waits for the boundary after their turn.
+        let (mut host, turn) = launch_prompt_after_startup_input(b"y");
+        host.operator_input(b"mine", turn);
+        let submitted = quiet(turn);
+        host.operator_input(b"\r", submitted);
+        assert!(host.next_prompt_paste(quiet(submitted), || FREE).is_none());
+        host.turn_ended(quiet(submitted));
+        assert!(type_next_prompt(&mut host, quiet(quiet(submitted))).is_some());
+    }
+
+    /// The launch prompt's hold bound starts once the agent has started
+    /// (operator decision, 2026-12-09; `specs/Configuration.md` § "The
+    /// launch prompt of an `assembly` launch"), not at the hand-over: a
+    /// launch that spends longer than the hold before it starts the agent
+    /// (a consent question on the terminal) still has its prompt typed. The
+    /// launch's report that it starts the agent starts the hold, only with
+    /// the recording's token; without that report, the agent's first turn
+    /// boundary does. A prompt dropped at the end of the hold leaves a
+    /// notice on the session's status row naming it, which the person's next
+    /// submit clears; a typed one leaves none.
+    #[test]
+    fn the_launch_prompts_hold_starts_with_the_agent_and_a_dropped_one_leaves_a_notice() {
+        const TOKEN: &str = "token-1";
+        let handed_over = Instant::now();
+        let mut host = TuiInjectionHost::default();
+        host.enqueue_launch_prompt(TOKEN, TOKEN, "/review\nsrc/lib.rs".into())
+            .expect("taken");
+        // Long after a hold counted from the hand-over would have ended, the
+        // agent has not started: the prompt is still held.
+        let late = handed_over + PROMPT_HOLD * 5;
+        assert!(host.next_prompt_paste(late, || FREE).is_none());
+        assert!(
+            acks(&mut host).is_empty(),
+            "not dropped before the agent started"
+        );
+        assert!(
+            host.launch_prompt_agent_started(TOKEN, "token-2", late).is_err(),
+            "another token starts nothing"
+        );
+        assert!(host.next_prompt_paste(late + PROMPT_HOLD, || FREE).is_none());
+        assert!(
+            acks(&mut host).is_empty(),
+            "a refused report started no hold"
+        );
+        let started = late + PROMPT_HOLD;
+        host.launch_prompt_agent_started(TOKEN, TOKEN, started)
+            .expect("the agent started");
+        assert!(
+            host.next_prompt_paste(started + PROMPT_HOLD - Duration::from_secs(1), || FREE)
+                .is_none()
+        );
+        assert!(acks(&mut host).is_empty(), "held for the whole bound");
+        assert_eq!(host.launch_prompt_notice(), None);
+        assert!(host.next_prompt_paste(started + PROMPT_HOLD, || FREE).is_none());
+        let answers = acks(&mut host);
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [(id, PromptOutcome::NotDelivered(why))]
+                    if id == LAUNCH_PROMPT_OPERATION_ID && why.contains("prompt boundary")
+            ),
+            "{answers:?}"
+        );
+        let notice = host.launch_prompt_notice().expect("a dropped prompt leaves a notice");
+        assert!(
+            notice.contains("launch prompt not typed")
+                && notice.contains("type it again: /review src/lib.rs"),
+            "{notice}"
+        );
+        host.operator_input(b"/review src/lib.rs", started + PROMPT_HOLD);
+        assert!(
+            host.launch_prompt_notice().is_some(),
+            "typing alone keeps it"
+        );
+        host.operator_input(b"\r", started + PROMPT_HOLD);
+        assert_eq!(
+            host.launch_prompt_notice(),
+            None,
+            "the person's submit clears it"
+        );
+
+        // Without the launch's report, the agent's first turn boundary
+        // starts the hold.
+        let mut host = TuiInjectionHost::default();
+        host.enqueue_launch_prompt(TOKEN, TOKEN, "/review src/lib.rs".into())
+            .expect("taken");
+        let turn = handed_over + PROMPT_HOLD * 3;
+        host.turn_started_at(turn);
+        assert!(
+            host.next_prompt_paste(turn + PROMPT_HOLD - Duration::from_secs(1), || FREE)
+                .is_none()
+        );
+        assert!(acks(&mut host).is_empty());
+        assert!(host.next_prompt_paste(turn + PROMPT_HOLD, || FREE).is_none());
+        assert_eq!(acks(&mut host).len(), 1, "dropped at the end of the hold");
+
+        // A typed launch prompt leaves no notice.
+        let mut host = TuiInjectionHost::default();
+        host.enqueue_launch_prompt(TOKEN, TOKEN, "/review src/lib.rs".into())
+            .expect("taken");
+        host.launch_prompt_agent_started(TOKEN, TOKEN, handed_over).expect("started");
+        host.turn_started_at(handed_over);
+        host.turn_ended(handed_over);
+        assert!(type_next_prompt(&mut host, quiet(handed_over)).is_some());
+        assert_eq!(
+            acks(&mut host),
+            vec![(
+                LAUNCH_PROMPT_OPERATION_ID.to_string(),
+                PromptOutcome::Delivered
+            )]
+        );
+        assert_eq!(host.launch_prompt_notice(), None);
+    }
+
+    /// The notice of a dropped launch prompt quotes it on one line, cut to
+    /// [`NOTICE_PROMPT_CHARS`] characters; any other outcome has none.
+    #[test]
+    fn a_dropped_launch_prompts_notice_quotes_it_on_one_line() {
+        let dropped = PromptOutcome::NotDelivered("the recording ended".into());
+        assert_eq!(
+            launch_prompt_dropped_notice("/review  src/lib.rs\n", &dropped).as_deref(),
+            Some(
+                "launch prompt not typed (the recording ended); type it again: /review src/lib.rs"
+            )
+        );
+        let long = "x".repeat(NOTICE_PROMPT_CHARS + 10);
+        let notice = launch_prompt_dropped_notice(&long, &dropped).expect("notice");
+        assert!(
+            notice.ends_with(&format!("{}\u{2026}", "x".repeat(NOTICE_PROMPT_CHARS))),
+            "{notice}"
+        );
+        for outcome in [
+            PromptOutcome::Delivered,
+            PromptOutcome::Processed,
+            PromptOutcome::Unconfirmed,
+            PromptOutcome::Ambiguous("pasted".into()),
+        ] {
+            assert_eq!(
+                launch_prompt_dropped_notice("/review", &outcome),
+                None,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// A prompt goes before a notice batch: no offer is made while one
+    /// waits, a batch claimed meanwhile is given back, and a prompt that
+    /// arrives while a notice's submit key is pending waits for it and for
+    /// the next boundary rather than joining the notice.
+    #[tokio::test]
+    async fn a_prompt_goes_before_a_notice_and_never_into_its_pending_submit() {
+        let scope = |session: &str| {
+            Some(InjectionScope {
+                session_id: session.to_string(),
+                org_id: "org".to_string(),
+                database: PathBuf::from("/nonexistent/daemon.sqlite"),
+                endpoint: None,
+            })
+        };
+        let mut host = TuiInjectionHost::default();
+        host.accept(
+            &decision("ses-1", Some(InjectionBoundary::NextTurn)),
+            Some("ses-1"),
+            scope,
+        )
+        .expect("armed");
+        let start = Instant::now();
+        host.turn_ended(start);
+        // A notice is pasted; its submit key is pending.
+        let (reply, typed) = oneshot::channel();
+        let (_, pending) = host
+            .handle_event(
+                InjectorEvent::Deliver(Delivery {
+                    injection_id: "ahevent_x".into(),
+                    text: "notice".into(),
+                    reply,
+                }),
+                quiet(start),
+                || FREE,
+            )
+            .expect("paste the notice");
+        host.paste_outcome(pending, true, tokio::time::Instant::now());
+        host.enqueue_prompt("op-1".into(), "prompt".into(), quiet(start));
+        assert!(
+            host.next_prompt_paste(quiet(start), || FREE).is_none(),
+            "never into the notice"
+        );
+        let mut written = Vec::new();
+        host.submit(quiet(start), |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        assert_eq!(written, vec![b"\r".to_vec()], "the notice's submit alone");
+        assert_eq!(typed.await, Ok(true));
+        assert!(
+            host.next_prompt_paste(quiet(quiet(start)), || FREE).is_none(),
+            "the notice started a turn"
+        );
+
+        // At the next boundary a batch claimed meanwhile is given back.
+        let boundary = quiet(quiet(start));
+        host.turn_ended(boundary);
+        let (reply, typed) = oneshot::channel();
+        assert!(
+            host.handle_event(
+                InjectorEvent::Deliver(Delivery {
+                    injection_id: "ahevent_y".into(),
+                    text: "another notice".into(),
+                    reply,
+                }),
+                quiet(boundary),
+                || FREE,
+            )
+            .is_none(),
+            "the waiting prompt goes first"
+        );
+        assert_eq!(typed.await, Ok(false), "the batch's claim is given back");
+        let written = type_next_prompt(&mut host, quiet(boundary)).expect("the prompt");
+        assert_eq!(written[0], b"\x1b[200~prompt\x1b[201~".to_vec());
+    }
+
+    /// The prompt is the operator's text: its line endings become line feeds
+    /// and no control character survives to end the paste or submit early,
+    /// while an `@path` keeps its meaning.
+    #[test]
+    fn a_prompt_is_pasted_paste_safe_and_not_inert() {
+        assert_eq!(
+            prompt_paste_text("look at @src/main.rs\r\nthen\rgo\x1b[201~\x03"),
+            "look at @src/main.rs\nthen\ngo\u{fffd}[201~\u{fffd}"
+        );
+    }
+
+    /// A recording that ends answers what it still holds: not delivered for
+    /// a prompt never pasted, ambiguous for one whose submit key is pending.
+    #[test]
+    fn an_ending_recording_answers_every_prompt_it_holds() {
+        let mut host = TuiInjectionHost::default();
+        let start = Instant::now();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-pasted".into(), "a".into(), start);
+        host.enqueue_prompt("op-queued".into(), "b".into(), start);
+        let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        host.abandon_prompts();
+        let answers = acks(&mut host);
+        assert!(
+            answers.iter().any(|(id, outcome)| id == "op-queued"
+                && matches!(outcome, PromptOutcome::NotDelivered(_))),
+            "{answers:?}"
+        );
+        assert!(
+            answers
+                .iter()
+                .any(|(id, outcome)| id == "op-pasted"
+                    && matches!(outcome, PromptOutcome::Ambiguous(_))),
+            "{answers:?}"
+        );
+        assert_eq!(host.submit_due(), None);
+    }
 
     #[test]
     fn the_composer_counts_what_the_operator_has_not_submitted() {
@@ -1339,7 +3075,7 @@ mod tests {
                 quiet(later),
                 ScreenFacts {
                     bracketed_paste: false,
-                    question_on_screen: false
+                    ..FREE
                 }
             ),
             Err(Hold::NoBracketedPaste)
@@ -1348,8 +3084,8 @@ mod tests {
             gate.check(
                 quiet(later),
                 ScreenFacts {
-                    bracketed_paste: true,
-                    question_on_screen: true
+                    question_on_screen: true,
+                    ..FREE
                 }
             ),
             Err(Hold::QuestionShown)

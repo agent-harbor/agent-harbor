@@ -36,8 +36,8 @@ use ah_rest_api_contract::{
     FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackDeliveryFeed,
     FeedbackDeliveryFeedItem, FeedbackDeliveryFeedQuery, FeedbackDeliveryState,
     FeedbackExploration, FeedbackFilterQuery, FeedbackLinks, FeedbackListResponse,
-    FeedbackResponse, FeedbackType, RespondToFeedbackRequest, RespondToFeedbackResponse,
-    SessionEvent, SessionLogLevel, WithdrawFeedbackResponse,
+    FeedbackReframes, FeedbackResponse, FeedbackType, RespondToFeedbackRequest,
+    RespondToFeedbackResponse, SessionEvent, SessionLogLevel, WithdrawFeedbackResponse,
 };
 use axum::{
     Extension, Json,
@@ -184,7 +184,17 @@ pub(crate) fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResp
         origin: crate::feedback_channels::recorded_origin(record),
         delivery: crate::feedback_channels::recorded_delivery(record),
         exploration: recorded_exploration(record),
+        reframes: recorded_reframes(record),
     }
+}
+
+/// The item a request reframes, as its creator sent it, read back as the
+/// wire type; absent, like the other JSON columns, when it does not parse.
+fn recorded_reframes(record: &FeedbackRequestRecord) -> Option<FeedbackReframes> {
+    record
+        .reframes
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
 /// The exploration stored on a request, read back as the wire type.
@@ -854,6 +864,7 @@ pub async fn create_feedback_for_task(
         links,
         origin: Some(origin),
         delivery: crate::feedback_channels::recorded_delivery(&record),
+        reframes: recorded_reframes(&record),
     }))
 }
 
@@ -863,6 +874,11 @@ pub async fn create_feedback_for_task(
 /// The request must name the session that asks it: a request without
 /// `sessionId` is refused with `400` before anything is stored
 /// (`specs/REST-Service/API.md` § "Create a feedback request").
+///
+/// A `reframes` the caller sends is stored as sent, once the inbox item it
+/// names is an item of the caller's organization (`400` otherwise;
+/// `specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Nothing
+/// else about it is checked.
 pub(crate) async fn create_task_feedback(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -884,9 +900,9 @@ pub(crate) async fn create_task_feedback(
 /// the same channel delivery — except that it may name no session. A wait is
 /// started by whoever holds the task's SDK token, including callers that run
 /// in no session at all (a workflow run's node, an `ah exec` script), and the
-/// operation does not record the session of a caller that has one. Which
-/// session such a request belongs to is an open question for the spec, not
-/// something to invent here.
+/// operation does not record the session of a caller that has one. Such a
+/// request is still an inbox item, listed on its task
+/// (`specs/Agent-Feedback.md` § "Create the request", approved q6).
 pub(crate) async fn create_wait_feedback(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -910,6 +926,15 @@ async fn raise_task_feedback(
     FeedbackRequestRecord,
     ah_rest_api_contract::channels::ChannelOrigin,
 )> {
+    if let Some(reframes) = request.reframes.as_ref() {
+        let item = &reframes.inbox_item_id;
+        if !crate::handlers::inbox::item_in_organization(state, tenant_ctx, item).await? {
+            return Err(ServerError::BadRequest(format!(
+                "`reframes` names inbox item {item}, which is not an item of this \
+                 organization's inbox"
+            )));
+        }
+    }
     let task_id = task_id.to_string();
 
     // The request returns on the channel its task arrived on. The origin is
@@ -950,7 +975,14 @@ async fn raise_task_feedback(
     };
 
     let store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
-    let record = store.create(&params).await?;
+    let record = match request.reframes.as_ref() {
+        Some(reframes) => {
+            let reframes_json = serde_json::to_value(reframes)
+                .map_err(|e| ServerError::Internal(format!("Failed to serialize reframes: {e}")))?;
+            store.create_reframing(&params, &reframes_json).await?
+        }
+        None => store.create(&params).await?,
+    };
     let record = crate::feedback_channels::deliver(
         &delivery_ctx,
         tenant_ctx,

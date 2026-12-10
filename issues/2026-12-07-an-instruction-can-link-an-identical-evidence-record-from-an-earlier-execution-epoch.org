@@ -1,0 +1,38 @@
+#+TITLE: A recovery instruction can be linked to an identical evidence record from an earlier execution epoch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agents e4262e12fd (M3 deliverable 1 review)
+  :area: crates/ah-local-db/src/session_obligations.rs (record_recovery_attempt); crates/ah-local-db/src/session_obligations/recovery_evidence.rs (latest_matching_evidence_in_tx)
+  :blocking: no
+  :END:
+
+* Expected
+
+  specs/Agent-Session-Supervision.md §5 "Persistence": every
+  =RecoveryEvidence= the supervisor acts on is stored as its own record (its
+  class, epoch or generation, the identities it names and its source) before
+  the action it selects, and a =RecoveryInstruction= refers to that record.
+  The record an instruction refers to should be the evidence of the
+  execution being recovered.
+
+* Observed
+
+  =record_recovery_attempt= refuses an instruction whose evidence is not
+  recorded, and otherwise links the record that
+  =latest_matching_evidence_in_tx= returns: the newest ledger row of the
+  session whose =evidence= equals the instruction's evidence. It does not
+  compare the row's =execution_epoch= with the epoch the attempt recovers.
+  An evidence payload that does not carry its epoch (for example a crash
+  record of two generations with the same exit facts) therefore matches a
+  row stored for an earlier generation. The "stored first" check then passes
+  even if the current generation's evidence was never recorded, and the
+  instruction points at the older record.
+
+* What would close it
+
+  Match on the execution epoch (or recovery generation) as well as the
+  evidence, and a store test where only an earlier epoch's identical record
+  exists and the instruction is refused.

@@ -997,7 +997,9 @@ test.describe('GrokAdapter - Selectors', () => {
     const adapter = new GrokAdapter();
     const selector = adapter.inputSelector();
 
-    expect(selector.primary).toBe('div[role="textbox"][aria-label="Ask Grok anything"]');
+    // 2026-12-02 composer label; the previous one stays a fallback.
+    expect(selector.primary).toBe('div[role="textbox"][aria-label="Message Grok"]');
+    expect(selector.fallbacks).toContain('div[role="textbox"][aria-label="Ask Grok anything"]');
     expect(selector.fallbacks.length).toBeGreaterThan(0);
   });
 
@@ -1005,7 +1007,8 @@ test.describe('GrokAdapter - Selectors', () => {
     const adapter = new GrokAdapter();
     const selector = adapter.submitSelector();
 
-    expect(selector.primary).toBe('button[aria-label="Submit"]');
+    expect(selector.primary).toBe('button[aria-label="Send"]');
+    expect(selector.fallbacks).toContain('button[aria-label="Submit"]');
     expect(selector.fallbacks.length).toBeGreaterThan(0);
   });
 
@@ -1206,9 +1209,14 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
     const input = await page.$('[data-testid="prompt-textarea"]');
     expect(input).not.toBeNull();
 
-    // Test submit selector
+    // Test submit selector the way the adapter resolves it: the primary
+    // (2026-12-02 "Send"), then the fallbacks (this mock keeps "Submit").
     const submitSelector = adapter.submitSelector();
-    const submit = await page.$(submitSelector.primary);
+    let submit = null;
+    for (const candidate of [submitSelector.primary, ...submitSelector.fallbacks]) {
+      submit = await page.$(candidate);
+      if (submit) break;
+    }
     expect(submit).not.toBeNull();
   });
 });

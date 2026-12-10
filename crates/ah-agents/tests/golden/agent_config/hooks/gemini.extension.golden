@@ -1,0 +1,35 @@
+=== <ROOT>/home/.gemini/extensions/agent-harbor-hooks-5e55a1d2/gemini-extension.json
+{
+  "description": "Agent Harbor: this session's [agent-config] hooks (generated; removed when the session ends)",
+  "name": "agent-harbor-hooks-5e55a1d2",
+  "version": "1.0.0"
+}
+=== <ROOT>/home/.gemini/extensions/agent-harbor-hooks-5e55a1d2/hooks/hooks.json
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> guard",
+            "name": "guard",
+            "timeout": 60000,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/agent-harbor/bin/ah agent-hook run --session <ROOT>/sessions/5e55a1d2-0000-4000-8000-000000000001/hooks/session.json --digest sha256:<HASH> bye",
+            "name": "bye",
+            "timeout": 10000,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

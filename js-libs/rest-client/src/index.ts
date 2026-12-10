@@ -178,6 +178,8 @@ export type {
   RecordingFinalizeResponse,
   // Event types
   SessionEvent,
+  SessionPreventedHaltsEvent,
+  SessionPreventedHaltLeafCount,
   StatusEvent,
   LogEvent,
   ProgressEvent,
@@ -211,6 +213,10 @@ export type {
   ResolvePathResponse,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
+  PermissionOptionKind,
+  AgentPromptKind,
+  AgentPromptDanger,
+  AgentPromptAutoAnswer,
   AgentQuestionAnswer,
   OutputMetrics,
   PipelineStage,
@@ -265,6 +271,7 @@ export type {
   AuthUser,
   BrowserSignInResponse,
   AcceptInvitationResponse,
+  InvitationDetailsResponse,
   RefreshTokenRequest,
   ResetPasswordRequest,
   ResetPasswordConfirmRequest,
@@ -324,6 +331,7 @@ export type {
   OrgQuestionAutomationMode,
   SpendEnvelopeNode,
   OrgRoleNode,
+  RoleSpendNode,
   OrgPersonNode,
   EscalationChainProjection,
   OracleSessionStatus,
@@ -674,6 +682,9 @@ export type {
   AnalyticsCounter,
   AnalyticsSample,
   AnalyticsRollup,
+  PreventedHaltLeafTable,
+  PreventedHaltLeafName,
+  PreventedHaltLeafGroup,
   TokenDirection,
   UserTokenTotal,
   ServedTokenFact,
@@ -1050,6 +1061,15 @@ export type {
   SessionOrigin,
 } from './types.js';
 
+// Session search (`GET /api/v1/search/sessions`, FSA5; the HSS4 search box)
+export type {
+  AgentHarborSessionSearchHit,
+  AgentNativeSessionSearchHit,
+  SessionSearchHit,
+  SessionSearchParams,
+  SessionSearchResponse,
+} from './types.js';
+
 // Re-export type guards for session events
 export {
   isStatusEvent,
@@ -1115,6 +1135,12 @@ export type {
 
 // Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
 export { VOICE_RING_SSE_EVENTS, parseVoiceRingEvent } from './voice-rings.js';
+export { readVoiceCallRecords } from './voice-call-records.js';
+export type {
+  VoiceCallRecord,
+  VoiceCallRecordVerdict,
+  VoiceUrgentMark,
+} from './voice-call-records.js';
 export type {
   VoiceRing,
   VoiceRingEvent,
@@ -1123,4 +1149,6 @@ export type {
   VoiceRingRespondResult,
   VoiceRingResponse,
   VoiceSurface,
+  VoiceSurfaceCapabilities,
+  VoiceSurfaceDeclaration,
 } from './voice-rings.js';

@@ -295,6 +295,9 @@ pub struct TurnOutcome {
     pub started_at: SystemTime,
     /// When the turn completed.
     pub finished_at: SystemTime,
+    /// The turn's ACP `session/update` notifications' `update` objects, in
+    /// order, the reply's chunks included (ACP); empty for Codex.
+    pub updates: Vec<Value>,
 }
 
 /// The key the LLM proxy attributes a fork's requests by.

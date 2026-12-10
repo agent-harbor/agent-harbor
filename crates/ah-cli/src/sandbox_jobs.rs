@@ -38,7 +38,7 @@ use ah_rest_server::sandbox_jobs::{
 };
 use anyhow::{Context, Result, bail};
 
-use crate::sandbox::{SandboxModeArg, SandboxRunArgs, parse_bool_flag};
+use crate::sandbox::{SandboxModeArg, SandboxRunArgs};
 
 /// Environment switch equivalent to `--via-daemon`.
 pub const VIA_DAEMON_ENV: &str = "AH_SANDBOX_VIA_DAEMON";
@@ -361,13 +361,6 @@ pub fn wants_daemon(args: &SandboxRunArgs) -> bool {
         || std::env::var(VIA_DAEMON_ENV).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
-fn parse_opt_bool(flag: &str, value: &Option<String>) -> Result<Option<bool>> {
-    value
-        .as_deref()
-        .map(|v| parse_bool_flag(v).with_context(|| format!("invalid --{flag} value '{v}'")))
-        .transpose()
-}
-
 /// Translate `ah sandbox` flags into a job request. Flags that only make
 /// sense for an interactive, in-process sandbox are rejected rather than
 /// silently dropped.
@@ -378,25 +371,34 @@ pub fn job_request_from_args(
     stdin: Option<String>,
 ) -> Result<CreateSandboxJobRequest> {
     let mut unsupported = Vec::new();
-    if args.sandbox_type != "local" {
-        unsupported.push("--type");
+    let overrides = &args.overrides;
+    // A sandbox job runs the local substrate (`SandboxSubstrate::LocalSandbox`):
+    // a selection of any other profile is refused, not silently replaced.
+    if args.named_profiles().iter().any(|name| name != "local") {
+        unsupported.push("--sandbox-profile/--sandbox/--no-sandbox/--type other than local");
     }
-    if args.mode == Some(SandboxModeArg::Dynamic) {
+    if args.selection.resolved_sandbox_spec.is_some() {
+        unsupported.push("--resolved-sandbox-spec");
+    }
+    if overrides.mode == Some(SandboxModeArg::Dynamic) {
         unsupported.push("--mode dynamic");
     }
-    if args.allow_vms.is_some() {
+    if overrides.allow_vms.is_some() {
         unsupported.push("--allow-vms");
     }
     if args.seccomp.is_some() {
         unsupported.push("--seccomp");
     }
-    if args.debug.is_some() {
+    if overrides.debug.is_some() {
         unsupported.push("--debug");
     }
-    if args.mmap_exec_policy.is_some() || !args.mmap_exec_allow.is_empty() {
+    if overrides.mmap_exec_policy.is_some() || !overrides.mmap_exec_allow.is_empty() {
         unsupported.push("--mmap-exec-*");
     }
-    if !args.mount_rw.is_empty() || !args.overlay.is_empty() || !args.blacklist.is_empty() {
+    if !overrides.mount_rw.is_empty()
+        || !overrides.overlay.is_empty()
+        || !overrides.blacklist.is_empty()
+    {
         unsupported.push("--mount-rw/--overlay/--blacklist");
     }
     if args.agentharborfs_socket.is_some() || args.branch_id.is_some() {
@@ -458,15 +460,22 @@ pub fn job_request_from_args(
         ttl_seconds: args.ttl,
         idle_timeout_seconds: None,
         sandbox: SandboxJobOptions {
-            allow_network: parse_opt_bool("allow-network", &args.allow_network)?,
-            allow_containers: parse_opt_bool("allow-containers", &args.allow_containers)?,
-            allow_kvm: parse_opt_bool("allow-kvm", &args.allow_kvm)?,
-            memory_max: args.memory_max.clone(),
-            memory_high: args.memory_high.clone(),
-            pids_max: args.pids_max,
-            cpu_max: args.cpu_max.clone(),
-            tmpfs_size: args.tmpfs_size.clone(),
-            mode: args.mode.map(|_| "static".to_string()),
+            allow_network: overrides.allow_network,
+            allow_containers: overrides.allow_containers,
+            allow_kvm: overrides.allow_kvm,
+            // Forwarded only when given, so the job keeps the launcher's
+            // default; parsed (and refused off Linux) as the in-process
+            // launch parses it.
+            allow_nested_sandbox: match args.allow_nested_sandbox {
+                Some(_) => Some(args.allow_nested_sandbox()?),
+                None => None,
+            },
+            memory_max: overrides.memory_max.clone(),
+            memory_high: overrides.memory_high.clone(),
+            pids_max: overrides.pids_max,
+            cpu_max: overrides.cpu_max.clone(),
+            tmpfs_size: overrides.tmpfs_size.clone(),
+            mode: overrides.mode.map(|_| "static".to_string()),
         },
         image: None,
         flavor: None,

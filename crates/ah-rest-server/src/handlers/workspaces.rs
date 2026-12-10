@@ -660,9 +660,18 @@ pub async fn get_workspace_configuration(
 /// `triggers`) and the applied template's manifest, joined with the scheduler's
 /// state for the declared schedules. A workspace with no live state still
 /// renders its structure and declared cadences; `liveSources` reports which
-/// live sources were consulted. The persistent-session store and the spend
-/// ledger do not exist yet, so `oracles[].live` and the circuit-breaker's spend
-/// are absent and the breaker reads `unobserved` when a ceiling is configured.
+/// live sources were consulted. No persistent-session store exists yet, so
+/// `oracles[].live` is absent.
+///
+/// The spend comes from the ledger through the dispatch gate's own
+/// measurement (`crate::workspace_breaker::measure`, Spend Circuit-Breakers
+/// M8): the breaker's state, ceilings in force and per-window figures are what
+/// a dispatch into the workspace would weigh at this instant, and the
+/// measurement records a transition of `workspace_breaker_states` (and pages a
+/// recorded trip) exactly as a dispatch's does. Each role's spend this month
+/// is its `role` scope rollup. When the ledger cannot be read the chart is
+/// still drawn: `liveSources.spendLedger` is `false`, a configured breaker is
+/// `unobserved` and no role carries `periodSpend`.
 ///
 /// `422` when the resolved configuration does not validate (the chart is never
 /// drawn from a configuration the authority decisions would refuse).
@@ -724,11 +733,66 @@ pub async fn get_workspace_org_chart(
         ..Default::default()
     };
     live.sources.scheduled_tasks = true;
+    read_spend_live(&state, &caller.org_id, &workspace.uid, &config, &mut live).await;
 
     let template = template_info_for(&config).await;
     let chart = project_org_chart(Some(&workspace.uid), &config, template.as_ref(), &live)
         .map_err(|error| ServerError::UnprocessableEntity(error.to_string()))?;
     Ok(Json(chart))
+}
+
+/// Fill `live` with the workspace breaker's ledger measurement and each
+/// configured role's spend this month, or leave the spend unread (logged) when
+/// the ledger, or the configuration the measurement resolves, cannot be read:
+/// the chart then says the ledger was not read rather than showing a figure.
+async fn read_spend_live(
+    state: &AppState,
+    org_id: &str,
+    workspace_uid: &str,
+    config: &serde_json::Value,
+    live: &mut ah_org_context::org_chart::OrgChartLive,
+) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // The roles the projection draws are the configured `[[org.roles]]`; a
+    // malformed `org` makes the projection answer 422, so no id is lost here.
+    let role_ids: Vec<String> = config
+        .get("org")
+        .and_then(|org| org.get("roles"))
+        .and_then(|roles| roles.as_array())
+        .map(|roles| {
+            roles
+                .iter()
+                .filter_map(|role| role.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let read = async {
+        let breaker =
+            crate::workspace_breaker::measure_boxed(state, org_id, workspace_uid, now_ms).await?;
+        let roles = Box::pin(crate::workspace_breaker::role_month_spend(
+            state, org_id, &role_ids, now_ms,
+        ))
+        .await?;
+        ServerResult::Ok((breaker, roles))
+    };
+    match read.await {
+        Ok((breaker, roles)) => {
+            live.spent = Some(breaker.spent);
+            live.top_ups = ah_org_context::org_chart::BreakerTopUps {
+                daily_usd: ah_org_context::usd_of_microdollars(breaker.daily.top_ups_microdollars),
+                monthly_usd: ah_org_context::usd_of_microdollars(
+                    breaker.monthly.top_ups_microdollars,
+                ),
+            };
+            live.role_spent_microdollars = Some(roles);
+            live.sources.spend_ledger = true;
+        }
+        Err(error) => tracing::warn!(
+            org_id,
+            workspace_uid,
+            "the org-chart is drawn without spend: the spend ledger could not be read: {error}"
+        ),
+    }
 }
 
 /// Apply a Workspace Template to a workspace this server hosts, or preview the

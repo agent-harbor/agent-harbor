@@ -8,7 +8,7 @@
 //! whose command stalls: the recorder injects the shim, the shim reports the
 //! command to the recorder's bridge, the bridge's monitor diagnoses and
 //! concludes the stall, and the conclusion is published to the session's
-//! queue in the daemon database the session's `ah agent monitor` reads. The
+//! queue in the daemon database the session's `ah agent notifications` reads. The
 //! agent then unblocks its command, which exits 0: the standing line is
 //! retracted, and the recovery is recorded in the session's recording as
 //! `AntiHaltingResumeConfirmed` — which only an end **with exit code 0**
@@ -874,6 +874,10 @@ async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
                 env!("CARGO_BIN_EXE_ah").into(),
                 "agent".into(),
                 "start".into(),
+                // Unsandboxed, as before SBP-M3 made `local` the default of
+                // `ah agent start`: the executor's launch shape without a
+                // sandbox request.
+                "--no-sandbox".into(),
                 "--agent".into(),
                 "claude".into(),
                 "--no-record".into(),
@@ -1315,10 +1319,10 @@ async fn test_an_agent_started_through_npx_is_monitored() {
 
 // ---------------------------------------------------------------------------
 // Agent Notification Channel M11: `[anti_halting.process_timeouts]` — a stalled
-// command's backoff reminders on a real `ah agent monitor` stream.
+// command's backoff reminders on a real `ah agent notifications` stream.
 // ---------------------------------------------------------------------------
 
-/// The read side of a real `ah agent monitor` process, a root of the test's
+/// The read side of a real `ah agent notifications` process, a root of the test's
 /// process tree: every line it prints, as it prints it.
 struct MonitorStream {
     lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -1340,7 +1344,7 @@ impl MonitorStream {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null()),
             )
-            .expect("spawn ah agent monitor");
+            .expect("spawn ah agent notifications");
         let stdout = child.stdout.take().expect("the monitor's stdout");
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&lines);
@@ -1400,7 +1404,7 @@ fn appended_at(event: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
 /// A real `ah agent record` session, configured with
 /// `[anti_halting.process_timeouts] mode = "monitor"`, `initial_timeout =
 /// "1s"`, `backoff_multiplier = 2.0`, `max_notification_interval = "4s"`:
-/// the stand-in agent's command stalls, and a real `ah agent monitor`
+/// the stand-in agent's command stalls, and a real `ah agent notifications`
 /// streaming the session prints the conclusion and then, while the command
 /// stays stuck, reminders due 1 s, 3 s and 7 s after it (intervals of 1 s,
 /// 2 s, then 4 s — capped) — each a fresh `process.timeout` line superseding
@@ -1694,7 +1698,7 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
 
 // ---------------------------------------------------------------------------
 // Agent Notification Channel M12: the agent **loop detector** on a real
-// `ah agent monitor` stream — one line for a standing loop, retracted when
+// `ah agent notifications` stream — one line for a standing loop, retracted when
 // the agent does something else.
 // ---------------------------------------------------------------------------
 
@@ -1705,7 +1709,7 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
 /// reports each command the agent spawns, the session's behavioural detectors
 /// (`AntiHaltingMonitor`'s `LoopDetector`, fed by `LiveCommands`) conclude a
 /// `command_loop`, and the class-1 producer publishes it onto the session's
-/// queue — which a real `ah agent monitor` process is streaming.
+/// queue — which a real `ah agent notifications` process is streaming.
 ///
 /// What it pins:
 ///

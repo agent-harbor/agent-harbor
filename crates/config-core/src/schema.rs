@@ -159,6 +159,13 @@ pub struct SchemaRoot {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// The fleet balance model's settings (`[fleet-balance]`): the burn
+    /// priors `burn-prior.five-hour` and `burn-prior.weekly`. See
+    /// `specs/Fleet-Balance/Balance-Model.md` § Inference supply `I`; read by
+    /// the daemon from the host's layers.
+    #[serde(default, rename = "fleet-balance")]
+    pub fleet_balance: Option<ah_config_types::fleet_balance::FleetBalanceConfig>,
+
     /// Inbox ordering (`[inbox]`): `default-priority`, the level of a session
     /// created without one. See `specs/Inbox-Prioritization.md` §Configuration.
     #[serde(default)]
@@ -325,6 +332,19 @@ pub struct SchemaRoot {
     #[serde(default)]
     #[schemars(with = "ah_config_types::intents::IntentsConfig")]
     pub intents: Option<ah_config_types::intents::IntentsConfig>,
+
+    /// Shared Agent Configuration (`[agent-config]`): slash commands,
+    /// instructions and rules, skills, MCP servers, subagents, hooks,
+    /// permissions and session settings, declared once and translated into
+    /// each launched agent's native form. See
+    /// `specs/Shared-Agent-Configuration/README.md`. Every key is task-scoped,
+    /// and the section is read only through
+    /// `ah_config_types::agent_config::resolve_agent_config`, which applies
+    /// its merge, monotonic and consent rules over every layer. The section's
+    /// own schema, so a misspelled key is reported by name.
+    #[serde(default, rename = "agent-config")]
+    #[schemars(with = "ah_config_types::agent_config::AgentConfigSection")]
+    pub agent_config: Option<ah_config_types::agent_config::AgentConfigSection>,
 
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.

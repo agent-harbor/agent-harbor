@@ -71,7 +71,7 @@
 //! }
 //! ```
 //! The native footer of a `for_live_recording` session renders the leader
-//! caption (`Ctrl+6 then key`) itself; the recorder no longer
+//! caption (`Ctrl+6 then`) itself; the recorder no longer
 //! sets `close_session_hint`. A click on the footer's `‹` / `›` (through the
 //! existing `handle_mouse_click`) steps the inbox source.
 //!
@@ -93,6 +93,13 @@
 //! TUI itself does. `RecordingSwitch` and `FakeInbox` stand in for the
 //! terminal and for the inbox source, which no production viewer attaches
 //! yet (LRK-AREQ7).
+//!
+//! `MarkingMux` is a fake multiplexer under the production port
+//! (`SessionWorkspaceTools`), for the one test of a tool whose pane opened
+//! but could not be marked. No real backend can be made to fail `tag_pane`
+//! on demand once its pane exists, and what is tested is the viewer's side:
+//! that the port's answer reaches the status row. The real placement and
+//! marking are driven end to end in `ah-cli`'s `workspace_tools_e2e`.
 
 use std::cell::RefCell;
 use std::io::{self, Write as _};
@@ -464,7 +471,7 @@ fn lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah() {
 // LRK-AREQ5: the status row names the leader
 // ---------------------------------------------------------------------------
 
-/// The native row ends with `Ctrl+6 then key`, after the switch affordance
+/// The native row starts with `Ctrl+6 then` (SVSB-AREQ14), with no switch affordance
 /// named by its post-leader key (`Tab Switch to AH TUI`: both views of the live
 /// recorder show the same row, `specs/Session-Viewer-Status-Bar.md`
 /// SVSB-AREQ1); leader mode lists the followers in order, the switch among
@@ -479,8 +486,8 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
     assert!(
-        idle.ends_with("Ctrl+6 then key"),
-        "the native row ends with the leader caption: {idle:?}"
+        idle.trim_start().starts_with("Ctrl+6 then"),
+        "the native row starts with the leader caption (SVSB-AREQ14): {idle:?}"
     );
     // No switch in the row (SVSB-AREQ4); the leader-mode row names it.
     assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
@@ -509,7 +516,7 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
 
     press(&mut log, &mut session, &mut sw, key(KeyCode::Esc));
     let back = footer(&mut session);
-    assert!(back.ends_with("Ctrl+6 then key"), "{back:?}");
+    assert!(back.trim_start().starts_with("Ctrl+6 then"), "{back:?}");
     assert!(!back.contains("h All commands"), "{back:?}");
 }
 
@@ -533,7 +540,7 @@ fn lrk_status_row_follows_a_leader_override() {
 
     let idle = footer(&mut session);
     log.line(format!("idle: {idle:?}"));
-    assert!(idle.ends_with("F12 then key"), "{idle:?}");
+    assert!(idle.trim_start().starts_with("F12 then"), "{idle:?}");
     assert!(!idle.contains("Ctrl+6"), "{idle:?}");
 
     let outcome = press(&mut log, &mut session, &mut sw, leader());
@@ -727,7 +734,7 @@ fn lrk_inbox_keys_are_the_agents_without_an_inbox_source() {
         "{row:?}"
     );
     // The leader caption is there even so.
-    assert!(row.ends_with("Ctrl+6 then key"), "{row:?}");
+    assert!(row.trim_start().starts_with("Ctrl+6 then"), "{row:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
     press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
@@ -1047,7 +1054,7 @@ fn lrk_status_row_keeps_every_indicator_at_160_columns() {
     let row = footer_at(&mut session, 160);
     log.line(format!("160: {row:?}"));
     assert!(shows_indicators(&row), "160: {row:?}");
-    assert!(row.ends_with("Ctrl+6 then key"), "160: {row:?}");
+    assert!(row.trim_start().starts_with("Ctrl+6 then"), "160: {row:?}");
 
     let mut saw_short_caption = false;
     let mut caption_gone = false;
@@ -1057,8 +1064,8 @@ fn lrk_status_row_keeps_every_indicator_at_160_columns() {
         for gone in ["\u{2195}", "/300"] {
             assert!(!row.contains(gone), "{width}: `{gone}` in {row:?}");
         }
-        let full_caption = row.ends_with("Ctrl+6 then key");
-        let short_caption = row.ends_with("Ctrl+6 \u{2026}");
+        let full_caption = row.trim_start().starts_with("Ctrl+6 then");
+        let short_caption = row.trim_start().starts_with("Ctrl+6 \u{2026}");
         if full_caption {
             assert!(
                 shows_indicators(&row) && !saw_short_caption,
@@ -1474,17 +1481,17 @@ fn lrk_caption_names_the_hosts_leader_form() {
     use ah_tui::live_keys::LeaderForm;
     let mut log = TestLog::new("lrk_caption_names_the_hosts_leader_form");
     for (term_program, os, caption, palette_keys) in [
-        (Some("tmux"), "linux", "Ctrl+6 then key", "Ctrl+6 Tab"),
+        (Some("tmux"), "linux", "Ctrl+6 then", "Ctrl+6 Tab"),
         (
             Some("Apple_Terminal"),
             "macos",
-            "Ctrl+Shift+6 then key",
+            "Ctrl+Shift+6 then",
             "Ctrl+Shift+6 Tab",
         ),
         (
             Some("vscode"),
             "linux",
-            "Ctrl+Shift+6 then key",
+            "Ctrl+Shift+6 then",
             "Ctrl+Shift+6 Tab",
         ),
     ] {
@@ -1494,7 +1501,7 @@ fn lrk_caption_names_the_hosts_leader_form() {
         let idle = footer(&mut session);
         log.line(format!("{term_program:?} {os}: {idle:?}"));
         assert!(
-            idle.ends_with(caption),
+            idle.trim_start().starts_with(caption),
             "{term_program:?} on {os}: {idle:?}"
         );
         let shifted = KeyEvent::new(
@@ -1548,9 +1555,10 @@ impl WorkspaceTools for RecordingTools {
         &mut self,
         tool: WorkspaceTool,
         opening: ToolOpening,
-    ) -> Result<(), ah_tui::workspace_tools::WorkspaceToolError> {
+    ) -> Result<ah_tui::workspace_tools::ToolOpened, ah_tui::workspace_tools::WorkspaceToolError>
+    {
         self.calls.lock().unwrap().push((tool, opening));
-        Ok(())
+        Ok(ah_tui::workspace_tools::ToolOpened::Placed)
     }
 }
 
@@ -1667,6 +1675,171 @@ fn lrk_unconfigured_tool_reports_the_key_to_set() {
         row.contains("Terminal not configured: set workspace-tools.terminal"),
         "{row:?}"
     );
+}
+
+/// A multiplexer that opens windows and whose `tag_pane` fails or succeeds
+/// as asked (justified in the header). It counts the windows it opened.
+#[derive(Clone, Default)]
+struct MarkingMux {
+    marking_fails: bool,
+    windows: Arc<Mutex<usize>>,
+    tags: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+impl ah_mux_core::Multiplexer for MarkingMux {
+    fn id(&self) -> &'static str {
+        "marking-fake"
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn version(&self) -> Option<String> {
+        None
+    }
+    fn open_window(
+        &self,
+        _opts: &ah_mux_core::WindowOptions,
+    ) -> Result<ah_mux_core::WindowId, ah_mux_core::MuxError> {
+        let mut windows = self.windows.lock().unwrap();
+        *windows += 1;
+        Ok(format!("w{windows}"))
+    }
+    fn split_pane(
+        &self,
+        _window: Option<&ah_mux_core::WindowId>,
+        _target: Option<&ah_mux_core::PaneId>,
+        _dir: ah_mux_core::SplitDirection,
+        _percent: Option<u8>,
+        _opts: &ah_mux_core::CommandOptions,
+        _initial_cmd: Option<&str>,
+    ) -> Result<ah_mux_core::PaneId, ah_mux_core::MuxError> {
+        Err(ah_mux_core::MuxError::NotAvailable("marking-fake"))
+    }
+    fn run_command(
+        &self,
+        _: &ah_mux_core::PaneId,
+        _: &str,
+        _: &ah_mux_core::CommandOptions,
+    ) -> Result<(), ah_mux_core::MuxError> {
+        Ok(())
+    }
+    fn focus_window(&self, _: &ah_mux_core::WindowId) -> Result<(), ah_mux_core::MuxError> {
+        Ok(())
+    }
+    fn focus_pane(&self, _: &ah_mux_core::PaneId) -> Result<(), ah_mux_core::MuxError> {
+        Ok(())
+    }
+    fn list_windows(
+        &self,
+        _: Option<&str>,
+    ) -> Result<Vec<ah_mux_core::WindowId>, ah_mux_core::MuxError> {
+        Ok(Vec::new())
+    }
+    fn list_panes(
+        &self,
+        window: &ah_mux_core::WindowId,
+    ) -> Result<Vec<ah_mux_core::PaneId>, ah_mux_core::MuxError> {
+        Ok(vec![format!("{window}.0")])
+    }
+    fn tag_pane(
+        &self,
+        pane: &ah_mux_core::PaneId,
+        key: &str,
+        value: &str,
+    ) -> Result<(), ah_mux_core::MuxError> {
+        if self.marking_fails {
+            return Err(ah_mux_core::MuxError::CommandFailed(
+                "marking-fake: the pane option was refused".to_string(),
+            ));
+        }
+        self.tags.lock().unwrap().push((pane.clone(), key.into(), value.into()));
+        Ok(())
+    }
+    fn find_tagged_panes(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<Vec<ah_mux_core::TaggedPane>, ah_mux_core::MuxError> {
+        Ok(self
+            .tags
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, k, v)| k == key && v == value)
+            .map(|(pane, _, _)| ah_mux_core::TaggedPane {
+                window: pane.split('.').next().unwrap_or_default().to_string(),
+                pane: pane.clone(),
+            })
+            .collect())
+    }
+}
+
+/// A live session whose port is the production `SessionWorkspaceTools`
+/// placing tools in new windows of `mux`.
+fn live_session_placing_in(mux: &MarkingMux) -> SwitchableSession {
+    let keys: ah_config_types::workspace_tools::WorkspaceToolsKeys =
+        serde_json::from_value(serde_json::json!({ "workspace-tools": { "terminal": "bash -l" } }))
+            .expect("keys");
+    let port = ah_tui::workspace_tools::SessionWorkspaceTools::new(
+        keys.resolve("/bin/sh"),
+        ah_tui::workspace_tools::ToolSession {
+            session_id: "s-1".to_string(),
+            workspace: PathBuf::from("/work"),
+            editor: "vi".to_string(),
+            ah: PathBuf::from("/opt/ah"),
+        },
+        ah_tui::workspace_tools::ToolTarget::Multiplexer(Box::new(mux.clone())),
+        ah_domain_types::SplitMode::Auto,
+    );
+    let mut session = live_session(Settings::default());
+    session.set_workspace_tools(Box::new(port));
+    session
+}
+
+/// TWT-AREQ2 (operator decision 2026-12-03): a tool that opened but whose
+/// pane could not be marked runs, and the status row says briefly that it
+/// opened but cannot be refocused; its key then opens another. Negative
+/// control: a pane that was marked says nothing, and the key focuses it.
+#[test]
+fn lrk_tool_whose_pane_cannot_be_marked_says_it_cannot_be_refocused() {
+    let mut log = TestLog::new("lrk_tool_whose_pane_cannot_be_marked_says_it_cannot_be_refocused");
+    let notice = "Terminal opened, but cannot be refocused";
+    let mut sw = RecordingSwitch::default();
+
+    let failing = MarkingMux {
+        marking_fails: true,
+        ..MarkingMux::default()
+    };
+    let mut session = live_session_placing_in(&failing);
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert_eq!(outcome, LiveKeyOutcome::Consumed);
+    assert_eq!(*failing.windows.lock().unwrap(), 1, "the tool opened");
+    let row = footer(&mut session);
+    log.line(format!("marking failed: {row:?}"));
+    assert!(row.contains(notice), "{row:?}");
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert_eq!(
+        *failing.windows.lock().unwrap(),
+        2,
+        "the unmarked tool is not found again: the key opens another"
+    );
+
+    let marking = MarkingMux::default();
+    let mut session = live_session_placing_in(&marking);
+    for _ in 0..2 {
+        press(&mut log, &mut session, &mut sw, leader());
+        press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    }
+    assert_eq!(
+        *marking.windows.lock().unwrap(),
+        1,
+        "a marked tool is focused, not opened again"
+    );
+    let row = footer(&mut session);
+    log.line(format!("marked: {row:?}"));
+    assert!(!row.contains("cannot be refocused"), "{row:?}");
 }
 
 /// `specs/Session-Viewer-Status-Bar.md` § Leader mode: the leader-mode row
@@ -1789,4 +1962,113 @@ fn lrk_palette_lists_open_another_tool_commands() {
         assert!(session.palette().is_none(), "Enter closes the palette");
         assert_eq!(tools.calls(), vec![(tool, ToolOpening::OpenNew)], "{name}");
     }
+}
+
+/// A fake of the `WorkspaceTools` port that, like the real one without an
+/// external multiplexer, asks the viewer to host every tool itself
+/// (`ToolOpened::InViewer`), each a long `sleep` in the viewer's own pane, and
+/// records the calls. A fake for the same reason as `RecordingTools`: what is
+/// under test is the viewer's side (hosting, focusing, routing keys); the
+/// port's own decision is pinned in `ah_tui::workspace_tools`'s unit tests.
+#[derive(Clone, Default)]
+struct HostingTools {
+    calls: Arc<Mutex<Vec<(WorkspaceTool, ToolOpening)>>>,
+}
+
+impl WorkspaceTools for HostingTools {
+    fn is_configured(&self, _tool: WorkspaceTool) -> bool {
+        true
+    }
+
+    fn open(
+        &mut self,
+        tool: WorkspaceTool,
+        opening: ToolOpening,
+    ) -> Result<ah_tui::workspace_tools::ToolOpened, ah_tui::workspace_tools::WorkspaceToolError>
+    {
+        self.calls.lock().unwrap().push((tool, opening));
+        Ok(ah_tui::workspace_tools::ToolOpened::InViewer(
+            ah_tui::workspace_tools::HostedTool {
+                tool,
+                title: tool.label().to_string(),
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exec sleep 60".to_string()],
+                split_mode: ah_domain_types::SplitMode::None,
+            },
+        ))
+    }
+}
+
+/// TWT-AREQ2 with no external multiplexer: leader `t` hosts the terminal as
+/// a full-screen view of the viewer, listed by the view switcher and shown,
+/// and the keys typed then are the tool's, not the agent's; leader `t` again
+/// shows that view and asks the port for nothing; the palette's "Open
+/// another terminal" asks the port again and hosts a second view.
+///
+/// Negative control: before any tool is open the same bare key is the
+/// agent's.
+#[test]
+fn hosted_workspace_tool_is_focused_again_and_open_new_hosts_another() {
+    let mut log = TestLog::new("hosted_workspace_tool_is_focused_again_and_open_new_hosts_another");
+    let tools = HostingTools::default();
+    let mut session = live_session(Settings::default());
+    session.set_workspace_tools(Box::new(tools.clone()));
+    let mut sw = RecordingSwitch::default();
+
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('x')));
+    assert_eq!(
+        forwarded(&outcome),
+        Some(&b"x"[..]),
+        "no tool yet: the agent's"
+    );
+    let views = session.switcher().len();
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert_eq!(
+        *tools.calls.lock().unwrap(),
+        vec![(WorkspaceTool::Terminal, ToolOpening::OpenOrFocus)]
+    );
+    assert_eq!(
+        session.switcher().len(),
+        views + 1,
+        "the tool is a view of its own"
+    );
+    assert_eq!(
+        session.switcher().current_label(),
+        "Shell",
+        "and the one shown"
+    );
+    assert!(
+        session.has_interactive_focus(),
+        "its pane runs and has the keys"
+    );
+    let outcome = press(&mut log, &mut session, &mut sw, key(KeyCode::Char('x')));
+    assert_eq!(outcome, LiveKeyOutcome::Consumed, "the key is the tool's");
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('t')));
+    assert_eq!(
+        tools.calls.lock().unwrap().len(),
+        1,
+        "the open tool is shown, not reopened"
+    );
+    assert_eq!(session.switcher().len(), views + 1);
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    type_text(&mut log, &mut session, &mut sw, "another terminal");
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Enter));
+    assert_eq!(
+        *tools.calls.lock().unwrap(),
+        vec![
+            (WorkspaceTool::Terminal, ToolOpening::OpenOrFocus),
+            (WorkspaceTool::Terminal, ToolOpening::OpenNew)
+        ]
+    );
+    assert_eq!(
+        session.switcher().len(),
+        views + 2,
+        "a second hosted terminal"
+    );
 }

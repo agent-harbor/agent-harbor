@@ -1,0 +1,10 @@
+---
+source: crates/ah-tui/tests/halts_popup.rs
+expression: boxed
+---
+┌ Halts prevented ─────────────────────────────────────────┐
+│ 1 × Command stuck on a prompt                            │
+│   Agent Harbor told the agent what the command was stuck │
+│   on, and the agent got going again.                     │
+│ Open analytics                                           │
+└──────────────────────────────────────────────────────────┘

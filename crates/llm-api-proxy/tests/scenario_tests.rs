@@ -4887,3 +4887,125 @@ fn test_muse_model_catalog_body_shape() {
     assert_eq!(fallback["data"][0]["id"], MUSE_DEFAULT_SCENARIO_MODEL);
     assert_eq!(MUSE_DEFAULT_SCENARIO_MODEL, MUSE_CAPTURE_MODEL);
 }
+
+/// A player over the one scenario `yaml`, and the directory holding it.
+async fn player_for(yaml: &str) -> (ScenarioPlayer, tempfile::TempDir) {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("scenario.yaml"), yaml).unwrap();
+    let mut config = ProxyConfig::default();
+    config.scenario.scenario_dir = Some(dir.path().to_string_lossy().to_string());
+    let player = ScenarioPlayer::new(Arc::new(RwLock::new(config))).await.unwrap();
+    (player, dir)
+}
+
+/// The same Chat Completions request every time, as an agent re-sending a
+/// failed turn sends it.
+fn resent_request(n: usize) -> ProxyRequest {
+    ProxyRequest {
+        client_format: ApiFormat::OpenAI,
+        mode: ProxyMode::Scenario,
+        payload: serde_json::json!({"messages": [{"role": "user", "content": "say pong"}]}),
+        headers: HashMap::new(),
+        request_id: format!("resend-{n}"),
+        streaming: false,
+    }
+}
+
+/// An overload, `repeat_for` (YAML) on it, then the answer.
+fn overloaded_until(repeat_for: &str) -> String {
+    format!(
+        r#"
+name: overloaded_until
+timeline:
+  - llmResponse:
+      - error:
+          errorType: server_error
+          code: server_is_overloaded
+          statusCode: 503
+          message: "Selected model is at capacity."
+{repeat_for}
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "pong"
+"#
+    )
+}
+
+/// `repeatForMs` keeps a provider overloaded until a set time
+/// (`specs/Scenario-Format.md`, `error`): the error step answers every
+/// request until that long after it first matched, and the first request
+/// after that gets the next step. Without it the next request already gets
+/// the next step.
+#[tokio::test]
+async fn error_repeat_for_ms_answers_every_request_until_the_time_passes() {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+    let (mut player, _dir) = player_for(&overloaded_until("          repeatForMs: 1500")).await;
+    let first = player.play_request(&resent_request(0)).await.unwrap();
+    assert_eq!(
+        first.status, 503,
+        "the first request matches the error step"
+    );
+    let matched = std::time::Instant::now();
+    let mut repeated = 0;
+    // Requests stop well inside the window, so a slow host cannot push one
+    // past it.
+    while matched.elapsed() + std::time::Duration::from_millis(500) < WINDOW {
+        let response = player.play_request(&resent_request(repeated + 1)).await.unwrap();
+        assert_eq!(
+            response.status,
+            503,
+            "request {} at {:?} is inside the window",
+            repeated + 1,
+            matched.elapsed()
+        );
+        repeated += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        repeated >= 3,
+        "the window was exercised: {repeated} repeats"
+    );
+    tokio::time::sleep(
+        WINDOW.saturating_sub(matched.elapsed()) + std::time::Duration::from_millis(50),
+    )
+    .await;
+    let after = player.play_request(&resent_request(100)).await.unwrap();
+    assert_eq!(after.status, 200, "the window passed: {:?}", after.payload);
+    assert_eq!(
+        after.payload["choices"][0]["message"]["content"], "pong",
+        "the request after the window gets the next step"
+    );
+
+    let (mut once, _dir) = player_for(&overloaded_until("")).await;
+    assert_eq!(
+        once.play_request(&resent_request(0)).await.unwrap().status,
+        503
+    );
+    let next = once.play_request(&resent_request(1)).await.unwrap();
+    assert_eq!(
+        (
+            next.status,
+            next.payload["choices"][0]["message"]["content"].clone()
+        ),
+        (200, serde_json::json!("pong")),
+        "the control: without repeatForMs the error answers once"
+    );
+}
+
+/// Requests a repeating error step answers are not progress through the
+/// timeline: an agent re-sending through a long window does not trip the
+/// player's runaway-session guard (three requests per timeline event plus
+/// ten), which would answer it with "Scenario exhausted" instead.
+#[tokio::test]
+async fn error_repeat_for_ms_answers_do_not_count_toward_the_runaway_guard() {
+    let (mut player, _dir) = player_for(&overloaded_until("          repeatForMs: 60000")).await;
+    // Two events: the guard allows 2 * 3 + 10 = 16 requests.
+    for n in 0..40 {
+        let response = player
+            .play_request(&resent_request(n))
+            .await
+            .unwrap_or_else(|error| panic!("request {n}: {error}"));
+        assert_eq!(response.status, 503, "request {n} is inside the window");
+    }
+}

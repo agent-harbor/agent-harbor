@@ -155,6 +155,9 @@ pub mod containment;
 /// The recorder control endpoint the `ah agent` background commands speak to.
 #[cfg(unix)]
 pub mod control;
+/// Handing a taken-over command to a person and back (`ah agent ask-user`).
+#[cfg(unix)]
+pub mod handover;
 /// Crash-recovery process leases and the orphan-reaping sweep.
 #[cfg(unix)]
 pub mod lease;
@@ -167,8 +170,8 @@ pub(crate) mod taken_over;
 // Re-export commonly used types for convenience
 pub use block::{AntiHaltBlock, SYNTHETIC_EXIT_CODE};
 pub use keys::{
-    KeySegment, KeySendError, KeySequence, RawFd, SpecialKey, key_to_bytes, send_keys,
-    send_response, send_special_key,
+    KeySegment, KeySendError, KeySequence, MAX_PERSON_KEYS_BYTES, PersonKeys, RawFd, SpecialKey,
+    key_to_bytes, send_keys, send_response, send_special_key,
 };
 pub use manager::{
     BackgroundProcessManager, DEFAULT_MAX_PROCESSES, DEFAULT_TIMEOUT, ManagerConfig,
@@ -182,7 +185,12 @@ pub use containment::{ContainmentError, TreeContainment};
 #[cfg(unix)]
 pub use control::{
     BackgroundControl, BackgroundEntry, ControlAnswer, ControlClientError, ControlEndpoint,
-    ControlOp,
+    ControlOp, TerminalWatch, WatchFrame, WatchFrames, WatchOutcome,
+};
+#[cfg(unix)]
+pub use handover::{
+    CommandExit, EXIT_REPORT_GRACE, HandoverError, HandoverItem, HandoverObserver, HandoverRefusal,
+    HandoverTransition,
 };
 #[cfg(unix)]
 pub use lease::{
@@ -195,7 +203,7 @@ pub use lease::{
 #[cfg(unix)]
 pub use manager::{InteractError, PreparedTakeover, TakeoverError};
 #[cfg(unix)]
-pub use pty_screen::TerminalSession;
+pub use pty_screen::{ScreenWatch, TerminalSession, WATCH_QUEUE_CHUNKS};
 
 /// Resolving a helper program the tests spawn.
 ///

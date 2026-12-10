@@ -6,6 +6,7 @@
   :last_updated: 2026-11-02
   :current_milestone: H5
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
+  :manager: @anti-halting-mgr
   :END:
 
 * Introduction
@@ -25,6 +26,7 @@
   |-----------+------+--------+-----------+-------|
   | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
   | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | completed |
+  | H7 | =gpu-server-002= | =overload-resume@anti-halting-mgr= | =~/ah/overload-resume/agent-harbor= | completed |
 
 * Milestones
 
@@ -642,3 +644,219 @@
       no sweep, and the literal =just test-rust-package= run that verifies it
       was taken at 38-43 GiB free with =CARGO_INCREMENTAL=0=, without lowering
       =AH_TEST_MIN_FREE_DISK_GB= and without faking =AH_TEST_RESOURCE_GUARD=.
+
+** H6: A session silent before its first request is classified
+   :PROPERTIES:
+   :status: planned
+   :depends_on: H3
+   :complexity: small
+   :END:
+
+*** Goal
+    HD-AREQ2 for a session that never sends a request: the
+    `awaiting_first_request` class of
+    [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Classifying silence]].
+
+*** Deliverables
+    - [ ] The proxy's per-session state records when its capture session
+      opened; `check_now` classifies a session with no exchange opened as
+      `awaiting_first_request` once `threshold` has passed since that opening
+      (crates/llm-api-proxy/src/silence.rs, `DetectorState`).
+    - [ ] `unattended_only` suppresses `awaiting_first_request` in an attended
+      session, as it does `turn_ended`.
+    - [ ] The class reaches the AHR silence incident, the notification
+      channel and the silence investigator's input under its spec name.
+    - [ ] `a_session_with_no_exchange_raises_nothing` is replaced by the
+      tests below; it pins the behaviour this milestone removes.
+
+*** Verification
+    - test_name: an_unattended_session_with_no_request_is_awaiting_first_request
+      file: crates/llm-api-proxy/src/silence.rs
+      description: An unattended session whose capture session opened and sent no request raises exactly one `awaiting_first_request` incident after `threshold`, none before it, and its first request closes the incident
+      status: pending
+    - test_name: an_attended_session_with_no_request_raises_nothing
+      file: crates/llm-api-proxy/src/silence.rs
+      description: The negative control: the same silence in an attended session raises nothing while `unattended_only` is on
+      status: pending
+
+** H7: A session stopped by a provider overload resumes on its own
+   :PROPERTIES:
+   :status: completed
+   :depends_on: H1
+   :complexity: medium
+   :END:
+
+*** Goal
+    HD-AREQ6, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Resuming after an overload the proxy could not absorb]].
+
+*** Deliverables
+    - [X] Measured with the real Codex binary (the dev shell's pinned version
+      and the newest installed): its request and stream-idle timeouts and
+      retry counts, and whether a request it re-sends after its own timeout
+      opens a fresh proxy budget. Recorded in the spec with the versions.
+      (0.154.0 and 0.167.1 on gpu-server-002, 2026-12-02: no timeout on HTTP
+      response headers, 300 s stream idle, 15 s WebSocket connect, 5 stream
+      and 4 request retries; every re-send opens a fresh budget.
+      =codex_overload_absorption.rs=: the =codex_*= timeout tests and the
+      =proxy_hold_against_codex_idle_timeout_*= and
+      =handoff_resends_open_fresh_budgets_*= cells.)
+    - [X] The proxy's overload hold ends before the agent's timeout, with a
+      margin, and hands back the retryable error the spec names.
+      (On the MITM Responses WebSocket, 30 s before Codex's 300 s stream-idle
+      timer, measured from =response.create=; =--overload-agent-stream-idle-ms=
+      and =--overload-agent-deadline-margin-ms=. The HTTP paths hold before
+      any response header, under no Codex timer, so the budget stands.
+      The deadline also bounds a re-send still awaiting the provider's
+      answer. =proxy_deadline_hands_off_before_codex_idle_timeout_mitm_websocket=
+      and =proxy_deadline_bounds_the_resend_in_flight_mitm_websocket=, red
+      then green on 0.154.0 and 0.167.1.)
+    - [X] The proxy publishes the delivered hand-off; the recorder opens an
+      overload-resume episode when the turn then ends.
+      (Every delivered hand-off, on all three paths and both transports, is
+      a notice of the turn's held sequence, which ends with the next answer
+      that is not a hand-off; the recorder writes both as
+      =ProxyOverloadHold= and opens one =OverloadResume= episode when its
+      =TurnEnded= wait follows a hand-off with no answer since. Only the
+      main conversation's requests take part (a sub-agent's or side call's
+      answer does not end the sequence), and the notices go only to a
+      recorder that declared it reads them (=AH_NOTIFICATION_OVERLOAD_HOLD=),
+      so an older recorder keeps its connection. The held
+      sequence names how long it held the turn (the manager's call, pending
+      the operator's confirmation). =codex_overload_absorption.rs=
+      =overload_handoff_retry_after_*= and
+      =codex_overload_resume_episode.rs= on 0.154.0 and 0.167.1, red then
+      green; =ah_recorder::overload_resume=, =llm_api_proxy::overload_sequence=
+      and =an_overload_notice_reaches_only_a_reader_that_declared_it= unit
+      tests.)
+    - [X] The schedule (doubling from =first_interval= to =max_interval=), the
+      provider probe before each prompt, the prompt typed as Agent Harbor
+      input, and the four stop conditions.
+      (The recorder's loop drives the episode (=overload_resume_driver=): a
+      due wake probes the provider through the proxy in a task of its own,
+      only a =recovered= probe pastes =prompt= and presses Enter after the
+      submit delay, as =InjectedInputOrigin::OverloadResume= input, which
+      neither attends the session nor ends the episode; a human's input
+      (the attended clock) ends it as =human_input=, the session's end as
+      =session_ended=, the resumed turn's answer as =llm_traffic_succeeded=
+      and the =max_attempts=-th failed wake as =attempts_exhausted=. The
+      headless passthrough recorder only opens and closes episodes. A
+      Responses WebSocket probe no longer carries the socket's
+      =OpenAI-Beta: responses_websockets= beta. =codex_overload_resume_episode.rs=
+      =resume_after_recovery_*= (rewriting, MITM HTTP and WebSocket),
+      =human_keystroke_during_the_wait_ends_the_episode_*=,
+      =exhausted_wakes_send_no_prompt_*=, =wake_times_double_to_the_cap_*=
+      and =disabled_resume_sends_no_probe_*= on 0.154.0 and 0.167.1, red
+      then green; the driver's and the monitor's unit tests, each proven by
+      a mutation. The Class 1 line at exhaustion is the next deliverable's.)
+    - [X] =[anti_halting.overload_resume]= with the spec's keys and defaults;
+      =max_attempts = 0= disables it; durations refuse a bare number.
+      (=OverloadResumeSettings= refuses, naming the key, a unitless
+      duration, a zero =first_interval=, =first_interval= past
+      =max_interval=, an empty =prompt= and an out-of-range
+      =max_attempts=; =prompt= and =max_attempts= are read from trusted
+      scopes only (the driver's call, pending anti-halting-mgr), and the
+      table takes underscores only. Both recorder launch paths hand the
+      recorder the floored =OverloadResumeConfig=; with =max_attempts = 0=
+      no episode opens. =codex_overload_resume_episode.rs=
+      =disabled_resume_opens_no_episode_rewriting= on 0.154.0 and 0.167.1,
+      red then green; the =overload_resume= unit tests in
+      ah-command-trace-server and ah-recorder, and
+      =a_repository_cannot_set_the_overload_resume_prompt_or_attempts= and
+      =overload_resume_reaches_the_recorder_as_configured= in ah-cli, each
+      red first and proven by a mutation.)
+    - [X] HD-AREQ7 (operator, 2026-12-07): one turn's total overload hold
+      is capped by =[anti_halting.overload_resume] max_hold= (default 60m,
+      trusted scopes only), and Codex's overload timing is a per-version
+      row of the agent capability record that the proxy's deadline reads.
+      (=OverloadRetry= refuses a backoff that would carry the turn past
+      the cap, counted from the held sequence's first overload, on every
+      path; =ah agent record= declares the cap to the capture it starts
+      (=AH_OVERLOAD_MAX_TURN_HOLD_MS=) while the resume is on, a proxy
+      started otherwise takes =--overload-max-turn-hold-ms=.
+      =ah_agents::overload_timing::VERIFIED_OVERLOAD_TIMINGS= holds the
+      D1 measurements of 0.154.0 and 0.167.1; the launcher hands the
+      proxy the probed version's row (=--agent-overload-timing=), which
+      the Responses WebSocket's deadline follows for a =User-Agent=
+      version inside the row's range, failing closed to the configured
+      300 s otherwise. =codex_overload_resume_episode.rs=
+      =turn_hold_cap_hands_back_and_opens_an_episode_*=, red on 0.154.0,
+      green on 0.154.0 and 0.167.1, and red on 0.167.1 with the MITM HTTP
+      path's sequence start mutated away; the =max_turn_hold_*=,
+      =agent_deadline_follows_the_capability_record= and
+      =agent_deadline_outside_the_record_keeps_the_configured_one= proxy
+      unit tests, the =overload_timing= record tests in ah-agents and
+      ah-domain-types, =a_repository_cannot_set_the_overload_resume_max_hold=
+      and =request_capture_wrapper_hands_the_proxy_the_measured_overload_timing=
+      in ah-cli, each red first and proven by a mutation.)
+    - [X] A resumed session counted once as a prevented halt (new source in
+      Prevented-Halts-Metric.md's table); exhaustion published as a Class 1
+      line; an open episode suppresses a second silence alarm.
+      (=PreventedHaltsDerivation= counts an =OverloadResume= episode closed
+      =llm_traffic_succeeded= after a prompted wake once, as
+      =overload_resume=, and folds the resumed turn's absorbed overload into
+      it; the recorder publishes one =overload.resume.exhausted= class-1
+      line per exhausted episode (=OverloadResumeMonitor::subscribe_exhaustion=,
+      =record::overload_resume_notices=), and =ah agent record= now hands
+      its recorder the session's queue; a silence an open episode explains
+      (every class but =awaiting_tool=), or an =awaiting_upstream= silence
+      while a held sequence is open, links to it
+      (=overload-resume:= / =overload-sequence:= in =linkedInterventionId=)
+      and publishes nothing. =max_hold= under 1 ms is refused.
+      =codex_overload_resume_episode.rs= =resume_after_recovery_*= (counted
+      once) and =exhausted_wakes_send_no_prompt_rewriting= (one class-1
+      line), 19/19 on 0.154.0 and 0.167.1, red on 0.167.1 with the
+      derivation's resume source and the recorder's queue removed; unit
+      tests in ah-recorder, ah-analytics, ah-notification-routing, ah-tui
+      and ah-command-trace-server, each red first or proven by a mutation.)
+    - [X] D6b (anti-halting-mgr, 2026-12-09): =max_hold= is per turn (the
+      recorder tells the proxy when it types the resume prompt or a human
+      types, and the proxy restarts that sequence's turn hold); a held
+      sequence explains a silence only within =max_hold= of its turn's
+      start or until it ends; an episode nothing will close (left open by
+      the recorder before a live-upgrade hand-over, or past its schedule's
+      span) closes as =abandoned=, uncounted, ending the absorbed-overload
+      fold; a hand-off notice read after the turn end it preceded opens
+      the episode (the 0.167.1 flake of
+      =stopped_turn_opens_one_resume_episode_rewriting=).
+      (The recorder sends =OverloadTurnStarted= (SSZ selector 4, pinned in
+      ah-core and llm-api-proxy) when it pastes the prompt and on each
+      human input while a sequence is held; the proxy's
+      =OverloadHoldSequences::turn_started= restarts =held_since= for that
+      sequence on every path. =OverloadResumeTracker::silence_link= takes
+      the time and bounds the sequence link by =max_hold= from the turn's
+      start on the recorder's clock. =EpisodeCloseReason::Abandoned= closes
+      an episode past =OverloadResumeConfig::abandon_after= (the driver's
+      timer; the passthrough recorder's 100 ms tick) and, through
+      =overload_resume::adoption=, the episodes an adopting recorder finds
+      open in the recording it continues. The flake was the turn end read
+      1 ms before the notice; a hand-off read sooner after an unclaimed
+      turn end than its request's backoff, with no new turn between, now
+      opens the episode. =codex_overload_resume_episode.rs=
+      =turn_hold_cap_restarts_for_the_resumed_turn_*= (rewriting, MITM
+      HTTP), red on 0.154.0, and the whole binary 21/21 on 0.154.0 and
+      0.167.1; unit tests in ah-recorder, ah-core, llm-api-proxy,
+      ah-analytics and ah-tui, red first or proven by a mutation.)
+
+*** Verification
+    Test-first: each test is shown failing on the code before the change.
+    Durations are scaled down through configuration, not by mocking the
+    clock in production code.
+    - The real Codex, recorded by =ah agent record= through the proxy, against
+      the scenario LLM server returning overloads until a set time: the turn
+      ends, the recorder probes, sends the prompt once the server recovers,
+      Codex continues, and the AHR file holds one resume episode counted once.
+    - The same with =max_attempts = 0=: no probe, no prompt, the turn stays
+      ended.
+    - A human keystroke during the wait ends the episode with no prompt sent.
+    - Exhaustion: the server never recovers; exactly =max_attempts= wakes, no
+      prompt, one Class 1 line.
+    - The schedule: wake times follow the doubling and stay at the cap.
+    - The proxy deadline: with the hold longer than the measured agent
+      timeout, the agent sees a timeout (red); with the deadline, it sees the
+      retryable hand-off (green). On the MITM Responses WebSocket only: on
+      both HTTP paths the proxy sends Codex nothing, not even the =200=,
+      until the stream hold-back ends, and forwards the stream without a hold
+      after it, so no HTTP hold runs under Codex's stream-idle timer and
+      Codex waits for response headers without one; there the budget stands
+      and an HTTP red/green has nothing to fail.
+    - Every test proven by a falsifying mutation of the code it guards.
