@@ -52,7 +52,8 @@
    :END:
 
 *** Deliverables
-    - [ ] A device relay that listens on this host's loopback (a =--no-sandbox= launch, an ACP adapter, a daemon task outside the namespace sandbox) generates an access key and answers every request without it =407=, as a guest relay does; the host agent receives the key as the credentials of its =HTTPS_PROXY= ([[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]] § Devcontainer and VM guests, "The key is not a guest's alone").
+    - [ ] A device relay that listens on this host's loopback (a =--no-sandbox= launch, an ACP adapter, a daemon task outside the namespace sandbox, every remote launch on macOS or native Windows) generates an access key and answers every request without it =407=, as a guest relay does; the host agent receives the key as the credentials of its =HTTPS_PROXY= ([[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]] § Devcontainer and VM guests, "The key is not a guest's alone").
+    - [ ] On macOS and native Windows that is every remote launch, sandboxed or not, since neither platform's sandbox gives the relay a loopback of its own and every local user's processes reach this host's: the Seatbelt sandbox runs a remote launch only with =--allow-network=, under which its profile allows all network, and has no network namespace ([[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]] § The default Linux sandbox, "macOS"); the Windows job object runs one only with =--allow-network=, under which its policy allows all network, and gives it no loopback of its own either (§ Native Windows devices, "Sandbox"). When gap G16's fix moves the macOS relay out of the Seatbelt profile, the relay stays on this host's loopback and keeps the key ([[file:../specs/Remote-LLM-Proxy-Coverage.md][Remote-LLM-Proxy-Coverage.md]] § Gaps, G16).
     - [ ] The local capture listener that replaces the relay ([[file:../specs/Unified-Capture-Path.md][Unified-Capture-Path.md]]) keeps the same property when it lands.
 
 *** Verification
@@ -62,13 +63,21 @@
     - test_name: a_host_network_guest_cannot_use_a_no_sandbox_sessions_relay
       description: In crates/ah-cli/tests/remote_llm_proxy_e2e.rs, a --no-sandbox remote-mode session runs beside a --network host devcontainer session; the container's process connects to the host session's relay port and is refused 407. Today it is served under the host session's account and policy. Control: it is served through its own guest relay.
       status: pending
+    - test_name: a_macos_sessions_relay_refuses_another_local_users_process
+      description: In crates/ah-cli/tests/held_login_remote_launch_e2e.rs, beside its macOS-only e2e_macos_real_* checks (remote_llm_proxy_e2e.rs is Linux-only), a remote-mode session runs in the Seatbelt sandbox with --allow-network true, and again with --no-sandbox; a process of another local user (curl run as nobody through sudo -n -u nobody) connects to the relay's port, read from the stand-in agent's HTTPS_PROXY, and is refused 407. Today it is served under the session's account and policy. Control: the session's own agent, whose HTTPS_PROXY carries the key, completes its request through the same relay.
+      status: pending
+    - test_name: a_windows_sessions_relay_refuses_another_local_users_process
+      description: In crates/ah-cli/tests/remote_llm_proxy_windows_e2e.rs, a new cfg(windows) suite (no suite runs a remote launch on Windows yet; gap G13 awaits the operator's run, E36), a remote-mode session runs in the job object with --allow-network true, and again with --no-sandbox; a process of another local account (curl.exe started with CreateProcessWithLogonW under a temporary account) connects to the relay's port and is refused 407. Today it is served under the session's account and policy. Control: the session's own agent, whose HTTPS_PROXY carries the key, completes its request through the same relay.
+      status: pending
 
 *** Key Source Files
+    - crates/llm-api-proxy/src/remote/relay.rs:1173-1223 - =DeviceRelay::bind= and =bind_with_hosts= bind the relay with no access key (=guest_access= is =None=); only =bind_for_guest= sets one. =run_launch=, the relay of every host launch (=raw-tls-mitm-launch --remote-proxy=), binds through =bind=.
     - crates/llm-api-proxy/src/remote/relay.rs - the =407= check runs only when =guest_access= is set.
     - crates/ah-cli/src/agent/remote_llm_proxy.rs - the relay's start and the agent's =HTTPS_PROXY=.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs:488-518 - =macos_seatbelt_refusal= and =windows_job_object_refusal=, which admit a sandboxed macOS or Windows remote launch only with =--allow-network=; its relay then listens on this host's loopback.
 
 *** Outstanding Tasks
-    - [ ] Write the two tests above first; the second fails on today's code, which checks a key on guest relays only.
+    - [ ] Write the four tests above first; the second, third and fourth fail on today's code, which checks a key on guest relays only. The third runs only on a Mac, the fourth only on native Windows.
 
 ** RLPG-M3: A session id two servers claim is refused as ambiguous, not routed to the first
    :PROPERTIES:
