@@ -53,18 +53,28 @@
    :END:
 
 *** Deliverables
-    - [ ] The members of an expanded Compact group and the entries of an unfolded Executive turn are windowed with the top-level rows, so the DOM stays bounded when one parent holds thousands of children; the expanded header keeps focus and its place ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-55).
+    - [x] The members of an expanded Compact group and the entries of an unfolded Executive turn are windowed with the top-level rows, so the DOM stays bounded when one parent holds thousands of children; the expanded header keeps focus and its place ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-55).
 
 *** Verification
     - test_name: expanding_a_three_thousand_call_group_keeps_the_dom_bounded
       description: A session of 3,000 consecutive tool calls with no prose, Compact style, the group expanded; the rendered member rows stay under the same bound as the top-level window. Control: the same session collapsed renders one group row.
-      status: pending
+      file: webui/app/src/components/task-details/__tests__/activity-feed.test.tsx
+      status: passing 2026-12-10 418250427b (failed first on e9149f48e5: "expected 3000 to be less than 80"); it also scrolls 40,000 px into the group and checks the members there render, still bounded, and that the expanded header keeps focus
+    - test_name: an unfolded Executive turn's entries are windowed too (FST-B-55)
+      file: webui/app/src/components/task-details/__tests__/activity-feed.test.tsx
+      description: One turn of 2,000 calls broken by a thought every 10 (about 400 Compact entries), Executive, unfolded: the rendered entries stay under the same bound.
+      status: passing 2026-12-10 418250427b (failed first on e9149f48e5: "expected 400 to be less than 80")
+
+*** Implementation Details
+    =WindowedRowList= stands at the four places a row's children render (an open group's members, a hidden run, sub-agent steps, an unfolded Executive turn). From the top-level threshold (=VIRTUAL_FROM=, 150 visible children) and with the feed's scroller on the row context (=Ctx.scroller=), it gives the children their own =createRowVirtualizer= against that scroller (estimate 28 px, one Compact line), two spacers and a scroll listener; the virtualizer measures the list's offset inside the scroller, so the nested window composes with the top-level one, which sees the parent as one tall row. Below the threshold the DOM is the same as before (no wrapper); above it the wrapper inherits its parent's =display= and =flex-direction=.
 
 *** Key Source Files
-    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =RowList= with =nested=, which renders all of a parent's children.
+    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =WindowedRowList=, =Ctx.scroller=.
+    - webui/shared/src/hooks/createRowVirtualizer.ts - the virtualizer both levels use.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
+    - [x] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
+    - [ ] Not run in the cloud VM (fleet host): the =LongSession*= Storybook measurement of FST-B-55 in a browser (scroll frames with a 3,000-call group open) and =activity-feed-recordings.test.tsx= (its recorded fixture needs =ah=).
 
 ** WBG-M3: API keys show Expired, and a lost create answer sends the user to the list
    :PROPERTIES:
