@@ -350,7 +350,8 @@ impl AgentStartArgs {
     /// sandbox: `process`, plus what the lowered spec
     /// ([`Self::sandbox_settings`]) says of the process's own mounts. Its
     /// private `/tmp` takes the spec's `tmpfs-size` (default: half the
-    /// resolved `memory-max`), which sandbox-core reads from here alone.
+    /// resolved `memory-max`), and its `/dev/fuse` stays the host's under
+    /// `containers = true`; sandbox-core reads both from here alone.
     ///
     /// # Errors
     ///
@@ -372,7 +373,9 @@ impl AgentStartArgs {
             // No AgentHarborFS bind-mount for agent start.
             agentharborfs_overlay: None,
             agentharborfs_interpose_runtime_dir: None,
-            allow_containers: false, // Container workloads not configured for agent start
+            // `containers = true` leaves the host's `/dev/fuse` reachable;
+            // sandbox-core hides it only when this is false.
+            allow_containers: self.sandbox_settings.effective_containers(),
             init_files: vec![],
             // IP-literal endpoints cannot populate the DNS-informed dynamic
             // sets, so the egress planner routes them through the static

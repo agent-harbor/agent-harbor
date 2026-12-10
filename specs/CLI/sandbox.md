@@ -256,7 +256,7 @@ as `ah sandbox` documents them.
 - `--allow-network <BOOL>`:
   Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
 - `--allow-containers <BOOL>`:
-  Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): it does not stop the workload from creating user namespaces.
+  Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, `yes` exposes the host's `/dev/fuse` under both `ah sandbox` and `ah agent start` (with the launchers built on it), and `no` is refused with exit code `2` (`sandbox_field_not_enforced`): it does not stop the workload from creating user namespaces.
 - `--allow-vms <BOOL>`:
   Permit nested virtual machine workloads inside the sandbox using user-mode networking. Defaults to the profile's `vm` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): no launcher reads it.
 - `--docker-api <BOOL>` `[status:approved]`:

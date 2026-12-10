@@ -311,9 +311,8 @@ fn with_value(kind: &str, pointer: &str, value: &Value) -> Value {
 /// enforces, carrying it into the lowering (SBP-M4, measured through `ah
 /// sandbox` and `ah agent start`). `vms` and the `mmap_exec` policy are read
 /// by no launcher; `containers = false` and `debug = false` deny nothing;
-/// `ah agent start` does not apply `containers = true`; both paths size
-/// their private `/tmp` from `tmpfs_size` (`0`: none), and `kvm = true`
-/// exposes `/dev/kvm`, as asked. `escape` is still admitted
+/// both paths size their private `/tmp` from `tmpfs_size` (`0`: none),
+/// and `kvm = true` exposes `/dev/kvm`, as asked. `escape` is still admitted
 /// either way (its refusal waits on the REST substrate's specification).
 #[test]
 fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
@@ -422,9 +421,8 @@ fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
 /// The comparison is with the defaults the launch names, not with fixed
 /// values: against defaults with `containers`, `kvm` and `debug` off and
 /// executable mappings denied, turning each on (or allowing mappings) is a
-/// value the path enforces where measured so, and `containers = true` is
-/// still refused on `ah agent start`, which hides `/dev/fuse` whatever it
-/// says.
+/// value both paths enforce, `containers = true` among them (both expose the
+/// host's `/dev/fuse`).
 #[test]
 fn linux_local_compares_with_the_defaults_it_is_given() {
     use LinuxLocalLaunchPath::{AgentStart, Sandbox};
@@ -447,6 +445,7 @@ fn linux_local_compares_with_the_defaults_it_is_given() {
                 json!({ "policy": "allow", "allowlist": [] }),
             ),
             ("/nesting/kvm", json!(true)),
+            ("/nesting/containers", json!(true)),
         ] {
             let mut doc = tight.clone();
             let (parent, key) = pointer.rsplit_once('/').expect("a parent");
@@ -458,12 +457,6 @@ fn linux_local_compares_with_the_defaults_it_is_given() {
                 .unwrap_or_else(|r| panic!("{pointer} = {value} on {path:?}: {r}"));
         }
     }
-    let mut doc = tight.clone();
-    doc["nesting"]["containers"] = json!(true);
-    admit_on_linux_host(&parse(&doc), &given(Sandbox)).expect("ah sandbox exposes /dev/fuse");
-    let refusal = admit_on_linux_host(&parse(&doc), &given(AgentStart))
-        .expect_err("ah agent start hides /dev/fuse");
-    assert_eq!(refusal.field, "nesting.containers");
 }
 
 /// A spec needs its kind's defaults, a `local` one as a guest does; without

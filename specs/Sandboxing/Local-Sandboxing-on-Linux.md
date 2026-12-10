@@ -490,13 +490,13 @@ fails with `EROFS`, and passes after.
 
 ## 9) Nested virtualization (optional capability)
 
-- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
+- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories. With containers allowed, both `ah sandbox` and `ah agent start` leave the host's `/dev/fuse` reachable (sandbox-core hides it only when `ProcessConfig::allow_containers` is false).
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
 
 - **Disabling them is refused.** `containers = false`
-  (`--allow-containers no`) hides `/dev/fuse` under `ah sandbox` but does not
-  stop the workload from creating user namespaces, and `vms = false`
+  (`--allow-containers no`) hides `/dev/fuse` but does not stop the workload
+  from creating user namespaces, and `vms = false`
   (`--allow-vms no`) is read by no launcher, so on both `ah sandbox` and
   `ah agent start` each is refused before launch with exit code `2`
   (`sandbox_field_not_enforced`), naming `nesting.containers` or

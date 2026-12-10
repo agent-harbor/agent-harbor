@@ -615,3 +615,124 @@ fn ah_agent_start_enforces_tmpfs_size() {
         ));
     }
 }
+
+/// The `/dev/fuse` probe, as a shell script: the device numbers `/dev/fuse`
+/// resolves to (`stat -L`; a hidden device is a covering `/dev/null` bind,
+/// `1:3`) and whether opening it read-write succeeds, as a `dev_fuse=` line
+/// in `out`, and `/dev/mem`'s numbers as `dev_mem=`: the sandbox always
+/// hides `/dev/mem` under that bind, so it shows the probe sees a hidden
+/// device as hidden.
+fn fuse_probe(out: &Path) -> String {
+    let stat = tool("stat");
+    format!(
+        "if [ -e /dev/fuse ]; then t=$({stat} -L -c %t:%T /dev/fuse); else t=absent; fi\n\
+         if ( exec 3<>/dev/fuse ) 2>/dev/null; then o=open; else o=denied; fi\n\
+         echo \"dev_fuse=$t,$o\" > {out}\n\
+         if [ -e /dev/mem ]; then m=$({stat} -L -c %t:%T /dev/mem); else m=absent; fi\n\
+         echo \"dev_mem=$m\" >> {out}",
+        out = out.display()
+    )
+}
+
+/// `ah agent start` honours `containers = true` (the `local` default) as
+/// `ah sandbox` does: the agent's `/dev/fuse` is the host's device (its
+/// numbers, openable read-write), from the default, `--allow-containers
+/// yes` and a configured `containers = true`. Controls: the host's
+/// `/dev/fuse` is not the hidden bind's `1:3`, and `ah sandbox` with the
+/// default sees the host's device too; inside the agent's sandbox the
+/// always-hidden `/dev/mem` reads `1:3`, so the probe tells a hidden device
+/// apart. `containers = false` is still refused (it does not stop user
+/// namespaces), so no admitted launch hides `/dev/fuse` for a control of
+/// its own. A host without `/dev/fuse` records a skip.
+#[test]
+fn ah_agent_start_exposes_dev_fuse_with_containers() {
+    const TEST: &str = "ah_agent_start_exposes_dev_fuse_with_containers";
+    if !Path::new("/dev/fuse").exists() {
+        let reason = "the host has no /dev/fuse to expose";
+        ci_skip_tracker::record_skipped_test(TEST, reason);
+        #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+        {
+            eprintln!("SKIPPED {TEST}: {reason}");
+        }
+        return;
+    }
+    let mut h = Harness::new(TEST);
+    let observe = |h: &mut Harness, label: &str, launcher: Option<Launcher>, flags: &[&str]| {
+        let ws = h.workspace(label);
+        let out_file = ws.join("fuse.out");
+        let probe = fuse_probe(&out_file);
+        let out = match launcher {
+            Some(Launcher::AgentStart) => agent_start(h, &ws, label, flags, &probe)
+                .reliable_output()
+                .expect("ah agent start"),
+            Some(Launcher::Sandbox) => h
+                .ah(&ws)
+                .arg("sandbox")
+                .args(flags)
+                .args(["--fs-snapshots", "disable", "--", "/bin/sh", "-c"])
+                .arg(&probe)
+                .reliable_output()
+                .expect("ah sandbox"),
+            None => Command::new("/bin/sh")
+                .args(["-c", &probe])
+                .current_dir(&ws)
+                .reliable_output()
+                .expect("host control"),
+        };
+        h.record(label, &out);
+        h.user_config(None);
+        let text = std::fs::read_to_string(&out_file).unwrap_or_default();
+        h.note(format!("{label}: {text}"));
+        let field = |key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_string)
+        };
+        match (field("dev_fuse"), field("dev_mem")) {
+            (Some(fuse), Some(mem)) => (fuse, mem),
+            _ => h.fail(format!(
+                "{label}: the /dev/fuse probe did not run ({}): {text:?}",
+                out_file.display()
+            )),
+        }
+    };
+    let (host, host_mem) = observe(&mut h, "fuse-host", None, &[]);
+    if !host.ends_with(",open") || host.starts_with("1:3,") {
+        h.fail(format!(
+            "control: the host's /dev/fuse is {host}; it must open and not be the hidden \
+             bind's 1:3 (vacuity)"
+        ));
+    }
+    let (sandbox, _) = observe(&mut h, "fuse-sandbox-default", Some(Launcher::Sandbox), &[]);
+    if sandbox != host {
+        h.fail(format!(
+            "control: ah sandbox's /dev/fuse is {sandbox}, not the host's {host}"
+        ));
+    }
+    let mut agent_mem = String::new();
+    for (label, flags, config) in [
+        ("fuse-agent-default", &[][..], None),
+        ("fuse-agent-yes", &["--allow-containers", "yes"][..], None),
+        (
+            "fuse-agent-config",
+            &[][..],
+            Some("[sandbox]\ncontainers = true\n"),
+        ),
+    ] {
+        h.user_config(config);
+        let (agent, mem) = observe(&mut h, label, Some(Launcher::AgentStart), flags);
+        if agent != host {
+            h.fail(format!(
+                "{label}: the agent's /dev/fuse is {agent}, not the host's {host}: \
+                 containers = true is not honoured"
+            ));
+        }
+        agent_mem = mem;
+    }
+    if host_mem != "absent" && (host_mem == "1:3" || agent_mem != "1:3") {
+        h.fail(format!(
+            "control: /dev/mem is {host_mem} on the host and {agent_mem} in the agent's \
+             sandbox; it must read the hidden bind's 1:3 only inside (vacuity)"
+        ));
+    }
+}

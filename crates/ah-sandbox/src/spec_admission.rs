@@ -158,9 +158,9 @@ impl LinuxHostBackend {
 }
 
 /// A Linux `local` launch path: a command that builds the native sandbox
-/// from an admitted spec. The paths apply different fields of the spec, so
-/// a [`Cell::UntilEnforced`] cell admits a value on one and refuses it on the
-/// other.
+/// from an admitted spec. Where the paths apply different fields of the
+/// spec, a [`Cell::UntilEnforced`] cell admits a value on one and refuses it
+/// on the other; today they enforce the same values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LinuxLocalLaunchPath {
     /// `ah sandbox`, and the REST `local-sandbox` substrate, which runs it.
@@ -411,7 +411,7 @@ impl Unenforced {
 }
 
 /// The first field of `row` that `spec` sets to a value other than its
-/// default which the Linux `local` launch path `path` does not enforce
+/// default which the Linux `local` launch path `_path` does not enforce
 /// (`None`: neither path's enforcement may be assumed, so a value either
 /// leaves unenforced). Measured through the real `ah` binary from inside
 /// the sandbox against an unconfined control
@@ -419,35 +419,32 @@ impl Unenforced {
 ///
 /// | Field                  | Not enforced by `ah sandbox` | Not enforced by `ah agent start` |
 /// | ---------------------- | ---------------------------- | -------------------------------- |
-/// | `nesting.containers`   | `false`                      | every value                      |
+/// | `nesting.containers`   | `false`                      | `false`                          |
 /// | `nesting.vms`          | every value                  | every value                      |
 /// | `nesting.kvm`          | `false`                      | `false`                          |
 /// | `process.debug`        | `false`                      | `false`                          |
 /// | `process.mmap_exec`    | a policy other than `allow`, any allowlist | the same           |
 ///
-/// A default that is itself in the table (`kvm = false`, `vms = true`,
-/// `containers = true` under `ah agent start`) cannot be refused: it is what
-/// a spec that sets nothing holds.
+/// A default that is itself in the table (`kvm = false`, `vms = true`)
+/// cannot be refused: it is what a spec that sets nothing holds. Both paths
+/// enforce the same values today, so `_path` decides none of them; it stays
+/// so that a value one path enforces and the other does not is decided
+/// here.
 fn linux_local_unenforced(
     spec: &SandboxSpec,
     row: MatrixRow,
     defaults: &SandboxSpec,
-    path: Option<LinuxLocalLaunchPath>,
+    _path: Option<LinuxLocalLaunchPath>,
 ) -> Option<Unenforced> {
-    let agent_start = path != Some(LinuxLocalLaunchPath::Sandbox);
     match row {
         MatrixRow::Nesting => {
             let (nesting, default) = (&spec.nesting, &defaults.nesting);
-            if nesting.containers != default.containers && (!nesting.containers || agent_start) {
+            if nesting.containers != default.containers && !nesting.containers {
                 Some(Unenforced::new(
                     "nesting.containers",
                     nesting.containers.to_string(),
                     default.containers.to_string(),
-                    if nesting.containers {
-                        "ah agent start hides /dev/fuse whatever it says"
-                    } else {
-                        "the sandbox still creates nested user namespaces"
-                    },
+                    "the sandbox still creates nested user namespaces",
                 ))
             } else if nesting.vms != default.vms {
                 Some(Unenforced::new(

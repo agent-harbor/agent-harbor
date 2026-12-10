@@ -245,7 +245,8 @@ is admitted on that path.
 
 On both paths `tmpfs_size` is the size of the private `/tmp`: a write
 beyond it fails, and the same write succeeds at the default, which is half
-the resolved `memory_max` on both.
+the resolved `memory_max` on both. With `containers = true`, the default,
+both paths expose the host's `/dev/fuse` to the workload.
 
 `escape` is the one field Linux `local` admits whatever its value, although
 no launcher reads it. Neither launch path has an escape hatch, so `allowed`
@@ -452,7 +453,8 @@ Windows admission is SBP-M5 and SBP-M6.
   `local` launch path's table.
 - `ah_sandbox_refuses_each_unenforced_value_before_launching`,
   `ah_agent_start_refuses_each_unenforced_value_before_launching`,
-  `ah_sandbox_enforces_tmpfs_size` and `ah_agent_start_enforces_tmpfs_size`
+  `ah_sandbox_enforces_tmpfs_size`, `ah_agent_start_enforces_tmpfs_size` and
+  `ah_agent_start_exposes_dev_fuse_with_containers`
   ([`sandbox_unenforced_refusals_linux.rs`](../../crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs)):
   through the real `ah` binary, each refused value, from a flag, an
   `AH_SANDBOX_*` variable or the configuration, exits `2` with
@@ -461,7 +463,9 @@ Windows admission is SBP-M5 and SBP-M6.
   `ah sandbox` and of `ah agent start` refuses a write beyond
   `--tmpfs-size` that it takes at the default, and `ah agent start`'s
   default is half its `--memory-max` and, with nothing set, the same as
-  `ah sandbox`'s.
+  `ah sandbox`'s; with `containers = true` (the default, a flag or the
+  configuration) the agent's `/dev/fuse` is the host's device, as in
+  `ah sandbox`, while the always-hidden `/dev/mem` reads as hidden there.
 
 ## Workspace write boundary
 
