@@ -8,7 +8,7 @@
 
 use crate::format::{
     AHR_VERSION, AhrBlockHeader, DecodeBudget, REC_AGENT_EVENT, REC_HEADER_WIRE_LEN, RecHeader,
-    Record, counted_list, decompress_stated, push_counted, read_stated,
+    Record, counted_list, decompress_block_segment, push_counted, read_stated,
 };
 use byteorder::{ByteOrder, LittleEndian};
 // use byteorder::{LittleEndian, ReadBytesExt}; // Unused
@@ -27,12 +27,13 @@ use crate::ahr_events::*;
 /// so every reader method below is shared by both.
 pub struct AhrReader<R = BufReader<File>> {
     file: R,
-    /// What each reading may decode in all (specs/ah-agent-record.md §5.1.4):
-    /// one call that reads the whole stream, one block or one block span.
-    /// `u64::MAX` (no budget) unless [`AhrReader::with_decode_budget`] sets
-    /// one: honest recordings decode to many gigabytes, and the per-field
-    /// limit already holds each block to [`crate::format::MAX_STATED_LEN`].
-    decode_budget: u64,
+    /// What this reader may still decode, across every call it serves
+    /// (specs/ah-agent-record.md §5.1.4): [`DecodeBudget::recording`] unless
+    /// [`AhrReader::with_decode_budget`] sets another. Each block it decodes
+    /// is charged [`crate::format::BLOCK_DECODE_COPIES`] times its decoded
+    /// length, so a crafted file cannot make one reader, or one caller that
+    /// reads it block by block, decode more than the budget allows.
+    budget: DecodeBudget,
 }
 
 impl AhrReader<BufReader<File>> {
@@ -51,24 +52,33 @@ impl<R: Read> AhrReader<R> {
     pub fn from_reader(reader: R) -> Self {
         Self {
             file: reader,
-            decode_budget: DecodeBudget::unlimited().limit(),
+            budget: DecodeBudget::recording(),
         }
     }
 
-    /// This reader with a decode budget of `limit` bytes for each reading
-    /// (one call), for a caller that reads recordings it cannot trust and
-    /// keeps what it reads ([`Self::read_all_events`],
-    /// [`Self::read_all_records`]). A reading that would decode more is
-    /// refused with [`crate::format::AhrLengthError::OverBudget`] before it
-    /// decodes the block that would pass the budget.
+    /// This reader with a decode budget of `limit` bytes in all, across
+    /// every call it serves, in place of the default
+    /// ([`DecodeBudget::recording`]): lower for a caller that reads
+    /// recordings it cannot trust, higher for one that must read a recording
+    /// whose blocks decode to more than the default allows. A read that
+    /// would decode more is refused with
+    /// [`crate::format::AhrLengthError::OverBudget`] before it decodes the
+    /// block that would pass the budget.
     pub fn with_decode_budget(mut self, limit: u64) -> Self {
-        self.decode_budget = limit;
+        self.budget = DecodeBudget::new(limit);
         self
     }
 
-    /// The budget of one reading.
-    fn reading_budget(&self) -> DecodeBudget {
-        DecodeBudget::new(self.decode_budget)
+    /// Runs `read` against this reader's running budget, and keeps what it
+    /// charged, also when it fails.
+    fn charged<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self, &mut DecodeBudget) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut budget = self.budget;
+        let result = read(self, &mut budget);
+        self.budget = budget;
+        result
     }
 
     /// Read all timeline events from the AHR file in physical file order.
@@ -78,13 +88,13 @@ impl<R: Read> AhrReader<R> {
     /// [`crate::replay_ahr_file`] or pass these events to
     /// [`crate::replay_ahr_events`] to obtain logical PTY replay order.
     pub fn read_all_events(&mut self) -> io::Result<Vec<AhrEvent>> {
-        let mut events = Vec::new();
-        let mut budget = self.reading_budget();
-        while let Some(block_events) = self.read_block_within(&mut budget)? {
-            events.extend(block_events);
-        }
-
-        Ok(events)
+        self.charged(|reader, budget| {
+            let mut events = Vec::new();
+            while let Some(block_events) = reader.read_block_within(budget)? {
+                events.extend(block_events);
+            }
+            Ok(events)
+        })
     }
 
     /// Read all raw records from the AHR file in file order.
@@ -95,24 +105,26 @@ impl<R: Read> AhrReader<R> {
     /// shape SC8's in-VM uploader uses to forward records to the host
     /// over `POST /api/v1/sessions/{id}/recording/append`.
     pub fn read_all_records(&mut self) -> io::Result<Vec<Record>> {
-        let mut records = Vec::new();
-        let mut budget = self.reading_budget();
-        loop {
-            match self.read_block_header() {
-                Ok(header) => {
-                    let decompressed = self.read_block_payload(&header, &mut budget)?;
-                    let mut offset = 0;
-                    while offset < decompressed.len() {
-                        let (record, consumed) = Record::parse_from_bytes(&decompressed[offset..])?;
-                        offset += consumed;
-                        records.push(record);
+        self.charged(|reader, budget| {
+            let mut records = Vec::new();
+            loop {
+                match reader.read_block_header() {
+                    Ok(header) => {
+                        let decompressed = reader.read_block_payload(&header, budget)?;
+                        let mut offset = 0;
+                        while offset < decompressed.len() {
+                            let (record, consumed) =
+                                Record::parse_from_bytes(&decompressed[offset..])?;
+                            offset += consumed;
+                            records.push(record);
+                        }
                     }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e),
             }
-        }
-        Ok(records)
+            Ok(records)
+        })
     }
 
     /// Visit `REC_AGENT_EVENT` records without materializing unrelated
@@ -126,31 +138,33 @@ impl<R: Read> AhrReader<R> {
         &mut self,
         mut visit: impl FnMut(u64, u32, u8, &[u8]) -> io::Result<()>,
     ) -> io::Result<usize> {
-        let mut count = 0;
-        let mut budget = self.reading_budget();
-        loop {
-            match self.read_block_header() {
-                Ok(header) => {
-                    let decompressed = self.read_block_payload(&header, &mut budget)?;
-                    count += self.visit_agent_event_records_in_block(&decompressed, &mut visit)?;
+        self.charged(|reader, budget| {
+            let mut count = 0;
+            loop {
+                match reader.read_block_header() {
+                    Ok(header) => {
+                        let decompressed = reader.read_block_payload(&header, budget)?;
+                        count +=
+                            reader.visit_agent_event_records_in_block(&decompressed, &mut visit)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e),
             }
-        }
-        Ok(count)
+            Ok(count)
+        })
     }
 
-    /// Read the next block and return all events from it. Each call is one
-    /// reading, with a decode budget of its own: a reader that follows a
-    /// growing recording block by block is held to the budget per block.
+    /// Read the next block and return all events from it. The block is
+    /// charged to this reader's running budget, as every block before it: a
+    /// caller that follows a growing recording block by block is held to one
+    /// budget for all of them.
     pub fn read_next_block(&mut self) -> io::Result<Option<Vec<AhrEvent>>> {
-        let mut budget = self.reading_budget();
-        self.read_block_within(&mut budget)
+        self.charged(|reader, budget| reader.read_block_within(budget))
     }
 
     /// The next block's events, its decode charged to `budget`.
-    fn read_block_within(
+    pub(crate) fn read_block_within(
         &mut self,
         budget: &mut DecodeBudget,
     ) -> io::Result<Option<Vec<AhrEvent>>> {
@@ -186,7 +200,7 @@ impl<R: Read> AhrReader<R> {
     /// The Records Segment of the block whose `header` was just read: its
     /// payload read and decoded within the lengths the header states. Memory
     /// follows the bytes the file holds and the decoder produces, not the
-    /// header ([`read_stated`], [`decompress_stated`]): a header the file
+    /// header ([`read_stated`], [`decompress_block_segment`]): a header the file
     /// does not back is an error, never an allocation of what it states. The
     /// decode is charged to `budget` before it starts.
     fn read_block_payload(
@@ -267,7 +281,8 @@ impl<R: Read> AhrReader<R> {
     }
 
     /// Decode a block's payload to the `uncompressed_len` bytes its header
-    /// states, and no further, charged to `budget` ([`decompress_stated`]).
+    /// states, and no further, charged to `budget` for the segment and the
+    /// records parsed from it ([`decompress_block_segment`]).
     fn decompress_block(
         &self,
         compressed: &[u8],
@@ -276,12 +291,7 @@ impl<R: Read> AhrReader<R> {
     ) -> io::Result<Vec<u8>> {
         #[cfg(test)]
         DECOMPRESSED_BLOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        decompress_stated(
-            compressed,
-            "block uncompressed_len",
-            u64::from(uncompressed_len),
-            budget,
-        )
+        decompress_block_segment(compressed, u64::from(uncompressed_len), budget)
     }
 
     /// Parse records from decompressed block data
@@ -628,9 +638,10 @@ impl<R: Read + Seek> AhrReader<R> {
             "block compressed_len",
             u64::from(block.compressed_len),
         )?;
-        let mut budget = self.reading_budget();
-        let decompressed =
-            self.decompress_block(&compressed, block.uncompressed_len, &mut budget)?;
+        let mut budget = self.budget;
+        let decompressed = self.decompress_block(&compressed, block.uncompressed_len, &mut budget);
+        self.budget = budget;
+        let decompressed = decompressed?;
         drop(compressed);
         // The header's count reserves no more than the decoded bytes could
         // hold (no record is shorter than its header); the list grows as the

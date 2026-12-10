@@ -10,8 +10,9 @@
 use crate::{
     AhrBlockHeader, AhrWriter, Record, SnapshotIndexEntry, WriterConfig,
     format::{
-        DecodeBudget, REC_HEADER_WIRE_LEN, RecSnapshotBlob, RecSnapshotIndex, RecSnapshotManifest,
-        decompress_stated, push_counted, read_stated,
+        BLOCK_DECODE_COPIES, DecodeBudget, REC_HEADER_WIRE_LEN, RecSnapshotBlob, RecSnapshotIndex,
+        RecSnapshotManifest, decompress_block_segment, decompress_stated, push_counted,
+        read_stated,
     },
     now_ns,
 };
@@ -125,9 +126,12 @@ impl SnapshotPayloadWriter {
             None if self.budget.used() == 0 => REC_HEADER_WIRE_LEN as u64 + 4,
             None => 0,
         };
+        // A reader decodes the block that carries the record, and copies it
+        // as it parses the block: it charges each byte of the block
+        // BLOCK_DECODE_COPIES times (`format::decompress_block_segment`).
         self.budget.charge(
             "snapshot payload records",
-            record.wire_len().saturating_add(index_room),
+            record.wire_len().saturating_add(index_room).saturating_mul(BLOCK_DECODE_COPIES),
         )?;
         Ok(())
     }
@@ -477,7 +481,7 @@ impl AhrSnapshotPayloadReader {
 /// The records of the block whose `header` was just read from `reader`. The
 /// payload is read and decoded within the lengths the header states, with
 /// memory following the bytes that arrive and the decoder produces
-/// (`format::read_stated`, `format::decompress_stated`), never the header,
+/// (`format::read_stated`, `format::decompress_block_segment`), never the header,
 /// and the decode charged to `budget` before it starts.
 fn read_block_records<R: Read>(
     reader: &mut R,
@@ -489,12 +493,8 @@ fn read_block_records<R: Read>(
         "block compressed_len",
         u64::from(header.compressed_len),
     )?;
-    let decompressed = decompress_stated(
-        &compressed,
-        "block uncompressed_len",
-        u64::from(header.uncompressed_len),
-        budget,
-    )?;
+    let decompressed =
+        decompress_block_segment(&compressed, u64::from(header.uncompressed_len), budget)?;
     drop(compressed);
 
     let mut records = Vec::new();

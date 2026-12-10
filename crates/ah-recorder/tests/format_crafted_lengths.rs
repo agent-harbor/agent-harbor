@@ -38,10 +38,10 @@ use ah_recorder::format::{
     EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecHeader, RecInput, RecMark, Record,
 };
 use ah_recorder::{
-    AhrBlockHeader, AhrEvent, AhrReader, AhrSnapshotPayloadReader, AhrWriter, MAX_STATED_LEN,
-    REC_SNAPSHOT_INDEX, RecData, RecResize, RecSnapshot, RecSnapshotBlob, RecSnapshotManifest,
-    SnapshotBlobPayload, SnapshotPayloadWriter, WriterConfig, append_snapshot_payload, keyframes,
-    replay_ahr_file,
+    AhrBlockHeader, AhrEvent, AhrLengthError, AhrReader, AhrSnapshotPayloadReader, AhrWriter,
+    MAX_STATED_LEN, REC_SNAPSHOT_INDEX, RecData, RecResize, RecSnapshot, RecSnapshotBlob,
+    RecSnapshotManifest, SnapshotBlobPayload, SnapshotPayloadWriter, WriterConfig,
+    append_snapshot_payload, keyframes, replay_ahr_file,
 };
 use ah_rest_api_contract::{
     AgentHarborFsManifestEntry, AgentHarborFsManifestEntryKind, AgentHarborFsManifestResponse,
@@ -124,6 +124,10 @@ fn run_case(case: &str, dir: &Path) -> String {
         "resize_within_bounds" => resizes_read(dir),
         "writer_refuses_unreadable_records" => writer_refuses_unreadable_records(dir),
         "payload_writer_over_budget" => payload_writer_refused(dir),
+        "recording_bombs_over_default_budget" => recording_bombs_refused(dir),
+        "recording_copies_over_budget" => recording_copies_refused(dir),
+        "recording_block_over_default_budget" => recording_block_over_default_refused(dir),
+        "snapshot_budget_apart_from_recording" => snapshot_budget_apart(dir),
         "valid" => valid_ahr_parses(dir),
         other => panic!("no crafted AHR case named {other:?}"),
     }
@@ -398,6 +402,48 @@ fn format_crafted_writer_refuses_records_readers_refuse() {
 #[test]
 fn format_crafted_payload_writer_refuses_a_payload_over_the_decode_budget() {
     in_child_with("payload_writer_over_budget", WRITER_BUDGET_CASE_ENV);
+}
+
+/// A recording of blocks that each decode to little, and together to more
+/// than a recording reader's default budget (its floor set to 8 MiB here):
+/// every way of opening and reading it, given no budget, refuses it as over
+/// the budget, a reader that follows it block by block too.
+/// Falsified by an unlimited default budget in `AhrReader::from_reader`.
+#[test]
+fn format_crafted_recording_bombs_over_the_default_budget_are_refused_by_every_reader() {
+    in_child_with("recording_bombs_over_default_budget", RECORDING_CASE_ENV);
+}
+
+/// A block that decodes to less than the reader's budget, but whose records,
+/// parsed from it while it is held, take it past the budget, is refused.
+/// Falsified by charging a block once (`BLOCK_DECODE_COPIES` = 1).
+#[test]
+fn format_crafted_recording_under_the_budget_but_over_it_with_its_copies_is_refused() {
+    in_child("recording_copies_over_budget");
+}
+
+/// The default budget itself (no environment variable): a block that states
+/// 600 MiB, within the most one block may state, is refused before it is
+/// decoded, as it and its parsed copy would pass 1 GiB.
+#[test]
+fn format_crafted_recording_block_over_the_default_budget_is_refused_before_decoding() {
+    in_child("recording_block_over_default_budget");
+}
+
+/// An AgentHarborFS snapshot export or import has its own budget, which the
+/// recording readers' default does not cap: a payload over the recording
+/// floor and under its own budget is written and read back, and the writer
+/// refuses one over its own budget as over it (a 413 at the REST route).
+/// Falsified by giving snapshot payloads the recording budget.
+#[test]
+fn format_crafted_snapshot_payload_budget_is_apart_from_the_recording_default() {
+    in_child_with(
+        "snapshot_budget_apart_from_recording",
+        &[
+            ("AH_AHR_RECORDING_DECODE_BUDGET", "1048576"),
+            ("AH_AHR_PAYLOAD_DECODE_BUDGET", "16777216"),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -924,13 +970,16 @@ fn payload_bombs_refused(dir: &Path, kind: BombKind) -> String {
 
 /// Two of the block bombs, half the budget: the payload reads whole.
 fn payload_under_budget_reads(dir: &Path) -> String {
-    let path = write_file(dir, "under.ahr", &bomb_payload(BombKind::Block, 2));
+    // Two blocks of 4 MiB, each charged twice (decoded, and parsed into
+    // records), and the manifest and the index: 16 MiB and a little more.
+    // One block of 4 MiB is under the budget of 16 MiB.
+    let path = write_file(dir, "under.ahr", &bomb_payload(BombKind::Block, 1));
     let payload = within_heap("read_payload", BUDGET_CASE_LIMIT + READ_BUDGET, || {
         AhrSnapshotPayloadReader::new(&path).read_payload()
     })
     .expect("a payload under the budget reads")
     .expect("the file holds a payload");
-    assert_eq!(payload.blobs.len(), 2, "both blobs");
+    assert_eq!(payload.blobs.len(), 1, "the blob");
     assert!(
         payload.blobs.values().all(|blob| blob.bytes.len() == BOMB_ITEM),
         "each blob whole"
@@ -1134,13 +1183,13 @@ fn payload_writer_refused(dir: &Path) -> String {
     let mut written = 0;
     let refusal = loop {
         assert!(
-            written < 8,
+            written < 16,
             "the writer took 2 MiB of blobs under a budget of 1 MiB"
         );
         let blob = SnapshotBlobPayload {
             algorithm: "b3".to_string(),
             hash: format!("blob-{written}"),
-            bytes: vec![b'x'; 256 << 10],
+            bytes: vec![b'x'; 128 << 10],
         };
         match writer.append_blob(blob) {
             Ok(_) => written += 1,
@@ -1151,7 +1200,9 @@ fn payload_writer_refused(dir: &Path) -> String {
     assert_eq!(
         (written, kind),
         (3, Some(io::ErrorKind::InvalidData)),
-        "three blobs of 256 KiB fit the budget and the fourth is refused as over it: {refusal:#}"
+        "three blobs of 128 KiB, each charged twice (the block a reader decodes and the \
+         records it parses from it), fit the budget and the fourth is refused as over it: \
+         {refusal:#}"
     );
     drop(writer);
     let payload = AhrSnapshotPayloadReader::new(&path)
@@ -1160,6 +1211,190 @@ fn payload_writer_refused(dir: &Path) -> String {
         .expect("a payload");
     assert_eq!(payload.blobs.len(), written, "every blob the writer took");
     format!("append_blob#{written}={kind:?} read_payload=Ok({written} blobs)")
+}
+
+// ---------------------------------------------------------------------------
+// Recording readers' default budget, and the snapshot payload's own
+// ---------------------------------------------------------------------------
+
+/// The floor of the recording readers' default budget in the cases that need
+/// a small one: 8 MiB.
+const RECORDING_CASE_ENV: &[(&str, &str)] = &[("AH_AHR_RECORDING_DECODE_BUDGET", "8388608")];
+
+/// A recording of `blocks` blocks, each one `DATA` record of `len` zeros:
+/// every length honest, a few hundred compressed bytes per block.
+fn zeros_recording(dir: &Path, name: &str, len: usize, blocks: usize) -> PathBuf {
+    let segment = record_bytes(&Record::Data(RecData::new(1_000, 0, vec![0u8; len])));
+    let compressed = brotli_fast(&segment);
+    let mut file = Vec::new();
+    for _ in 0..blocks {
+        file.extend_from_slice(&block_from(segment.len(), compressed.clone(), 1, |_| {}));
+    }
+    write_file(dir, name, &file)
+}
+
+/// A recording reader's answer to a recording that decodes past its budget:
+/// refused as over it, never read, and never refused for another reason.
+fn over_budget<T>(what: &str, result: io::Result<T>) -> String {
+    match result {
+        Ok(_) => panic!("{what} read a recording that decodes past its decode budget"),
+        Err(error) => {
+            assert!(
+                matches!(
+                    AhrLengthError::of(&error),
+                    Some(AhrLengthError::OverBudget { .. })
+                ),
+                "{what} refused the recording other than as over its decode budget ({:?}): \
+                 {error}",
+                error.kind()
+            );
+            format!("{what}=OverBudget")
+        }
+    }
+}
+
+/// Four blocks of 1.5 MiB of zeros, each charged 3 MiB (decoded, and parsed
+/// into records): the third passes the floor of 8 MiB. Each public way of
+/// reading a recording, with no budget given, refuses the recording.
+fn recording_bombs_refused(dir: &Path) -> String {
+    let path = zeros_recording(dir, "bombs.ahr", 3 << 19, 4);
+    let file_len = std::fs::metadata(&path).expect("the recording").len();
+    let open = || AhrReader::new(&path).expect("open the recording");
+    let mut tail = open();
+    let mut spans = open();
+    [
+        over_budget("read_all_events", open().read_all_events()),
+        over_budget("read_all_records", open().read_all_records()),
+        over_budget(
+            "visit_agent_event_records",
+            open().visit_agent_event_records(|_, _, _, _| Ok(())),
+        ),
+        over_budget(
+            "read_next_block (a tail)",
+            (|| {
+                while tail.read_next_block()?.is_some() {}
+                Ok(())
+            })(),
+        ),
+        over_budget(
+            "read_block_records",
+            (|| {
+                for span in spans.block_spans(file_len)? {
+                    spans.read_block_records(&span)?;
+                }
+                Ok(())
+            })(),
+        ),
+        over_budget("replay_ahr_file", replay_ahr_file(&path)),
+        over_budget(
+            "keyframes::read_blocks_from",
+            keyframes::read_blocks_from(File::open(&path).expect("open"), 0),
+        ),
+    ]
+    .join(" ")
+}
+
+/// One block of 12 MiB of zeros under a budget of 16 MiB: the block is under
+/// it, the block and the records parsed from it (24 MiB) are not. A budget
+/// that holds both reads it.
+fn recording_copies_refused(dir: &Path) -> String {
+    let path = zeros_recording(dir, "copies.ahr", 12 << 20, 1);
+    let open =
+        |budget: u64| AhrReader::new(&path).expect("open the recording").with_decode_budget(budget);
+    let refusals = [
+        over_budget("read_all_events", open(16 << 20).read_all_events()),
+        over_budget("read_all_records", open(16 << 20).read_all_records()),
+        over_budget("read_next_block", open(16 << 20).read_next_block()),
+    ]
+    .join(" ");
+    let records = open(32 << 20)
+        .read_all_records()
+        .expect("a budget that holds the block and its records reads it");
+    assert_eq!(records.len(), 1, "the one DATA record");
+    format!("{refusals} read_all_records(32 MiB)=Ok")
+}
+
+/// A block that states 600 MiB, under the most one block may state (1 GiB):
+/// with the records parsed from it, 1.2 GiB, past the default budget of
+/// 1 GiB, so every reader refuses it before it reads further. Its payload is
+/// a short segment; the stated length is what is refused, not the payload.
+fn recording_block_over_default_refused(dir: &Path) -> String {
+    let segment = record_bytes(&Record::Data(RecData::new(1_000, 0, b"hello".to_vec())));
+    let path = write_file(
+        dir,
+        "stated.ahr",
+        &block_from(600 << 20, brotli(&segment), 1, |_| {}),
+    );
+    let open = || AhrReader::new(&path).expect("open the recording");
+    [
+        over_budget("read_all_events", open().read_all_events()),
+        over_budget("read_all_records", open().read_all_records()),
+        over_budget("read_next_block", open().read_next_block()),
+        over_budget("replay_ahr_file", replay_ahr_file(&path)),
+    ]
+    .join(" ")
+}
+
+/// A blob of 1 MiB for the snapshot payload cases.
+fn mib_blob(item: usize) -> SnapshotBlobPayload {
+    SnapshotBlobPayload {
+        algorithm: "b3".to_string(),
+        hash: format!("blob-{item}"),
+        bytes: vec![b'x'; 1 << 20],
+    }
+}
+
+/// With the recording floor at 1 MiB and the snapshot payload budget at
+/// 16 MiB: an export of 2 MiB of blobs is written and imported, while a
+/// recording reader refuses the same file; an export of blobs past 16 MiB is
+/// refused by its writer as over its budget.
+fn snapshot_budget_apart(dir: &Path) -> String {
+    let path = dir.join("export.ahr");
+    let mut writer = SnapshotPayloadWriter::create(&path).expect("create");
+    writer.append_manifest(&manifest()).expect("the manifest");
+    for item in 0..2 {
+        writer
+            .append_blob(mib_blob(item))
+            .expect("an export under its own budget is written");
+    }
+    drop(writer);
+    let payload = AhrSnapshotPayloadReader::new(&path)
+        .read_payload()
+        .expect("an export under its own budget is imported")
+        .expect("a payload");
+    assert_eq!(payload.blobs.len(), 2, "both blobs");
+    let recording = over_budget(
+        "AhrReader::read_all_records",
+        AhrReader::new(&path).expect("open").read_all_records(),
+    );
+
+    let path = dir.join("over.ahr");
+    let mut writer = SnapshotPayloadWriter::create(&path).expect("create");
+    writer.append_manifest(&manifest()).expect("the manifest");
+    let mut written = 0;
+    let refusal = loop {
+        assert!(
+            written < 16,
+            "the writer took 16 MiB of blobs under a budget of 16 MiB"
+        );
+        match writer.append_blob(mib_blob(written)) {
+            Ok(_) => written += 1,
+            Err(error) => break error,
+        }
+    };
+    let cause = refusal
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .find_map(AhrLengthError::of);
+    assert!(
+        matches!(cause, Some(AhrLengthError::OverBudget { .. })),
+        "the export is refused as over its budget: {refusal:#}"
+    );
+    assert_eq!(
+        written, 7,
+        "seven blobs of 1 MiB, each charged twice, fit 16 MiB, and the eighth does not"
+    );
+    format!("export(2 MiB)=Ok import=Ok(2 blobs) {recording} export#{written}=OverBudget")
 }
 
 // ---------------------------------------------------------------------------

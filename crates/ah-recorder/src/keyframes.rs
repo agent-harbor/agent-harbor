@@ -28,7 +28,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use serde::{Deserialize, Serialize};
 
 use crate::ahr_events::AhrEvent;
-use crate::format::AhrBlockHeader;
+use crate::format::{AhrBlockHeader, DecodeBudget};
 use crate::reader::AhrReader;
 
 /// A keyframe every 2 s of recording time …
@@ -218,6 +218,9 @@ pub fn read_blocks_from<R: Read + Seek>(
     let mut blocks = Vec::new();
     let mut events = Vec::new();
     let mut at = file_off;
+    // One budget for every block this read decodes, as one reader of the
+    // stream would have (specs/ah-agent-record.md §5.1.4).
+    let mut budget = DecodeBudget::recording();
     while at < file_len {
         file.seek(SeekFrom::Start(at))?;
         let header = match AhrBlockHeader::read_from(&mut file) {
@@ -233,7 +236,7 @@ pub fn read_blocks_from<R: Read + Seek>(
         file.seek(SeekFrom::Start(at))?;
         file.read_exact(&mut bytes)?;
         let mut reader = AhrReader::from_reader(io::Cursor::new(bytes));
-        if let Some(block_events) = reader.read_next_block()? {
+        if let Some(block_events) = reader.read_block_within(&mut budget)? {
             events.extend(block_events);
         }
         blocks.push(BlockIndexEntry {

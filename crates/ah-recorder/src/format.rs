@@ -182,27 +182,62 @@ pub const MAX_STATED_LEN: u64 = 1 << 30;
 /// writer (specs/ah-agent-record.md §5.1.4).
 pub const MAX_BLOCK_RECORDS_LEN: u64 = MAX_STATED_LEN - (1 << 20);
 
-/// The most bytes one snapshot-payload reading decodes in total, across all
-/// its blocks and compressed blobs (1 GiB), unless the reader is given
-/// another budget or [`PAYLOAD_DECODE_BUDGET_ENV`] sets one
+/// The most bytes one AgentHarborFS snapshot-payload reading (a snapshot
+/// export or import) decodes in total, across all its blocks, the records
+/// parsed from them and its compressed blobs (8 GiB), unless the reader is
+/// given another budget or [`PAYLOAD_DECODE_BUDGET_ENV`] sets one
 /// (specs/ah-agent-record.md §5.1.4). See [`DecodeBudget`].
 ///
 /// `AhrSnapshotPayloadReader::read_payload` keeps every blob it decodes, and
 /// it reads files other hosts send (a snapshot import), so each length within
 /// [`MAX_STATED_LEN`] would otherwise add up to as many gigabytes as a file of
-/// a few KiB per Brotli bomb states. The default lets one reading hold the
-/// most one field may state; a writer of snapshot payloads refuses a payload
-/// over it (`SnapshotPayloadWriter`).
+/// a few KiB per Brotli bomb states. A writer of snapshot payloads refuses a
+/// payload over the same budget (`SnapshotPayloadWriter`).
 ///
-/// Recording readers (`AhrReader`) have no budget unless given one: honest
-/// recordings decode to many gigabytes, and their readers hold one block at a
-/// time or read a recording their own host wrote.
-pub const DEFAULT_PAYLOAD_DECODE_BUDGET: u64 = 1 << 30;
+/// This budget is the snapshot payload's own, apart from the recording
+/// readers' ([`DEFAULT_RECORDING_DECODE_BUDGET`]), and higher: a workspace
+/// snapshot is one payload that is read whole, and each byte of a block is
+/// charged twice ([`BLOCK_DECODE_COPIES`]), so 8 GiB lets an export or import
+/// carry about 4 GiB of snapshot data, eight times what the recording floor
+/// would let it carry.
+pub const DEFAULT_PAYLOAD_DECODE_BUDGET: u64 = 8 << 30;
+
+/// The least a recording reader (`AhrReader`) may decode in all, across every
+/// reading it makes (1 GiB), unless [`RECORDING_DECODE_BUDGET_ENV`] sets
+/// another (specs/ah-agent-record.md §5.1.4). See [`DecodeBudget::recording`].
+///
+/// A recording reader keeps what it reads ([`crate::AhrReader::read_all_events`]
+/// and [`crate::AhrReader::read_all_records`] return every record), and some
+/// readers read recordings other hosts send. 1 GiB is the most one block may
+/// state ([`MAX_STATED_LEN`]): a reader can always decode one block of a
+/// recording, but a crafted header that states that much is charged twice
+/// ([`BLOCK_DECODE_COPIES`]) and refused before it is decoded.
+pub const DEFAULT_RECORDING_DECODE_BUDGET: u64 = 1 << 30;
+
+/// How many bytes a recording reader may decode for each compressed byte it
+/// has read, above [`DEFAULT_RECORDING_DECODE_BUDGET`].
+///
+/// Honest recordings run to many gigabytes of compressed blocks (terminal
+/// output and agent events compress far less than 64 to 1, and each decoded
+/// byte is charged twice), so a fixed total would refuse them. A Brotli bomb
+/// states thousands of decoded bytes per compressed byte; held to 128, a file
+/// makes its reader decode at most 1 GiB plus 128 times its own length.
+pub const RECORDING_DECODE_RATIO: u64 = 128;
+
+/// The environment variable that sets the floor of the recording readers' decode
+/// budget, as a decimal byte count, in place of
+/// [`DEFAULT_RECORDING_DECODE_BUDGET`]. A reader given a budget in code keeps it.
+pub const RECORDING_DECODE_BUDGET_ENV: &str = "AH_AHR_RECORDING_DECODE_BUDGET";
+
+/// How many times the decoded length of a block is charged to a decode budget:
+/// once for the decoded Records Segment, and once for the records parsed from
+/// it, which copy its bytes while the segment is still held.
+pub const BLOCK_DECODE_COPIES: u64 = 2;
 
 /// The environment variable that sets the decode budget of the snapshot
-/// payload readers and writers a process creates, as a decimal byte count, in
-/// place of [`DEFAULT_PAYLOAD_DECODE_BUDGET`]. One given a budget in code
-/// keeps it.
+/// payload readers and writers a process creates (AgentHarborFS snapshot
+/// export and import), as a decimal byte count, in place of
+/// [`DEFAULT_PAYLOAD_DECODE_BUDGET`]. One given a budget in code keeps it.
 pub const PAYLOAD_DECODE_BUDGET_ENV: &str = "AH_AHR_PAYLOAD_DECODE_BUDGET";
 
 /// The most columns a `RESIZE` record may state (specs/ah-agent-record.md
@@ -355,23 +390,65 @@ impl From<AhrLengthError> for io::Error {
     }
 }
 
-/// What one reading of an AHR stream may still decode (specs/ah-agent-record.md
+/// What a reader of an AHR stream may still decode (specs/ah-agent-record.md
 /// §5.1.4).
 ///
 /// Each decode is charged the length it states before it starts, and a
-/// decode stops at that length ([`decompress_stated`]), so a reading never
+/// decode stops at that length ([`decompress_stated`]), so a reader never
 /// decodes past its budget: the decode that would is refused with
 /// [`AhrLengthError::OverBudget`] instead, whatever was decoded before it.
+/// A block is charged [`BLOCK_DECODE_COPIES`] times its decoded length.
+///
+/// A budget may also grow with the compressed bytes its reader reads
+/// ([`Self::scaled`], [`Self::credit_input`]), so that a recording reader
+/// decodes in proportion to the file it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeBudget {
     limit: u64,
     used: u64,
+    per_input_byte: u64,
+    input: u64,
 }
 
 impl DecodeBudget {
     /// A budget of `limit` bytes, none of them used.
     pub const fn new(limit: u64) -> Self {
-        Self { limit, used: 0 }
+        Self::scaled(limit, 0)
+    }
+
+    /// A budget of `floor` bytes, or `per_input_byte` times the compressed
+    /// bytes credited to it ([`Self::credit_input`]) when that is more.
+    pub const fn scaled(floor: u64, per_input_byte: u64) -> Self {
+        Self {
+            limit: floor,
+            used: 0,
+            per_input_byte,
+            input: 0,
+        }
+    }
+
+    /// The budget a new recording reader (`AhrReader`) takes: the floor
+    /// [`Self::recording_limit`] sets, growing by [`RECORDING_DECODE_RATIO`]
+    /// bytes for each compressed byte it reads.
+    pub fn recording() -> Self {
+        Self::scaled(Self::recording_limit(), RECORDING_DECODE_RATIO)
+    }
+
+    /// The floor of a new recording reader's budget:
+    /// [`RECORDING_DECODE_BUDGET_ENV`] when it holds a byte count,
+    /// [`DEFAULT_RECORDING_DECODE_BUDGET`] otherwise.
+    pub fn recording_limit() -> u64 {
+        Self::limit_from(
+            RECORDING_DECODE_BUDGET_ENV,
+            DEFAULT_RECORDING_DECODE_BUDGET,
+            std::env::var_os(RECORDING_DECODE_BUDGET_ENV).as_deref(),
+        )
+    }
+
+    /// Credits `bytes` of compressed input read, for a [`Self::scaled`]
+    /// budget.
+    pub fn credit_input(&mut self, bytes: u64) {
+        self.input = self.input.saturating_add(bytes);
     }
 
     /// A budget that refuses nothing: for a reading that keeps nothing it
@@ -385,33 +462,42 @@ impl DecodeBudget {
     /// [`PAYLOAD_DECODE_BUDGET_ENV`] when it holds a byte count,
     /// [`DEFAULT_PAYLOAD_DECODE_BUDGET`] otherwise.
     pub fn payload_limit() -> u64 {
-        Self::limit_from(std::env::var_os(PAYLOAD_DECODE_BUDGET_ENV).as_deref())
+        Self::limit_from(
+            PAYLOAD_DECODE_BUDGET_ENV,
+            DEFAULT_PAYLOAD_DECODE_BUDGET,
+            std::env::var_os(PAYLOAD_DECODE_BUDGET_ENV).as_deref(),
+        )
     }
 
-    /// The limit `value` of [`PAYLOAD_DECODE_BUDGET_ENV`] sets: a decimal
-    /// byte count, or [`DEFAULT_PAYLOAD_DECODE_BUDGET`] when it is unset or
-    /// not one.
-    fn limit_from(value: Option<&std::ffi::OsStr>) -> u64 {
+    /// The limit `value` of the environment variable `variable` sets: a
+    /// decimal byte count, or `default` when it is unset or not one.
+    fn limit_from(variable: &str, default: u64, value: Option<&std::ffi::OsStr>) -> u64 {
         let Some(value) = value else {
-            return DEFAULT_PAYLOAD_DECODE_BUDGET;
+            return default;
         };
         match value.to_str().and_then(|value| value.trim().parse::<u64>().ok()) {
             Some(limit) => limit,
             None => {
                 tracing::warn!(
-                    variable = PAYLOAD_DECODE_BUDGET_ENV,
+                    variable,
                     ?value,
-                    default = DEFAULT_PAYLOAD_DECODE_BUDGET,
+                    default,
                     "ignoring an AHR decode budget that is not a byte count"
                 );
-                DEFAULT_PAYLOAD_DECODE_BUDGET
+                default
             }
         }
     }
 
-    /// The bytes this budget allows in all.
+    /// The bytes this budget allows in all, so far: its floor, or what the
+    /// compressed input credited to a [`Self::scaled`] budget allows.
     pub const fn limit(&self) -> u64 {
-        self.limit
+        let scaled = self.per_input_byte.saturating_mul(self.input);
+        if scaled > self.limit {
+            scaled
+        } else {
+            self.limit
+        }
     }
 
     /// The bytes charged so far.
@@ -423,7 +509,7 @@ impl DecodeBudget {
     /// starts, or refuses it when it would pass the budget.
     pub fn charge(&mut self, field: &'static str, stated: u64) -> io::Result<()> {
         match self.used.checked_add(stated) {
-            Some(total) if total <= self.limit => {
+            Some(total) if total <= self.limit() => {
                 self.used = total;
                 Ok(())
             }
@@ -431,7 +517,7 @@ impl DecodeBudget {
                 field,
                 stated,
                 used: self.used,
-                budget: self.limit,
+                budget: self.limit(),
             }
             .into()),
         }
@@ -542,8 +628,39 @@ pub fn decompress_stated(
     stated: u64,
     budget: &mut DecodeBudget,
 ) -> io::Result<Vec<u8>> {
+    decompress_charging(compressed, field, stated, stated, budget)
+}
+
+/// The Records Segment of a block, the `stated` bytes (its `uncompressed_len`)
+/// its payload `compressed` decodes to, as [`decompress_stated`] decodes it,
+/// charged [`BLOCK_DECODE_COPIES`] times `stated`: the records the caller
+/// parses from the segment copy it while it is held. The compressed bytes are
+/// credited to `budget` first ([`DecodeBudget::credit_input`]).
+pub fn decompress_block_segment(
+    compressed: &[u8],
+    stated: u64,
+    budget: &mut DecodeBudget,
+) -> io::Result<Vec<u8>> {
+    budget.credit_input(compressed.len() as u64);
+    decompress_charging(
+        compressed,
+        "block uncompressed_len",
+        stated,
+        stated.saturating_mul(BLOCK_DECODE_COPIES),
+        budget,
+    )
+}
+
+/// [`decompress_stated`], charging `charge` bytes for it.
+fn decompress_charging(
+    compressed: &[u8],
+    field: &'static str,
+    stated: u64,
+    charge: u64,
+    budget: &mut DecodeBudget,
+) -> io::Result<Vec<u8>> {
     let len = checked_stated_len(field, stated)?;
-    budget.charge(field, stated)?;
+    budget.charge(field, charge)?;
     let mut decoder = brotli::Decompressor::new(compressed, 4096);
     let decoded = read_up_to(&mut decoder, len, field, stated)?;
     if decoded.len() < len {
@@ -2325,7 +2442,13 @@ mod tests {
     #[test]
     fn the_payload_budget_comes_from_its_environment_variable() {
         assert_eq!(PAYLOAD_DECODE_BUDGET_ENV, "AH_AHR_PAYLOAD_DECODE_BUDGET");
-        let limit = |value: Option<&str>| DecodeBudget::limit_from(value.map(std::ffi::OsStr::new));
+        let limit = |value: Option<&str>| {
+            DecodeBudget::limit_from(
+                PAYLOAD_DECODE_BUDGET_ENV,
+                DEFAULT_PAYLOAD_DECODE_BUDGET,
+                value.map(std::ffi::OsStr::new),
+            )
+        };
         assert_eq!(limit(None), DEFAULT_PAYLOAD_DECODE_BUDGET);
         assert_eq!(limit(Some("16777216")), 16 << 20);
         assert_eq!(limit(Some(" 42 ")), 42);
@@ -2339,6 +2462,54 @@ mod tests {
             DEFAULT_PAYLOAD_DECODE_BUDGET,
             "not a byte count"
         );
+    }
+
+    #[test]
+    fn a_recording_budget_grows_with_the_compressed_input_past_its_floor() {
+        assert_eq!(
+            RECORDING_DECODE_BUDGET_ENV,
+            "AH_AHR_RECORDING_DECODE_BUDGET"
+        );
+        let mut budget = DecodeBudget::scaled(1000, 10);
+        assert_eq!(budget.limit(), 1000, "the floor, before any input");
+        budget.credit_input(50);
+        assert_eq!(budget.limit(), 1000, "500 is under the floor");
+        budget.credit_input(50);
+        assert_eq!(budget.limit(), 1000);
+        budget.credit_input(1);
+        assert_eq!(budget.limit(), 1010, "past the floor, 10 per input byte");
+        budget.charge("field", 1010).expect("within the grown budget");
+        assert!(budget.charge("field", 1).is_err());
+        budget.credit_input(u64::MAX);
+        assert_eq!(budget.limit(), u64::MAX, "saturates");
+
+        let mut fixed = DecodeBudget::new(1000);
+        fixed.credit_input(1 << 40);
+        assert_eq!(fixed.limit(), 1000, "a fixed budget does not grow");
+    }
+
+    #[test]
+    fn a_block_segment_is_charged_for_its_parsed_copy() {
+        let segment = vec![7u8; 4096];
+        let compressed = {
+            let mut out = Vec::new();
+            let mut encoder = brotli::CompressorWriter::new(&mut out, 4096, 1, 22);
+            std::io::Write::write_all(&mut encoder, &segment).unwrap();
+            drop(encoder);
+            out
+        };
+        let mut budget = DecodeBudget::new(2 * 4096);
+        let decoded = decompress_block_segment(&compressed, 4096, &mut budget).unwrap();
+        assert_eq!(decoded, segment);
+        assert_eq!(budget.used(), BLOCK_DECODE_COPIES * 4096);
+
+        let mut short = DecodeBudget::new(2 * 4096 - 1);
+        let error = decompress_block_segment(&compressed, 4096, &mut short).unwrap_err();
+        assert!(matches!(
+            AhrLengthError::of(&error),
+            Some(AhrLengthError::OverBudget { .. })
+        ));
+        assert_eq!(short.used(), 0, "a refused charge takes nothing");
     }
 
     #[test]
