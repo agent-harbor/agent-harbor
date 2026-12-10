@@ -3990,7 +3990,7 @@
 
 ** M17: A message from another session carries its text inline
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7
    :complexity: medium
    :executor: ra-cli-start
