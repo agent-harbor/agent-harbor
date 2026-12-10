@@ -1,0 +1,48 @@
+#+TITLE: ZCode launches have no stray .env guard, though milestone M2 marks it implemented, so a workspace .env can re-set the variables the launch strips
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ synthetic HOME recipe); =milestones/2026-11-23-Zai-ZCode-Integration.milestones.org= (M2); =apply_env= / =prepare_home= in =crates/ah-agents/src/zcode.rs=
+  :END:
+
+* Observed
+
+  The spec's synthetic-HOME recipe: "Make sure no stray =.env= exists up the
+  tree from the cwd (the CLI loads =.env= files walking upward without
+  overriding existing vars)." M2 marks it done: "[X] Synthetic HOME recipe:
+  … no stray =.env= — implemented by the M5 adapter (=zcode.rs=)".
+
+  =zcode.rs= at 0abed1535a29 has no =.env= check: =prepare_home= and
+  =apply_env= never look for one, and nothing in =crates/ah-agents= or
+  =crates/ah-cli= does for ZCode. Worse, =apply_env= removes
+  =ZCODE_STORAGE_DIR=, =ZCODE_SESSION_DB_PATH=, =ZCODE_CREDENTIAL_SECRET[_FILE]=,
+  =ZCODE_CREDENTIALS_FILE=, =ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=,
+  =ZCODE_API_KEY=, =ZCODE_MODEL= and =ZCODE_BASE_URL= from the child's
+  environment. Since ZCode fills only absent variables from =.env=, a
+  repository's =.env= (or one above it) then sets them: the session store,
+  credentials or provider can move outside the synthetic home.
+
+* Expected
+
+  The recipe as the spec states it: the launch refuses, or warns and
+  neutralises, a =.env= between the working directory and the root — or
+  M2's checkbox is reopened and the spec says the guard is not
+  implemented.
+
+* Evidence
+
+  - =grep -n 'stray' specs/3rd-Party-Agents/Zai-ZCode.md milestones/2026-11-23-Zai-ZCode-Integration.milestones.org=
+  - =grep -n '\.env\b\|dotenv' crates/ah-agents/src/zcode.rs= (no guard)
+  - Test idea: a workspace with =.env= setting
+    =ZCODE_SESSION_DB_PATH=/tmp/elsewhere.sqlite=; =prepare_launch= should
+    refuse or warn. A real-binary check: run =ah zcode --non-interactive=
+    there and assert the store is still =<home>/.zcode/cli/db/db.sqlite=.
+
+  Severity: medium (a milestone marked done with its requirement absent;
+  can move credentials/state outside the managed home).
+
+* Related
+
+  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).

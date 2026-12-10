@@ -1,0 +1,66 @@
+#+TITLE: A shared link opened through ah-url-handler runs a terminal joiner with no terminal and ends in the "could not open" notice
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-cli/src/open.rs (=open_link=, the =shared/= arm); crates/ah-url-handler/src/handoff.rs (=notice_for=, =run_ah_open=)
+  :spec: specs/Handling-AH-URL-Scheme.md § The URL handler and =ah open=, AUL-AREQ4 and AUL-AREQ5
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run.
+
+  =ah-url-handler= runs =ah open <url>= with stdin from /dev/null and stdout
+  piped (=run_ah_open=), reads the last JSON line, and shows a notice unless
+  the outcome is =delivered=, =app=, =browser= or =joined= (=notice_for=).
+
+  For a =shared/= link, =open_link= matches the =shared/= arm before the
+  =surface=tui= arm and before the app fallback, and returns
+  =join_from_open_url= directly. That runs the Agent Activity viewer
+  (=run_session_viewer=) in =ah open='s own process, which has no terminal under
+  the handler. The arm prints no JSON line, and no code in =ah-cli= prints a
+  =joined= outcome. So whatever the joiner does, the handler finds no line,
+  takes the outcome as =failed=, and shows "Agent Harbor could not open the
+  link". The link is not handed to the installed app, the browser or a
+  dashboard, and =surface=tui= on a shared link is not honoured by =ah open=
+  either (=OpenPage::Shared= is =unreachable!= in the TUI arm). The joiner has
+  already contacted the link's origin by then.
+
+* Expected
+
+  AUL-AREQ4: a =shared/= link "goes to the terminal joiner". AUL-AREQ5:
+  =ah-url-handler= runs =ah open= with no terminal, and every link that opens
+  nothing gets a notification that says why. The spec does not say how a
+  terminal joiner runs when the handler has no terminal. One side needs to
+  change: either the spec names a surface for a shared link from the OS
+  handler (the app's =/shared/<id>= viewer, or a dashboard as § Finding and
+  focusing ... M11 describes for =ah tui open --shared=), or =ah open= refuses a
+  shared link it cannot show and the handler names that reason.
+
+* Evidence
+
+  At agents 180492580f:
+  - crates/ah-cli/src/open.rs:260-267 (the =shared/= arm, no =print_outcome=), 283 (=unreachable!=).
+  - crates/ah-cli/src/session_cmd.rs:3367-3385 (=join_from_open_url=), 3722 (=run_session_viewer=).
+  - crates/ah-url-handler/src/handoff.rs:189-221 (=notice_for=, =joined= at 192), 248-265 (=run_ah_open=, =Stdio::null()=).
+  - =rg '"joined"' crates/ah-cli/src=: no producer.
+  - specs/Handling-AH-URL-Scheme.md:276-283 (AUL-AREQ4), 300-311 (AUL-AREQ5), 569-588 (M11 shared delivery to a dashboard).
+
+* Related
+
+  - the draft about =ah open= sending the user's REST credential to a shared link's origin (2026-12-10).
+
+* Confirmation
+
+  Setup: Linux desktop with =ah-url-handler register= done and no app
+  installed (=AH_DESKTOP_APP=none=), a reachable share on a test server. Run
+  =xdg-open 'agent-harbor://shared/<id>?st=<t>&host=<origin>'=. Check:
+  =url-handler.log= gains ={"outcome":"failed",...}= and the "could not open
+  the link" notification appears; no viewer opens. Negative control: the same
+  share joined with =ah session join <link>= in a terminal opens the viewer.

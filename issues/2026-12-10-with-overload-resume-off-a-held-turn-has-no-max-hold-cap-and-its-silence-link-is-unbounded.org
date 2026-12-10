@@ -1,0 +1,49 @@
+#+TITLE: With overload resume off, a held turn has no max_hold cap and its silence link is unbounded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =0216d38c0946= (Halt-Discovery H7, D4D and D6b)
+  :area: =crates/ah-tui/src/record.rs= (the =AH_OVERLOAD_MAX_TURN_HOLD_MS= declaration), =crates/llm-api-proxy/src/overload_sequence.rs= (the turn-hold cap), =crates/ah-tui/src/record/= silence policy (=follow_held_sequence=)
+  :END:
+
+* Observed
+
+  - =ah agent record= declares =max_hold= to the proxy only while the resume
+    is on (=[anti_halting.overload_resume] max_attempts= above zero). With
+    =max_attempts = 0= it declares nothing, and the proxy holds an overloaded
+    turn for as long as the agent re-sends, with no per-turn cap.
+  - The silence detector's link to a held sequence follows the cap
+    ([[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] § "The silence
+    detector", "Only while the proxy can still be holding it"). With no cap
+    declared it lasts until the sequence ends, so an overloaded turn the
+    provider never answers explains the session's silence indefinitely and
+    raises no alarm.
+  - The spec records this as the current behaviour (§ "One turn's hold is
+    capped", the declaration bullet, and the silence-detector bullet).
+
+* Expected
+
+  The manager's decision (anti-halting-mgr, 2026-12-10): =max_hold= caps one
+  turn's hold even when the resume is off, so the silence link is never
+  unbounded. HD-AREQ7 in
+  [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] makes =max_hold= the
+  configurable bound on one turn's hold; with the resume off, the turn the cap
+  ends is handed back to the agent and the session stops, and the silence
+  that follows is then raised as a silence, not explained by a hold the
+  proxy is no longer doing.
+
+* Notes
+
+  - Likely change: declare the cap whenever the capture can reach the
+    recorder, independent of =max_attempts=; keep the "Trusted scopes only"
+    rule. Then remove the =max_attempts = 0= exception from the
+    silence-link bound and from the spec text above.
+  - The declaration is still made only by =ah agent record=; the REST-launched
+    path is covered by
+    [[file:2026-12-09-a-rest-launched-session-stopped-by-a-provider-overload-never-resumes.org][the REST resume issue]].
+  - Tests to extend: the silence-link bound in the recorder
+    (=a_held_sequence_explains_a_silence_only_within_max_hold_of_its_turn=)
+    with =max_attempts = 0=, and the e2e cells of
+    =crates/ah-command-trace-e2e-tests/tests/codex_overload_resume_episode.rs=.

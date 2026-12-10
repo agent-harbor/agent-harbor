@@ -347,25 +347,32 @@
    Serves CLD-AREQ6 as amended on 2026-12-10. Executor: =m3:cld-mail-login@cloud-mgr=, workspace =~/ah/cld-mail-login=. The source's design goes in Email-Login-Link-Forwarding.md.
 
 *** Deliverables
-    - [ ] An Apple Mail login-mail source: Mail's Envelope Index opened read-only in place (WAL rows included, never copied) and the message's =.emlx=; a missing Full Disk Access is a named failure.
-    - [ ] Every channel matches the recipient (=To:=) and extracts only the =https://claude.ai/magic-link#…= link of the real mail shape (no code fallback).
+    - [x] An Apple Mail login-mail source: Mail's Envelope Index opened read-only in place (WAL rows included, never copied) and the message's =.emlx=; a missing Full Disk Access is a named failure.
+    - [x] Every channel matches the recipient (=To:=) and extracts only the =https://claude.ai/magic-link#…= link of the real mail shape (no code fallback).
     - [ ] =ah credentials relogin= and the mint's reauth step use it on m1-mini.
 
 *** Verification
     - test_name: real_mail_shape_yields_only_the_magic_link
       description: a scrubbed fixture of the real sign-in mail (first URL www.w3.org, tracking links, no code) yields exactly the magic link
-      status: pending
+      file: crates/ah-credentials/tests/login_mail_shape_cld_m8.rs
+      status: passing
     - test_name: mail_to_another_account_is_ignored
       description: a sign-in mail addressed to another account, arriving in the same window, is never used
-      status: pending
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
     - test_name: envelope_index_rows_in_the_wal_are_seen
       description: a real SQLite file in WAL mode with an uncheckpointed row is read without copying it
-      status: pending
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
     - test_name: missing_full_disk_access_is_a_named_failure
       description: without access to Mail's store the source fails with its own error, never "no mail"
-      status: pending
+      file: crates/ah-cli/tests/apple_mail_login_cld_m8.rs
+      status: passing
     - test_name: live_relogin_via_apple_mail
       description: on m1-mini, one account signs in through its magic link read from Apple Mail and its full login is re-minted (live)
+      status: pending
+    - test_name: live_mail_arrives_for_each_of_28_addresses
+      description: on m1-mini, for each account, a requested sign-in mail is found by `apple-mail-check` on the mail hosts (m1-mini, m4) without spending it, recorded per address in ~/ah/cloud-ops/accounts.md (live)
       status: pending
 
 ** CLD-M9: GitHub connection as zah
