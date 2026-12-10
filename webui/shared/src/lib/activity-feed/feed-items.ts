@@ -279,8 +279,16 @@ export interface FeedLink {
 }
 
 export interface FeedOptions {
-  /** The viewer: user inputs with this id or name are `self` (FST-1). */
+  /**
+   * The viewer: a user input with this account id is `self` (FST-1). The name
+   * labels the viewer's mark; a display name alone never makes a row `self`.
+   */
   self?: { id?: string; name?: string };
+  /**
+   * The account id of the session's owner, one of its human participants
+   * with the account ids of its user inputs (FST-1).
+   */
+  owner?: string;
   /** Strip this prefix from paths; detected from the events when absent. */
   workspaceRoot?: string;
   /** Present a finished session (no running rows). Default false (as the stories' sessions are). */
@@ -300,9 +308,6 @@ type AnyEvent = Record<string, unknown>;
 
 const str = (value: unknown): string => (typeof value === 'string' ? value : '');
 const NO_EXIT_CODE = 4294967295;
-
-/** The user names the recorders give the session's own operator. */
-const SELF_NAMES = new Set(['', 'you', 'native-session']);
 
 function toolArgs(event: AnyEvent): Record<string, unknown> {
   const args = event['tool_args'] ?? event['args'];
@@ -992,6 +997,11 @@ interface Context {
   models: string[];
   /** Operator identity → colour index (FST-4), filled in transcript order. */
   operatorIndex: Map<string, number>;
+  /**
+   * Whether the session has a human participant other than the viewer: its
+   * owner or the account of one of its user inputs (FST-1).
+   */
+  otherHuman: boolean;
   /** Sub-agent call id → the model its events name. */
   subagentModels: Map<string, string>;
   /** An answered question → the index of the user input carrying its answer (linked after building). */
@@ -1028,21 +1038,46 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
+/** The account ids of the session's human participants: its owner and its user inputs' accounts. */
+function humanParticipants(events: readonly AnyEvent[], owner: string | undefined): Set<string> {
+  const ids = new Set<string>();
+  if (owner?.trim()) ids.add(owner.trim());
+  for (const event of events) {
+    const id = str(event['type']) === 'user_input' ? str(event['user_id']).trim() : '';
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+/** The name and initials of a human row that carries neither an account id nor a name (FST-1). */
+const UNKNOWN_HUMAN = { name: 'Unknown', initials: '?' };
+
+/**
+ * A user input's author (FST-1): `self` by the viewer's account id; with no
+ * account id, `self` only while the session has no other human participant.
+ * Any other input is an `operator`, named by its user name, or "Unknown"
+ * (`?`) when it has none. A display name never makes a row `self`: the
+ * recorders write a name such as "native-session" for whoever typed.
+ */
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
   const userName = str(event['user_name']).trim();
-  const isSelf =
-    (ctx.self.id !== undefined && userId === ctx.self.id) ||
-    (ctx.self.name !== undefined && userName === ctx.self.name) ||
-    (!userId && SELF_NAMES.has(userName.toLowerCase()));
+  const isSelf = userId ? userId === ctx.self.id : !ctx.otherHuman;
   if (isSelf) {
     return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
   }
-  const id = userId || userName;
-  return operatorAuthor(id, userName || userId, ctx);
+  if (!userId && !userName) {
+    return operatorAuthor('', UNKNOWN_HUMAN.name, ctx, UNKNOWN_HUMAN.initials);
+  }
+  return operatorAuthor(userId || userName, userName || userId, ctx);
 }
 
-function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
+function operatorAuthor(
+  id: string,
+  name: string,
+  ctx: Context,
+  initials: string = initialsOf(name),
+): FeedAuthor {
   let index = ctx.operatorIndex.get(id);
   if (index === undefined) {
     const taken = new Set(ctx.operatorIndex.values());
@@ -1053,7 +1088,7 @@ function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
     for (let step = 0; step < 8 && taken.has(index); step++) index = (index + 1) % 8;
     ctx.operatorIndex.set(id, index);
   }
-  return { role: 'operator', name, id, operatorIndex: index, initials: initialsOf(name) };
+  return { role: 'operator', name, id, operatorIndex: index, initials };
 }
 
 /** A sub-agent by its spawn call: named by its type ("Explore"), else its task name or description. */
@@ -1378,12 +1413,14 @@ export function toFeedItems(
 ): FeedItem[] {
   const list = events as AnyEvent[];
   const rows = presentActivity(list, verbosity, { live: opts.live ?? false });
+  const self = opts.self ?? {};
   const ctx: Context = {
     events: list,
     root: opts.workspaceRoot ?? detectWorkspaceRoot(list),
-    self: opts.self ?? {},
+    self,
     models: sessionModels(list),
     operatorIndex: new Map(),
+    otherHuman: [...humanParticipants(list, opts.owner)].some(id => id !== self.id),
     subagentModels: subagentModels(list),
     answerEvents: new Map(),
   };
