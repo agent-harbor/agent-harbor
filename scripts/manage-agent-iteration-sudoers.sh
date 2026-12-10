@@ -136,6 +136,7 @@ sourced_script_files() {
   local script
   for script in start-ah-fs-snapshots-daemon.sh stop-ah-fs-snapshots-daemon.sh; do
     printf '%s\n' "$script"
+    # shellcheck disable=SC2016 # matches the literal text `$SCRIPT_DIR`.
     grep -oE '^[[:space:]]*(source|\.) "\$SCRIPT_DIR/[A-Za-z0-9_./-]+"' "$SCRIPT_DIR/$script" |
       sed -E 's/.*"\$SCRIPT_DIR\/([^"]+)"/\1/'
   done | sort -u
@@ -242,6 +243,7 @@ enable() {
       exit 1
     fi
   done
+  # shellcheck disable=SC2034 # read as var:WRAPPER_TEXT by ah_install_root_owned_tree.
   WRAPPER_TEXT="$(render_wrapper "$root_bash" "$root_path")"
   entries+=("ah-iteration-daemon|0755|var:WRAPPER_TEXT")
   DROP_IN_TEXT="$(render_drop_in)"

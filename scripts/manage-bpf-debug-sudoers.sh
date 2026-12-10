@@ -138,6 +138,7 @@ enable() {
     exit 1
   }
   root_path="$(ah_root_path)"
+  # shellcheck disable=SC2034 # read as var:WRAPPER_TEXT by ah_install_root_owned_tree.
   WRAPPER_TEXT="$(render_wrapper "$root_bash" "$root_path")"
   DROP_IN_TEXT="$(render_drop_in)"
 
