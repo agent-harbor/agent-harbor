@@ -43,6 +43,7 @@ import type {
   AdminExecutorFleetItem,
   AgentType,
   AcceptInvitationResponse,
+  InvitationDetailsResponse,
   AppendContextFileRequest,
   AgentHarborFsAhrDocument,
   AgentHarborFsAhrExportQuery,
@@ -2706,6 +2707,49 @@ export class ApiClient {
     return this.requestWithCookies(`/auth/invite/${encodeURIComponent(token)}/accept`, {
       method: 'POST',
     });
+  }
+
+  /**
+   * Reads an invitation by its token, before it is accepted, so the
+   * invitation page can name the organization, the role, the invited email
+   * and (when the server sends it) the inviter, and tell a pending invitation
+   * from an expired or used one.
+   *
+   * Calls `GET /api/v1/auth/invite/:token`. Read-only: the token stays
+   * acceptable. An unknown or revoked token is a 404 {@link ApiClientError}.
+   *
+   * @param token - Raw invitation token from the invite link
+   * @returns The invitation's details
+   */
+  async getInvitationDetails(token: string): Promise<InvitationDetailsResponse> {
+    return this.requestWithCookies(`/auth/invite/${encodeURIComponent(token)}`, {
+      method: 'GET',
+    });
+  }
+
+  /**
+   * Ends this browser's hosted cookie session.
+   *
+   * Calls `POST /api/v1/auth/logout` (credentials and the CSRF header, as any
+   * mutation). The server clears the session cookies and answers with a
+   * redirect to its public root, which is not followed (`redirect: 'manual'`):
+   * the caller decides where to go next. A redirect, a 2xx or a 401 (no
+   * session left to end) resolves; any other answer throws an
+   * {@link ApiClientError}.
+   */
+  async signOutBrowser(): Promise<void> {
+    const response = await this.fetchResponse('/auth/logout', {
+      method: 'POST',
+      redirect: 'manual',
+    });
+    // A browser reports a manual redirect as an opaque response with status 0;
+    // a runtime without that filter reports the 3xx itself.
+    const redirected =
+      response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
+    if (response.ok || redirected || response.status === 401) {
+      return;
+    }
+    throw await ApiClientError.fromResponse(response);
   }
 
   /**

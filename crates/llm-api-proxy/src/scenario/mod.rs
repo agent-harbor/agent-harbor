@@ -3365,6 +3365,7 @@ fn remote_compaction_response(
         provider_original: None,
         spend_signals: Vec::new(),
         rate_limit_absorbed: None,
+        overload_delivery: None,
     };
     match (kind, streaming) {
         (RemoteCompaction::CompactEndpoint, _) => json_response(json!({"output": [item]})),
@@ -3415,6 +3416,7 @@ fn remote_compaction_response(
                 provider_original: None,
                 spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
+                overload_delivery: None,
             }
         }
     }
@@ -3683,6 +3685,17 @@ fn question_tool_use_for(
     })
 }
 
+/// How an `error` step answers one request ([`ScenarioSession::error_step_answer`]).
+enum ErrorStepAnswer {
+    /// Answer with the error and advance past the step.
+    Once,
+    /// Answer with the error and stay on the step: its `repeatForMs` window
+    /// is open.
+    Repeat,
+    /// The step's window has passed: advance and answer with the next step.
+    WindowPassed,
+}
+
 /// Active scenario session
 #[derive(Debug, Clone)]
 pub struct ScenarioSession {
@@ -3691,6 +3704,14 @@ pub struct ScenarioSession {
     /// Number of requests served for this session. Used to detect infinite loops
     /// where an agent keeps sending requests after the scenario is exhausted.
     pub requests_served: usize,
+    /// The repeating `error` step ([`ErrorData::repeat_for_ms`]) answering
+    /// this session: its timeline index and when it first matched. Cleared
+    /// when the window passes and the timeline advances past it.
+    error_repeat: Option<(usize, std::time::Instant)>,
+    /// Requests answered by a repeating `error` step after its first match.
+    /// They are not progress through the timeline, so the runaway-session
+    /// guard does not count them.
+    repeated_error_answers: usize,
     pub start_time: std::time::Instant,
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
     pub agent_type: tool_profiles::AgentSoftware,
@@ -3755,6 +3776,8 @@ impl ScenarioSession {
             session_id,
             current_event_index: 0,
             requests_served: 0,
+            error_repeat: None,
+            repeated_error_answers: 0,
             start_time: std::time::Instant::now(),
             tool_profiles,
             agent_type,
@@ -4153,6 +4176,7 @@ impl ScenarioSession {
                         retry_after_seconds: Some(1),
                         code: None,
                         in_stream: false,
+                        repeat_for_ms: None,
                     },
                     self.get_response_format(request.client_format),
                 )
@@ -4259,8 +4283,11 @@ impl ScenarioSession {
         // the scenario has timeline events, the agent is stuck in a loop.
         // A reasonable limit is 3× the event count (for tool result round-trips)
         // plus a base of 10 for session setup, auth, etc.
+        // Requests a repeating `error` step answered are an agent retrying
+        // against a provider scripted to stay down, not a session stuck past
+        // the end of its timeline.
         let max_requests = scenario.timeline.len() * 3 + 10;
-        if self.requests_served > max_requests {
+        if self.requests_served.saturating_sub(self.repeated_error_answers) > max_requests {
             return Err(Error::Scenario {
                 message: format!(
                     "Scenario exhausted: {} requests served for {} timeline events (session {})",
@@ -5506,7 +5533,7 @@ impl ScenarioSession {
         client_format: crate::converters::ApiFormat,
         streaming: bool,
     ) -> Result<ProxyResponse> {
-        while self.current_event_index < scenario.timeline.len() {
+        'timeline: while self.current_event_index < scenario.timeline.len() {
             let tagged = &scenario.timeline[self.current_event_index];
             if !self.event_visible(tagged) {
                 self.current_event_index += 1;
@@ -5524,12 +5551,25 @@ impl ScenarioSession {
                     for element in llm_response {
                         match element {
                             ResponseElement::Error { error } => {
-                                // Advance past this llmResponse so a subsequent
-                                // request (e.g., the production proxy's retry
-                                // after honoring Retry-After) gets the next
-                                // timeline entry instead of replaying this
-                                // error indefinitely.
-                                self.current_event_index += 1;
+                                match self.error_step_answer(error) {
+                                    ErrorStepAnswer::Repeat => {}
+                                    ErrorStepAnswer::Once => {
+                                        // Advance past this llmResponse so a
+                                        // subsequent request (e.g., the
+                                        // production proxy's retry after
+                                        // honoring Retry-After) gets the next
+                                        // timeline entry instead of replaying
+                                        // this error indefinitely.
+                                        self.current_event_index += 1;
+                                    }
+                                    ErrorStepAnswer::WindowPassed => {
+                                        // The provider is scripted to answer
+                                        // again: this request is the next
+                                        // step's.
+                                        self.current_event_index += 1;
+                                        continue 'timeline;
+                                    }
+                                }
                                 return self.generate_scripted_error(
                                     error.clone(),
                                     response_parts,
@@ -5587,6 +5627,33 @@ impl ScenarioSession {
         // All timeline events have been consumed.
         tracing::debug!("Scenario exhausted — returning minimal end_turn response");
         self.generate_minimal_response(client_format, streaming)
+    }
+
+    /// How the `error` step at the cursor answers the request in hand.
+    ///
+    /// Without `repeatForMs` it answers once. With it, the step answers every
+    /// request until that long after it first matched; the first request
+    /// after the window belongs to the next step.
+    fn error_step_answer(&mut self, error: &ErrorData) -> ErrorStepAnswer {
+        let Some(window) = error.repeat_for_ms.filter(|ms| *ms > 0) else {
+            return ErrorStepAnswer::Once;
+        };
+        let window = std::time::Duration::from_millis(window);
+        match self.error_repeat {
+            Some((index, first_matched)) if index == self.current_event_index => {
+                if first_matched.elapsed() < window {
+                    self.repeated_error_answers += 1;
+                    ErrorStepAnswer::Repeat
+                } else {
+                    self.error_repeat = None;
+                    ErrorStepAnswer::WindowPassed
+                }
+            }
+            _ => {
+                self.error_repeat = Some((self.current_event_index, std::time::Instant::now()));
+                ErrorStepAnswer::Repeat
+            }
+        }
     }
 
     /// Analyze conversation history to determine what the agent is currently expecting
@@ -6251,6 +6318,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -6283,6 +6351,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -6315,6 +6384,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -6364,6 +6434,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -6396,6 +6467,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -6428,6 +6500,7 @@ impl ScenarioSession {
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -6912,6 +6985,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -6980,6 +7054,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -7041,6 +7116,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -7167,6 +7243,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -7886,6 +7963,7 @@ impl ScenarioSession {
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         })
     }
 
@@ -11850,6 +11928,7 @@ timeline:
             retry_after_seconds: Some(3),
             code: Some("server_is_overloaded".to_string()),
             in_stream: true,
+            repeat_for_ms: None,
         };
         let failed = responses_stream_failed_instead_of_completed(&sse, &error);
         assert!(failed.contains("response.output_text.delta"), "{failed}");

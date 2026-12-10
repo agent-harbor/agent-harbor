@@ -664,3 +664,54 @@ async fn a_host_without_full_disk_access_is_named_and_left_out() {
         other => panic!("expected a named refusal, got {other:?}"),
     }
 }
+
+/// `apple-mail-check` (the mail-arrival check of the live verification):
+/// mail already indexed after the request time is found (an explicit start,
+/// no baseline), on the host that holds it, through every rule a sign-in
+/// applies, and the report carries no link. Negative control: another
+/// account's mail is not found. Falsifying mutation: noting a baseline in
+/// the check (`Baseline::Note`) makes it miss the mail that arrived before
+/// it started.
+#[tokio::test]
+async fn apple_mail_check_finds_the_mail_without_spending_it() {
+    let mut log = TestLog::new("apple-mail-check");
+    let store = MailStore::new();
+    let requested_at = Utc::now() - chrono::Duration::seconds(30);
+    let link = token('C');
+    store.deliver(
+        4_001,
+        ALL_MAIL,
+        ACCOUNT_A,
+        Utc::now(),
+        Some(&sign_in_mail(ACCOUNT_A, &link)),
+    );
+    let inbox = store.inbox(ACCOUNT_A, Arc::new(NoMailApp));
+    let report = ah_cli::credentials::email_login::check_with_inbox(
+        &inbox,
+        vec!["local".to_string()],
+        requested_at,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("the check runs");
+    let json = serde_json::to_string(&report).expect("report");
+    log.record(format!("report: {json}"));
+    assert!(report.found && report.link_found);
+    assert_eq!(report.host.as_deref(), Some("local"));
+    assert_eq!(report.sender_domain.as_deref(), Some(SENDER));
+    assert!(
+        !json.contains("magic-link") && !json.contains(&link),
+        "no link in the report"
+    );
+
+    let other = store.inbox(ACCOUNT_B, Arc::new(NoMailApp));
+    let report = ah_cli::credentials::email_login::check_with_inbox(
+        &other,
+        vec!["local".to_string()],
+        requested_at,
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .expect("the check runs");
+    assert!(!report.found, "B has no mail");
+}

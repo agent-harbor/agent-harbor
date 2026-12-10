@@ -301,6 +301,16 @@ and prices, change over time without an agent release; they are world data in
 and the tier resolver limits the world data's tier models to the ones this
 facet says the version can select
 ([Session-Settings.md § Model and reasoning effort](Shared-Agent-Configuration/Session-Settings.md#model-and-reasoning-effort)).
+A built-in catalog record lists each model's id and the other names the
+agent selects it by (Claude Code's `haiku`, Antigravity CLI's display name
+`Gemini 4 Hydrogen (Low)`), and its effort levels where the catalog records
+them (Codex's `supported_reasoning_levels`, which the effort clamp reads).
+Codex's record is the catalog its binary ships; a running Codex replaces it
+with the server's `/models` answer for the signed-in account (cached in
+`$CODEX_HOME/models_cache.json`), so one host's Codex may list fewer models
+than the record of its version. An agent that passes any model id to its
+provider (OpenCode) records that instead of a list. The records live in
+`ah_scenario_format::agent_question::config_facet::model_catalog`.
 
 - **Shape.** One entry per concept key of that suite, shared (`commands`,
   `agent-sandbox`, `compaction.threshold`, …) or agent-specific
@@ -446,9 +456,10 @@ facet says the version can select
     Session-Settings.md's documentation facts (`Any`), and they replace the
     seeded entries of those agent and key pairs, so each pair has one
     entry; the GUI launchers and every pair SAC-M7 does not record keep
-    their seeded entry. Beside them the facet holds `MODEL_EFFORT_LEVELS`
-    (the per-model levels the effort clamp reads, Codex 0.167.1's catalog)
-    and `ACP_LAUNCH_FLAGS` (the flags an agent's ACP stdio command takes).
+    their seeded entry. Beside them the facet holds `ACP_LAUNCH_FLAGS` (the
+    flags an agent's ACP stdio command takes); the per-model levels the
+    effort clamp reads are the built-in catalog records' (`model_catalog`,
+    SAC-M14), which replaced `MODEL_EFFORT_LEVELS`.
   - `skills` and `mcp-servers`: the Extensions translator's facets of SAC-M0,
     moved here from `extra_translation_capability`, each scoped from the
     version that table was verified on.

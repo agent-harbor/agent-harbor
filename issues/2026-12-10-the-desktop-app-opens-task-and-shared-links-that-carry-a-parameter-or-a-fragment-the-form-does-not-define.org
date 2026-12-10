@@ -1,0 +1,65 @@
+#+TITLE: The desktop app opens task and shared links that carry a parameter or a fragment the form does not define
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: electron-app/src/main/index.ts (=handleDeepLink=); electron-app/src/main/protocol-handler.ts (=parseTaskUrl=, =parseSharedSessionUrl=)
+  :spec: specs/Intents.md § Origins ("Stated, never read"); specs/Handling-AH-URL-Scheme.md § URL shapes ("Reject unknown hosts/components"), § Delivery in the Electron app (AL46)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code; nothing was run.
+
+  =handleDeepLink= first runs the intent resolver's =parseIntent=. It acts on
+  the result only when it is a session intent. When =parseIntent= refuses a
+  link (for example =query-not-allowed= or =fragment-not-allowed=), the refusal
+  is dropped and the link goes on to =parseAgentHarborUrl=. There,
+  =parseTaskUrl= reads =tui=, =feedback=, =ide=, =session= and =surface= with
+  =searchParams.get= and ignores every other key and the URL's =hash=.
+  =parseSharedSessionUrl= does the same for =st=, =owner=, =scope=, =surface=.
+  Repeated =feedback= or =st= values are not refused either (=get= takes the
+  first).
+
+  So the app, which is an =os= origin, opens
+  =agent-harbor://task/abcdef?origin=surface=, =agent-harbor://task/abcdef#frag=
+  and =agent-harbor://shared/abcdef?st=t&evil=1=. The shared fixture
+  =crates/ah-intents/tests/fixtures/intent-links.json= says these are refused,
+  and =ah open= (=parse_intent=) refuses them. The route is still built from
+  validated parts only, so no extra parameter reaches the page. The gap is
+  that the app and the Rust handler accept different link sets.
+
+* Expected
+
+  Intents.md § Origins: the =os= origin covers "the Electron app's =open-url=
+  and second-instance argv"; "A link carrying a parameter the form does not
+  define is refused, as Handling-AH-URL-Scheme.md refuses one today."
+  Handling-AH-URL-Scheme.md § URL shapes: "Reject unknown hosts/components."
+  AL46: links with "a refused path, query or fragment" open nothing and are
+  logged.
+
+* Evidence
+
+  At agents 180492580f:
+  - electron-app/src/main/index.ts:875-876 (only a session intent from =parseIntent= is used).
+  - electron-app/src/main/protocol-handler.ts:736-835 (=parseTaskUrl=: =get('tui')= 776, =get('feedback')= 779, no hash or unknown-key check), 849-896 (=parseSharedSessionUrl=).
+  - crates/ah-intents/src/parse.rs:123-125 (fragment refused), 238-244 (=Params::only=), 281-291, 336.
+  - crates/ah-intents/tests/fixtures/intent-links.json:619-625, 729-736, 759-765 (the refusals).
+  - specs/Intents.md:169-171; specs/Handling-AH-URL-Scheme.md:210, 249-251.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Unit test on the app side: =parseAgentHarborUrl= on each fixture URL whose
+  expectation is a =parseRefusal= for the =task=, =shared= and
+  =account-limits= forms. Check: each is refused. Today =task/abcdef?origin=surface=,
+  =task/abcdef#frag= and =shared/abcdef?st=t&evil=1= return =success: true=.
+  Negative control: =task/abcdef?feedback=fb1= is accepted by both parsers.

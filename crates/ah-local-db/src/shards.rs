@@ -240,6 +240,23 @@ impl ServerNodeStore {
         }
     }
 
+    /// Whether `node_id`'s node lease is live: it has a row whose
+    /// `heartbeat_at` is at most `ttl_secs` behind database time (FHA-M8).
+    pub async fn lease_is_live(&self, node_id: &str, ttl_secs: i64) -> ShardResult<bool> {
+        let live_after = db_now_plus(&self.pool, -ttl_secs.max(0)).await?;
+        let sql = portable(
+            &self.pool,
+            "SELECT 1 AS live FROM server_nodes WHERE node_id = ? AND heartbeat_at >= ?",
+        )
+        .await?;
+        Ok(sqlx::query(&sql)
+            .bind(node_id)
+            .bind(&live_after)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
     /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
     pub async fn heartbeat(&self, node_id: &str) -> ShardResult<()> {
         let now = db_now(&self.pool).await?;
