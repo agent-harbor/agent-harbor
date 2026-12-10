@@ -1,0 +1,28 @@
+#+TITLE: Notification route =time_of_day= windows are evaluated in UTC, not in the user's timezone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/resolver.rs:28-39=, :366-390
+  :spec: =specs/Notification-Routing.md:455=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Spec line 455: "=time_of_day= uses the user's configured timezone". The
+  resolver evaluates every window in UTC and only logs a warning when a route
+  names another timezone. Its module doc says so.
+
+* Expected
+
+  Windows are evaluated in the route's or the user's IANA timezone.
+
+* Reproduction / test idea
+
+  A window =09:00-17:00= with =timezone: Europe/Berlin= must not match at
+  17:30 Berlin time (16:30 UTC); today it does.

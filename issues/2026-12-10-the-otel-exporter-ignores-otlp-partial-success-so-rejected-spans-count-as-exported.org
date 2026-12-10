@@ -1,0 +1,51 @@
+#+TITLE: The OTel exporter ignores OTLP =partial_success=: spans a collector rejects count as exported, and =test-export= passes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-otel/src/pipeline.rs:816-838= (HTTP =post=), :868-874 and :887-893 (gRPC), :122-130 (=DropReason=); =crates/ah-otel/src/status.rs:89-98=; =crates/ah-otel/src/self_test.rs:106-109=
+  :spec: =specs/OpenTelemetry-Observability-Export.md:1164-1168=, :465, :1275-1278
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Spec :1164-1168: a response whose =partial_success.rejected_spans= or
+  =rejected_data_points= is above zero "is accepted only in part". The
+  rejected items are counted with =ah.otel.reason = "rejected"=, and the
+  =error_message= is kept as the status file's last error. Spec :1275-1278:
+  the self-test needs "no spans rejected in its =partial_success= … A partial
+  rejection fails the self-test with the collector's message".
+
+  The exporter never reads a response body:
+  - HTTP: =post= returns =Ok(())= on any 2xx without decoding the body
+    (pipeline.rs:816-838).
+  - gRPC: the response is dropped with =.map(|_| ())= (pipeline.rs:868-874,
+    :887-893).
+  - =DropReason= has only =QueueFull=, =Timeout= and =UpstreamError=
+    (pipeline.rs:122-130).
+  - The status file has no last-error field (status.rs:89-98).
+  - =test_export= accepts when at least 3 spans were exported and none
+    dropped (self_test.rs:106-109).
+
+  The only =partial_success= code in =ah-otel= is the relay's own response
+  (relay.rs:283-299). Commit 31c69e0dab3 (2026-12-02) added the spec text with
+  the message "The exporter pipeline now counts rejected spans…", but it
+  touched only spec files.
+
+* Expected
+
+  Both transports decode =partial_success=, count rejections under =rejected=,
+  keep =error_message= as the last error, and =test-export= fails on a partial
+  rejection.
+
+* Reproduction / test idea
+
+  An =OtlpHttpReceiver= answering 200 with
+  =ExportTraceServiceResponse{partial_success{rejected_spans:3,
+  error_message:"x"}}=, then =ah_otel::self_test::test_export=: expect
+  =ok=false= and a =rejected= drop. Today =ok=true=.

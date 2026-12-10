@@ -1,0 +1,47 @@
+#+TITLE: Multi-OS-Testing.md spells the fleet mode =multi-os=, but REST-Service/API.md and the server accept only =multiOs=
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =specs/Multi-OS-Testing.md= §"Fleet Shape Specification"; =crates/ah-rest-api-contract/src/fleet.rs= (=FleetMode=)
+  :severity: low
+  :spec_refs: specs/Multi-OS-Testing.md:100@18049258 specs/Multi-OS-Testing.md:114@18049258 specs/REST-Service/API.md:1279@18049258
+  :code_refs: crates/ah-rest-api-contract/src/fleet.rs:44@18049258
+  :END:
+
+* Observed
+
+  =FleetMode= is =#[serde(rename_all = "camelCase")]= with variants
+  =Single= and =MultiOs=, so the wire values are ="single"= and
+  ="multiOs"=. It has no alias for ="multi-os"=. The REST e2e tests
+  send ="multiOs"=.
+
+* Expected
+
+  The two specs disagree:
+  - [[file:../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]] §"Fleet Shape Specification" shows
+    ="mode": "multi-os"= in its example and lists ="single"= (default)
+    or ="multi-os"= under "Fleet configuration options".
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] (the =fleet= field of task creation, the
+    fleet assignment note, and the availability check) uses
+    ="multiOs"=, which matches the code.
+
+  A client written from Multi-OS-Testing.md sends ="multi-os"=, and
+  the request is rejected at deserialization.
+
+* Evidence
+
+  =FleetMode= in =crates/ah-rest-api-contract/src/fleet.rs= at
+  18049258, and =rg -n 'multi-os|multiOs' specs/Multi-OS-Testing.md
+  specs/REST-Service/API.md=.
+
+  Test idea: =POST /api/v1/tasks= with ="fleet": {"mode": "multi-os", …}=
+  returns a 4xx deserialization error. The same request with
+  ="multiOs"= returns 201 or 409.
+
+* Suggested direction
+
+  REST-Service/API.md owns the wire contract, so correct
+  Multi-OS-Testing.md to ="multiOs"=, or have it link to API.md
+  instead of restating the schema.

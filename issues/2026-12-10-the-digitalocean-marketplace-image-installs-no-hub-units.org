@@ -1,0 +1,42 @@
+#+TITLE: The DigitalOcean image installs no hub units: nothing reads =hub-launcher.env=, makes the bootstrap token or serves TLS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =packaging/cloud-launchers/digitalocean/packer.pkr.hcl:113-133=, =packaging/nfpm/agent-harbor.yaml:360-368=, =release/publish-images.sh:145-147=
+  :spec: =specs/One-Click-Cloud-Launchers.md:1054-1058=, :672 (§7 one image per architecture), :975-977
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec has the Droplet image install the release =.deb= with the mount
+  unit and the MOTD (:1054-1058). It also says one image per architecture
+  serves every launch (:672) and that the image's selection unit reads =hub-
+  launcher.env= for every provider, DigitalOcean included (:975-977).
+
+  The Packer build installs the =.deb=, the volume-mount unit and the MOTD
+  only. The =.deb= ships only the =ah-fs-snapshots-daemon= units (nfpm agent-
+  harbor.yaml:360-368): there is no =ah-fleet-hub=, =ah-hub-selection=, =ah-
+  hub-first-boot= or TLS front. =publish-images.sh= publishes this Packer
+  image for DigitalOcean, not the NixOS appliance image. On a Droplet from it,
+  the =hub-launcher.env= that =terraform/digitalocean/user-data.yaml.tftpl=
+  writes is read by nothing, and the MOTD's =sudo ah server bootstrap-token=
+  finds no initialised hub. Milestone M5's known limits (6)/(7) note that the
+  =.deb='s units are unconfirmed; no issue records this.
+
+* Expected
+
+  The DigitalOcean launch boots the same appliance as the other providers (the
+  NixOS image), or the =.deb= ships and enables the hub, selection, first-boot
+  and TLS units.
+
+* Reproduction / test idea
+
+  List the =.deb='s files (=dpkg -c=) or inspect a Droplet built from the
+  image: =systemctl list-unit-files 'ah-*'= shows only =ah-hub-volume-mount=
+  and the fs-snapshots units.

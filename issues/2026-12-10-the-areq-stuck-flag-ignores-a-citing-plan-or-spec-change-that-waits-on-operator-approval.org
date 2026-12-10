@@ -1,0 +1,38 @@
+#+TITLE: The AREQ stuck flag ignores a citing plan or spec change that has waited on an operator approval (FM-AREQ42)
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-areq-ledger/src/ledger.rs= (=is_stuck=)
+  :severity: low
+  :spec_refs: specs/Manager-Agent.md:797@18049258
+  :code_refs: crates/ah-areq-ledger/src/ledger.rs:465@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  fn is_stuck(stage: AreqStage, since: DateTime<Utc>, policy: &LedgerPolicy, now: DateTime<Utc>) -> bool {
+      stage.is_undelivered() && now - since >= policy.stuck_after
+  }
+  #+end_example
+
+  Only the age of the current stage is considered. No information
+  about pending operator approvals on citing plans or spec changes
+  reaches the function.
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ42: "An approved AREQ is *stuck* when its
+  stage has not changed for =areq-ledger.stuck-after= (default 3 days),
+  *or when a plan or spec change citing it has waited on an operator
+  approval longer than that*."
+
+* Evidence
+
+  Read from source at 18049258. Test idea, in
+  =crates/ah-areq-ledger/tests/lifecycle.rs=: an AREQ whose stage moved
+  to =planned= yesterday, cited by a milestone whose spec change has
+  =approval: pending= recorded 4 days ago. Expected =stuck = true=;
+  today it is false.

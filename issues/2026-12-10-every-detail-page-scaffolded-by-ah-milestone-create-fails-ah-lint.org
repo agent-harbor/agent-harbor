@@ -1,0 +1,65 @@
+#+TITLE: Every detail page scaffolded by =ah milestone create= fails =ah lint=
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source and schema; the lint was not run)
+  :area: =crates/ah-cli/src/milestone.rs= (=create_milestone_wiki= detail template); =ah-lib/specs/milestones-file.schema.toml= (rule =document.properties=)
+  :severity: medium
+  :spec_refs: specs/Milestones-Files.md:256@18049258 specs/Milestones-Files.md:350@18049258
+  :code_refs: crates/ah-cli/src/milestone.rs:307@18049258 ah-lib/specs/milestones-file.schema.toml:108@18049258
+  :END:
+
+* Observed
+
+  The scaffolder writes each detail page as:
+
+  #+begin_example
+  * Document
+    :PROPERTIES:
+    :milestone_id: {id}
+    :milestone_order: {i}
+    :last_updated: {today}
+    :END:
+  * Milestone Content
+  #+end_example
+
+  The schema rule =document.properties= has no =modes= key, so it
+  applies to split-detail pages too. It requires =next_steps=,
+  =last_updated= and =current_milestone= on the first heading whose
+  title starts with "Document":
+
+  #+begin_example
+  select = '''[.children[] | select(.title | startswith("Document"))][0] | ... ["next_steps", "last_updated", "current_milestone"][] ...'''
+  #+end_example
+
+  Each scaffolded page therefore gets two errors:
+  =Document section missing required property: :next_steps:= and
+  =… :current_milestone:=. The default =ah milestone create=
+  (=--wiki true=) produces a tree that fails the pre-commit
+  =milestone-lint= hook. The split-page lint test (=lint/rules.rs=)
+  uses only =* Split Milestone Page=, and no test lints the output of
+  =create=.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Wiki plans": a split page "contains a
+  =* Split Milestone Page=, =* Milestone Page=, or =* Document=
+  property drawer with =:milestone_id:= and =:milestone_order:=".
+  §"Ordered Milestone Extraction" adds that new split pages SHOULD use
+  such a drawer "so the same linter rules apply". §"Creating a new
+  milestone file": =ah milestone create= "generates a new
+  =.milestones.org= file with the correct structure".
+
+* Evidence
+
+  Read from source at 18049258. Reproduction:
+  =ah milestone create Demo --dir /tmp/x && ah lint /tmp/x=. Expected
+  "no issues found"; the schema yields two errors per detail page.
+
+* Suggested direction
+
+  Either exempt split-detail pages whose =* Document= drawer carries
+  =:milestone_id:= from =document.properties=, or have the scaffold
+  use =* Split Milestone Page=. Add a test that lints =create='s
+  output.

@@ -13,14 +13,14 @@ Only DIFFERS / MISSING / CONTRADICTS (and UNSPECIFIED that matters) are listed b
 | Spec | Lines | Status | impl / differs / missing / unspec / contradicts | Issues filed |
 |---|---|---|---|---|
 | specs/Glossary.md | 1197 | pending | | |
-| specs/Graph-Workflows.md | 1623 | in progress | | |
-| specs/Halt-Discovery.md | 730 | pending | | |
+| specs/Graph-Workflows.md | 1623 | done | 44 / 4 / 4 / 1 / 1 | see findings |
+| specs/Halt-Discovery.md | 730 | done | 37 / 3 / 3 / 0 / 1 | see findings |
 | specs/Halt-Mechanisms.md | 231 | done | 49 / 0 / 0 / 0 / 0 | none |
-| specs/Handling-AH-URL-Scheme.md | 1113 | pending | | |
+| specs/Handling-AH-URL-Scheme.md | 1113 | done | 19 / 8 / 3 / 2 / 2 | see findings |
 | specs/Hard-Credential-Enrollment-and-Transfer.md | 577 | done | 27 / 1 / 1 / 1 / 2 | see findings |
-| specs/Hosted-Tenant-Isolation.md | 2095 | in progress | | |
+| specs/Hosted-Tenant-Isolation.md | 2095 | done | 24 / 4 / 6 / 0 / 2 | see findings |
 | specs/Hub-Synced-Session-Search.md | 1370 | pending | | |
-| specs/Hub-Trust.md | 176 | in progress | | |
+| specs/Hub-Trust.md | 176 | done | 0 / 0 / 18 (all spec-marked proposed) / 1 / 0 | none |
 
 ## Findings
 

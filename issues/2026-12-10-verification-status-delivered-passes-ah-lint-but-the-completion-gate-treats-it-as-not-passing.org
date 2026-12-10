@@ -1,0 +1,43 @@
+#+TITLE: Verification status =delivered= passes =ah lint=, but the completion gate and =--status-gate= treat it as not passing
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/lint/rules.rs= (=is_valid_verification_status=); =crates/ah-rest-server/src/milestone_parser.rs= (=verification_outcome=); =crates/ah-cli/src/status_gate.rs=
+  :severity: low
+  :spec_refs: specs/Milestones-Files.md:640@18049258 specs/Milestones-Files.md:1159@18049258
+  :code_refs: crates/ah-cli/src/lint/rules.rs:404@18049258 crates/ah-rest-server/src/milestone_parser.rs:236@18049258
+  :END:
+
+* Observed
+
+  The lint accepts =delivered= / =DELIVERED= as passing ("=delivered=≡passing,
+  in both spellings"). The gate's parser does not:
+
+  #+begin_example
+  "passing" | "passed" | "completed" | "done" => Some(VerificationOutcome::Passing),
+  #+end_example
+
+  =verification_outcome= backs gate 3 of =ah milestone complete= and
+  =ah lint --status-gate=. An entry with
+  =status: DELIVERED 2026-11-30 at repo abc123= lints clean, but
+  =ah milestone complete= refuses it ("expected: passing/passed"), and
+  =--status-gate= flags a completed milestone that carries one.
+
+* Expected
+
+  The spec states two vocabularies.
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Verification status" lists =pending=,
+  =passing= and =failing=, with the aliases =passed=, =failed=,
+  =completed= and =done=, and no =delivered=. Its
+  =verification.entry= rule accepts "… =completed=, =done=,
+  =delivered= or =DELIVERED=". The Completion Phase requires "All
+  verification tests have status =passing=". The lint and the gates
+  should implement one vocabulary, and the spec should state it once.
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: an inline plan whose M0
+  has one entry =status: delivered= and all deliverables ticked.
+  =ah lint= reports 0 errors; =ah milestone complete M0= fails gate 3.

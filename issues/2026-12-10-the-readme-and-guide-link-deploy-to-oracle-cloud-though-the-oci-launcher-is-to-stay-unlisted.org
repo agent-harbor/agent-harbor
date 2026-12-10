@@ -1,0 +1,30 @@
+#+TITLE: The README and the guide link "Deploy to Oracle Cloud", though the OCI launcher is to stay unlisted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =README.md:186=, =docs/guides/self-hosted-cloud-launchers.md:38=
+  :spec: =specs/One-Click-Cloud-Launchers.md:1086-1092=, :1267
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec (amended 2026-11-23, M6) keeps the OCI launcher unlisted: "no
+  README link, marketplace entry or other public listing names it as available
+  until the stack and the image have been tested on a real tenancy". It adds
+  that the UEFI appliance image may not boot on OCI. README.md:186 and the
+  guide's table (:38) carry a "Deploy to Oracle Cloud" button, marked only
+  provisional.
+
+* Expected
+
+  The two links are removed until the tenancy test is recorded.
+
+* Reproduction / test idea
+
+  =rg 'Deploy to Oracle Cloud' README.md docs/= should find nothing.

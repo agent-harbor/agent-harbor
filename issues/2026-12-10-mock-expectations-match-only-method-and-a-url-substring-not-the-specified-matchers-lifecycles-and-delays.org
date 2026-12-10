@@ -1,0 +1,68 @@
+#+TITLE: Mock expectations match only method and a URL substring, not the specified matchers, lifecycles and delays
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-server/src/mock_control.rs= (=RequestMatcher=, =MockResponse=, =expectation_matches=, =match_mock_expectation=)
+  :severity: low
+  :spec_refs: specs/Mock-Server-Design.md:28@18049258 specs/Mock-Server-Design.md:68@18049258
+  :code_refs: crates/ah-rest-server/src/mock_control.rs:497@18049258 crates/ah-rest-server/src/mock_control.rs:812@18049258 crates/ah-rest-server/src/mock_control.rs:859@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  pub struct RequestMatcher { pub method: Option<String>, pub url_pattern: String }
+  pub struct MockResponse   { pub status: u16, pub body: serde_json::Value, pub headers: HashMap<String, String> }
+
+  fn expectation_matches(expectation: &Expectation, method: &Method, url: &str) -> bool {
+      ... method_matches && url.contains(&expectation.matcher.url_pattern)
+  }
+  #+end_example
+
+  =match_mock_expectation= serves the *first* registered expectation
+  whose method matches and whose URL pattern is a substring of the
+  request URL. It increments =times_matched= and never removes the
+  expectation. As a result:
+  - there is no header matcher, no body matcher and no =priority=;
+  - the URL pattern is a substring, not =exact=, =prefix=, =regex= or
+    =template={id}=. A pattern =/api/v1/sessions= also catches
+    =/api/v1/sessions/abc/events=;
+  - there are no lifecycles. Every expectation behaves as
+    =persistent=; =ephemeral= / one-shot and =limited(N)= do not exist;
+  - there is no =delay_ms=;
+  - there are no =Stateful(StateRef)= or =Dynamic= response types.
+
+* Expected
+
+  [[file:../specs/Mock-Server-Design.md][Mock-Server-Design.md]] §"Request Matcher" and §"Response
+  Configuration" specify =RequestMatcher { method, url_pattern:
+  Exact|Prefix|Regex|Template, headers: Exact|Regex|Present, body:
+  Exact|JsonPartial|Regex, priority }= and =MockResponse { response_type:
+  Static|OneShot|Stateful|Dynamic, status, headers, body, delay_ms,
+  lifecycle: Ephemeral|Persistent|Limited(n) }=. Design principle 4
+  is "Response Types: Static, dynamic, one-shot, persistent, stateful".
+
+* Evidence
+
+  Inferred from source at =agents= 18049258 (the functions named
+  above). Test idea: register two expectations for =GET /api/v1/sessions=,
+  one =lifecycle: "ephemeral"= returning 500 and one persistent
+  returning 200. The spec says the first GET gets 500 and the second
+  200; today both get 500, because the first expectation is never
+  consumed. Similarly, an expectation for =/api/v1/sessions= answers
+  =GET /api/v1/sessions/x/events= today.
+
+* Suggested direction
+
+  This is a choice: implement the matcher and lifecycle model if
+  tests need it (one-shot errors and delays are the usual ask for
+  retry and loading-state tests), or cut the spec down to the
+  substring-and-method model that exists. Either way the spec and the
+  code should agree.
+
+* Related
+
+  - =issues/2026-12-10-mock-server-design-documents-a-mock-control-wire-contract-the-mock-server-does-not-accept.org=
+    (the field names and body shape).

@@ -1,0 +1,28 @@
+#+TITLE: One-Click-Cloud-Launchers.md says the hub selection unit is "still not implemented", but it is
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-cli/src/server/hub_selection.rs=, =nix/nixos-modules/ah-fleet-hub.nix:1773-1837=
+  :spec: =specs/One-Click-Cloud-Launchers.md:979-980= vs § Runtime Selection §1-§8
+  :class: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Lines 979-980 say the selection unit "is still not implemented". § Runtime
+  Selection §1-§8 of the same spec describe it as built and VM-tested, and the
+  code has it: =hub_selection.rs=, and the =ah-hub-selection= unit in ah-
+  fleet-hub.nix:1773-1837.
+
+* Expected
+
+  The stale sentence is removed.
+
+* Reproduction / test idea
+
+  Doc check.

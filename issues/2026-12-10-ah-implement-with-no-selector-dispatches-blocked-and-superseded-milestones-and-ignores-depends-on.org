@@ -1,0 +1,77 @@
+#+TITLE: =ah implement= with no selector dispatches =blocked= and =superseded= milestones and ignores =:depends_on:=
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =packages/workflow-sdk/src/milestones.ts= (=selectMilestones=, =isMilestoneComplete=), =ah-lib/loops/milestone-execution.ts= (=implementContextFromArgs=), =crates/ah-cli/src/implement.rs= (native default selection)
+  :severity: high
+  :spec_refs: specs/Milestones-Files.md:312@18049258 specs/Milestones-Files.md:417@18049258
+  :code_refs: packages/workflow-sdk/src/milestones.ts:11@18049258 packages/workflow-sdk/src/milestones.ts:55@18049258 crates/ah-cli/src/implement.rs:1428@18049258 js-libs/milestones-file/src/parser.ts:1149@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  export function isMilestoneComplete(status) {
+    const normalized = String(status ?? '').toLowerCase();
+    return normalized === 'completed' || normalized === 'done';
+  }
+  ...
+  if (!wanted) {
+    return milestones.filter(milestone => !isMilestoneComplete(milestone.status));
+  }
+  #+end_example
+
+  The default selection is every milestone that is not =completed= or
+  =done=. That includes =blocked=, =superseded= and any misspelled
+  status. =ah-lib/loops/milestone-execution.ts= calls this, and
+  =crates/ah-cli/src/implement.rs= delegates selection to it, so
+  agents are dispatched to milestones the plan has retired or blocked.
+
+  Nothing in =ah-lib/loops/=, =packages/workflow-sdk/src/= or
+  =packages/loop-driver/src= reads =dependsOn= for admission. A
+  milestone whose =:depends_on:= is unfinished is dispatched too.
+
+  Elsewhere the repository already has the right predicate
+  (=js-libs/milestones-file/src/parser.ts=:
+  =INCOMPLETE_MILESTONE_STATUSES = ['in_progress', 'partially_completed', 'planned', '']=).
+  The native Rust default in =implement.rs= (=pending|in_progress|planned|""=)
+  is a third variant: it omits =partially_completed= and admits a
+  =pending= status the vocabulary does not have.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Ordered Milestone Extraction": "Omitting a
+  selector selects every extracted entry whose status is =planned=,
+  =in_progress=, =partially_completed=, or empty, after dependency
+  gating." §"Terminal statuses" says a =blocked= or =superseded=
+  milestone "is not part of the default work selection". Putting a
+  retired milestone back in the default set would "dispatch an agent
+  to build a product path the project deliberately abandoned".
+
+  The dependency-gating paragraph carries "☐ Not implemented: M45".
+  But M45 (=milestones/ah-workflow-commands.milestones.org=) covers
+  only =:external_prereqs:= and states "Today only =:depends_on:=
+  gates: =ah implement='s selection", which is not true. The
+  status-based exclusion carries no ☐ marker at all.
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: a plan with M0
+  =completed=, M1 =superseded=, M2 =blocked=, and M3 =planned= with
+  =:depends_on: M2=. =ah implement --dry-run <plan> --agent claude=
+  (or =selectMilestones(plan.milestones, undefined)=) selects M1, M2
+  and M3. Expected: nothing, since M3 is gated by M2. Test idea: add
+  a blocked/superseded case to
+  =packages/workflow-sdk/tests/milestones.test.ts=, which has none.
+
+* Suggested direction
+
+  Use one shared predicate (the parser's =INCOMPLETE_MILESTONE_STATUSES=)
+  for every default selection, TS and Rust, and correct M45's claim
+  about =:depends_on:= gating, or implement the gating.
+
+* Related
+
+  - =issues/2026-12-10-ah-implement-m3-m5-range-expands-numerically-instead-of-slicing-the-extracted-order.org=

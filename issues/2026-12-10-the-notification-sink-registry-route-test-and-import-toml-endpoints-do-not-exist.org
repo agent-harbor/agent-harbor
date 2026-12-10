@@ -1,0 +1,34 @@
+#+TITLE: =GET/POST /api/v1/notification-sinks=, =POST /notification-routes/{id}/test= and =/import-toml= do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/handlers.rs:74-82=, :535-570
+  :spec: =specs/Notification-Routing.md:858=, :925-927, :1290, Verification Point 14
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec lists a sink registry (=GET /api/v1/notification-sinks=, =POST= to
+  register a custom sink), a dry-run =POST /api/v1/notification-
+  routes/{id}/test= and =POST /api/v1/notification-routes/import-toml=.
+  Verification Point 14 expects a custom sink to show up in =GET
+  /notification-sinks=.
+
+  The routers mount only route CRUD (handlers.rs:74-82) and the
+  =/notifications*= routes (:535-570). No path registers =SinkKind::Custom=
+  sinks; =rg 'SinkKind::Custom'= finds only model.rs.
+
+* Expected
+
+  The endpoints exist as specified, or the spec marks them as not built.
+
+* Reproduction / test idea
+
+  =curl -s -o /dev/null -w '%{http_code}' $HUB/api/v1/notification-sinks=
+  gives =200=; today it gives =404=.

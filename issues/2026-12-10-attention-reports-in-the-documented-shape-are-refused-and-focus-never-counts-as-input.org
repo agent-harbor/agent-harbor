@@ -1,0 +1,37 @@
+#+TITLE: Attention reports carrying =camera_presence= are refused with 400, and focus never counts as input
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/attention_handlers.rs:53-60= (=Report=, =deny_unknown_fields=), :157
+  :spec: =specs/Notification-Routing.md:664-672=, :696-699; =specs/UI-Introspection-and-Steering-Broker.md:138=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec says "Gaining focus counts as input, and so does camera presence".
+  The report example in UI-Introspection-and-Steering-Broker.md:138 includes
+  ="camera_presence": null=.
+
+  =Report= is =#[serde(deny_unknown_fields)]= and has no =camera_presence=
+  field, so a report in the documented shape gets =400=. =body.focused= is
+  read and discarded (attention_handlers.rs:157: =let _ = (…, body.focused)=),
+  so focus does not refresh =last_input_at=. Camera presence is open milestone
+  A.13 (milestones/Notification-Routing.milestones.org:891), but the spec
+  states it as current behaviour.
+
+* Expected
+
+  =Report= accepts =camera_presence= (null at least), and a report with
+  =focused: true= counts as input. Alternatively, the specs mark both as
+  planned and drop the key from the example.
+
+* Reproduction / test idea
+
+  =PUT /api/v1/ui/clients/x= with the example body including
+  ="camera_presence": null= should give =2xx=; today it gives =400=.

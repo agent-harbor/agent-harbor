@@ -1,0 +1,31 @@
+#+TITLE: There is no MQTT notification sink; a route to =mqtt= falls back to the inbox
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/model.rs:804= (=SinkKind::Mqtt=), sinks/= (no mqtt module), router.rs:320-334=
+  :spec: =specs/Notification-Routing.md:357= (=MqttSink=)
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The sink table lists =Mqtt= / =MqttSink=: "Publish to a configured topic;
+  ack via configured reply topic". =SinkKind::Mqtt= exists, but =sinks/= has
+  no MQTT implementation and nothing registers one. A route whose sink is
+  =mqtt= finds no registered sink, and the router falls back to =webui_inbox=
+  (router.rs:320-334).
+
+* Expected
+
+  An MQTT sink, or the spec marks it as planned and the route API refuses
+  =mqtt= until it exists.
+
+* Reproduction / test idea
+
+  Create a route with =sink_kind: mqtt= and publish: the only delivery is to
+  =webui_inbox=.

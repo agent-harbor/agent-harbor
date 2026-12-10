@@ -1,0 +1,33 @@
+#+TITLE: One-Click-Cloud-Launchers.md still says =GET /api/v1/server/status= is not implemented, and its =bootstrap_redeemed= differs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-server/src/server.rs:1489=, =crates/ah-rest-server/src/handlers/health.rs:177-200=, =crates/ah-cli/src/server/bootstrap_token.rs:274-275=
+  :spec: =specs/One-Click-Cloud-Launchers.md:1294=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Line 1294 says the endpoint is "Not implemented: implementation is test-
+  first after this wording is reviewed". It is implemented (server.rs:1489,
+  health.rs:177-200) and tested (crates/ah-rest-
+  server/tests/server_status_endpoint.rs). Milestone M6 records it.
+
+  The spec defines =bootstrap_redeemed= as whether =redeemed.marker= exists.
+  The code reports =ClaimStatus::Redeemed=, which is also true when
+  =owner.hash= exists or an owner key is set.
+
+* Expected
+
+  The spec describes the endpoint as built and defines =bootstrap_redeemed= as
+  the code computes it (or the code follows the spec).
+
+* Reproduction / test idea
+
+  Doc check against =server_status_endpoint.rs=.

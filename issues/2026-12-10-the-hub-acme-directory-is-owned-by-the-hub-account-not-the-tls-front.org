@@ -1,0 +1,28 @@
+#+TITLE: The hub's =acme/= directory is owned by the hub account, not by the TLS front as the spec's layout says
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =nix/nixos-modules/ah-fleet-hub.nix:121-122=, :184-187, :1916
+  :spec: =specs/One-Click-Cloud-Launchers.md:103=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The layout gives =acme/= as "(0700, nginx/caddy)". The module creates it
+  owned by the hub account (ah-fleet-hub.nix:121-122, :184-187, and
+  =layoutScriptWith [acmeDirectory]= at :1916).
+
+* Expected
+
+  The spec's layout and the module agree on the owner.
+
+* Reproduction / test idea
+
+  Compare the module's =acmeDirectory= ownership with the spec's layout table,
+  or run =stat= on the directory in the appliance VM test.

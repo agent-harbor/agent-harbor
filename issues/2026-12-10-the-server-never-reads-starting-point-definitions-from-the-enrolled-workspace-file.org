@@ -1,0 +1,53 @@
+#+TITLE: The server never reads starting-point definitions from the enrolled workspace file, so file-defined starting points are not listed or prepared
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-server/src/handlers/named_starting_points.rs:85-100= (and module doc :14-18), =crates/ah-rest-server/src/named_starting_point_maintenance.rs:414-439=, =crates/ah-project-materializer/src/snapshots.rs=
+  :spec: =specs/Named-Starting-Points.md:149=, :339; NSP-AREQ2 (:21-24)
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Spec line 149 says the REST server reads the workspace file as it stands at
+  the accepted commit: the resolution snapshot of that commit records the
+  file's =[starting-points]= table, and the server reads that record with the
+  DB workspace layer above it. "The definitions the server lists, and
+  maintenance prepares, are therefore the same whether a definition lives in
+  the workspace file, in the DB layer, or in both." Line 339 repeats this for
+  maintenance.
+
+  Both server paths build the catalog from =resolve_database_configuration=
+  alone, that is from the DB layers: the REST handler at
+  named_starting_points.rs:85-100 and maintenance at
+  named_starting_point_maintenance.rs:414-439. Both module docs still say the
+  server reads only the DB workspace layer "because the server has no checkout
+  of the workspace file". The materializer's snapshot record (snapshots.rs)
+  carries no =[starting-points]= table. A definition committed to the
+  workspace file is therefore invisible to =ah starting-points
+  list/show/resolve --workspace= and to =GET /api/v1/workspaces/{id}/starting-
+  points=, and maintenance never prepares it. That breaks NSP-AREQ2's
+  "defining a starting point … results in a prepared, current starting point".
+
+  The spec paragraph was rewritten as current behaviour on 2026-11-30
+  (7db28b2737). No later change touches the handler, the worker, catalog.rs or
+  snapshots.rs.
+
+* Expected
+
+  The snapshot recorder stores the workspace file's =[starting-points]= table
+  with the resolution snapshot, and the REST handler and maintenance read it
+  under the DB workspace layer. Until then the spec says definitions come from
+  the DB layer only.
+
+* Reproduction / test idea
+
+  Enroll a workspace whose workspace file defines =[starting-points.web]=,
+  with no DB layer: =GET /api/v1/workspaces/{id}/starting-points= should list
+  =web=; today =startingPoints= is empty and maintenance-status has no =web=
+  key.

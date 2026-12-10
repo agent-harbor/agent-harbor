@@ -1,0 +1,29 @@
+#+TITLE: Cloud launchers provision a 30 GiB (50 GiB on OCI) root volume where the spec says 20 GiB
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =packaging/cloud-launchers/aws/cloudformation.yaml:197=, =terraform/aws/main.tf:82=, =terraform/gcp/main.tf:90=, =terraform/azure/main.tf:158=, =terraform/oci/main.tf:152=, =nix/ah-oss-hub-appliance.nix:115=
+  :spec: =specs/One-Click-Cloud-Launchers.md:65=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec's volume layout gives the root OS volume as 20 GiB. The image is 20
+  GiB (ah-oss-hub-appliance.nix:115), but the launchers provision 30 GiB on
+  AWS, GCP and Azure and 50 GiB on OCI.
+
+* Expected
+
+  The spec states the sizes the launchers use (with the reason), or the
+  launchers use 20 GiB.
+
+* Reproduction / test idea
+
+  Doc check; =rg -n 'volume_size|disk_size_gb|boot_volume_size'
+  packaging/cloud-launchers=.

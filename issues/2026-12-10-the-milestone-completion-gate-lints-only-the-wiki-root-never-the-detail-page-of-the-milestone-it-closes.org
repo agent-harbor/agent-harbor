@@ -1,0 +1,51 @@
+#+TITLE: The milestone completion gate lints only the wiki root, never the detail page of the milestone it closes
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/milestone.rs= (=complete_milestone= gate 1, =check_milestone=); =crates/ah-cli/src/lint.rs= (=run_with_context=)
+  :severity: medium
+  :spec_refs: specs/Milestones-Files.md:1239@18049258 specs/Milestones-Files.md:245@18049258
+  :code_refs: crates/ah-cli/src/milestone.rs:601@18049258 crates/ah-cli/src/milestone.rs:402@18049258 crates/ah-cli/src/lint.rs:229@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  let lint_args = crate::lint::LintArgs { files: vec![path.clone()], ... };
+  #+end_example
+
+  =path= is the resolved plan file. For an indexed wiki root, the lint
+  expands only directories, so only the root is linted. The
+  milestone's =*** Deliverables= / =*** Verification= body is on the
+  detail page, and so are its =verification.entry= errors (missing
+  =description=, an invalid status verb, an empty
+  =falsifying_mutation=), its =milestone.required= errors and any
+  =#+PROPERTY:= lines. None of that is checked before
+  =:status: completed= is written.
+
+  Gate 2 still re-parses =addressed:= lines, but the rest of the
+  page's schema rules never run. An inline plan with the same defects
+  is blocked, so the gate is weakest for the layout the spec
+  recommends.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"=ah milestone complete=": it "runs =ah lint=
+  plus the =ah milestone check= gates … and *only if all gates pass*
+  flips the milestone's =:status:=". §"Wiki plans": milestone bodies
+  "MUST live only on the detail page".
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: an indexed wiki root
+  plus a detail page whose Verification entry has no =description=
+  and has =status: passing=. =ah lint <detail>= reports the error;
+  =ah milestone complete M0 <root>= passes gate 1 and closes M0.
+
+* Suggested direction
+
+  Gate 1 lints the root plus the detail page of every milestone the
+  gate judges: the target for =complete=, and every completed
+  milestone for =check=.

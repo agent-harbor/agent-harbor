@@ -1,0 +1,36 @@
+#+TITLE: Milestone =:last_updated:= is checked only for shape, so =2026-02-30= lints clean
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =ah-lib/specs/milestones-file.schema.toml= (rule =document.last-updated=)
+  :severity: low
+  :spec_refs: specs/Milestones-Files.md:1223@18049258
+  :code_refs: ah-lib/specs/milestones-file.schema.toml:116@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  assert = '.value | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")'
+  #+end_example
+
+  =:last_updated: 2026-02-30= and =2026-13-45= pass. The same schema
+  already defines a strict =calendar_date= check, used for
+  =spec-changes.record=.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Structure Validation": "=last_updated= is a
+  valid date" (YYYY-MM-DD).
+
+* Evidence
+
+  Read from the schema at 18049258. Reproduction: set
+  =:last_updated: 2026-02-30= and run =ah lint=. No error is reported.
+
+* Suggested direction
+
+  Reuse the schema's =calendar_date= predicate in
+  =document.last-updated=.

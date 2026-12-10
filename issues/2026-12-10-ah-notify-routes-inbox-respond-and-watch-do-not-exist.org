@@ -1,0 +1,31 @@
+#+TITLE: =ah notify routes|inbox|respond|watch= do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-cli/src/notify_cmd.rs:36-48= (=NotifyCommands=)
+  :spec: =specs/Notification-Routing.md:1673-1695= (CLI Integration), :1054
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec's CLI has =ah notify routes list|add|rm|test=, =ah notify inbox=,
+  =ah notify respond= and =ah notify watch=. Line 1054 says =ah notify routes
+  add --match-kind= "already takes" a spelling.
+
+  =NotifyCommands= has only =show=, =ack= and =source-token=. =rg 'match-
+  kind|notification-routes' crates/ah-cli/src= finds nothing.
+
+* Expected
+
+  The subcommands exist, or the spec marks them as planned and stops saying
+  they already take a spelling.
+
+* Reproduction / test idea
+
+  =ah notify routes list= fails today with "unrecognized subcommand".

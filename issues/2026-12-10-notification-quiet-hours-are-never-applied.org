@@ -1,0 +1,36 @@
+#+TITLE: Notification quiet hours are never applied: a Low or Medium notification at night still rings the screen, pushes and texts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/router.rs:420-605= (=publish_inner=, =select_sinks=)
+  :spec: =specs/Notification-Routing.md:1440-1458= (Quiet Hours), :455-456, Verification Points 7 and 21
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec makes quiet hours "a global filter … that runs before route
+  evaluation". During quiet hours a notification below the override urgency is
+  "NOT pushed to any push/SMS sinks" and only lands in the inbox.
+
+  The router has no quiet-hours step: =publish_inner= and =select_sinks=
+  resolve routes and deliver at any hour. Nothing in =crates/ah-notification-
+  routing= or =crates/ah-rest-server= parses a quiet-hours setting. The only
+  quiet-hours code is the legacy =crates/ah-core/src/status_reporter.rs:120=,
+  which the router does not use.
+
+* Expected
+
+  Quiet hours are configured as the spec says and applied before route
+  evaluation, with the urgency override.
+
+* Reproduction / test idea
+
+  A router test with quiet hours covering "now", a push subscription and a
+  =Medium= notification: the push provider mock receives nothing, and the
+  inbox holds the notification. Today the push is sent.

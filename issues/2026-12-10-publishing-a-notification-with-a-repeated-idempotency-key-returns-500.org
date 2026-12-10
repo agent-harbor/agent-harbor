@@ -1,0 +1,37 @@
+#+TITLE: Publishing a notification with an =idempotency_key= already used returns 500, not the existing notification
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/router.rs:420-422= (=publish_inner= → =create_notification=), store.rs:470-472= (unique index)
+  :spec: =specs/Notification-Routing.md:1748-1750= (Verification Point 15), :1360
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Verification Point 15: publishing twice with the same =idempotency_key=
+  returns the existing notification and creates no second one.
+
+  =publish_inner= calls =store.create_notification= first, without looking for
+  an existing key. The unique index =notifications_idempotency (org_id,
+  idempotency_key)= rejects the insert, the error surfaces as
+  =StoreError::Db=, and the handler answers =500=. Only the source-token
+  publish path (source_publish.rs:347-365) and a few in-process publishers
+  (workspace_breaker_escalation.rs, budget_pause.rs) look the key up
+  themselves.
+
+* Expected
+
+  The router looks the key up, or catches the unique violation, and returns
+  the existing notification (=200=) for a repeat.
+
+* Reproduction / test idea
+
+  POST =/api/v1/notifications= twice with the same =idempotency_key= and no
+  source token. The second call should return the first notification's id;
+  today it returns 500.

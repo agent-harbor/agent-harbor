@@ -1,0 +1,43 @@
+#+TITLE: The untrusted =<participant_message>= envelope has no =thread= attribute, so the agent cannot tell which channel thread a sender spoke in
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-api-contract/src/types.rs= (=render_attributed_message=, =ParticipantOrigin=)
+  :severity: low
+  :spec_refs: specs/Multi-Participant-Sessions.md:234@18049258
+  :code_refs: crates/ah-rest-api-contract/src/types.rs:1147@18049258 crates/ah-rest-api-contract/src/types.rs:876@18049258
+  :END:
+
+* Observed
+
+  =render_attributed_message= opens the untrusted envelope with =from=,
+  =kind= and =trust=, then adds =channel= and =peer_session= when they
+  are known. =ParticipantOrigin= has the fields =channel=,
+  =platform_handle=, =peer_session_id= and =peer_host=; it has no
+  thread. No =thread== attribute is ever emitted.
+
+* Expected
+
+  [[file:../specs/Multi-Participant-Sessions.md][Multi-Participant-Sessions.md]] §"3. Per-message attribution envelope":
+
+  #+begin_example
+  <participant_message from="@stranger" kind="channel" trust="untrusted" channel="matrix" thread="...">
+  #+end_example
+
+  For a session bound to more than one thread on a channel, the thread
+  tells the agent which conversation an untrusted message belongs to.
+
+* Evidence
+
+  Inferred from source at =agents= 18049258 (the two symbols above).
+  Test idea: a =ChannelParticipant= with a thread id in its origin,
+  rendered untrusted, should carry =thread="<id>"=. Today the origin
+  cannot hold one.
+
+* Suggested direction
+
+  Add the thread to =ParticipantOrigin= where the channel relay
+  resolves it, and emit it escaped like the other attributes. Or
+  remove it from the spec's example if a thread is never needed.

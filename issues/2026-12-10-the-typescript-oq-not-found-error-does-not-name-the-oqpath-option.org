@@ -1,0 +1,34 @@
+#+TITLE: The TypeScript "oq not found" error does not name the =oqPath= option
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =js-libs/milestones-file/src/oq.ts= (=OqNotFoundError=)
+  :severity: low
+  :spec_refs: specs/Milestones-Files.md:1153@18049258
+  :code_refs: js-libs/milestones-file/src/oq.ts:75@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  `The oq CLI was not found (tried to run "${command}"). ... Enter the project dev shell (\`nix develop\`), put oq on PATH, or set ${OQ_BIN_ENV} to the oq executable.`
+  #+end_example
+
+  The message names =PATH= and =AH_OQ_BIN= but not the =oqPath=
+  option. It also sends users to =nix develop=, which the repository's
+  AGENTS.md has replaced with Repro.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"oq": "TypeScript runs the executable named
+  by an explicit =oqPath= option, else by the =AH_OQ_BIN= environment
+  variable, else =oq= resolved from =PATH=; when none can be started
+  it fails with an error that names all three."
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: with =AH_OQ_BIN= empty
+  and no =oq= on =PATH=, call =parseStatusFile('…')= and inspect
+  =err.message=.

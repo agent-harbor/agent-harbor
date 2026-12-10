@@ -1,0 +1,31 @@
+#+TITLE: Notification-Routing.md's own =channel:telegram:bot1= reach target can never resolve
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/reach.rs:213-215=, =crates/ah-rest-server/src/notification_reach.rs:157-171=
+  :spec: =specs/Notification-Routing.md:762= vs :353
+  :class: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Line 762 gives the reach-order example =channel:telegram:bot1=. Line 353
+  says channel sinks register as =communication_channel:<type>=, one per type.
+  reach.rs maps the target to =communication_channel:telegram:bot1=, and
+  notification_reach.rs registers only =communication_channel:telegram=, so
+  the target is always skipped.
+
+* Expected
+
+  Either channel sinks register per instance, or the example and the target
+  grammar are =channel:<type>=.
+
+* Reproduction / test idea
+
+  Set reach order =["channel:telegram:bot1"]= with a Telegram channel
+  connected: the walk delivers to it. Today it skips it.

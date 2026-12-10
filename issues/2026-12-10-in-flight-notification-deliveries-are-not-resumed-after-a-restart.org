@@ -1,0 +1,31 @@
+#+TITLE: In-flight notification deliveries are not resumed after a restart
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/router.rs=, =store.rs=, =reaper.rs= (no startup recovery)
+  :spec: =specs/Notification-Routing.md:1743-1744= (Verification Point 13), :1164
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Verification Point 13 says pending deliveries resume their state machine on
+  startup, and line 1164 describes publishing as a dispatch enqueue. Delivery
+  runs synchronously inside =publish=, and nothing on startup re-drives
+  =Pending= or =Sent= deliveries. Only =notification_escalations= rows resume
+  (escalation.rs).
+
+* Expected
+
+  Startup re-drives unfinished deliveries, or the spec narrows Verification
+  Point 13 to escalations.
+
+* Reproduction / test idea
+
+  Persist a notification with a =Pending= delivery, start the router on that
+  store, and assert that the delivery is attempted.

@@ -1,0 +1,40 @@
+#+TITLE: The =#+PROPERTY:= prohibition is enforced only before the first heading, though Milestones-Files.md says "anywhere in the file"
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/lint/parser.rs= (=preamble_inline_properties=)
+  :severity: low
+  :spec_refs: specs/Milestones-Files.md:1173@18049258 specs/Milestones-Files.md:1163@18049258
+  :code_refs: crates/ah-cli/src/lint/parser.rs:389@18049258
+  :END:
+
+* Observed
+
+  #+begin_example
+  if first_heading.is_some_and(|heading| line >= heading) { continue; }
+  #+end_example
+
+  =#+PROPERTY:= lines after the first heading are not reported. The
+  function's doc comment acknowledges this: "rule 4 says 'anywhere in
+  the file'; widening the scope is a separate, recorded change".
+  =issues/= and =milestones/= hold no such record.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Structure Validation": "No =#+PROPERTY:=
+  lines are allowed anywhere in the file (except in code blocks)".
+  The same spec's schema section says the rule is "evaluated … over
+  =oq='s keyword data for the document preamble", so the spec also
+  contradicts itself on scope.
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: put
+  =#+PROPERTY: foo bar= after =* Introduction=. =ah lint= stays clean.
+
+* Suggested direction
+
+  Pick one scope and make the spec and the lint agree: whole file
+  outside literal examples, or preamble only.

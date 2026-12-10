@@ -1,0 +1,92 @@
+#+TITLE: The fleet-requirements-unmet 409 carries no =requirements= object, so a client cannot read which OS or host is short
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-server/src/error.rs= (=ServerError::FleetRequirementsUnmet= → =ProblemDetails=), =crates/ah-rest-api-contract/src/fleet.rs= (=FleetRequirementsError=, =UnmetRequirement=)
+  :severity: medium
+  :spec_refs: specs/Multi-OS-Testing.md:143@18049258 specs/REST-Service/API.md:1364@18049258
+  :code_refs: crates/ah-rest-server/src/error.rs:860@18049258 crates/ah-rest-server/src/error.rs:988@18049258 crates/ah-rest-api-contract/src/fleet.rs:536@18049258 crates/ah-rest-api-contract/src/fleet.rs:553@18049258
+  :END:
+
+* Observed
+
+  =POST /api/v1/tasks= with a =fleet= the executors cannot satisfy
+  returns =409=. The body is a plain problem document built in
+  =ServerError::to_problem_details= (the =FleetRequirementsUnmet= arm):
+
+  #+begin_example
+  ProblemDetails {
+      problem_type: "https://docs.example.com/errors/fleet-requirements-unmet".to_string(),
+      title: "Fleet Requirements Unmet".to_string(),
+      status: Some(StatusCode::CONFLICT.as_u16()),
+      detail,            // "<requirement>: <reason>; Unavailable hosts: a, b"
+      errors: Default::default(),
+  }
+  #+end_example
+
+  The structured =FleetRequirementsError= (=unmet=,
+  =unavailable_hosts=, =available_hosts=) is flattened into the
+  =detail= string and then dropped. =IntoResponse for ServerError=
+  gives its own structured body to =BudgetExhausted=,
+  =NoMatchingExecutor=, =AdmissionRefused= and others, but not to
+  this error. In addition:
+  - the =type= URI is =docs.example.com=, not =docs.agent-harbor.com=;
+  - the =title= differs from the specified one;
+  - =UnmetRequirement= is ={requirement, reason}= strings, not
+    ={os, required, available}=, and the hosts are bare name strings,
+    not ={name, reason, currentSession}= / ={name, os, status}=
+    objects.
+
+  The e2e test (=crates/ah-rest-server/tests/fleet_task_control_e2e_tests.rs=,
+  the unsatisfiable-shape test) only checks that the title mentions
+  "fleet" or "requirement" and that =detail= mentions the host, so it
+  passes on the flattened body.
+
+* Expected
+
+  [[file:../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]] §"Error Handling" and
+  [[file:../specs/REST-Service/API.md][REST-Service/API.md]] (the =409 Conflict= example under task
+  creation with =fleet=) both specify:
+
+  #+begin_example
+  {
+    "type": "https://docs.agent-harbor.com/errors/fleet-requirements-unmet",
+    "title": "Fleet requirements cannot be satisfied",
+    "status": 409,
+    "detail": "Required minimum of 1 macOS host but none available",
+    "requirements": {
+      "unmet": [{ "os": "macos", "required": 1, "available": 0 }],
+      "unavailableHosts": [{ "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }],
+      "availableHosts": [{ "name": "linux-build-01", "os": "linux", "status": "available" }]
+    }
+  }
+  #+end_example
+
+  Multi-OS-Testing.md says this "enables UIs to show users which
+  executors are available and warn if requirements cannot be met";
+  the flattened string does not allow that without parsing prose.
+
+* Evidence
+
+  Inferred from source at =agents= 18049258. The =FleetRequirementsUnmet=
+  arm of the problem-details mapping is in
+  =crates/ah-rest-server/src/error.rs=, and =IntoResponse for
+  ServerError= in the same file has no special case for it. The types
+  are in =crates/ah-rest-api-contract/src/fleet.rs=
+  (=FleetRequirementsError=, =UnmetRequirement=).
+
+  Test idea: extend the unsatisfiable-shape e2e test to assert
+  =body["type"] == "https://docs.agent-harbor.com/errors/fleet-requirements-unmet"=
+  and =body["requirements"]["unmet"][0]= =={"os":"linux","required":100,"available":2}=.
+  It fails today.
+
+* Related
+
+  - Many other problem types in =crates/ah-rest-server/src/error.rs=
+    use =docs.example.com=, and so do parts of REST-Service/API.md
+    itself (for example the =validation= example). This issue covers
+    only the fleet error that both specs pin to =docs.agent-harbor.com=.
+  - =milestones/Multi-OS-Testing.status.md= (the REST fleet task
+    control milestone) marks "409 with unmet details" done.

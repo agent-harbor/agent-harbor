@@ -1,0 +1,51 @@
+#+TITLE: Cloud-launcher templates create the instance for TLS inputs that the boot-time selector refuses, so the hub never starts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =packaging/cloud-launchers/aws/cloudformation.yaml:86-98=, =terraform/*/main.tf= preconditions (e.g. =terraform/aws/main.tf:104-110=), =azure/main.bicep:153=, =hetzner/launch-hcloud.sh:164-168=
+  :spec: =specs/One-Click-Cloud-Launchers.md:439-441=, :990-991
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec says a launcher refuses, before any instance exists, what the
+  selector refuses: ACME without both a domain and an email, a certificate
+  without a key or the reverse, a relative path (:439-441), and in general "a
+  launcher refuses what the module would refuse" (:990-991).
+
+  The launchers fall short:
+  - The CloudFormation template's only rule is =AcmeNeedsEmail=, which
+    applies only when =PublicDomain= is set. A lone =CustomCertificateFile=
+    or =CustomKeyFile=, =TlsMode=acme= with no domain, and =TlsMode=custom=
+    with no files all pass.
+  - The Terraform modules, Bicep and the Hetzner script refuse a lone
+    certificate or key, but not a forced =acme= with no domain or a forced
+    =custom= with no files.
+  - Bicep accepts a relative certificate path; it has only a character
+    denylist.
+  - No template enforces the 253-character domain limit.
+
+  =LauncherParams::validate= (=crates/ah-cloud-
+  bootstrap/src/launcher.rs:394-478=) refuses all of these, but only the crate
+  path is tested (cloud_launchers_validation.rs). The stack completes, and
+  =ah-hub-selection= then fails closed at first boot, leaving a paid instance
+  that serves nothing.
+
+* Expected
+
+  Each template and module carries the same refusals as
+  =LauncherParams::validate=, and a parity test runs the same invalid inputs
+  through each template's validation.
+
+* Reproduction / test idea
+
+  =terraform plan -var tls_mode=acme -var acme_email=a@b.c= with an empty
+  =public_domain= in =terraform/aws= should fail; today it plans cleanly. In
+  CloudFormation, a stack with =CustomCertificateFile=/etc/ah/x.crt= and no
+  key validates.

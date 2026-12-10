@@ -1,0 +1,38 @@
+#+TITLE: The cloud-launcher guide and spec describe recovering a hub onto a retained data volume, but no launcher takes an existing volume
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =packaging/cloud-launchers/= (every template and module; e.g. =terraform/aws/main.tf:127=, =aws/cloudformation.yaml:124-133=), =docs/guides/self-hosted-cloud-launchers.md:259-261=
+  :spec: =specs/One-Click-Cloud-Launchers.md:858-874=
+  :class: MISSING
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec (:858-874, not marked planned) says every launcher "takes an
+  optional input naming an existing data volume (=existing_data_volume_id= …
+  =ExistingDataVolumeId=)". With it, the launcher attaches that volume instead
+  of creating one. The user guide (:259-261) tells operators to "launch again
+  with the existing volume named".
+
+  No template or module has such an input: =rg -i existing.?data.?volume
+  packaging/= finds nothing, and every launcher creates its own data volume
+  unconditionally. The work is milestone M8, still =planned=
+  (milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org:645-663). An
+  operator following the guide after losing an instance or a Terraform state
+  has no documented way back onto the volume.
+
+* Expected
+
+  Until M8 lands, the spec section is marked planned and the guide does not
+  offer the procedure. Alternatively, M8 lands.
+
+* Reproduction / test idea
+
+  =terraform plan -var existing_data_volume_id=vol-x= in =packaging/cloud-
+  launchers/terraform/aws= fails with "undeclared variable".

@@ -1,0 +1,42 @@
+#+TITLE: Plan extraction accepts a duplicate index ID, an unknown =:current_milestone:= and a detail page with several milestones
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/milestone.rs= (=resolve_wiki_milestones=, =parse_detail_milestone=); =js-libs/milestones-file/src/parser.ts=
+  :severity: medium
+  :spec_refs: specs/Milestones-Files.md:297@18049258
+  :code_refs: crates/ah-cli/src/milestone.rs:1787@18049258 crates/ah-cli/src/milestone.rs:1879@18049258 js-libs/milestones-file/src/parser.ts:1089@18049258
+  :END:
+
+* Observed
+
+  - =resolve_wiki_milestones= has no duplicate-ID check for a
+    file-backed index (the split-directory path does have one). An
+    index listing =M1= twice yields M1 twice, and it is implemented
+    twice.
+  - =parse_detail_milestone= filters to the expected ID, so a detail
+    page with =** M1:= and =** M2:= is accepted for M1. The TS parser
+    checks only the count of matching IDs.
+  - No reader checks =:current_milestone:= against the extracted list
+    (=rg current_milestone crates/ah-cli/src/implement.rs ah-lib/loops=).
+    =:current_milestone: M99= is accepted.
+
+* Expected
+
+  [[file:../specs/Milestones-Files.md][Milestones-Files.md]] §"Ordered Milestone Extraction": "Reject the
+  plan before launching agents if: an ID is duplicated in the
+  execution index; … the detail page does not contain exactly one
+  executable milestone body with the same ID; … =:current_milestone:=
+  names an ID absent from the extracted list."
+
+  The "☐ Not implemented: M45" marker in that section follows the
+  dependency-gating paragraph, not these rules, and M45 does not cover
+  them.
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: a =* Milestone Index=
+  with two rows =| M1 | [[./p.milestones.org]] |=.
+  =ah milestone list= prints M1 twice instead of rejecting the plan.

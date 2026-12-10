@@ -1,0 +1,45 @@
+#+TITLE: Milestones-Files.md marks =:executive_summary:= and =:depends_on:= Required, but its validation rules, the schema and the scaffolder do not require them
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =specs/Milestones-Files.md= (Mandatory Properties tables vs Structure Validation); =ah-lib/specs/milestones-file.schema.toml=; =crates/ah-cli/src/milestone.rs= (=ah milestone create=)
+  :severity: low
+  :spec_refs: specs/Milestones-Files.md:381@18049258 specs/Milestones-Files.md:397@18049258 specs/Milestones-Files.md:1177@18049258
+  :code_refs: ah-lib/specs/milestones-file.schema.toml:108@18049258 crates/ah-cli/src/milestone.rs:216@18049258
+  :END:
+
+* Observed
+
+  - The schema's =document.properties= requires only
+    =["next_steps", "last_updated", "current_milestone"]=;
+    =milestone.required= checks =:status:= and the two subsections.
+  - =ah milestone create= writes no =:executive_summary:=. In the
+    single-file layout and in the wiki index stubs it writes no
+    =:depends_on:= either. It does write an unspecified
+    =:status: active= into =* Document=.
+  - A file without =:executive_summary:=, or a milestone without
+    =:depends_on:=, lints clean. 198 of the 225
+    =milestones/*.milestones.org= files carry =:executive_summary:=.
+
+* Expected
+
+  The spec contradicts itself. Its Mandatory Properties tables mark
+  =:executive_summary:= (Document) and =:depends_on:= (Milestone) as
+  Required "Yes". Its own §"Structure Validation" rule 1 and the
+  schema-declared required keys list only =:next_steps:=,
+  =:last_updated:= and =:current_milestone:= for the document, and
+  only =:status:= for a milestone.
+
+* Evidence
+
+  Read from source at 18049258: =milestones-file.schema.toml=
+  (=document.properties=, =milestone.required=), the =create= templates
+  in =crates/ah-cli/src/milestone.rs=. Reproduction: =ah lint= a
+  minimal file that omits both properties; it reports no error.
+
+* Suggested direction
+
+  Decide which is right. Either the tables say "No" (matching the
+  schema), or the schema and the scaffolder require both properties.

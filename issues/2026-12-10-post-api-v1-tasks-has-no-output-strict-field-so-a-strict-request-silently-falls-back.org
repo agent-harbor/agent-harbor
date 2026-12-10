@@ -1,0 +1,48 @@
+#+TITLE: =POST /api/v1/tasks= has no =output.strict= field, so a strict request is accepted and silently falls back
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-rest-api-contract/src/types.rs:2116= (=OutputConfig=)
+  :spec: =specs/Output-Modes.md:48= (§ Strict mode), =specs/REST-Service/API.md:1149=
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  [[file:../specs/Output-Modes.md][Output-Modes.md]] § Strict mode (line 48) and
+  [[file:../specs/REST-Service/API.md][API.md]] line 1149: a caller passes
+  ="output.strict": true= and the server returns =400 Bad Request= when the
+  requested format/flavor combination cannot be honoured natively, instead of
+  falling back.
+
+  =OutputConfig= (=crates/ah-rest-api-contract/src/types.rs:2116-2125=) has
+  only =format=, =flavor= and =nonInteractive=. It is not
+  =deny_unknown_fields=, so ="strict": true= is dropped during
+  deserialization. Nothing in =crates/ah-rest-server= or =ah-core= reads a
+  strict flag. A strict request is therefore accepted and runs with
+  whatever fallback the launch makes. For example, =ah-core/src/agent_executor.rs:1008=
+  launches the native agent when there is no ACP command even though
+  =flavor: "ah"= was asked for.
+
+  The CLI half (=--strict-output-spec= is parsed into
+  =AgentStartArgs.strict_output_spec=, =crates/ah-cli/src/agent/start.rs:3935=,
+  and never read) is claimed by the ah-3p-b audit (Copilot CLI spec:319). It
+  is the same missing feature on the other surface.
+
+* Expected
+
+  =OutputConfig= carries =strict: bool= (default =false=). With =strict: true=
+  and a combination the selected agent cannot honour natively, the request
+  fails with =400= and a problem body naming the combination.
+
+* Reproduction / test idea
+
+  A contract test: deserialize ={"format":"json","flavor":"ah","nonInteractive":false,"strict":true}=
+  into =OutputConfig= and round-trip it. Today =strict= is lost. A REST
+  test: create a task for an agent with no ACP command, with
+  =output: {flavor: "ah", strict: true}=, and expect =400=. Today it is
+  created.

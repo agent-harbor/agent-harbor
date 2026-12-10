@@ -1,0 +1,72 @@
+#+TITLE: =ah agent followers slurp= takes one positional fileset name, not the specified =--fileset-data= / =--fileset= / =--fileset-file= list
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/agent/followers.rs= (=FollowersSlurpArgs=, =FilesetDefinition=)
+  :severity: medium
+  :spec_refs: specs/Multi-OS-Testing.md:177@18049258
+  :code_refs: crates/ah-cli/src/agent/followers.rs:298@18049258 crates/ah-cli/src/agent/followers.rs:340@18049258
+  :END:
+
+* Observed
+
+  =FollowersSlurpArgs= accepts:
+  - an optional positional =<FILESET>=, the name of *one* fileset
+    defined in the fleet configuration;
+  - =--path <PATH>=, an ad-hoc remote path, used when no fileset is
+    named;
+  - =--dest <DIR>=, one destination root for the whole call;
+  - =--json= and the shared selector/config flags.
+
+  No option accepts an inline fileset or a fileset file, and a call
+  cannot request more than one fileset. The fileset record
+  (=FilesetDefinition=, =serde(rename_all = "kebab-case")=) names its
+  destination field =destination=, not =dest=. Its =required= is
+  documented as "must produce at least one file per host".
+
+* Expected
+
+  [[file:../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]] §"Fetching files from followers":
+
+  #+begin_quote
+  This is done through the =ah agent followers slurp= command which takes a list of file sets.
+  … dest: destination folder path where the downloaded files will appear
+
+  =--fileset-data=<data>= accept a fileset in URL-encoded form
+  =--fileset <name>= expects the fileset to be registered by name in the configuration files
+  =--fileset-file=<path>= loads the fileset from a file. Supported file formats are TOML and JSON.
+  #+end_quote
+
+  The same section says each fileset may name a different destination
+  ("a different destination folder can be specified for each requested
+  file set"). It also says that by default a fileset is optional and
+  that "typically … a single follower will respond", which reads as
+  "required" meaning "at least one follower", not "every host".
+
+  =--path= is not in the spec (UNSPECIFIED). Neither the spec nor
+  [[file:../specs/CLI.md][CLI.md]] documents it.
+
+* Evidence
+
+  Inferred from source at =agents= 18049258: =FollowersSlurpArgs= and
+  =FilesetDefinition= in =crates/ah-cli/src/agent/followers.rs=.
+  =milestones/Multi-OS-Testing.status.md= (the =ah agent= subcommands
+  milestone) marks slurp complete and verifies it only through
+  =slurp --path=.
+
+  Test idea: =ah agent followers slurp --fileset-file f.toml --fileset other=
+  against two mock followers. Today clap rejects both flags as
+  unknown arguments.
+
+* Suggested direction
+
+  Either implement the three repeatable fileset sources and per-fileset
+  =dest=, or narrow the spec to the single-fileset form and document
+  =--path= and the meaning of =required=. Which one is right depends
+  on whether a multi-fileset slurp is still wanted.
+
+* Related
+
+  - =specs/Multi-OS-Domain.schema.json= (the fileset descriptor).

@@ -1,0 +1,46 @@
+#+TITLE: A one-shot request has no =provider= input, so a caller cannot name its =[[llm-provider]]= through the call
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-llm-oneshot/src/request.rs:52-69= (=OneShotRequest=), =crates/ah-llm-oneshot/src/launch.rs:20-30= (=Launcher.launch_args=)
+  :spec: =specs/One-Shot-LLM-Calls.md:67,302-317= (§ Inputs, § A configured provider as the proxy's upstream)
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The spec's input table (line 67) has =provider=: "an =[[llm-provider]]=
+  entry of the user's own, the proxy's upstream for the launch". § A
+  configured provider (lines 302-317) says that when the caller's
+  configuration names one (=contextual_pass_provider=, =[router]
+  llm-provider=), the launch carries =--llm-api <name>=.
+
+  =OneShotRequest= (=request.rs:52-69=) has =principal=, =purpose=, =agent=,
+  =model=, =system=, =input=, =answer=, =deadline= and =context=. It has no
+  =provider=. The only way to reach =--llm-api= is the process-wide
+  =Launcher.launch_args= (=launch.rs:24-26=, whose doc gives =--llm-api <url>=
+  as an example). That setting is fixed when the =OneShot= caller is built,
+  not per call. Two callers that share one =OneShot=, voice strategy 4 and the
+  router, each with its own provider key, therefore cannot each pin their own
+  provider.
+
+  This is separate from the recorded issue
+  =2026-12-09-a-launch-pinned-to-an-llm-provider-drops-its-api-style-so-the-proxy-cannot-convert-for-it.org=.
+  That issue is about the type that a pinned launch loses. This one is about
+  the call having no way to pin a provider at all.
+
+* Expected
+
+  =OneShotRequest= carries =provider: Option<String>= (the =[[llm-provider]]=
+  name), and =launch::plan= adds =--llm-api <name>= for that call. The warm key
+  includes the provider.
+
+* Reproduction / test idea
+
+  A =launch::plan= unit test: a request with =provider = Some("node")= yields
+  =--llm-api node= before =--prompt-file=, and a request without it yields
+  no =--llm-api=.

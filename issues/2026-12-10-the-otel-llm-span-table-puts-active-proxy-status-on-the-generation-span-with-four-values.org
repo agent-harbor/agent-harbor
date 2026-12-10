@@ -1,0 +1,34 @@
+#+TITLE: The OTel spec's LLM-span table puts =ah.active_proxy.status= and =rule_id= on the generation span with four values; its child-span text and the code use the transaction span and six
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: low
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-active-proxy/src/telemetry.rs:105-129=, =crates/llm-api-proxy/src/metrics/mod.rs:647-723=
+  :spec: =specs/OpenTelemetry-Observability-Export.md:256-257= vs the =ah.active_proxy.transaction= attribute list that follows
+  :class: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  The LLM span table lists =ah.active_proxy.status= (4 values) and
+  =ah.active_proxy.rule_id= on the generation span. The child-span section
+  puts them on =ah.active_proxy.transaction= with 6 values (including
+  =blocked= and =discarded=) plus =decision=, =rule_revision= and
+  =pipeline_revision=. The code follows the child-span text (active-proxy
+  telemetry.rs:105-129), and =export_llm_span= sets no =ah.active_proxy.*=.
+  That the transaction span is missing in production is already recorded in
+  =issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-
+  span.org=.
+
+* Expected
+
+  The table drops the two rows, or points to the transaction span with its six
+  values.
+
+* Reproduction / test idea
+
+  Doc check.

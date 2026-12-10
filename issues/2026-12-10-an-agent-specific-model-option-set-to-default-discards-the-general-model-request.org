@@ -1,0 +1,71 @@
+#+TITLE: An agent-specific model option set to =default= discards the general =--model= request instead of deferring to it
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-cli/src/agent/start.rs= (the per-agent model precedence in the launch-config builder)
+  :severity: low
+  :spec_refs: specs/Model-Selection.md:39@18049258
+  :code_refs: crates/ah-cli/src/agent/start.rs:15264@18049258 crates/ah-cli/src/agent/start.rs:15304@18049258
+  :END:
+
+* Observed
+
+  The launch builds its model in two steps. First the agent-specific
+  option wins over the general one:
+
+  #+begin_example
+  AgentSoftware::Claude => {
+      // claude-model takes precedence over model
+      self.claude_model.clone().or_else(|| self.model.clone())
+  }
+  #+end_example
+
+  (the same shape for Codex, Copilot, Gemini, Grok, Muse, ZCode and
+  MiniMax Code). Only after that is ="default"= filtered out:
+
+  #+begin_example
+  let explicit_model = model.filter(|model| !model.trim().is_empty() && model != "default");
+  #+end_example
+
+  So =--claude-model default --model opus= (or a configuration layer
+  that sets the Claude model to =default= while the general model is
+  set) launches with *no* model. =claude_model= is =Some("default")=, so
+  =or_else= never consults =--model=, and the filter then drops
+  ="default"=. The general request is lost, and no warning says so.
+
+  An empty agent-specific value (=--claude-model ""=) behaves the same
+  way.
+
+* Expected
+
+  [[file:../specs/Model-Selection.md][Model-Selection.md]] §"What counts as a request": "The value
+  =default=, and an empty value, mean no request." An agent-specific
+  option that makes no request should leave the general =--model=
+  request in force, which then reaches the agent.
+
+* Evidence
+
+  Inferred from source at =agents= 18049258: the precedence match in
+  the launch builder (=crates/ah-cli/src/agent/start.rs=, the
+  =let model = match agent_software {= block) and the =explicit_model=
+  filter right after it. =set_initial_model_is_pinned= in the same file
+  treats each option as "no request" independently, which is
+  consistent with the spec and inconsistent with the precedence above.
+
+  Test idea: a unit test on the builder with =claude_model =
+  Some("default")= and =model = Some("opus")= that asserts the
+  resulting =AgentLaunchConfig.model= is =Some("opus")=. Today it is
+  =None=.
+
+* Suggested direction
+
+  Normalise each option (trim, map =""= and ="default"= to =None=)
+  before the =or_else= precedence, rather than after it.
+
+* Related
+
+  - [[file:../specs/Model-Selection.md][specs/Model-Selection.md]]
+  - Found by the 2026-12-10 spec-vs-implementation audit
+    (=Measurements/2026-12-10-spec-impl-audit-ah-top-6a.md=).

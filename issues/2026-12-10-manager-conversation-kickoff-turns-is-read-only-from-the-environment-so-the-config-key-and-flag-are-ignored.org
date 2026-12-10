@@ -1,0 +1,38 @@
+#+TITLE: =manager.conversation-kickoff-turns= is read only from the environment, so the config file key and the CLI flag are ignored
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-server/src/manager_conversation_reply.rs= (=kickoff_turns=); =crates/ah-cli/src/areq_ledger_settings.rs= (=configured_conversations=)
+  :severity: low
+  :spec_refs: specs/Manager-Agent.md:1063@18049258 specs/Configuration.md:2517@18049258 specs/Configuration.md:2531@18049258
+  :code_refs: crates/ah-rest-server/src/manager_conversation_reply.rs:34@18049258 crates/ah-cli/src/areq_ledger_settings.rs:321@18049258
+  :END:
+
+* Observed
+
+  =kickoff_turns= reads =std::env::var("AH_MANAGER_CONVERSATION_KICKOFF_TURNS")=
+  and otherwise uses =DEFAULT_KICKOFF_TURNS = 6=.
+  =configured_conversations= resolves the sibling keys
+  (=hide-settled-after=, =summarize-on-expiry=) from the layered
+  configuration, but has no kickoff-turns setting.
+  =rg kickoff crates= finds no other reader and no clap flag.
+  =[manager] conversation-kickoff-turns = 10= in =config.toml= is
+  silently ignored.
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ47 ("its last
+  =manager.conversation-kickoff-turns= turns inline (default 6)") and
+  [[file:../specs/Configuration.md][Configuration.md]] =[manager]= (the TOML key
+  =conversation-kickoff-turns=, the flag
+  =--manager-conversation-kickoff-turns= and the ENV, with "Precedence
+  and validation as for =event-forking-ttl=").
+
+* Evidence
+
+  Read from source at 18049258. Reproduction: set the key in the user
+  config, start =ah server=, and continue a 9-turn conversation after
+  the stickiness window. The fresh fork's kick-off prompt holds 6
+  turns, not 10.

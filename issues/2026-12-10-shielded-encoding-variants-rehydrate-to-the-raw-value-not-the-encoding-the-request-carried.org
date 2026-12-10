@@ -1,0 +1,40 @@
+#+TITLE: Shielded encoding variants share the raw value's placeholder and rehydrate to the raw value, not to the encoded form
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/llm-api-proxy/src/request_shield.rs:211-247=, =crates/llm-api-proxy/src/secret_shielding.rs:912-929=, tests at =crates/llm-api-proxy/src/request_shield.rs:1092-1160=, :1173-1225
+  :spec: =specs/Outbound-Secret-Shielding.md:328-340=
+  :class: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  Spec :328-340: "As of M5 … Each encoding variant is tokenized to a distinct,
+  representation-tagged placeholder … a base64 occurrence round-trips to the
+  base64 form, a hex occurrence to hex".
+
+  The code registers each variant "mapping to the SAME placeholder"
+  (request_shield.rs:211-247, secret_shielding.rs:912-929), and the tests
+  assert that the round trip recovers the raw secret. In a trusted session, a
+  model that writes a base64-encoded key into a file therefore writes the
+  decoded raw value, which is the silent re-decoding the spec rules out. The
+  fix is milestone M8, =planned= (milestones/Outbound-Secret-
+  Shielding.milestones.org:791-821), but the spec says it has been true since
+  M5.
+
+* Expected
+
+  Per-encoding placeholders that rehydrate to the encoding the request
+  carried, or the spec describes today's behaviour and moves the M8 text to
+  planned.
+
+* Reproduction / test idea
+
+  The milestone's pending =test_rehydration_restores_original_encoding_form=:
+  a base64 occurrence in the request, echoed in the response, rehydrates to
+  the base64 form.

@@ -1,0 +1,50 @@
+#+TITLE: Any user can list, read, acknowledge, answer and reassign another user's notifications in the same tenant
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: high (security)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =crates/ah-notification-routing/src/handlers.rs:701-779= (=list_notifications=), =get_notification=, =acknowledge_notification= (:881), =respond_notification= (:959), =reassign_notification= (:1128)
+  :spec: =specs/Notification-Routing.md:876-905= (Notifications REST; no access rule stated), compare :942-946 (push routes refuse another user)
+  :class: UNSPECIFIED
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  =GET /api/v1/notifications= takes =?recipient_user=<id>= and lists that
+  user's inbox for any caller of the tenant (handlers.rs:710-735). The
+  caller's own id is used only when the parameter is absent. =GET
+  /notifications/{id}=, =/acknowledge=, =/respond=, =/reassign= and
+  =/deliveries= look a notification up by tenant and id and never compare its
+  recipient with the calling user. The one exception is the person-answer gate
+  for person-answered notifications.
+
+  A member can therefore read another member's notifications (which can carry
+  draft text, 2FA prompts or session details), answer them on that user's
+  behalf (an =Approve= on a =DraftApproval= the other user owns), or reassign
+  them to themselves.
+
+  The spec states no rule for this, although the push-subscription routes on
+  the same page refuse "an authenticated caller naming another user"
+  (:942-946).
+
+* Expected
+
+  With REST authentication on, the notification routes act only on the
+  caller's own notifications (recipient user = caller), or on a role inbox the
+  caller holds (=recipient_role=). An admin may be allowed more, by an
+  explicit rule. Anything else gets =404= (or =403=). The spec states the rule
+  next to the push routes' rule.
+
+* Reproduction / test idea
+
+  Exploit shape (REST test, no live system): users Alice and Bob in one
+  tenant. A =DraftApproval= is published to Alice. Bob calls =GET
+  /api/v1/notifications?recipient_user=alice= and gets the draft with its id.
+  He then calls =POST /api/v1/notifications/{id}/respond= with
+  ={"kind":"draft_decision","decision":"approve"}=, or =/reassign= to himself.
+  Today both succeed and Alice's waiting =publish_and_await= receives Bob's
+  approval. The test expects an empty list and =404= on both.

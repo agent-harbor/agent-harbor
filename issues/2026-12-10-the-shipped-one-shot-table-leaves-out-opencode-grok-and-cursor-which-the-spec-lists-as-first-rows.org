@@ -1,0 +1,46 @@
+#+TITLE: The shipped one-shot table leaves out OpenCode, Grok and Cursor CLI, which the spec lists among its first rows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :severity: medium
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =180492580f71= (read from the code, not run)
+  :area: =ah-lib/agent-config/one-shot.toml= (only a =claude= row), =crates/ah-llm-oneshot/src/table.rs:17-31= (=OutputFormat=)
+  :spec: =specs/One-Shot-LLM-Calls.md:136-152= (§ The per-agent table)
+  :found_by: spec-vs-implementation audit ah-top-6b (2026-12-10)
+  :END:
+
+* Observed
+
+  One-Shot-LLM-Calls.md lines 136-146 give "the first rows" of
+  =ah-lib://agent-config/one-shot.toml= for seven agents: Claude Code, Codex,
+  Gemini CLI, agy, OpenCode 1.19.5 (=run=, =--format json=, =--agent= with no
+  tools, =--dir=), Grok 1.0.77 (=-p=, =--json-schema=, =--permission-mode plan=,
+  =--cwd=) and Cursor CLI 2026.11.10 (=-p --trust=, =--mode plan=,
+  =--workspace=). Lines 148-152 hold out only Codex, Gemini CLI and agy, and
+  give the reason: they carry the user's own instruction files.
+
+  The shipped table (=ah-lib/agent-config/one-shot.toml=) has one live row,
+  =claude=. Codex, Gemini and agy are commented out, as the spec says.
+  OpenCode, Grok and Cursor are absent, and the file says nothing about why.
+  The answer reader cannot parse their output either: =OutputFormat=
+  (=table.rs:17-31=) knows only =claude-json=, =codex-jsonl=, =gemini-json= and
+  =agy-json=. A one-shot call through any of the three fails with
+  =no_one_shot_mode= (=crates/ah-llm-oneshot/src/lib.rs:160-164=). A
+  =[router] agent = "opencode"= or =contextual_pass_agent = "cursor"=
+  therefore never answers.
+
+* Expected
+
+  One of these:
+  - The table ships the OpenCode, Grok and Cursor rows, with output readers
+    for their JSON forms.
+  - The spec says why they are held out (for example, the same instruction-file
+    leak), as it does for Codex, Gemini CLI and agy.
+
+* Reproduction / test idea
+
+  A table test: load the shipped =one-shot.toml= and assert that
+  =table.knows("opencode")=, ="grok"= and ="cursor"= hold. Or assert that the
+  spec's held-out list names every agent without a row.

@@ -1,0 +1,54 @@
+#+TITLE: A Manager cannot read a session's logs or diffs, because its token's allowlist refuses those routes (FM-AREQ7 vs FM-AREQ52)
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-server/src/manager_consent.rs= (=MANAGER_TOKEN_ALLOWLIST=, =manager_token_may_call=); =specs/Manager-Agent.md= FM-AREQ7 / FM-AREQ52
+  :severity: medium
+  :spec_refs: specs/Manager-Agent.md:114@18049258 specs/Manager-Agent.md:1180@18049258
+  :code_refs: crates/ah-rest-server/src/manager_consent.rs:640@18049258 crates/ah-rest-server/src/manager_consent.rs:686@18049258 crates/ah-rest-server/src/manager_consent.rs:938@18049258 crates/ah-cli/src/session_cmd.rs:5459@18049258 ah-lib/agents/manager/Conversation-Kickoff.md:19@18049258
+  :END:
+
+* Observed
+
+  The Manager token allowlist's doc comment says it holds "nothing
+  that returns a session's content beyond its status and event stream
+  (files, diffs, logs, LLM traffic, recording, conversation export,
+  shares)", and the list has no =/sessions/:id/logs=,
+  =/sessions/:id/diff= or =/sessions/:id/files…= entry.
+  =manager_token_may_call= fails closed with "a Manager token may not
+  call this route". Inside a Manager session, =ah session logs <id>=
+  (=fetch_session_logs=) and =ah session diff <id>= use =AH_JWT=
+  against =AH_API_BASE_URL= and get 403.
+
+  The implementation knows this. The kick-off prompt
+  (=ah-lib/agents/manager/Conversation-Kickoff.md=) tells the Manager:
+  "your credential is refused on a session's logs".
+
+* Expected
+
+  The spec contradicts itself:
+  - FM-AREQ7, operator-stated: "Managers can obtain any session's
+    logs, conversation and the diffs it produced through the CLI."
+  - FM-AREQ52, marked "approval pending": a Manager token may call
+    only an explicit allowlist, which lists the reads that
+    =ah session list=, =ah agent status=, =ah task list= and
+    =ah inbox= use, and "no secret-bearing read, no terminal, no stop
+    or delete". It does not list logs or diffs.
+
+  The code implements FM-AREQ52's narrower list and so breaks FM-AREQ7.
+
+* Evidence
+
+  Read from source at 18049258. Test idea: assert
+  =manager_token_may_call(GET, "/api/v1/sessions/S/logs")= and
+  =…/diff=; both are false today. End to end: inside a Manager session,
+  =ah session logs <worker-id>= gets the 403.
+
+* Suggested direction
+
+  This needs a decision only the operator can make, because FM-AREQ52
+  is still pending approval. Either add the session log, diff and
+  conversation reads to the allowlist (they carry no secrets the
+  allowed reads lack), or reword FM-AREQ7.
