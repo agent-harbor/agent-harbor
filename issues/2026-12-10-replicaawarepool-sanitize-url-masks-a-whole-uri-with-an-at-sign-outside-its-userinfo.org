@@ -1,0 +1,53 @@
+#+TITLE: ReplicaAwarePool::sanitize_url masks a whole URI with an @ outside its userinfo; narrow it?
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0984ec766
+  :area: crates/ah-core/src/db/replica_pool.rs
+  :kind: design
+  :severity: low
+  :source: landing review of the sanitize_url fix (claude/replica-pool-sanitize-url), 2026-12-10
+  :END:
+
+* Observed
+
+  =ReplicaAwarePool::sanitize_url= replaces a whole =postgres://= URI with
+  =***= when the parsed URL has an =@= in its path, query or fragment. That
+  closes a leak: an unencoded =#=, =?= or =/= in a password ends the
+  authority early, so =postgres://u:1234#abcd@h/db= parses as host =u=, port
+  =1234= with =abcd@h/db= in the fragment, and the password's pieces end up
+  outside the userinfo. It also masks harmless strings: a credential-free
+  =postgres://h/db?application_name=a@b= is logged as =***=, which hides the
+  replica's host from the log line.
+
+  The test rows =postgres://u:1234#abcd@h/db=, =postgres://u:5432?abcd@h/db=
+  and =postgres://u:99/abcd@h/db= in =test_sanitize_url= pin the current
+  behaviour.
+
+* Decision so far
+
+  The campaign manager kept the conservative masking for landing:
+  over-masking is the safe default for a credential sanitizer.
+
+* Open question (for the operator's security review)
+
+  Should it be narrowed, so that only userinfo is masked and a
+  credential-free URI with an =@= in a query value is logged? Two candidates
+  from the review:
+
+  - mask the whole string only when the input has an =@= after =://= but
+    the parsed URL has neither a username nor a password. This keeps
+    =?application_name=a@b= visible, but logs the tail of a password split
+    across a parsed user name, such as =postgres://a@b:1/ss@h= (user =a=,
+    host =b=, port =1=, path =/ss@h=);
+  - a parser of libpq's own URI grammar
+    (https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-URIS)
+    that locates the userinfo the way the connecting client does, instead of
+    the WHATWG rules of the =url= crate. Note that sqlx, not libpq, parses
+    these URIs here (=PgConnectOptions::from_str= through =Url::parse=), so
+    the parser that decides what connects is WHATWG's.
+
+  Either change keeps the masking of every =password= / =sslpassword= query
+  parameter and of the fragment.
