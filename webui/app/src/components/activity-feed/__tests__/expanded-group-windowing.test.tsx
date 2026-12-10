@@ -8,6 +8,9 @@
  * (FST-B-19) are windowed with the top-level rows: expanding a group of
  * 3,000 calls puts only the members near the viewport in the DOM, inside
  * their parent row, and the expanded row's header keeps focus and its place.
+ * Expanding while the feed follows the bottom leaves follow mode, so the
+ * header stays where the reader clicked it (the FST-B-24 round-4 note:
+ * staying pinned to the bottom moved the text).
  */
 
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
@@ -151,6 +154,134 @@ describe('fst_b_55 expanded rows are windowed with the top-level rows', () => {
     await waitFor(() => expect(members.textContent).toContain('echo c2999'));
     expect(ownRows(members).length).toBeLessThan(WINDOW_BOUND);
     expect(members.textContent).not.toMatch(/echo c0(?!\d)/);
+  });
+
+  describe('expanding while following the bottom', () => {
+    // jsdom has no layout and no ResizeObserver. The stand-ins model what a
+    // browser does: the observers report when the test says the content
+    // grew; the scroll container is 600 px tall, its content 1,200 px until
+    // the expanded row's members or entries render, then 90,000 px; the
+    // expanded row's header sits at 1,172 px in the content, the last row,
+    // and members render below it, so it moves on screen only when the
+    // container scrolls.
+    const VIEWPORT = 600;
+    const HEADER_AT = 1_172;
+    const observers: Array<() => void> = [];
+    const jsdomObserver = globalThis.ResizeObserver;
+    beforeAll(() => {
+      globalThis.ResizeObserver = class {
+        private readonly targets = new Set<Element>();
+        private readonly report: () => void;
+        constructor(callback: ResizeObserverCallback) {
+          this.report = () => {
+            const entries = [...this.targets].map(target => {
+              const rect = target.getBoundingClientRect();
+              const size = [{ inlineSize: rect.width, blockSize: rect.height }];
+              return {
+                target,
+                contentRect: rect,
+                borderBoxSize: size,
+                contentBoxSize: size,
+                devicePixelContentBoxSize: size,
+              } as unknown as ResizeObserverEntry;
+            });
+            if (entries.length) callback(entries, this as unknown as ResizeObserver);
+          };
+          observers.push(this.report);
+        }
+        observe(target: Element) {
+          this.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.targets.delete(target);
+        }
+        disconnect() {
+          this.targets.clear();
+          const at = observers.indexOf(this.report);
+          if (at >= 0) observers.splice(at, 1);
+        }
+      } as unknown as typeof ResizeObserver;
+    });
+    afterAll(() => {
+      if (jsdomObserver) globalThis.ResizeObserver = jsdomObserver;
+      else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+    });
+    afterEach(() => observers.splice(0));
+
+    /** The feed laid out as above, scrolled to the bottom and following it. */
+    function laidOut(container: HTMLElement, opened: string) {
+      const scroller = container.querySelector<HTMLElement>(
+        '[data-testid="activity-timeline-scroll-container"]',
+      )!;
+      const height = () => (container.querySelector(opened) ? 90_000 : 1_200);
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: VIEWPORT });
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: height });
+      scroller.scrollTo = ((options: ScrollToOptions) => {
+        scroller.scrollTop = Math.min(options.top ?? 0, height() - VIEWPORT);
+      }) as typeof scroller.scrollTo;
+      scroller.getBoundingClientRect = () => new DOMRect(0, 0, 800, VIEWPORT);
+      scroller.scrollTop = height() - VIEWPORT;
+      fireEvent.scroll(scroller);
+      return scroller;
+    }
+
+    /** The header's offset from the top of the scroll container's viewport. */
+    const offsetOf = (header: HTMLElement, scroller: HTMLElement) =>
+      header.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+
+    async function expandWhileFollowing(
+      container: HTMLElement,
+      headerSelector: string,
+      opened: string,
+    ) {
+      const header = await waitFor(() => {
+        const element = container.querySelector<HTMLElement>(headerSelector);
+        expect(element).toBeTruthy();
+        return element!;
+      });
+      const scroller = laidOut(container, opened);
+      header.getBoundingClientRect = () => new DOMRect(0, HEADER_AT - scroller.scrollTop, 800, 28);
+      const before = offsetOf(header, scroller);
+      // Control: following the bottom, so Jump to latest is not offered.
+      expect(container.querySelector('[data-testid="jump-to-latest-button"]')).toBeNull();
+      expect(before).toBe(HEADER_AT - (1_200 - VIEWPORT));
+
+      header.focus();
+      fireEvent.click(header);
+      await waitFor(() => expect(container.querySelector(opened)).toBeTruthy());
+      // The content grew: its observers report, as a browser's would.
+      for (const report of [...observers]) report();
+      await new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+
+      // The header kept its place on screen, and the feed no longer follows
+      // the bottom: Jump to latest is offered.
+      expect(offsetOf(header, scroller)).toBe(before);
+      await waitFor(() =>
+        expect(container.querySelector('[data-testid="jump-to-latest-button"]')).toBeTruthy(),
+      );
+      expect(document.activeElement).toBe(header);
+    }
+
+    it.fails('expanding_a_group_while_following_the_bottom_keeps_its_header_in_place', async () => {
+      const { container } = feed(callsOnly(3000), 1);
+      await expandWhileFollowing(
+        container,
+        '[data-group-kinds="command"] [data-af-disclosure]',
+        '[data-group-kinds="command"] .af-members [data-feed-row]',
+      );
+    });
+
+    it.fails(
+      'unfolding_an_executive_turn_while_following_the_bottom_keeps_its_header_in_place',
+      async () => {
+        const { container } = feed(oneLongTurn(3000), 0);
+        await expandWhileFollowing(
+          container,
+          '[data-executive-expand]',
+          '.af-exec-entries [data-feed-row]',
+        );
+      },
+    );
   });
 
   it('an unfolded Executive turn of hundreds of entries keeps the DOM bounded', async () => {
