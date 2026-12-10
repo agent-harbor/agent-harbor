@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-05
 ---
 
-<!-- cspell:words aidlp Skyflow Protecto bijective Corasick Deanonymize unscannable rehydrator bakeoff undecompressible iban -->
+<!-- cspell:words aidlp Skyflow Protecto bijective Corasick Deanonymize unscannable rehydrator bakeoff undecodable iban zstd uncoded -->
 
 # Outbound Secret Shielding
 
@@ -205,8 +205,9 @@ before any side effect and refuses to start on an unknown name.
   tokenized again.
 - **Strict.** With any department pattern the session's mode is `strict`
   whatever `[secret-shielding] mode` says (shielding is active even when the
-  mode is `off`): an unparseable or undecompressible body, one over 8 MiB or
-  one nested deeper than 128 levels is blocked.
+  mode is `off`): an unparseable body, one over 8 MiB or one nested deeper
+  than 128 levels is blocked, as is a content-coded body the proxy cannot
+  decode (blocked in every mode, § Content-coded request bodies).
 - **Events.** Each pattern's request-direction hits are one `SecretShielded`
   event named by the static `pattern:<name>`.
 - A launch whose connectors declare patterns is refused when its LLM traffic
@@ -278,6 +279,39 @@ before any side effect and refuses to start on an unknown name.
 | `on`     | Best-effort: tokenize known values and pattern hits; if a body cannot be parsed/scanned, forward it and record a degraded event.                                            |
 | `strict` | Fail-closed: if an outbound body cannot be fully scanned (unparseable, unknown content-type, detector error), the request is **blocked** rather than risk leaking a secret. |
 
+In both `on` and `strict`, a request body declaring a content coding the proxy
+cannot decode is blocked (§ Content-coded request bodies).
+
+## Content-coded request bodies
+
+An agent may send a request body with a `Content-Encoding`
+([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4)). The
+scan always reads the plaintext: an inference request body that declares a
+coding is decoded before shielding, for every coding the proxy reads: `gzip`
+(`x-gzip`), `deflate` (zlib-wrapped or raw), `br`, `zstd`
+([RFC 8878 § 7.2](https://www.rfc-editor.org/rfc/rfc8878#section-7.2), with
+at most an 8 MiB window), and a list of them, undone last to first.
+
+- **Unchanged.** When shielding replaces nothing, the body is forwarded
+  exactly as the agent sent it, with its own `Content-Encoding`.
+- **Rewritten.** When shielding replaces a value, the shielded plaintext is
+  forwarded uncoded: the request carries no `Content-Encoding` and declares the
+  plaintext's length. No coding is re-applied, so one rule covers every coding
+  and nothing can fail between the scan and the relay.
+- **Undecodable.** While shielding is active (in `on` mode as in `strict`, and
+  with department patterns), a body that declares a coding the proxy cannot
+  decode is blocked and not relayed, with the same `SecretLeakBlocked` event
+  and error response as any other blocked body: an unknown coding, a corrupt
+  or truncated stream, or a body that decodes to more than the proxy's 16 MiB
+  request-body bound (a decompression bomb; decoding stops one byte past the
+  bound). `on` mode forwards an unparseable body because the backstop still
+  read its bytes; a body in a coding the proxy cannot decode hides its content
+  from the backstop too.
+
+The capture reads request bodies through the same decoder whether or not
+shielding is active ([LLM-Request-Capture](LLM-Request-Capture.md), step 4 of
+the transparent interpose path).
+
 ## Security and audit
 
 - The value↔placeholder map holds real secret values in proxy memory only; it is
@@ -337,12 +371,10 @@ recording a `degraded` event. See
   restores each placeholder to the **original encoding form** the request carried:
   a base64 occurrence round-trips to the base64 form, a hex occurrence to hex, and a
   raw occurrence to the raw value, so a shielded config value is written back in the
-  exact form the model emitted it, not silently re-decoded. In addition,
-  an outbound request body carrying `Content-Encoding: gzip`/`deflate` is
-  **decompressed, scanned/tokenized, and re-compressed** before relay (in `strict`
-  mode an undecompressible body fails closed). The pattern backstop still covers
-  undeclared secrets. Truly arbitrary, nested, or custom codecs cannot be
-  exhaustively decoded and remain backstop-only.
+  exact form the model emitted it, not silently re-decoded. A content-coded
+  request body is decoded before the scan, and one the proxy cannot decode is
+  blocked (§ Content-coded request bodies). The pattern backstop still covers
+  undeclared secrets.
 - **Placeholder mangling.** If the model does not echo a placeholder verbatim
   (reformats, splits, translates it), that instance cannot be restored. The
   placeholder format minimizes this; partial restoration is not attempted. As of
@@ -427,6 +459,7 @@ Sources: [LLM Guard Deanonymize](https://protectai.github.io/llm-guard/output_sc
 - [`crates/ah-credential-broker/src/escape.rs`](../crates/ah-credential-broker/src/escape.rs): `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii` — department data is tokenized before the outbound LLM request (checked with the broker's multi-encoding leak oracle) and cleartext rehydration is refused for `third_party_no_store`
 - [`crates/llm-api-proxy/tests/department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs): `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them` and `department_and_secret_tokens_share_one_rehydrator` — the real proxy process tokenizes connector data before the provider sees it, and one rehydrator restores department and secret tokens in a trusted-local session only
 - [`crates/llm-api-proxy/tests/department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs): `department_patterns_fail_closed_on_an_unscannable_body` and `department_patterns_block_a_body_over_8_mib` — with department patterns active, a body the walk cannot scan, or one byte over the 8 MiB bound, is blocked, and a body exactly at the bound is forwarded tokenized
+- [`crates/llm-api-proxy/tests/coded_request_bodies.rs`](../crates/llm-api-proxy/tests/coded_request_bodies.rs): content-coded request bodies through the MITM over HTTP/1.1 and HTTP/2 — a secret or a department pattern hit inside a `zstd`, `br`, `gzip`, `deflate` or stacked body reaches the provider tokenized and uncoded, an unchanged coded body is forwarded byte-identical, a body in an unknown coding, a corrupt stream or a decompression bomb is refused in `on` and `strict` without reaching the provider, and the capture records a `zstd` request decoded
 - [`crates/llm-api-proxy/tests/capability_registry_fixtures.rs`](../crates/llm-api-proxy/tests/capability_registry_fixtures.rs): Outbound secret masking, tokenization, and reverse mapping fidelity
 - [`crates/llm-api-proxy/tests/agent_request_fixtures.rs`](../crates/llm-api-proxy/tests/agent_request_fixtures.rs): Agent request streaming fixture tests with secret tokenization
 - [`crates/ah-credentials/tests/storage_integration.rs`](../crates/ah-credentials/tests/storage_integration.rs): Integration tests for credential isolation and persistence

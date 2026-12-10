@@ -61,7 +61,6 @@ use tokio_tungstenite::{
 use tokio_util::task::TaskTracker;
 
 use ah_account_limits::UsageEndpoint;
-use ah_config_types::secret_shielding::SecretShieldMode;
 use ah_domain_types::monitor_bootstrap::SYNTHETIC_TOOL_USE_ID_PREFIX;
 
 use crate::account_cache::{
@@ -3495,7 +3494,7 @@ where
 
 async fn handle_http11_request<S>(
     stream: &mut S,
-    request: RawHttpRequest,
+    mut request: RawHttpRequest,
     context: MitmProxyContext,
 ) -> Result<()>
 where
@@ -3607,6 +3606,10 @@ where
         header_value(&request.headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
+        OutboundShieldResult::ForwardDecoded(bytes) => {
+            declare_uncoded_request_body(&mut request.headers, bytes.len());
+            bytes
+        }
         OutboundShieldResult::Blocked(reason) => {
             write_error_response(stream, 400, &format!("Secret Shielding Blocked: {reason}"))
                 .await?;
@@ -3648,6 +3651,11 @@ where
         FeedStageOutcome::Forward(body) => body,
     };
 
+    // The body as the proxy's own readers see it (the span, the semantic
+    // events, the usage record, the account cache, `requests.jsonl`): decoded
+    // from its `Content-Encoding`. What goes upstream stays `request_body`.
+    let readable = readable_request_body(&request.headers, &request_body);
+
     // OpenTelemetry (M1): the exchange's LLM span, started on the shielded body.
     let (otel_span, mut content_tap) = start_mitm_llm_span(
         &context,
@@ -3655,7 +3663,7 @@ where
         &request.headers,
         &request.method,
         &request.target,
-        &request_body,
+        &readable.bytes,
     );
 
     // RAR1: present the active account's credential material in place of the
@@ -3702,7 +3710,7 @@ where
     // a refused turn is answered on this connection, and nothing is sent
     // upstream.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
             if let Some(tx) = context.event_tx.as_ref() {
                 crate::spend_gate::send_signals(tx, &refusal.signals);
@@ -3724,7 +3732,7 @@ where
                 &context.completed_tools,
                 &context.consumed_codex_collaboration_messages,
                 &request.target,
-                &request_body,
+                &readable.bytes,
             );
             DeferredRequestToolResultsGuard::new(
                 tx.clone(),
@@ -3840,7 +3848,7 @@ where
         content_tap,
         MitmSpanExchange {
             capture: &capture,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             waits: &overload.waits,
             active_credential: active_credential.as_ref(),
@@ -3860,7 +3868,7 @@ where
         &context,
         inference_endpoint,
         &capture,
-        &request_body,
+        &readable.bytes,
         &response_summary,
         detour.as_deref(),
     );
@@ -3869,7 +3877,7 @@ where
     // raised go to the session's recorder.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         let request_id = uuid::Uuid::now_v7().to_string();
         let turn = crate::spend_gate::WireTurn {
             request_id: &request_id,
@@ -3891,7 +3899,7 @@ where
             &context.completed_tools,
             &context.consumed_codex_collaboration_messages,
             &capture,
-            &request_body,
+            &readable.bytes,
             &response_summary,
             Some(&context.cost_capture),
             traffic
@@ -3906,7 +3914,7 @@ where
             capture: &capture,
             active: active_credential.as_ref(),
             forwarded_headers: &forwarded_headers,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             retry_after: retry_after.as_deref(),
         },
@@ -3918,7 +3926,8 @@ where
         context.request_record_tee.as_ref(),
         inference_endpoint,
         &capture.origin_host,
-        &request_body,
+        &readable.bytes,
+        readable.undecoded_coding.as_deref(),
     );
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
@@ -3974,7 +3983,7 @@ async fn handle_h2_request(
         .or_else(|| parts.headers.get(http::header::HOST).and_then(|value| value.to_str().ok()))
         .ok_or_else(|| anyhow!("HTTP/2 request is missing :authority"))?;
     let origin_host = normalize_host(authority);
-    let request_headers = parts
+    let mut request_headers = parts
         .headers
         .iter()
         .filter_map(|(name, value)| {
@@ -4081,6 +4090,10 @@ async fn handle_h2_request(
         header_value(&request_headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
+        OutboundShieldResult::ForwardDecoded(bytes) => {
+            declare_uncoded_request_body(&mut request_headers, bytes.len());
+            bytes
+        }
         OutboundShieldResult::Blocked(reason) => {
             let body = format!("Secret Shielding Blocked: {reason}");
             let response_head = http::Response::builder()
@@ -4135,6 +4148,9 @@ async fn handle_h2_request(
         FeedStageOutcome::Forward(body) => body,
     };
 
+    // The body as the proxy's own readers see it: see the HTTP/1.1 path.
+    let readable = readable_request_body(&request_headers, &request_body);
+
     // OpenTelemetry (M1): see the HTTP/1.1 path.
     let (otel_span, mut content_tap) = start_mitm_llm_span(
         &context,
@@ -4142,7 +4158,7 @@ async fn handle_h2_request(
         &request_headers,
         &method,
         target,
-        &request_body,
+        &readable.bytes,
     );
 
     // RAR1: see the HTTP/1.1 path.
@@ -4185,7 +4201,7 @@ async fn handle_h2_request(
     // Spend circuit-breaker (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"):
     // a refused turn is answered on this stream, and nothing is sent upstream.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         if let Some(refusal) = crate::spend_gate::admit(gate, &model).await? {
             if let Some(tx) = context.event_tx.as_ref() {
                 crate::spend_gate::send_signals(tx, &refusal.signals);
@@ -4206,7 +4222,7 @@ async fn handle_h2_request(
                 &context.completed_tools,
                 &context.consumed_codex_collaboration_messages,
                 target,
-                &request_body,
+                &readable.bytes,
             );
             DeferredRequestToolResultsGuard::new(
                 tx.clone(),
@@ -4325,7 +4341,7 @@ async fn handle_h2_request(
         content_tap,
         MitmSpanExchange {
             capture: &capture,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             waits: &overload.waits,
             active_credential: active_credential.as_ref(),
@@ -4345,7 +4361,7 @@ async fn handle_h2_request(
         &context,
         inference_endpoint,
         &capture,
-        &request_body,
+        &readable.bytes,
         &response_summary,
         detour.as_deref(),
     );
@@ -4354,7 +4370,7 @@ async fn handle_h2_request(
     // raised go to the session's recorder.
     if let Some(gate) = context.spend_gate.as_ref().filter(|_| inference_endpoint) {
         let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
-        let model = mitm_request_model(&request_body);
+        let model = mitm_request_model(&readable.bytes);
         let request_id = uuid::Uuid::now_v7().to_string();
         let turn = crate::spend_gate::WireTurn {
             request_id: &request_id,
@@ -4376,7 +4392,7 @@ async fn handle_h2_request(
             &context.completed_tools,
             &context.consumed_codex_collaboration_messages,
             &capture,
-            &request_body,
+            &readable.bytes,
             &response_summary,
             Some(&context.cost_capture),
             traffic
@@ -4391,7 +4407,7 @@ async fn handle_h2_request(
             capture: &capture,
             active: active_credential.as_ref(),
             forwarded_headers: &forwarded_headers,
-            request_body: &request_body,
+            request_body: &readable.bytes,
             response_body: &response_summary,
             retry_after: retry_after.as_deref(),
         },
@@ -4404,7 +4420,8 @@ async fn handle_h2_request(
         context.request_record_tee.as_ref(),
         inference_endpoint,
         &capture.origin_host,
-        &request_body,
+        &readable.bytes,
+        readable.undecoded_coding.as_deref(),
     );
     // A cut stream was published above as the exchange it was; its traffic
     // capture is left to publish itself incomplete, and the error ends the
@@ -4433,11 +4450,17 @@ async fn handle_h2_request(
 /// DATA (`first_tool_bearing_body` skips empty-tools records), with no special
 /// case. The SHIELDED body is what we record (placeholders in place of secrets);
 /// tool schemas themselves are not secrets.
+///
+/// `request_body` is the body decoded from its `Content-Encoding`
+/// ([`readable_request_body`]). A body that could not be decoded is recorded
+/// with a `null` body and its coding as `content_encoding`
+/// (`undecoded_coding`), so the record says why it holds no body.
 fn tee_request_record(
     tee: Option<&RequestRecordTee>,
     inference_endpoint: bool,
     origin_host: &str,
     request_body: &[u8],
+    undecoded_coding: Option<&str>,
 ) {
     let Some(tee) = tee.filter(|_| inference_endpoint) else {
         return;
@@ -4447,17 +4470,23 @@ fn tee_request_record(
     } else {
         WireProtocol::Chat
     };
-    let (tools, full_body) = match serde_json::from_slice::<serde_json::Value>(request_body) {
-        Ok(value) => {
+    // Bytes in a coding that did not decode are not the request, whatever
+    // they parse as.
+    let parsed = match undecoded_coding {
+        Some(_) => None,
+        None => serde_json::from_slice::<serde_json::Value>(request_body).ok(),
+    };
+    let (tools, full_body) = match parsed {
+        Some(value) => {
             let tools =
                 crate::scenario::declared_tool_definitions(&value).cloned().unwrap_or_default();
             (tools, value)
         }
         // Cursor protobuf (or any non-JSON body): record an empty, corpus-exempt
         // entry rather than a special case.
-        Err(_) => (Vec::new(), serde_json::Value::Null),
+        None => (Vec::new(), serde_json::Value::Null),
     };
-    let captured = CapturedRequest::new(
+    let mut captured = CapturedRequest::new(
         tee.agent.clone(),
         tee.version.clone(),
         wire,
@@ -4465,6 +4494,12 @@ fn tee_request_record(
         full_body,
         "",
     );
+    if let Some(coding) = undecoded_coding {
+        captured.extra.insert(
+            "content_encoding".to_string(),
+            serde_json::Value::String(coding.to_string()),
+        );
+    }
     if let Err(error) = tee.recorder.record(&captured) {
         tracing::warn!(error = %error, "failed to tee MITM request into RequestRecorder");
     }
@@ -7401,19 +7436,26 @@ fn normalize_prefix_poc(target: &str, headers: &[(String, String)], body: Vec<u8
     }
 }
 
-/// A request body as JSON-readable bytes: decoded from its
-/// `Content-Encoding` when that is a codec this proxy round-trips, the body
-/// itself when it carries none. `None` when it cannot be decoded, which a
-/// rewriting stage answers by forwarding the body untouched.
+/// A request body as JSON-readable bytes for a rewriting stage: decoded from
+/// its `Content-Encoding` when that is a coding the stage re-applies
+/// ([`BodyCodec`]), the body itself when it carries none. `None` when it
+/// carries another coding (a rewrite could not be sent in the coding the
+/// request declares) or does not decode, which a rewriting stage answers by
+/// forwarding the body untouched.
 fn decode_request_body<'a>(
     headers: &[(String, String)],
     body: &'a [u8],
 ) -> Option<(Option<BodyCodec>, std::borrow::Cow<'a, [u8]>)> {
-    let codec = BodyCodec::from_header(header_value(headers, "content-encoding"));
-    let decoded = match codec {
-        Some(codec) => std::borrow::Cow::Owned(codec.decode(body)?),
-        None => std::borrow::Cow::Borrowed(body),
-    };
+    let content_encoding = header_value(headers, "content-encoding");
+    let codec = BodyCodec::from_header(content_encoding);
+    if codec.is_none() && crate::content_coding::declares_content_coding(content_encoding) {
+        return None;
+    }
+    let decoded = crate::content_coding::decode_content_coding(
+        content_encoding,
+        body,
+        MAX_DECODED_REQUEST_BODY_BYTES,
+    )?;
     Some((codec, decoded))
 }
 
@@ -8478,19 +8520,40 @@ fn model_from_request_path(path: &str) -> Option<String> {
 }
 
 /// The result of the request-path secret-shielding stage for one inference body.
+#[derive(Debug)]
 enum OutboundShieldResult {
-    /// Forward these (possibly rewritten) body bytes upstream.
+    /// Forward these bytes upstream with the request's own headers: the body
+    /// as the agent sent it, or the shielded rewrite of a body that carried
+    /// no content coding.
     Forward(Vec<u8>),
-    /// `strict` mode: the body could not be fully scanned and was blocked. The
-    /// caller must respond with an error and NOT relay upstream.
+    /// Forward this shielded rewrite of a content-coded body. It is the
+    /// decoded plaintext with the secrets tokenized and carries no coding, so
+    /// the caller removes the request's `Content-Encoding` and declares the
+    /// new length ([`declare_uncoded_request_body`]).
+    ForwardDecoded(Vec<u8>),
+    /// The body could not be fully scanned and was blocked: `strict` mode
+    /// refused a body it could not parse, or the body declares a content
+    /// coding the proxy cannot decode. The caller must respond with an error
+    /// and NOT relay upstream.
     Blocked(String),
 }
 
-/// A content-encoding the outbound request body may carry that we can transcode
-/// (decompress → scan → recompress) so the shielding scan sees the plaintext
-/// while the provider still receives a validly-encoded body. Anything else
-/// (identity, unknown, or a compound list we do not recognize) is left as-is and
-/// scanned verbatim — the entropy backstop is the only line of defense there.
+/// The most bytes a content-coded request body may decode to before the
+/// proxy reads it (the shield, the capture, the request stages): the bound on
+/// a request body as the proxy reads one off the wire, so a coded body is
+/// read up to the size an uncoded one may have. A body decoding to more is
+/// unreadable; decoding it stops one byte past this bound, so a
+/// decompression bomb costs at most that much memory
+/// ([`crate::content_coding::decode_content_coding`]).
+pub(crate) const MAX_DECODED_REQUEST_BODY_BYTES: usize = MAX_BODY_BYTES;
+
+/// A content coding the proxy's request-rewriting stages (the notification
+/// fold, the monitor bootstrap, prefix normalization) re-apply to a body they
+/// rewrote, so the provider still receives the coding the request declares:
+/// `gzip` (`x-gzip`) and `deflate`. A body in any other coding is left as
+/// sent by those stages. Decoding goes through the one bounded decoder,
+/// [`crate::content_coding::decode_content_coding`]; secret shielding does
+/// not re-encode at all (see [`shield_outbound_request_body`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyCodec {
     Gzip,
@@ -8499,9 +8562,9 @@ pub(crate) enum BodyCodec {
 
 impl BodyCodec {
     /// Classify a `Content-Encoding` header value. Only the two single-step
-    /// codecs we can round-trip are recognized; `identity`, an empty header, a
-    /// compound list (e.g. `gzip, br`), or any unknown token returns `None` so
-    /// the body is scanned as-is.
+    /// codings the stages re-apply are recognized; `identity`, an empty
+    /// header, a stacked list (e.g. `gzip, br`), or any other token returns
+    /// `None`.
     pub(crate) fn from_header(value: Option<&str>) -> Option<Self> {
         let raw = value?.trim();
         if raw.is_empty() {
@@ -8514,22 +8577,7 @@ impl BodyCodec {
         }
     }
 
-    /// Decompress `body`. Returns `None` when decompression fails (truncated /
-    /// corrupt stream), so the caller can decide (block in strict, scan-as-is in
-    /// `on`).
-    pub(crate) fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
-        use std::io::Read as _;
-        let mut out = Vec::new();
-        let ok = match self {
-            BodyCodec::Gzip => flate2::read::GzDecoder::new(body).read_to_end(&mut out).is_ok(),
-            BodyCodec::Deflate => {
-                flate2::read::ZlibDecoder::new(body).read_to_end(&mut out).is_ok()
-            }
-        };
-        ok.then_some(out)
-    }
-
-    /// Recompress `body` for relay upstream so the provider receives a body that
+    /// Compress `body` for relay upstream so the provider receives a body that
     /// still matches its declared `Content-Encoding`.
     fn encode(self, body: &[u8]) -> std::io::Result<Vec<u8>> {
         use std::io::Write as _;
@@ -8552,24 +8600,31 @@ impl BodyCodec {
 
 /// Apply the request-path secret-shielding stage to an inference request body
 /// before relay: M1 known-value tokenization, the M3 pattern/entropy backstop
-/// for undeclared secrets, and the `strict`-mode fail-closed gate on unscannable
-/// bodies. Emits one `SecretShielded` event per replaced known value and one
-/// `PatternDetection` event per undeclared secret the backstop caught.
+/// for undeclared secrets, the department patterns, and the fail-closed gates
+/// on unscannable bodies. Emits one `SecretShielded` event per replaced known
+/// value and one `PatternDetection` event per undeclared secret the backstop
+/// caught.
 ///
-/// Returns [`OutboundShieldResult::Forward`] with the bytes to relay, or
-/// [`OutboundShieldResult::Blocked`] when `strict` mode refuses an unscannable
-/// body. When no runtime is configured or the body is not an inference endpoint,
+/// When no runtime is configured or the body is not an inference endpoint,
 /// the original bytes are forwarded unchanged.
 ///
-/// `content_encoding` is the request's `Content-Encoding` header value, if any.
-/// When it names a codec we can round-trip (`gzip`/`deflate`), the body is
-/// decompressed, the existing tokenization runs over the plaintext, and the
-/// result is re-compressed before relay so the provider still receives a validly
-/// encoded body — now with secrets tokenized. If decompression fails, in `strict`
-/// mode the request is blocked (fail-closed on an unscannable-after-decompress
-/// body); in `on` mode it falls back to scanning the raw (compressed) bytes
-/// as-is (best-effort) and is forwarded unchanged. An unknown/identity/compound
-/// encoding is always scanned as-is.
+/// `content_encoding` is the request's `Content-Encoding` header value, if
+/// any (<https://www.rfc-editor.org/rfc/rfc9110#section-8.4>). A body that
+/// declares a coding is decoded first, whatever the coding (`zstd`
+/// (<https://www.rfc-editor.org/rfc/rfc8878#section-7.2>), `br`, `gzip`,
+/// `deflate`, or a stacked list of them), so the scan always reads the
+/// plaintext:
+///
+/// - the shield changed nothing: the body is forwarded exactly as the agent
+///   sent it, coding and all ([`OutboundShieldResult::Forward`]);
+/// - the shield rewrote it: the shielded plaintext is forwarded uncoded
+///   ([`OutboundShieldResult::ForwardDecoded`]). One rule for every coding,
+///   with nothing to re-compress and so nothing that can fail after the scan;
+/// - the body does not decode (an unknown coding, a corrupt or truncated
+///   stream, or more than [`MAX_DECODED_REQUEST_BODY_BYTES`] decoded): it is
+///   blocked in every mode. `on` mode forwards a body it could not parse
+///   because the backstop still read its bytes; a coded body the proxy
+///   cannot decode hides everything, from the backstop as well.
 fn shield_outbound_request_body(
     context: &MitmProxyContext,
     inference_endpoint: bool,
@@ -8581,104 +8636,104 @@ fn shield_outbound_request_body(
     else {
         return OutboundShieldResult::Forward(body.to_vec());
     };
-
-    // Compound/gzip limitation handling (M5): if the body carries a codec we can
-    // round-trip, decompress it so the scan sees plaintext, then re-compress the
-    // shielded bytes for relay. Decompression failure is treated like any other
-    // unscannable body: strict blocks, `on` falls back to scanning as-is.
-    if let Some(codec) = BodyCodec::from_header(content_encoding) {
-        match codec.decode(body) {
-            Some(plaintext) => {
-                return shield_decoded_then_reencode(
-                    context, runtime, session_id, &plaintext, codec,
-                );
-            }
-            None => {
-                if runtime.mode() == SecretShieldMode::Strict {
-                    let reason = format!(
-                        "outbound inference body declared Content-Encoding: {} but could not be \
-                         decompressed for scanning; blocked in strict mode to avoid leaking an \
-                         unscanned secret",
-                        content_encoding.unwrap_or("").trim()
-                    );
-                    if let Some(tx) = context.event_tx.as_ref() {
-                        let _ = crate::notification_socket::send_shielding_event(
-                            tx,
-                            crate::request_shield::secret_leak_blocked_notification(
-                                session_id, &reason,
-                            ),
-                        );
-                    }
-                    return OutboundShieldResult::Blocked(reason);
-                }
-                // `on` mode: fall through and scan the compressed bytes as-is
-                // (best-effort). The JSON parse will fail and the runtime forwards
-                // the body unchanged, flagged degraded.
-            }
-        }
+    if !crate::content_coding::declares_content_coding(content_encoding) {
+        return emit_shield_decision(context, session_id, runtime.shield_outbound(body));
     }
-
-    emit_shield_decision(context, session_id, runtime.shield_outbound(body))
+    let Some(plaintext) = crate::content_coding::decode_content_coding(
+        content_encoding,
+        body,
+        MAX_DECODED_REQUEST_BODY_BYTES,
+    ) else {
+        let reason = format!(
+            "outbound inference body declares Content-Encoding: {} but the proxy cannot decode \
+             it (an unknown coding, a corrupt stream, or more than \
+             {MAX_DECODED_REQUEST_BODY_BYTES} bytes decoded); blocked so no secret leaves \
+             unscanned",
+            content_encoding.unwrap_or("").trim()
+        );
+        return emit_shield_decision(context, session_id, ShieldDecision::Blocked { reason });
+    };
+    match emit_shield_decision(context, session_id, runtime.shield_outbound(&plaintext)) {
+        OutboundShieldResult::Forward(shielded) if shielded == *plaintext => {
+            OutboundShieldResult::Forward(body.to_vec())
+        }
+        OutboundShieldResult::Forward(shielded) => {
+            tracing::debug!(
+                content_encoding = content_encoding.unwrap_or(""),
+                "secret-shielding: decoded and shielded a content-coded outbound body; \
+                 forwarding it uncoded"
+            );
+            OutboundShieldResult::ForwardDecoded(shielded)
+        }
+        other => other,
+    }
 }
 
-/// Run the shielding scan over an already-decompressed body, then re-compress the
-/// shielded plaintext with `codec` so the provider receives a valid encoded body
-/// carrying the tokenized secrets. A strict-mode block on the plaintext
-/// propagates; a re-compression failure falls back to forwarding the original
-/// (now plaintext-shielded) bytes uncompressed is NOT done — instead we block in
-/// strict and forward the compressed-shielded bytes in `on` (re-encode never
-/// fails in practice for in-memory writers).
-fn shield_decoded_then_reencode(
-    context: &MitmProxyContext,
-    runtime: &crate::request_shield::RequestShieldRuntime,
-    session_id: &str,
-    plaintext: &[u8],
-    codec: BodyCodec,
-) -> OutboundShieldResult {
-    match emit_shield_decision(context, session_id, runtime.shield_outbound(plaintext)) {
-        OutboundShieldResult::Blocked(reason) => OutboundShieldResult::Blocked(reason),
-        OutboundShieldResult::Forward(shielded_plaintext) => {
-            match codec.encode(&shielded_plaintext) {
-                Ok(recompressed) => {
-                    tracing::debug!(
-                        ?codec,
-                        "secret-shielding: decompressed, scanned, and re-compressed outbound body"
-                    );
-                    OutboundShieldResult::Forward(recompressed)
-                }
-                Err(err) => {
-                    // Re-compression of in-memory bytes effectively never fails; if it
-                    // somehow does, fail closed in strict mode and otherwise forward
-                    // the shielded plaintext uncompressed (still no raw secret leaves;
-                    // the provider may reject the now-mislabeled encoding, which is a
-                    // visible error rather than a silent secret leak).
-                    tracing::warn!(%err, ?codec, "secret-shielding: re-compression failed");
-                    if runtime.mode() == SecretShieldMode::Strict {
-                        let reason =
-                            "outbound inference body could not be re-compressed after shielding; \
-                         blocked in strict mode"
-                                .to_string();
-                        if let Some(tx) = context.event_tx.as_ref() {
-                            let _ = crate::notification_socket::send_shielding_event(
-                                tx,
-                                crate::request_shield::secret_leak_blocked_notification(
-                                    session_id, &reason,
-                                ),
-                            );
-                        }
-                        OutboundShieldResult::Blocked(reason)
-                    } else {
-                        OutboundShieldResult::Forward(shielded_plaintext)
-                    }
-                }
-            }
+/// Declare `headers` for a request body forwarded uncoded after the shield
+/// rewrote its decoded plaintext ([`OutboundShieldResult::ForwardDecoded`]):
+/// every `Content-Encoding` is removed (the body carries no coding; RFC 9110
+/// § 8.4, <https://www.rfc-editor.org/rfc/rfc9110#section-8.4>) and a
+/// `Content-Length` is set to `body_len`
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-8.6>). The later stages,
+/// the capture and the forwarded request all read these headers. The upstream
+/// client frames the body itself (`Content-Length` and `Transfer-Encoding`
+/// are hop-by-hop here, [`should_forward_request_header`]), on HTTP/1.1 and
+/// HTTP/2 alike, so the length declared here only keeps the recorded head
+/// consistent with the body.
+fn declare_uncoded_request_body(headers: &mut Vec<(String, String)>, body_len: usize) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
+    let mut declared = false;
+    for (name, value) in headers.iter_mut() {
+        if name.eq_ignore_ascii_case("content-length") {
+            *value = body_len.to_string();
+            declared = true;
         }
+    }
+    if !declared {
+        headers.push(("content-length".to_string(), body_len.to_string()));
+    }
+}
+
+/// A request body as the proxy's own readers see it (the semantic events,
+/// `requests.jsonl`, the account cache, the usage record, the telemetry
+/// span): decoded from its `Content-Encoding` through
+/// [`crate::content_coding::decode_content_coding`]. The forwarded bytes
+/// stay the agent's own; only the reading is decoded.
+struct ReadableRequestBody<'a> {
+    /// The decoded body, or the body as sent when it carries no coding or
+    /// cannot be decoded.
+    bytes: std::borrow::Cow<'a, [u8]>,
+    /// The `Content-Encoding` the body declares when it could not be decoded
+    /// (an unknown coding, a corrupt stream, or more than
+    /// [`MAX_DECODED_REQUEST_BODY_BYTES`] decoded), so a record can say why it
+    /// holds no body.
+    undecoded_coding: Option<String>,
+}
+
+fn readable_request_body<'a>(
+    headers: &[(String, String)],
+    body: &'a [u8],
+) -> ReadableRequestBody<'a> {
+    let content_encoding = header_value(headers, "content-encoding");
+    match crate::content_coding::decode_content_coding(
+        content_encoding,
+        body,
+        MAX_DECODED_REQUEST_BODY_BYTES,
+    ) {
+        Some(bytes) => ReadableRequestBody {
+            bytes,
+            undecoded_coding: None,
+        },
+        None => ReadableRequestBody {
+            bytes: std::borrow::Cow::Borrowed(body),
+            undecoded_coding: content_encoding.map(|coding| coding.trim().to_string()),
+        },
     }
 }
 
 /// Emit the shielding observability events for a [`ShieldDecision`] and translate
-/// it into an [`OutboundShieldResult`]. Shared by the plain and the
-/// decompress-then-rescan request paths.
+/// it into an [`OutboundShieldResult`]. Shared by the uncoded and the
+/// decoded request paths, and by the refusal of a body that does not decode.
 fn emit_shield_decision(
     context: &MitmProxyContext,
     session_id: &str,
@@ -8688,7 +8743,7 @@ fn emit_shield_decision(
         ShieldDecision::Blocked { reason } => {
             tracing::warn!(
                 %reason,
-                "secret-shielding: blocked outbound inference request (strict mode, unscannable body)"
+                "secret-shielding: blocked outbound inference request (unscannable body)"
             );
             // Surface a `SecretLeakBlocked` event on the notification socket so
             // the recorder writes a RecAgentEvent into AHR (non-sensitive reason
@@ -10204,6 +10259,7 @@ fn parsed_response_json(response_body: &[u8]) -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_config_types::secret_shielding::SecretShieldMode;
     use std::io::Write;
     use std::time::SystemTime;
     use x509_parser::extensions::ParsedExtension;
@@ -13544,8 +13600,8 @@ data: [DONE]
         assert_eq!(headers_only.headers()["content-encoding"], "br");
     }
 
-    /// `BodyCodec::from_header` classifies only the round-trippable single-step
-    /// codecs; identity / unknown / compound encodings are scanned as-is.
+    /// `BodyCodec::from_header` classifies only the single-step codings the
+    /// rewriting stages re-apply; identity / other / stacked codings are not.
     #[test]
     fn body_codec_classifies_content_encoding() {
         assert_eq!(BodyCodec::from_header(Some("gzip")), Some(BodyCodec::Gzip));
@@ -13560,28 +13616,80 @@ data: [DONE]
         );
         assert_eq!(BodyCodec::from_header(Some("identity")), None);
         assert_eq!(BodyCodec::from_header(Some("br")), None);
-        // Compound list: not round-trippable, scan as-is.
+        assert_eq!(BodyCodec::from_header(Some("zstd")), None);
+        // Stacked list: not re-applied by a rewriting stage.
         assert_eq!(BodyCodec::from_header(Some("gzip, br")), None);
         assert_eq!(BodyCodec::from_header(Some("")), None);
         assert_eq!(BodyCodec::from_header(None), None);
     }
 
-    /// gzip and deflate encode→decode round-trips losslessly.
+    /// What a stage re-applies with `BodyCodec::encode` decodes back with the
+    /// proxy's one decoder, under the coding's own header name.
     #[test]
-    fn body_codec_encode_decode_round_trip() {
+    fn body_codec_encode_decodes_with_the_shared_decoder() {
         let payload = br#"{"messages":[{"role":"user","content":"hello world payload"}]}"#;
-        for codec in [BodyCodec::Gzip, BodyCodec::Deflate] {
+        for (codec, name) in [(BodyCodec::Gzip, "gzip"), (BodyCodec::Deflate, "deflate")] {
             let encoded = codec.encode(payload).unwrap();
             assert_ne!(
                 encoded.as_slice(),
                 payload.as_slice(),
                 "{codec:?}: not compressed"
             );
-            let decoded = codec.decode(&encoded).unwrap();
-            assert_eq!(decoded, payload, "{codec:?}: round-trip mismatch");
+            let decoded = crate::content_coding::decode_content_coding(
+                Some(name),
+                &encoded,
+                MAX_DECODED_REQUEST_BODY_BYTES,
+            )
+            .unwrap();
+            assert_eq!(decoded.as_ref(), payload, "{codec:?}: round-trip mismatch");
         }
-        // Corrupt stream fails to decode (so strict can fail closed).
-        assert!(BodyCodec::Gzip.decode(b"\x00\x01not a gzip stream").is_none());
+    }
+
+    /// A rewriting stage reads a body only in a coding it re-applies: a
+    /// `zstd` body is left to the stage as unreadable (forwarded untouched),
+    /// a `gzip` one is decoded, an uncoded one is read as it is.
+    #[test]
+    fn decode_request_body_reads_only_codings_a_stage_reapplies() {
+        let payload = br#"{"model":"m"}"#;
+        let headers = |coding: &str| vec![("content-encoding".to_string(), coding.to_string())];
+        let gzipped = BodyCodec::Gzip.encode(payload).unwrap();
+        let (codec, decoded) = decode_request_body(&headers("gzip"), &gzipped).unwrap();
+        assert_eq!(
+            (codec, decoded.as_ref()),
+            (Some(BodyCodec::Gzip), payload.as_slice())
+        );
+        let zstd = zstd::stream::encode_all(payload.as_slice(), 3).unwrap();
+        assert!(decode_request_body(&headers("zstd"), &zstd).is_none());
+        let (codec, decoded) = decode_request_body(&[], payload).unwrap();
+        assert_eq!((codec, decoded.as_ref()), (None, payload.as_slice()));
+        assert!(decode_request_body(&headers("gzip"), b"\x00\x01not gzip").is_none());
+    }
+
+    /// A body forwarded uncoded after shielding loses every
+    /// `Content-Encoding` and declares its own length; other headers stay.
+    #[test]
+    fn declare_uncoded_request_body_drops_the_coding_and_sets_the_length() {
+        let mut headers = vec![
+            ("Content-Encoding".to_string(), "gzip".to_string()),
+            ("content-type".to_string(), "application/json".to_string()),
+            ("Content-Length".to_string(), "12".to_string()),
+            ("content-encoding".to_string(), "zstd".to_string()),
+        ];
+        declare_uncoded_request_body(&mut headers, 345);
+        assert_eq!(
+            headers,
+            vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("Content-Length".to_string(), "345".to_string()),
+            ]
+        );
+        // An HTTP/2 request may carry no length; one is declared.
+        let mut headers = vec![("content-encoding".to_string(), "br".to_string())];
+        declare_uncoded_request_body(&mut headers, 7);
+        assert_eq!(
+            headers,
+            vec![("content-length".to_string(), "7".to_string())]
+        );
     }
 
     fn shield_context_with_runtime(
@@ -13819,70 +13927,109 @@ data: [DONE]
         ))
     }
 
-    /// M5 follow-up: a gzip `Content-Encoding` request body with an embedded known
-    /// secret is decompressed, tokenized, and re-compressed before relay. The
-    /// relayed (decompressed-and-rescanned) upstream body contains the placeholder
-    /// and NOT the raw secret or a fragment of it.
+    /// A content-coded request body with an embedded known secret is
+    /// decoded, tokenized, and forwarded uncoded, whatever the coding (`gzip`
+    /// and Copilot CLI's `zstd` among them, and a stacked list): the relayed
+    /// bytes hold the placeholder and NOT the raw secret or a fragment of it.
     #[test]
-    fn gzip_request_body_secret_is_tokenized_and_recompressed() {
+    fn coded_request_body_secret_is_tokenized_and_forwarded_uncoded() {
         let secret = "supersecret-db-password-1234";
         let runtime = runtime_with_secret(SecretShieldMode::On, secret);
         let context = shield_context_with_runtime(runtime);
 
-        // The plaintext request body the agent would send, gzip-compressed (as a
-        // model/tool emitting a compressed payload would).
+        // The plaintext request body the agent would send, compressed.
         let plaintext =
             format!(r#"{{"messages":[{{"role":"user","content":"connect with {secret}"}}]}}"#);
         let gzipped = BodyCodec::Gzip.encode(plaintext.as_bytes()).unwrap();
-        // Sanity: the raw secret bytes are NOT literally present in the compressed
-        // stream (so a naive scan-as-is would miss them).
-        assert!(
-            !gzipped.windows(secret.len()).any(|w| w == secret.as_bytes()),
-            "secret bytes unexpectedly literal in the gzip stream"
-        );
-
-        let result =
-            shield_outbound_request_body(&context, true, "api.test.local", &gzipped, Some("gzip"));
-        let relayed = match result {
-            OutboundShieldResult::Forward(bytes) => bytes,
-            OutboundShieldResult::Blocked(reason) => panic!("unexpected block: {reason}"),
-        };
-
-        // The relayed body is still gzip (valid for the upstream's declared
-        // Content-Encoding) and decompresses to a body holding the placeholder and
-        // never the raw secret or a fragment of it.
-        let decompressed =
-            BodyCodec::Gzip.decode(&relayed).expect("relayed body must still be valid gzip");
-        let text = String::from_utf8(decompressed).unwrap();
-        assert!(
-            !text.contains(secret),
-            "raw secret leaked into the relayed (decompressed) body: {text}"
-        );
-        assert!(
-            !text.contains("supersecretpw") && !text.contains("password-1234"),
-            "secret fragment leaked: {text}"
-        );
-        assert!(
-            text.contains("[AH_TKN_"),
-            "placeholder missing from the relayed (decompressed) body: {text}"
-        );
+        let zstd = zstd::stream::encode_all(plaintext.as_bytes(), 3).unwrap();
+        let gzip_then_zstd = zstd::stream::encode_all(gzipped.as_slice(), 3).unwrap();
+        for (coding, coded) in [
+            ("gzip", &gzipped),
+            ("zstd", &zstd),
+            ("gzip, zstd", &gzip_then_zstd),
+        ] {
+            // Sanity: the raw secret bytes are NOT literally present in the
+            // coded stream (so a naive scan-as-is would miss them).
+            assert!(
+                !coded.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "{coding}: secret bytes unexpectedly literal in the coded stream"
+            );
+            let relayed = match shield_outbound_request_body(
+                &context,
+                true,
+                "api.test.local",
+                coded,
+                Some(coding),
+            ) {
+                OutboundShieldResult::ForwardDecoded(bytes) => bytes,
+                other => panic!("{coding}: expected an uncoded rewrite, got {other:?}"),
+            };
+            // The relayed body is the shielded plaintext itself.
+            let text = String::from_utf8(relayed).expect("the relayed body is plain text");
+            serde_json::from_str::<serde_json::Value>(&text).expect("the relayed body is JSON");
+            assert!(
+                !text.contains(secret),
+                "{coding}: raw secret leaked into the relayed body: {text}"
+            );
+            assert!(
+                !text.contains("supersecretpw") && !text.contains("password-1234"),
+                "{coding}: secret fragment leaked: {text}"
+            );
+            assert!(
+                text.contains("[AH_TKN_"),
+                "{coding}: placeholder missing from the relayed body: {text}"
+            );
+        }
     }
 
-    /// M5 follow-up: in strict mode, a body that declares `Content-Encoding: gzip`
-    /// but is NOT actually decompressible is blocked (fail-closed on an
-    /// unscannable-after-decompress body) rather than relayed.
+    /// A coded body the shield does not change is forwarded as the agent sent
+    /// it, so the caller keeps its `Content-Encoding`.
     #[test]
-    fn strict_gzip_undecompressible_body_is_blocked() {
-        let runtime = runtime_with_secret(SecretShieldMode::Strict, "a-declared-secret");
+    fn unchanged_coded_request_body_is_forwarded_as_sent() {
+        let runtime = runtime_with_secret(SecretShieldMode::On, "a-declared-secret");
         let context = shield_context_with_runtime(runtime);
-        let bogus = b"\x00\x01 this is not a valid gzip stream at all";
-        match shield_outbound_request_body(&context, true, "api.test.local", bogus, Some("gzip")) {
-            OutboundShieldResult::Blocked(reason) => {
-                assert!(!reason.is_empty());
-                assert!(!reason.contains("declared-secret"));
-            }
-            OutboundShieldResult::Forward(_) => {
-                panic!("strict mode must block an undecompressible gzip body");
+        let coded = zstd::stream::encode_all(
+            br#"{"messages":[{"content":"nothing here"}]}"#.as_slice(),
+            3,
+        )
+        .unwrap();
+        match shield_outbound_request_body(&context, true, "api.test.local", &coded, Some("zstd")) {
+            OutboundShieldResult::Forward(bytes) => assert_eq!(bytes, coded),
+            other => panic!("expected the body as sent, got {other:?}"),
+        }
+    }
+
+    /// A body declaring a coding the proxy cannot decode (an unknown coding,
+    /// a corrupt stream, a decompression bomb) is blocked in `on` mode as in
+    /// `strict`, rather than relayed; the reason names no secret.
+    #[test]
+    fn undecodable_coded_request_body_is_blocked_in_every_mode() {
+        let bomb =
+            zstd::stream::encode_all(vec![b' '; MAX_DECODED_REQUEST_BODY_BYTES + 1].as_slice(), 3)
+                .unwrap();
+        let cases: [(&str, &[u8]); 4] = [
+            ("gzip", b"\x00\x01 this is not a valid gzip stream at all"),
+            ("zstd", b"\x28\xb5\x2f\xfd this is not a valid zstd frame"),
+            ("x-custom", br#"{"messages":[]}"#),
+            ("zstd", bomb.as_slice()),
+        ];
+        for mode in [SecretShieldMode::On, SecretShieldMode::Strict] {
+            let runtime = runtime_with_secret(mode, "a-declared-secret");
+            let context = shield_context_with_runtime(runtime);
+            for (coding, body) in cases {
+                match shield_outbound_request_body(
+                    &context,
+                    true,
+                    "api.test.local",
+                    body,
+                    Some(coding),
+                ) {
+                    OutboundShieldResult::Blocked(reason) => {
+                        assert!(reason.contains(coding), "{mode:?} {coding}: {reason}");
+                        assert!(!reason.contains("declared-secret"));
+                    }
+                    other => panic!("{mode:?} {coding}: must block, got {other:?}"),
+                }
             }
         }
     }

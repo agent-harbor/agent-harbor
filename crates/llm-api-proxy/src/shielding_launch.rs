@@ -52,7 +52,7 @@ pub struct ShieldingLaunch {
 impl ShieldingLaunch {
     /// The session's effective mode. Department patterns raise it to
     /// `strict`: a session carrying connector data blocks what it cannot fully
-    /// scan (a body that is not JSON, one that cannot be decompressed), because
+    /// scan (a body that is not JSON, or too large or too deep to walk), because
     /// a department pattern that silently does not run is worse than none.
     pub fn effective_mode(&self) -> SecretShieldMode {
         if !self.department_patterns.is_empty() {

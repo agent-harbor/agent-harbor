@@ -221,6 +221,19 @@ The production-grade path is transparent capture:
    bytes, read to tell a `CONNECT` request from a redirected TLS connection:
    the 10 seconds run from accepting the connection, so one that sends
    nothing, or stops inside its first bytes, is closed when they pass.
+   A request body that carries a `Content-Encoding`
+   ([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4)) is
+   read decoded: `gzip`, `deflate`, `br`, `zstd`
+   ([RFC 8878 § 7.2](https://www.rfc-editor.org/rfc/rfc8878#section-7.2)) and
+   a list of them, up to the 16 MiB request-body bound. `requests.jsonl`, the
+   semantic events, the account cache and the AHR traffic capture read the
+   decoded body; the bytes forwarded upstream stay the agent's own unless
+   secret shielding rewrote them
+   ([Outbound-Secret-Shielding](Outbound-Secret-Shielding.md) § Content-coded
+   request bodies). A body the capture cannot decode is forwarded unchanged;
+   `requests.jsonl` records it with a `null` body and its coding as
+   `content_encoding`, and the AHR traffic capture omits its body and names
+   the coding. Capture alone never blocks a request.
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream

@@ -1088,7 +1088,7 @@ fn render_part(
         // exists to keep out of a long-lived record.
         None => (
             format!(
-                "[body omitted: {} bytes that are not UTF-8 text{}]",
+                "[body omitted: {} bytes that do not decode to UTF-8 text{}]",
                 body.len(),
                 content_encoding
                     .map(|encoding| format!(" (content-encoding: {encoding})"))
@@ -1119,15 +1119,25 @@ fn render_part(
     }
 }
 
-/// A captured body as text: decoded from a `Content-Encoding` the proxy can
-/// decode (gzip, deflate), and `None` when the result is not UTF-8.
+/// A captured body as text: decoded from its `Content-Encoding`
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-8.4>) through the proxy's
+/// one bounded decoder ([`crate::content_coding::decode_content_coding`]:
+/// `gzip`, `deflate`, `br`, `zstd` and stacked lists of them), and `None`
+/// when it does not decode (an unknown coding, a corrupt stream, more than
+/// the proxy's request-body bound decoded) or the result is not UTF-8.
+///
+/// A body that declares no coding is read as it is, whatever its size: the
+/// bound limits only what a coded body may expand to.
 pub fn decode_body(content_encoding: Option<&str>, body: &[u8]) -> Option<String> {
-    let decoded =
-        match content_encoding.and_then(|value| crate::mitm::BodyCodec::from_header(Some(value))) {
-            Some(codec) => codec.decode(body)?,
-            None => body.to_vec(),
-        };
-    String::from_utf8(decoded).ok()
+    if !crate::content_coding::declares_content_coding(content_encoding) {
+        return String::from_utf8(body.to_vec()).ok();
+    }
+    let decoded = crate::content_coding::decode_content_coding(
+        content_encoding,
+        body,
+        crate::mitm::MAX_DECODED_REQUEST_BODY_BYTES,
+    )?;
+    String::from_utf8(decoded.into_owned()).ok()
 }
 
 /// Split `text` into chunks of at most `limit` bytes, each ending on a
@@ -1424,6 +1434,39 @@ mod tests {
         let chunks = split_into_chunks(&unicode, 33);
         assert_eq!(chunks.concat(), unicode);
         assert_eq!(split_into_chunks("", 10), vec![""]);
+    }
+
+    /// A request body in a coding the proxy reads (`zstd`, as Copilot CLI
+    /// sends its interactive requests) is captured decoded; one that does not
+    /// decode is omitted with its coding named.
+    #[test]
+    fn a_zstd_coded_body_is_captured_decoded() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let capture = capture(1 << 20);
+        let plaintext = r#"{"model":"gpt-test","input":"read me"}"#;
+        let mut coded = start("");
+        coded.request_headers.push(("content-encoding".to_string(), "zstd".to_string()));
+        coded.request_body = zstd::stream::encode_all(plaintext.as_bytes(), 3).expect("zstd");
+        capture.begin(&tx, coded).expect("open").complete();
+        let events = drain(&mut rx);
+        let head: LlmTrafficHead = serde_json::from_slice(&events[0].head_json).expect("head");
+        assert!(!head.body_omitted);
+        assert_eq!(String::from_utf8_lossy(&events[0].body), plaintext);
+
+        let mut corrupt = start("");
+        corrupt
+            .request_headers
+            .push(("content-encoding".to_string(), "zstd".to_string()));
+        corrupt.request_body = b"\x28\xb5\x2f\xfdnot a frame".to_vec();
+        capture.begin(&tx, corrupt).expect("open").complete();
+        let events = drain(&mut rx);
+        let head: LlmTrafficHead = serde_json::from_slice(&events[0].head_json).expect("head");
+        assert!(head.body_omitted);
+        assert!(
+            String::from_utf8_lossy(&events[0].body).contains("(content-encoding: zstd)"),
+            "{}",
+            String::from_utf8_lossy(&events[0].body)
+        );
     }
 
     #[test]
