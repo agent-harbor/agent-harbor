@@ -345,6 +345,20 @@ exist), a path that passes through a symbolic link is refused
 configuration or out of the workspace), and teardown removes only the files
 delivery created and the directories it created that are empty again.
 
+Teardown never follows a symbolic link either. The agent runs between
+delivery and teardown and can replace a directory on a delivered path with a
+link out of the delivery root, while teardown runs outside the agent's
+sandbox, with the launcher's rights. So teardown reaches each delivered entry
+from its root (the managed home, the workspace, the session directory's
+parent) one directory at a time without following a link, and removes it in
+the directory that holds it (`openat` with `O_NOFOLLOW`, then `unlinkat`, on
+Unix). It reports every link it meets, as a warning naming the link, and
+leaves the link in place together with what lies beyond it. Two kinds of link
+are removed instead, the link itself and never its target: a link standing at
+a delivered file's name, and a link in place of the session directory or
+anywhere in it. A link standing where delivery created a directory stays,
+because only an empty directory goes.
+
 A remote executor (devcontainer, VM, cloud) delivers nothing yet: its launch
 report lists every item that would have been delivered as `unsupported`
 ("delivery inside the executor is not implemented yet"), so a `required`

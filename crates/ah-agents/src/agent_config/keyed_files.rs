@@ -85,16 +85,9 @@ pub struct KeyedRestore {
 /// its way) with a link to a file outside it, which teardown, running outside
 /// the agent's sandbox, would otherwise rewrite.
 pub fn unsafe_location(home: &Path, path: &Path) -> Option<PathBuf> {
-    let Ok(relative) = path.strip_prefix(home) else {
+    let Some(relative) = plain_relative(home, path) else {
         return Some(path.to_path_buf());
     };
-    if relative.as_os_str().is_empty()
-        || relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        return Some(path.to_path_buf());
-    }
     let mut cursor = home.to_path_buf();
     for component in relative.components() {
         cursor.push(component);
@@ -106,6 +99,16 @@ pub fn unsafe_location(home: &Path, path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// `path` relative to `home`, when it lies lexically under `home` with only
+/// ordinary components (no `..`, no root or prefix) and is not `home`
+/// itself. The lexical half of [`unsafe_location`]; delivery's teardown
+/// walks the same relative path from its root without following a link.
+pub(crate) fn plain_relative<'p>(home: &Path, path: &'p Path) -> Option<&'p Path> {
+    path.strip_prefix(home)
+        .ok()
+        .filter(|relative| super::delivery::is_plain_relative(relative))
 }
 
 fn refuse_unsafe(home: &Path, path: &Path) -> Result<(), DeliveryError> {

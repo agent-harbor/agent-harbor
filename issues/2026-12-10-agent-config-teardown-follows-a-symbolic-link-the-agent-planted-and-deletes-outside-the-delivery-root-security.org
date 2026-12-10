@@ -1,0 +1,140 @@
+#+TITLE: Agent-config teardown follows a symbolic link the agent planted in a delivered path and deletes outside the delivery root
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ 1fc91cf349 (reproduced by tests; see Confirmation)
+  :area: =DeliveredAgentConfig::teardown= in =crates/ah-agents/src/agent_config/delivery.rs= (=remove_file=, =remove_dir=, =remove_dir_all= on the joined path)
+  :spec: specs/Shared-Agent-Configuration/README.md § Delivery: where translated artifacts go
+  :kind: defect
+  :class: security
+  :severity: high
+  :source: audit-ah-sac, code reading, 2026-12-10 (the finding was handed to a cloud session by the campaign manager and reproduced there)
+  :fix: branch =claude/teardown-symlink-security-10anjn= (landing held for the operator)
+  :END:
+
+* Observed
+
+  Shared Agent Configuration delivers files into the session directory
+  (rule 1). It also delivers into two places the agent can change while it
+  runs: the Agent Harbor-managed home (rule 2) and the workspace (rule 3).
+  Teardown runs after the agent, outside its sandbox, with the launcher's
+  rights. It removed each delivered file with =std::fs::remove_file= on the
+  file's absolute path, and each directory delivery created with
+  =std::fs::remove_dir=. Both calls resolve every directory on the way. An
+  agent that replaced one of those directories with a symbolic link
+  therefore aimed the removal at the link's target:
+
+  - A directory delivery created (=<home>/.agent=, holding
+    =.agent/commands/a.md=) was replaced by a link to the user's directory
+    =outside/=. Teardown deleted =outside/commands/a.md=, then removed the
+    emptied =outside/commands=. An unrelated file in =outside/= survived, and
+    the link stayed.
+  - A directory delivery did not create (=<home>/.agent/commands=, present
+    before the launch) was moved aside and linked to =outside/=. Teardown
+    deleted =outside/a.md=.
+  - The same in the workspace (rule 3): =<ws>/.agent/commands= linked to
+    =outside/= cost =outside/a.md=.
+
+  Only a file with a delivered file's name could go this way, or an empty
+  directory with the name of a directory delivery created. But the agent
+  picks the target directory, and it knows those names.
+
+  The session directory (rule 1) did not reproduce.
+  =std::fs::remove_dir_all= already refuses to follow a link below the
+  directory it removes: it descends with =openat= and =O_NOFOLLOW= since Rust
+  1.58.1 (CVE-2022-21658). A link in place of the session directory itself is
+  removed, not followed. The canary survived there at the base too; what was
+  missing was a report of the link.
+
+  =keyed_files.rs= already refused a linked settings file (=refuse_unsafe=,
+  test =teardown_and_delivery_refuse_a_symlinked_file=). =delivery.rs= had no
+  such check.
+
+* Expected
+
+  README § Delivery says: "teardown removes only the files delivery created
+  and the directories it created that are empty again". Nothing outside the
+  delivery root may go, whatever the agent did to the paths in between. A
+  link that teardown meets is reported, not followed.
+
+* Evidence
+
+  Observed at =agents= 1fc91cf349 with the tests of
+  =crates/ah-agents/tests/agent_config_delivery_teardown.rs= applied (see
+  Confirmation).
+
+  The finding's own record was not on the collector branch
+  =audit/collect-1210-3= (3711f68002). That branch holds only the related
+  record listed under Related. The record was not on =audit/ah-sac-1210=
+  either, because no such branch is on the remote. The task prompt stood in
+  for the record, and this file records it.
+
+* Resolution
+
+  Teardown reaches each delivered entry from its delivery root:
+
+  - the managed home (rule 2, and the settings files merged into it);
+  - the workspace (rule 3);
+  - the session directory's parent (rule 1).
+
+  The root is opened by its path. Every component below it is checked with
+  =fstatat(AT_SYMLINK_NOFOLLOW)= and opened with =O_NOFOLLOW | O_DIRECTORY=
+  relative to the one before. The entry is then removed with =unlinkat= in
+  the directory that holds it.
+
+  A link on the way is reported (a warning naming it) and left in place,
+  with whatever lies beyond it. A link standing at a delivered file's name,
+  or anywhere in the session directory, is removed itself, never its target.
+  A link standing where delivery created a directory is reported and left,
+  because only an empty directory goes, as before.
+
+  Windows has no =openat=. There, teardown checks each component with
+  =keyed_files::unsafe_location= right before it removes the entry by path.
+
+  The spec says this now, in README § Delivery.
+
+* Left open
+
+  - The root itself is opened by path. Nothing pins its identity (device and
+    inode) between delivery and teardown. A link put in place of the managed
+    home or the workspace in between would therefore be followed. The agent
+    can plant one there only if it can write the root's parent.
+  - =KeyedRestore::restore= still checks for a link and then rewrites the
+    settings file by path. A link planted between the check and the write is
+    not caught.
+  - Delivery's own writes (=create_dirs=, =create_new=) also resolve paths
+    and are checked before they act. In a managed home that another running
+    session of the same agent shares, they race that session.
+  - The Windows branch was neither compiled nor tested in the session that
+    fixed this.
+
+* Related
+
+  - [[file:2026-12-10-what-one-session-delivers-into-an-agents-shared-managed-home-reaches-the-agents-concurrent-sessions.org][What one session delivers into an agent's shared managed home reaches the agent's concurrent sessions]]
+    (the same delivery code, in a shared managed home).
+
+* Confirmation
+
+  Red at the base: scratch commit b7185ec42b, which is =agents= 1fc91cf349
+  plus only the new test file (not pushed). The command was
+  =cargo test -p ah-agents --lib --test agent_config_delivery_teardown delivery=.
+  It exited 101.
+
+  - The 11 existing =delivery= unit tests passed.
+  - The control test passed:
+    =delivery_teardown_without_planted_links_removes_everything_it_delivered=.
+  - Five tests failed. Three canaries were deleted, each with the message
+    "teardown deleted <tmp>/outside/…/a.md, outside the delivery root,
+    through the planted link":
+    - =…_does_not_follow_a_link_planted_for_a_delivered_directory=
+    - =…_for_a_parent_of_a_delivered_file=
+    - =…_in_the_workspace=
+  - The other two failures had no report of the planted link, although their
+    canaries survived:
+    - =…_removes_links_in_the_session_directory_without_following_them=
+    - =…_unlinks_a_link_planted_at_a_delivered_file=
+
+  The green run and the falsifying mutation are recorded by the commit after
+  the fix.
