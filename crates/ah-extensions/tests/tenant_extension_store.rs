@@ -665,7 +665,7 @@ fn the_tenant_write_refusal_holds_while_the_per_tenant_store_is_disabled_or_abse
             );
             assert_eq!(
                 stores.launch_roots(Some(&acme)),
-                [server_root.clone()],
+                std::slice::from_ref(&server_root),
                 "{label}: a launch reads the server-wide store alone"
             );
         }
