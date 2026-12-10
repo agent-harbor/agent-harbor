@@ -13,7 +13,7 @@ Only DIFFERS / MISSING / CONTRADICTS (and UNSPECIFIED that matters) are listed b
 | Spec | Lines | Status | impl / differs / missing / unspec / contradicts | Issues filed |
 |---|---|---|---|---|
 | specs/Glossary.md | 1197 | pending | | |
-| specs/Graph-Workflows.md | 1623 | in progress | | |
+| specs/Graph-Workflows.md | 1623 | done | 44 / 4 / 4 / 1 / 1 | see findings |
 | specs/Halt-Discovery.md | 730 | pending | | |
 | specs/Halt-Mechanisms.md | 231 | done | 49 / 0 / 0 / 0 / 0 | none |
 | specs/Handling-AH-URL-Scheme.md | 1113 | pending | | |
