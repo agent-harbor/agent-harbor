@@ -3596,6 +3596,13 @@ test-root-daemon-path:
 test-stale-mount-point:
     scripts/tests/test-stale-mount-point.sh
 
+# Verify that cleanup-test-filesystems.sh's root removal of the shared
+# $HOME/.cache/agent-harbor refuses a $HOME/.cache or cache directory that is,
+# or becomes while sudo waits, a symlink (scripts/lib/remove-cache-dir.sh; in
+# a temporary directory, with stand-ins for rm and sudo).
+test-remove-cache-dir:
+    scripts/tests/test-remove-cache-dir.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
