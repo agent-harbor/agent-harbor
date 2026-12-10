@@ -355,22 +355,131 @@ impl ReplicaAwarePool {
         Ok(pool)
     }
 
-    // Sanitize URL for logging (removes password)
+    /// Placeholder written in place of every secret, and of the whole input
+    /// when it does not parse.
+    const MASK: &'static str = "***";
+
+    /// Connection parameters whose values are secrets. Matched
+    /// case-insensitively, erring towards masking: a misspelt keyword makes
+    /// the connection fail, and a failed connection's string is logged too.
+    const SECRET_KEYS: [&'static str; 2] = ["password", "sslpassword"];
+
+    /// Sanitize a connection string for logging (removes passwords).
+    ///
+    /// Accepts both forms libpq does
+    /// (<https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING>):
+    ///
+    /// - a `postgres://` / `postgresql://` URI: the password in the userinfo
+    ///   and every `password` / `sslpassword` query parameter are replaced
+    ///   with `***`. The URI is parsed with the `url` crate (WHATWG rules), so
+    ///   the user name ends at the first `:` and the userinfo at the last `@`,
+    ///   and a password containing `:` or `@` is masked whole;
+    /// - a keyword/value DSN (`host=h password=secret`): the values of those
+    ///   keywords, quoted or not, are replaced with `***`.
+    ///
+    /// Anything that does not parse is replaced whole with `***`, since its
+    /// secret cannot be located.
     fn sanitize_url(url: &str) -> String {
-        // Simple sanitization: replace password in URL
-        // Format: postgres://user:password@host/db -> postgres://user:***@host/db
-        if let Some(at_idx) = url.find('@') {
-            // Find the last colon before @ (this is the password separator)
-            if let Some(colon_idx) = url[..at_idx].rfind(':') {
-                // Make sure this colon is not part of the protocol (postgres://)
-                if colon_idx > url.find("://").unwrap_or(0) + 2 {
-                    let before = &url[..colon_idx + 1];
-                    let after = &url[at_idx..];
-                    return format!("{}***{}", before, after);
+        let is_uri = ["postgres://", "postgresql://"].iter().any(|prefix| {
+            url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        });
+        let sanitized = if is_uri {
+            Self::sanitize_uri(url)
+        } else {
+            Self::sanitize_keyword_dsn(url)
+        };
+        sanitized.unwrap_or_else(|| Self::MASK.to_string())
+    }
+
+    fn is_secret_key(key: &str) -> bool {
+        Self::SECRET_KEYS.iter().any(|secret| key.eq_ignore_ascii_case(secret))
+    }
+
+    /// Masks a connection URI; `None` when it does not parse.
+    fn sanitize_uri(input: &str) -> Option<String> {
+        let mut parsed = url::Url::parse(input).ok()?;
+        if parsed.password().is_some() {
+            parsed.set_password(Some(Self::MASK)).ok()?;
+        }
+        let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+        // Rewrite the query only when it holds a secret, so that an innocent
+        // query keeps its original encoding.
+        if pairs.iter().any(|(key, _)| Self::is_secret_key(key)) {
+            parsed.query_pairs_mut().clear().extend_pairs(pairs.iter().map(|(key, value)| {
+                let value = if Self::is_secret_key(key) {
+                    Self::MASK
+                } else {
+                    value.as_str()
+                };
+                (key.as_str(), value)
+            }));
+        }
+        Some(parsed.into())
+    }
+
+    /// Masks a libpq keyword/value DSN, keeping everything but the secret
+    /// values byte for byte; `None` when it does not parse.
+    ///
+    /// Grammar, as libpq's `conninfo_parse` reads it: pairs separated by
+    /// whitespace, `keyword = value` with optional whitespace around `=`; a
+    /// value is either unquoted (ends at whitespace) or single-quoted; in both
+    /// a backslash escapes the next character.
+    fn sanitize_keyword_dsn(input: &str) -> Option<String> {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut copied = 0; // `input[..copied]` is already in `out`
+        let mut i = 0;
+        let skip_ws = |mut i: usize| {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        loop {
+            i = skip_ws(i);
+            if i == bytes.len() {
+                break;
+            }
+            let key_start = i;
+            while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let key = &input[key_start..i];
+            i = skip_ws(i);
+            if i == bytes.len() || bytes[i] != b'=' || key.is_empty() {
+                return None; // keyword without `=` (or `=` without keyword)
+            }
+            i = skip_ws(i + 1);
+            let value_start = i;
+            if i < bytes.len() && bytes[i] == b'\'' {
+                i += 1;
+                loop {
+                    match bytes.get(i) {
+                        None => return None, // unterminated quote
+                        Some(b'\\') => i += 2,
+                        Some(b'\'') => {
+                            i += 1;
+                            break;
+                        }
+                        Some(_) => i += 1,
+                    }
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
                 }
             }
+            // A trailing backslash can step past the end.
+            let value_end = i.min(bytes.len());
+            i = value_end;
+            if Self::is_secret_key(key) {
+                out.push_str(&input[copied..value_start]);
+                out.push_str(Self::MASK);
+                copied = value_end;
+            }
         }
-        url.to_string()
+        out.push_str(&input[copied..]);
+        Some(out)
     }
 }
 
@@ -530,8 +639,30 @@ mod tests {
                 &["se cr", "et'"],
             ),
             ("password=secret", "password=***", &["secret"]),
+            (
+                "sslpassword=secret host=h",
+                "sslpassword=*** host=h",
+                &["secret"],
+            ),
+            // Non-ASCII and escaped characters, and a trailing backslash.
+            (
+                "password='s\u{e9}\\'cr' host=h",
+                "password=*** host=h",
+                &["cr'"],
+            ),
+            ("host=h password=abc\\", "host=h password=***", &["abc"]),
+            // Secret keywords are matched case-insensitively, the scheme too.
+            (
+                "POSTGRES://user:secret@host/db?SSLPassword=key",
+                "postgres://user:***@host/db?SSLPassword=***",
+                &["secret", "key"],
+            ),
             // Inputs that do not parse are masked whole.
-            ("postgres://user:secret@host:notaport/db", "***", &["secret"]),
+            (
+                "postgres://user:secret@host:notaport/db",
+                "***",
+                &["secret"],
+            ),
             ("host=h password='secret", "***", &["secret"]),
             ("host=h secret", "***", &["secret"]),
         ];
