@@ -2,13 +2,15 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
   :observed_in: agent-harbor =agents= @ 0abed1535a29 (re-checked unchanged at 70a2eb2caeb7)
   :area: crates/ah-cli/src/agent/start.rs (environment scrub), crates/ah-agents/src/traits.rs (launch), crates/ah-proc-contain/src/server_secrets.rs
-  :severity: high — SECURITY: the passphrase opens the whole vault, and a prompt-injected agent (T5) can read it from its own environment
-  :classification: DIFFERS
-  :found_by: spec-vs-implementation audit ah-top-2 (2026-12-10)
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :fix: ahsec-config (new fix task)
   :END:
 
 * Observed
@@ -36,6 +38,8 @@
   (=SANDBOX_RUNTIME_PARENT_ENV_VARS=, =start.rs:4821=), and that allow-list keeps the secrets
   out by omission.
 
+  Severity: high. SECURITY: the passphrase opens the whole vault, and a prompt-injected agent (T5) can read it from its own environment.
+
 * Expected
   =specs/Credential-Threat-Model.md:196@0abed1535a29=, control 15, "No child inherits Agent
   Harbor's own secrets": "A process that `ah` starts for an agent ... inherits no `AH_*`
@@ -47,17 +51,24 @@
 * Evidence
   - The code paths above were read. These searches found nothing:
     =rg 'is_server_secret|server_secret_names|scrub_std|scrub_tokio' crates/ah-cli/src/agent/start.rs crates/ah-cli/src/agent_launchers.rs=,
-    =rg 'starts_with\("AH_"\)'= over the same files and ah-agents, and =env_clear()= in ah-agents.
-  - The leak is inferred from the code, not measured. Reproduction: an e2e test in ah-cli that
-    runs =ah agent start --agent <fake agent that prints its env> --sandbox none= with
-    =AH_VAULT_PASSPHRASE=x= and =AH_VAULT_PASSPHRASE_FILE=/tmp/p= exported, and asserts that
-    neither name appears in the child's printed environment. I expect it to fail today. Run it
-    also through =ah claude= / =ah codex= with a fake binary.
-  - Fix direction: in =scrub_internal_env_vars=, withhold every name that
-    =server_secrets::is_server_secret= matches, as =take_at_server_start= does, keeping the
-    values readable through =server_secrets::var= for the launch's own vault unlocks.
+    =rg 'starts_with\("AH_"\)'= over the same files and ah-agents, and no =env_clear()= on the agent launch path (=prepare_launch=/=exec= in traits.rs).
+  - The leak is inferred from the code, not measured.
+
+* Suggested direction
+  Fix direction: in =scrub_internal_env_vars=, withhold every name that
+  =server_secrets::is_server_secret= matches, as =take_at_server_start= does, keeping the
+  values readable through =server_secrets::var= for the launch's own vault unlocks.
 
 * Related
   - specs/Credential-Threat-Model.md control 15, T4b-4, T5
   - specs/Self-Hosted-Fleet.md § What a server-launched `ah` receives
   - issues/2026-10-31-other-spawns-still-inherit-the-servers-secrets.org (server-side spawns only)
+
+* Confirmation
+  Not yet confirmed.
+
+  Reproduction: an e2e test in ah-cli that
+  runs =ah agent start --agent <fake agent that prints its env> --sandbox none= with
+  =AH_VAULT_PASSPHRASE=x= and =AH_VAULT_PASSPHRASE_FILE=/tmp/p= exported, and asserts that
+  neither name appears in the child's printed environment. I expect it to fail today. Run it
+  also through =ah claude= / =ah codex= with a fake binary.

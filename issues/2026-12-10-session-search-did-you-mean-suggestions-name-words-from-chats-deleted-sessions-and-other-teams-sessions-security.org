@@ -10,6 +10,8 @@
   :kind: gap
   :severity: medium
   :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :fix: the held ahsec-search-vocabulary-visibility unit (cloud-land-4/SEC-vocab) and its owner question
   :END:
 
 * Observed
@@ -112,6 +114,8 @@
   - issues/2026-11-29-federated-search-fans-a-query-out-to-every-connected-executor-with-no-requester-or-scope-while-executors-can-serve-several-teams.org.
 
 * Confirmation
+
+  Not yet confirmed.
 
   SQLite, single-user hub with =[history] index-features = ["words",
   "full-trigrams", "vocabulary-trigrams"]=. Store one chat whose answer
