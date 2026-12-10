@@ -206,6 +206,14 @@ methods are present on both; the SDK populates the
 `visual_handoff_url` automatically when constructing the
 `inbound/human_attention` notification.
 
+_Proposed ([AMPA § 10.7](Agent-Messaging-and-Presence-Adapters.md#107-handoff-urls-are-bearer-secrets-statusproposed),
+`[status:proposed]`, until the operator approves it):_ that URL is a
+bearer secret, since whoever opens it drives the bot's signed-in account.
+The SDK sends it only in `visual_handoff_url`, never logs or persists it,
+and never puts it into a title, a body or `extras`; the host keeps it from
+every sink, read and log. The primitive session the adapter drives raises
+no handoff of its own.
+
 ## Lifecycle of a UI-automation adapter
 
 ### 1. Initial install
@@ -243,6 +251,14 @@ This action:
 6. The adapter performs a smoke test (loads the home timeline /
    inbox; verifies expected UI elements). On success, the install is
    marked Ready; on failure, the bootstrap reports the error.
+
+_Proposed ([AMPA § 10.7](Agent-Messaging-and-Presence-Adapters.md#107-handoff-urls-are-bearer-secrets-statusproposed),
+`[status:proposed]`, until the operator approves it):_ in steps 3 and 4
+the URL does not travel through Notification Routing. Every sink the
+operator's routes select gets a placeholder and a pointer to the signed-in
+inbox; there the operator takes over through a handoff link the host mints
+for them on request, which opens the view once, only with the credential
+they minted it with, and is refused 60 seconds after it is minted.
 
 The bootstrap session is short-lived; once logged in, the adapter
 shuts down the interactive primitive and waits to be started in
@@ -389,6 +405,13 @@ paused.
 
 When the human responds via the configured sink, the primitive
 resumes; the adapter validates "logged in" again and proceeds.
+
+_Proposed ([AMPA § 10.7](Agent-Messaging-and-Presence-Adapters.md#107-handoff-urls-are-bearer-secrets-statusproposed),
+`[status:proposed]`, until the operator approves it):_ a request with a view
+is answered only in the signed-in inbox or in the view. An answer from a
+sink, a 2FA code typed into a chat included, is refused, and the example
+bodies' "Open the screencast URL" means taking over from the signed-in
+inbox.
 
 ### 7. CAPTCHA / 2FA handoff
 
@@ -835,6 +858,14 @@ visual_handoff_url }`.
 This test proves the human-handoff path works without requiring a
 real human in CI.
 
+_Proposed ([AMPA § 10.7](Agent-Messaging-and-Presence-Adapters.md#107-handoff-urls-are-bearer-secrets-statusproposed),
+`[status:proposed]`, until the operator approves it):_ in step 3 the
+harness takes over as the addressed person does: it mints a handoff link
+with that person's test credential and redeems it once. On the way it
+checks acceptance criteria HS-AC1 to HS-AC4: no sink message and no log
+line holds a usable URL, a second redemption of the link is refused, and so
+is a fresh link redeemed with another credential.
+
 ## Conformance checklist
 
 An adapter is conformant when:
@@ -852,6 +883,9 @@ An adapter is conformant when:
       cadence options).
 - [ ] Emits `inbound/human_attention` for login-expired, CAPTCHA,
       2FA, ToS prompts, and account flags.
+- [ ] _Proposed (AMPA § 10.7):_ never logs or persists its view URL,
+      and sends it nowhere but in `visual_handoff_url` (not in a title,
+      a body or `extras`).
 - [ ] Respects `health/budget_update` and rejects outbound when
       over budget.
 - [ ] Persists state via AMPA `state/save` so a restart resumes

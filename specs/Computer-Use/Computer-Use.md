@@ -1079,6 +1079,8 @@ const resp = await ah.requestHumanAttention({
 
 When the configured Notification Routing sink supports interactive viewport handoff (WebUI inbox, Slack with a button to open the RustDesk web client, chat message with a URL), the user can open the desktop session directly and complete the action there. The session's idle TTL is paused while awaiting the response. See [Notification Routing](../Notification-Routing.md) for routing configuration and sink details.
 
+_Proposed ([AMPA § 10.7](../Agent-Messaging-and-Presence-Adapters.md#107-handoff-urls-are-bearer-secrets-statusproposed), `[status:proposed]`, until the operator approves it):_ for a request an AMPA UI-automation adapter raises, no sink gets the RustDesk or VNC URL. The Slack message gets no button to the session; it and the chat message carry a placeholder and a pointer to the signed-in inbox, where the addressed person opens the session through a handoff link the host mints for them: single-use, bound to their identity, and refused 60 seconds after it is minted.
+
 #### Desktop session profile + account binding
 
 Desktop sessions on platforms that support multiple login accounts (macOS, Windows) can be bound to a specific platform account via the session's metadata. The metadata extends `Automation-Session-Lifecycle.md`'s shared model with optional fields:
