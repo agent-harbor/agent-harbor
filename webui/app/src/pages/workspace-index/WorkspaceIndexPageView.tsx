@@ -314,6 +314,11 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       ? (vm.issueList()?.items.length ?? 0)
       : (vm.areqList()?.items.length ?? 0);
   const noun = () => (vm.tab() === 'issues' ? 'issue' : 'AREQ');
+  // WSI-13: the index stops at 5,000 files of each kind. An issue is one file,
+  // so a cut issue list is its first 5,000 issues; an AREQ is a card in a spec
+  // file, so a cut AREQ list keeps its total and the notice names spec files.
+  const issuesCut = () => vm.tab() === 'issues' && vm.truncated();
+  const kindFiles = () => (vm.tab() === 'issues' ? 'issue files' : 'spec files');
 
   const listing = (
     <section
@@ -356,10 +361,10 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {vm.truncated() ? `the first ${INDEX_LIMIT_TEXT} indexed` : total()}
+              {shown()} of {issuesCut() ? `the first ${INDEX_LIMIT_TEXT} indexed` : total()}
               <span class="max-lg:sr-only">
                 {' '}
-                {total() === 1 && !vm.truncated() ? noun() : `${noun()}s`}
+                {total() === 1 && !issuesCut() ? noun() : `${noun()}s`}
               </span>
             </Show>
           </span>
@@ -414,9 +419,8 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           role="note"
           data-testid="workspace-index-truncated"
         >
-          The index holds the workspace's first {INDEX_LIMIT_TEXT}{' '}
-          {vm.tab() === 'issues' ? 'issue' : 'spec'} files; its other files are not indexed, so no
-          filter can find them.
+          The index holds the workspace's first {INDEX_LIMIT_TEXT} {kindFiles()}; the workspace's
+          other {kindFiles()} are not indexed, so no filter can find them.
         </p>
       </Show>
 

@@ -251,7 +251,9 @@ describe('workspace index page', () => {
     );
     const notice = screen.getByTestId('workspace-index-truncated');
     expect(notice.textContent).toMatch(/first 5,000 issue files/);
-    expect(notice.textContent).toMatch(/not indexed, so no filter can find them/);
+    expect(notice.textContent).toMatch(
+      /other issue files are not indexed, so no filter can find them/,
+    );
   });
 
   it('a_complete_issue_list_shows_its_total_and_no_index_notice', async () => {
@@ -265,16 +267,15 @@ describe('workspace index page', () => {
     expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
   });
 
-  it('a_truncated_areq_list_names_spec_files_in_its_notice', async () => {
+  it('a_truncated_areq_list_keeps_its_total_and_names_spec_files_in_its_notice', async () => {
     const api = standInWorkspaceIndexApi();
     renderPage('areqs', undefined, 'ws-agent-harbor', undefined, {
       ...api,
       listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
     });
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
-    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(
-      /^\d+ of the first 5,000 indexed AREQs$/,
-    );
+    // An AREQ is a card in a spec file: the limit counts files, so the count keeps its total.
+    expect(screen.getByTestId('workspace-index-count').textContent).toMatch(/^\d+ of \d+ AREQs$/);
     expect(screen.getByTestId('workspace-index-truncated').textContent).toMatch(
       /first 5,000 spec files/,
     );
