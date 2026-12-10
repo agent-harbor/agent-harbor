@@ -155,17 +155,35 @@
     releases and re-takes a singleton lease (a live peer is refused, the
     old holder fenced) and an inventory lease, and records and reads its
     sessions' owners through the real =ah_local_db= stores. Red at
-    6f8692af04 (see Confirmation), green with the fix.
+    6f8692af04 (see Confirmation), green with the fix at 6b77526d55
+    (=cargo test -p ah-migrate tenant=: 5 of 5, the prewarm and registry
+    tests included).
+  - Falsifying mutation, run once at 6b77526d55: the convergence loop over
+    =UNSERVED_TENANTLESS_TABLES= skipped the revoke for the three relations
+    (the list unchanged). The test turned red: each posture listed the
+    request login's SELECT, INSERT, UPDATE and DELETE again, the request
+    login read =["session-a@node-1", "session-b@node-2"]=, and the session
+    store given an owner node wrote =session_owners= again. Reverted, it
+    was green again.
 
   Still open:
 
   - The boot check. =REAL_HOSTED_UNSERVED_TENANTLESS_TABLES= in
     =crates/ah-rest-server/src/dependencies.rs= names only
     =chat_webhook_deliveries=, so a hosted server boots with a drifted
-    posture on the three relations. The change adds them to that list
-    (=validate_real_hosted_unserved_tenantless_relation= already asserts
-    the posture converged here) with a boot-refusal test modelled on
-    =hosted_github_channel_tables_are_unserved=. It is in =ah-rest-server=,
-    which this fix was not allowed to build, so it is not applied here.
+    posture on the three relations. The change is
+    [[file:2026-12-10-the-hosted-request-login-reads-and-writes-session-owners-and-the-hub-leases.boot-check.patch][=…session-owners-and-the-hub-leases.boot-check.patch=]]
+    (=git am=, base 6b77526d55). It adds the three relations to that list
+    (=validate_real_hosted_unserved_tenantless_relation= already asserts the
+    posture converged here), a hosted boot test
+    =hosted_hub_ha_tables_are_unserved= in
+    =crates/ah-rest-server/tests/hosted_rls_boot.rs= modelled on
+    =hosted_github_channel_tables_are_unserved=, and drops the boot-check
+    exception from the spec and the ah-migrate docs. *It was not built or
+    run*: this fix was not allowed to build =ah-rest-server=; only
+    =rustfmt --check= ran on its two Rust files, and =ah-migrate='s tenant
+    tests passed with its spec and doc changes applied. Run it with
+    =just test-hosted-serving-split-pg= (or =hosted_rls_boot= under
+    =scripts/with-ephemeral-postgres.sh=) before landing it.
   - No platform test covers a relation without a tenant column, these three
     and =chat_webhook_deliveries= included.

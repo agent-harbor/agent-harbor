@@ -1,0 +1,346 @@
+From 616b3215038e0b522a277d7d0d1028edaee5136c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 16:50:00 +0000
+Subject: [PATCH] fix(rest-server): refuse a hosted boot with session_owners or
+ a hub lease table granted
+
+The real-hosted boot posture check lists the hub-HA relations of FHA-M8
+(session_owners, singleton_leases, inventory_leases) beside
+chat_webhook_deliveries in REAL_HOSTED_UNSERVED_TENANTLESS_TABLES, so
+validate_real_hosted_unserved_tenantless_relation refuses a hosted server
+whose catalog lets any role but their owner hold a table or column
+privilege on them: the posture ah-migrate converges since the request
+login was locked away from them.
+
+Test: hosted_hub_ha_tables_are_unserved grants the request role DML on the
+three relations, migrates again and proves the convergence took it back
+(the request login, signed or not, is refused every SELECT, INSERT, UPDATE
+and DELETE), then that the converged posture boots and that a request
+grant on each, a PUBLIC grant and a column-only grant each refuse the boot,
+naming the relation. The spec and ah-migrate's documentation drop the
+exception that said the boot check did not list them.
+
+Security: lease tables tenant lockdown
+---
+ crates/ah-migrate/src/lib.rs                  |   6 +-
+ crates/ah-rest-server/src/dependencies.rs     |  14 +-
+ .../ah-rest-server/tests/hosted_rls_boot.rs   | 212 ++++++++++++++++++
+ specs/Hosted-Tenant-Isolation.md              |  24 +-
+ 4 files changed, 233 insertions(+), 23 deletions(-)
+
+diff --git a/crates/ah-migrate/src/lib.rs b/crates/ah-migrate/src/lib.rs
+index f463fa0eb2..c13d0cd59b 100644
+--- a/crates/ah-migrate/src/lib.rs
++++ b/crates/ah-migrate/src/lib.rs
+@@ -1088,11 +1088,7 @@ const UNSERVED_TENANT_TABLES: [&str; 59] = [
+ /// including the DML the platform migration grants the request role on every
+ /// table. A future hosted accessor gets "permission denied" until it is
+ /// designed and granted. The real-hosted boot check
+-/// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same,
+-/// except for the three hub-HA relations below, which its list
+-/// (`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES` in
+-/// `crates/ah-rest-server/src/dependencies.rs`) does not name yet: that change
+-/// is in `ah-rest-server` and is recorded in the issue below.
++/// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same.
+ ///
+ /// * `chat_webhook_deliveries`: the GitHub-Channel webhook delivery claims
+ ///   (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A
+diff --git a/crates/ah-rest-server/src/dependencies.rs b/crates/ah-rest-server/src/dependencies.rs
+index 934ce15d34..09ba783af7 100644
+--- a/crates/ah-rest-server/src/dependencies.rs
++++ b/crates/ah-rest-server/src/dependencies.rs
+@@ -324,8 +324,18 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
+ /// no role but the owner may hold any table or column privilege on them
+ /// ([`validate_real_hosted_unserved_tenantless_relation`]). The GitHub-Channel
+ /// webhook delivery claims (FHA-M4) are claimed before any organization is
+-/// known, so they have no tenant column to floor.
+-const REAL_HOSTED_UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
++/// known, so they have no tenant column to floor. The hub-HA relations of
++/// FHA-M8 (`session_owners`, `singleton_leases`, `inventory_leases`) are read
++/// and written only by a hub's replicas, on the hub's own single-owner
++/// database: this server records no session owner and takes no lease, since
++/// its `replica_node_id` is set only in the `db-claimed` coordination mode
++/// (issues/2026-12-10-the-hosted-request-login-reads-and-writes-session-owners-and-the-hub-leases.org).
++const REAL_HOSTED_UNSERVED_TENANTLESS_TABLES: [&str; 4] = [
++    "chat_webhook_deliveries",
++    "session_owners",
++    "singleton_leases",
++    "inventory_leases",
++];
+ 
+ /// Exact effective request privileges on `share_grants`, sorted and
+ /// comma-separated. The owner's mint/list/revoke run in the signed tenant
+diff --git a/crates/ah-rest-server/tests/hosted_rls_boot.rs b/crates/ah-rest-server/tests/hosted_rls_boot.rs
+index 4551b8ebf8..fee5fd9af8 100644
+--- a/crates/ah-rest-server/tests/hosted_rls_boot.rs
++++ b/crates/ah-rest-server/tests/hosted_rls_boot.rs
+@@ -6874,3 +6874,215 @@ async fn hosted_github_channel_tables_are_unserved() {
+     }
+     assert_eq!(restored_error, None, "the reverted catalog must boot");
+ }
++
++/// The hub-HA relations of FHA-M8 (`session_owners`, `singleton_leases`,
++/// `inventory_leases`; migrations `20261210100100_session_owners` and
++/// `20261210100200_singleton_and_inventory_leases`) have no tenant column and
++/// are served by no hosted path: only a hub's replicas read and write them,
++/// on the hub's own single-owner database. ah-migrate converges them so that
++/// no grantee but their owner keeps anything (`UNSERVED_TENANTLESS_TABLES`)
++/// (issues/2026-12-10-the-hosted-request-login-reads-and-writes-session-owners-and-the-hub-leases.org).
++///
++/// Proved here:
++///
++/// * the request login, signed for an organization or not, is refused a
++///   SELECT, INSERT, UPDATE and DELETE on each ("permission denied"), even
++///   after it held DML on them: this fixture keeps the product and platform
++///   catalogs apart, so the test grants the DML the shared-schema platform
++///   pass grants in production and migrates again, and the convergence pass
++///   must take it back;
++/// * the real hosted boot accepts the converged posture, and refuses, naming
++///   the relation, a request grant on each, a PUBLIC grant and a column-only
++///   grant; the reverted catalog boots again.
++#[tokio::test]
++async fn hosted_hub_ha_tables_are_unserved() {
++    let mut log = FailureLog::new("hub-ha-tables-unserved");
++    let admin_url = admin_postgres_url().expect(
++        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
++         test-hosted-serving-split-pg`; refusing a vacuous pass",
++    );
++    let dbname = format!("rlsboot_hub_ha_{}", uniq());
++    let db_url = create_test_database(&admin_url, &dbname).await;
++    let names = PgNames::with_suffix(&uniq());
++    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
++    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
++
++    // What the platform migration's schema-wide grant does in production,
++    // where product and platform share one schema; the next migration's
++    // convergence must revoke it.
++    let admin = admin_pool(&db_url).await;
++    sqlx::raw_sql(&format!(
++        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.session_owners, \
++           public.singleton_leases, public.inventory_leases TO {request}",
++        request = names.request
++    ))
++    .execute(&admin)
++    .await
++    .expect("grant the request role DML, as the shared-schema platform pass does");
++    admin.close().await;
++    run_migration(MigrationConfig {
++        migration_database_url: db_url.clone(),
++        org_context_key: test_support::org_context_key_for_tests(),
++        hosted_migrator: test_support::hosted_migrator_for_tests(),
++        phase: MigrationPhase::FullCurrent,
++        platform_names: Some(names.clone()),
++    })
++    .await
++    .expect("migrate again: convergence takes the grant back");
++
++    let org = uuid::Uuid::new_v4().to_string();
++    // (table, statements the request login must be refused)
++    let tables = [
++        (
++            "session_owners",
++            [
++                "SELECT count(*) FROM public.session_owners".to_string(),
++                "INSERT INTO public.session_owners (session_id, owner_node, claimed_at) \
++                 VALUES ('forged', 'request-node', '0')"
++                    .to_string(),
++                "UPDATE public.session_owners SET owner_node = 'request-node'".to_string(),
++                "DELETE FROM public.session_owners".to_string(),
++            ],
++        ),
++        (
++            "singleton_leases",
++            [
++                "SELECT count(*) FROM public.singleton_leases".to_string(),
++                "INSERT INTO public.singleton_leases (deployment_id, job) \
++                 VALUES ('forged', 'forged')"
++                    .to_string(),
++                "UPDATE public.singleton_leases SET owner_node = 'request-node', \
++                 term = term + 1"
++                    .to_string(),
++                "DELETE FROM public.singleton_leases".to_string(),
++            ],
++        ),
++        (
++            "inventory_leases",
++            [
++                "SELECT count(*) FROM public.inventory_leases".to_string(),
++                "INSERT INTO public.inventory_leases (provider, account, region, \
++                   deployment_id) VALUES ('aws', 'forged', 'forged', 'forged')"
++                    .to_string(),
++                "UPDATE public.inventory_leases SET owner_node = 'request-node', \
++                 epoch = epoch + 1"
++                    .to_string(),
++                "DELETE FROM public.inventory_leases".to_string(),
++            ],
++        ),
++    ];
++    let signer = test_support::org_context_signer_for_names(&names);
++    ensure_drivers();
++    let request = AnyPoolOptions::new()
++        .max_connections(1)
++        .connect(&serving_url)
++        .await
++        .expect("request login");
++    let mut reached = Vec::new();
++    for (table, statements) in &tables {
++        for statement in statements {
++            for signed in [true, false] {
++                let mut transaction = request.begin().await.expect("begin request probe");
++                if signed {
++                    ah_platform_api::security::set_org_context(&mut transaction, &signer, &org)
++                        .await
++                        .expect("sign the request transaction");
++                }
++                let outcome = sqlx::query(statement).execute(&mut *transaction).await;
++                transaction.rollback().await.expect("rollback");
++                let verdict = match &outcome {
++                    Err(error) if error.to_string().contains("permission denied") => None,
++                    Err(error) => Some(format!("error: {error}")),
++                    Ok(done) => Some(format!("ok: {} rows", done.rows_affected())),
++                };
++                log.record(format!(
++                    "{table} signed={signed} `{statement}` -> {verdict:?}"
++                ));
++                if let Some(verdict) = verdict {
++                    reached.push(format!(
++                        "{table} (signed={signed}) `{statement}`: {verdict}"
++                    ));
++                }
++            }
++        }
++    }
++    request.close().await;
++
++    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
++    let clean = Server::new(config()).await;
++    let clean_error = clean.as_ref().err().map(ToString::to_string);
++    drop(clean);
++    log.record(format!("clean_boot_result={clean_error:?}"));
++
++    // (relation, drift, exact revert, what the refusal names)
++    let request_role = &names.request;
++    let drifts = [
++        (
++            "session_owners",
++            format!("GRANT SELECT ON TABLE public.session_owners TO {request_role}"),
++            format!("REVOKE SELECT ON TABLE public.session_owners FROM {request_role}"),
++            "real-hosted `session_owners` posture is unsafe",
++        ),
++        (
++            "singleton_leases",
++            format!("GRANT UPDATE ON TABLE public.singleton_leases TO {request_role}"),
++            format!("REVOKE UPDATE ON TABLE public.singleton_leases FROM {request_role}"),
++            "real-hosted `singleton_leases` posture is unsafe",
++        ),
++        (
++            "inventory_leases",
++            format!("GRANT DELETE ON TABLE public.inventory_leases TO {request_role}"),
++            format!("REVOKE DELETE ON TABLE public.inventory_leases FROM {request_role}"),
++            "real-hosted `inventory_leases` posture is unsafe",
++        ),
++        (
++            "session_owners",
++            "GRANT SELECT ON TABLE public.session_owners TO PUBLIC".to_string(),
++            "REVOKE SELECT ON TABLE public.session_owners FROM PUBLIC".to_string(),
++            "real-hosted `session_owners` posture is unsafe",
++        ),
++        (
++            "singleton_leases",
++            format!("GRANT SELECT (job) ON TABLE public.singleton_leases TO {request_role}"),
++            format!("REVOKE SELECT (job) ON TABLE public.singleton_leases FROM {request_role}"),
++            "real-hosted `singleton_leases` posture is unsafe",
++        ),
++    ];
++    let mut refusals = Vec::new();
++    for (table, drift, revert, named) in &drifts {
++        let admin = admin_pool(&db_url).await;
++        sqlx::raw_sql(drift)
++            .execute(&admin)
++            .await
++            .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
++        let result = Server::new(config()).await;
++        let error = result.as_ref().err().map(ToString::to_string);
++        drop(result);
++        log.record(format!("drift={drift} boot_result={error:?}"));
++        sqlx::raw_sql(revert)
++            .execute(&admin)
++            .await
++            .unwrap_or_else(|error| panic!("revert drift on {table}: {error}"));
++        admin.close().await;
++        refusals.push((drift.clone(), *named, error));
++    }
++    let restored = Server::new(config()).await;
++    let restored_error = restored.as_ref().err().map(ToString::to_string);
++    drop(restored);
++    log.record(format!("restored_boot_result={restored_error:?}"));
++    fixture.release().await;
++
++    assert!(
++        reached.is_empty(),
++        "the request login reached a hub-HA table: {reached:#?}"
++    );
++    assert_eq!(clean_error, None, "the converged posture must boot");
++    for (drift, named, error) in refusals {
++        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
++        assert!(
++            error.contains(named) && error.contains("refusing production startup"),
++            "the refusal for `{drift}` must name `{named}`: {error}"
++        );
++    }
++    assert_eq!(restored_error, None, "the reverted catalog must boot");
++}
+diff --git a/specs/Hosted-Tenant-Isolation.md b/specs/Hosted-Tenant-Isolation.md
+index 1e3d7da991..964a9a1e94 100644
+--- a/specs/Hosted-Tenant-Isolation.md
++++ b/specs/Hosted-Tenant-Isolation.md
+@@ -368,9 +368,7 @@ column, so they cannot take the forced tenant floor. `ah-migrate` replaces
+ their complete ACL with nothing (`UNSERVED_TENANTLESS_TABLES`): every grantee
+ but the owner loses every table and column privilege, the request DML of the
+ platform's schema-wide grant included. The real-hosted boot check
+-`validate_real_hosted_unserved_tenantless_relation` refuses any other posture
+-on `chat_webhook_deliveries`; its list does not name the three hub-HA
+-relations yet (see [Enforcement gaps](#enforcement-gaps)).
++`validate_real_hosted_unserved_tenantless_relation` refuses any other posture.
+ 
+ The hub-HA relations (FHA-M8,
+ [Durable-Execution-State-and-HA.md § 10](Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql))
+@@ -688,11 +686,9 @@ Four mechanisms keep the catalog at the posture above.
+      the relation, and the delivery worker's SELECT-only
+      `ah_workspace_feed_sweep` policy on `workspaces`;
+    - `validate_real_hosted_unserved_tenantless_relation` on
+-     `chat_webhook_deliveries` (`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`): no
+-     role but its owner holds any table or column privilege. It does not
+-     check the three hub-HA relations `ah-migrate` converges the same way
+-     (`session_owners`, `singleton_leases`, `inventory_leases`; see
+-     [Enforcement gaps](#enforcement-gaps));
++     `chat_webhook_deliveries`, `session_owners`, `singleton_leases` and
++     `inventory_leases` (`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`): no role
++     but its owner holds any table or column privilege;
+    - `validate_real_hosted_share_grant_resolver`,
+      `validate_real_hosted_org_resource_ledger_clear` and
+      `validate_real_hosted_request_definer` on the product definers;
+@@ -793,14 +789,10 @@ These are known and scheduled
+   `prewarm_claims`. Until it does, `ah-migrate`'s
+   `request_login_cannot_reach_another_orgs_prewarm_claims` covers that
+   relation's convergence, with the platform's half emulated (same issue).
+-- No boot check lists `session_owners`, `singleton_leases` or
+-  `inventory_leases`: `ah-migrate` converges them as unserved relations
+-  without a tenant column (`UNSERVED_TENANTLESS_TABLES`), but
+-  `REAL_HOSTED_UNSERVED_TENANTLESS_TABLES` names only
+-  `chat_webhook_deliveries`, so a hosted server whose posture for them drifted
+-  still starts. No platform test checks a relation without a tenant column;
+-  `ah-migrate`'s `request_login_cannot_reach_session_owners_or_hub_leases`
+-  covers their convergence, with the platform's half emulated
++- No platform test checks a relation without a tenant column. For
++  `session_owners`, `singleton_leases` and `inventory_leases`, `ah-migrate`'s
++  `request_login_cannot_reach_session_owners_or_hub_leases` covers their
++  convergence, with the platform's half emulated
+   (`issues/2026-12-10-the-hosted-request-login-reads-and-writes-session-owners-and-the-hub-leases.org`).
+ - `auth_sessions.acting_org_id` is unclassified. The proposal is that the
+   relation is user-scoped, because the acting org is a session selection that
+
+base-commit: 6b77526d5521a4e66e3ac14d27ac4e3ee07f3876
+-- 
+2.43.0
+
