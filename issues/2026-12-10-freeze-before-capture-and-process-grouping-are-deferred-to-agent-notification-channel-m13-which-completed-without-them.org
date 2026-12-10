@@ -1,0 +1,52 @@
+#+TITLE: =freeze_before_capture= and =[anti_halting.process_grouping]= are reported as owned by Agent Notification Channel M13, which completed without them
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-command-trace-server/src/anti_halting/config.rs, milestones/2026-09-26-Agent-Notification-Channel.milestones.org
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-command-trace-server anti_halting config
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md= § "Configuration" → "Not honoured yet" (lines 4190-4204@0abed1535a):
+
+  #+begin_quote
+  - =[anti_halting.process_grouping]=: its Linux cgroup v2 / pidfd and Windows Job Object keys are Agent Notification
+    Channel M13 ...
+  - =[anti_halting.diagnostics] freeze_before_capture=: a Linux cgroup v2 operation, Agent Notification Channel M13 ...
+  #+end_quote
+
+  The notice a user gets says the same: =DEFERRED_TABLES= (=crates/ah-command-trace-server/src/anti_halting/config.rs:1340-1350@0abed1535a=)
+  "its Linux cgroup v2 / pidfd and Windows Job Object keys are Agent Notification Channel M13".
+
+  =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= M13 (line 3541@0abed1535a) is =:status: completed=;
+  its deliverables (cgroup adoption, crash reaping, Linux ladder verification) include no freeze, no
+  =process_grouping= key and no Windows Job Object work (searched =freeze|process_grouping|Job Object= in M13's
+  section). No later ANC milestone (M14-M18) takes them. =freeze_before_capture= is still parsed and unused
+  (=DiagnosticsConfig::freeze_before_capture=, =config.rs:136=).
+
+* Expected
+  A deferral names a milestone that still plans the work. The work is planned elsewhere:
+  =milestones/Agent-Anti-Halting.status.md= M5 (cgroup freeze), M6 (pidfd), M7 (Windows Job Objects), all "Not Started".
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run.
+  Re-checked at f358c1fb7f: still present. =config.rs= grew by 580 lines (overload-resume
+  settings); =DEFERRED_TABLES= is now at line 1565 and the =freeze_before_capture= notice at
+  line 2025, both still naming Channel M13, and M13 is still =completed= with no freeze or
+  =process_grouping= deliverable.
+
+* Suggested direction
+  Point the spec's list and the =DEFERRED_TABLES= / =freeze_before_capture= notices at Agent-Anti-Halting.status.md
+  M5/M6/M7 (or a new ANC milestone).
+
+* Related
+  =milestones/Agent-Anti-Halting.status.md= M5, M6, M7.
+
+* Confirmation
+  Not yet confirmed. Test idea in =config.rs= tests: =settings_notices= for =process_grouping= and
+  =diagnostics.freeze_before_capture= must not name a milestone whose status is =completed= (assert the message does
+  not contain "Channel M13"). All platforms.

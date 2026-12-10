@@ -1,0 +1,42 @@
+#+TITLE: § "Implementation: HangDiagnosticEngine" says the Linux backend reads sockets through =sock_diag=, but it only parses =/proc/net/tcp=
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-hang-diag/src/engine/linux_backend.rs, crates/ah-hang-diag/src/network/linux
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-hang-diag
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md= § "Implementation: =HangDiagnosticEngine=" (lines 717-720@0abed1535a): "what each level
+  looks at comes from a platform =DiagnosticBackend= — ... =LinuxBackend= (=/proc=, kernel stacks, =sock_diag=)".
+
+  Code: =crates/ah-hang-diag/src/network/linux/mod.rs:7-36@0abed1535a= "It uses procfs ... Parse =/proc/net/tcp= and
+  =/proc/net/tcp6= ... For richer data ... the netlink =sock_diag= interface could be used as an enhancement."
+  =rg -n -i 'AF_NETLINK|SOCK_DIAG|inet_diag' crates/ah-hang-diag crates/ah-proc-inspect= finds no implementation (only
+  comments and test names). The =LinuxBackend= module doc (=linux_backend.rs:7@0abed1535a=) repeats the
+  "=sock_diag= / =/proc/net=" claim. =milestones/Agent-Anti-Halting.status.md= M18 ("Network Hang Diagnosis — Linux
+  sock_diag") is "Not Started".
+
+* Expected
+  The section describing the current engine names what L3 reads on Linux (=/proc/net/tcp{,6}= matched to the process's
+  socket inodes), the fallback the platform table already names; =sock_diag= stays the planned M18 upgrade.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Fix the parenthesis in the spec and the =linux_backend.rs= module doc. (Implementing =sock_diag= itself is planned
+  in M18 and not this issue.)
+
+* Related
+  =milestones/Agent-Anti-Halting.status.md= M18 (Not Started), M32 (whose prose also says "=Network= 0.90 from L3's
+  =sock_diag= evidence").
+
+* Confirmation
+  Not yet confirmed. Spec text check; optionally a Linux unit test that =LinuxNetworkClassifier= opens no
+  =AF_NETLINK= socket (e.g. via =/proc/self/fd= before/after). Linux.

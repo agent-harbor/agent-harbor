@@ -1,0 +1,58 @@
+#+TITLE: None of the "Graceful Degradation Rules" the observability contract requires is implemented: no tier, no confidence scaling, no confirmation gate in Tier 3
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-hang-diag/src/engine, crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs, crates/ah-background-proc/src/manager.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-hang-diag / live anti-halting
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md= § "Minimum Observability Contract per Platform" → "Graceful Degradation Rules"
+  (lines 4286-4318@0abed1535a):
+
+  #+begin_quote
+  When a signal is unavailable, anti-halting MUST:
+  1. Log the capability gap at startup (once per session) ...
+  2. Adjust confidence scores downward to reflect reduced certainty (Partial ×0.8, Minimal ×0.5)
+  3. Invoke diagnostic agent earlier when confidence is degraded ...
+  4. Never take strong actions (terminate, background) without user confirmation in Tier 3 mode
+  #+end_quote
+
+  Searches at 0abed1535a: =rg -n -i 'ObservabilityTier|adjust_confidence_for_tier|Tier 2 mode|Tier 3' crates --type rust=
+  finds nothing in any anti-halting crate (only unrelated =ah-es-observer= / Slack hits). The engine records
+  degradation per incident instead (=HangEvidenceBundle::degraded= / =degradation_reasons=,
+  =crates/ah-hang-diag/src/evidence/bundle.rs:319@0abed1535a=); no startup capability log, no tier-based scaling of
+  =Classification::confidence= (=crates/ah-hang-diag/src/engine/mod.rs=). The diagnostic agent does not exist (the spec
+  records that, § "Configuration" "Not honoured yet"). The =auto_background= takeover
+  (=LiveCommands::deliver_in_band=, =crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs:2372@0abed1535a=)
+  and the watchdog's auto-termination (=BackgroundProcessManager::cleanup_expired=) run with no observability-tier
+  check and no user confirmation, whatever the host's visibility.
+
+* Expected
+  Rules 1, 2 and 4 above (rule 3 depends on the diagnostic agent, which the spec itself records as unbuilt).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec section, =ah-hang-diag= engine and evidence
+  modules, =live_anti_halting.rs=, =ah-background-proc/src/manager.rs=, and searched as above.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Either implement a session-level observability tier (derived from what L2/L3 availability probes already report,
+  e.g. =LinuxStackSampler::can_sample=) with the startup log and confidence scaling, and gate takeover/termination in
+  Tier 3; or rewrite the section to describe the per-bundle =degraded= marking that exists and drop the MUSTs. Rule 4
+  interacts with AAH-AREQ2's takeover policy and needs an operator decision.
+
+* Related
+  =milestones/Agent-Anti-Halting.status.md= M37 (acceptance: "Graceful degradation tested with perf_event_paranoid = 4"
+  — tests degradation, does not plan rules 2 and 4); AAH-AREQ2.
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-hang-diag/src/engine/tests_linux.rs=): run the engine with a
+  =MockBackend= whose L2 is unavailable on a =hang_busyloop_cpu=-like script; assert the concluded confidence is
+  0.8 × the full-tier confidence (actual: unscaled). Second assertion in =live_anti_halting= tests: with the session
+  forced to a Minimal tier, a concluded interactive stall under =mode = "auto_background"= does not take the command
+  over without confirmation (actual: taken over). Linux and macOS.

@@ -1,0 +1,45 @@
+#+TITLE: Three passages still say the in-band takeover (M11 phase 2) has not landed and that in-band conclusions go to the queue through =in_band_takeover_fallback=
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Anti-Halting.md, crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Anti-Halting.md vs ah-agents live_anti_halting
+  :END:
+
+* Observed
+  =specs/Agent-Anti-Halting.md=:
+  - § "How the table is resolved" (lines 2419-2424@0abed1535a): "The in-band takeover is M11 phase 2. Until it lands, a
+    conclusion resolved to in-band has reached no one, so the live monitor publishes it on the queue instead, through one
+    named fallback (=in_band_takeover_fallback= in =.../live_anti_halting.rs=) that phase 2 replaces with the takeover."
+  - § "Live command execution" → "At a conclusion the monitor notifies" (line 2625@0abed1535a): "an in-band one is
+    published on the queue until the takeover (M11 phase 2) exists."
+  - § "How the table is resolved", reminders (line 2365@0abed1535a): the background-process commands "join it when they
+    exist (M11 phase 3)".
+
+  The same spec, § "Interactive Process Background Management" → "Implementation", describes the takeover as built, and
+  =milestones/Agent-Anti-Halting.status.md= M32 records M11 phases 2 and 3 landed. Code:
+  =rg -n in_band_takeover_fallback crates= finds nothing; =LiveCommands::deliver_in_band=
+  (=live_anti_halting.rs:2372@0abed1535a=) takes the command over and degrades to queue delivery only when no transport
+  can complete it. The reminders' =follow_up= already names the background commands
+  (=crates/ah-notification-routing/src/agent_session_anti_halting.rs:1523@0abed1535a= test expectation).
+
+* Expected
+  The three passages describe the built behaviour: in-band delivery takes the command over, and falls back to the queue
+  only when it cannot (as § "Configuration" → "Honoured" already says).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Rewrite the three passages; drop the =in_band_takeover_fallback= name.
+
+* Related
+  =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= M11.
+
+* Confirmation
+  Not yet confirmed. Spec text check only: =rg in_band_takeover_fallback specs/= returns nothing after the fix.
