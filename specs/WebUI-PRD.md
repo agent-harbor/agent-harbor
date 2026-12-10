@@ -4085,7 +4085,10 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 ### Accessibility and i18n
 
 - WCAG AA color contrast; keyboard navigation; ARIA landmarks.
-- Strings externalized for localization; LTR/RTL aware layouts.
+- Strings externalized for localization and layouts right-to-left ready, as
+  [Localization.md](Localization.md) specifies (L10N-AREQ1; runtime in
+  [§ WebUI](Localization.md#webui), right to left in
+  [§ Right-to-left layouts](Localization.md#right-to-left-layouts)).
 - **Keyboard navigation**: Full keyboard control of timeline and dialogs
 - **Screen reader support**: ARIA labels for activity cards and controls
 - **Focus management**: Logical focus order through components
