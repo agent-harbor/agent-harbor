@@ -301,7 +301,7 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
 
 /**
  * How many files of each kind the workspace index holds
- * ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../../../../../specs/Agentic-Issue-Tracking.md)):
+ * ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../../../../../specs/Agentic-Issue-Tracking.md#the-daemons-in-memory-index)):
  * a list answer marked `truncated` stopped there (workspace-index.md WSI-13).
  */
 const INDEXED_FILES_LIMIT_TEXT = (5000).toLocaleString('en-US');
@@ -321,8 +321,12 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   // The list answer stopped at the index's limit (WSI-13): the count and a
   // notice under the toolbar say so, since no filter can find the rest.
   const truncated = () =>
+    !vm.loading() &&
     !vm.error() &&
     (vm.tab() === 'issues' ? vm.issueList()?.truncated : vm.areqList()?.truncated) === true;
+
+  const truncatedNotice = () =>
+    `The workspace's other files are not indexed, so no filter can find them: the index holds the first ${INDEXED_FILES_LIMIT_TEXT} files of each kind.`;
 
   const listing = (
     <section
@@ -358,7 +362,10 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             </For>
           </div>
           {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
-              Never truncated: below 1024 px the noun yields, the tab names it. */}
+              Never truncated: below 1024 px the words yield (the noun, the
+              tab names it; the truncation's words, the notice says it). The
+              limit counts files: one issue is one file, while a spec file
+              holds several AREQs, so the AREQ count keeps its total. */}
           <span
             class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
@@ -374,7 +381,22 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                   </>
                 }
               >
-                {shown()} of the first {INDEXED_FILES_LIMIT_TEXT} indexed
+                <Show
+                  when={vm.tab() === 'issues'}
+                  fallback={
+                    <>
+                      {shown()} of {total()}
+                      <span class="max-lg:sr-only">
+                        {' '}
+                        AREQs in the first {INDEXED_FILES_LIMIT_TEXT} indexed files
+                      </span>
+                    </>
+                  }
+                >
+                  {shown()} of <span class="max-lg:sr-only">the first </span>
+                  {INDEXED_FILES_LIMIT_TEXT}
+                  <span class="max-lg:sr-only"> indexed</span>
+                </Show>
               </Show>
             </Show>
           </span>
@@ -424,13 +446,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       </div>
 
       <Show when={truncated()}>
+        {/* One line (WSI-13): the end yields to an ellipsis, the tooltip keeps it. */}
         <p
-          class="border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
+          class="truncate border-b border-bdr-subtle px-inset-panel py-1.5 text-xs text-secondary"
           role="note"
+          title={truncatedNotice()}
           data-testid="workspace-index-truncated"
         >
-          The index holds the first {INDEXED_FILES_LIMIT_TEXT} files of each kind: the workspace's
-          other files are not indexed, so no filter can find them.
+          {truncatedNotice()}
         </p>
       </Show>
 

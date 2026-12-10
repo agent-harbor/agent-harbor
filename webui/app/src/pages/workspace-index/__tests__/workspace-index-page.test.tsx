@@ -270,6 +270,26 @@ describe('workspace index page', () => {
     ).toBeTruthy();
   });
 
+  it('a truncated AREQ list keeps its total, and the notice follows the tab', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPageWith({
+      ...api,
+      listAreqs: async id => ({ ...(await api.listAreqs(id)), truncated: true }),
+    });
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+    // The issues answer is whole: no notice.
+    expect(screen.queryByTestId('workspace-index-truncated')).toBeNull();
+    fireEvent.click(screen.getByTestId('workspace-index-tab-areqs'));
+    await waitFor(() =>
+      expect(screen.getByTestId('workspace-index-count').textContent).toMatch(
+        /^\d+ of \d+ AREQs in the first 5,000 indexed files$/,
+      ),
+    );
+    expect(screen.getByTestId('workspace-index-truncated')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('workspace-index-tab-issues'));
+    await waitFor(() => expect(screen.queryByTestId('workspace-index-truncated')).toBeNull());
+  });
+
   it('an untruncated list shows N of M and no index-limit notice', async () => {
     renderPage('issues');
     await waitFor(() => expect(rows().length).toBeGreaterThan(0));
