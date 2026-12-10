@@ -1052,7 +1052,13 @@ async fn commit_both<T>(
 ) -> ChatHistoryResult<T> {
     let committed = tx.finish(result).await;
     match (committed, state_tx) {
-        (Ok(value), Some(state)) => state.commit().await.map(|()| value),
+        (Ok(value), Some(state)) => {
+            if crash_after_first_commit() {
+                state.rollback().await;
+                return Err(injected_crash());
+            }
+            state.commit().await.map(|()| value)
+        }
         (Ok(value), None) => Ok(value),
         (Err(error), Some(state)) => {
             state.rollback().await;
@@ -1125,3 +1131,35 @@ async fn repair_in(
     }
     Ok(report)
 }
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test seam: while the task runs in a scope of this set to `true`, the
+    /// next [`commit_both`] of two files rolls the second transaction back
+    /// after the first one committed and fails, as a crash between the two
+    /// commits leaves the files. One-shot.
+    static CRASH_AFTER_FIRST_COMMIT: std::cell::Cell<bool>;
+}
+
+/// Whether the test seam asks this [`commit_both`] to crash after its first
+/// commit (and disarms it).
+#[cfg(test)]
+fn crash_after_first_commit() -> bool {
+    CRASH_AFTER_FIRST_COMMIT.try_with(|armed| armed.replace(false)).unwrap_or(false)
+}
+
+#[cfg(not(test))]
+const fn crash_after_first_commit() -> bool {
+    false
+}
+
+/// The error the test seam's crash returns.
+fn injected_crash() -> ChatHistoryError {
+    ChatHistoryError::Database(sqlx::Error::Io(std::io::Error::other(
+        "injected crash between the two files' commits",
+    )))
+}
+
+#[cfg(test)]
+#[path = "fts_sessions_tests.rs"]
+mod tests;
