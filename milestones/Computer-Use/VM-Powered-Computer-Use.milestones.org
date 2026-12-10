@@ -48,22 +48,26 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
      against the FIPS-81 known-answer vector and against a VNC-auth vector
      cross-computed with `openssl enc -des-ecb`), a deterministic real-`TcpStream`
      loopback integration test, and an env-gated self-skipping live capture test.
-     DEFERRED: the efficient encoding (ZRLE/Tight). Raw is mandatory-to-implement,
-     so advertising Raw-only is spec-valid and screenshots always work; VM1 falls
-     short only of the "plus one efficient encoding" sub-item. Not yet exercised
-     against a live Virtualization.framework/Tart server (loopback-proven only).
+     The efficient encoding is ZRLE (RFC 6143 §7.7.6), advertised ahead of Raw
+     in `SetEncodings` with Raw as the fallback (`rfb/zrle.rs`, d5b4c36c1),
+     proven by synthetic-byte codec tests, a real-socket loopback test and live
+     captures from TigerVNC 1.13 on Linux that match an independent Raw capture
+     byte for byte. Not yet exercised against a live Virtualization.framework/Tart
+     server; which encodings that server offers is unconfirmed (see Outstanding
+     Tasks).
    :END:
 
    A minimal RFB 3.8 client that connects to a VNC server and captures the guest
    framebuffer as a decoded image. The foundation the screenshot/OCR verbs build on.
 
 *** Deliverables
-    - [-] RFB 3.8 handshake (ProtocolVersion, Security incl. VNC auth with a
+    - [X] RFB 3.8 handshake (ProtocolVersion, Security incl. VNC auth with a
       password, ServerInit) and a `FramebufferUpdateRequest` → `FramebufferUpdate`
       round-trip, decoding at least the **Raw** encoding (plus one efficient
       encoding — ZRLE or Tight — that Virtualization.framework's server uses) into
-      an RGBA image buffer + pixel dimensions. (Handshake + Raw done; ZRLE/Tight
-      deferred — Raw-only is spec-valid.)
+      an RGBA image buffer + pixel dimensions. (Handshake, Raw and ZRLE done; ZRLE
+      is advertised first with Raw as the fallback. Whether Virtualization.framework's
+      server offers ZRLE is unconfirmed: see Outstanding Tasks.)
     - [X] A `connect(vnc_url)` that parses a `vnc://user:pass@host:port` URL (the
       form Tart's `--vnc-experimental` prints) and a `capture_framebuffer()` →
       image.
@@ -72,15 +76,79 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
     - [X] Home: a new crate `crates/ah-vm-computer-use` (or a module in an existing
       Computer-Use crate — impl agent picks + justifies).
 *** Verification
-    - [-] Unit tests for the RFB codec over **captured/synthetic byte sequences**:
+    - [X] Unit tests for the RFB codec over **captured/synthetic byte sequences**:
       handshake framing, VNC-auth challenge/response, pixel-format handling, and
       Raw + the chosen efficient encoding decoding to known pixels. No tautologies.
-      (All done except the deferred efficient-encoding decode; DES cross-checked
-      against FIPS-81 and openssl golden vectors.)
+      (DES cross-checked against FIPS-81 and openssl golden vectors; ZRLE covered
+      by the entries below.)
     - [X] A live capture test — env-gated on a reachable VNC URL / a running Tart
       guest (SKIPS with a precise reason otherwise, not `#[ignore]`) — connects and
       asserts a non-empty framebuffer of the expected dimensions. (Plus a
       deterministic real-`TcpStream` loopback test that runs unconditionally.)
+    - test_name: cargo test -p ah-vm-computer-use --locked --lib zrle
+      file: crates/ah-vm-computer-use/src/rfb/zrle.rs
+      description: RFB codec unit tests for the efficient encoding over synthetic byte sequences (crates/ah-vm-computer-use). The 27 tests this filter selects (24 in =rfb/zrle.rs=, one two-capture session test in =client.rs=, and two =rfb/mod.rs= tests of the advertised encoding list, ZRLE then Raw, as literal =SetEncodings= bytes) decode ZRLE rectangles to literal expected RGBA pixels. They cover each subencoding (raw, solid, packed palette at 1, 2 and 4 bits with row padding, plain RLE with 255-continuation run lengths, palette RLE), the 64x64 tile order, the three-byte CPIXEL placements (little- and big-endian, low and high bytes, both-fit, four-byte and 16 bpp), the zlib stream shared across rectangles, updates and captures, consumption of every compressed byte, and the protocol errors (unused subencodings, palette index out of range, overlong runs, data beyond the tiles, truncation, a corrupt zlib header). The zlib data is written by hand as stored deflate blocks, plus one real =flate2= compressor stream.
+      status: passing 2026-12-10 on d5b4c36c1 (27 passed, 0 failed)
+      vacuity_guard: Every decode asserts the whole RGBA buffer against literal pixels; the persistence test asserts the repeated rectangle compresses to under a quarter of its size, so its decode depends on the first rectangle's window.
+      negative_control: The second rectangle of a real compressed stream, given to a fresh decoder, fails to decode. (In the full-suite entry, =unsupported_encoding_is_rejected= checks that a Tight (7) rectangle still yields UnsupportedEncoding(7).)
+      falsifying_mutation: Each turned tests red on d5b4c36c1's code: a fresh zlib stream per rectangle (5 tests), swapped first/last CPIXEL placement (19), an off-by-one run length (3), LSB-first palette indices (4), reversed tile rows (7), and skipping the drain of a rectangle's remaining compressed bytes (2).
+    - test_name: cargo test -p ah-vm-computer-use --locked
+      description: The crate's whole suite after the ZRLE change, which also changed =SetEncodings= to ZRLE then Raw: 90 lib tests, both loopback tests (=tcp_loopback_zrle_captures_share_one_zlib_stream= serves two ZRLE updates from a real zlib compressor over a real =TcpStream= and checks the advertised encodings), and the two env-gated live tests.
+      status: passing 2026-12-10 on d5b4c36c1 (90 + 0 + 1 + 1 + 2 passed, 0 failed)
+    - test_name: cargo test -p ah-vm-computer-use --locked --test live_capture -- --nocapture
+      file: crates/ah-vm-computer-use/tests/live_capture.rs
+      description: The existing env-gated live capture test still skips with its precise reason. With neither variable set it prints "skipping live capture: set AH_VM1_LIVE_VNC_URL (any host) or AH_VM1_LIVE_TART_VM (macOS) to run it" and passes, with no =#[ignore]=. With =AH_VM1_LIVE_VNC_URL= pointing at a TigerVNC 1.13 =Xtigervnc= on loopback (=-SecurityTypes None,VncAuth=, password) it connects through VNC-Auth and captures 320x200.
+      status: passing 2026-12-10 on d5b4c36c1 (skip run without the variables; live run against TigerVNC, whose log shows the update ZRLE-encoded)
+
+*** Implementation Details
+    ZRLE (encoding 16, RFC 6143 §7.7.6) is the efficient encoding: TigerVNC,
+    QEMU, wayvnc and libvncserver all serve it, and its tile format is fully
+    specified by the RFC, whereas Tight is a later extension with JPEG
+    subrectangles. The decoder is =rfb/zrle.rs=:
+    - One zlib stream per connection, held by =FramebufferDecoder= (owned by
+      =VncClient=), which replaces the stateless =read_framebuffer_update=. The
+      =flate2= =Decompress= uses the pure-Rust =miniz_oxide= backend.
+    - The rectangle's compressed bytes are inflated through a streaming reader
+      (16 KiB chunks), tile by tile, so neither the wire length nor the
+      decompressed size sizes an allocation. Every compressed byte is consumed,
+      including the sync-flush marker; decompressed data beyond the last tile
+      is =Malformed=.
+    - CPIXEL placement for 32 bpp depth <= 24 true colour follows the RFC and,
+      where it fits both ends, TigerVNC's =ZRLEDecoder= (the first three wire
+      bytes).
+    - =CLIENT_ENCODINGS= = =[Zrle, Raw]=; a server without ZRLE sends Raw.
+    Live proof on Linux (2026-12-10, d5b4c36c1): =Xtigervnc= 1.13 on loopback,
+    320x200 with a =#336699= root and an =xclock= (119 distinct colours). The
+    crate CLI's =screenshot --out= (ZRLE, VNC-Auth) wrote a PPM identical to
+    one written by an independent Python Raw-only client. Three ZRLE captures
+    on one connection each matched it, and the server's =EncodeManager= log
+    reported 3 ZRLE updates (indexed RLE). That run used a throwaway program
+    outside the repository; the committed tests are the entries above.
+
+*** Key Source Files
+    - =crates/ah-vm-computer-use/src/rfb/zrle.rs= — ZRLE decoder and its tests.
+    - =crates/ah-vm-computer-use/src/rfb/mod.rs= — =Encoding::Zrle=,
+      =CLIENT_ENCODINGS=, =FramebufferDecoder=.
+    - =crates/ah-vm-computer-use/src/client.rs= — advertises =CLIENT_ENCODINGS=
+      and keeps one decoder per connection.
+    - =crates/ah-vm-computer-use/tests/loopback_socket.rs= — real-socket ZRLE
+      test.
+
+*** Outstanding Tasks
+    - Live capture against a booted Tart guest (=AH_VM1_LIVE_TART_VM=, macOS
+      only): not run; this VM is Linux.
+    - Question for the owner: which encodings does Virtualization.framework's
+      VNC server (=tart run --vnc-experimental=) offer? The deliverable asks for
+      the efficient encoding "that Virtualization.framework's server uses"; ZRLE
+      was chosen without a Mac to confirm it. If that server sends only Raw
+      (or only Tight), captures still work through the Raw fallback, but the
+      efficient path is unused there and Tight may be the encoding to add. The
+      server's =EncodeManager=-style statistics or a packet capture of one
+      =tart= session would settle it.
+    - Question for the owner: should =specs/Computer-Use/VM-Powered-Computer-Use.md=
+      § Transport name the encodings the client decodes (Raw, plus ZRLE as
+      preferred)? It names none today, so the requirement lives only in this
+      milestone; the spec was left unchanged.
 
 ** VM2: RFB input injection (pointer + keyboard + type)
    :PROPERTIES:
