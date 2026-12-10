@@ -111,8 +111,10 @@ export default function SecurityPage() {
             Safe before you configure anything
           </h2>
           <p className="mt-3 max-w-3xl text-on-surface-variant leading-relaxed">
-            What a Linux sandbox does with no options set. On macOS and Windows the same filesystem,
-            network and resource boundaries are drawn with each system’s own mechanisms.
+            What a Linux sandbox does with no options set. On macOS and Windows the filesystem and
+            credential boundaries are drawn with each system’s own mechanisms, and Windows applies
+            limits through Job Objects; network allowlists and containers inside the sandbox are
+            Linux only.
           </p>
           <div className="mt-8 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
             {defaults.map(item => (

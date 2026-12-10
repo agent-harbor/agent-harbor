@@ -48,7 +48,7 @@ const threats: { threat: string; answer: string }[] = [
   },
   {
     threat: 'A fork bomb or a leaking build takes the machine down',
-    answer: 'Process and memory ceilings on the sandbox’s own cgroup, on every launch.',
+    answer: 'On Linux, process and memory ceilings on the sandbox’s own cgroup, on every launch.',
   },
   {
     threat: 'One agent kills another’s processes or steals its port',

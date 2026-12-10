@@ -472,9 +472,13 @@ test('the pages make none of the claims found unbacked in review', () => {
     /Git fallback(?:[^<]{0,40})copies nothing/i,
     /Copy-on-write workspaces: [^<]*Git/i,
     /all or nothing, so/i,
+    // macOS has no resource limits, and only Linux has network allowlists.
+    /the same filesystem,\s*network and resource boundaries/i,
   ]) {
     assert.doesNotMatch(pages, pattern, `${pattern}; see ${log}`);
   }
+  // cgroup ceilings are a Linux mechanism; the brief's threat model says so.
+  assert.match(brief(), /On Linux, process and memory ceilings/);
   // The model endpoint is named wherever the default network is described.
   assert.match(landing(), /model endpoint/);
   assert.match(brief(), /model endpoint/);
