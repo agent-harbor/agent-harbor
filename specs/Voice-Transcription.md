@@ -197,6 +197,7 @@ use and keep the record. _Approved 2026-12-07 by ZK (VUC correction: all live, l
   not a missing model. Strategy 4 is then skipped and logged as `no_model`; it never runs on a
   larger model in its place
   ([Model-Selection.md](Model-Selection.md)).
+  _Approved 2026-12-10 by ZK (VUC fast tier via the SAC-M14 resolver)._
 - **A pin, by configuration only:** `contextual_pass_model` may name another tier or a model, and
   `contextual_pass_agent` another agent than the user's default. An endpoint such as an inference
   node is pinned through an agent that supports it itself, or with `contextual_pass_provider`, the
