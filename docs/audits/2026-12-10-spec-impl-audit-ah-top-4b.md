@@ -19,7 +19,7 @@ Only DIFFERS / MISSING / CONTRADICTS (and UNSPECIFIED that matters) are listed b
 | specs/Handling-AH-URL-Scheme.md | 1113 | done | 19 / 8 / 3 / 2 / 2 | see findings |
 | specs/Hard-Credential-Enrollment-and-Transfer.md | 577 | done | 27 / 1 / 1 / 1 / 2 | see findings |
 | specs/Hosted-Tenant-Isolation.md | 2095 | done | 24 / 4 / 6 / 0 / 2 | see findings |
-| specs/Hub-Synced-Session-Search.md | 1370 | pending | | |
+| specs/Hub-Synced-Session-Search.md | 1370 | done | 42 / 2 / 9 (all planned) / 1 / 1 | see findings |
 | specs/Hub-Trust.md | 176 | done | 0 / 0 / 18 (all spec-marked proposed) / 1 / 0 | none |
 
 ## Findings
