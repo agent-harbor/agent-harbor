@@ -1,0 +1,33 @@
+#+TITLE: The terminal link tooltip may be 512 px wide where VIEW-9 caps it at 320 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/TerminalPanel.tsx= (=terminal-link-tooltip=)
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-9, § 2.1 TUI view
+  :severity: low -- size token
+  :END:
+
+* Observed
+
+  =class="popup-surface pointer-events-none absolute z-20 max-w-[32rem] truncate px-2 py-1
+  text-xs text-heading"= (webui/app/src/components/task-details/TerminalPanel.tsx:1436-1437@0abed1535a).
+
+* Expected
+
+  specs/Design-System/WebUI/center-views.md:139-142@0abed1535a (VIEW-9): "its tooltip (on the shared popup surface, 12 px, ≤ 320 px
+  wide) names the action".
+
+* Evidence
+
+  Code reading.
+
+* Reproduction / test idea
+
+  Story =pages-taskdetails--tui-link-hover= (missing): hover a long path, assert width ≤ 320.
+
+* Related
+
+  specs/WebUI-Terminal-Links.md TLINK-AREQ3..7.

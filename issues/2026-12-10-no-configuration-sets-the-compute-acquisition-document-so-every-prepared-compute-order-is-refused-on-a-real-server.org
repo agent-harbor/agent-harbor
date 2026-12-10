@@ -1,0 +1,76 @@
+#+TITLE: No configuration sets the compute acquisition document, so every prepared compute order is refused on a real server
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-rest-server/src/config.rs (=ServerConfig::compute_acquisition_guide=), crates/ah-rest-server/src/handlers/compute_orders.rs (=load_acquisition_document=, =create_compute_order=), crates/ah-cli/src/daemon/runtime.rs
+  :spec: specs/Fleet-Balance/Fleet-Economics.md § Acquisition reviews (=fleet.compute-acquisition.guide-path=); specs/Fleet-Balance/Fleet-Balance.md FBAL-AREQ8, FBAL-AREQ9
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =POST /api/v1/compute-orders= (=create_compute_order=) prepares an order
+  from the organization's compute acquisition document, which
+  =load_acquisition_document= reads from =ServerConfig::compute_acquisition_guide=
+  (documented as standing for =fleet.compute-acquisition.guide-path=). When it is =None=
+  the route answers =409= "no compute acquisition document is configured
+  (fleet.compute-acquisition.guide-path); write one, see
+  ah-lib/guides/Acquiring-Compute.md, then ask for the order again".
+
+  Nothing ever sets it. =ServerConfig::default()= leaves it =None=,
+  =ServerConfig= is built in code and not deserialized from the configuration,
+  and =git grep compute_acquisition_guide= finds only the field, its default,
+  the handler and =crates/ah-rest-server/tests/compute_orders.rs= (which sets it
+  directly). The key is in no configuration schema (=crates/config-core=,
+  =crates/ah-config-types=), and as spelled it cannot be written: =fleet= is the
+  =[[fleet]]= array of tables. So on =ah daemon= and =ah server start= every
+  prepared order is refused, whatever document the operator has written:
+  FBAL-AREQ9's prepared orders are unusable, and the acquisition reviews of
+  Fleet-Economics.md have no document to follow once they exist.
+
+* Expected
+
+  Fleet-Economics.md lines 136-143: a review's prompt is "the measurements
+  over the review period, the workspace's compute acquisition document
+  (=fleet.compute-acquisition.guide-path=), its decision log, and the current
+  fleet inventory". Fleet-Balance.md FBAL-AREQ9 (lines 234-253): the prepared
+  order carries "the delivery or hosting details from the workspace's compute
+  acquisition document"; FBAL-AREQ8 (lines 220-232) recommends a
+  workspace-specific document. The operator needs a writable key that reaches
+  the server, and the spec should say whether the document is per workspace
+  (as the text says) or one per server (as the code holds it).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Economics.md=: lines 136-143, 159-160 (without a document)
+  - =specs/Fleet-Balance/Fleet-Balance.md=: lines 220-253 (FBAL-AREQ8, FBAL-AREQ9)
+  - =crates/ah-rest-server/src/config.rs=: lines 549-550 (=ServerConfig= derives no =Deserialize=), lines 763-769 (the field), line 1790 (default =None=)
+  - =crates/ah-rest-server/src/handlers/compute_orders.rs=: lines 52-58 (=load_acquisition_document=: 409 without the field)
+  - =crates/ah-cli/src/daemon/runtime.rs=: no assignment of the field (=git grep compute_acquisition_guide 3ea0520f05= lists only config.rs, compute_orders.rs, tests/compute_orders.rs and the AQ8 milestone)
+  - =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=: line 2527 (AQ8: the field "standing for fleet.compute-acquisition.guide-path")
+
+* Related
+
+  - issues/2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org
+    (the same =[[fleet]]= conflict; its key list covers =fleet.capacity.*= and
+    =fleet.balance.*= only, not this key, and not the missing wiring).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A daemon-level test (=crates/ah-cli/tests=) writes a host configuration that
+  names a compute acquisition document with a =## Delivery details= section
+  (under the writable key the spec settles, for example a top-level
+  =[fleet-compute-acquisition] guide-path=), starts the daemon and posts a
+  =buy= recommendation to =/api/v1/compute-orders=: expect =200= with the
+  document's delivery details in the order; today =409=. Negative control:
+  without the key the route still answers =409= naming the key.

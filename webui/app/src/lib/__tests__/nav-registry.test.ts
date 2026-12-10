@@ -330,6 +330,9 @@ describe('getAppMenuSections (TDP-AREQ8)', () => {
     const names = sections.flatMap(section => section.items.map(item => item.name));
     expect(names.slice(0, 4)).toEqual(['Dashboard', 'Analytics', 'Org & Heartbeat', 'Settings']);
     expect(names).toContain('Account limits');
+    // The call history (WCALL-AREQ7), after the app's own four.
+    expect(names[4]).toBe('Calls');
+    expect(sections.flatMap(s => s.items).find(i => i.name === 'Calls')?.href).toBe('/calls');
     expect(sections.find(section => section.title === 'Portal')).toBeTruthy();
   });
 

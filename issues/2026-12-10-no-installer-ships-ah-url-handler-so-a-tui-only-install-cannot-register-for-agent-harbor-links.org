@@ -1,0 +1,65 @@
+#+TITLE: No installer ships ah-url-handler, so a TUI-only install cannot register for agent-harbor links
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: packaging/nfpm/agent-harbor.yaml; nix/packages.nix (=cargoBuildFlags= of the CLI package); nix/macos-app.nix; electron-app/electron-builder.yml (=extraResources=)
+  :spec: specs/Handling-AH-URL-Scheme.md AUL-AREQ6; § Packaging and Update Strategy
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading code and packaging files; nothing was built.
+
+  The =ah-url-handler= crate builds the handler and its
+  =register | unregister | status= commands. The only build of it outside
+  =cargo test= is the =test-url-handler-e2e= recipe in the Justfile
+  (=cargo build -p ah-url-handler=). No package contains the binary:
+  - the nFPM package (deb, rpm, Arch, apk) installs =ah=,
+    =ah-fs-snapshots-daemon=, =ah-mcp-connector= and others, but not =ah-url-handler=;
+  - the Nix CLI package builds =ah=, =ah-command-relay= and =ah-mcp-connector=
+    by =--package/--bin=;
+  - the macOS app bundle (=nix/macos-app.nix=) copies =ah ah-command-relay
+    ah-mcp-connector llm-api-proxy ah-fs-snapshots-daemon=;
+  - the Electron build's =extraResources= and the Homebrew cask do not name it.
+
+  =rg --hidden 'url-handler'= outside =crates/=, =specs/=, =milestones/= and
+  =issues/= finds only the Justfile recipe, =Cargo.toml= and =Cargo.lock=.
+  A user with only the CLI/TUI installed has no =ah-url-handler= to run
+  =register= with, and =find_ah= expects it next to =ah=.
+
+* Expected
+
+  AUL-AREQ6: =ah-url-handler register= registers the scheme per user without
+  elevation on each OS. "Why: the TUI-only install has no other way to
+  receive links". § Packaging and Update Strategy: "Ship as part of AH GUI and
+  as a standalone package." The handler is meant to sit beside =ah=
+  (=handoff::find_ah= looks there first).
+
+* Evidence
+
+  At agents 180492580f:
+  - Justfile:1396-1400 (the only build of the binary).
+  - packaging/nfpm/agent-harbor.yaml:288-312 (/usr/bin launchers) and 318-350 (payload binaries from =${BINDIR}=); no =ah-url-handler=.
+  - nix/packages.nix:1025-1052 (=cargoBuildFlags=).
+  - nix/macos-app.nix:261-283 (bundled binaries).
+  - crates/ah-url-handler/src/handoff.rs:232-244 (=find_ah=, beside first).
+  - specs/Handling-AH-URL-Scheme.md:316-351 (AUL-AREQ6), 1104-1107.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Install the current deb (or the Nix CLI package, or the macOS app) on a
+  clean host and run =command -v ah-url-handler= and =ls $(dirname $(command -v ah))=.
+  Check: the binary is absent. Negative control: =cargo build -p ah-url-handler=
+  in the tree produces it, and =ah-url-handler status= runs.

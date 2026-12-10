@@ -1,0 +1,99 @@
+#+TITLE: The GuiAssert CI gate does not run the routing tests of the Linux default substrate, and no other workflow does
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: Justfile (=test-guiassert-binding=), .github/workflows/ci.yml (the GuiAssert binding gate step), crates/ah-cli/tests/desktop_guiassert_routing.rs
+  :spec: specs/Computer-Use/GuiAssert-Substrate.md § Correctness gate: contract tests against =guiassert-fixture=
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =just test-guiassert-binding= runs two nextest invocations: the packages =ah-desktop-guiassert=,
+  =ah-private-desktop=, =ah-screen-activity= and =ah-screen-capture-bench=, then =ah-cli= with
+  only =--test desktop_substrate_selection --test desktop_snapshot_cli=. Its comment says so on
+  purpose: "=ah-cli= runs in a second nextest invocation so only its two test binaries are built,
+  not its whole integration suite".
+
+  =crates/ah-cli/tests/desktop_guiassert_routing.rs= is not among them. It holds the 15
+  =e2e_ah_desktop_*_via_guiassert= and =e2e_ah_agent_start_with_desktop_*= tests: the GuiAssert
+  session lifecycle (=session new= / =list= / =info= / =kill=, the idle reaper, friendly names),
+  the orphan sweep after a host killed with =SIGKILL=, recordings by id and their session scoping,
+  =capture-pass=, =run-script=, human cadence, =--new= refused, the shared =--json= fields, and
+  the agent-owned =--lifetime owner= sessions with their =SIGKILL= and =envUnset= cases.
+
+  No other CI step runs that file. The CI step "Run GuiAssert binding gate
+  (test-guiassert-binding)" runs the recipe. The generic test job runs =--lib= tests only
+  (=test-rust-unit-shard=; the workflow notes "Integration tests are outside the --lib unit
+  shard"). The Linux =ah-cli= integration step runs a fixed list of other suites
+  (=test-ah-cli-integration-linux=). The file runs only in a whole-workspace run
+  (=just test-rust=, at promotion), without =AH_REQUIRE_GUIASSERT_FIXTURE=1=, where a missing
+  fixture is a recorded skip. Everything GA5a routed for the Linux default (sessions, recordings,
+  =capture-pass=, =run-script=, cadence, agent-owned desktops) is therefore checked by no gate on
+  each change.
+
+* Expected
+
+  GuiAssert-Substrate.md § Correctness gate lists, in its table of the gate's tests,
+  "=e2e_ah_desktop_*_via_guiassert= (=ah-cli=, =tests/desktop_guiassert_routing.rs=)" with what it
+  proves (the session lifecycle, recordings by id, =capture-pass=, =run-script=, human cadence, the
+  orphan of a =SIGKILL=ed host, =--new= refused, agent-owned sessions and the native opt-out), and
+  then: "=just test-guiassert-binding= runs these with =AH_REQUIRE_GUIASSERT_FIXTURE=1=, which turns
+  a missing =guiassert-fixture= into a *failure* instead of a recorded skip, on the required Linux
+  and macOS CI legs." § Packaging: "A GuiAssert bump is a =flake.lock= change; it lands only when
+  =just test-guiassert-binding= is green against the new revision", so a bump is not checked
+  against the routing either.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  Inferred from reading the recipes, the workflow and the tests at agents 3ea0520f; nothing was run.
+  - =specs/Computer-Use/GuiAssert-Substrate.md=: lines 739-756 (the table, the
+    =e2e_ah_desktop_*_via_guiassert= row at line 753) and lines 756-759 (the recipe sentence);
+    lines 723-724 (the bump rule).
+  - =Justfile= (object store at 3ea0520f): lines 1595-1623 (=test-guiassert-binding= and its
+    comment), lines 1538-1539 (=test-ah-cli-integration-linux=: =session_report=,
+    =supervisor_notify_endpoint=, =daemon_rest=, =recorder_daemon_channel=,
+    =unsandboxed_stop_reaps_agent_tree=, =sub_session_reporting=), lines 2657-2658
+    (=test-rust-unit-shard=: =--lib=).
+  - =.github/workflows/ci.yml= (object store): lines 828-837 (the gate step), lines 936-944 (the
+    =--lib= shard), lines 961-975 (the Linux =ah-cli= integration step).
+  - =git grep -n desktop_guiassert_routing 3ea0520f -- Justfile .github scripts tests= finds
+    nothing.
+  - =crates/ah-cli/tests/desktop_guiassert_routing.rs=: 15 =#[test]= functions, lines 313-1741;
+    the header says the fixture is "required under =AH_REQUIRE_GUIASSERT_FIXTURE=1= and a recorded
+    skip otherwise".
+  - =milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org= GA5a records the file run by
+    hand (=--test desktop_guiassert_routing= 13/13) and has no task to add it to the recipe.
+
+* Suggested direction
+
+  Add =--test desktop_guiassert_routing= to the recipe's =ah-cli= invocation. It builds the =ah=
+  binary the other two =ah-cli= tests already need, so the added cost is one more test binary. The
+  macOS leg runs it too: the file already has its macOS cases
+  (=e2e_ah_desktop_session_new_attaches_the_host_session_on_macos_via_guiassert=,
+  =e2e_ah_agent_start_with_desktop_is_refused_outside_linux=).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a check over the recipe and the workflow, kept as a
+  lint beside the gate. It lists the test binaries the spec's gate table names (the
+  =tests/<file>.rs= of each =ah-cli= row) and fails unless each is selected by
+  =test-guiassert-binding=. Today it fails for =desktop_guiassert_routing=. A behavioural
+  demonstration of the gap: break =substrate_session::stop_desktop_with= so it never calls
+  =session-stop= (the GA5a review made the host's =session-stop= a no-op the same way), and run
+  =just test-guiassert-binding=; it stays green, while
+  =cargo nextest run -p ah-cli --test desktop_guiassert_routing= (inside the dev shell, with
+  =AH_REQUIRE_GUIASSERT_FIXTURE=1=) fails. Negative control: a mutation inside the recipe's
+  scope, dropping =GuiAssert::ocr='s primary-display resolution, turns the recipe red
+  (=test_ah_ocr_without_a_target_reads_the_primary_display=).

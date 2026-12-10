@@ -1,0 +1,70 @@
+#+TITLE: The Linux and Windows retarget behaviour reports still describe a live, probe-gated REST retarget prototype and M34/M35 completion requirements, though the endpoint answers 410 Gone and the milestones are superseded
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-rest-server/src/handlers/editor_support.rs= (=sandbox_retarget=); =crates/ah-rest-server/src/editor_retarget.rs=; =crates/ah-rest-server/tests/editor_retarget_deprecation.rs=; =tests/ide-e2e/retarget-probe/=
+  :spec: =specs/AgentHarborFS/Retarget-Behavior-Linux.md= (status, Blocked Preflight Evidence, CI and Packaging Requirements); =specs/AgentHarborFS/Retarget-Behavior-Windows.md= (same sections); contradicts =specs/Editor-Support/Editor-Support.md= (=sandbox-retarget= retired)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =POST /api/v1/sessions/{id}/sandbox-retarget= returns =410 Gone= whatever its
+    input (=crates/ah-rest-server/src/handlers/editor_support.rs:38=, =:152-160@3ea0520f05=).
+    =rest_sandbox_retarget_legacy_gate_is_not_active=
+    (=crates/ah-rest-server/tests/editor_retarget_deprecation.rs=) pins that
+    =AH_ENABLE_LINUX_SANDBOX_RETARGET=1= and =AH_ENABLE_WINDOWS_SANDBOX_RETARGET=1=
+    change nothing.
+  - The probe-gated helpers in =crates/ah-rest-server/src/editor_retarget.rs=
+    (=linux_retarget_enabled=, =attempt_linux_retarget=, =attempt_windows_retarget=,
+    ...) are referenced by nothing but their =pub mod= (=lib.rs:86=).
+  - The workflow was retired by =25153e0b71= ("feat(editor): retire live retarget
+    workflow", 2026-05-18); =milestones/Editor-Support/Editor-Support.milestones.org:5=
+    says "Keep M34/M35/M37/M38 as superseded historical retarget evidence only".
+  - The probe crate =tests/ide-e2e/retarget-probe/= exists and records the
+    matrices as blocked (=attempted_retargets: 0=, =median_us/p99_us: None=), as
+    the reports say.
+
+  Severity: documentation; a reader is told to provision privileged CI runners
+  to "complete" milestones for a retired feature.
+
+* Expected
+
+  The reports say the opposite. =specs/AgentHarborFS/Retarget-Behavior-Linux.md:3@3ea0520f05=
+  "M34 status: blocked on the current runner"; =:21-26= "The REST prototype is
+  therefore probe-gated by =AH_ENABLE_LINUX_SANDBOX_RETARGET=1=. With the gate
+  unset, existing clients get the M3-compatible =manifest-only= response. With
+  the gate set, the daemon opens the editor process identity and namespace FDs,
+  then reports =retarget_status: "blocked"= ..."; =:71-85= "To complete M34, a
+  privileged Linux runner must provide: ... A CI matrix covering Linux 5.15 LTS,
+  6.1 LTS, and latest stable". =Retarget-Behavior-Windows.md:3=, =:25-29=, =:71-90=
+  say the same for M35 and =AH_ENABLE_WINDOWS_SANDBOX_RETARGET=. Meanwhile
+  =specs/Editor-Support/Editor-Support.md:54,82-93= and =specs/REST-Service/API.md:11939,11975-11982=
+  document the endpoint as retired with =410 Gone=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Proposed: mark both reports as historical (retired with M52, superseded
+  milestones), drop the "To complete M34/M35" requirements or move both reports
+  to =docs/research/=, and delete the dead =editor_retarget.rs= module or record
+  why it is kept. The spec side is wrong; the code and Editor-Support.md agree.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =AH_ENABLE_LINUX_SANDBOX_RETARGET=1= on a REST server, then =POST
+  /api/v1/sessions/x/sandbox-retarget= with ={"editor_pid":1,"current_branch_id":"a"}=:
+  =410 Gone=, not the =manifest-only= / =blocked= responses the report describes
+  (this is what =editor_retarget_deprecation.rs= already asserts).

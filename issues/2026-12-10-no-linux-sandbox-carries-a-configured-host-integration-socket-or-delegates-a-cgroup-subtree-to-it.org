@@ -1,0 +1,89 @@
+#+TITLE: No Linux sandbox carries a configured host-integration socket or delegates a cgroup subtree to it
+# cspell:words runquota runquotad
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-config-types (no =[sandbox.integrations]= / =[sandbox-jobs.integrations]=); crates/sandbox-core/src/process (no integration carry); crates/sandbox-cgroups/src/lib.rs (no =job/= + =<name>/= split); crates/ah-cli/src/sandbox.rs, crates/ah-cli/src/sandbox_jobs.rs
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 5.4.2 Host endpoints carried into a sandbox, § 21 Cgroups v2 layout ("With a delegated cgroup subtree"); specs/Configuration.md § Sandbox host integrations
+  :kind: gap
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  § 5.4.2 (approved 2026-12-06) and the "With a delegated cgroup subtree"
+  part of § 21 (approved) have no implementation, and the spec's
+  Implementation Status does not list them as pending:
+
+  - No configuration type reads =[sandbox.integrations.<name>]= or
+    =[sandbox-jobs.integrations.<name>]= (=git grep -i integrations= in
+    =crates/ah-config-types/src= finds only a telemetry comment), and the
+    =runquota= preset does not exist.
+  - The setup helper creates no integration directory in the private =/run=,
+    binds no configured socket inode, and sets no integration =env= with
+    ={uid}=, ={gid}= or ={cgroup}=.
+  - =sandbox-cgroups= builds =sbx-<uuid>/= (and =sbx-<uuid>/job/workload/=
+    only for nesting, § 31); nothing builds the =job/= + =<name>/= split with
+    =cpu.max= on =job/= and a writable =<name>/= in a cgroup namespace rooted
+    at =sbx-<uuid>/=.
+  - None of the tests § 21 names exists:
+    =crates/ah-cli/tests/sandbox_integrations_linux.rs= is not in the tree
+    (=t_ah_sandbox_delegated_subtree_runs_at_its_own_cpu_max=,
+    =t_ah_sandbox_work_left_in_job_stays_within_cpu_max=,
+    =t_ah_sandbox_cannot_raise_its_own_bounds=,
+    =t_ah_sandbox_without_delegation_keeps_one_cgroup=,
+    =t_ah_sandbox_runquota_preset_leased_step_runs_at_granted_width=).
+
+  So a host cannot offer a service socket to a sandbox by configuration, as
+  the Strategies principle "Sandboxes in a host's resource domain" requires,
+  and every sandbox still hides the whole host =/run=.
+
+* Expected
+
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md § 5.4.2: "For each
+  integration of the launch, the setup helper carries *that socket and
+  nothing else*" (directory mode =0750=, the socket's inode bound, sealed
+  read-only, the integration's =env= set). § 21: "A host integration that
+  sets =delegate-cgroup = "<name>"= gives its service's clients a subtree in
+  which they size work themselves … The =sbx-<uuid>/= child is therefore
+  split".
+
+  Until it is built, the Implementation Status should mark § 5.4.2 and the
+  § 21 split as planned.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:6-19, 197-258, 806-867.
+  - specs/Configuration.md:5673-5810.
+  - crates/ah-config-types/src/sandbox.rs:178 (=SandboxConfig=: no
+    integrations).
+  - crates/sandbox-cgroups/src/lib.rs:126-165 (only the nesting split).
+  - =git grep= at 3ea0520f05 for =sandbox_integrations_linux=,
+    =delegate-cgroup= and =delegate_cgroup= over crates/ and tests/: no hit.
+
+* Related
+
+  - issues/2026-12-10-no-macos-sandbox-carries-a-configured-host-integration-socket.org
+    (the macOS counterpart, § 11 there).
+  - The 2026-12-10 issue on the never-block discard branches (another approved
+    Linux section the Implementation Status omits).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  With =[sandbox.integrations.probe]= in the system configuration naming a
+  test-owned socket and =env = { PROBE_SOCKET = "{socket}" }=, run
+  =ah sandbox -- sh -c 'test -S "$PROBE_SOCKET" && echo ok'=. Check: =ok=, and
+  =rm "$PROBE_SOCKET"= fails. Today the =[sandbox]= schema refuses the
+  unknown =integrations= key (=deny_unknown_fields=) and nothing is carried.
+  Negative control: with no integration configured, the host socket's
+  directory under =/run= is not visible in the sandbox (=/run= is hidden), as
+  § 5.4.1 requires.

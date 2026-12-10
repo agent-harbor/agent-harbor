@@ -1,0 +1,55 @@
+#+TITLE: The task page composer keeps the sent instruction in the field after the server accepts it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-details/InstructionsCard.tsx= (=handleSubmit=), =webui/app/src/pages/task-details/task-details-page-vm.ts= (=handleSubmitPrompt=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-32, § 2.6 States of the card
+  :severity: high -- an accepted instruction stays in the composer, so a second Enter sends it again (inferred from code; confirm with the test below)
+  :END:
+
+* Observed
+
+  =handleSubmit= clears the field only when the parent is not in =submitting=
+  after =onSubmit= returns (webui/shared/src/components/task-details/InstructionsCard.tsx:247-254@0abed1535a):
+
+  #+begin_src tsx
+  else props.onSubmit(value);
+  // Sending and staying clears at once, for the next one (WHOME-AREQ10).
+  if (props.submissionState !== 'submitting' || stay) setText('');
+  #+end_src
+
+  On the task page =onSubmit= runs =submitComposer= -> =handleSubmitPrompt=, whose
+  synchronous prefix sets the state to =submitting= before its first await
+  (webui/app/src/pages/task-details/task-details-page-vm.ts:2124-2133@0abed1535a). So the card does not clear, and nothing clears it later: on
+  acceptance the VM sets =confirmed= then =idle= and calls =composer.clear()=
+  (webui/app/src/pages/task-details/task-details-page-vm.ts:2153-2156@0abed1535a), which clears the attachments only; the card's =text= signal is
+  private and the page passes no =registerPromptTextarea=. No effect in the card watches
+  =submissionState= (=grep -n submissionState webui/shared/src/components/task-details/InstructionsCard.tsx= lists only lines 42, 64, 242-243, 253,
+  257, 347, 550-574).
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:293-296@0abed1535a (CARD-32): "the text clears only when the server accepts it; the
+  optimistic user message appears in the feed at once (FEED-20)."
+
+* Evidence
+
+  Inferred from code reading (not run). No task-page test asserts the field is empty after
+  a send: =grep -rn "toHaveValue('')" webui/app/src webui/e2e-tests/tests= hits only home,
+  settings and component tests; =complete-rest-m1-task-details.spec.ts= checks the prompt
+  request, not the field.
+
+* Reproduction / test idea
+
+  Vitest on =TaskDetailsPageView= with a stub =promptSession= resolving
+  ={ accepted: true }=: type, press Enter, await the request, then
+  =expect(screen.getByTestId('instructions-input')).toHaveValue('')=. Also assert the text
+  remains after ={ accepted: false }=.
+
+* Related
+
+  The failure path is a separate draft
+  (2026-12-10-a-failed-send-from-the-task-composer-is-silent-and-offers-no-retry.org).

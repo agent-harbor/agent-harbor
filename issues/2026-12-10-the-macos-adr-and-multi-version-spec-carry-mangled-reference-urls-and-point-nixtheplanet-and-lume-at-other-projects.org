@@ -1,0 +1,71 @@
+#+TITLE: The macOS ADR and multi-version spec carry mangled reference URLs and point NixThePlanet and Lume at other projects
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Internal/ADR-macOS-Installation-Images.md, specs/Internal/macOS-Multi-Version-Support.md
+  :spec: specs/Internal/ADR-macOS-Installation-Images.md § Option 1 Availability, § References; specs/Internal/macOS-Multi-Version-Support.md § References
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Five reference lines carry a 32-fold repeated tail after the autolink, e.g.
+  - ADR line 42: =<https://ipsw.me/>/><https://mrmacintosh.com/>om/>om/>om/>...= (the second URL
+    is fused to the first);
+  - ADR line 335 and multi-version line 624: =<https://github.com/kholia/OSX-KVM>M>M>M>M>...=;
+  - ADR lines 334, 336, 338 and multi-version lines 628, 632: the same pattern with =/>=, =y>=,
+    =n>=, =a>=.
+  In rendered Markdown each is a working link followed by a run of garbage text; line 42 loses
+  the =mrmacintosh.com= link. =git blame -L 42,42= attributes the line to =62ad288e58=
+  ("style(formatting): Apply pre-commit auto-formatting", 2026-02-02). No other file under =specs/=
+  has the pattern (=rg -l '(/>){3,}|(M>){3,}' specs=).
+
+  Two URLs name the wrong project:
+  - "NixThePlanet: <https://github.com/tpwrules/nixos-apple-silicon>" (ADR line 337,
+    multi-version line 628) is the Asahi NixOS project; NixThePlanet is
+    =github.com/matthewcroughan/NixThePlanet=, as Multi-OS-VM-Infrastructure-Architecture.md
+    § External Resources has it.
+  - "Lume: <https://github.com/cloudandheat/cua>" (multi-version line 632); the architecture
+    document cites Lume at =github.com/trycua/cua/tree/main/libs/lume=.
+  Relatedly, ADR line 253 says "NixThePlanet: Uses same method for Apple Silicon VMs", while both
+  the ADR (line 131) and the architecture document describe NixThePlanet as Linux/QEMU-based.
+
+* Expected
+
+  Not specified as a requirement; the References sections exist to be followed. Proposed: each
+  entry is a single well-formed link to the project it names, consistent across the three
+  internal VM documents.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =rg -n '(/>){3,}|(M>){3,}|(y>){3,}|(n>){3,}|(a>){3,}' specs/Internal/= → ADR lines 42, 334-338;
+    multi-version lines 624, 628, 632.
+  - =specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md= lines 1646-1652 (the correct URLs).
+  - =git blame -L 42,42 -- specs/Internal/ADR-macOS-Installation-Images.md= → =62ad288e58=.
+
+* Suggested direction
+
+  Restore the lines by hand. Separately worth checking whether the formatter that produced the
+  pattern (a Markdown autolink fixer run repeatedly) can still do it to bare URLs followed by
+  punctuation; if so, a lint rule rejecting =(>.){3,}= runs in =specs/= would catch recurrences.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =rg -n '(/>){3,}|(M>){3,}' specs/Internal/= returns the lines above at the tip (demonstration),
+  and returns nothing for =specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md= (negative
+  control). For the wrong URLs: the repository names at the two URLs differ from the project names
+  the entries give.

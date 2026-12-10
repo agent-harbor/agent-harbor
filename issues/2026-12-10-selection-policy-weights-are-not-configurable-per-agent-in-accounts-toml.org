@@ -1,0 +1,66 @@
+#+TITLE: The scored selection's =PolicyWeights= are not configurable per agent in =accounts.toml=, as the spec says; only the concurrency cap (and the overdue boost) can be set
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-credentials/src/types.rs (AccountRegistry), crates/ah-credentials/src/selection.rs (PolicyWeights), crates/ah-credentials/src/config.rs (selection_weights)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AccountRegistry= (=crates/ah-credentials/src/types.rs:655@0abed1535a29=) — the typed form of
+  =accounts.toml= — has a single field, =accounts=; there is no per-agent weights table.
+  The weights the launcher uses come from =CredentialsConfig::selection_weights=
+  (=crates/ah-credentials/src/config.rs:598@0abed1535a29=), which is
+  =PolicyWeights::with_configured_cap(selection.max_concurrent_per_account)=
+  (=crates/ah-credentials/src/selection.rs:230@0abed1535a29=): the shipped defaults
+  (=w_pressure=, =w_fresh=, =w_rotation=, =fresh_window_seconds=, ... lines 154-220) with only the cap
+  replaced, for every agent alike. =rg PolicyWeights crates= finds no reader of a per-agent table.
+  The milestone note at =milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org:260-268@0abed1535a29=
+  says the same ("No configuration reads these settings yet").
+
+  The same confusion elsewhere in the spec (a contradiction, folded in here):
+  § Known Gaps says =--accounts-strategy= overrides "=accounts.toml=" and speaks of
+  "=accounts.toml='s =selection-strategy = "auto"=" (=specs/Credentials-Management.md:6385-6405@0abed1535a29=),
+  while § Configuration puts =selection-strategy= in the =[credentials]= table of the configuration
+  file (line 7738) and the code reads it there (=CredentialsConfig::selection_strategy=,
+  =crates/ah-credentials/src/config.rs:80@0abed1535a29=). =accounts.toml= holds only =[[accounts]]=.
+
+  Severity: tuning knob documented as available does not exist; selection
+  behaviour itself is unaffected.
+
+* Expected
+
+  =specs/Credentials-Management.md:1641-1645@0abed1535a29= (§ Current Policy):
+  "The full set of weights (=PolicyWeights=) is configurable per agent in =accounts.toml= so an
+  operator can tune a single provider without disturbing the others." Also
+  =specs/Credentials-Management.md:85@0abed1535a29=: "a setting written by hand (a holder record,
+  =models=, policy weights) must be a key, not a comment".
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the types and the config path above. Inferred, not run.
+
+* Related
+
+  specs/Credentials-Management.md § Current Policy, § Account Metadata; specs/Configuration.md
+  =[credentials.selection]=; milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org EWS5.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: an =ah-credentials= unit test that loads an =accounts.toml= carrying a per-agent
+  weights table for =claude= (e.g. =w_fresh = 0=) and asserts the weights used for a Claude
+  selection carry it while a Codex selection keeps the defaults. Today the table is not read
+  (and is dropped on the next registry rewrite, =save_registry= serialises only =accounts=).
+  Alternative resolution: amend the spec to say the weights are compiled-in defaults and only
+  =[credentials.selection] max-concurrent-per-account= / =overdue-boost= are configurable.

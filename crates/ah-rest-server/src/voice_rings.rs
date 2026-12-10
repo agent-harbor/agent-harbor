@@ -237,8 +237,7 @@ pub struct AnsweredCall {
 #[derive(Debug)]
 struct Record {
     ring: Ring,
-    // The brief is held for the call engine (VCP-M1b).
-    #[allow(dead_code)]
+    // The brief is held for the call engine (VCP-M1b) and the call's record.
     brief: Option<String>,
     origin: Option<CallOrigin>,
     ended: Option<Ended>,
@@ -380,6 +379,12 @@ impl RingStore {
     }
 
     /// The call the answer to `ring_id` opened, if it was answered.
+    /// The call brief `ring_id` was placed with, if any.
+    pub fn brief(&self, tenant: &str, ring_id: &str) -> Option<String> {
+        let tenants = self.lock();
+        tenants.get(tenant)?.records.get(ring_id)?.brief.clone()
+    }
+
     /// Where the confirmed verdict of `ring_id` goes back, if it named that.
     pub fn origin(&self, tenant: &str, ring_id: &str) -> Option<CallOrigin> {
         let tenants = self.lock();

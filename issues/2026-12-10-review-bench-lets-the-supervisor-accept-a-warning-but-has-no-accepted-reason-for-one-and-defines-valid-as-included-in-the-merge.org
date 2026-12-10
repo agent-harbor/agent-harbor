@@ -1,0 +1,49 @@
+#+TITLE: Review-bench lets the supervisor accept a warning, but has no accepted reason for one and defines valid as included in the merge
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Adjudication.md § Valid and invalid (outcome table), Warnings are advisory
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Adjudication.md:106-109: "A =warnings= entry claims no confirmed defect and
+  carries no demonstrating test. The supervisor may accept or reject it, and it
+  is scored when it does."
+
+* Expected
+
+  The same page defines a valid finding as one the supervisor "accepts … and
+  includes … in the final merge" (:73-74). The =accepted= outcome has only two
+  reasons: =fix-merged= and =test-merged= (:80-82). A warning has no fix and no
+  test, so nothing of it can be merged, and neither reason applies. Either
+  warnings get their own accepted reason (and the valid definition says what
+  "included" means for them), or warnings are always =undecided= / =advisory=
+  and not scored.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Adjudication.md:70-84, :106-109.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Spec check: every outcome a warning can receive has a reason in the vocabulary
+  table. Once implemented, a decision record accepting a warning must pass the
+  decision-record schema gate with a defined reason.

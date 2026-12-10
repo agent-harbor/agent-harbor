@@ -1,0 +1,48 @@
+#+TITLE: Chat-history session detail falls back to a task-id/conversation-id scan of only the 500 newest sessions
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/handlers/chat_history.rs
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =find_session_detail= (=handlers/chat_history.rs:809-840@3f2dea326c=)
+  falls back to a lookup by task id or conversation id over the 500 newest
+  sessions; an older record answers 404, and each miss decrypts up to 500
+  rows.
+
+* Expected
+
+  Not specified. Proposed: the spec states which ids the detail route
+  accepts; a lookup by those ids is indexed, or the route answers 404 for
+  non-session ids without scanning.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item ECHD-12 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Under the proposed answer that task ids and conversation ids stay
+  accepted: a test in =crates/ah-rest-server/tests= that records 501
+  sessions, the oldest bound to task id T, and asserts that
+  =GET /api/v1/chat-history/sessions/T= returns that session. It fails
+  today with 404. Control: the same request for the newest session's task
+  id succeeds. If the spec settles instead that only session ids are
+  accepted, the test asserts 404 for T with no session decrypted.

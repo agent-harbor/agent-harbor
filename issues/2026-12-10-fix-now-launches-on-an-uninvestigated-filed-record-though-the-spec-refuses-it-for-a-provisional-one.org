@@ -1,0 +1,95 @@
+#+TITLE: Fix-now launches on an uninvestigated filed record, though the spec refuses it for a provisional one
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/Agentic-Issue-Tracking.md
+  :spec: specs/Agentic-Issue-Tracking.md § "ah agent issue new", § "The filing process", § "Fix-now"; ah-lib/specs/Issue-Files.md § "Transitions"
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p6, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Inferred from reading; nothing was run. Fix-now is planned and not
+  implemented.
+
+  Agentic-Issue-Tracking.md § "=ah agent issue new=" refuses fix-now for a
+  record whose observation was only read: "Fix-now does not apply to a
+  =provisional= record, because there is nothing demonstrated to fix yet."
+
+  The same spec launches fix-now on a record that has been investigated
+  less:
+  - § "The filing process" writes the artifact "in the =filed= state before
+    anything is investigated". The fork that investigates it may promote it
+    to =open= or =provisional=, or delete it.
+  - § "Fix-now" is "A policy that tries to fix the issue immediately after
+    filing it". The command exits without investigating, and its exit status
+    "does not depend on whether a fix session launched".
+  - The plan says "fix-now runs after filing and with the investigation under
+    way".
+
+  Eligibility depends only on the record's sections, not its status ("one
+  with no =## Evidence= is not [eligible]"). Every state carries
+  =* Evidence=, so a =filed= record passes. The plan's verification fails a
+  status check outright.
+
+  Issue-Files.md § "Transitions" has no =filed= → =in_progress= transition.
+  =in_progress= is reachable only from =open=. The spec's degradation text
+  nevertheless assumes "A fix session that reaches =in_progress=".
+  Provisional-Issues.md: "Only =open= and =in_progress= issues describe
+  demonstrated defects."
+
+* Expected
+
+  The spec's own reason for excluding =provisional= ("nothing demonstrated to
+  fix yet") applies with more force to =filed=. Issue-Files.md § "Transitions"
+  reaches =in_progress= only through =open=.
+
+  Not specified. Proposed: a fix-now session is launched only once the record
+  is =open= (for example by the fork, after its =filed= → =open= promotion),
+  and § "Fix-now" states eligibility in terms of =:status:= as well as the
+  sections.
+
+* Evidence
+
+  Read at agent-harbor agents 85225edc19:
+  - specs/Agentic-Issue-Tracking.md:575-579 (exits without investigating),
+    :588-589 (=provisional= excluded), :699-701 (filed before investigation),
+    :705-711 (the fork promotes or deletes), :718 (step 4, fix), :836-837
+    ("immediately after filing"), :843-845 (exit status), :857-859
+    (eligibility by Evidence), :896-897 and :901 (=open= or =in_progress=;
+    "reaches =in_progress=").
+  - ah-lib/specs/Issue-Files.md:548-570 (Transitions).
+  - ah-lib/guides/Provisional-Issues.md:50-54.
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org:1226-1227
+    ("with the investigation under way"), :1245-1247 (eligibility),
+    :1456-1457 (fails if eligibility is a status check).
+
+  An independent reader re-read every citation at 85225edc19 and upheld
+  the finding without corrections. It noted that only =open= issues count as
+  ready work elsewhere (specs/Fleet-Balance/Issue-Hunting-Campaigns.md:211-212,
+  specs/Fleet-Balance/Balance-Model.md:228-232).
+
+* Related
+
+  - milestones/2026-10-07-agentic-issue-tracking.milestones.org (M6, M7).
+
+* Confirmation
+
+  Not yet confirmed. Once M7 exists, a test in agent-harbor's ah-cli
+  integration tests can drive it. Configure a =files= tracker with
+  =issues.fix-now = true=, a capacity oracle that answers yes, and a stub
+  agent that records its launch. Run =ah agent issue new --title t --area x=
+  with an =* Evidence= section.
+
+  - Claim 1: launch before investigation. Assert that no fix session is
+    launched while the record's =:status:= is =filed=. Today's spec and plan
+    launch one.
+  - Claim 2: the transition. If a fix session runs, assert that it never
+    writes =in_progress= on a record that is not =open=.
+  - Negative control: the same filing whose fork promotes the record to =open=
+    launches the fix session afterwards.

@@ -1,0 +1,61 @@
+#+TITLE: There is no =PUT /api/v1/extensions/{name}/options= route and no schema-driven options editor in the WebUI
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-rest-server/src/server.rs, js-libs/rest-client/src/client.ts, js-libs/rest-client/src/extensions-options-form.ts, webui/app
+  :kind: divergence
+  :severity: high
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The server's route list
+  (=crates/ah-rest-server/src/server.rs:1651-1716@3f2dea326c=) has no
+  =/extensions/:name/options= route. The rest client's
+  =setExtensionOptions= (=js-libs/rest-client/src/client.ts:6659, :6675=)
+  targets it, with the scope in the body rather than the query; no WebUI
+  code calls it. =extensions-options-form.ts= reaches the WebUI only
+  through =buildOptionsForm= in the launch dialog
+  (=webui/shared/src/components/task-feed/draft/LaunchOptionsModal.tsx:907=);
+  no settings surface renders a schema-driven options editor.
+
+  Severity: high. A surface claimed done by EX13/EX17 does not exist.
+
+* Expected
+
+  =specs/Extensions-Marketplace-WebUI.md= (:158-189, :365@3f2dea326c): a
+  schema-driven options editor saving through
+  =PUT /api/v1/extensions/{name}/options?scope=...=.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item MW-1 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=. The record said
+  =extensions-options-form.ts= "is imported by nothing"; at 3f2dea326c the
+  launch dialog imports its =buildOptionsForm=, so that clause was
+  narrowed to the settings editor.
+
+* Related
+
+  - =issues/2026-12-10-the-webui-extension-scope-pickers-never-send-workspace-or-repo-ids.org=
+    (MW-2: the scope pickers of the same settings surface).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, in =crates/ah-rest-server/tests/=:
+  =PUT /api/v1/extensions/<installed name>/options?scope=org= with
+  ={"options":{...}}= answers 200 and a following
+  =GET /api/v1/extensions/<name>= returns the stored values. Today the
+  route answers 404. Control: =GET /api/v1/extensions/<name>= for the same
+  Extension answers 200 today. A WebUI test beside
+  =webui/app/src/routes/(app)/__tests__/settings.extensions.test.tsx=
+  asserts that the Extensions settings page renders one control per
+  =[[options]]= entry and that saving sends that =PUT=; it fails today.

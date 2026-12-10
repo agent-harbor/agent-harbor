@@ -1,0 +1,62 @@
+#+TITLE: Review-bench global-board contributions carry only what the score contract carries, yet must carry task hashes, check counts, comparisons and plan digests
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Leaderboards.md § The global board; specs/Review-Bench/Score-Contract.md; specs/Review-Bench/Security-and-Privacy.md; specs/Review-Bench/Match-Ratings.md
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Leaderboards.md:70-71: contributions "carry only what the score contract
+  carries. Code and findings never leave the instance." The same section asks
+  them to carry more than that:
+  - "salted hashes of task IDs, the counts behind its supervisor checks,
+    comparisons and consumption" (:62-64);
+  - re-runs of the same task "count once" (:87-88), which needs the hashes;
+  - "Every contribution records its plan digest and whether its prompts are the
+    shipped defaults" (:90-92);
+  - check rates "recomputed on the platform from the contributed counts"
+    (:96-97).
+  Match-Ratings.md:77-80 fits all comparisons jointly. A global Bradley–Terry
+  fit therefore needs the comparisons, not the per-contestant ratings the
+  contract carries.
+
+* Expected
+
+  The score contract carries none of these: no task hashes, no raw check
+  counts, no comparisons and no plan digest. Security-and-Privacy.md:24-25
+  says "counts and hashes only". Read literally, the "only what the contract
+  carries" sentence rules out the dedupe, the platform-side recomputation and
+  the global fit. It is also the sentence that defines the privacy envelope of
+  what leaves an attested instance. The page should list the contribution's
+  fields (or define a contribution schema), with the contract as a subset.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Leaderboards.md:60-98.
+  - specs/Review-Bench/Score-Contract.md:30-130 (the document's fields).
+  - specs/Review-Bench/Security-and-Privacy.md:20-26.
+  - specs/Review-Bench/Match-Ratings.md:74-84.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Spec check: every field Leaderboards' global-board section requires is in a
+  named contribution schema. With the contract's field list alone, the platform
+  cannot dedupe re-runs or recompute check rates.

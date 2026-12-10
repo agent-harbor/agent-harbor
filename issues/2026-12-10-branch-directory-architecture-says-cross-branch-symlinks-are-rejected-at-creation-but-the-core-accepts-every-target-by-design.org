@@ -1,0 +1,68 @@
+#+TITLE: Branch-Directory-Architecture says cross-branch symlinks are rejected at creation, but the core accepts every symlink target by design
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=validate_symlink_target=, =create_link_in_branch=)
+  :spec: =specs/AgentHarborFS/Branch-Directory-Architecture.md= (Cross-Branch Symlinks; Security Considerations: Symlink Handling); =specs/Sandboxing/Local-Sandboxing-on-Windows.md= § 1.2 and § 5.2
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =FsCore::validate_symlink_target= (=crates/agentharborfs-core/src/vfs.rs:4366-4377@3ea0520f05=)
+  accepts every target:
+
+  #+begin_quote
+  Symlink targets are opaque strings — the kernel resolves them at access time,
+  not at creation time. Parent-dir (..) components are valid ... per
+  =Local-Sandboxing-on-Windows.md= § 1.2 it works inside it, and the target is
+  classified (§ 5.2) when the link is FOLLOWED (=expand_branch_links=), not
+  refused when it is created.
+  #+end_quote
+
+  =symlink_in_branch= reaches the FUSE host's =symlink= through
+  =branch_symlink= (=crates/agentharborfs-fuse-host/src/adapter.rs:926-932=).
+  It does not check whether the target climbs out of =/branches/<id>/=, so
+  =ln -s ../../<other-id>/secret <M>/branches/<A>/s= is created.
+
+  Severity: confinement inside a sandbox does not depend on it, because the
+  branch is the sandbox root; it is a contradiction between specs.
+
+* Expected
+
+  =specs/AgentHarborFS/Branch-Directory-Architecture.md:245-251@3ea0520f05=:
+  "Symlinks pointing to other branches are explicitly *not supported*: Creating
+  a symlink to =../../branch-002/...= within a branch SHOULD fail."
+  =:501=: "Cross-branch symlinks are explicitly rejected at creation time."
+
+  =Local-Sandboxing-on-Windows.md= § 1.2, as the code reads it, requires a link
+  that works outside the sandbox to work inside it, with the target classified
+  when the link is followed. The two specs contradict each other.
+  =milestones/AgentHarborFS/Branch-Directory-Architecture.plan.org= M12 plans
+  only "Test symlink containment" through the sandbox root, not a refusal at
+  creation.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Proposed: Branch-Directory-Architecture adopts the follow-time rule
+  (containment by the sandbox root and by follow-time classification) and
+  drops "rejected at creation time". The alternative is a creation-time check
+  limited to targets that are relative and climb above the branch root.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a FUSE mount: =ln -s ../../0000000000000000/etc/passwd <M>/branches/<A>/p= succeeds.
+  A test asserting either behaviour belongs to whichever spec wins.

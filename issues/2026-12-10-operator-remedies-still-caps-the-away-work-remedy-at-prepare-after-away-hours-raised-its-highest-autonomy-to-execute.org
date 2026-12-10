@@ -1,0 +1,79 @@
+#+TITLE: Operator-Remedies.md still caps the away-work remedy at prepare after Away-Hours.md raised its highest autonomy to execute
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Fleet-Balance/Operator-Remedies.md (=## Catalogue=, row 6), specs/Fleet-Balance/Away-Hours.md (=## The remedy=), specs/Fleet-Balance/Remedies.md (=## Autonomy=)
+  :spec: specs/Fleet-Balance/Operator-Remedies.md § Catalogue; specs/Fleet-Balance/Away-Hours.md § The remedy: operator.away_work; specs/Fleet-Balance/Remedies.md § Autonomy
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Two documents of the Fleet Balance suite give the =operator.away_work= remedy different
+  highest autonomy levels:
+
+  - Operator-Remedies.md, catalogue row 6: highest autonomy =prepare= ("the operator sends the
+    request").
+  - Away-Hours.md, the remedy's table: "Highest =execute=, default =prepare= (/amended
+    2026-12-01, ☐ proposed/) [...] With
+    =fleet.balance.remedies.operator.away_work.autonomy = "execute"=, the fleet manager sends it
+    itself when the remedy is offered"; its configuration block lists
+    =autonomy = "prepare"  # | "recommend" | "execute"=.
+
+  Commit =b85aa5e15f= ("docs(specs): let a remedy action default below its highest autonomy",
+  2026-12-01) raised =backlog.hunt= and =operator.away_work= to highest =execute=, default
+  =prepare=, in Remedies.md, Away-Hours.md and Backlog-Remedies.md. Its message names the defect
+  it fixed: "A validator built from Remedies.md would refuse what the two action documents
+  invite." It did not touch Operator-Remedies.md, so row 6 still states the old highest level.
+
+  Nothing implements remedy autonomy yet. FBAL-M5 will: "a configured level above the action's
+  highest is refused at load", tested by =test_an_autonomy_above_the_actions_highest_is_refused=.
+  An implementer who builds the action catalogue from Operator-Remedies.md refuses
+  =operator.away_work.autonomy = "execute"=. One who builds it from Away-Hours.md accepts it.
+
+* Expected
+
+  The suite states one highest level for =operator.away_work=. Remedies.md § Autonomy (lines
+  300-304) says each catalogue declares the action's highest level and its default when lower.
+  Away-Hours.md (line 276, amended 2026-12-01) and Backlog-Remedies.md's analogous =backlog.hunt=
+  row (line 61) carry that amendment. Proposed: Operator-Remedies.md row 6 reads "=execute=
+  (sending the request to the fleet manager), default =prepare=", as Backlog-Remedies.md row 6
+  does, and its § 6. Away work says the fleet manager may send the request itself at =execute=.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Operator-Remedies.md=: line 99 (catalogue row 6, =prepare (the operator
+    sends the request)=); last changed 2026-11-25 (=7c4401a075=).
+  - =specs/Fleet-Balance/Away-Hours.md=: line 276 (highest =execute=, default =prepare=), line 678
+    (=autonomy = "prepare"  # | "recommend" | "execute"=).
+  - =specs/Fleet-Balance/Remedies.md=: lines 300-304 (highest and default levels; a level above
+    the highest is refused).
+  - =specs/Fleet-Balance/Backlog-Remedies.md=: line 61 (=backlog.hunt=, the same amendment
+    applied).
+  - =milestones/2026-11-18-Fleet-Balance-Feed.milestones.org=: lines 368 and 375 (FBAL-M5: the
+    refusal rule and its test).
+  - Commit =b85aa5e15f= (2026-12-01): changed Remedies.md, Away-Hours.md and Backlog-Remedies.md,
+    not Operator-Remedies.md.
+
+* Related
+
+  None found (searched =issues/= for =away_work= and for autonomy in the remedy specs).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation check. Collect the highest autonomy each Fleet-Balance document states for
+  each remedy action: the catalogue tables' "Highest autonomy" columns and Away-Hours.md's remedy
+  table. Check that every action has exactly one value. Today =operator.away_work= has two:
+  =prepare= in Operator-Remedies.md and =execute= in Away-Hours.md. Negative control:
+  =backlog.hunt= has one value (=execute=, default =prepare=) across Backlog-Remedies.md and
+  Remedies.md.

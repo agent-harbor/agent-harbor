@@ -1,0 +1,57 @@
+#+TITLE: Three documents give three REC_SNAPSHOT layouts; the record format spec omits the event indices the writer emits
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ AHR Format Extension); =specs/ah-agent-record.md= (=REC_SNAPSHOT=); =RecSnapshot::write_to= in =crates/ah-recorder/src/format.rs=
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =RecSnapshot::write_to= at 0abed1535a29 writes:
+  header, =snapshot_id: u64=, =anchor_byte: u64=, =expected_event_idx: u32=
+  (=0xFFFFFFFF= = none, =SNAPSHOT_NO_EXPECTED_EVENT=), =observed_event_idx:
+  u32=, =label_len: u16=, =label=.
+
+  - The forking spec puts =label_len=/=label= first and the indices after
+    it, with =expected_event_index: Option<u32>= (no sentinel stated).
+  - =specs/ah-agent-record.md=, the format's own spec, lists only
+    =snapshot_id=, =anchor_byte=, =label_len=, =label=: no indices at all.
+  - =milestones/3rd-Party-Agent-Snapshots-Support.plan.org= describes a
+    further "V2" layout.
+
+  A reader written from =ah-agent-record.md= reads the first index's bytes
+  as =label_len= and misparses every following record.
+
+* Expected
+
+  =specs/ah-agent-record.md= is the authority for the on-disk format and
+  should state the layout the writer emits (field order and the
+  =0xFFFFFFFF= sentinel); the forking spec should link to it instead of
+  restating a different order.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n -A12 'pub fn write_to' crates/ah-recorder/src/format.rs= (the =RecSnapshot= impl)
+  - =grep -n -B2 -A8 'struct RecSnapshot' specs/ah-agent-record.md specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
+
+  Severity: medium (on-disk format spec is wrong for a shipped record).
+
+* Related
+
+  - Other audits filed different =ah-agent-record.md= defects today (cli-c);
+    none covers the =REC_SNAPSHOT= layout.
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a doc-conformance test that parses a =RecSnapshot= written by
+  =write_to= with the field order in =ah-agent-record.md=.
