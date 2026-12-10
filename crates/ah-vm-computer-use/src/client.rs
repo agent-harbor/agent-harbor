@@ -31,7 +31,8 @@ pub struct VncClient<S: Read + Write> {
     /// Decodes every `FramebufferUpdate` of this connection; it carries the
     /// ZRLE zlib stream from one capture to the next.
     decoder: FramebufferDecoder,
-    /// Set when a framebuffer decode fails: the stream is then at an unknown
+    /// Set when a capture fails (writing its request, or reading and decoding
+    /// the update): the stream is then at an unknown
     /// point, and every later capture fails with
     /// [`RfbError::ConnectionBroken`] instead of misreading it.
     broken: Option<String>,
@@ -460,7 +461,12 @@ mod tests {
         // Even once writes work again, the connection stays refused.
         client.stream.fail_writes = false;
         match client.capture_framebuffer() {
-            Err(RfbError::ConnectionBroken(_)) => {}
+            Err(e @ RfbError::ConnectionBroken(_)) => {
+                // The message names the earlier failure, not a decode error.
+                let msg = e.to_string();
+                assert!(msg.contains("earlier capture failed"), "{msg}");
+                assert!(msg.contains("gone"), "{msg}");
+            }
             other => panic!("expected ConnectionBroken, got {other:?}"),
         }
     }
