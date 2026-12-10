@@ -32,14 +32,16 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ah_notification_routing::{
-    ActiveSession, AmpaAttentionOpts, AttentionKind, BasicNotificationRouter, ChatSessionSink,
-    ContentFormat, Delivery, DeliveryReceipt, DesktopAttentionOpts, DesktopHandoffUrlResolver,
-    EmailSink, FanoutMode, ListNotificationsFilters, MatchFilter, NewNotificationRoute,
-    Notification, NotificationApiState, NotificationKind, NotificationRecipient,
-    NotificationRouter, NotificationStore, OwnerScope, PersonAnswerVia, PersonCredential,
-    ResponsePayload, RouterError, Sink, SinkCapabilities, SinkError, SinkKind, SinkRegistry,
-    SmsSink, TenantId, TestChatSessionDispatch, TestEmailDispatch, TestSmsProvider, Urgency,
-    WEBUI_INBOX_SINK_ID, WebUiInboxSink, ampa_request_human_attention, build_ampa_new_notification,
+    ActiveSession, AmpaAttentionOpts, AttentionKind, BasicNotificationRouter, CHAT_SESSION_SINK_ID,
+    ChatSessionSink, ContentFormat, Delivery, DeliveryReceipt, DesktopAttentionOpts,
+    DesktopHandoffUrlResolver, EMAIL_SINK_ID, EmailSink, Escalator, FailoverChain, FanoutMode,
+    HubPresenceTracker, InMemoryScreens, ListNotificationsFilters, MatchFilter,
+    NewNotificationRoute, Notification, NotificationApiState, NotificationKind,
+    NotificationKindMatcher, NotificationRecipient, NotificationRouter, NotificationStore,
+    OwnerScope, PersonAnswerVia, PersonCredential, ResponsePayload, RouteResolver, RouterError,
+    SMS_SINK_ID, Sink, SinkCapabilities, SinkError, SinkKind, SinkRegistry, SmsSink, TenantId,
+    TestChatSessionDispatch, TestEmailDispatch, TestSmsProvider, Urgency, WEBUI_INBOX_SINK_ID,
+    WebUiInboxSink, ampa_request_human_attention, build_ampa_new_notification,
     desktop_request_human_attention, notifications_router, record_person_answer, record_response,
     verify_person_answer,
 };
@@ -50,8 +52,19 @@ use support::TestLog;
 const ORG: &str = "tenant-A";
 /// The person the requests are addressed to.
 const PERSON: &str = "operator-1";
+/// The person a request can be reassigned to.
+const OTHER_PERSON: &str = "operator-2";
 /// The third-party pager's sink id (and its `SinkKind::Custom` name).
 const PAGER_SINK_ID: &str = "ext.acme.pager";
+/// Every sink handed the request once: the fan-out of [`Harness::new`]'s
+/// routes.
+const EVERY_SINK_ONCE: [(&str, usize); 5] = [
+    (WEBUI_INBOX_SINK_ID, 1),
+    (CHAT_SESSION_SINK_ID, 1),
+    (EMAIL_SINK_ID, 1),
+    (SMS_SINK_ID, 1),
+    (PAGER_SINK_ID, 1),
+];
 /// The log target of the line each recording sink logs, the capture's control.
 const CONTROL_TARGET: &str = "handoff_secret_test";
 
@@ -225,8 +238,8 @@ impl Sink for Pager {
 // Harness
 // ---------------------------------------------------------------------------
 
-/// A migrated store, a router, and a route per sink kind for [`PERSON`], all
-/// fanned out to (`FanoutMode::AllMatching`).
+/// A migrated store, the sinks, and a router over them; the routes are each
+/// test's ([`Harness::new`]: a route per sink kind for [`PERSON`]).
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<NotificationStore>,
@@ -240,7 +253,16 @@ struct Harness {
 }
 
 impl Harness {
+    /// A route per sink kind for [`PERSON`], all fanned out to
+    /// (`FanoutMode::AllMatching`).
     async fn new() -> Self {
+        let harness = Self::without_routes().await;
+        harness.add_routes_for(PERSON).await;
+        harness
+    }
+
+    /// The store, the sinks and the router, with no route yet.
+    async fn without_routes() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = format!("sqlite:{}", dir.path().join("nr.sqlite").display());
         let options =
@@ -254,15 +276,17 @@ impl Harness {
         store.run_migrations().await.expect("migrate");
 
         let chat = Arc::new(TestChatSessionDispatch::new());
-        chat.set_active_session(
-            ORG,
-            PERSON,
-            Some(ActiveSession {
-                session_id: "manager-session".to_string(),
-                org_id: ORG.to_string(),
-                user_id: PERSON.to_string(),
-            }),
-        );
+        for person in [PERSON, OTHER_PERSON] {
+            chat.set_active_session(
+                ORG,
+                person,
+                Some(ActiveSession {
+                    session_id: format!("{person}-manager-session"),
+                    org_id: ORG.to_string(),
+                    user_id: person.to_string(),
+                }),
+            );
+        }
         let email = Arc::new(TestEmailDispatch::new());
         let sms = Arc::new(TestSmsProvider::new("test-sms"));
         let sinks = vec![
@@ -273,32 +297,8 @@ impl Harness {
             Recording::wrap(Arc::new(Pager)),
         ];
         let registry = SinkRegistry::new();
-        for (rank, sink) in (1..).zip(&sinks) {
+        for sink in &sinks {
             registry.register(sink.clone());
-            let sink_kind = sink.sink_kind();
-            let sink_config = if sink_kind == SinkKind::Sms {
-                serde_json::json!({ "to_number": "+15550100" })
-            } else {
-                serde_json::json!({})
-            };
-            store
-                .create_route(
-                    ORG,
-                    NewNotificationRoute {
-                        owner_scope: OwnerScope::User,
-                        owner_id: PERSON.to_string(),
-                        name: None,
-                        match_filter: MatchFilter::default(),
-                        sink_kind,
-                        sink_config,
-                        priority: rank * 10,
-                        fanout: FanoutMode::AllMatching,
-                        failover: None,
-                        enabled: true,
-                    },
-                )
-                .await
-                .expect("route");
         }
         let router = BasicNotificationRouter::new(store.clone(), registry.clone(), ORG.to_string());
         Self {
@@ -326,6 +326,56 @@ impl Harness {
             .expect("list the inbox");
         assert_eq!(rows.len(), 1, "exactly one request in the inbox: {rows:?}");
         rows[0].id
+    }
+
+    /// A route of `user`'s to each sink, matching every notification, all
+    /// fanned out to (`FanoutMode::AllMatching`), the inbox first.
+    async fn add_routes_for(&self, user: &str) {
+        for (rank, sink) in (1..).zip(&self.sinks) {
+            self.add_route(
+                user,
+                rank * 10,
+                sink.sink_kind(),
+                MatchFilter::default(),
+                None,
+            )
+            .await;
+        }
+    }
+
+    /// Store a route of `user`'s to the sink of `sink_kind`; returns its id.
+    async fn add_route(
+        &self,
+        user: &str,
+        priority: i32,
+        sink_kind: SinkKind,
+        match_filter: MatchFilter,
+        failover: Option<FailoverChain>,
+    ) -> uuid::Uuid {
+        let sink_config = if sink_kind == SinkKind::Sms {
+            serde_json::json!({ "to_number": "+15550100" })
+        } else {
+            serde_json::json!({})
+        };
+        self.store
+            .create_route(
+                ORG,
+                NewNotificationRoute {
+                    owner_scope: OwnerScope::User,
+                    owner_id: user.to_string(),
+                    name: None,
+                    match_filter,
+                    sink_kind,
+                    sink_config,
+                    priority,
+                    fanout: FanoutMode::AllMatching,
+                    failover,
+                    enabled: true,
+                },
+            )
+            .await
+            .expect("route")
+            .id
     }
 
     /// Serve the daemon's notification routes on a loopback port, as a caller
@@ -362,6 +412,15 @@ fn fresh_handoff_url(path: &str) -> (String, String) {
     (format!("https://host.example/{path}/{token}"), token)
 }
 
+/// A client for the daemon's loopback REST surface (never through a proxy).
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("client")
+}
+
 /// `GET base+path`, which must answer `200`; returns the body.
 async fn get(client: &reqwest::Client, base: &str, path: &str) -> String {
     let response = client.get(format!("{base}{path}")).send().await.expect("GET");
@@ -372,49 +431,65 @@ async fn get(client: &reqwest::Client, base: &str, path: &str) -> String {
 }
 
 /// Check that request `id`, published with handoff `url` (whose token is
-/// `token`), reached the person alone: of the sinks, only the inbox was handed
-/// the URL, and none of the others rendered or sent it; of the reads, only
-/// those made with the person's credential return it; no log line names it.
+/// `token`) and addressed to `recipient` in the end, reached the person alone.
+/// Each sink was handed it as many times as `handed` says (a sink `handed`
+/// does not name, never), and only the inbox's copies carry the URL: none of
+/// the other sinks was handed, rendered or sent it. Of the reads, only those
+/// made with the person's credential return it. No log line names it.
 async fn assert_reaches_only_the_person(
     harness: &Harness,
     id: uuid::Uuid,
     url: &str,
     token: &str,
+    recipient: &str,
+    handed: &[(&str, usize)],
     log: &mut TestLog,
 ) {
     let names_it = |text: &str| text.contains(url) || text.contains(token);
+    let times =
+        |sink_id: &str| handed.iter().find(|(id, _)| *id == sink_id).map_or(0, |(_, times)| *times);
     let mut leaks: Vec<String> = Vec::new();
 
-    // Sinks: what each one was handed (every route selects its sink, so each
-    // must have been handed the request exactly once).
+    // Sinks: what each one was handed, as often as its routes selected it.
     for sink in &harness.sinks {
-        let handed = sink.handed(id);
+        let copies = sink.handed(id);
         assert_eq!(
-            handed.len(),
-            1,
-            "sink {} must be handed the request once",
+            copies.len(),
+            times(sink.sink_id()),
+            "how many times sink {} was handed the request",
             sink.sink_id()
         );
-        let text = serde_json::to_string(&handed[0]).expect("serialize");
-        log.record(format!("sink {} was handed: {text}", sink.sink_id()));
-        if sink.sink_id() == WEBUI_INBOX_SINK_ID {
-            assert!(
-                text.contains(url),
-                "control: the person's inbox delivery must carry the handoff URL: {text}"
-            );
-        } else if names_it(&text) {
-            leaks.push(format!("sink {} was handed it", sink.sink_id()));
+        for copy in &copies {
+            let text = serde_json::to_string(copy).expect("serialize");
+            log.record(format!("sink {} was handed: {text}", sink.sink_id()));
+            if sink.sink_id() == WEBUI_INBOX_SINK_ID {
+                assert!(
+                    text.contains(url),
+                    "control: an inbox delivery must carry the handoff URL: {text}"
+                );
+            } else if names_it(&text) {
+                leaks.push(format!("sink {} was handed it", sink.sink_id()));
+            }
         }
     }
 
-    // What the real sinks rendered and sent.
+    // What the real sinks rendered and sent: each one handed the request sent
+    // it on.
     let chat = harness.chat.injected();
     let email = harness.email.sent();
     let sms = harness.sms.calls();
-    assert!(
-        !chat.is_empty() && !email.is_empty() && !sms.is_empty(),
-        "the chat, email and SMS sinks must each have sent the request"
-    );
+    for (sink_id, sent) in [
+        (CHAT_SESSION_SINK_ID, chat.len()),
+        (EMAIL_SINK_ID, email.len()),
+        (SMS_SINK_ID, sms.len()),
+    ] {
+        assert_eq!(
+            sent > 0,
+            times(sink_id) > 0,
+            "sink {sink_id} sent {sent} message(s) for the {} time(s) it was handed the request",
+            times(sink_id)
+        );
+    }
     for message in &chat {
         log.record(format!("chat injected: {message:?}"));
         if names_it(&format!("{message:?}")) {
@@ -435,14 +510,10 @@ async fn assert_reaches_only_the_person(
     }
 
     // Reads through the daemon's REST handlers.
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .expect("client");
+    let client = http_client();
     let (plain, plain_server) = harness.serve(false).await;
     let (person, person_server) = harness.serve(true).await;
-    let list = format!("/notifications?recipient_user={PERSON}");
+    let list = format!("/notifications?recipient_user={recipient}");
     let one = format!("/notifications/{id}");
     let deliveries = format!("/notifications/{id}/deliveries");
     let correlated = format!("/notifications/{id}/correlated");
@@ -532,7 +603,16 @@ async fn ampa_request_attention_handoff_url_reaches_only_the_person() {
     let id = harness.only_request().await;
     let row = harness.store.get_notification(ORG, id).await.expect("read").expect("row");
     assert_eq!(row.kind, NotificationKind::AmpaAttention);
-    assert_reaches_only_the_person(&harness, id, &url, &token, &mut log).await;
+    assert_reaches_only_the_person(
+        &harness,
+        id,
+        &url,
+        &token,
+        PERSON,
+        &EVERY_SINK_ONCE,
+        &mut log,
+    )
+    .await;
 }
 
 /// `AmpaAccountFlagged`, the AMPA kind operators route through escalated
@@ -556,7 +636,16 @@ async fn ampa_account_flagged_request_attention_handoff_url_reaches_only_the_per
     let id = harness.only_request().await;
     let row = harness.store.get_notification(ORG, id).await.expect("read").expect("row");
     assert_eq!(row.kind, NotificationKind::AmpaAccountFlagged);
-    assert_reaches_only_the_person(&harness, id, &url, &token, &mut log).await;
+    assert_reaches_only_the_person(
+        &harness,
+        id,
+        &url,
+        &token,
+        PERSON,
+        &EVERY_SINK_ONCE,
+        &mut log,
+    )
+    .await;
 }
 
 /// The desktop runtime's session URL, as its resolver surfaces it.
@@ -601,7 +690,16 @@ async fn desktop_request_attention_handoff_url_reaches_only_the_person() {
     .expect("desktop_request_human_attention");
 
     let id = harness.only_request().await;
-    assert_reaches_only_the_person(&harness, id, &url, &token, &mut log).await;
+    assert_reaches_only_the_person(
+        &harness,
+        id,
+        &url,
+        &token,
+        PERSON,
+        &EVERY_SINK_ONCE,
+        &mut log,
+    )
+    .await;
 }
 
 /// An AMPA request that carries a handoff URL is answered by the person
@@ -651,4 +749,146 @@ async fn ampa_request_attention_with_a_handoff_url_is_answered_by_the_person_alo
         Ok(()),
         "the person's answer carries a proof bound to the handoff URL"
     );
+}
+
+/// `AmpaAccountFlagged`, routed as operators route it: to the person's inbox,
+/// with a failover chain (`ah_notification_routing::Escalator`) that escalates
+/// the unanswered request to a pager and then to SMS. Each hop is handed the
+/// request without its handoff URL; the inbox delivery keeps it.
+#[tokio::test]
+async fn ampa_account_flagged_request_attention_failover_hops_never_carry_the_handoff_url() {
+    let _capture = CapturedLogs::global();
+    let mut log = TestLog::new("ampa-account-flagged-request-attention-failover");
+    let harness = Harness::without_routes().await;
+    // The hops' routes match a kind the request is not, so the request
+    // reaches their sinks only by escalating.
+    let only_by_escalating = || MatchFilter {
+        kind: Some(NotificationKindMatcher::AnyOf(vec![
+            NotificationKind::AmpaRateLimit,
+        ])),
+        ..MatchFilter::default()
+    };
+    let chain = |next_route_id| {
+        Some(FailoverChain {
+            timeout_secs: 60,
+            next_route_id,
+            max_escalations: 2,
+        })
+    };
+    let sms_hop = harness.add_route(PERSON, 30, SinkKind::Sms, only_by_escalating(), None).await;
+    let pager_hop = harness
+        .add_route(
+            PERSON,
+            20,
+            SinkKind::Custom(PAGER_SINK_ID.to_string()),
+            only_by_escalating(),
+            chain(sms_hop),
+        )
+        .await;
+    harness
+        .add_route(
+            PERSON,
+            10,
+            SinkKind::WebUiInbox,
+            MatchFilter::default(),
+            chain(pager_hop),
+        )
+        .await;
+    // The registry holds the engine weakly: this test owns it.
+    let escalator = Arc::new(Escalator::new(
+        harness.store.clone(),
+        harness.registry.clone(),
+        Arc::new(RouteResolver::new(harness.store.clone())),
+        Arc::new(HubPresenceTracker::new(
+            InMemoryScreens::default(),
+            harness.store.clone(),
+            None,
+        )),
+        None,
+    ));
+    harness.registry.set_escalator(&escalator);
+
+    let (url, token) = fresh_handoff_url("screencast/ampa");
+    let mut opts = ampa_opts(AttentionKind::AccountFlagged, &url);
+    // Only a request that waits for its answer escalates.
+    opts.expect_response = true;
+    let body = build_ampa_new_notification(&NotificationRecipient::User(PERSON.to_string()), &opts);
+    let published = NotificationRouter::publish(&harness.router, body).await.expect("publish");
+    assert_eq!(published.kind, NotificationKind::AmpaAccountFlagged);
+
+    // Nobody answers: each sweep past the current hop's timeout escalates
+    // once, to the pager, then to SMS.
+    let mut now = chrono::Utc::now();
+    for hop in 1..=2 {
+        now += chrono::Duration::hours(1);
+        let handled = escalator.run_once_at(now).await.expect("escalation sweep");
+        log.record(format!("escalation sweep {hop}: {handled} row(s)"));
+        assert_eq!(handled, 1, "sweep {hop} escalates the unanswered request");
+    }
+
+    assert_reaches_only_the_person(
+        &harness,
+        published.id,
+        &url,
+        &token,
+        PERSON,
+        &[
+            (WEBUI_INBOX_SINK_ID, 1),
+            (PAGER_SINK_ID, 1),
+            (SMS_SINK_ID, 1),
+        ],
+        &mut log,
+    )
+    .await;
+}
+
+/// A request the person reassigns (from the inbox, with their credential) is
+/// delivered anew through the new recipient's routes: none of those sinks is
+/// handed the handoff URL either; only the new recipient's inbox delivery
+/// carries it.
+#[tokio::test]
+async fn ampa_request_attention_reassigned_by_the_person_hands_no_other_sink_the_handoff_url() {
+    let _capture = CapturedLogs::global();
+    let mut log = TestLog::new("ampa-request-attention-reassigned");
+    let harness = Harness::new().await;
+    harness.add_routes_for(OTHER_PERSON).await;
+    let (url, token) = fresh_handoff_url("screencast/ampa");
+    let mut opts = ampa_opts(AttentionKind::Captcha, &url);
+    // A request that waits for its answer: a completed one cannot move.
+    opts.expect_response = true;
+    let body = build_ampa_new_notification(&NotificationRecipient::User(PERSON.to_string()), &opts);
+    let published = NotificationRouter::publish(&harness.router, body).await.expect("publish");
+
+    let (person, person_server) = harness.serve(true).await;
+    let response = http_client()
+        .post(format!("{person}/notifications/{}/reassign", published.id))
+        .json(&serde_json::json!({
+            "recipient": NotificationRecipient::User(OTHER_PERSON.to_string()),
+        }))
+        .send()
+        .await
+        .expect("POST /reassign");
+    let status = response.status();
+    log.record(format!(
+        "POST /reassign with the person's credential: {status}"
+    ));
+    assert!(
+        status.is_success(),
+        "the person reassigns the request: {status}"
+    );
+    person_server.abort();
+
+    // Each sink was handed the request twice: through the person's routes at
+    // publish, then through the new recipient's.
+    let twice: Vec<(&str, usize)> = EVERY_SINK_ONCE.iter().map(|(id, _)| (*id, 2)).collect();
+    assert_reaches_only_the_person(
+        &harness,
+        published.id,
+        &url,
+        &token,
+        OTHER_PERSON,
+        &twice,
+        &mut log,
+    )
+    .await;
 }
