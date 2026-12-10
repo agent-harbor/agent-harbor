@@ -678,6 +678,14 @@ standard locations that do hold one (`/run/wrappers/bin`, `/usr/bin`, `/bin`,
 `/usr/local/bin`). The ambient `PATH` is left untouched when it already finds
 the helper.
 
+Since 2026-12-10 a root snapshots daemon starts the interpose daemon as the
+session user
+([Privileged-Daemon.md § AgentHarborFS mount operations](../Sandboxing/Privileged-Daemon.md#agentharborfs-mount-operations)),
+so its branch view, which it used to mount as root, is an unprivileged mount
+too. A Linux host that serves interpose sessions therefore needs a setuid-root
+`fusermount3` and a `/dev/fuse` the session user can open; without either,
+the session fails to start.
+
 **macOS:**
 
 - Daemon socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`

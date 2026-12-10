@@ -145,6 +145,8 @@ When FD forwarding (interpose mode) is enabled:
 
 - **Blacklisted paths**: Return `EACCES`. No FD is returned.
 
+**Host opens use the caller's identity (Linux):** the descriptor goes to the interposed process, so the kernel must check the caller's rights, not the daemon's. `fd_open` therefore makes its host opens outside the workspace (read-only passthrough, writable carve-outs including the existence check, and the host reads behind overlay-backed cache paths) with the identity registered for the calling process (`register_process`). When the daemon has root's rights and the caller is not root, the daemon thread's filesystem uid, filesystem gid and supplementary groups switch to the caller's around the open (per thread), and a switch that cannot be made refuses the open with `EACCES`. This is defence in depth: a root snapshots daemon already starts the daemon as the session user ([Privileged-Daemon.md § AgentHarborFS mount operations](../Sandboxing/Privileged-Daemon.md#agentharborfs-mount-operations)). macOS has no such switch; there the daemon's own identity is the control.
+
 #### Configuration
 
 Path policies are configured via `PathPolicyConfig`:

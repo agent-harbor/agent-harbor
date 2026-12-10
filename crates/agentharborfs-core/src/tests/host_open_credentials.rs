@@ -14,9 +14,11 @@
 //! around each such open, so a daemon left with root's rights still cannot
 //! open what the caller could not.
 //!
-//! The denial tests need a root test process (the daemon's identity before
-//! the fix); run as another user they say so and check nothing. The controls
-//! run as any user.
+//! The denial tests, and the test that the thread's identity is restored
+//! after a switch, need a root test process (the daemon's identity before
+//! the fix). They are `#[ignore]`d in the ordinary suite and run as root by
+//! `just test-session-daemon-privilege-drop-root`; run without root they
+//! fail, so they never pass without checking. The control runs as any user.
 
 use super::*;
 use crate::config::{
@@ -52,14 +54,13 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Records in the test's own log that it checked nothing, for a test that
-/// needs a root test process.
-fn note_not_checked(test: &str) {
-    let dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/agentharborfs-core");
-    std::fs::create_dir_all(&dir).expect("create the test log directory");
-    let log = dir.join(format!("{test}-{}.log", std::process::id()));
-    std::fs::write(log, "needs a root test process; not checked\n").expect("write the test log");
+/// Fails a test that needs a root test process when it runs as another
+/// user, instead of letting it pass unchecked.
+fn require_root(test: &str) {
+    assert!(
+        is_root(),
+        "{test} needs root: run `just test-session-daemon-privilege-drop-root`"
+    );
 }
 
 fn chmod(path: &Path, mode: u32) {
@@ -194,11 +195,9 @@ fn thread_ids(field: &str) -> Vec<u32> {
 /// `EACCES`, and so is `/etc/shadow`. Before the fix both opened, with the
 /// daemon's root rights.
 #[test]
+#[ignore = "needs root: just test-session-daemon-privilege-drop-root"]
 fn a_host_file_the_caller_cannot_read_is_denied_with_eacces() {
-    if !is_root() {
-        note_not_checked("a_host_file_the_caller_cannot_read_is_denied_with_eacces");
-        return;
-    }
+    require_root("a_host_file_the_caller_cannot_read_is_denied_with_eacces");
     let fixture = fixture();
     let root_only = fixture.host.join("root-only.txt");
     std::fs::write(&root_only, b"root only\n").unwrap();
@@ -231,11 +230,9 @@ fn a_host_file_the_caller_cannot_read_is_denied_with_eacces() {
 /// unprivileged caller, and no file is left behind. Before the fix the file
 /// was created (and then chowned to the caller).
 #[test]
+#[ignore = "needs root: just test-session-daemon-privilege-drop-root"]
 fn a_create_in_a_carveout_the_caller_cannot_write_is_denied() {
-    if !is_root() {
-        note_not_checked("a_create_in_a_carveout_the_caller_cannot_write_is_denied");
-        return;
-    }
+    require_root("a_create_in_a_carveout_the_caller_cannot_write_is_denied");
     let fixture = fixture();
     let target = fixture.root_carveout.join("planted.txt");
     let outcome = open_and_read(&fixture, &target, libc::O_WRONLY | libc::O_CREAT);
@@ -254,7 +251,10 @@ fn a_create_in_a_carveout_the_caller_cannot_write_is_denied() {
 /// The switch is undone: after a denied and an allowed open, the calling
 /// thread is back on its own filesystem identity and groups.
 #[test]
+#[ignore = "needs root: just test-session-daemon-privilege-drop-root"]
 fn the_calling_thread_gets_its_own_identity_back() {
+    // Without root no switch happens, so there would be nothing to restore.
+    require_root("the_calling_thread_gets_its_own_identity_back");
     let fixture = fixture();
     let (uids, gids, groups) = (
         thread_ids("Uid:"),
