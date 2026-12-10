@@ -256,6 +256,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Each vetted address gets this long to accept the connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most connections one guard holds at once. Each costs the client two
+/// descriptors (the fetch's end and the destination's), so without a bound a
+/// fetch could run the client out of them. A fetch that opens more waits, in
+/// the listener's backlog, for one to end. Git holds one or two at a time,
+/// a few more when it fetches submodules in parallel.
+const MAX_CONNECTIONS: usize = 64;
 
 /// The egress policy of confined fetches, and the resolver and connector it
 /// works through. See the [module documentation](self).
@@ -479,6 +485,12 @@ impl Drop for GuardedEgress {
 async fn accept_loop(listener: TcpListener, guard: EgressGuard) {
     let mut connections = tokio::task::JoinSet::new();
     loop {
+        if connections.len() >= MAX_CONNECTIONS {
+            // At the bound: accept nothing until a connection ends (the
+            // kernel holds the next ones in the listen backlog).
+            let _ = connections.join_next().await;
+            continue;
+        }
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -1136,6 +1148,43 @@ mod metadata_tests {
         assert_eq!(reply[1], REPLY_COMMAND_NOT_SUPPORTED);
         assert!(resolver.lookups().is_empty());
         assert!(connector.attempts().is_empty());
+    }
+
+    /// A fetch cannot make the guard hold more than [`MAX_CONNECTIONS`]
+    /// connections, each of which costs the client descriptors: one more
+    /// waits until another ends.
+    #[tokio::test]
+    async fn the_metadata_guard_bounds_the_connections_it_holds() {
+        let server = TestHttpServer::start().await;
+        let resolver = Arc::new(TableResolver::standard());
+        let (guard, _connector) = guard_to(resolver, server.address);
+        let egress = guard.start().await.expect("start");
+
+        // Take every slot with a connection that never finishes its
+        // handshake.
+        let mut stalled = Vec::with_capacity(MAX_CONNECTIONS);
+        for _ in 0..MAX_CONNECTIONS {
+            stalled.push(TcpStream::connect(egress.address()).await.expect("connect"));
+        }
+        let mut extra = TcpStream::connect(egress.address()).await.expect("connect");
+        extra
+            .write_all(&[SOCKS_VERSION, 1, METHOD_NO_AUTHENTICATION])
+            .await
+            .expect("greeting");
+        let mut chosen = [0u8; 2];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), extra.read_exact(&mut chosen))
+                .await
+                .is_err(),
+            "the guard served a connection past its bound"
+        );
+
+        drop(stalled.pop());
+        tokio::time::timeout(Duration::from_secs(10), extra.read_exact(&mut chosen))
+            .await
+            .expect("the waiting connection is served once another ends")
+            .expect("method");
+        assert_eq!(chosen, [SOCKS_VERSION, METHOD_NO_AUTHENTICATION]);
     }
 
     /// Run `git ls-remote <url>` through `egress`, configured as the client
