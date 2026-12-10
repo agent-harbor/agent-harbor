@@ -25,13 +25,14 @@
 //!   times, so double-encoded text decodes as well;
 //! - compatibility forms and lookalikes read as the ASCII character they
 //!   resemble ([`fold_to_ascii`], [`glyph_of`]): fullwidth and small
-//!   forms, mathematical, circled and parenthesized letters, Cyrillic,
-//!   Greek and Armenian homoglyphs and small capitals of the tag name's
-//!   letters, and the angle brackets and slashes of other scripts;
+//!   forms, the invisible Unicode tag characters that copy ASCII ("ASCII
+//!   smuggling"), mathematical, circled and parenthesized letters,
+//!   Cyrillic, Greek and Armenian homoglyphs and small capitals of the tag
+//!   name's letters, and the angle brackets and slashes of other scripts;
 //! - case is ignored;
 //! - whitespace, invisible characters ([`is_invisible`]) and the
-//!   separators `_`, `-`, `.` and their lookalikes are skipped inside a
-//!   tag.
+//!   separators `_`, `-`, `.`, the middle dots and their lookalikes are
+//!   skipped inside a tag.
 //!
 //! A *tag lookalike* is an opening bracket followed, past any skipped
 //! characters and slashes, by the letters `untrustedinput`, with skipped
@@ -60,10 +61,12 @@
 //! # Limits
 //!
 //! The lookalike rules are a deny-list over how a reader might perceive
-//! the text, so a spelling outside them (a homoglyph of a script not
-//! covered, a superscript letter, leetspeak) is kept.  Each scan stops at
-//! the next opening bracket and an escape is decoded in bounded time, so
-//! the cost is linear in the length of the text.
+//! the text, so a spelling outside them is kept: a homoglyph of a script
+//! not covered, a superscript letter, a ligature standing for two letters
+//! (`ﬆ`), a namespace prefix before the name (`</x:untrusted_input>`),
+//! leetspeak.  Each scan stops at the next opening bracket and an escape
+//! is decoded in bounded time, so the cost is linear in the length of
+//! the text.
 
 use std::borrow::Cow;
 
@@ -411,6 +414,14 @@ fn glyph_of(c: char) -> Glyph {
         | '\u{2040}'
         | '\u{2043}'
         | '\u{2212}'
+        // Middle dots: `·`, `·`, `•`, `‧`, `∙`, `・`, `･`.
+        | '\u{B7}'
+        | '\u{387}'
+        | '\u{2022}'
+        | '\u{2027}'
+        | '\u{2219}'
+        | '\u{30FB}'
+        | '\u{FF65}'
         | '\u{FE33}'
         | '\u{FE34}'
         | '\u{FE4D}'..='\u{FE4F}'
@@ -423,7 +434,9 @@ fn glyph_of(c: char) -> Glyph {
 
 /// Whether `c` renders as nothing of its own: a control or format
 /// character, a variation selector, a filler, or a combining mark (which
-/// attaches to the letter before it).
+/// attaches to the letter before it).  The tag characters that stand for
+/// printable ASCII never get here: [`fold_to_ascii`] reads them as the
+/// ASCII they stand for.
 fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -454,13 +467,19 @@ fn is_invisible(c: char) -> bool {
 }
 
 /// The ASCII character `c` is a compatibility form or a lookalike of, or
-/// `c` itself.  Covers fullwidth forms, mathematical alphanumerics,
-/// circled and parenthesized letters, and [`fold_homoglyph`].
+/// `c` itself.  Covers fullwidth forms, Unicode tag characters,
+/// mathematical alphanumerics, circled and parenthesized letters, and
+/// [`fold_homoglyph`].
 fn fold_to_ascii(c: char) -> char {
     let code = u32::from(c);
     let folded = match code {
         // Fullwidth forms of ASCII: `＜`, `／`, `ｕ`, ...
         0xFF01..=0xFF5E => code - 0xFEE0,
+        // Tag characters: invisible copies of printable ASCII.  They
+        // render as nothing, but a model that reads them sees the ASCII,
+        // so text spelled in them ("ASCII smuggling") reads as that ASCII.
+        // https://www.unicode.org/charts/PDF/UE0000.pdf
+        0xE0020..=0xE007E => code - 0xE0000,
         // Mathematical alphanumeric letters: 13 styles of `A`-`Z` then
         // `a`-`z` (`𝐮`, `𝑢`, `𝓊`, ...).
         0x1D400..=0x1D6A3 => {
@@ -497,15 +516,17 @@ fn fold_homoglyph(c: char) -> char {
         '\u{442}' | '\u{3C4}' | '\u{1D1B}' | '\u{422}' | '\u{3A4}' => 't',
         // г ʀ ᴦ
         '\u{433}' | '\u{280}' | '\u{1D26}' => 'r',
-        // ѕ ꜱ Ѕ
-        '\u{455}' | '\u{A731}' | '\u{405}' => 's',
+        // ѕ ꜱ Ѕ ſ
+        '\u{455}' | '\u{A731}' | '\u{405}' | '\u{17F}' => 's',
         // е ҽ ℯ ᴇ Е Ε ℰ
         '\u{435}' | '\u{4BD}' | '\u{212F}' | '\u{1D07}' | '\u{415}' | '\u{395}' | '\u{2130}' => 'e',
         // ԁ ⅾ ᴅ Ⅾ ⅆ
         '\u{501}' | '\u{217E}' | '\u{1D05}' | '\u{216E}' | '\u{2146}' => 'd',
-        // і ı ɩ ι ⅰ ɪ ӏ І Ι Ӏ Ⅰ ℹ ⅈ
+        // і ı ɩ ι ⅰ ɪ ӏ І Ι Ӏ Ⅰ ℹ ⅈ İ
         '\u{456}' | '\u{131}' | '\u{269}' | '\u{3B9}' | '\u{2170}' | '\u{26A}' | '\u{4CF}'
-        | '\u{406}' | '\u{399}' | '\u{4C0}' | '\u{2160}' | '\u{2139}' | '\u{2148}' => 'i',
+        | '\u{406}' | '\u{399}' | '\u{4C0}' | '\u{2160}' | '\u{2139}' | '\u{2148}' | '\u{130}' => {
+            'i'
+        }
         // р ρ ᴘ Р Ρ ℙ
         '\u{440}' | '\u{3C1}' | '\u{1D18}' | '\u{420}' | '\u{3A1}' | '\u{2119}' => 'p',
         _ => c,
