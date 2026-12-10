@@ -380,6 +380,7 @@ pub(crate) async fn turn_from(
                 kind @ (ah_inbox::InboxItemKind::BlockedQuestion
                 | ah_inbox::InboxItemKind::PermissionGate
                 | ah_inbox::InboxItemKind::LoginRequest
+                | ah_inbox::InboxItemKind::LoginExpired
                 | ah_inbox::InboxItemKind::ApprovalRequest
                 | ah_inbox::InboxItemKind::BudgetApprovalRequired
                 | ah_inbox::InboxItemKind::SecurityApproval
