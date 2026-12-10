@@ -3857,10 +3857,25 @@ only when the agent's turn has ended, its composer holds nothing unsent, the
 person at the terminal has stopped typing, bracketed paste is on and no
 question is on its screen; as one paste-safe bracketed paste followed by the
 carriage return. The launch prompt is not an operation of the server's: the
-recorder logs its outcome. A prompt the gate kept closed for the whole hold
-bound (two minutes from the hand-over) is not typed, and the recorder logs a
-warning; the user types it again. A message delivered to the session meanwhile
-waits behind it.
+recorder logs its outcome.
+
+The hold bound is two minutes from the agent's start, not from the
+hand-over, so the time `ah agent start` spends before the agent runs (a
+consent question on the terminal, delivery, sandbox setup) does not use it
+up. `ah agent start` tells the recorder when it starts the agent (the
+recorder's `LaunchPromptAgentStarted` request, with the same token); a
+recorder that is not told starts the hold at the first turn boundary the
+agent reports, which only a running agent reports. A prompt the gate kept
+closed for the whole hold is not typed: the recorder logs a warning and shows
+a notice on the session's status row, `launch prompt not typed (<why>); type
+it again: <prompt>`, the prompt on one line and cut at 60 characters. The
+notice stays until the person at the terminal submits something to the
+agent; the user types the prompt again. A message delivered to the session
+meanwhile waits behind it.
+
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the hold's start at the agent's start and the
+> notice, in the paragraph above.
 
 The launch prompt is typed only when all of these hold; otherwise it follows
 the preamble in the initial user turn, as before:
