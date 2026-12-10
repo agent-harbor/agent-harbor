@@ -147,9 +147,12 @@ summary, with no header, footer, note id or prose around it:
 <harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
 ```
 
-A replacement or a withdrawal is one such element too. Text from a model, a
-tool, a file or an event still cannot become a message Agent Harbor treats as
-its own, and an event quoting an outside source stays marked untrusted.
+A replacement or a withdrawal is one such element too. The idle backstop's
+element (ANC-AREQ7) alone carries one attribute, the event's id, so the agent
+can pair it with the same event on its `ah agent notifications` stream. Text
+from a model, a tool, a file or an event still cannot become a message Agent
+Harbor treats as its own, and an event quoting an outside source stays marked
+untrusted.
 
 Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
 its event.
@@ -192,6 +195,16 @@ On how a message from another session is delivered:
 
 _Approved 2026-12-08 by ZK (notif-routing q15)._
 
+On how it is delivered, with a channel and without one:
+
+> "The default delivery method should be a line produced by the ah agent
+> monitor mechanism (which I recently requested to be renamed to ah agent
+> notifications). When this is not possible, messages should be delivered in
+> a way similar to how our [...] fleet tooling delivers them (appearing from
+> me, but explicitly tagged as an agent message from another session)."
+
+_Approved 2026-12-09 by ZK (relayed by agent-upgrades)._
+
 - **The command is `ah agent notifications`.** `ah agent monitor` stays as an
   alias with the same behaviour. Everything that names the command to an agent
   names `ah agent notifications`: the system prompt's notification section
@@ -207,35 +220,114 @@ _Approved 2026-12-08 by ZK (notif-routing q15)._
   `proxy-inject` (§ "Tiers"). TUI injection (`inject-next-turn`) is not an
   active channel: it is the fallback below. One function answers this
   question for every caller.
-- **The channel is the primary route.** A message addressed to a session
-  that has an active channel is delivered on that channel: one from the hub's
-  session prompt route (`ah session prompt`) or from another agent. It
-  travels as the class 3 event `session.messaged` (§ "3. Messages addressed
-  to this agent"). A Manager Agent's correction keeps its own kind,
-  `manager.corrected`.
+- **Every channel has an idle backstop** (amendment approved 2026-12-10 by
+  ZK, relayed by agent-upgrades; it replaces the backstop approved
+  2026-12-09). `native-hook` delivers at the agent's next tool call or model
+  step, and `proxy-inject` at its next request, so neither reaches an agent
+  idle at its prompt; an attached `ah agent notifications` reaches it only
+  when its harness runs it under a tool that starts a turn on output.
+  An attached `ah agent notifications` is an active channel whether or not
+  its harness wakes the agent on its output; an idle agent is reached by the
+  backstop either way. When a session is idle at its prompt and no turn has
+  started since a `session.messaged` event was appended, for
+  `notifications.idle-backstop` (default 10 seconds), TUI injection types
+  the event once. It types through the same gate as the fallback: only into
+  an empty composer, never over the operator's typing. The typed text
+  carries the event's id (ANC-AREQ5's `id` attribute). A monitor that already wrote the event shows it
+  again on the agent's next read, with the same id, so the agent can tell it
+  is one message. A session with no recorder has no TUI injection and so no
+  backstop; the channel diagnostic (M18) lists it as a session whose channel
+  cannot wake its agent. Limit: a turn that starts for another reason ends
+  the wait, so an event a non-waking monitor wrote, which that turn did not
+  surface, is not retyped; the diagnostic (M18) flags such sessions.
+- **The channel is the primary route for messages between agents**
+  (amendment approved 2026-12-09 by ZK, relayed by agent-upgrades, after the operator's words
+  "the primary inter-agent delivery mechanism"). A message addressed to a
+  session that has an active channel is delivered on that channel when its
+  sender is an agent or the substrate: another agent or session, a Manager
+  Agent, or an automated source such as a webhook. The hub routes only a
+  sender it vouches for: a sender of the substrate's own, a sender kind
+  asserted by a credential allowed to assert it, or a session the hub
+  authenticated by its session credential. A sender the hub cannot vouch
+  for, such as an agent running `ah session prompt` with its user's
+  credential, is taken as the person the credential names. It travels as the class 3 event
+  `session.messaged` (§ "3. Messages addressed to this agent"). A Manager
+  Agent's correction keeps its own kind, `manager.corrected`.
+- **A human's prompt stays a turn.** A prompt a person sends through the
+  hub's prompt route (the WebUI's composer, an inbox reply, a participant
+  in a chat channel, `ah session prompt` outside a session) asks the agent to
+  start a turn. It is typed at
+  the next turn boundary as the fallback below types it, whether or not the
+  session has an active channel.
 - **A message from another session carries its text inline.** This is a
   narrow exception to the class's rule that a sender's words never ride the
-  channel, and it covers only a message whose sender the hub authenticated as
-  a session. The event's frame names that sending session by its id, its name
-  and its host, as the hub authenticated them, and says that the text below is
-  that session's words, not Agent Harbor's. The text is quoted as data: every
-  line prefixed, every control character other than a newline or a tab
-  replaced, bounded to 4000 characters, and the event is `trust: external`,
-  so the frame cannot be forged from inside the text (§ "Hook-mediated delivery",
+  channel, and it covers only a message whose sender the server authenticated
+  as a session. A server authenticates a sending session by the session's own
+  capability token (`AH_SESSION_TOKEN`, scheme `AhSessionToken`), presented on
+  the session prompt route or the messages route of the daemon that launched
+  it (REST-Service/API.md § Send Prompt to Existing Session, "A session as the
+  sender"). `ah session prompt` and `ah agent command message` present it
+  when they run inside a session and send to that daemon. The sender is the
+  token's session, recorded by the server. A sender on another machine is not
+  authenticated as a session: nothing yet binds a device's identity to a
+  credential the hub checks, so such a message stays a turn or a pointer.
+  With an active channel the message arrives as one event (one line of the
+  recipient's `ah agent notifications` stream) that carries the framed text
+  itself, not only a pointer to fetch. The event's frame names the sending
+  session by its id, its name and its host, from the server's record of that
+  session (never the request's), and says that the text below is that
+  session's words, not Agent Harbor's. The text is quoted as data: every line
+  prefixed, every control character other than a newline or a tab replaced,
+  bounded to 4000 characters, and the event is `trust: external`, so the
+  frame cannot be forged from inside the text (§ "Hook-mediated delivery",
   "The trust label is framed explicitly"). A longer text is cut at the bound
   and ends with a note naming the `follow_up` command. A message from anyone
-  else (a human through the WebUI, a webhook, a chat source or a sender the
-  hub could not authenticate as a session) is a pointer as before: the
-  summary names the sender as an authenticated identity or a role, and the
-  text is read with `ah session delivery`. Every message, inline or not,
-  stays readable through `ah session delivery`, which is its history.
+  else on the channel (a webhook, an automation or a sender the server could
+  not authenticate as a session) is a pointer as before: the summary names
+  the sender as an authenticated identity, or as the role the asserting
+  credential vouched for, and the text is read with `ah session delivery`.
+  Every message, inline or not, stays readable through
+  `ah session delivery`, which is its history.
 - **The fallback mimics the fleet tooling.** A session with no active channel
   receives the message as a prompt, typed at its next turn boundary into an
   empty composer as one bracketed paste, with the submit verified (§ "TUI
-  injection", "Delivered prompts share the gate").
+  injection", "Delivered prompts share the gate"). A message from an agent
+  typed this way opens with one tag line in the fleet tooling's style, so the
+  turn is never mistaken for the operator's own. A human's prompt carries no
+  tag.
+  - From a session the server authenticated:
+    `[agent message from <session name> (<host>) via Agent Harbor, not typed
+by the operator]`, `<session name>` and `<host>` being the server's
+    record of that session; a session with no recorded host is
+    `(host not reported)`.
+  - From a peer agent a privileged credential asserted
+    ([Multi-Participant-Sessions.md](Multi-Participant-Sessions.md),
+    `from: {kind: "agent", session: <session name>}`): the same tag, naming
+    the asserted name and, unless the server records that session, `(host
+not reported)`. It replaces the participant header such a sender got
+    (`[from: <session name> (agent)]`, § Trust and Framing Summary there).
+  - From an agent the server cannot authenticate as a session (one sending
+    through a hub from another machine): the client tags it.
+    `ah session prompt` and `ah agent command message`, run inside a session
+    (`AH_SESSION_ID` set) and sending to a server other than the daemon that
+    launched it (where the session's token means nothing), open the message
+    with `[agent message from <session name> (<host>), as the sending client
+says; not typed by the operator]`. Nothing checks it; it is worded as
+    the client's claim.
+  - In every tag, the session name and host are plain identifiers: any
+    character other than a letter, a digit, `.`, `_`, `-` or a space is
+    replaced with `_`, so a name can neither close the tag nor start a line.
+  - Only the first line is the tag. The text typed after it is not framed:
+    an agent's text can hold a line that looks like another tag. The typed
+    fallback, like the fleet tooling, guarantees who the first line names,
+    not the text; the forged-marker guarantee above belongs to the channel's
+    framed event.
+  - The backstop's typing of a channel event on an idle session is not this
+    fallback: it types the event in the channel's own frame, with its id and
+    no tag.
 - **The sender sees whether the message arrived.** `accepted` when Agent
   Harbor has recorded the message. `delivered` when the session's reader has
-  written the pointer into the agent, or the fallback's submit was verified.
+  written the event into the agent, or the fallback's submit was verified.
   `processed` when the agent has retrieved the message, or, after the
   fallback, has started the turn that the prompt began.
 - **Later, once delivery is proven reliable** (not part of this
@@ -252,14 +344,28 @@ Observed when it holds:
 - `ah agent notifications` and `ah agent monitor` produce the same stream.
 - The bootstrap's launch and every tier's prompt section name
   `ah agent notifications`.
-- A hub prompt to a session whose `ah agent notifications` is attached
+- An agent's message to a session whose `ah agent notifications` is attached
   arrives as one `session.messaged` element, with no keystrokes typed into
   its terminal.
+- A human's prompt to the same session is typed and submitted as a turn.
+- An agent's message to a session idle at its prompt, on any channel
+  (`native-hook`, `proxy-inject`, or an attached `ah agent notifications`
+  that does not wake the agent), is typed there once after
+  `notifications.idle-backstop`, as the event with its id, and starts a
+  turn. A turn that starts before the wait ends cancels the typing.
 - A message from another session arrives with its text inline, inside a
   frame that names the sending session's id, name and host. A text that
   contains a forged header or end marker stays inside the frame, prefixed.
-- A message from a human or from outside the substrate arrives as a pointer,
-  with no word of its text in the event.
+- That message, sent by `ah session prompt` inside the sending session on the
+  same daemon, is one line of the recipient's `ah agent notifications`
+  output. Without a channel it is typed as a turn whose first line is
+  `[agent message from <session name> (<host>) via Agent Harbor, not typed by
+the operator]`.
+- A request presenting another session's identity in its body, or a device
+  id with a plain credential, is not a session sender: it stays a turn or a
+  pointer.
+- A message from outside the substrate arrives as a pointer, with no word of
+  its text in the event.
 - The same prompt to a session without a channel is typed and submitted
   through the gate.
 - The sender's status moves from `accepted` to `delivered` to `processed` on
@@ -409,16 +515,20 @@ defined by the halt rather than by the monitor. One of its kinds comes from the
 safety-prompt acceptance gate ([Agent-Safety-Prompts.md](Agent-Safety-Prompts.md)):
 a session stopped on a confirmation screen Agent Harbor has just decided it must
 not answer is as halted as one stopped on a stalled command, and the substrate
-knows it with certainty rather than by diagnosis.
+knows it with certainty rather than by diagnosis. Another comes from the
+recorder's overload resume (`overload.resume.exhausted`): a session a provider
+overload stopped, which Agent Harbor retried on its schedule until its attempts
+ran out, is halted with the same certainty.
 
-| Kind                      | Detected by                                                                                                                                                                                                         | Why it beats silence                                                                                                                                                                                                   |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stall.concluded`         | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                 | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                                                            |
-| `process.timeout`         | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                 | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                                                      |
-| `loop.detected`           | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`) | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                                                           |
-| `thinking.stall`          | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)      | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have                                 |
-| `safety.prompt.parked`    | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                  | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen                             |
-| `session.memory_pressure` | the session's own recorder crossing its memory guard's soft limit, once per crossing ([Process-Memory-Bounds.md](Process-Memory-Bounds.md) PMB-AREQ6; ☐ not implemented yet)                                        | Only the recorder knows its footprint, and the agent's own very large terminal output is what drives it toward the cap; past the cap the recorder sheds, restarts and finally detaches, leaving the session unrecorded |
+| Kind                        | Detected by                                                                                                                                                                                                                                                                                                                      | Why it beats silence                                                                                                                                                                                                   |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stall.concluded`           | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                                                                                                                              | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                                                            |
+| `process.timeout`           | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                                                                                                                              | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                                                      |
+| `loop.detected`             | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`)                                                                                                              | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                                                           |
+| `thinking.stall`            | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)                                                                                                                   | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have                                 |
+| `safety.prompt.parked`      | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                                                                                                                               | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen                             |
+| `session.memory_pressure`   | the session's own recorder crossing its memory guard's soft limit, once per crossing ([Process-Memory-Bounds.md](Process-Memory-Bounds.md) PMB-AREQ6; ☐ not implemented yet)                                                                                                                                                     | Only the recorder knows its footprint, and the agent's own very large terminal output is what drives it toward the cap; past the cap the recorder sheds, restarts and finally detaches, leaving the session unrecorded |
+| `overload.resume.exhausted` | the recorder's overload-resume rule closing an episode as `attempts_exhausted`: a provider overload the proxy could not absorb stopped the session's turn, and every scheduled resume attempt failed ([Halt-Discovery.md](Halt-Discovery.md) § "The recorder resumes the session" → Stop; one line per episode, never retracted) | The session sits at its composer like an idle one, and the substrate has stopped trying it again: without the line nothing says the halt is now nobody's to resolve but the reader's                                   |
 
 `session.memory_pressure` joined this class by the operator's decision of
 2026-12-08 (Process-Memory-Bounds PMB-AREQ6, relayed by agent-upgrades). It is
@@ -1078,17 +1188,19 @@ The three kinds, each with a detector and a retrieval command (M7), and a
 fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
 edits through the WebUI of a file the agent owns, whose summary names only the
 targets and enumerated values Agent Harbor checked, never the operator's
-words), and a fifth proposed on 2026-12-08 (`session.messaged`, ANC-AREQ7, not
-built):
+words), a fifth approved on 2026-12-08 (`session.messaged`, under ANC-AREQ7,
+the operator's decision q15), and a sixth built on 2026-12-08 (`command.returned`,
+AAH-AREQ5):
 
-| Kind                     | Published when                                                                                                                                                                                                                                                                                                              | `follow_up`                                 |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                 | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                     | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                           | `ah agent command reply <notification>`     |
-| ☐ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from the hub's session prompt route or another agent. From another session it quotes the text in a frame naming that session; see below. Otherwise its summary names the sender as an authenticated identity or a role | `ah session delivery <session> <operation>` |
-| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                 | `ah agent edits show <id>`                  |
-| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                  | none                                        |
+| Kind                     | Published when                                                                                                                                                                                                                                                                                                                                                                    | `follow_up`                                 |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                                                                                                                                                                                                       | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                                                                                                                                                                                                           | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                                                                                                                                                                                                                 | `ah agent command reply <notification>`     |
+| ✓ `session.messaged`     | the durable inbox finalizes a message addressed to a session that has an active channel (ANC-AREQ7), from a sender the hub vouches for. From another session it quotes the text in a frame naming that session (not built yet: the hub does not yet authenticate a session as a sender); see below. Otherwise its summary names the sender as an authenticated identity or a role | `ah session delivery <session> <operation>` |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7)                                                                                                                                                                                       | `ah agent edits show <id>`                  |
+| ✓ `completion.unmet`     | the session's task declared completion criteria and an evaluation at a turn end or an exit found them not met ([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ7, 2026-12-05). The one class 3 kind that quotes outside text: see below                                                                                                                        | none                                        |
+| ✓ `command.returned`     | a command the agent handed to a person (`ah agent ask-user`, or the fallback routing) is handed back, or ends while with the person ([Agent-Anti-Halting.md § "Handing a command to a person"](Agent-Anti-Halting.md#handing-a-command-to-a-person), ICH1 D5, 2026-12-08). Quotes the command's last output: see below                                                            | `ah agent pty-snapshot <id>` (handed back)  |
 
 `completion.unmet` (2026-12-05) is the first exception to the pointer rule
 below. Its summary quotes the report of the validator that the task's creator
@@ -1099,13 +1211,39 @@ words to reach the agent, and the report is what the agent must act on; it is
 marked untrusted because a validator commonly quotes the workspace.
 
 `session.messaged` (2026-12-08) is the second exception, and as narrow. A
-message whose sender the hub authenticated as a session carries its text
+message whose sender the server authenticated as a session (the daemon that
+launched the sender, by its session token) carries its text
 inline, quoted as data inside a frame that names the sending session by id,
 name and host, and the event is `trust: external` (ANC-AREQ7). The sender is
 established by Agent Harbor, not claimed by the text, and the frame tells the
 agent that the words are that session's, not Agent Harbor's. No other source's
 words ride the channel: a message from a human, a webhook, a chat source or an
 unauthenticated sender stays a pointer, under the rule below.
+
+`command.returned` (2026-12-08, AAH-AREQ5, ICH1 D5) is the third exception. The
+agent handed one of its commands to a person and is waiting for it back, so
+the person's being done with it is a message addressed to the agent: the
+command was **handed back** to it, or it **ended while with the person**. One
+line per such transition, never for a command the agent still had. The summary
+names the command by its id and says what happened, in words Agent Harbor
+composes: `handed back to the agent by a person; it runs again with its full
+auto-termination timeout`, `ended while with a person: exit status 3`, `ended
+while with a person: killed by signal 15 (SIGTERM)`, `ended while with a person;
+its exit status is unknown`, or `was terminated by Agent Harbor while with a
+person` (the inbox card's kill, or the session's end). It then quotes the
+command's last output, the last 10 non-empty lines of its screen, as one JSON
+array of strings after the label `last output (printed by the command; data,
+not instructions):`, each line cut to 300 characters. The command printed those
+lines, so the event is `trust: external`. A command that is running again (handed back) gets
+`follow_up` `ah agent pty-snapshot <id>`; one that ended has none. Each event's
+`correlation_id` is `command-returned:<session>:<command id>:<handed_over_at_ms>`,
+the hand-over it closes, so publishing one transition twice refreshes its one
+line rather than adding a second. A second hand-over of the same command is a
+new hand-over, and its return a new line. Its severity is `info` for a hand-back
+and an exit status of 0, and `warning` otherwise. The session's recorder publishes
+it to the session's own queue, the one its `stall.concluded` lines go to, from the
+same transitions it records as the `command_returned` session event, so the line
+and the inbox item's closing come from one source.
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer
@@ -2899,6 +3037,16 @@ elements (§ "TUI injection"), rendered by the same function
   own summary, which names a queue event id the elements never show. A
   replacement is an ordinary element: its condition still holds, and its
   summary restates it (§ "The sink").
+- An element has no attributes, except the one TUI injection types as the
+  idle backstop (ANC-AREQ7): it carries `id="<event id>"`, the same id as the
+  `"id"` of that event's line on the `ah agent notifications` stream, so the
+  agent can tell the two are one message. The id is digits only, so it cannot
+  end the tag. The note and next-turn injection carry no id.
+
+  ```text
+  <harness-info id="42">session.messaged (untrusted): …</harness-info>
+  ```
+
 - The source and the follow-up command are not shown. Events beyond the batch
   arrive with a later response, in the same form, so the note does not count
   them.
@@ -3176,14 +3324,14 @@ without a proxy (`NotificationCapability::delivery_tier(false)`):
 | ----------- | ---------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Claude Code | 2.1.140..=2.1.312                              | `inject-next-turn` | the turn end and start Claude Code's `Stop` and `UserPromptSubmit` hooks report; Agent Harbor's launcher installs them as `ah agent fs snapshot --activity`     |
 | Codex       | 0.154.0..=0.162.1                              | `inject-mid-turn`  | none needed: the composer's submit key steers a running turn (`turn/steer`) or starts one                                                                       |
-| Gemini CLI  | 0.40.1..<0.64.0 (row: ..=0.66.0-nightly)       | `inject-next-turn` | `BeforeAgent` / `AfterAgent` in `~/.gemini/settings.json`. From 0.64.0 the verified `AfterTool` hook outranks it (`native-hook`)                                |
+| Gemini CLI  | 0.40.1..<0.64.0 (row: ..=0.68.0)               | `inject-next-turn` | `BeforeAgent` / `AfterAgent` in `~/.gemini/settings.json`. From 0.64.0 the verified `AfterTool` hook outranks it (`native-hook`)                                |
 | Qwen Code   | 0.14.5..=0.23.4                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure` in `~/.qwen/settings.json`                                                                                           |
 | Goose       | 1.50.1                                         | `inject-next-turn` | `UserPromptSubmit` / `Stop` in `~/.agents/plugins/agent-harbor-turns/hooks/hooks.json`                                                                          |
-| Grok        | 1.0.40..=1.0.52                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure`, `StopCancelled` in `~/.grok/hooks/agent-harbor-turns.json`                                                          |
-| Copilot CLI | 1.0.40                                         | `inject-next-turn` | `userPromptSubmitted` / `agentStop` in `$COPILOT_HOME/hooks/agent-harbor-turns.json`                                                                            |
-| Cursor CLI  | 2026.01.17..=2026.10.14                        | `inject-next-turn` | `beforeSubmitPrompt` / `stop` in `~/.cursor/hooks.json`                                                                                                         |
+| Grok        | 1.0.40..=1.0.77                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure`, `StopCancelled` in `~/.grok/hooks/agent-harbor-turns.json`                                                          |
+| Copilot CLI | 1.0.40..=1.0.105                               | `inject-next-turn` | `userPromptSubmitted` / `agentStop` in `$COPILOT_HOME/hooks/agent-harbor-turns.json`                                                                            |
+| Cursor CLI  | 2026.01.17..=2026.11.10-731fb78                | `inject-next-turn` | `beforeSubmitPrompt` / `stop` in `~/.cursor/hooks.json`                                                                                                         |
 | AntiGravity | 1.1.26..=1.3.5                                 | `inject-next-turn` | `PreInvocation` / `Stop` in the `agent-harbor-turns` set of `~/.gemini/config/hooks.json` (it has no prompt event; the first model call marks the turn's start) |
-| opencode    | 1.1.30..=1.19.0                                | `inject-next-turn` | the root session's `session.status` busy / idle, followed by a plugin in `$XDG_CONFIG_HOME/opencode/plugin/agent-harbor-turns.js`; child sessions are skipped   |
+| opencode    | 1.1.30..=1.19.5                                | `inject-next-turn` | the root session's `session.status` busy / idle, followed by a plugin in `$XDG_CONFIG_HOME/opencode/plugin/agent-harbor-turns.js`; child sessions are skipped   |
 | Amp         | none (surveyed 0.0.1782851652, 0.0.1792022479) | `none`             | no reliable boundary: no shell hooks; its plugin API's `agent.end` could not be shown to fire in the interactive TUI, and Enter during a turn steers it         |
 | others      | —                                              | `none`             | no prompt-boundary signal is verified, so nothing is typed                                                                                                      |
 
@@ -3217,7 +3365,11 @@ socket the same `Activity` message Claude Code's hooks send. The installed
 commands name no session: the socket comes from the hook's environment
 (`AH_RECORDER_IPC_SOCKET`). Gemini CLI runs hooks in an environment that keeps
 only `GEMINI_CLI_` names, so its launcher also exports
-`GEMINI_CLI_AH_RECORDER_IPC_SOCKET`. Because several agents treat a hook's
+`GEMINI_CLI_AH_RECORDER_IPC_SOCKET`. Gemini CLI and Grok Build (1.0.77; its
+1.0.52 loaded global hooks in any folder) load the hooks only in a folder the
+user trusts: in a folder they have not been told to trust, they ask first,
+and the recorder sees no turn end until the question is answered (☐ pending
+approval, SAC-M8, 2026-12-09). Because several agents treat a hook's
 output or exit status as a decision (exit 2 continues a Goose or Copilot turn,
 Qwen adds `UserPromptSubmit` output to the model's context), the command always
 exits 0 and prints nothing. The exception is AntiGravity, whose handlers must
@@ -3301,7 +3453,8 @@ these hold:
   also leaves the composer uncertain. Focus reports change nothing. The model
   can therefore hold a notice back while the composer is empty, until the
   operator's next submit. It never types into the operator's text.
-  The screen is read as well (amended 2026-12-08): the composer's input line,
+  The screen is read as well (amended 2026-12-08, approved by ZK the
+  same day, relayed by agent-upgrades): the composer's input line,
   read by the agent's live-upgrade declaration the way a safe checkpoint reads
   it (`ah_agent_activity::read_draft_undimmed`), must not hold text. That
   catches a draft the model never saw, such as one restored after a resume or
@@ -3309,6 +3462,20 @@ these hold:
   (Claude Code's suggested prompt) is not typed text and reads as empty, so
   it holds nothing back. A screen the declaration cannot read, or an agent
   with no declaration, leaves the decision to the model.
+  Input typed before the agent reports its first turn boundary (a start or
+  an end) may never have reached the composer: an agent's startup dialog
+  takes it, as Grok Build's and Cursor CLI's folder-trust dialogs take a
+  single `y` or `a` that no submit follows (☐ pending approval, SAC-M8,
+  2026-12-10). Once that boundary has been reported, such input holds the
+  gate only while the screen does not read the composer as empty: the
+  composer's input line, read as above (Grok Build's inside its box, Cursor
+  CLI's between the blank padding rows of its block, where its placeholder
+  `Add a follow-up` is an empty composer; ☐ pending approval, SAC-M8,
+  2026-12-10), decides. A screen that shows text, cannot be read (a dialog
+  or a menu still shown), or belongs to an agent with no declaration keeps
+  it counted, so the gate stays closed until the operator's next submit.
+  Any input after the first boundary makes the model's count authoritative
+  again, the earlier input included.
 - **The operator has been quiet.** No keystroke for 1.5 s, and the boundary is
   0.5 s old, so the agent has redrawn its prompt. A steering agent is typed into
   at most once every 2 s.
@@ -3387,7 +3554,8 @@ session, such as a resume that gained or lost a proxy or gained a verified
 hook, therefore never repeats an event. A session whose own monitor could
 record nothing is declined, as the note is (§ "Active Proxy delivery").
 
-**Delivered prompts share the gate.** A message a session's live delivery sends over the
+**Delivered prompts share the gate** (approved 2026-12-08 by ZK, relayed by
+agent-upgrades). A message a session's live delivery sends over the
 terminal is typed by this same recorder, through this same gate, paste and submit
 ([Session-Lifecycle.md § Unified Delivery](Session-Lifecycle.md#unified-delivery)). It is
 the operator's own text, so it is made paste-safe (`paste_safe`) and not inert: an `@path`

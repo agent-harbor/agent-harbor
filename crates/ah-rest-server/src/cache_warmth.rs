@@ -177,6 +177,53 @@ async fn cold_by_age_now(
     cold_by_age(session, now) || open_cold_by_age(activity, session, now).await
 }
 
+/// The events installed since the last trim, and when it ran.
+#[derive(Debug, Default)]
+struct TrimState {
+    events: usize,
+    last: Option<std::time::Instant>,
+}
+
+/// Drop an installed history, and once the installs since the last trim
+/// held `inner.trim_after_events` events in total, the cooldown passed and
+/// the process's resident memory is above `inner.trim_above_rss` (the safety
+/// valve) give the allocator's free memory back to the system, on the blocking pool
+/// (HF-hydrate-bound): the histories' many small blocks went back to glibc's
+/// arenas and stay resident otherwise.
+fn release_after_install(inner: &Arc<Inner>, history: WarmthHistory) {
+    let events = history.inputs.len();
+    drop(history);
+    {
+        let mut state = inner.trim_state.lock().unwrap_or_else(|p| p.into_inner());
+        state.events = state.events.saturating_add(events);
+        let cooled = state.last.is_none_or(|last| last.elapsed() >= inner.trim_cooldown);
+        if state.events < inner.trim_after_events || !cooled {
+            return;
+        }
+        // The safety valve (production 0.6.18 HF-hydrate-bound v5): a trim
+        // stalls allocation for up to ~1 s, so only a process grown past the
+        // threshold pays it. The events keep counting meanwhile.
+        if (inner.resident_bytes)().is_none_or(|resident| resident < inner.trim_above_rss) {
+            inner.trims_skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ah_hub_metrics::hub().allocator_trims_skipped_total.with(&["rss"]).inc();
+            return;
+        }
+        state.events = 0;
+        state.last = Some(std::time::Instant::now());
+    }
+    let trims = Arc::clone(&inner.allocator_trims);
+    drop(tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        crate::allocator::trim_freed_memory();
+        ah_hub_metrics::hub()
+            .allocator_trim_seconds
+            .with(&[])
+            .observe_duration(started.elapsed());
+        trims.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ah_hub_metrics::hub().cache_warmth_allocator_trims_total.with(&[]).inc();
+    }));
+}
+
 /// How many histories the tracker reads at once for sessions a list asked
 /// about ([`CacheWarmthTracker::attach_held`]). A page of sessions the server
 /// has not read since it started is rebuilt a few at a time, so it never
@@ -184,6 +231,123 @@ async fn cold_by_age_now(
 /// read is not gated, and a live event of a queued session rebuilds it at
 /// once, outside the queue, which then skips it.
 const LISTED_HYDRATIONS_AT_ONCE: usize = 2;
+
+/// How many whole histories the tracker reads at once, for ANY hydration: a
+/// list's, a live event's, the inbox's, a detail read's and an install's
+/// retry (production 0.6.18 HF-hydrate-bound). Each read holds a whole
+/// history in memory (twice while it merges the store's and the
+/// recording's); only the lists' were bounded, so a few giant active
+/// sessions decoded side by side (Build F: RSS 1.4 -> 4.7 GB in 20 min).
+const HYDRATIONS_AT_ONCE: usize = LISTED_HYDRATIONS_AT_ONCE;
+
+/// How many LARGE histories ([`LARGE_HISTORY_BYTES`] or more) the tracker
+/// reads at once, under their own bound so they never take the
+/// [`HYDRATIONS_AT_ONCE`] permits the small ones need: two giant active
+/// sessions (multi-GB, minutes-long reads) would otherwise hold both and every
+/// detail, inbox and list hydration would wait behind them. With both, at most
+/// `HYDRATIONS_AT_ONCE + LARGE_HYDRATIONS_AT_ONCE` (3) reads run at once
+/// (HF-hydrate-bound).
+const LARGE_HYDRATIONS_AT_ONCE: usize = 1;
+
+/// A session whose recording is at least this long (`recording_summaries.
+/// recording_len`, read before its history) is read under the large bound: a
+/// 913 MB recording decoded to about 2 GB (AH-MEM-CAP). A session with no
+/// summary row (a store-only history, or none yet) counts as small.
+const LARGE_HISTORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The installs waiting for the tracker's worker and the history events they
+/// hold (HF-hydrate-bound): a backlog of whole histories behind the worker is
+/// memory, exported as `ah_hub_cache_warmth_install_queue_depth` and
+/// `ah_hub_cache_warmth_install_queue_events`.
+#[derive(Debug, Default)]
+struct InstallQueue {
+    depth: std::sync::atomic::AtomicU64,
+    events: std::sync::atomic::AtomicU64,
+}
+
+impl InstallQueue {
+    fn queued(&self, events: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.depth.fetch_add(1, SeqCst);
+        self.events.fetch_add(u64::try_from(events).unwrap_or(u64::MAX), SeqCst);
+        self.publish();
+    }
+
+    fn taken(&self, events: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let events = u64::try_from(events).unwrap_or(u64::MAX);
+        let _ = self.depth.fetch_update(SeqCst, SeqCst, |depth| Some(depth.saturating_sub(1)));
+        let _ = self
+            .events
+            .fetch_update(SeqCst, SeqCst, |held| Some(held.saturating_sub(events)));
+        self.publish();
+    }
+
+    fn publish(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let metrics = ah_hub_metrics::hub();
+        metrics
+            .cache_warmth_install_queue_depth
+            .with(&[])
+            .set(self.depth.load(SeqCst) as f64);
+        metrics
+            .cache_warmth_install_queue_events
+            .with(&[])
+            .set(self.events.load(SeqCst) as f64);
+    }
+}
+
+/// The bounds a hydration's history read takes a permit from
+/// (HF-hydrate-bound): the large one for a session known to be large, the
+/// small one for every other.
+#[derive(Clone)]
+struct HydrationGates {
+    small: Arc<tokio::sync::Semaphore>,
+    large: Arc<tokio::sync::Semaphore>,
+    activity: Option<Arc<dyn SessionActivitySource>>,
+    large_bytes: u64,
+}
+
+impl HydrationGates {
+    /// The permit `session_id`'s history read holds while it reads.
+    async fn permit(&self, session_id: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let bytes = match self.activity.as_ref() {
+            Some(activity) => activity.history_bytes(session_id).await,
+            None => None,
+        };
+        let gate = if bytes.is_some_and(|bytes| bytes >= self.large_bytes) {
+            &self.large
+        } else {
+            &self.small
+        };
+        Arc::clone(gate).acquire_owned().await.ok()
+    }
+}
+
+/// Once the installs since the last trim have held at least this many history
+/// events IN TOTAL, the allocator's free memory goes back to the system
+/// ([`crate::allocator::trim_freed_memory`], HF-hydrate-bound): their decoded
+/// events' small blocks stay resident in glibc's arenas otherwise. Counted
+/// over many installs, not per install: Build F's heap ratcheted on loads of
+/// ~5,400 events each (smaps: 87% of RSS in the main arena), which a
+/// per-install threshold never reached.
+const TRIM_AFTER_EVENTS: usize = 100_000;
+
+/// The least time between two trims. One `malloc_trim(0)` walks every chunk
+/// of an arena under its lock, so allocation waits meanwhile: measured on a
+/// fragmented ~2.8 GB glibc heap (gpu-server-002, 2026-12-02), 0.68-1.26 s
+/// per trim, 0.14-0.25 s even with nothing to release
+/// (`ah_hub_allocator_trim_seconds` shows it in production). The trim is a
+/// safety valve, not a routine: the hydration bound (A1, A2) is the fix.
+const TRIM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The safety valve trims only while the process's resident memory is above
+/// this (`/proc/self/statm`); a trim below it is skipped and counted
+/// (`ah_hub_allocator_trims_skipped_total{reason="rss"}`).
+const TRIM_ABOVE_RSS: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Where the safety valve reads the process's resident memory (tests stub it).
+type ResidentBytes = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // Clock
@@ -559,6 +723,13 @@ impl AccountAuthModes for ChainedAuthModes {
 pub trait SessionHistorySource: Send + Sync {
     async fn session(&self, session_id: &str) -> Option<Session>;
     async fn history(&self, session_id: &str) -> Vec<SessionEvent>;
+
+    /// The session's history as the estimate folds it (HF-warmth-stream):
+    /// by default the whole history reduced; a source over the server's
+    /// stores reads each as a stream and keeps only the inputs.
+    async fn warmth_history(&self, session_id: &str) -> WarmthHistory {
+        WarmthHistory::of_events(&self.history(session_id).await)
+    }
 }
 
 /// [`SessionHistorySource`] over a session store, holding it weakly (the
@@ -593,6 +764,24 @@ impl SessionHistorySource for StoreHistory {
         )
         .await
     }
+
+    async fn warmth_history(&self, session_id: &str) -> WarmthHistory {
+        let Some(store) = self.store.upgrade() else {
+            return WarmthHistory::default();
+        };
+        let (inputs, events_read) = crate::handlers::sessions::load_session_history_reduced(
+            store.as_ref(),
+            self.recordings_dir.as_deref(),
+            session_id,
+            "cache_warmth",
+            warmth_input,
+        )
+        .await;
+        WarmthHistory {
+            inputs,
+            events_read,
+        }
+    }
 }
 
 /// When an open session was last active besides its record's `updatedAt`
@@ -602,6 +791,13 @@ impl SessionHistorySource for StoreHistory {
 pub trait SessionActivitySource: Send + Sync {
     /// The latest activity of `session_id` known outside its record, if any.
     async fn last_activity(&self, session_id: &str) -> Option<DateTime<Utc>>;
+
+    /// How large `session_id`'s whole history is, in recording bytes, if
+    /// known before reading it (HF-hydrate-bound): a large one is read under
+    /// its own bound ([`LARGE_HYDRATIONS_AT_ONCE`]).
+    async fn history_bytes(&self, _session_id: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// [`SessionActivitySource`] from this server's database: the session's wait
@@ -650,6 +846,18 @@ impl SessionActivitySource for DatabaseSessionActivity {
             }
         };
         waited.max(recorded)
+    }
+
+    async fn history_bytes(&self, session_id: &str) -> Option<u64> {
+        match ah_local_db::RecordingSummaries::recording_len_of(self.db.read_pool(), session_id)
+            .await
+        {
+            Ok(len) => len.and_then(|len| u64::try_from(len).ok()),
+            Err(error) => {
+                debug!(%session_id, %error, "cache warmth: could not read the recording's length");
+                None
+            }
+        }
     }
 }
 
@@ -974,6 +1182,15 @@ fn selected_model(event: &SessionEvent) -> Option<String> {
 }
 
 /// Whether the tracker acts on `event` at all.
+/// Whether `event` shows the session working (a request, agent activity, a
+/// model selection), as opposed to a status or an agent's cache report
+/// (HF-hydrate-bound A2).
+fn is_progress(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::LlmRequest(_))
+        || is_agent_activity(event)
+        || selected_model(event).is_some()
+}
+
 fn is_relevant(event: &SessionEvent) -> bool {
     matches!(
         event,
@@ -990,6 +1207,101 @@ fn is_relevant(event: &SessionEvent) -> bool {
 /// or agent host). A local inference server always has a port and is not one.
 fn is_loopback_mitm_alias(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// What the estimate reads of one event of a session's history
+/// ([`CacheWarmthTracker`]'s fold): nothing else of the event is kept
+/// (HF-warmth-stream). `None` from [`warmth_input`] for every event the fold
+/// passes over.
+#[derive(Debug, Clone)]
+pub(crate) enum WarmthInput {
+    /// Agent activity, at its time.
+    Activity(DateTime<Utc>),
+    /// A model selection, at its time.
+    Model(DateTime<Utc>, String),
+    /// An agent's own cache report.
+    CacheReport(ah_llm_cost::AgentCacheReport),
+    /// An LLM request: the fields the fold reads.
+    Request(Box<RequestInput>),
+}
+
+/// The fields of an `LlmRequest` the fold reads ([`WarmthInput::Request`]).
+#[derive(Debug, Clone)]
+pub(crate) struct RequestInput {
+    started_at: DateTime<Utc>,
+    is_session_tied: bool,
+    model: String,
+    usage: UsageBreakdown,
+    /// The captured provider host, lowercased, unless a loopback alias.
+    provider_host: Option<String>,
+    /// The serving credential's account as recorded (`agent:name` or `name`).
+    account: Option<String>,
+    observation: Option<CacheObservation>,
+}
+
+/// What the estimate reads of `event`, if anything ([`WarmthInput`]).
+pub(crate) fn warmth_input(event: &SessionEvent) -> Option<WarmthInput> {
+    if is_agent_activity(event) {
+        return event_time(event).map(WarmthInput::Activity);
+    }
+    if let Some(model) = selected_model(event) {
+        return event_time(event).map(|at| WarmthInput::Model(at, model));
+    }
+    if let SessionEvent::AgentCacheReport(report) = event {
+        return agent_cache_report(report).map(WarmthInput::CacheReport);
+    }
+    let SessionEvent::LlmRequest(request) = event else {
+        return None;
+    };
+    let started_at = event_time(event)?;
+    let usage = request
+        .usage
+        .as_ref()
+        .map(|usage| UsageBreakdown::from_usage(&ah_domain_types::TokenUsage::from(usage.as_ref())))
+        .unwrap_or_default();
+    let capture = request.capture.as_deref();
+    Some(WarmthInput::Request(Box::new(RequestInput {
+        started_at,
+        is_session_tied: request.is_session_tied,
+        model: String::from_utf8_lossy(&request.model).into_owned(),
+        usage,
+        provider_host: capture
+            .and_then(|capture| capture.provider_host.as_deref())
+            .and_then(utf8)
+            .map(|host| host.to_ascii_lowercase())
+            .filter(|host| !is_loopback_mitm_alias(host)),
+        account: request.serving_credential_account.as_deref().and_then(utf8),
+        observation: capture
+            .and_then(|capture| capture.cache_observation.as_deref())
+            .and_then(|bytes| CacheObservation::from_json_slice(bytes).ok()),
+    })))
+}
+
+/// A session's history as the estimate folds it (HF-warmth-stream): its
+/// inputs in the merged history's order, and how many events were read.
+#[derive(Debug, Clone, Default)]
+pub struct WarmthHistory {
+    pub(crate) inputs: Vec<WarmthInput>,
+    /// Every event read, folded or not: `0` for no history at all.
+    pub(crate) events_read: usize,
+}
+
+impl WarmthHistory {
+    /// A history already reduced to its inputs as it was read.
+    pub(crate) fn from_inputs(inputs: Vec<WarmthInput>, events_read: usize) -> Self {
+        Self {
+            inputs,
+            events_read,
+        }
+    }
+
+    /// The inputs of a whole merged history ([`warmth_input`]).
+    pub fn of_events(events: &[SessionEvent]) -> Self {
+        Self {
+            inputs: events.iter().filter_map(warmth_input).collect(),
+            events_read: events.len(),
+        }
+    }
 }
 
 fn utf8(bytes: &[u8]) -> Option<String> {
@@ -1014,6 +1326,11 @@ pub struct CacheWarmthTrackerBuilder {
     recordings_dir: Option<PathBuf>,
     reach_margin: ReachMargin,
     activity: Option<Arc<dyn SessionActivitySource>>,
+    trim_after_events: Option<usize>,
+    trim_cooldown: Option<std::time::Duration>,
+    trim_above_rss: Option<u64>,
+    resident_bytes: Option<ResidentBytes>,
+    large_history_bytes: Option<u64>,
 }
 
 impl CacheWarmthTrackerBuilder {
@@ -1072,6 +1389,40 @@ impl CacheWarmthTrackerBuilder {
         self
     }
 
+    /// Read a session whose recording is at least `bytes` long under the
+    /// large bound (default [`LARGE_HISTORY_BYTES`]; tests use a small one).
+    pub fn large_history_bytes(mut self, bytes: u64) -> Self {
+        self.large_history_bytes = Some(bytes);
+        self
+    }
+
+    /// Trim the allocator once the installs since the last trim held at
+    /// least `events` history events in total (default [`TRIM_AFTER_EVENTS`];
+    /// tests use a small one).
+    pub fn trim_after_events(mut self, events: usize) -> Self {
+        self.trim_after_events = Some(events);
+        self
+    }
+
+    /// The least time between two trims (default [`TRIM_COOLDOWN`]).
+    pub fn trim_cooldown(mut self, cooldown: std::time::Duration) -> Self {
+        self.trim_cooldown = Some(cooldown);
+        self
+    }
+
+    /// Trim only while resident memory is above `bytes` (default
+    /// [`TRIM_ABOVE_RSS`]), read from `resident` (default
+    /// [`crate::allocator::resident_bytes`]; tests stub it).
+    pub fn trim_above_rss(
+        mut self,
+        bytes: u64,
+        resident: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    ) -> Self {
+        self.trim_above_rss = Some(bytes);
+        self.resident_bytes = Some(resident);
+        self
+    }
+
     /// Read an open session's last activity there before its history
     /// ([`open_cold_by_age`], HF-cold-open).
     pub fn session_activity(mut self, activity: Arc<dyn SessionActivitySource>) -> Self {
@@ -1093,7 +1444,7 @@ impl CacheWarmthTrackerBuilder {
             history: RwLock::new(None),
             recordings_dir: self.recordings_dir,
             reach_margin: self.reach_margin,
-            activity: self.activity,
+            activity: self.activity.clone(),
             updates,
             commands,
             queued_hydrations: std::sync::atomic::AtomicU64::new(0),
@@ -1104,7 +1455,22 @@ impl CacheWarmthTrackerBuilder {
                 receiver,
                 plan_changes: self.plan_changes,
             })),
-            listed_hydrations: Arc::new(tokio::sync::Semaphore::new(LISTED_HYDRATIONS_AT_ONCE)),
+            gates: HydrationGates {
+                small: Arc::new(tokio::sync::Semaphore::new(HYDRATIONS_AT_ONCE)),
+                large: Arc::new(tokio::sync::Semaphore::new(LARGE_HYDRATIONS_AT_ONCE)),
+                activity: self.activity.clone(),
+                large_bytes: self.large_history_bytes.unwrap_or(LARGE_HISTORY_BYTES),
+            },
+            trim_after_events: self.trim_after_events.unwrap_or(TRIM_AFTER_EVENTS),
+            trim_cooldown: self.trim_cooldown.unwrap_or(TRIM_COOLDOWN),
+            trim_above_rss: self.trim_above_rss.unwrap_or(TRIM_ABOVE_RSS),
+            resident_bytes: self
+                .resident_bytes
+                .unwrap_or_else(|| Arc::new(crate::allocator::resident_bytes)),
+            trims_skipped: std::sync::atomic::AtomicU64::new(0),
+            trim_state: Mutex::new(TrimState::default()),
+            install_queue: Arc::default(),
+            allocator_trims: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         CacheWarmthTracker { inner }
     }
@@ -1148,8 +1514,25 @@ struct Inner {
     next_sweep: Mutex<Option<DateTime<Utc>>>,
     pending: Mutex<Option<PendingWorker>>,
     /// The permits of the background rebuilds a list asked for
-    /// ([`LISTED_HYDRATIONS_AT_ONCE`]).
-    listed_hydrations: Arc<tokio::sync::Semaphore>,
+    /// ([`HYDRATIONS_AT_ONCE`], and [`LARGE_HYDRATIONS_AT_ONCE`] for a large
+    /// history), for every hydration (HF-hydrate-bound).
+    gates: HydrationGates,
+    /// The installs' events, in total since the last trim, that trim the
+    /// allocator.
+    trim_after_events: usize,
+    /// The least time between two trims.
+    trim_cooldown: std::time::Duration,
+    /// The safety valve's resident-memory threshold, and where it reads it.
+    trim_above_rss: u64,
+    resident_bytes: ResidentBytes,
+    /// Trims due but skipped under the threshold (tests, the revert check).
+    trims_skipped: std::sync::atomic::AtomicU64,
+    /// The events installed since the last trim, and when it ran.
+    trim_state: Mutex<TrimState>,
+    /// The installs waiting for the worker (HF-hydrate-bound).
+    install_queue: Arc<InstallQueue>,
+    /// How many allocator trims ran (tests, and the revert check).
+    allocator_trims: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Default)]
@@ -1169,10 +1552,16 @@ enum Command {
     Install {
         session_id: String,
         session: Option<Box<Session>>,
-        history: Vec<SessionEvent>,
+        history: WarmthHistory,
         generation: u64,
         attempt: u32,
         reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
+        /// The read's hydration permit, held until this install is applied
+        /// (HF-hydrate-bound A1): a history read and waiting in this queue
+        /// still counts against the bound, so at most
+        /// HYDRATIONS_AT_ONCE + LARGE_HYDRATIONS_AT_ONCE whole histories are
+        /// alive at once, read or queued.
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     /// Hydrate a session the tracker has not seen, in the background
     /// ([`CacheWarmthTracker::warmth_or_queue_hydration`]), as of `generation`
@@ -1336,6 +1725,24 @@ impl CacheWarmthTracker {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Vec<SessionEvent>>,
     {
+        self.session_warmth_reduced(session, || async {
+            WarmthHistory::of_events(&history().await)
+        })
+        .await
+    }
+
+    /// [`Self::session_warmth`] from a history the caller reduced as it read
+    /// it ([`WarmthHistory`], HF-warmth-stream): the server's own session
+    /// detail reads only the estimate's inputs, never the whole history.
+    pub async fn session_warmth_reduced<F, Fut>(
+        &self,
+        session: &Session,
+        history: F,
+    ) -> Option<SessionCacheWarmth>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = WarmthHistory>,
+    {
         self.ensure_worker();
         let generation = {
             let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -1358,15 +1765,20 @@ impl CacheWarmthTracker {
         };
         // Cold by age: installed without a history read (HF-warmth; an open
         // session by its last activity, HF-cold-open).
-        let history =
+        let (history, permit) =
             if cold_by_age_now(self.inner.activity.as_ref(), session, self.inner.now()).await {
                 self.inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Vec::new()
+                (WarmthHistory::default(), None)
             } else {
-                history().await
+                // One of the bound's reads (HF-hydrate-bound), held until the
+                // worker applied the install (A1), not while this caller waits for
+                // its answer after that.
+                let permit = self.inner.gates.permit(&session.id).await;
+                (history().await, permit)
             };
         mark.armed = false;
         let (reply, answer) = oneshot::channel();
+        self.inner.install_queue.queued(history.inputs.len());
         self.send(Command::Install {
             session_id: session.id.clone(),
             session: Some(Box::new(session.clone())),
@@ -1374,6 +1786,7 @@ impl CacheWarmthTracker {
             generation,
             attempt: 0,
             reply: Some(reply),
+            permit,
         });
         answer.await.ok().flatten()
     }
@@ -1474,6 +1887,27 @@ impl CacheWarmthTracker {
     /// installed empty (HF-warmth) or, listed, not tracked at all (HF-warmth2).
     pub fn cold_installs(&self) -> u64 {
         self.inner.cold_installs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The installs waiting for the worker and the history events they hold
+    /// (HF-hydrate-bound).
+    pub fn install_queue(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.inner.install_queue.depth.load(SeqCst),
+            self.inner.install_queue.events.load(SeqCst),
+        )
+    }
+
+    /// How many trims were due but skipped under the resident-memory
+    /// threshold (HF-hydrate-bound v5).
+    pub fn allocator_trims_skipped(&self) -> u64 {
+        self.inner.trims_skipped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times an install trimmed the allocator (HF-hydrate-bound).
+    pub fn allocator_trims(&self) -> u64 {
+        self.inner.allocator_trims.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Attach to each of `sessions` the estimate the tracker already holds,
@@ -1758,20 +2192,31 @@ impl Inner {
         tracked: &mut TrackedSession,
         event: &SessionEvent,
     ) -> Option<NewSample> {
-        if is_agent_activity(event) {
-            if let Some(at) = event_time(event) {
+        let input = warmth_input(event)?;
+        self.apply_input(session_id, tracked, &input)
+    }
+
+    /// [`Self::apply`] for what the estimate reads of one event
+    /// ([`warmth_input`]): a history reduced to its inputs as it is read
+    /// (HF-warmth-stream) folds to the same estimate and gap samples as the
+    /// whole history.
+    fn apply_input(
+        &self,
+        session_id: &str,
+        tracked: &mut TrackedSession,
+        input: &WarmthInput,
+    ) -> Option<NewSample> {
+        let request = match input {
+            WarmthInput::Activity(at) => {
+                let at = *at;
                 tracked.activity_at = Some(tracked.activity_at.map_or(at, |last| last.max(at)));
+                return None;
             }
-            return None;
-        }
-        if let Some(model) = selected_model(event) {
-            if let Some(at) = event_time(event) {
-                tracked.select_model(at, model);
+            WarmthInput::Model(at, model) => {
+                tracked.select_model(*at, model.clone());
+                return None;
             }
-            return None;
-        }
-        if let SessionEvent::AgentCacheReport(report) = event {
-            if let Some(report) = agent_cache_report(report) {
+            WarmthInput::CacheReport(report) => {
                 // The latest report stands; one replayed out of order does not
                 // replace a newer one.
                 let newer = tracked
@@ -1780,32 +2225,17 @@ impl Inner {
                     .as_ref()
                     .is_none_or(|last| report.reported_at >= last.reported_at);
                 if newer {
-                    tracked.observations.agent_report = Some(report);
+                    tracked.observations.agent_report = Some(report.clone());
                 }
+                return None;
             }
-            return None;
-        }
-        let SessionEvent::LlmRequest(request) = event else {
-            return None;
+            WarmthInput::Request(request) => request,
         };
-        let started_at = event_time(event)?;
-        let usage = request
-            .usage
-            .as_ref()
-            .map(|usage| {
-                UsageBreakdown::from_usage(&ah_domain_types::TokenUsage::from(usage.as_ref()))
-            })
-            .unwrap_or_default();
-        let capture = request.capture.as_deref();
-        if let Some(host) = capture
-            .and_then(|capture| capture.provider_host.as_deref())
-            .and_then(utf8)
-            .map(|host| host.to_ascii_lowercase())
-            .filter(|host| !is_loopback_mitm_alias(host))
-        {
-            tracked.capture_host = Some(host);
+        let started_at = request.started_at;
+        if let Some(host) = &request.provider_host {
+            tracked.capture_host = Some(host.clone());
         }
-        if let Some(name) = request.serving_credential_account.as_deref().and_then(utf8) {
+        if let Some(name) = request.account.clone() {
             let id = match (name.contains(':'), tracked.profile.agent) {
                 (false, Some(agent)) => ah_account_limits::account_id(agent, &name),
                 _ => name.clone(),
@@ -1817,11 +2247,9 @@ impl Inner {
         let observed = ObservedRequest {
             started_at,
             is_session_tied: request.is_session_tied,
-            model: String::from_utf8_lossy(&request.model).into_owned(),
-            observation: capture
-                .and_then(|capture| capture.cache_observation.as_deref())
-                .and_then(|bytes| CacheObservation::from_json_slice(bytes).ok()),
-            usage,
+            model: request.model.clone(),
+            observation: request.observation.clone(),
+            usage: request.usage,
             shape: Default::default(),
             agent_version: None,
         };
@@ -1968,15 +2396,23 @@ impl Worker {
                 generation,
                 attempt,
                 reply,
+                permit,
             } => {
                 // A background hydration's install (it has no reply): no
                 // longer in flight once applied, a retry it spawns counted
                 // again.
                 let background = reply.is_none();
-                if let (true, Some(inner)) = (background, self.inner.upgrade()) {
-                    inner.hydrations_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(inner) = self.inner.upgrade() {
+                    inner.install_queue.taken(history.inputs.len());
+                    if background {
+                        inner
+                            .hydrations_in_flight
+                            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
                 self.install(session_id, session, history, generation, attempt, reply).await;
+                // Only now may another whole history be read (A1).
+                drop(permit);
             }
             Command::HydrateById {
                 session_id,
@@ -2056,8 +2492,18 @@ impl Worker {
             }
         };
         if let Some(generation) = needs_hydration {
-            // The history the store already holds includes this event.
-            self.spawn_hydration(&inner, session_id, generation, 0);
+            // The history the store already holds includes this event. An
+            // event that is not activity (a status, an agent's cache report)
+            // says nothing of the session being active: its record decides,
+            // and a session cold by age is installed without a read
+            // (HF-hydrate-bound A2). The sweep drops an ended session's
+            // entry once cold, and each such event read its whole history
+            // again.
+            if is_progress(&event) {
+                self.spawn_hydration(&inner, session_id, generation, 0);
+            } else {
+                self.spawn_known_hydration_unless_cold(&inner, session_id, generation);
+            }
             return;
         }
         if let Some(generation) = rewarm {
@@ -2090,9 +2536,10 @@ impl Worker {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        let gate = inner.listed_hydrations.clone();
+        let gates = inner.gates.clone();
         let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
         let commands = self.commands.clone();
+        let queue = Arc::clone(&inner.install_queue);
         let weak = self.inner.clone();
         // In flight from now until its install is applied, as every
         // background hydration is: the install's handler counts it back
@@ -2101,7 +2548,7 @@ impl Worker {
         inner.hydrations_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
             // The semaphore is never closed, so an error here cannot happen.
-            let _permit = gate.acquire_owned().await.ok();
+            let permit = gates.permit(&session.id).await;
             let generation = {
                 let Some(inner) = weak.upgrade() else {
                     return;
@@ -2136,9 +2583,10 @@ impl Worker {
                 None => false,
             };
             let history = match source {
-                Some(source) if !cold => source.history(&session.id).await,
-                _ => Vec::new(),
+                Some(source) if !cold => source.warmth_history(&session.id).await,
+                _ => WarmthHistory::default(),
             };
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id: session.id.clone(),
                 session: Some(session),
@@ -2146,6 +2594,7 @@ impl Worker {
                 generation,
                 attempt: 0,
                 reply: None,
+                permit,
             });
         });
     }
@@ -2161,9 +2610,13 @@ impl Worker {
     ) {
         let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
         let commands = self.commands.clone();
+        let queue = Arc::clone(&inner.install_queue);
         let weak = self.inner.clone();
+        let gates = inner.gates.clone();
         inner.hydrations_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
+            // One of HYDRATIONS_AT_ONCE reads (HF-hydrate-bound).
+            let permit = gates.permit(&session_id).await;
             let (session, history) = match source {
                 Some(source) => {
                     let session = source.session(&session_id).await.map(Box::new);
@@ -2179,14 +2632,15 @@ impl Worker {
                         inner.cold_installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     let history = if cold {
-                        Vec::new()
+                        WarmthHistory::default()
                     } else {
-                        source.history(&session_id).await
+                        source.warmth_history(&session_id).await
                     };
                     (session, history)
                 }
-                None => (None, Vec::new()),
+                None => (None, WarmthHistory::default()),
             };
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id,
                 session,
@@ -2194,6 +2648,7 @@ impl Worker {
                 generation,
                 attempt: 0,
                 reply: None,
+                permit,
             });
         });
     }
@@ -2209,19 +2664,24 @@ impl Worker {
     ) {
         let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
         let commands = self.commands.clone();
+        let queue = Arc::clone(&inner.install_queue);
         inner.hydrations_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
             let session = match source {
                 Some(source) => source.session(&session_id).await.map(Box::new),
                 None => None,
             };
+            // Queued and taken by the same count (the inputs).
+            let history = WarmthHistory::of_events(std::slice::from_ref(&event));
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id,
                 session,
-                history: vec![event],
+                history,
                 generation,
                 attempt: 0,
                 reply: None,
+                permit: None,
             });
         });
     }
@@ -2248,18 +2708,24 @@ impl Worker {
     ) {
         let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
         let commands = self.commands.clone();
+        let queue = Arc::clone(&inner.install_queue);
+        let gates = inner.gates.clone();
         inner.hydrations_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::spawn(async move {
+            // One of HYDRATIONS_AT_ONCE reads: a live event's and a retry's
+            // too (HF-hydrate-bound).
+            let permit = gates.permit(&session_id).await;
             let (session, history) = match source {
                 Some(source) => {
                     let session = match known {
                         Some(session) => Some(session),
                         None => source.session(&session_id).await.map(Box::new),
                     };
-                    (session, source.history(&session_id).await)
+                    (session, source.warmth_history(&session_id).await)
                 }
-                None => (known, Vec::new()),
+                None => (known, WarmthHistory::default()),
             };
+            queue.queued(history.inputs.len());
             let _ = commands.send(Command::Install {
                 session_id,
                 session,
@@ -2267,6 +2733,7 @@ impl Worker {
                 generation,
                 attempt,
                 reply: None,
+                permit,
             });
         });
     }
@@ -2275,7 +2742,7 @@ impl Worker {
         &self,
         session_id: String,
         session: Option<Box<Session>>,
-        history: Vec<SessionEvent>,
+        history: WarmthHistory,
         generation: u64,
         attempt: u32,
         reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
@@ -2321,8 +2788,8 @@ impl Worker {
                 ended: session.as_ref().is_some_and(|session| session.ended_at.is_some()),
                 ..TrackedSession::default()
             };
-            for event in &history {
-                if let Some(sample) = inner.apply(&session_id, &mut rebuilt, event) {
+            for input in &history.inputs {
+                if let Some(sample) = inner.apply_input(&session_id, &mut rebuilt, input) {
                     samples.push(sample);
                 }
             }
@@ -2346,6 +2813,9 @@ impl Worker {
                 None
             }
         };
+        // No event read at all (not: none folded), as before HF-warmth-stream.
+        let history_was_empty = history.events_read == 0;
+        release_after_install(&inner, history);
         if let Some(generation) = retry {
             // Load again from the same record: one the store does not hold
             // (a listed connected-server session) keeps its profile.
@@ -2359,7 +2829,7 @@ impl Worker {
         // nothing to estimate: its account is resolved on its first live
         // event, not here (a list of thousands of ended sessions reads no
         // plan state for them).
-        let cold = history.is_empty()
+        let cold = history_was_empty
             && session.as_ref().is_some_and(|session| cold_by_age(session, inner.now()));
         if !cold {
             self.resolve_account(&inner, &session_id, true).await;

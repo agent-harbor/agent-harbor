@@ -229,6 +229,13 @@ impl AppState {
 
     /// What the Claude Code full-login fixture served and issued (counts and
     /// digests, never a token).
+    /// Approve the full-login fixture's last consent page as a person's click
+    /// would, answering the callback URL the browser would be sent to
+    /// ([`crate::claude_oauth`]'s person stand-in).
+    pub fn approve_claude_oauth_shown_consent(&self) -> Option<String> {
+        self.with_claude_oauth(|oauth| oauth.approve_shown_consent())
+    }
+
     pub fn claude_oauth_report(&self) -> crate::claude_oauth::ClaudeOauthReport {
         self.with_claude_oauth(|oauth| oauth.report_snapshot())
     }

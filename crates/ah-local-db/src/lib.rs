@@ -34,6 +34,7 @@ pub mod crash_recovery;
 pub mod credential_pool_claims;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
+pub mod db_status;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -121,6 +122,7 @@ mod test_log;
 pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
+pub mod voice_call_records;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -432,6 +434,7 @@ pub use approval_front_ends::{
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
+pub use voice_call_records::{CallRecordStore, MAX_CALL_RECORDS_PER_READ, StoredCallRecord};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{
@@ -551,9 +554,9 @@ pub use repository_fetcher::{
     backoff_secs,
 };
 pub use session_delivery_operations::{
-    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_STRUCTURED,
-    DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED, NewSessionDelivery, PromptStatus,
-    SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
+    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED, DELIVERY_EVIDENCE_CHANNEL,
+    DELIVERY_EVIDENCE_STRUCTURED, DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED, NewSessionDelivery,
+    PromptStatus, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
     SessionDeliveryProjectionEvent, SessionDeliveryState, SessionDeliveryStore,
     SessionDeliveryStoreError, SessionDeliveryStoreResult, hosted_session_delivery_worker_role,

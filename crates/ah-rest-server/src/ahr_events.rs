@@ -1838,6 +1838,32 @@ pub fn visit_session_events(
 /// number: a reader matches those to the session's stored rows.
 pub fn visit_indexed_session_events(
     events_ahr_path: &Path,
+    visit: impl FnMut(u32, SessionEvent),
+) -> Result<usize> {
+    visit_indexed_session_events_while(events_ahr_path, || true, visit)
+}
+
+/// [`reconstruct_session_events`] for a reader that may stop wanting the
+/// events: `wanted` is asked before each block after the first, and once it
+/// answers `false` the decode stops and returns what it has. A recording can
+/// be gigabytes, and its decode runs on the blocking pool, where cancelling
+/// the task that waits for it does not stop it.
+pub fn reconstruct_session_events_while(
+    events_ahr_path: &Path,
+    wanted: impl Fn() -> bool,
+) -> Result<Vec<SessionEvent>> {
+    let mut session_events = Vec::new();
+    visit_indexed_session_events_while(events_ahr_path, wanted, |_, event| {
+        session_events.push(event)
+    })?;
+    Ok(session_events)
+}
+
+/// [`visit_indexed_session_events`], stopping before the next block once
+/// `wanted` answers `false`.
+fn visit_indexed_session_events_while(
+    events_ahr_path: &Path,
+    wanted: impl Fn() -> bool,
     mut visit: impl FnMut(u32, SessionEvent),
 ) -> Result<usize> {
     if !events_ahr_path.exists() {
@@ -1856,7 +1882,17 @@ pub fn visit_indexed_session_events(
     })?;
 
     let mut count = 0;
+    let mut blocks = 0usize;
     loop {
+        if blocks > 0 && !wanted() {
+            debug!(
+                path = %events_ahr_path.display(),
+                event_count = count,
+                "stopped decoding the recording: its reader no longer wants it"
+            );
+            return Ok(count);
+        }
+        blocks += 1;
         let block_events = reader.read_next_block().with_context(|| {
             format!(
                 "Failed to read events from AHR file at {}",
@@ -1867,6 +1903,8 @@ pub fn visit_indexed_session_events(
             break;
         };
         count += visit_block_session_events(events_ahr_path, block_events, &mut visit);
+        #[cfg(test)]
+        event_block_decodes::observe(events_ahr_path);
     }
 
     debug!(
@@ -2421,14 +2459,27 @@ impl<R: Read> Read for CountingReader<R> {
 /// an `error` event does ([`is_error_event_payload`]), and no other one is.
 pub fn visit_session_info_events(
     events_ahr_path: &Path,
-    mut visit: impl FnMut(SessionEvent),
+    visit: impl FnMut(SessionEvent),
 ) -> Result<usize> {
+    visit_session_info_events_and_latest_record(events_ahr_path, visit).map(|(count, _)| count)
+}
+
+/// [`visit_session_info_events`], also returning the newest agent-event record
+/// time (its header's `ts_ns`, nanoseconds since the epoch; `None` without an
+/// agent event or with only zero times): when the recording last grew, read
+/// from the record headers the visit reads anyway, no payload decoded for it.
+/// The whole-recording summary takes it as the recording summary's fold does
+/// (`crate::recording_summaries::newest_agent_record_at`), so the two agree.
+pub fn visit_session_info_events_and_latest_record(
+    events_ahr_path: &Path,
+    mut visit: impl FnMut(SessionEvent),
+) -> Result<(usize, Option<u64>)> {
     if !events_ahr_path.exists() {
         debug!(
             path = %events_ahr_path.display(),
             "Events AHR file does not exist, returning empty session-info event list"
         );
-        return Ok(0);
+        return Ok((0, None));
     }
     #[cfg(test)]
     session_info_decodes::observe(events_ahr_path);
@@ -2441,8 +2492,12 @@ pub fn visit_session_info_events(
     })?;
 
     let mut session_info_count = 0;
+    let mut latest_record_ns: Option<u64> = None;
     let agent_event_count = reader
-        .visit_agent_event_records(|_ts_ns, _event_idx, event_kind_tag, payload| {
+        .visit_agent_event_records(|ts_ns, _event_idx, event_kind_tag, payload| {
+            if ts_ns > 0 {
+                latest_record_ns = Some(latest_record_ns.map_or(ts_ns, |known| known.max(ts_ns)));
+            }
             if !is_session_info_record(event_kind_tag, payload) {
                 return Ok(());
             }
@@ -2475,7 +2530,7 @@ pub fn visit_session_info_events(
         "Visited session-info events from AHR"
     );
 
-    Ok(agent_event_count)
+    Ok((agent_event_count, latest_record_ns))
 }
 
 /// [`visit_session_info_events`] over the records of one block, as
@@ -2666,6 +2721,50 @@ pub(crate) mod session_info_decodes {
 
     /// Run `hook` as each decode of the recording at `path` starts.
     pub(crate) fn on_decode(path: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.to_path_buf(), Arc::new(hook));
+    }
+
+    pub(super) fn observe(path: &Path) {
+        *DECODES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(path.to_path_buf())
+            .or_default() += 1;
+        let hook = HOOKS.lock().unwrap_or_else(|p| p.into_inner()).get(path).cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// How many blocks of each recording [`visit_indexed_session_events`]
+/// decoded (tests), and a hook run after each, on the thread that decodes.
+#[cfg(test)]
+pub(crate) mod event_block_decodes {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    static DECODES: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+    /// How many blocks of the recording at `path` were decoded.
+    pub(crate) fn count(path: &Path) -> usize {
+        DECODES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Run `hook` after each block of the recording at `path` is decoded.
+    pub(crate) fn on_block(path: &Path, hook: impl Fn() + Send + Sync + 'static) {
         HOOKS
             .lock()
             .unwrap_or_else(|p| p.into_inner())

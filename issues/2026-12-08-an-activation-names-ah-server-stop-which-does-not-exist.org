@@ -1,0 +1,60 @@
+#+TITLE: An activation that a pre-hand-over daemon ignores tells the user to run =ah server stop=, which does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the error names the daemon's clean stop, =kill -TERM <pid>= (crates/ah-server/src/exec_handover.rs)
+  :recorded: 2026-12-08
+  :observed_in: m3 (0.6.20 daemon) and m1 (0.6.17 daemon), =ah server activate-installed-version= to 0.6.22; reported by main-manager via agent-upgrades
+  :area: =crates/ah-server/src/exec_handover.rs= (=hand_over_in_place_with=)
+  :spec: =specs/Daemon-Hot-Upgrades.md= § In-place hand-over (macOS), step 2
+  :END:
+
+* Observed
+
+  #+begin_example
+  ... did not take the in-place hand-over request within 120s; a daemon of a
+  build that predates the in-place hand-over ignores it. Stop it (`ah server
+  stop`) and rerun the activation
+  $ ah server stop
+  error: unrecognized subcommand 'stop'
+  #+end_example
+
+  Neither =ah server= nor =ah daemon= has a stop command.
+
+* Expected
+
+  The spec (step 2) has the coordinator name the operator action when the
+  request was not taken. The action must be one the user can run.
+
+* Fix
+
+  The error names the daemon's own clean stop by its pid, =kill -TERM <pid>=
+  (it runs its shutdown, and its sessions' recorders reconnect to the next
+  daemon), then a rerun. The spec says so.
+
+  Then, approved by the operator on 2026-12-09 (relayed by agent-upgrades):
+  the activation stops such a daemon itself and continues, but only one it
+  proves to be this user's Agent Harbor daemon of an older build (the PID
+  file is this user's and names the pid, a daemon holds the instance lock,
+  the process is alive and this user's, its advertised version is not the
+  target's). It sends =SIGTERM=, waits up to 30 s for the process to exit and
+  the lock to be released, then starts the target build as a client does (the
+  pointer already names it). What it cannot prove, or a daemon still running
+  after the wait, still ends the activation with the =kill -TERM <pid>= step.
+  Nothing is sent =SIGKILL= (=ah_server::exec_handover::stop_daemon_that_ignored_the_request=;
+  =activate_in_place= on =InPlaceOutcome::NotTaken=).
+
+* Test
+
+  =exec_handover::tests::a_daemon_that_ignores_the_request_is_named_with_a_stop_that_exists=:
+  a process that ignores =SIGWINCH= (as a pre-hand-over daemon does) does not
+  take the request; the error names =kill -TERM <its pid>= and not
+  =ah server stop=. Red before the fix.
+  =exec_handover::tests::a_proven_pre_handover_daemon_that_ignored_the_request_is_stopped=:
+  a stand-in daemon (holds the instance lock, ignores =SIGWINCH=, ends on
+  =SIGTERM=) is stopped and its lock released; red with the report-only
+  helper. =an_unproven_daemon_is_never_stopped= (negative controls): a
+  process without the lock, and a daemon already at the target version, are
+  left running and the error names =kill -TERM <pid>=. The macOS wiring
+  (start of the activated build through launchd) is compiled on Linux and not
+  exercised there.
