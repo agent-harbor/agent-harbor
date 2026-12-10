@@ -254,6 +254,72 @@ describe('tdp_areq25 the virtualized feed', () => {
     expect(topRows(seeked.container).length).toBeLessThan(80);
   });
 
+  it('expanding_a_three_thousand_call_group_keeps_the_dom_bounded', async () => {
+    // FST-B-55: 3,000 consecutive tool calls with no prose, Compact: one group.
+    const events: unknown[] = [{ type: 'user_input', content: 'Go', timestamp: START }];
+    for (let i = 0; i < 3000; i++) {
+      events.push(
+        ...call(`c${i}`, 'Bash', { command: `echo ${i}` }, START + 1000 * (i + 1), `${i}`),
+      );
+    }
+    const { container } = feed(events as SessionEvent[], 1);
+    const group = await waitFor(() => {
+      const found = container.querySelector<HTMLElement>('[data-group-kinds="command"]');
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    // Control: collapsed, the group is one row and holds none of its members.
+    expect(topRows(container).filter(row => row.hasAttribute('data-group-kinds'))).toHaveLength(1);
+    expect(group.querySelectorAll('[data-feed-row]')).toHaveLength(0);
+
+    const disclosure = group.querySelector<HTMLElement>('[data-af-disclosure]')!;
+    disclosure.focus();
+    fireEvent.click(disclosure);
+    await waitFor(() =>
+      expect(group.querySelectorAll('.af-members [data-feed-row]').length).toBeGreaterThan(0),
+    );
+    // Only the members near the viewport: the top-level window's bound.
+    expect(group.querySelectorAll('.af-members [data-feed-row]').length).toBeLessThan(80);
+    // The members stay inside their parent row, which keeps focus.
+    expect(topRows(container).filter(row => row.hasAttribute('data-group-kinds'))).toHaveLength(1);
+    expect(document.activeElement).toBe(disclosure);
+    expect(group.querySelector('.af-members [data-feed-row]')?.textContent).toContain('echo 0');
+
+    // Scrolled far into the group, the members there render, still bounded.
+    const scroller = container.querySelector<HTMLElement>(
+      '[data-testid="activity-timeline-scroll-container"]',
+    )!;
+    scroller.scrollTop = 40_000;
+    fireEvent.scroll(scroller);
+    await waitFor(() =>
+      expect(group.querySelector('.af-members [data-feed-row]')?.textContent).not.toContain(
+        'echo 0',
+      ),
+    );
+    expect(group.querySelectorAll('.af-members [data-feed-row]').length).toBeLessThan(80);
+  });
+
+  it("an unfolded Executive turn's entries are windowed too (FST-B-55)", async () => {
+    // One turn: 2,000 calls broken by a thought every 10, about 400 Compact entries.
+    const { container } = feed(longSession(2000), 0);
+    const expand = await waitFor(() => {
+      const button = container.querySelector<HTMLButtonElement>('[data-executive-expand]');
+      expect(button).toBeTruthy();
+      return button!;
+    });
+    fireEvent.click(expand);
+    const entries = await waitFor(() => {
+      const list = container.querySelector<HTMLElement>('.af-exec-entries');
+      expect(list?.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(0);
+      return list!;
+    });
+    const rendered = [...entries.querySelectorAll<HTMLElement>('[data-feed-row]')].filter(
+      row => row.parentElement?.closest('[data-feed-row]') === entries.closest('[data-feed-row]'),
+    );
+    expect(rendered.length).toBeGreaterThan(0);
+    expect(rendered.length).toBeLessThan(80);
+  });
+
   it("a seek's end returns to following the bottom, and the same moment seeks again", async () => {
     const events = longSession(300);
     const [moment, setMoment] = createSignal<number | undefined>();
