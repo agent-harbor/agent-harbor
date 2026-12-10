@@ -31,6 +31,14 @@
 //! `--max-turns 2` and Muse's `exec` `--no-foreign-personal-context`. Those
 //! two lines were deleted from `grok.golden` and `muse.golden` by hand;
 //! nothing else in the captured argv changed.
+//!
+//! The launch-environment clear (`Security: agent launch env clear`) replaced
+//! Codex's `-c shell_environment_policy.inherit=all` with the base-allowlist
+//! policy (`ah_agents::launch_env::codex_tool_env_policy_args`) in both modes.
+//! `codex.golden` was edited by hand to match: the two `inherit=all` lines
+//! became the policy's four (`include_only` and the `exclude` of Codex's own
+//! ChatGPT bearer token, each after its `-c`), and the interactive launch
+//! gained the same four; nothing else in the captured argv changed.
 
 use std::fs;
 use std::io::Write as _;

@@ -2072,11 +2072,21 @@ impl AgentExecutor for CodexAgent {
             || config.output_config.output_format != OutputFormat::Text;
         if needs_exec {
             cmd.arg("exec");
-            // AH-managed sessions curate PATH and tool env before launching
-            // Codex; preserve that environment for Codex tool subprocesses.
-            cmd.arg("-c");
-            cmd.arg("shell_environment_policy.inherit=all");
         }
+        // The commands the model runs get the base allowlist of the launch
+        // environment, in both modes (`crate::launch_env::
+        // codex_tool_env_policy_args`): Codex starts from a cleared
+        // environment (`clear_inherited_env`, below), and `include_only` keeps
+        // its own key and launcher variables out of every command it runs as
+        // well; `exclude` takes out the ChatGPT bearer token the HTTP-only
+        // provider reads, which `AH_*` would otherwise keep. This replaces the
+        // former `shell_environment_policy.inherit=all`,
+        // which handed a command everything Codex had. A configured
+        // `tool-environment` setting comes later on the command line and
+        // still applies.
+        cmd.args(crate::launch_env::codex_tool_env_policy_args(&[
+            HTTP_PROVIDER_TOKEN_ENV,
+        ]));
 
         // EP16: the compaction observer hooks, with the trust state Codex
         // requires before running them, and the compaction instructions as
@@ -2359,8 +2369,9 @@ impl AgentExecutor for CodexAgent {
         // variable the launch-environment allowlist refuses
         // (`crate::launch_env`) is dropped the same way: one in
         // `shell_environment_policy.set` reaches every command Codex runs
-        // (`shell_environment_policy.inherit=all`, above), and one in an MCP
-        // server's `env` reaches that server; the planner never delivers one.
+        // (`set` is applied before the launcher's `include_only`, above, and
+        // a variable it lists passes), and one in an MCP server's `env`
+        // reaches that server; the planner never delivers one.
         let (agent_config_args, refused) = crate::launch_env::strip_refused_overrides(
             &crate::agent_config::native::strip_launcher_owned_overrides(
                 "codex",
@@ -2438,6 +2449,9 @@ impl AgentExecutor for CodexAgent {
         cmd.stderr(Stdio::piped());
 
         debug!("Codex CLI command prepared successfully");
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, "codex");
         Ok(cmd)
     }
 
@@ -4249,8 +4263,8 @@ mod tests {
     }
 
     /// fleet-review-1 item 3: `shell_environment_policy.set` is the
-    /// environment of every command Codex runs (the launcher also passes
-    /// `shell_environment_policy.inherit=all`), and an MCP server's `env` is
+    /// environment of every command Codex runs (as far as the launcher's
+    /// `shell_environment_policy.include_only` lets it), and an MCP server's `env` is
     /// the server's. A `-c` override that reaches the launcher with a
     /// variable outside the launch-environment allowlist in either table, as
     /// a dotted path or inside an inline table, is not passed to Codex; an
@@ -4873,9 +4887,12 @@ Options:
             "wrapped Codex argv should preserve exec mode; {}",
             log.failure_hint()
         );
+        let tool_policy = crate::launch_env::codex_tool_env_policy_args(&[HTTP_PROVIDER_TOKEN_ENV]);
         assert!(
-            args.iter().any(|arg| arg == "shell_environment_policy.inherit=all"),
-            "non-interactive Codex launches must preserve the AH-managed runtime env for tool commands; {}",
+            args.windows(tool_policy.len()).any(|window| window == tool_policy)
+                && !args.iter().any(|arg| arg.starts_with("shell_environment_policy.inherit")),
+            "non-interactive Codex launches must give tool commands the base allowlist of the \
+             launch environment, not Codex's whole environment; {}",
             log.failure_hint()
         );
         assert!(

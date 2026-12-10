@@ -385,6 +385,12 @@ pub trait AgentExecutor: Send + Sync {
     /// and configures all environment variables and command arguments, but does not spawn the process.
     /// The returned Command can then be used with `ah agent record` for session recording.
     ///
+    /// The agent starts from a cleared environment: an implementation calls
+    /// `crate::launch_env::clear_inherited_env` last, on the command it returns,
+    /// so the agent inherits only the base allowlist and its own variables from
+    /// the launching process (`specs/Shared-Agent-Configuration/Session-Settings.md`
+    /// § Inherited environment), plus what the implementation set itself.
+    ///
     /// Returns a configured Command ready to be spawned
     async fn prepare_launch(
         &self,

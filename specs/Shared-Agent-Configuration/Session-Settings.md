@@ -266,6 +266,97 @@ credentials, the agent's home, the network proxy and CA bundles of a connector
 server, the `AH_` launch state) are the launch, not configuration, and are not
 checked.
 
+### Inherited environment
+
+The allowlist above limits what configuration sets. What an agent inherits
+from the process that launches it (an operator's shell, or a daemon an `ah`
+command auto-started from one) is limited too: an agent starts from a
+**cleared environment** plus the **base allowlist**, and then what its
+launcher sets. A forge token (`GH_TOKEN`), cloud credentials
+(`AWS_SECRET_ACCESS_KEY`), an SSH agent socket (`SSH_AUTH_SOCK`) or a loader
+preload (`LD_PRELOAD`) exported for something else no longer reaches the
+agent, which can read its own environment and be asked to send it anywhere.
+
+The base allowlist is one list with the launch-environment allowlist:
+`ah_agents::launch_env::inherited_env_allowed` keeps a name when
+
+- `LAUNCH_ENV_ALLOWLIST` lists it (everything configuration may set, an agent
+  may also inherit);
+- `INHERITED_ENV_ALLOWLIST` lists it:
+
+  | Group                           | Names                                                                                                                                                                                                                                                                                                                                                                                                                    |
+  | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | Programs, user, shell, terminal | `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `TERMINFO`, `TERMINFO_DIRS`                                                                                                                                                                                                                                                                                                                             |
+  | Temporary directory             | `TMPDIR`, `TMP`, `TEMP`                                                                                                                                                                                                                                                                                                                                                                                                  |
+  | Locale and zone data            | `LOCALE_ARCHIVE`, `LOCALE_ARCHIVE_2_27`, `TZDIR`                                                                                                                                                                                                                                                                                                                                                                         |
+  | XDG directories, display        | `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_DATA_DIRS`, `XDG_CONFIG_DIRS`, `XDG_RUNTIME_DIR`, `DISPLAY`, `WAYLAND_DISPLAY`                                                                                                                                                                                                                                                              |
+  | System TLS trust                | `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SYSTEM_CERTIFICATE_PATH`                                                                                                                                                                                                                                                                                                                                          |
+  | Nix and tool runtime data       | `NIX_PROFILES`, `__NIXOS_SET_ENVIRONMENT_DONE`, `LD_LIBRARY_PATH`, `LIBEXEC_PATH`, `FONTCONFIG_FILE`, `FONTCONFIG_PATH`, `GIO_EXTRA_MODULES`, `GI_TYPELIB_PATH`, `GTK_PATH`, `GSETTINGS_SCHEMAS_PATH`, `GDK_PIXBUF_MODULE_FILE`, `QT_PLUGIN_PATH`, `QML2_IMPORT_PATH`, `XCURSOR_PATH`                                                                                                                                    |
+  | Tool caches, build output       | `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `CARGO_TARGET_DIR`                                                                                                                                                                                                                                                                                                                                                                |
+  | The session's own credentials   | `AH_SESSION_TOKEN`, and `AH_JWT`, a Manager session's server credential (`specs/Manager-Agent.md` § How the credential reaches the session)                                                                                                                                                                                                                                                                              |
+  | Network proxy                   | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and their lowercase forms                                                                                                                                                                                                                                                                                                                                          |
+  | Windows system                  | `SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `USERNAME`, `USERDOMAIN`, `COMPUTERNAME`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `PROGRAMW6432`, `COMMONPROGRAMFILES`, `COMMONPROGRAMFILES(X86)`, `COMMONPROGRAMW6432`, `ALLUSERSPROFILE`, `PUBLIC`, `OS`, `PROCESSOR_ARCHITECTURE`, `NUMBER_OF_PROCESSORS`, `PSMODULEPATH` |
+
+- it starts with `LC_` (every locale category), `AH_H5_FS_INTERPOSE_` or
+  `AGENTHARBORFS_` (the AgentHarborFS interpose shim's switches, and
+  `AGENTHARBORFS_BRANCH_ID`, the branch it binds a process to, without which
+  the shim would run unbound instead of failing closed);
+- it is an `AH_` name that is neither a server's secret nor looks like one
+  (`ah_proc_contain::server_secrets::child_env_allowed`): the launch state
+  Agent Harbor's own tools inside the session read, `AH_CMDTRACE_*` among
+  them;
+- it is one of **the agent's own** variables: its credentials in every
+  spelling its CLI reads (`llm_credentials::preserved_credential_env_vars`:
+  `ANTHROPIC_API_KEY` and its forms for Claude Code, `OPENAI_API_KEY` and
+  `CODEX_API_KEY` for Codex, `GH_TOKEN` and `GITHUB_TOKEN` for Copilot, …),
+  the variables `launcher_env::LAUNCHER_OWNED_ENV` assigns to its own
+  launcher (its endpoint, home and provider switches), and, for the
+  graphical Cursor and Antigravity agents, the desktop session
+  (`XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_SESSION_TYPE`,
+  `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `DESKTOP_SESSION`).
+
+The list is the environment the Linux sandbox of `ah agent start` has always
+started agents with (`SANDBOX_RUNTIME_PARENT_ENV_VARS` in `ah-cli`), plus what
+a launch outside it needs and the sandbox provides by itself: the temporary
+directory, the network proxy and the Windows system variables. A loader
+preload (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) is kept only as far as it
+names Agent Harbor's own injection libraries (the command-trace shim, the
+AgentHarborFS and sandbox interpose shims), so recording and branch
+isolation keep working; any other entry is dropped. Each list is split as its
+loader splits it: `LD_PRELOAD` at colons and white space,
+`DYLD_INSERT_LIBRARIES` at colons only, so a macOS path with a space in it
+stays one entry.
+
+Every launcher's `prepare_launch` applies the clear last
+(`launch_env::clear_inherited_env`), so what the launcher set or removed
+stands. The clear records a removal for each other inherited name rather than
+calling `env_clear`: `ah agent start` rebuilds a prepared command's
+environment from its recorded changes (the request-capture wrapper, the Linux
+sandbox), and a command records no removal made after `env_clear`.
+
+Codex additionally hands its own environment to every command the model runs.
+The Codex launcher sets that `shell_environment_policy` to the same base
+allowlist in both modes: `include_only` lists `LAUNCH_ENV_ALLOWLIST`,
+`INHERITED_ENV_ALLOWLIST`, the preload variables (already cut down to Agent
+Harbor's libraries), `LC_*`, the interpose prefixes and `AH_*`, and no
+credential or launcher variable of Codex's; `exclude` takes out
+`AH_CODEX_OPENAI_ACCESS_TOKEN`, the bearer token of the HTTP-only ChatGPT
+provider the launcher adds, which `AH_*` would keep. So Codex's own key never
+reaches a command (Codex's default `*KEY*`/`*SECRET*`/`*TOKEN*` excludes stay
+off, as Codex ships them: they would also take the session's
+`AH_SESSION_TOKEN` and a Manager's `AH_JWT` from the `ah` commands run inside
+the session). It no longer
+passes `inherit = "all"`; `inherit` keeps Codex's default because Codex adds
+its own `apply_patch` directory to its `PATH` when it starts, which a `set`
+snapshot under `inherit = "none"` would hide from the commands it runs. A
+configured `tool-environment` setting comes later on the command line and
+still applies.
+
+An agent that needs a variable outside the base allowlist gets it the way
+configuration gives any variable: `agent-config.env` for a name on the
+launch-environment allowlist, and an Extension `[[credentials]]` entry
+(`inject_as = { env = … }`) for a secret.
+
 ## Context exclusion
 
 | Key                                      | Type                               | Meaning                                                    |

@@ -46,6 +46,41 @@ impl Default for AcpAgent {
 }
 
 impl AcpAgent {
+    /// The credential name (`crate::llm_credentials`) of the agent an ACP
+    /// launch runs: it decides which of the launching process's credentials
+    /// the cleared environment keeps (`crate::launch_env::clear_inherited_env`).
+    /// Read from the binary's file name first (`claude-code-acp`, `codex-acp`,
+    /// `gemini`, `copilot`, `cursor-agent`, `agy`, …), then from the rest of
+    /// the command line, for an agent started through a package runner
+    /// (`npx @zed-industries/claude-code-acp`). An agent it does not recognise
+    /// keeps none.
+    fn credential_agent(binary_name: &str, command_line: &str) -> &'static str {
+        const AGENTS: &[(&str, &str)] = &[
+            ("claude", "claude"),
+            ("codex", "codex"),
+            ("gemini", "gemini"),
+            ("grok", "grok"),
+            ("opencode", "opencode"),
+            ("goose", "goose"),
+            ("qwen", "qwen"),
+            ("copilot", "copilot"),
+            ("cursor", "cursor-cli"),
+            ("antigravity", "antigravity"),
+        ];
+        let find = |text: &str| {
+            let text = text.to_ascii_lowercase();
+            AGENTS.iter().find(|(needle, _)| text.contains(needle)).map(|(_, agent)| *agent)
+        };
+        let stem = Path::new(binary_name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(binary_name);
+        if stem.eq_ignore_ascii_case("agy") {
+            return "antigravity";
+        }
+        find(binary_name).or_else(|| find(command_line)).unwrap_or("acp")
+    }
+
     /// Create a new ACP agent executor using the best-effort binary resolution
     pub fn new() -> Self {
         // First, honor unified command string if provided.
@@ -421,7 +456,9 @@ impl AgentExecutor for AcpAgent {
         #[cfg(feature = "grok-build")]
         Self::prepare_grok_acp_launch(&mut launch, &config, &mut cmd).await?;
 
-        cmd.arg("--acp-agent-cmd").arg(launch.to_command_string());
+        let acp_command_line = launch.to_command_string();
+        let credential_agent = Self::credential_agent(&binary_name, &acp_command_line);
+        cmd.arg("--acp-agent-cmd").arg(&acp_command_line);
 
         // codex-acp: Set up CODEX_HOME
         let bridged_codex_home = if binary_name.contains("codex-acp") {
@@ -590,6 +627,9 @@ impl AgentExecutor for AcpAgent {
         cmd.stdout(Stdio::inherit());
         cmd.stderr(Stdio::inherit());
 
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, credential_agent);
         Ok(cmd)
     }
 
@@ -928,6 +968,36 @@ mod tests {
         ));
         std::fs::write(&log_path, format!("starting {test_name}\n")).expect("create ACP test log");
         log_path
+    }
+
+    /// The agent an ACP launch runs keeps its own credentials through the
+    /// cleared environment, whether its binary names it, a package runner's
+    /// argument does (the Manager's `npx @zed-industries/claude-code-acp`), or
+    /// it is one of the agents whose binaries do not say "acp" (Copilot,
+    /// Cursor's agent, Antigravity's `agy`, a Manager ACP kind).
+    #[test]
+    fn the_credential_agent_follows_the_acp_command_line() {
+        for (binary, command_line, expected) in [
+            ("claude-code-acp", "claude-code-acp", "claude"),
+            (
+                "npx",
+                "npx -y @zed-industries/claude-code-acp@latest",
+                "claude",
+            ),
+            ("codex-acp", "codex-acp", "codex"),
+            ("gemini", "gemini --experimental-acp", "gemini"),
+            ("copilot", "copilot --acp", "copilot"),
+            ("cursor-agent", "cursor-agent acp", "cursor-cli"),
+            ("agy", "agy --acp", "antigravity"),
+            ("agy.exe", "agy.exe --acp", "antigravity"),
+            ("my-acp-agent", "my-acp-agent --stdio", "acp"),
+        ] {
+            assert_eq!(
+                AcpAgent::credential_agent(binary, command_line),
+                expected,
+                "{command_line}"
+            );
+        }
     }
 
     /// Create a platform-appropriate mock executable that outputs a fixed string.

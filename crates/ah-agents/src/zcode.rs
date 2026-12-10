@@ -662,6 +662,9 @@ impl ZcodeAgent {
         }
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
         Self::apply_env(&mut cmd, &config);
+        // Last: the agent starts from a cleared environment plus the base
+        // allowlist and what the launch set above (`crate::launch_env`).
+        crate::launch_env::clear_inherited_env(&mut cmd, "zcode");
         Ok(cmd)
     }
 
