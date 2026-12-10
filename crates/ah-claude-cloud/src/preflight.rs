@@ -512,6 +512,28 @@ fn github_owner_name(identity: &str) -> Option<(&str, &str)> {
     (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then_some((owner, name))
 }
 
+/// The `repo-access` check over `repos` (identities, `github.com/owner/name`)
+/// with `client` in the organization `org`: each must pass
+/// [`evaluate_repo_access`]; the first failure ends it. `token_synced` is the
+/// `github` check's finding. Used by the preflight, and by a launch that
+/// adds a repository the account's preflight did not check.
+pub async fn check_repo_access(
+    client: &CloudClient,
+    org: &str,
+    repos: &[String],
+    token_synced: bool,
+) -> CheckOutcome {
+    let mut passed = Vec::new();
+    for repo in repos {
+        let answer = match github_owner_name(repo) {
+            Some((owner, name)) => client.repo_access(org, owner, name).await,
+            None => return Err(format!("{repo}: not a github.com repository")),
+        };
+        passed.push(evaluate_repo_access(repo, &answer, token_synced)?);
+    }
+    Ok(passed.join("; "))
+}
+
 /// Runs the checks of one account (module docs) and answers its record.
 pub async fn run_preflight<E: PreflightEnv>(
     env: &E,
@@ -575,28 +597,12 @@ pub async fn run_preflight<E: PreflightEnv>(
     if failed.is_none() {
         if let (Ok(login), Some(client)) = (&login, &client) {
             let org = login.organization_uuid.as_deref().unwrap_or_default();
-            let mut passed = Vec::new();
-            let mut outcome: CheckOutcome = Ok(String::new());
-            if repos.is_empty() {
-                outcome = Err("no repository was given".to_owned());
-            }
-            for repo in &repos {
-                let answer = match github_owner_name(repo) {
-                    Some((owner, name)) => client.repo_access(org, owner, name).await,
-                    None => {
-                        outcome = Err(format!("{repo}: not a github.com repository"));
-                        break;
-                    }
-                };
-                match evaluate_repo_access(repo, &answer, token_synced) {
-                    Ok(detail) => passed.push(detail),
-                    Err(detail) => {
-                        outcome = Err(detail);
-                        break;
-                    }
-                }
-            }
-            record(REPO_ACCESS, outcome.map(|_| passed.join("; ")), &mut failed);
+            let outcome = if repos.is_empty() {
+                Err("no repository was given".to_owned())
+            } else {
+                check_repo_access(client, org, &repos, token_synced).await
+            };
+            record(REPO_ACCESS, outcome, &mut failed);
         }
     }
 
