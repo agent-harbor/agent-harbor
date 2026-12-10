@@ -90,52 +90,57 @@
     - test_name: public_website_build_verification
       file: Justfile
       description: Verifies website markup builds cleanly with no broken internal links or outdated sandboxing claims.
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
       negative_control: A planted link to a misspelt brief path makes the recipe fail (broken-link: security.html)
     - test_name: the matrix leads with snapshots, permission gating and cgroups v2 limits
       file: apps/agent-harbor.com/test/security-pages.test.tsx
       description: The matrix filters lead with CoW snapshots, permission gating and cgroups v2 limits, each with at least two rows, and the Agent Harbor limit cells name pids.max, memory.max and cpu.max
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
     - test_name: interactive file-access approval is presented as planned, not shipped
       file: apps/agent-harbor.com/test/security-pages.test.tsx
       description: The unshipped seccomp-notify approval is labelled Planned in the data, the matrix, the landing page and the brief; runtime domain approval is shipped
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
     - test_name: the site pages and LLM guides carry no legacy terminology or unbacked claims
       file: apps/agent-harbor.com/test/security-pages.test.tsx
       description: The home, support, security and brief pages and llms.txt / llms-full.txt contain no former names, deprecated flags or unmeasured claims
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
       negative_control: With the previous home-page copy restored, the test fails on "<10ms"
     - test_name: every internal link on the new pages resolves to a page of this site
       file: apps/agent-harbor.com/test/security-pages.test.tsx
       description: Every internal href and src of the security pages, the navbar and the footer names an app route or a public file, and every same-page anchor exists
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
     - test_name: the channel probe fixture is exactly what the download sections render
       file: apps/agent-harbor.com/test/release-messaging.test.tsx
       description: Regression test of the prettier-reformatted channel-probe fixture; failed on origin/agents c36e12b57c and passes once the fixture is excluded from prettier and regenerated
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
     - test_name: yarn build:storybook
       file: apps/agent-harbor.com/package.json
       description: Builds the stories of the comparison components (ComparisonMatrix, AvailabilityBadge, SecurityPillars, ArchitectureLayers; 10 stories)
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
     - test_name: Linux-only capabilities are labelled Linux only
       file: apps/agent-harbor.com/test/security-pages.test.tsx
       description: The egress allowlist, egress broker, rootless containers and per-session namespaces carry a Linux only label in the matrix data and markup, the gating pillar and the brief
-      status: passing 2026-12-10 027e8f1b7f
-      negative_control: Failed on 8b04fbffd0, before the labels were added
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
+      negative_control: Failed before "fix(website): correct the security claims a review found unbacked", and on its limit and credential rows before the commit above
     - test_name: the pages make none of the claims found unbacked in review
       file: apps/agent-harbor.com/test/security-pages.test.tsx
-      description: No "no root daemon or setuid helper", "kernel-enforced", "network off" or "loopback only" claims, no Git fallback among the copy-on-write providers, no macOS resource limits; the model endpoint is named; Windows is Detours by default with AppContainer opt-in
-      status: passing 2026-12-10 027e8f1b7f
-      negative_control: Failed on 8b04fbffd0 and on 38184425ef (the macOS resource-limit sentence)
+      description: No "no root daemon or setuid helper", "kernel-enforced", "network off" or "loopback only" claims, no Git fallback among the copy-on-write providers, no macOS resource limits; the model endpoint is named; Windows is described as Detours hooks with no AppContainer mode
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
+      negative_control: Failed before "fix(website): correct the security claims a review found unbacked" and before "fix(website): scope resource limits and allowlists to the platforms that have them" (the macOS resource-limit sentence)
     - test_name: public pages never point at internal specs, plans or repositories
       file: apps/agent-harbor.com/test/security-pages.test.tsx
       description: The landing, brief, home and support pages and both LLM guides name no specs/ or milestones/ path, no milestone or status file, no internal repository and no plan identifier
-      status: passing 2026-12-10 027e8f1b7f
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
     - test_name: an export with no pages is an error, not a pass
       file: apps/agent-harbor.com/test/verify-built-site.test.tsx
       description: verify-built-site refuses an output directory with no exported pages instead of reporting zero problems
-      status: passing 2026-12-10 027e8f1b7f
-      negative_control: Failed on 8b04fbffd0, which reported 0 problems
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
+      negative_control: Failed before "fix(website): correct the security claims a review found unbacked", which reported 0 problems
+    - test_name: the pages make none of the claims found unbacked in the landing review
+      file: apps/agent-harbor.com/test/security-pages.test.tsx
+      description: No seccomp layer; credential hiding is Linux's six named directories; Windows is a guard against mistakes with a loopback network default and no limits; the brief's boundary claim is scoped to Linux and macOS; rootless Podman is placed under ah sandbox; no CPU fair share
+      status: passing 2026-12-10 on "fix(website): state only the sandbox behaviour each platform ships"
+      negative_control: Before the change, 4 of 23 tests in security-pages.test.tsx failed: this one, the Linux-label test (limit and credential rows), the earlier review test (AppContainer as opt-in) and the forbidden-phrase list test (no pattern yet for the Job Object, AppContainer and kernel phrasings)
 
 *** Implementation Details
     - The marketing site is apps/agent-harbor.com (Next.js static export); agent-harbor-public is the generated public mirror and was not edited. The plan's `agent-harbor-public/` paths name the mirror.
@@ -144,7 +149,8 @@
     - Claims were checked against agents at c36e12b57c. Interactive approval of individual file accesses is presented as Planned: sandbox-seccomp has the user-notification handler with ADDFD injection, but `ah sandbox` and `ah agent start` wire no supervisor client (Local-Sandboxing-on-Linux marks the dynamic read allow-list supervisor in progress). Runtime domain approval (`--allow-dynamic-domains`, egress broker) is presented as shipped; brokered-profile arming is not mentioned. The default dynamic posture does not remount the host read-only, so only static mode is described as a read-only host. Browser-profile hiding is stated for Linux only. Numbers come from the host-relative defaults (80% of memory, 256 processes per CPU); no snapshot timing is claimed, since no benchmark records one. `--allow-kvm`, the Docker API, nested sandboxes and the Sudo Broker are left out: each is approved-but-unshipped or not wired to the sandbox launch.
     - Legacy terminology is defined by the glossary's former names and the CLI reference's deprecated flags (AgentFS, --sandbox-type, Bubblewrap as Agent Harbor's engine, Secure-Dynamic, access point, enrolled agent); scripts/site-checks.ts lists them with the unbacked claims (superlatives, absolute guarantees, unmeasured timings). The home page's sandbox card lost "<10ms CoW Fork", "10x faster", ">100x less disk" and "Ephemeral Containerization"; llms.txt and llms-full.txt use --sandbox-profile.
     - `public_website_build_verification` is a Justfile recipe: next build, `yarn verify:site` (scripts/verify-built-site.ts over out/: internal links, anchors, forbidden phrases outside scripts) and lychee --offline over every exported page with extension-less paths remapped to `<path>.html`.
-    - A review of the first version (one reviewer, with the diff, the milestone and the specs) found claims the code does not back; each is corrected and pinned by a test: no "no root daemon / no setuid helper" claim (the snapshots daemon is privileged and required for copy-on-write branches on Linux and macOS; fusermount3 and newuidmap are setuid); the allowlist, egress broker, rootless containers and per-session namespaces are labelled Linux only (macOS and Windows refuse allowlist and brokered egress); Windows is described as Detours interposition by default with AppContainer as an opt-in mode, and "kernel-enforced" is gone; the Git provider is a worktree, not copy-on-write; the default network names the agent's own model endpoint instead of "network off"; macOS is not credited with resource limits; Bubblewrap's --tmpfs/--overlay are credited as partial.
+    - A review of the first version (one reviewer, with the diff, the milestone and the specs) found claims the code does not back; each is corrected and pinned by a test: no "no root daemon / no setuid helper" claim (the snapshots daemon is privileged and required for copy-on-write branches on Linux and macOS; fusermount3 and newuidmap are setuid); the allowlist, egress broker, rootless containers and per-session namespaces are labelled Linux only (macOS and Windows refuse allowlist and brokered egress); "kernel-enforced" is gone; the Git provider is a worktree, not copy-on-write; the default network names the agent's own model endpoint instead of "network off"; macOS is not credited with resource limits; Bubblewrap's --tmpfs/--overlay are credited as partial.
+    - The landing review of the combined M2+M3 unit (2026-12-10) found more claims the code does not back, re-checked at agents 3f2dea326c and corrected: no seccomp filter runs on any normal launch path, so the architecture overview has a Privileges layer (no capabilities, no_new_privs) instead; credential hiding is Linux's six directories, named, with other tokens and environment variables stated as readable (macOS agent launches deny only the Keychains, Windows agent launches turn the file hooks off); Windows is Detours hooks in the sandboxed processes plus a session Job Object that sets no limits, with no selectable AppContainer mode and the host's loopback as its network default, and is called a guard against mistakes, not a boundary against hostile code; rootless Podman is placed under `ah sandbox --allow-containers` (agent launches hide /dev/fuse); the limit and credential rows carry the Linux label; no CPU fair share (cpu.weight is never written); static mode is labelled Linux; the LLM guides and the home badge drop "kernel-enforced", "Kernel sandboxes" and "kernel/VM sandboxing". site-checks.ts bans Job Object limit claims, AppContainer as an opt-in mode and kernel-enforced or kernel sandboxes, each with its removed phrasing as a negative control.
     - The internal-pointer check matches a `milestones/` path, not the bare word: the home page names milestones among the artifacts `ah plan` and a session produce, which is product vocabulary.
     - Side fix: tests/fixtures/public-channels/website-downloads-rendered.html is excluded from prettier and regenerated, so release-messaging.test.tsx's byte comparison passes again.
 
@@ -168,6 +174,7 @@
     - [ ] Publish: fast-forward live-marketing-website once this lands (not done by the driver).
     - [ ] Decision: M1's talking points (docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md) present as shipped what the public pages present as planned or leave out: interactive file-access approval with descriptor injection, "< 10 ms" snapshots, cloud-metadata default deny, cryptographic auditability and the Sudo Broker in the sandbox. Should the talking points be corrected to match (owner)?
     - [ ] When the dynamic-mode supervisor ships, flip `file-access-approval` in comparison-data.ts to shipped; the test pinning it as planned then needs the same change.
+    - [ ] Runtime check (landing review finding 14, held by the docs side): in dynamic mode /sys/fs/cgroup is not sealed (crates/sandbox-fs/src/policy.rs:326-336), so a workload may be able to raise its own memory.max. The site no longer says "Limits it cannot exceed"; if the check confirms it, the pillar and the brief should say the ceilings are not tamper-proof in dynamic mode.
     - [ ] Docs tier (M3): the docs site's sandboxing page still uses --sandbox-type and lists I/O throttling, which the Linux sandbox refuses; the landing page links to it.
 
 ** M3: Developer User Documentation & Architecture Guides
