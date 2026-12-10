@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use crate::email::MAX_MESSAGE_BYTES;
 use crate::email::imap::{ImapApi, MailboxState};
 use crate::error::AdapterError;
 
@@ -17,8 +18,10 @@ pub enum ImapCall {
     Examine(String),
     /// `UID SEARCH UID <after+1>:*`.
     Search(u32),
-    /// `UID FETCH`.
-    Fetch(Vec<u32>),
+    /// `UID FETCH <uids> (UID RFC822.SIZE)`.
+    Sizes(Vec<u32>),
+    /// `UID FETCH <uid>` of one message's body.
+    Fetch(u32),
 }
 
 #[derive(Debug, Default)]
@@ -106,12 +109,23 @@ impl ImapApi for MockImapApi {
         self.with_selected(|m| m.messages.keys().copied().filter(|uid| *uid > after).collect())
     }
 
-    async fn fetch(&self, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, AdapterError> {
-        self.record(ImapCall::Fetch(uids.to_vec()));
+    async fn sizes(&self, uids: &[u32]) -> Result<BTreeMap<u32, u32>, AdapterError> {
+        self.record(ImapCall::Sizes(uids.to_vec()));
         self.with_selected(|m| {
             uids.iter()
-                .filter_map(|uid| m.messages.get(uid).map(|raw| (*uid, raw.clone())))
+                .filter_map(|uid| {
+                    let raw = m.messages.get(uid)?;
+                    Some((*uid, u32::try_from(raw.len()).unwrap_or(u32::MAX)))
+                })
                 .collect()
+        })
+    }
+
+    async fn fetch(&self, uid: u32, _size: u32) -> Result<Option<Vec<u8>>, AdapterError> {
+        self.record(ImapCall::Fetch(uid));
+        // As a server answers `BODY.PEEK[]<0.N>`: at most the bound.
+        self.with_selected(|m| {
+            m.messages.get(&uid).map(|raw| raw[..raw.len().min(MAX_MESSAGE_BYTES)].to_vec())
         })
     }
 }

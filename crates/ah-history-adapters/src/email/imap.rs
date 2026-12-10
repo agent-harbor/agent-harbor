@@ -13,14 +13,16 @@
 //! ([`super::parse_mail`]).
 //!
 //! **Bound.** Nothing else bounds what an IMAP server sends (the HTTP
-//! adapters bound each response as it is read), so the adapter asks for a
-//! message's size before its bytes: `UID FETCH <uid> (UID RFC822.SIZE)`
-//! (RFC 9051 § 7.5.2), then `BODY.PEEK[]` for a message within
-//! [`MAX_MESSAGE_BYTES`] and the partial fetch `BODY.PEEK[]<0.N>`
-//! (RFC 9051 § 6.4.5) of its first [`MAX_MESSAGE_BYTES`] for a larger one,
-//! so its headers still thread it. Each message is fetched in a command of
-//! its own and parsed before the next is fetched, so neither a message nor
-//! a page holds more than the bound in raw bytes.
+//! adapters bound each response as it is read), so the adapter asks for the
+//! page's sizes before any message's bytes, in one command (`UID FETCH
+//! <uids> (UID RFC822.SIZE)`, RFC 9051 § 7.5.2: a size carries no literal),
+//! then fetches each message in a command of its own: `BODY.PEEK[]` within
+//! [`MAX_MESSAGE_BYTES`], and the partial fetch `BODY.PEEK[]<0.N>`
+//! (RFC 9051 § 6.4.5) of its first [`MAX_MESSAGE_BYTES`] above it, so its
+//! headers still thread it. Each message is parsed before the next is
+//! fetched, so neither a message nor a page holds more than the bound in
+//! raw bytes. A message read in part says so at the start of its body
+//! ([`partial_note`]): the stored message has no field for it.
 //!
 //! **Position.** Per mailbox, its `UIDVALIDITY` and the highest UID read; a
 //! page is up to [`MESSAGES_PER_PAGE`] messages of the current mailbox. A
@@ -71,12 +73,16 @@ pub trait ImapApi: Send + Sync {
     async fn examine(&self, mailbox: &str) -> Result<MailboxState, AdapterError>;
     /// `UID SEARCH UID <after+1>:*` in the examined mailbox, ascending.
     async fn uids_after(&self, after: u32) -> Result<Vec<u32>, AdapterError>;
-    /// The messages `uids` of the examined mailbox, each at most
-    /// [`MAX_MESSAGE_BYTES`]: their `RFC822.SIZE` first, then each one in a
-    /// command of its own, `BODY.PEEK[]` within the bound and
-    /// `BODY.PEEK[]<0.N>` (its first [`MAX_MESSAGE_BYTES`]) above it. A
-    /// message the server no longer holds is left out.
-    async fn fetch(&self, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, AdapterError>;
+    /// `UID FETCH <uids> (UID RFC822.SIZE)` in the examined mailbox: each
+    /// message's size in octets, by UID. A message the server no longer
+    /// holds is left out.
+    async fn sizes(&self, uids: &[u32]) -> Result<BTreeMap<u32, u32>, AdapterError>;
+    /// Message `uid` of the examined mailbox, of `size` octets (from
+    /// [`ImapApi::sizes`]), in a command of its own: `UID FETCH <uid> (UID
+    /// BODY.PEEK[])` within [`MAX_MESSAGE_BYTES`], else `UID FETCH <uid>
+    /// (UID BODY.PEEK[]<0.N>)`, its first [`MAX_MESSAGE_BYTES`] octets.
+    /// `None` when the server returned no body for it.
+    async fn fetch(&self, uid: u32, size: u32) -> Result<Option<Vec<u8>>, AdapterError>;
 }
 
 /// The byte stream under a session.
@@ -254,56 +260,65 @@ impl ImapApi for RealImapApi {
         .await
     }
 
-    async fn fetch(&self, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, AdapterError> {
+    async fn sizes(&self, uids: &[u32]) -> Result<BTreeMap<u32, u32>, AdapterError> {
         if uids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(BTreeMap::new());
         }
-        let uids = uids.to_vec();
+        let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let wanted = uids.to_vec();
         self.with_session(move |session| {
             Box::pin(async move {
-                let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                let sizes: BTreeMap<u32, u32> =
-                    fetch_each(session, &set, "(UID RFC822.SIZE)", |fetch| {
-                        Some((fetch.uid?, fetch.size?))
-                    })
-                    .await?
-                    .into_iter()
-                    .collect();
-                let mut out = Vec::new();
-                for uid in uids {
-                    // A message expunged since the search has no size.
-                    let Some(size) = sizes.get(&uid) else {
-                        continue;
-                    };
-                    let query = body_query(*size);
-                    // Only this message's response: a server may add
-                    // unsolicited ones (RFC 9051 § 7.5.2).
-                    let bodies = fetch_each(session, &uid.to_string(), &query, |fetch| {
-                        if fetch.uid? != uid {
-                            return None;
-                        }
-                        fetch.body().map(<[u8]>::to_vec)
-                    })
-                    .await?;
-                    if let Some(body) = bodies.into_iter().next() {
-                        out.push((uid, body));
+                let sizes = fetch_each(session, &set, "(UID RFC822.SIZE)", |fetch| {
+                    let uid = fetch.uid?;
+                    // Only the UIDs asked for: a server may add unsolicited
+                    // FETCH responses (RFC 9051 § 7.5.2).
+                    wanted.contains(&uid).then_some((uid, fetch.size?))
+                })
+                .await?;
+                Ok(sizes.into_iter().collect())
+            })
+        })
+        .await
+    }
+
+    async fn fetch(&self, uid: u32, size: u32) -> Result<Option<Vec<u8>>, AdapterError> {
+        self.with_session(move |session| {
+            Box::pin(async move {
+                let bodies = fetch_each(session, &uid.to_string(), &body_query(size), |fetch| {
+                    // Only this message's response (see `sizes`).
+                    if fetch.uid? != uid {
+                        return None;
                     }
-                }
-                Ok(out)
+                    fetch.body().map(<[u8]>::to_vec)
+                })
+                .await?;
+                Ok(bodies.into_iter().next())
             })
         })
         .await
     }
 }
 
+/// Whether a message of `size` octets is above [`MAX_MESSAGE_BYTES`], so
+/// only its first [`MAX_MESSAGE_BYTES`] are read.
+fn read_in_part(size: u32) -> bool {
+    !usize::try_from(size).is_ok_and(|size| size <= MAX_MESSAGE_BYTES)
+}
+
+/// The note that opens the body of a message read in part, so it does not
+/// pass for the whole message.
+pub fn partial_note(size: u32) -> String {
+    format!("[Only the first {MAX_MESSAGE_BYTES} of this message's {size} bytes were read.]")
+}
+
 /// The fetch items of one message's body: whole within
 /// [`MAX_MESSAGE_BYTES`], else its first [`MAX_MESSAGE_BYTES`] octets
 /// (RFC 9051 § 6.4.5, `BODY[]<origin.octets>`).
 fn body_query(size: u32) -> String {
-    if usize::try_from(size).is_ok_and(|size| size <= MAX_MESSAGE_BYTES) {
-        "(UID BODY.PEEK[])".to_string()
-    } else {
+    if read_in_part(size) {
         format!("(UID BODY.PEEK[]<0.{MAX_MESSAGE_BYTES}>)")
+    } else {
+        "(UID BODY.PEEK[])".to_string()
     }
 }
 
@@ -443,21 +458,36 @@ impl<A: ImapApi> ImapAdapter<A> {
                 position.mailbox += 1;
                 continue;
             }
-            // One message at a time, parsed before the next is fetched, so
-            // the page holds at most one raw message.
-            for wanted in &batch {
-                for (uid, raw) in self.api.fetch(std::slice::from_ref(wanted)).await? {
-                    let fallback = format!("{mailbox}/{}/{uid}", state.uid_validity);
-                    let Some(mail) = readable(
-                        PLATFORM,
-                        &fallback,
-                        parse_mail(PLATFORM, &raw, &fallback, None),
-                    )?
-                    else {
-                        continue;
+            // The page's sizes in one command, then one message at a time,
+            // parsed before the next is fetched, so the page holds at most
+            // one raw message.
+            let sizes = self.api.sizes(&batch).await?;
+            for uid in &batch {
+                // A message expunged since the search has no size.
+                let Some(&size) = sizes.get(uid) else {
+                    continue;
+                };
+                let Some(raw) = self.api.fetch(*uid, size).await? else {
+                    continue;
+                };
+                let fallback = format!("{mailbox}/{}/{uid}", state.uid_validity);
+                let Some(mut mail) = readable(
+                    PLATFORM,
+                    &fallback,
+                    parse_mail(PLATFORM, &raw, &fallback, None),
+                )?
+                else {
+                    continue;
+                };
+                if read_in_part(size) {
+                    // First, where bounding the body cannot cut it off.
+                    mail.body = if mail.body.is_empty() {
+                        partial_note(size)
+                    } else {
+                        format!("{}\n\n{}", partial_note(size), mail.body)
                     };
-                    mails.push((mail.thread.clone(), mail));
                 }
+                mails.push((mail.thread.clone(), mail));
             }
             if let Some(last) = batch.last() {
                 progress.last_uid = progress.last_uid.max(*last);

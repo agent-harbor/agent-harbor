@@ -343,20 +343,16 @@ async fn imap_pages_by_uid_and_survives_a_uidvalidity_change() {
     let thread = find(&all, "root@mail.example");
     assert_eq!(thread.messages.len(), 2, "the Sent reply joined its thread");
     assert_eq!(thread.messages[1].role, HistoryAuthorRole::SelfUser);
-    let fetched: Vec<Vec<u32>> = adapter
+    let fetched: Vec<u32> = adapter
         .api()
         .calls()
         .into_iter()
         .filter_map(|c| match c {
-            ImapCall::Fetch(uids) => Some(uids),
+            ImapCall::Fetch(uid) => Some(uid),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        fetched,
-        [vec![4], vec![9], vec![2]],
-        "each message fetched once, in pages"
-    );
+    assert_eq!(fetched, [4, 9, 2], "each message fetched once, in pages");
 
     adapter.api().set_uid_validity("INBOX", 77);
     store
@@ -538,14 +534,16 @@ async fn the_real_imap_client_reads_a_mailbox() {
 }
 
 /// The real IMAP client never asks for a message whole before it knows its
-/// size: it fetches `RFC822.SIZE` first, then each message in a command of
-/// its own, a message within the bound whole (`BODY.PEEK[]`) and one above
-/// it only up to the bound (`BODY.PEEK[]<0.N>`), so a server holding a
-/// message larger than `MAX_MESSAGE_BYTES` never sends more than the bound
-/// for it, and the message is still threaded by its headers.
+/// size: it fetches the page's `RFC822.SIZE`s first, in one command, then
+/// each message in a command of its own, a message within the bound whole
+/// (`BODY.PEEK[]`) and one above it only up to the bound
+/// (`BODY.PEEK[]<0.N>`), so a server holding a message larger than
+/// `MAX_MESSAGE_BYTES` never sends more than the bound for it; the message
+/// is still threaded by its headers, and its body says it was read in part.
 #[tokio::test]
 async fn the_real_imap_client_never_fetches_a_message_above_the_bound_whole() {
     use ah_history_adapters::email::MAX_MESSAGE_BYTES;
+    use ah_history_adapters::email::imap::partial_note;
     // An oversized literal: its headers, then a body that takes it past the
     // bound.
     let mut oversized = mail(
@@ -558,6 +556,7 @@ async fn the_real_imap_client_never_fetches_a_message_above_the_bound_whole() {
     let line = format!("{}\r\n", "x".repeat(76));
     oversized.push_str(&line.repeat(MAX_MESSAGE_BYTES / line.len() + 1024));
     assert!(oversized.len() > MAX_MESSAGE_BYTES);
+    let oversized_size = u32::try_from(oversized.len()).expect("size");
     let (port, log) = scripted_imap(
         "fixture-imap-password",
         vec![(4, root_mail()), (5, oversized)],
@@ -586,8 +585,22 @@ async fn the_real_imap_client_never_fetches_a_message_above_the_bound_whole() {
             "each body is fetched in a command of its own: {fetch}"
         );
     }
-    let position = |needle: &str| fetches.iter().position(|c| c.contains(needle));
-    let sized = position("RFC822.SIZE").expect("RFC822.SIZE fetched");
+    let sizing: Vec<usize> = fetches
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.contains("RFC822.SIZE"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        sizing.len(),
+        1,
+        "the page's sizes come in one command: {fetches:?}"
+    );
+    let sized = sizing[0];
+    assert!(
+        fetches[sized].starts_with("UID FETCH 4,5 ") && !fetches[sized].contains("BODY"),
+        "the size command names the whole page and fetches no body: {fetches:?}"
+    );
     let whole = |uid: u32| {
         fetches
             .iter()
@@ -627,6 +640,25 @@ async fn the_real_imap_client_never_fetches_a_message_above_the_bound_whole() {
         .find(|c| c.messages[0].message.body.contains("heron survey"))
         .expect("the oversized message is threaded by its headers");
     assert_eq!(huge.conversation.title, "Heron budget");
+    assert!(
+        huge.messages[0]
+            .message
+            .body
+            .find(&partial_note(oversized_size))
+            .is_some_and(|note| huge.messages[0].message.body.find("heron survey") > Some(note)),
+        "a message read in part says so before its text: {:?}",
+        huge.messages[0].message.body.get(..200)
+    );
+    let whole_message = page
+        .conversations
+        .iter()
+        .find(|c| c.conversation.id != huge.conversation.id)
+        .expect("the message within the bound");
+    assert!(
+        !whole_message.messages[0].message.body.contains("were read."),
+        "a message read whole carries no note: {}",
+        whole_message.messages[0].message.body
+    );
 }
 
 fn at(seconds: i64) -> chrono::DateTime<chrono::Utc> {
