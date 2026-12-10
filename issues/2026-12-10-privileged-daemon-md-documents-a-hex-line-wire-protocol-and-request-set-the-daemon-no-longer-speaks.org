@@ -1,0 +1,70 @@
+#+TITLE: Privileged-Daemon.md documents a hex-line wire protocol and request set the daemon no longer speaks
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs/Sandboxing/Privileged-Daemon.md § Wire protocol; crates/ah-fs-snapshots-daemon/src/server.rs (=handle_client=, =process_request=); crates/ah-fs-snapshots-daemon/src/client.rs
+  :spec: specs/Sandboxing/Privileged-Daemon.md § Wire protocol (Encoding, Request types, Response types)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Encoding: the client and the server frame each message as a 4-byte
+    big-endian length followed by the SSZ bytes (=server.rs= "Read
+    length-prefixed binary SSZ request: [4-byte BE length][SSZ bytes]";
+    =client.rs= writes =(len as u32).to_be_bytes()=). Nothing hex-encodes
+    or splits on newlines.
+  - Requests: the table lists 18 variants. The daemon also handles
+    =RunElevated=, =RegisterDecisionToken=, =CreateZfsOwned=,
+    =SnapshotZfsOwned=, =CloneZfsOwned=, =DeleteZfsOwned=,
+    =UnmountZfsOwned=, =DeleteZfsExact=, =UnmountZfsExact=,
+    =ConfirmZfsAbsentExact=, =PrepareZfsCloneTeardownExact=,
+    =RenewZfsLease=, =ValidateZfsDataset=, =ValidateZfsOwnedProtocol=,
+    =ValidateZfsOwnedCreateProtocol=, =ZfsListSnapshot=,
+    =QgroupShowBtrfs=, =RecoverAgentHarborFsWedge= and =ResetFskit=, none
+    of them in the table.
+  - The table's =SnapshotZfs=, =CloneZfs=, =DeleteZfs=,
+    =SetMountpointZfs= and =UnmountZfs= are refused ("legacy unowned ZFS
+    mutation request is disabled; use an owned ZFS request").
+  - § Privileged operations lists =zfs snapshot/clone/destroy -r= as what
+    those requests do.
+
+  The same document already relies on =RunElevated= and
+  =RegisterDecisionToken= in § Requested identities, so it contradicts
+  its own protocol table. Sudo-Broker.md cites this table as the reused
+  substrate.
+
+* Expected
+
+  The spec describes the daemon's protocol as it is: its framing, every
+  request it accepts and what each does, and which legacy requests it
+  refuses. A client written from the spec today cannot talk to the
+  daemon.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Privileged-Daemon.md:103-150 (§ Wire protocol), :154-162 (§ Privileged operations), :82-92 (=RegisterDecisionToken=, =RunElevated= named).
+  - crates/ah-fs-snapshots-daemon/src/server.rs:1634-1660 (length-prefixed read), :1701 (length-prefixed reply), :2175-2182 (legacy ZFS refusal).
+  - crates/ah-fs-snapshots-daemon/src/client.rs:381, :407 (client framing).
+  - =rg -o 'Request::[A-Z][A-Za-z]+' crates/ah-fs-snapshots-daemon/src/server.rs | sort -u= for the handled set.
+
+* Related
+
+  - issues/2026-12-10-privileged-daemon-md-gives-a-tmp-socket-path-mode-0666-and-no-group-gate-that-the-daemon-and-fs-snapshots-overview-replaced.org (stale socket section of the same spec).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test that reads the request table out of Privileged-Daemon.md and
+  compares it with the =Request= enum's variants (the pattern the
+  halt-mechanism catalogue uses) fails today with the 19 missing names.
+  Negative control: after the table is corrected the test passes.

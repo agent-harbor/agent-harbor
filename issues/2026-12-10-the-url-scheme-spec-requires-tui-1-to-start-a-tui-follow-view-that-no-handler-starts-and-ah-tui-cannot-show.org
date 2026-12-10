@@ -51,6 +51,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   With the app running, open =agent-harbor://task/<id>?tui=1=. Check: a
   terminal with a TUI following =<id>= appears, or an existing one is focused.
   Today only the task page opens and the main log shows "TUI launch requested

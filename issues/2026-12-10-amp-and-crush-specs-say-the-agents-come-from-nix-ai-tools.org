@@ -1,0 +1,42 @@
+#+TITLE: Amp.md and Crush.md say both agents come from nix-ai-tools in flake.nix; the dev shell takes them from nixpkgs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: nix/package-sets/tools.nix (=reviewCodingAgents=, =aiCodingAgents=); nix/package-sets/rust-toolchain.nix (nixpkgs-agents overlay)
+  :spec: specs/3rd-Party-Agents/Amp.md § Installation / § Integration with Agent Harbor; specs/3rd-Party-Agents/Crush.md § Installation Methods / § Integration with Agent Harbor
+  :severity: low -- documentation only; the instructions name a flake input that does not exist
+  :END:
+
+* Observed
+
+  =flake.nix= has no =nix-ai-tools= input. The dev shell ships
+  =pkgs.amp-cli= from the =nixpkgs-agents= overlay (nix/package-sets/tools.nix:1318-1323@0abed1535a,
+  nix/package-sets/rust-toolchain.nix:29-52@0abed1535a) and =pkgs.crush= from nixpkgs on
+  non-Darwin hosts only (nix/package-sets/tools.nix:1338@0abed1535a:
+  =++ pkgs.lib.optional (!isDarwin) pkgs.crush=).
+
+* Expected
+
+  specs/3rd-Party-Agents/Amp.md:19,591,597,605@0abed1535a: "nix-ai-tools: Available as =amp=
+  package", "added to Agent Harbor's flake.nix", =nix run github:numtide/nix-ai-tools#amp=,
+  "Available in flake.nix: Yes, via =nix-ai-tools.packages.${system}.amp=".
+
+  This contradicts specs/3rd-Party-Agents/Amp-Recording-Notes.md:14-17@0abed1535a: "Use
+  =pkgs.amp-cli= ... sourced from =nixpkgs-agents=, not =pkgs.amp=".
+
+  specs/3rd-Party-Agents/Crush.md:12-13,206,241,245@0abed1535a: "nix-ai-tools: Available as
+  =crush= package", "Not in nixpkgs", "added to Agent Harbor's flake.nix", "via
+  =nix-ai-tools.packages.${system}.crush=". Crush is in nixpkgs and is not in the macOS shell.
+
+* Evidence
+
+  Code reading: =grep -n nix-ai-tools flake.nix flake.lock= finds nothing. Fix the four
+  places in Amp.md and the five in Crush.md to name =pkgs.amp-cli= (nixpkgs-agents) and
+  =pkgs.crush= (Linux only).
+
+* Related
+
+  specs/3rd-Party-Agents/Amp-Recording-Notes.md § Packaging note.

@@ -1,0 +1,40 @@
+#+TITLE: The executor badge shows "No executors" when the fleet summary cannot be read
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/layout/ExecutorSummary.tsx= (=fetchExecutorSummary=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-38, § 2.7 Secondary dashboard views
+  :severity: high -- a read failure is presented as a confirmed empty fleet, the exact confusion DASH-38 forbids
+  :END:
+
+* Observed
+
+  =fetchExecutorSummary= catches any error and returns =EMPTY_EXECUTOR_SUMMARY= (={ total: 0, available: 0, byOs: {} }=)
+  (=webui/app/src/components/layout/ExecutorSummary.tsx:25-37@0abed1535a=); the dropdown's fallback is then
+  =<p ...>No executors</p>= (line 76) and the badge shows the =0/0= count with the hollow ○ glyph.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:244-247@0abed1535a (DASH-38): ""No executors" means the summary was read and counts none: a summary that cannot be read shows "Executors unavailable" on the badge and in the dropdown, never the empty state."
+
+* Evidence
+
+  =grep -rn "Executors unavailable" webui/= finds nothing. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  A red test already pins this defect:
+  =webui/app/src/components/layout/ExecutorSummary.test.tsx= ("says the summary is
+  unavailable, not that there are no executors, when the endpoint fails", an =it.fails=
+  added in c7164afdb4 on 2026-12-05). No issue or milestone tracks it, so nothing makes
+  it turn green; the fix turns that =it.fails= into a plain =it=.
+
+
+  vitest on =ExecutorSummary= with a =read= that rejects: expect "Executors unavailable" on the badge's label and in the open dropdown, and no "No executors".
+
+* Related
+
+  =ExecutorSummary.test.tsx= has no failing-read case.

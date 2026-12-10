@@ -1,0 +1,42 @@
+#+TITLE: Expanded output in the feed grows without bound and only pipeline stages offer "Open full output"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/expansion.ts= (=shownLines=), =webui/shared/src/components/activity-feed/code-lines.css= (=.af-code-scroll=), =ActivityFeedView.tsx= (=Output=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-25, § 2.3 Row kinds
+  :severity: medium -- expanding a long tool output inserts thousands of lines into the feed column
+  :END:
+
+* Observed
+
+  =shownLines= (=expansion.ts:94-106@0abed1535a=) returns =item.allLines=
+  when the row is expanded; =Output= (=ActivityFeedView.tsx:579-631@0abed1535a=)
+  renders every line through =CodeLines=. =.af-code-scroll=
+  (=code-lines.css:83-89@0abed1535a=) is =overflow-x: auto; overflow-y: hidden=
+  with no =max-height=. The only "Open full output" is in the pipeline stage
+  panel (=StagePanel.tsx:211@0abed1535a=); a Read/Grep/single-command output
+  has no route to the =OutputInspectionModal=.
+
+* Expected
+
+  =specs/Design-System/WebUI/activity-feed.md:270-274@0abed1535a= (FEED-25):
+  "expanded output scrolls inside its block past 400 lines (default) with the
+  block's own quiet scrollbar, and offers "Open full output" (the
+  =OutputInspectionModal=) for anything longer."
+
+* Evidence
+
+  Inferred from code reading; =grep -n "max-height" webui/shared/src/components/activity-feed/code-lines.css= finds none; =grep -rn "Open full output\|OutputInspection" webui/shared/src/components/activity-feed= finds only StagePanel.
+
+* Reproduction / test idea
+
+  vitest: a tool row with 2,000 output lines, expanded; assert the block's
+  computed height ≤ 400 × line height and it scrolls, and that an "Open full
+  output" control opens the inspection modal.
+
+* Related
+
+  FEED-24 / FST-B-24 gutter contradiction draft of this audit.

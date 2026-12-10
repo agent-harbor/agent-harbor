@@ -48,6 +48,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   With a running local daemon that holds a share =<id>= with token =<t>= and no
   =remote-server= configured, run =ah open 'agent-harbor://shared/<id>?st=<t>'=
   in a terminal. Check: it joins against the local daemon's origin. Today it

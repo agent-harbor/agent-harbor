@@ -1,0 +1,35 @@
+#+TITLE: The password+passkey flow never names its step ("Step 2 of 2: confirm with your passkey")
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/PasswordSignInView.tsx=, =webui/shared/src/components/sign-in/PasskeySignInView.tsx=
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-22, § 2.3 Passkey sign-in
+  :severity: low -- copy; the success of step 1 is already stated
+  :END:
+
+* Observed
+
+  While the passkey prompt is pending, the password page shows "Password accepted. Confirm with your passkey to
+  finish signing in." (webui/shared/src/components/sign-in/PasswordSignInView.tsx:145-149@0abed1535a). The passkey
+  page in both-factors mode says "This hub requires your password and a passkey." (PasskeySignInView.tsx:84). No
+  text names a step number.
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:120-121@0abed1535a (AUTH-22): "Both-factors page: the step is named ("Step 2 of
+  2: confirm with your passkey") so the user knows the password step succeeded."
+
+* Evidence
+
+  =grep -rni "step 2" webui/shared/src/components/sign-in webui/app/src/pages/sign-in= finds nothing. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =pages-sign-in--password-then-passkey-prompt=: expect text "Step 2 of 2".
+
+* Related
+
+  spec-audit.md AUTH-22 records that WSIGN-AREQ2 is silent on this (spec gap, not this implementation gap).

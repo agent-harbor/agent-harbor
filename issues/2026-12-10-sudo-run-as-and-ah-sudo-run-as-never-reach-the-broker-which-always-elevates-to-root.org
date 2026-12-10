@@ -1,0 +1,55 @@
+#+TITLE: --sudo-run-as and AH_SUDO_RUN_AS never reach the broker, which always elevates to root
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/agent/sudo.rs (=SudoSettings::run_as=, broker construction); crates/ah-sudo-broker/src/parse.rs (=parse_sudo=, =parse_passthrough=)
+  :spec: specs/Sandboxing/Sudo-Broker.md § Launch flags (=--sudo-run-as=)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =SudoSettings.run_as= is resolved from =--sudo-run-as=,
+  =AH_SUDO_RUN_AS= and =sudo.run-as=, and =env_vars= exports it into the
+  agent's environment. Nothing passes it to the broker: =BrokerConfig=
+  has no run-as field. The parser starts every invocation from
+  =RunAsIdentity::Root= (=parse_sudo=, =parse_windows=) and the
+  =request-sudo= path (=parse_passthrough=) is always =Root=. No code
+  reads =AH_SUDO_RUN_AS= back. A user who sets =--sudo-run-as builder=
+  to keep elevations off root still has every =sudo cmd= run as root.
+
+* Expected
+
+  Sudo-Broker.md § Launch flags: =--sudo-run-as <user>= / =sudo.run-as= /
+  =AH_SUDO_RUN_AS=, "Default elevation identity (default
+  =root=/=Administrator=)." An invocation without =-u= runs as that
+  identity.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Sudo-Broker.md:424.
+  - crates/ah-cli/src/agent/sudo.rs:96, :124, :133 (resolution), :482-490 (broker built without it), :615 (exported only).
+  - crates/ah-sudo-broker/src/parse.rs (=parse_sudo=: =let mut run_as = RunAsIdentity::Root=; =parse_passthrough=: =RunAsIdentity::Root=).
+  - =rg -n AH_SUDO_RUN_AS crates= finds no reader besides the settings resolution and tests.
+
+* Related
+
+  - issues/2026-12-10-ah-agent-start-never-passes-sudo-use-daemon-to-the-in-process-broker-so-no-sudo-daemon-cannot-select-the-sudo-backend.org (same construction site).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah agent start --sudo-run-as nobody --allowed-sudo-commands 'id *'=
+  with =AH_SUDO_REAL_SUDO= pointing at a fake sudo that logs its argv;
+  the agent runs =sudo id -u=. Expect the log to show =-u nobody=; today
+  it shows no =-u=. Negative control: =sudo -u nobody id -u= logs
+  =-u nobody= today.

@@ -1,0 +1,69 @@
+#+TITLE: The Vault auth token of a vault-identity enrollment is taken on argv and stored in plaintext in the group-readable enrollment registry
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-enroll-config/src/lib.rs; crates/ah-cli/src/enroll/mod.rs; crates/ah-cli/src/server/enrollment_pool.rs; specs/Credentials-Integration-Guide.md §3.3
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - =crates/ah-cli/src/enroll/mod.rs:122-123@0abed1535a29=
+    (=OperatorEnrollmentArgs::identity_vault_token=):
+    =#[arg(long = "identity-vault-token")] pub identity_vault_token: Option<String>=
+    — the only way to give the token; there is no =-file= or env form
+    (unlike =--bootstrap-token-file=), so it sits in argv / shell history.
+  - =crates/ah-enroll-config/src/lib.rs:197-203@0abed1535a29=
+    (=EnrollmentEntry::identity_vault_token=, serialized as
+    =identity-vault-token=) persists it verbatim in =enrollments.toml=.
+  - =crates/ah-enroll-config/src/lib.rs:590@0abed1535a29=
+    (=EnrollmentRegistry::save_atomic=): the registry is written
+    =from_mode(0o640)= and chgrp'd to =ah-enroll-admin=.
+  - =crates/ah-cli/src/server/enrollment_pool.rs:3917-3930@0abed1535a29=
+    reads it back as =VaultAuthMethod::Token { token }= on every connect.
+
+  Severity: security finding; a token that can mint executor certificates from
+  Vault is readable by every =ah-enroll-admin= member and by any process that
+  can see the command line.
+
+* Expected
+
+  =specs/Credentials-Integration-Guide.md:236-252@0abed1535a29= (§3.3) tells
+  operators to enroll with =--identity-vault-token <vault-token>= and says
+  it is the only option. =specs/Executor-Enrollment.md:281-296= (§2.3.1)
+  makes =enrollments.toml= =0640 ah-enroll:ah-enroll-admin= and says the
+  =ah-enroll= user is "the only principal that can read identity
+  material" (identity files are =0600=). A Vault token authorised for
+  =pki/issue/<role>= is identity material in effect: whoever holds it can
+  issue executor leaf certificates. The guide is silent on where the token
+  lands.
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Code read as cited; =rg identity_vault_token crates/= shows no
+  redaction or separate secret file.
+
+* Related
+
+  specs/Executor-Enrollment.md §2.3.1; specs/CLI/login.md (flag list);
+  Credentials-Integration-Audit.md §6 (Vault PKI wiring).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: enroll with =--identity-provider vault --identity-vault-token T=
+  into a temp state dir, then assert =enrollments.toml= does not contain =T=
+  (fails today) or that the token file is =0600= owned by =ah-enroll=. Fix
+  options: a =--identity-vault-token-file= and storing the token under =<name>/=
+  at =0600=, or documenting the exposure in the guide and Executor-Enrollment
+  §2.3.1.

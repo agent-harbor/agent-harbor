@@ -1,0 +1,70 @@
+#+TITLE: ah extensions info takes no @VERSION and omits the title, readme, options schema and remediation the spec lists; list never shows a disabled Extension's reason
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/extensions/commands.rs= (=info_extra=, =list_extras=), =crates/ah-extensions/src/manage.rs= (=ExtensionInfoData=)
+  :spec: =specs/CLI/extensions.md= "ah extensions info", "ah extensions list"
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =Info { name: String }= (crates/ah-cli/src/extensions/commands.rs:171-174@0abed1535a) is looked up
+  verbatim: =info_extra= (commands.rs:660-670@0abed1535a) calls =store.extension_dir(name)= and falls
+  back to =manage::extension_info(name)= (crates/ah-extensions/src/manage.rs:375@0abed1535a), neither of
+  which parses a =NAME@VERSION= reference, so =ah extensions info foo@1.2.0= looks for an Extension
+  literally named =foo@1.2.0= and fails "not installed in the local store".
+
+  The rendered data is =ExtensionInfoData= (manage.rs:133-160@0abed1535a): name, version, description,
+  privileged, content_address, skills, mcp_servers, credentials, plugins, ui_plugins,
+  active_proxy_plugins, affects_sessions. It has no =title=, no =readme=, no =options= schema, and no
+  disabled / remediation state, although the manifest carries =title= (schema.rs:1803), =readme=
+  (schema.rs:1815) and =options= (schema.rs:1886), and =crates/ah-extensions/src/fragment.rs= defines
+  =extensions.<name>.disabled_reason=, =remediation= and =remediation-file= keys.
+
+  =list_extras= (commands.rs:502-640@0abed1535a) prints each row's name, source, title, description,
+  provides, site packs, enabled/"not enabled" and origin; it never reads the disabled-reason or
+  remediation keys. =grep -rn 'disabled_reason\|remediation' crates/ah-cli/src= returns nothing.
+
+* Expected
+
+  specs/CLI/extensions.md:53-58@0abed1535a ("ah extensions info"):
+
+  #+begin_example
+  ah extensions info <NAME[@VERSION]> [OPTIONS]
+    Show an Extension's manifest: title, readme, skills, MCP servers, plugins, UI plugins,
+    required credentials, options schema, declared capabilities, session effects, and — when
+    the Extension is disabled — its remediation instructions.
+  #+end_example
+
+  specs/CLI/extensions.md:31-33@0abed1535a ("ah extensions list"): "A disabled Extension (whose
+  offered catalog entry was removed) is displayed with its =disabled_reason= and remediation text,
+  never silently dropped."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Code reading of the files above and =grep -rn 'disabled_reason\|remediation' crates/ah-cli/src=
+  (no hits). No issue or milestone records it (=grep -rl 'extensions info' issues milestones=).
+  Inferred from code reading, not run.
+
+* Related
+
+  - Sibling draft: =2026-12-10-ah-extensions-list-has-no-scope-installed-or-active-filter.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  1. =ah extensions info <installed-name>@<its-version>= fails today; expected: the same output as
+     =ah extensions info <installed-name>=.
+  2. With an Extension whose manifest has =title=, =readme= and one =[[options]]= entry,
+     =ah extensions --json info NAME= has no =title=, =readme= or =options= key.
+  3. Set =extensions.NAME.disabled_reason= and =extensions.NAME.remediation= in the user config;
+     neither =ah extensions list= nor =ah extensions info NAME= prints them.

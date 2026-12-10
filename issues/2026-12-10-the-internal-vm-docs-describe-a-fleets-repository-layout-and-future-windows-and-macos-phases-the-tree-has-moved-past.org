@@ -1,0 +1,84 @@
+#+TITLE: The internal VM docs describe a fleets repository layout and future Windows and macOS phases the tree has moved past
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md, specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md, specs/Internal/macOS-Multi-Version-Support.md, specs/Internal/ADR-macOS-Installation-Images.md, nix/vm-recipes/default.nix, crates/ah-harness-vm
+  :spec: specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md § Migration Path, § Project Structure; specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md § M10-M15; specs/Internal/macOS-Multi-Version-Support.md § Component Architecture
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - Layout. The tree has no =nix/vm-recipes/lib/=, =nix/vm-recipes/builders/= or
+    =nix/vm-recipes/configs/=; =nix/vm-recipes/= holds =default.nix=, =ah-test-guest/=,
+    =macos-executor/= and =normalize-fuse-conf.sh=. =nix/vm-recipes/default.nix= imports every
+    builder, fetcher and automation config from nixos-modules
+    (=import (inputs.nixos-modules + /vm-images)=, then =vmImages.fetchMacOSBaseSystem=,
+    =vmImages.darwin.makeDarwinVM=, =vmImages.automationConfigs.macos-*=, =vmImages.fetchVirtIODrivers=).
+  - Status. Windows and macOS VMs already ship from this tree: =nix/vm-recipes/default.nix=
+    defines =macos-{sonoma,sequoia,tahoe}-{basesystem,installassistant,vm,vm-test}= and
+    =virtio-win-drivers=; the Justfile builds =.#windows-11-vm= (=test-windows-vm-cached-boot=);
+    =crates/ah-harness-vm= has =src/windows.rs=, =src/darwin.rs=, =tests/windows_lifecycle.rs=,
+    =tests/darwin_lifecycle.rs= and =tests/m13_ssh_inplace_real_guest_{windows,macos}.rs=.
+
+* Expected
+
+  What the documents state:
+  - Multi-OS-VM-Infrastructure-Architecture.md § Project Structure: the repository is
+    =agent-harbor/fleets/= with =nix/vm-recipes/lib/iso-fetchers.nix= and
+    =nix/vm-recipes/builders/{windows,macos}/= marked "(future - M10-M15)" / "(future - M16-M19)";
+    § Migration Path lists Phases 2-5 (Windows builders at =vm-images/windows/11/default.nix=,
+    macOS at =vm-images/macos/ventura/default.nix=, desktop runtime, fleet testing) as open task
+    lists, and § Conclusion's next step is still "Begin Phase 1".
+  - IMPLEMENTATION-READINESS-CHECKLIST.md: "Status: ✅ M7-M9 COMPLETED, Ready for M10-M15", a
+    week-by-week plan to "Create =nix/vm-recipes/builders/windows/default.nix=" and
+    "Build package: =nix build .#windows-11-vm=", and =git clone <repo-url> && cd fleets=.
+  - macOS-Multi-Version-Support.md (Status: Implemented) and ADR-macOS-Installation-Images.md
+    § Component 3 locate the fetchers in =nix/vm-recipes/lib/iso-fetchers.nix= and
+    =nix/vm-recipes/lib/fetch-installassistant.py=, the builder in
+    =nix/vm-recipes/builders/darwin/default.nix= (cited down to lines 89-155), and the configs in
+    =nix/vm-recipes/configs/macos/=.
+  None of these paths exists in this repository, and the phase status contradicts the shipped
+  Windows/macOS packages and harness. The 2026-05-31 update at the top of the architecture document
+  revised only the macOS-on-macOS-host case.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md=: lines 638-810 (Migration Path),
+    1406-1410 (Next Steps), 1418-1471 (Project Structure).
+  - =specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md=: lines 5, 15-23, 149-185.
+  - =specs/Internal/macOS-Multi-Version-Support.md=: lines 55, 88, 121, 164, 320.
+  - =specs/Internal/ADR-macOS-Installation-Images.md=: lines 183, 223-227.
+  - =git ls-tree -r --name-only 3ea0520f -- nix/vm-recipes= (listing above);
+    =nix/vm-recipes/default.nix= lines 4-14, 62-67, 120-345; =Justfile= lines 6934-6957.
+
+* Suggested direction
+
+  Rewrite the structure and migration sections against the current split (builders, fetchers and
+  automation configs in nixos-modules; package wiring in =nix/vm-recipes/default.nix=; harness in
+  =crates/ah-harness-vm=), mark Phases 2-3 with their actual state, and retire or archive the
+  readiness checklist, whose only purpose was the M10-M15 hand-off.
+
+* Related
+
+  - =issues/2026-12-10-the-internal-vm-docs-send-implementers-to-in-repo-reference-files-that-do-not-exist.org=
+  - =milestones/VM-Recipes-for-Multi-OS-Testing.status.md= (the tracker these documents defer to).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  The same repository-path link check as the related issue, extended to the paths in the
+  structure diagrams: =nix/vm-recipes/lib/iso-fetchers.nix=, =nix/vm-recipes/builders/darwin/default.nix=
+  and =nix/vm-recipes/configs/macos/= resolve to nothing at the tip. For the status half:
+  =nix eval .#packages.x86_64-linux --apply builtins.attrNames= lists =macos-sequoia-vm= and
+  =virtio-win-drivers=, which the documents describe as future work. Negative control:
+  =nix/vm-recipes/default.nix= and =crates/ah-harness-vm/src/lib.rs= resolve.

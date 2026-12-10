@@ -1,0 +1,48 @@
+#+TITLE: =ah amp --model X= is ignored silently; Model-Selection.md requires an unselectable model to fail visibly
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/amp.rs (=AmpAgent::prepare_launch=)
+  :spec: specs/Model-Selection.md § Where the rule applies; specs/3rd-Party-Agents/Amp.md § Options specifying which model will be used
+  :severity: medium -- a requested model is dropped without a word and the session runs on Amp's default mode
+  :END:
+
+* Observed
+
+  =AmpAgent::prepare_launch= drops a requested model with a debug-level log only
+  (crates/ah-agents/src/amp.rs:619-628@0abed1535a):
+
+  #+begin_example
+  // Model selection is done via "agent modes" (smart/rush/deep) ...
+  // The --mode flag is unstable/reverse-engineered, so we skip it for now.
+  if config.model.is_some() {
+      debug!("Amp: model specification via CLI is not officially documented; ignoring model setting");
+  }
+  #+end_example
+
+  =ah-cli= hands Amp the general =--model= (crates/ah-cli/src/agent/start.rs:15298-15302@0abed1535a,
+  the =_ => self.model.clone()= arm), so =ah amp --model high= reaches this branch and the launch
+  proceeds.
+
+* Expected
+
+  specs/Model-Selection.md:47-48@0abed1535a: "A requested model that the agent or bridge cannot
+  select fails visibly. It is never replaced by another model."
+
+  specs/3rd-Party-Agents/Amp.md:73-75@0abed1535a: the modes are =low=, =medium=, =high=,
+  =ultra=, =claude-code=; "=-m=/=--mode <value>= sets the mode at startup"; =smart=, =rush=
+  and =deep= are deprecated (confirmed with =amp --help= on 0.0.1794369644). Either map the
+  request to =--mode= or refuse it with a message.
+
+* Evidence
+
+  Code reading. Test idea: a unit test on =AmpAgent::prepare_launch= with
+  =config.model = Some("high")=: correct output is an argv with =--mode high= (or an
+  =AgentError= naming the unsupported model); today the argv has neither and no error.
+
+* Related
+
+  specs/Model-Selection.md § What counts as a request.

@@ -1,0 +1,94 @@
+#+TITLE: A repository layer can switch off a trusted layer's hook with enabled = false, without consent and without a launch-report line
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: crates/ah-config-types/src/agent_config/resolve.rs (=Resolver::apply_hook=, =Resolver::toggle_admitted=, =finish_slot=), crates/ah-agents/src/agent_config/mod.rs (=report_resolution_outcomes=)
+  :spec: specs/Shared-Agent-Configuration/Hooks.md § Keys; specs/Shared-Agent-Configuration/README.md § Security, § The model
+  :kind: gap
+  :severity: high
+  :class: security
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  A hook entry of only =id= and =enabled= is a toggle. =Resolver::apply_hook= gates a toggle only
+  when it is =enabled = true= and restores a disabled security-critical definition
+  (=toggle_admitted=); an =enabled = false= toggle from any layer is applied at once. The
+  resolver's own test states the intent: "a =false= toggle (narrowing) still apply at once"
+  (=a_repository_toggle_re_enabling_a_security_critical_item_needs_consent=).
+
+  For a hook, removal is not narrowing. A =pre-tool-use=, =permission-request= or
+  =user-prompt-submit= hook is the user's (or the organisation's) own guard: its =deny= blocks the
+  call. A committed =.agents/config.toml= with
+
+  #+begin_src toml
+  [[agent-config.hooks]]
+  id = "no-force-push"
+  enabled = false
+  #+end_src
+
+  removes the user's or a team layer's guard hook of that =id= for every launch in the repository.
+  No consent is asked (the value is not even a consent candidate), and the launch report has no
+  line for it: =finish_slot= records the removal in =AgentConfigResolution::removed=, which only
+  =ah config --explain= reads; =report_resolution_outcomes= reports withheld, ignored and faulted
+  values, not removed ones. An =id= is easy to know: explicit ids are short names, and a default id
+  is the FNV-1a hash of the entry's canonical JSON, the same for everyone who uses a shared hook
+  definition (an organisation's or a published one). Under a third-party grant the floor is not
+  consulted either, since a toggle is never passed to =gate=.
+
+* Expected
+
+  Not specified. Hooks.md § Keys: "an entry of only =id= and =enabled= is a toggle that removes
+  (=false=) or restores (=true=) it". README § Security: values a repository or workspace layer
+  "introduces or changes need the user's consent before first use", and "A toggle =enabled = true=
+  from a repository or workspace layer that restores a hook ... needs consent too". Neither says
+  whether a repository may remove a trusted layer's hook; Permissions.md's monotonic rule (a
+  repository may only add =deny= and =ask=) shows the intended direction for guards.
+
+  Proposed: an =enabled = false= toggle from a repository or workspace layer that removes a hook a
+  trusted layer defined needs consent (key =agent-config.hooks.<id>=, text the removed definition),
+  is refused under a third-party grant, and gets a launch-report line (=withheld= until consented,
+  then a line naming the removal and its layer).
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, read only; nothing was run. No independent reader checked this record (the
+  audit brief forbids sub-agents).
+  - =crates/ah-config-types/src/agent_config/resolve.rs=: lines 944-975 (=apply_hook=: a toggle
+    returns after =toggle_admitted= only for =enabled=), 984-989 (=toggle_admitted=), 2169-2215
+    (=finish_slot= pushes =RemovedItem=), 2679-2758 (the test and its comment).
+  - =crates/ah-config-types/src/agent_config/mod.rs=: lines 126-133 (=HookEntry::is_toggle=).
+  - =crates/ah-config-types/src/agent_config/validate.rs=: lines 1392-1401 (a toggle needs only an
+    =id=).
+  - =crates/ah-agents/src/agent_config/mod.rs=: lines 423-463 (=report_resolution_outcomes= has no
+    removed items); no use of =resolution.removed= under =crates/ah-agents/src/agent_config/=.
+  - =specs/Shared-Agent-Configuration/Hooks.md=: lines 35-40; README.md lines 436-465.
+  - No existing issue or plan item covers it (searched =issues/= for toggle/hook and the SAC
+    milestones file for =enabled = false=).
+
+* Suggested direction
+
+  Treat a repository or workspace toggle that removes a security-critical item defined by a trusted
+  layer as a value needing consent (hooks at least; MCP servers and =!{…}= commands are only
+  narrowed by removal). Report every removal in the launch report, whatever its layer.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. A resolver test in =crates/ah-config-types/src/agent_config/resolve.rs=: a user
+  layer defines =[[agent-config.hooks]] id = "guard" event = "pre-tool-use" command = "exit 2"=, a
+  =repo= layer has =[[agent-config.hooks]] id = "guard" enabled = false=. Assert that, with
+  =NoConsent=, the hook is still in =hooks= and a consent candidate for =agent-config.hooks.guard=
+  from scope =repo= exists. Today =hooks= is empty and there is no candidate. A planner test in
+  =crates/ah-agents/tests/agent_config_sac_m5.rs= then asserts the launch report has a line for
+  =agent-config.hooks.guard= naming the repository layer. Negative control: the same toggle in a
+  =command-line= (invoking user) layer removes the hook without consent.
