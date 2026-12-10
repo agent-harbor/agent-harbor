@@ -59,6 +59,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   A documentation check: =rg -n 'default 30 minutes' specs/Glossary.md=
   matches nothing in the Heartbeat entry, and the entry's default equals the
   Fallback timer row of Manager-Agent.md's trigger table. Negative control:

@@ -58,6 +58,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Unit test: =parseAgentHarborUrl('agent-harbor://shared/abcdef?st=t&host=https://other.example')=
   and =getWebuiRoute= on the result. Check: the route or action names
   =https://other.example= (or the link is refused). Today the route is
