@@ -192,6 +192,21 @@ pub struct GithubConnection {
     pub auth_source: Option<String>,
 }
 
+/// One cloud environment of an account (`GET /v1/environment_providers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudEnvironment {
+    /// `environment_id` (`env_…`; a self-hosted runner pool has another prefix).
+    pub id: String,
+    /// `name` (`Default`, or what the account named it).
+    pub name: String,
+    /// `kind` (`anthropic_cloud`, `byoc`, `bridge`, …).
+    pub kind: String,
+}
+
+/// The pages [`CloudClient::list_environments`] reads at most (Claude Code
+/// 2.1.322's own limit, 10 pages of 100).
+const ENVIRONMENT_PAGES: usize = 10;
+
 /// The answer of [`CloudClient::repo_access`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoAccess {
@@ -560,6 +575,65 @@ impl CloudClient {
             });
         }
         self.post_user_message(id, text).await
+    }
+
+    /// The account's cloud environments: `GET /v1/environment_providers?limit=100
+    /// [&after_id=<last_id>]` with `x-organization-uuid`, page by page while
+    /// `has_more` (Claude Code 2.1.322's `fetchEnvironments`, read from the
+    /// binary on 2026-12-10). An entry without an id is skipped.
+    pub async fn list_environments(&self, org: &str) -> Result<Vec<CloudEnvironment>, CloudError> {
+        if !crate::login::is_organization_uuid(org) {
+            return Err(CloudError::Api {
+                status: 0,
+                message: "the organization id is not one plain path segment".to_owned(),
+            });
+        }
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..ENVIRONMENT_PAGES {
+            let mut url = self.base.clone();
+            url.path_segments_mut()
+                .map_err(|()| CloudError::InvalidBaseUrl {
+                    reason: "the base URL cannot take a path".to_owned(),
+                })?
+                .pop_if_empty()
+                .extend(["v1", "environment_providers"]);
+            url.query_pairs_mut().append_pair("limit", "100");
+            if let Some(after) = &after {
+                url.query_pairs_mut().append_pair("after_id", after);
+            }
+            let (status, body) = self.get_org(url, org).await?;
+            if status != 200 {
+                return Err(CloudError::Api {
+                    status,
+                    message: self.server_message(&body),
+                });
+            }
+            let value = parse_json(&body)?;
+            let Some(Value::Array(items)) = value.get("environments") else {
+                return Err(CloudError::Api {
+                    status,
+                    message: "the environments answer has no environments array".to_owned(),
+                });
+            };
+            let text = |item: &Value, key: &str| {
+                item.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+            };
+            out.extend(items.iter().filter_map(|item| {
+                let id = text(item, "environment_id");
+                (!id.is_empty()).then(|| CloudEnvironment {
+                    id,
+                    name: text(item, "name"),
+                    kind: text(item, "kind"),
+                })
+            }));
+            let more = value.get("has_more").and_then(Value::as_bool) == Some(true);
+            after = value.get("last_id").and_then(Value::as_str).map(str::to_owned);
+            if !more || after.is_none() {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// `GET /api/oauth/organizations/<org>/sync/github/auth`: whether the

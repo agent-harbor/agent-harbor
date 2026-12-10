@@ -250,6 +250,10 @@ pub struct SendArgs {
     pub id: String,
     /// The message, or `-` to read it from stdin
     pub text: String,
+    /// Seconds to follow a session that was not running after the message,
+    /// until its sandbox is provisioned or refused (0: do not follow)
+    #[arg(long, value_name = "SECS", default_value_t = 60)]
+    pub provision_wait: u64,
 }
 
 fn parse_state(value: &str) -> Result<CloudSessionState, String> {
@@ -316,7 +320,7 @@ impl CloudCommandFailed {
             "land_refused" => 10,
             "trusted_device_required" => 11,
             "preflight_failed" => 12,
-            "launch_refused" => 13,
+            "launch_refused" | "capacity_refused" => 13,
             "reset_not_claimed" => 15,
             "reset_claim_unknown" => 16,
             "aws_incomplete" => 14,
@@ -1090,6 +1094,43 @@ async fn send(ctx: &Ctx, args: &SendArgs) -> CmdResult<()> {
         .post_user_message(&args.id, &text)
         .await
         .map_err(|e| ctx.fail_cloud(&e))?;
+    // A message to a session that is not running needs a new sandbox, which
+    // the organization's container limit can refuse while the message is
+    // accepted (spec § "Provisioning and the container limit").
+    let was_running = derived.state == ah_claude_cloud::CloudState::Running;
+    if !was_running && args.provision_wait > 0 {
+        if let Some(ah_claude_cloud::provision::ProvisionOutcome::Failed {
+            capacity,
+            category,
+            detail,
+        }) = super::launch::await_provision(
+            &client,
+            &args.id,
+            outcome.sequence_num,
+            std::time::Duration::from_secs(args.provision_wait),
+        )
+        .await
+        {
+            let message = format!(
+                "the message reached {} but its sandbox was not provisioned ({}): {detail}",
+                args.id,
+                category.as_deref().unwrap_or("?")
+            );
+            let failed = if capacity {
+                CloudCommandFailed::new(
+                    "capacity_refused",
+                    format!(
+                        "{message}; the account is at its organization's container limit, so \
+                         send it again when one of its sessions ends"
+                    ),
+                    ctx.json,
+                )
+            } else {
+                CloudCommandFailed::new("provision_failed", message, ctx.json)
+            };
+            return Err(failed);
+        }
+    }
     if ctx.json {
         return ctx.print_json(&json!({
             "session_id": args.id,

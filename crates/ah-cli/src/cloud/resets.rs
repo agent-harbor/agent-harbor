@@ -30,7 +30,7 @@ use ah_account_limits::{
     WindowStatus, parse_anthropic_limit_resets, read_usage_reading,
 };
 use ah_claude_cloud::CloudClient;
-use ah_claude_cloud::login::{AccountLogin, AccountLogins};
+use ah_claude_cloud::login::AccountLogin;
 use ah_claude_cloud::preflight::launch_gate;
 use ah_claude_cloud::resets::{ClaimResult, ClaimSend, ResetClaimRequest, UsageRead};
 use ah_credentials::claude_reset_claim::{
@@ -396,7 +396,7 @@ async fn read(ctx: &Ctx, args: &ReadArgs) -> CmdResult<()> {
     let mut failed = false;
     for label in labels {
         check_label(ctx, &label)?;
-        let result = match logins.login(&label) {
+        let result = match logins.login(&label).await {
             Ok(login) => read_account(ctx, &s, &registry, &login, read).await,
             Err(e) => Err(e.to_string()),
         };
@@ -493,9 +493,11 @@ fn rfc3339(ms: i64) -> String {
 // Claiming
 
 /// The transport of a claim: the login's holder on this host. Each send
-/// takes the login's held-login lock (`<config dir>/.credentials.json`,
-/// `ah_credentials::storage::lock_login_file`), so it never races a refresh
-/// of the same login, and sends `POST …/reset_rate_limits` once.
+/// takes the login's held-login lock (`ah_credentials::claude_full_login::
+/// lock_cloud_login`, the lock the held login's materialization and refresh
+/// hold; for a login only the operator's config dir holds, the lock of its
+/// `.credentials.json`), so it never races a refresh of the same login, and
+/// sends `POST …/reset_rate_limits` once.
 struct HolderTransport {
     client: CloudClient,
     login: AccountLogin,
@@ -516,11 +518,33 @@ impl ResetClaimTransport for HolderTransport {
                 message: "a malformed grant or request id".to_owned(),
             };
         };
-        let path = self.login.config_dir.join(ah_claude_cloud::token::CREDENTIALS_FILE);
-        let _held = match ah_credentials::storage::lock_login_file(&path).await {
-            Ok(lock) => lock,
+        // The held-login lock (CLD-M6): the registry account's lock when the
+        // login is held, else the lock of the operator's own login file.
+        let held = match crate::agent::repo_llm_policy::process_credentials_config() {
+            Ok(credentials) => ah_credentials::claude_full_login::lock_cloud_login(
+                &credentials,
+                &self.login.account,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let _held = match held {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                let path = self.login.config_dir.join(ah_claude_cloud::token::CREDENTIALS_FILE);
+                match ah_credentials::storage::lock_login_file(&path).await {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        // Not sent: nothing can have been spent.
+                        return ClaimSendOutcome::Refused {
+                            status: 0,
+                            message: format!("the held-login lock was not taken: {error}"),
+                        };
+                    }
+                }
+            }
             Err(error) => {
-                // Not sent: nothing can have been spent.
                 return ClaimSendOutcome::Refused {
                     status: 0,
                     message: format!("the held-login lock was not taken: {error}"),
@@ -650,7 +674,7 @@ pub(super) async fn claim_for(
         // The gate's first condition, checked before any request is made.
         return ClaimReport::skipped(account, "no_queued_work", None);
     }
-    let login = match s.logins().login(account) {
+    let login = match s.logins().login(account).await {
         Ok(login) => login,
         Err(e) => return ClaimReport::skipped(account, "no_login", Some(e.to_string())),
     };
@@ -712,7 +736,7 @@ pub(super) async fn claim_for(
         if row.result.as_deref() == Some("reset") {
             // A post-claim reading, so that the account's registry reading
             // shows the cleared window and the launcher may use it at once.
-            if let Ok(login) = s.logins().login(account) {
+            if let Ok(login) = s.logins().login(account).await {
                 if let Err(error) =
                     read_account(ctx, s, registry, &login, UsageRead::CedarEmber).await
                 {

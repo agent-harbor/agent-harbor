@@ -1983,11 +1983,13 @@ min-spacing = "20s"
 max-in-flight = 1
 max-load = 16.0
 launch-timeout = "3m"
+provision-wait = "60s"
 clones-dir = "~/.local/state/agent-harbor/cloud-clones"
 headroom-floor = 0.05
 session-share = 0.003
 drain-horizon = "24h"
 max-running-per-account = 4
+environment = "ah-cloud"
 
 [cloud.accounts.zk-example-com]   # one account the launcher may use (CLD-M3)
 claude-config-dir = "~/.local/state/agent-harbor/cloud-accounts/zk-example-com"
@@ -2053,6 +2055,9 @@ repository may be allowed to run.
   the one-minute load average above which a launch is refused.
 - `cloud.launch.launch-timeout`: a duration (default `3m`): the bound of one
   `claude --cloud` run.
+- `cloud.launch.provision-wait`: a duration (default `60s`): how long a
+  launch follows its new session until the sandbox is provisioned or refused
+  (`capacity_refused` at the organization's container limit).
 - `cloud.launch.clones-dir`: a directory (default
   `<state dir>/cloud-clones`; a leading `~/` is the home
   directory) holding one shared clone per repository.
@@ -2066,13 +2071,18 @@ repository may be allowed to run.
 - `cloud.launch.max-running-per-account`: a positive integer (default 4):
   the most sessions one account runs at once, so that several accounts
   drain together.
+- `cloud.launch.environment`: the cloud environment a launched session runs
+  in: an environment id (`env_…`) or the name of exactly one of the
+  account's environments (`ah-cloud`), resolved per account through its
+  environment list. Unset: Claude Code's own choice, the account's first
+  `anthropic_cloud` environment (its `Default`).
 - `cloud.accounts.<label>`: one account the launcher may use, by label
   (lower-case letters, digits, `.`, `_`, `-`): `claude-config-dir` (its own
   Claude config dir; default `<state dir>/cloud-accounts/<label>`,
   never `~/.claude`), `limits-account` (its `ah account-limits` id,
   `claude:<name>`, a second source of usage readings and where its banked
-  resets are recorded), and `headroom-floor`, `session-share` and
-  `max-running` overriding the `[cloud.launch]` values for it. See
+  resets are recorded), and `headroom-floor`, `session-share`, `max-running`
+  and `environment` overriding the `[cloud.launch]` values for it. See
   [Claude-Code-Web.md § Design: preflight, launcher and depletion policy](3rd-Party-Agents/Claude-Code-Web.md#design-preflight-launcher-and-depletion-policy-cld-m3).
 
 ### `[bundles.<name>]` Sections
@@ -3856,10 +3866,25 @@ only when the agent's turn has ended, its composer holds nothing unsent, the
 person at the terminal has stopped typing, bracketed paste is on and no
 question is on its screen; as one paste-safe bracketed paste followed by the
 carriage return. The launch prompt is not an operation of the server's: the
-recorder logs its outcome. A prompt the gate kept closed for the whole hold
-bound (two minutes from the hand-over) is not typed, and the recorder logs a
-warning; the user types it again. A message delivered to the session meanwhile
-waits behind it.
+recorder logs its outcome.
+
+The hold bound is two minutes from the agent's start, not from the
+hand-over, so the time `ah agent start` spends before the agent runs (a
+consent question on the terminal, delivery, sandbox setup) does not use it
+up. `ah agent start` tells the recorder when it starts the agent (the
+recorder's `LaunchPromptAgentStarted` request, with the same token); a
+recorder that is not told starts the hold at the first turn boundary the
+agent reports, which only a running agent reports. A prompt the gate kept
+closed for the whole hold is not typed: the recorder logs a warning and shows
+a notice on the session's status row, `launch prompt not typed (<why>); type
+it again: <prompt>`, the prompt on one line and cut at 60 characters. The
+notice stays until the person at the terminal submits something to the
+agent; the user types the prompt again. A message delivered to the session
+meanwhile waits behind it.
+
+> ☐ Pending approval (SAC-M8, 2026-12-09; operator decision of 2026-12-09,
+> relayed by sac-mgr): the hold's start at the agent's start and the
+> notice, in the paragraph above.
 
 The launch prompt is typed only when all of these hold; otherwise it follows
 the preamble in the initial user turn, as before:
