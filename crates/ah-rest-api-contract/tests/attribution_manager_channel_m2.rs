@@ -39,12 +39,15 @@ fn channel_sender(name: &str, channel: &str, trust: ParticipantTrust) -> Partici
 /// sender's own attributed message (untrusted stays wrapped as data).
 #[test]
 fn manager_relay_renders_nested_attribution() {
-    // Untrusted upstream (unbound channel user): the inner frame stays wrapped.
+    // Untrusted upstream (unbound channel user): the inner frame stays wrapped,
+    // and the header, host text outside that frame, names the upstream only by
+    // a host-assigned label, never by the display name it chose.
     let alice = channel_sender("Alice", "slack", ParticipantTrust::Untrusted);
     let rendered = render_manager_relay(&alice, "please bump the version to 2.0");
 
     assert!(
-        rendered.starts_with("[from: Manager, relaying Alice from Slack]"),
+        rendered
+            .starts_with("[from: Manager, relaying a participant who is not trusted from Slack]\n"),
         "outer Manager relay header with title-cased channel; got: {rendered:?}"
     );
     // Inner frame is the upstream's own (untrusted) attributed message.
@@ -99,7 +102,10 @@ fn group_ambient_buffer_renders_per_sender_lines() {
     assert!(rendered.contains("[from: alice (channel)]"));
     assert!(rendered.contains("[from: carol (channel)]"));
     assert!(rendered.contains("bob")); // bob is untrusted → wrapped with from="bob"
-    assert!(rendered.contains("<participant_message"));
+    // The header shows an example block; bob's real envelope follows it.
+    let messages = &rendered[GROUP_AMBIENT_BUFFER_HEADER.len()..];
+    assert!(messages.contains("<participant_message nonce=\""));
+    assert!(messages.contains("from=\"bob\""));
     // All three bodies present, in order.
     let a = rendered.find("let's go with Postgres").expect("alice body");
     let b = rendered.find("agreed, Postgres").expect("bob body");

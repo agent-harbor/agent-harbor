@@ -46,8 +46,8 @@ Document when and how Agent Harbor automatically injects instructions into agent
    - Trigger: When a session can receive input from more than one participant — an
      invited human co‑driver (see [Session Sharing](Session-Sharing.md)), the
      Manager, people in a bound chat/issue thread, or a peer agent. Injected lazily
-     the first time a second participant is about to appear, so solo sessions do not
-     pay for it.
+     the first time a second participant, or an untrusted one, is about to appear,
+     so solo sessions do not pay for it.
    - Goal: make a third‑party agent — which has no native multi‑party notion — read
      the run as a labelled, multi‑party conversation.
    - Content: a short preamble establishing the attribution convention; system‑authored
@@ -55,10 +55,14 @@ Document when and how Agent Harbor automatically injects instructions into agent
      (`[from: Name (role)]`) or, for untrusted senders, the
      `<participant_message trust="untrusted">` envelope (a generalization of the
      [Delegated‑Agent](Delegated-Agent-Layer.md#prompt-isolation-conventions)
-     `<untrusted_input>` wrapper). The full convention — the participant model, trust
+     `<untrusted_input>` wrapper), bounded, as that wrapper is, by a fresh nonce in
+     its opening and closing tags (here the opening tag's first attribute; the
+     delegated wrapper is still a separate implementation that puts it last); the preamble tells the agent that only the closing tag with
+     the envelope's nonce ends it. The full convention — the participant model, trust
      framing, and agent‑to‑agent messaging — is specified in
      [Multi‑Participant Sessions](Multi-Participant-Sessions.md). Headers are
-     host‑generated and sender‑immutable; envelope‑lookalike text in a body is escaped.
+     host‑generated and sender‑immutable; header‑lookalike text in a body is
+     neutralized, and envelope‑lookalike text in an untrusted body ends nothing.
 
 ### Injection Mechanics
 

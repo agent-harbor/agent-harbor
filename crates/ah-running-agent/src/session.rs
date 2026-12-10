@@ -31,10 +31,10 @@ use std::sync::{Arc, Mutex};
 
 use ah_domain_types::SessionLiveness;
 use ah_rest_api_contract::{
-    ContextInjectionTag, MULTI_PARTICIPANT_PREAMBLE, Participant, ParticipantTransition,
-    SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEndOutcome,
-    SessionEvent, SessionStatus, attribution_framing_marker, render_attributed_message,
-    render_join_announcement, render_leave_announcement,
+    ContextInjectionTag, MULTI_PARTICIPANT_PREAMBLE, PARTICIPANT_BLOCK_RULE_NOTE, Participant,
+    ParticipantTransition, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer,
+    SessionEndOutcome, SessionEvent, SessionStatus, attribution_framing_marker,
+    render_attributed_message, render_join_announcement, render_leave_announcement,
 };
 use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
@@ -214,10 +214,19 @@ pub struct Session {
     roster_seen: std::collections::HashSet<String>,
     /// `true` once the multi-participant preamble has been injected in this
     /// process. Injected lazily by [`Session::deliver_as`] the first time a
-    /// *second* distinct participant is about to appear, so a solo owner session
-    /// with no sharing / bound channel never pays for it (Multi-Participant M1,
-    /// static-framing-first per `specs/Prompt-Engineering.md`).
+    /// *second* distinct participant, or an untrusted one, is about to appear,
+    /// so a solo owner session with no sharing / bound channel never pays for it
+    /// and the agent reads the nonce rule before any untrusted envelope
+    /// (Multi-Participant M1, static-framing-first per
+    /// `specs/Prompt-Engineering.md`).
     preamble_injected: bool,
+    /// `true` once this [`Session`] value has itself delivered the rule that
+    /// bounds an untrusted participant's block: in the preamble, or in
+    /// [`PARTICIPANT_BLOCK_RULE_NOTE`]. Unlike `preamble_injected`,
+    /// [`Session::restore_participant_context`] never sets it: a preamble
+    /// restored from the durable history may predate the per-call nonce and
+    /// so not state the rule, and the history does not say which.
+    block_rule_stated: bool,
 }
 
 impl Session {
@@ -236,6 +245,7 @@ impl Session {
             awaiting_kind: ah_rest_api_contract::AwaitingInputKind::Unknown,
             roster_seen: std::collections::HashSet::new(),
             preamble_injected: false,
+            block_rule_stated: false,
         }
     }
 
@@ -252,6 +262,7 @@ impl Session {
             awaiting_kind: ah_rest_api_contract::AwaitingInputKind::Unknown,
             roster_seen: std::collections::HashSet::new(),
             preamble_injected: false,
+            block_rule_stated: false,
         }
     }
 
@@ -393,6 +404,11 @@ impl Session {
     /// the multi-participant preamble from being injected again after resume.
     /// Callers must derive both values from trusted recorded events, never from
     /// sender-controlled request fields.
+    ///
+    /// A restored preamble may predate the per-call nonce and so not state the
+    /// rule that bounds an untrusted participant's block, so the first untrusted
+    /// message this value delivers is still preceded by
+    /// [`PARTICIPANT_BLOCK_RULE_NOTE`] (see `deliver_as`).
     pub fn restore_participant_context<I>(&mut self, participant_ids: I, preamble_injected: bool)
     where
         I: IntoIterator<Item = String>,
@@ -796,12 +812,28 @@ impl Session {
 
         // Static framing first (cache-stable, per Prompt-Engineering.md §7): the
         // multi-participant preamble is injected once, as a mid-session system
-        // note, the first time a *second* distinct participant is about to appear.
-        // A solo owner session (roster empty until this first sender) never pays
-        // for it.
+        // note, the first time a *second* distinct participant is about to appear,
+        // or an untrusted one. An untrusted sender's message arrives in a
+        // `<participant_message>` block bounded by a per-delivery nonce, and the
+        // preamble states the rule the nonce relies on (a block ends only at the
+        // closing tag carrying its own nonce), so the agent reads it before the
+        // first such block, even when that sender is the session's first (a
+        // session bound to a chat) or was seen before the preamble existed. A solo
+        // owner session (roster empty until this first sender) never pays for it.
+        //
+        // A preamble restored from the durable history
+        // (`restore_participant_context`, which the REST path calls on every
+        // request) may be one injected before the nonce existed, which never
+        // stated the rule. So, until this `Session` value has stated the rule
+        // itself, an untrusted envelope is preceded by the short rule note
+        // instead.
         let mut prefix = String::new();
-        if !self.preamble_injected && is_first_appearance && !self.roster_seen.is_empty() {
+        let untrusted = from.trust == ah_rest_api_contract::ParticipantTrust::Untrusted;
+        if !self.preamble_injected
+            && ((is_first_appearance && !self.roster_seen.is_empty()) || untrusted)
+        {
             self.preamble_injected = true;
+            self.block_rule_stated = true;
             prefix.push_str(MULTI_PARTICIPANT_PREAMBLE);
             prefix.push_str("\n\n");
             self.emit(SessionEvent::context_injection(
@@ -810,13 +842,24 @@ impl Session {
                 MULTI_PARTICIPANT_PREAMBLE,
                 now,
             ));
+        } else if untrusted && !self.block_rule_stated {
+            self.block_rule_stated = true;
+            prefix.push_str(PARTICIPANT_BLOCK_RULE_NOTE);
+            prefix.push_str("\n\n");
+            self.emit(SessionEvent::context_injection(
+                ContextInjectionTag::Preamble,
+                None,
+                PARTICIPANT_BLOCK_RULE_NOTE,
+                now,
+            ));
         }
 
         // System-authored join announcement, delivered before the joiner's first
         // message so the agent's context reflects the change. Emitted for a
         // participant's first appearance once the session is multi-participant
-        // aware (i.e. the preamble has been injected); the lone session opener
-        // gets no self-announcement.
+        // aware (i.e. the preamble has been injected); the lone trusted session
+        // opener gets no self-announcement, while an untrusted first sender, which
+        // brings the preamble, is announced with it.
         if is_first_appearance && self.preamble_injected {
             let announcement = render_join_announcement(&from);
             prefix.push_str(&announcement);
@@ -835,15 +878,18 @@ impl Session {
 
         // Per-message attribution framing (host-generated, sender-immutable): a
         // `[from: …]` header for trusted senders, or the untrusted
-        // `<participant_message>` envelope. Record the framing marker for audit,
-        // then deliver the framed body so the agent actually receives it.
+        // `<participant_message>` envelope, bounded by a nonce drawn for this
+        // delivery. Render it once, record its first line (the header, or the
+        // opening tag with that nonce) as the framing marker for audit, then
+        // deliver the framed body so the agent actually receives it.
+        let rendered = render_attributed_message(&from, message);
         self.emit(SessionEvent::context_injection(
             ContextInjectionTag::Attribution,
             Some(&from.participant_id),
-            attribution_framing_marker(&from),
+            attribution_framing_marker(&rendered),
             now,
         ));
-        let mut framed = format!("{prefix}{}", render_attributed_message(&from, message));
+        let mut framed = format!("{prefix}{rendered}");
         // Another agent's message opens with its tag line whatever context
         // the host adds ahead of it, so a turn it starts is never read as the
         // operator's own (ANC-AREQ7, "The fallback mimics the fleet tooling").

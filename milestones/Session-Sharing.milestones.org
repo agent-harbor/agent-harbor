@@ -158,10 +158,10 @@
     join/leave announcements, and per-message attribution envelopes.
 
 *** Deliverables
-    - [X] Multi-participant preamble injected lazily (only when a second participant can appear); cache-stable static-first layout per Prompt-Engineering.md. (=MULTI_PARTICIPANT_PREAMBLE= in =crates/ah-rest-api-contract/src/types.rs=; injected once by =Session::deliver_as= the first time a second distinct participant appears — =crates/ah-running-agent/src/session.rs=.)
+    - [X] Multi-participant preamble injected lazily (only when a second participant can appear); cache-stable static-first layout per Prompt-Engineering.md. (=MULTI_PARTICIPANT_PREAMBLE= in =crates/ah-rest-api-contract/src/types.rs=; injected once by =Session::deliver_as= the first time a second distinct participant appears, or before an untrusted sender's first envelope, whose nonce rule it states — =crates/ah-running-agent/src/session.rs=.)
     - [X] System-authored join and leave announcements delivered into the session. (=render_join_announcement= / =render_leave_announcement=; join prepended before the joiner's first message in =deliver_as=, leave recorded by =mark_participant_left=.)
     - [X] Per-message attribution: =[from: Name (role)]= header for trusted senders; =<participant_message trust="untrusted">= wrapper (generalizing =<untrusted_input>=) for untrusted senders. (=render_attributed_message= / =Participant::attribution_header=; wired into the =deliver_as= injection path so the agent receives the framed text.)
-    - [X] Host generates all headers/envelopes; sender-supplied envelope-lookalike text in a body is escaped (anti-spoofing). (=escape_participant_framing= neutralizes fake =[from:= headers and =</participant_message>= / =<untrusted_input>= delimiters; applied to every body before delivery.)
+    - [X] Host generates all headers/envelopes; sender-supplied header-lookalike text in a body is neutralized and envelope-lookalike text cannot end an envelope (anti-spoofing). (Fake =[from:= and =[agent message= headers are neutralized in every body before delivery; an untrusted envelope ends only at the closing tag carrying its per-call nonce, =nonce_envelope::wrap_in_nonce_envelope=, so =</participant_message>= in any case, spacing, encoding or lookalike spelling stays inside it, and its attribute values keep only letters, digits and handle punctuation, so none can plant a decoy nonce; a body delivered outside an envelope (trusted sender, approved suggestion) also has its envelope tags neutralized in any ASCII case by =escape_participant_framing= — 2026-12-10, replacing the exact-case delimiter escaping.)
     - [X] Every injection tagged in the session timeline and recorded (auditability). (New =SessionEvent::ContextInjection= with =ContextInjectionTag= {preamble, participant_joined, participant_left, attribution}; emitted for each injection.)
 
 *** Verification
@@ -174,9 +174,33 @@
       status: passing
       file: crates/ah-running-agent/tests/participant_framing.rs
     - test_name: test_sender_cannot_spoof_attribution_header
-      description: A message body containing a fake [from: owner] line or a </participant_message> delimiter is escaped so it cannot forge or break framing.
+      description: A message body containing a fake [from: owner] line or a </participant_message> delimiter can neither forge a header (it is neutralized) nor break framing (only the closing tag carrying the envelope's nonce ends it).
       status: passing
       file: crates/ah-rest-api-contract/tests/attribution_rendering_m1.rs
+    - test_name: participant_closing_tag_case_variants_cannot_close_the_envelope
+      description: No closing tag in an untrusted body ends its envelope before the host's closing tag — other case, spacing, entity and percent encodings, Unicode lookalikes, and a planted earlier or guessed nonce (the sibling participant_closing_tag_* tests); normal text is framed unchanged.
+      status: passing
+      file: crates/ah-rest-api-contract/tests/participant_framing_nonce.rs
+    - test_name: participant_attribute_values_cannot_plant_a_decoy_nonce
+      description: A handle, channel or peer session holding quotation-mark and equals-sign lookalikes and a decoy nonce cannot spell a second nonce attribute in the opening tag; every attribute value is letters, digits, spaces, handle punctuation and character references.
+      status: passing
+      file: crates/ah-rest-api-contract/tests/participant_framing_nonce.rs
+    - test_name: participant_trusted_and_suggested_bodies_cannot_open_an_envelope
+      description: A trusted sender's message or an approved suggestion cannot open or close a participant_message or untrusted_input envelope in any ASCII case (an unclosed opener would hold every later message as untrusted text); participant_names_stay_on_one_line_in_host_lines covers line and paragraph separators in names.
+      status: passing
+      file: crates/ah-rest-api-contract/tests/participant_framing_nonce.rs
+    - test_name: untrusted_participant_cannot_close_its_envelope_through_deliver_as
+      description: Through Session::deliver_as, the planted closing tags stay inside the delivered envelope and the preamble stating the nonce rule precedes it.
+      status: passing
+      file: crates/ah-running-agent/tests/participant_framing_nonce.rs
+    - test_name: untrusted_attribution_marker_is_the_delivered_opening_tag
+      description: The attribution audit marker recorded for an untrusted delivery is the opening tag, nonce included, that the agent received.
+      status: passing
+      file: crates/ah-running-agent/tests/participant_framing_nonce.rs
+    - test_name: untrusted_envelope_after_a_restored_preamble_is_told_how_it_ends
+      description: A Session restored with a preamble already injected (the REST path) still states the nonce rule, in PARTICIPANT_BLOCK_RULE_NOTE, before its first untrusted envelope, and not again after it.
+      status: passing
+      file: crates/ah-running-agent/tests/participant_framing_nonce.rs
     - test_name: e2e_agent_distinguishes_two_human_participants
       description: With a mock agent, two participants' messages are received under distinct attribution and the agent's context reflects both senders.
       status: passing
