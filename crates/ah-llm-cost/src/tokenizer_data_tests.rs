@@ -19,7 +19,7 @@
 //! with its pinned hash, which the specification's table records, instead of
 //! fetched by the build.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -113,6 +113,39 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The paths, relative to the data directory and `/`-separated, that the data
+/// directory may hold: `THIRD-PARTY.md` and every section's `file` and
+/// comma-separated `license-files` entries.
+fn listed_files(note: &Note) -> BTreeSet<String> {
+    let mut listed = BTreeSet::from(["THIRD-PARTY.md".to_string()]);
+    for entry in note.values() {
+        if let Some(file) = entry.get("file") {
+            listed.insert(file.trim().to_string());
+        }
+        if let Some(files) = entry.get("license-files") {
+            listed.extend(
+                files
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|file| !file.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    listed
+}
+
+/// `file` relative to `dir`, with `/` between its components on every
+/// platform, so it compares with the note's entries.
+fn relative_path(dir: &Path, file: &Path) -> String {
+    let relative = file.strip_prefix(dir).unwrap_or(file);
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// What the check reads besides the data directory.
@@ -260,6 +293,23 @@ fn check_tokenizer_data(dir: &Path, sources: &Sources) -> Result<(), String> {
                 file.display()
             ));
         }
+    }
+    // The closed set (`specs/LLM-Request-Capture.md` LRC-AREQ4, "Tokenizer
+    // sources"): the directory holds `THIRD-PARTY.md` and only the files the
+    // note's sections name (`file`, `license-files`), whatever their names. It
+    // runs after the Gemma check, which gives the clearer message for a Gemma
+    // file.
+    let listed = listed_files(&note);
+    let mut present: Vec<String> =
+        files_under(dir).iter().map(|file| relative_path(dir, file)).collect();
+    // `files_under` walks in directory order; sort so the first violation
+    // reported does not depend on the filesystem.
+    present.sort();
+    if let Some(unlisted) = present.iter().find(|file| !listed.contains(file.as_str())) {
+        return Err(format!(
+            "the tokenizer data directory is a closed set, but {unlisted} is in it and no \
+             section of THIRD-PARTY.md names it"
+        ));
     }
     for manifest in &sources.manifests {
         let dependencies = manifest.lines().filter(|line| !line.trim_start().starts_with('#'));
@@ -415,12 +465,11 @@ fn tokenizer_data_a_gemma_tokenizer_in_the_data_directory_fails_the_gating_check
 
 /// The data directory is a closed set (`specs/LLM-Request-Capture.md`
 /// "Tokenizer sources"): a file the note does not name fails the build,
-/// whatever its name. Expected to fail until the gate checks that; recorded in
-/// `issues/2026-12-06-the-tokenizer-data-gate-accepts-an-unlisted-file-under-a-generic-name.org`.
-/// The fix makes the check catch the file, so this test then reports an
-/// unexpected pass: remove the `should_panic` attribute with the fix.
+/// whatever its name. The file here has a generic name the Gemma file-name
+/// check does not match, so only the closed-set check can catch it (the
+/// regression test of the defect recorded on 2026-12-06, where the gate
+/// accepted such a file).
 #[test]
-#[should_panic(expected = "an unlisted file must be caught")]
 fn tokenizer_data_an_unlisted_file_in_the_data_directory_fails_the_closed_set_check() {
     let mut log = TestLog::new("tokenizer_data_unlisted_file");
     let dir = scratch("unlisted");
