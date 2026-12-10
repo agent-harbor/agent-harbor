@@ -1,0 +1,32 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-provider-acp"
+description = "Provider cloud and web sessions as ACP agents: the agent-side core and the provider event mappings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/3rd-Party-Agents/Claude-Code-Web.md § Design: cloud sessions as an ACP
+# agent (CLD-M13) and § Design: WebUI chat providers as ACP agents (CLD-M14);
+# CLD-AREQ20. The crate is a library: `ah acp agent <provider>` (ah-cli)
+# supplies the provider backends, which own every provider call.
+
+[dependencies]
+# The agent side of ACP (`AgentSideConnection`, the `Agent` trait).
+agent-client-protocol = { workspace = true }
+agent-client-protocol-schema = { workspace = true }
+# The cloud-session event type the Claude Code web mapping reads.
+ah-claude-cloud = { workspace = true }
+async-trait = { workspace = true }
+# The SDK's byte streams are `futures::io` streams.
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The per-turn cancellation signal and stdio serving.
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing = { workspace = true }

@@ -175,6 +175,20 @@ pub struct SendOutcome {
     pub duplicate: bool,
 }
 
+/// The JSON payload asking the worker to stop its current turn: the
+/// stream-json control protocol's `interrupt` request, `{"type":
+/// "control_request", "request_id", "request": {"subtype": "interrupt"}}`
+/// (the subtype the worker's `system/init` lists under `capabilities`). The
+/// ACP adapter posts it on `session/cancel`; it is **not verified live**
+/// (spec § Design: cloud sessions as an ACP agent, "Cancelling").
+pub fn interrupt_payload(request_id: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {"subtype": "interrupt"},
+    })
+}
+
 /// Which call an HTTP answer belongs to, for the status mapping.
 #[derive(Clone, Copy)]
 enum Call<'a> {
@@ -506,6 +520,13 @@ impl CloudClient {
     /// `POST /v1/code/sessions/{id}/archive` with `{}` (read from the
     /// 2.1.322 binary; **not verified live**, so nothing calls it while
     /// [`crate::archive::ARCHIVE_ENDPOINT_VERIFIED`] is false).
+    /// Posts an [`interrupt_payload`] (`session/cancel` of the ACP adapter).
+    pub async fn post_interrupt(&self, id: &str) -> Result<SendOutcome, CloudError> {
+        validate_session_id(id)?;
+        let uuid = uuid::Uuid::new_v4();
+        self.post_event(id, interrupt_payload(&format!("interrupt-{uuid}")), uuid).await
+    }
+
     pub async fn archive_session(&self, id: &str) -> Result<(), CloudError> {
         validate_session_id(id)?;
         let url = self.endpoint(&[id, "archive"])?;

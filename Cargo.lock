@@ -1603,6 +1603,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-prompt-assembly",
+ "ah-provider-acp",
  "ah-proxy-ca-custody",
  "ah-recorder",
  "ah-recovery-capability",
@@ -4030,6 +4031,22 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ah-provider-acp"
+version = "0.6.19"
+dependencies = [
+ "agent-client-protocol",
+ "agent-client-protocol-schema",
+ "ah-claude-cloud",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

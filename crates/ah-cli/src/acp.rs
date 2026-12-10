@@ -93,6 +93,47 @@ pub enum AcpSubcommands {
     /// Launches an external ACP agent and bridges its protocol to Agent Harbor.
     /// This replaces `ah agent start --agent acp --acp-agent-cmd "..."`.
     Client(Box<AcpClientArgs>),
+    /// Run a provider's cloud or web session as an ACP agent on stdio
+    ///
+    /// The adapter speaks the agent side of ACP on stdin/stdout and drives
+    /// the provider underneath, so any ACP client drives a cloud session
+    /// the way it drives a local agent, e.g.
+    /// `ah acp client --acp-agent-cmd "ah acp agent claude-web --account auto"`.
+    /// Stdout carries JSON-RPC only; logs go to the log file.
+    Agent(Box<AcpAgentArgs>),
+}
+
+/// `ah acp agent <provider>`.
+#[derive(Debug, clap::Args, Clone)]
+pub struct AcpAgentArgs {
+    #[command(subcommand)]
+    pub provider: AcpAgentProvider,
+}
+
+/// The providers `ah acp agent` wraps (`specs/3rd-Party-Agents/Claude-Code-Web.md`
+/// § "Design: cloud sessions as an ACP agent (CLD-M13)").
+#[derive(Subcommand, Clone, Debug)]
+pub enum AcpAgentProvider {
+    /// Claude Code for web: `session/new` chooses the account and checks
+    /// its preflight, the first prompt launches the cloud session, later
+    /// prompts post user messages, and approvals become permission requests
+    /// answered under `[cloud.approval]`
+    ClaudeWeb(crate::cloud::acp_agent::ClaudeWebArgs),
+    /// A WebUI chat provider of `ah ask` (ChatGPT, Claude.ai, Gemini, Grok)
+    /// through the browser automation host: each prompt is one turn of the
+    /// session's conversation, streamed back as updates
+    Chat(crate::chat_acp_agent::ChatArgs),
+}
+
+impl AcpAgentArgs {
+    pub async fn run(self, config: &crate::config::Config) -> Result<()> {
+        match self.provider {
+            AcpAgentProvider::ClaudeWeb(args) => {
+                crate::cloud::acp_agent::run_with_config(args, config).await
+            }
+            AcpAgentProvider::Chat(args) => crate::chat_acp_agent::run(args).await,
+        }
+    }
 }
 
 /// Arguments for `ah acp client` — bridge to an external ACP agent.
@@ -214,6 +255,9 @@ impl AcpArgs {
         match self.command {
             AcpSubcommands::Server(args) => args.run().await,
             AcpSubcommands::Client(args) => args.run().await,
+            AcpSubcommands::Agent(_) => {
+                bail!("`ah acp agent` needs the loaded configuration; run it through the ah binary")
+            }
         }
     }
 }

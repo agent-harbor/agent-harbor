@@ -509,6 +509,42 @@ These events are translated to typed `SessionEvent::SubAgent`, `SessionEvent::De
 
 ---
 
+## Provider sessions (`_meta["agent.harbor"].cloud`)
+
+The adapters of [ACP.md § Provider sessions as ACP agents](ACP.md#provider-sessions-as-acp-agents) take their per-session parameters from the standard methods' `_meta`, so a client that knows nothing of them can still create a session (every key has a default from the adapter's command line):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "session/new",
+  "params": {
+    "cwd": "/home/me/src/demo",
+    "mcpServers": [],
+    "_meta": {
+      "agent.harbor": {
+        "cloud": {
+          "account": "auto",
+          "repos": ["https://github.com/example-org/demo-repo"],
+          "revision": "main",
+          "batchId": "batch-2026-12-10-a",
+          "taskKey": "issue-42",
+          "issue": "issues/42.org"
+        }
+      }
+    }
+  }
+}
+```
+
+- `ah acp agent claude-web` reads `cloud` in `session/new` (`account`, `repos`, `revision`, `batchId`, `taskKey`, `issue`) and in `session/load` (`account`), as [Claude-Code-Web.md § Session parameters](3rd-Party-Agents/Claude-Code-Web.md#session-parameters) specifies.
+- `ah acp agent chat` reads `chat` in `session/new` (`conversationId`, `thinkingLevel`, `incognito`), as [Claude-Code-Web.md § Design: WebUI chat providers as ACP agents (CLD-M14)](3rd-Party-Agents/Claude-Code-Web.md#design-webui-chat-providers-as-acp-agents-cld-m14) specifies.
+- The adapter answers `initialize` with `agentCapabilities._meta["agent.harbor"].providerSession = {"version": 1, "provider": "<name>"}`.
+- State and usage-limit changes are `session_info_update`s whose `_meta["agent.harbor"].cloud` (or `.chat`) carries them, and a turn's `PromptResponse._meta` carries the state it ended in.
+- `_ah/cloud/archive` (`{"sessionId"}`) archives a Claude Code web session.
+
+---
+
 ## Multi-Agent Launch Semantics
 
 Harbor can run multiple agents from the same prompt (e.g., two Claude Code workers plus one OpenHands). ACP already supports multiple concurrent sessions, so we map each Harbor agent instance to its **own** ACP session:

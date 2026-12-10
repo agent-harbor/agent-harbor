@@ -604,6 +604,195 @@ Preflight results and usage readings go through the registry of CLD-M2 (decision
 | 12   | `preflight_failed`: at least one account failed a check          |
 | 13   | `launch_refused`: a gate refused the launch (`refusal` names it) |
 
+## Design: cloud sessions as an ACP agent (CLD-M13)
+
+How CLD-AREQ20 is built for Claude Code for web. The CLD-M13 driver wrote this section on 2026-12-10. A point it does not settle is marked **open**, and the answer goes to `cloud-mgr`.
+
+### Shape: `ah acp agent claude-web`
+
+The adapter is an `ah` subcommand that speaks the **agent** side of ACP on its standard input and output (JSON-RPC lines only; logs go to the log file, as for `ah acp client`). Any ACP client starts it the way it starts an agent:
+
+- `ah acp client --acp-agent-cmd "ah acp agent claude-web --account auto"`;
+- an access point's `--acp-agent-cmd`;
+- an editor's agent-server setting, or a script using an ACP library.
+
+```
+ah acp agent claude-web [OPTIONS]
+
+OPTIONS:
+  --account <LABEL|auto>   The account of a session whose session/new names none (default: auto)
+  --repo <REPO>            The repositories of such a session (repeatable; default: the origin
+                           remote of the session's cwd)
+  --revision <REF>         The revision a new session starts from (default: the remote's default branch)
+  --batch <ID>             The batch id recorded on its sessions (default: acp-<host>)
+  --approver <NAME>        Who the client's permission answers are recorded as (default: $USER@<host>)
+  --poll-interval-ms <MS>  How often a running turn reads the session (default: 2000; at least 50)
+```
+
+The adapter reads the `[cloud]` configuration, the registry and the launcher's state from Agent Harbor's state root, as `ah cloud` does. `ah acp client` starts its agent through `ah agent start`, which removes `AH_HOME` and the daemon coordinates from the agent's environment ([ACP.md § Which daemon a recorded launch reports to](../ACP.md#which-daemon-a-recorded-launch-reports-to)), so the adapter then uses the HOME-derived default root. An operator whose state lives under a custom `AH_HOME` passes it in the command: `--acp-agent-cmd "env AH_HOME=<dir> ah acp agent claude-web …"`.
+
+`ah acp client` sandboxes its agent by default, and the local sandbox denies what the adapter needs: the provider's API, and writes to Agent Harbor's state root (the registry, the launcher's slots and clones). The adapter runs nothing the model generates on the host (the session runs in the provider's cloud), so it is started with `--no-sandbox`: `ah acp client --no-sandbox --acp-agent-cmd "ah acp agent claude-web …"`. **Open:** whether `ah acp client` should recognise an `ah acp agent` adapter and skip the sandbox itself; that changes `ah acp client`'s behaviour and needs a decision. **Open:** `ah acp client` prepends Agent Harbor's base system prompt to an ACP agent's first prompt (ANC-AREQ4), so a session launched through it starts with Agent Harbor's local-environment instructions before the client's text; whether an `ah acp agent` adapter should be exempt (its worker runs in the provider's cloud, not in an Agent Harbor environment) needs a decision.
+
+It sits under `ah acp` beside `server` (the relay) and `client` (the bridge), because it is the third ACP role Agent Harbor plays: the adapter. The chat providers of CLD-M14 are siblings (`ah acp agent chat`). One adapter process serves any number of sessions, on any accounts: unlike a third-party adapter it holds no login, and reads each account's token from that account's config dir when it needs it ([§ Accounts and their logins](#accounts-and-their-logins)), never refreshing it.
+
+The provider-neutral half (the ACP agent, one turn per session, cancellation, error mapping, and the pure mappings from provider events to updates) is the crate `ah-provider-acp`. The Claude Code web half (`crates/ah-cli/src/cloud/acp_agent.rs`) reuses `ah-claude-cloud`'s client, the registry, the launcher of CLD-M3 and the approval answer of `ah cloud approve`; there is no second client.
+
+`initialize` answers `loadSession: true`, prompt capabilities without images or audio, no authentication methods (the logins are Agent Harbor's), and `_meta["agent.harbor"].providerSession = {"version": 1, "provider": "claude-web"}`.
+
+### Session parameters
+
+`session/new` and `session/load` read `_meta["agent.harbor"].cloud` ([ACP.extensions.md § Provider sessions](../ACP.extensions.md#provider-sessions-_metaagentharborcloud)):
+
+| Key        | Meaning                                                               | Default                                  |
+| ---------- | --------------------------------------------------------------------- | ---------------------------------------- |
+| `account`  | a label, or `auto`                                                    | `--account`                              |
+| `repos`    | the repositories, the session's first (the others get patch bundles)  | `--repo`, else the cwd's `origin` remote |
+| `revision` | the start revision                                                    | `--revision`                             |
+| `batchId`  | the batch recorded on the session                                     | `--batch`, else `acp-<host>`             |
+| `taskKey`  | the task key recorded on the session                                  | the ACP session id                       |
+| `issue`    | the issue path the patch bundles are written beside (several `repos`) | none                                     |
+
+The client's MCP servers are ignored (logged): the session runs in Anthropic's cloud and cannot reach them.
+
+### The mapping
+
+| ACP                          | Cloud session                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session/new`                | Chooses the account (a label passes the preflight gate and must not be waiting on its limit; `auto` asks the depletion policy, probing stale readings once) for the repositories, exactly as steps 1 and 2 of [`ah cloud launch`](#ah-cloud-launch-cld-areq7). A refusal fails the request with its code. Nothing is launched yet. The answer's id is `acp-<uuid>` (or the id an ACP server offered in `_meta.sessionId`), and its `_meta` names the account, repositories, batch and task key, with `state: "not-launched"` |
+| first `session/prompt`       | Launches the cloud session with the prompt's text as its first message, through the launcher (steps 2 to 6: the gate again, the host gate, the shared clone, the pty, the registry record). It sends a `session_info_update` naming the cloud session, then follows the turn                                                                                                                                                                                                                                                 |
+| later `session/prompt`       | Reads the session (an archived one fails with `session_archived`), posts one user event (`POST …/events`), and follows the turn                                                                                                                                                                                                                                                                                                                                                                                              |
+| `session/update`             | The events of the turn, read by the events walk from the last cursor every `--poll-interval-ms` (§ Events as updates)                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `session/request_permission` | An unanswered `can_use_tool` `control_request` (§ Permission requests)                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `session/load`               | Attaches to an existing cloud session: the ACP session id is the cloud session id (`session_…`, `cse_…`). It replays every event as updates (user messages included), sends the state, and answers. Later prompts post to it                                                                                                                                                                                                                                                                                                 |
+| `session/cancel`             | Ends the running turn at once (`cancelled`) and posts an `interrupt` control request (§ Cancelling)                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `_ah/cloud/archive`          | `{"sessionId"}` (the ACP id): `POST …/archive`, and answers `{"sessionId", "cloudSessionId", "archived": true}`                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+The ACP session id of a `session/new` stays its own for the connection; the cloud session id is announced in the `session_info_update`s (`_meta["agent.harbor"].cloud.sessionId`), so a client that wants to attach to it again later loads it by that id. A cloud session is created with its first message, so `session/new` cannot create it without a prompt: it settles everything that can be refused before the client sends one (the account, the gate, the repositories), and the first prompt creates the session.
+
+Every read records the session in the registry as `ah cloud status` does; the launch records the launch facts of CLD-AREQ1. A registry failure is logged and never fails the turn.
+
+**Accounts of a loaded session.** `_meta["agent.harbor"].cloud.account`, else the account the local registry holds for the session, else `--account` when it is a label. Otherwise the load fails with `account_unknown`.
+
+### Events as updates
+
+| Event                                                                            | Update                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assistant` `text` block                                                         | `agent_message_chunk`                                                                                                                                                                                         |
+| `assistant` `thinking` block                                                     | `agent_thought_chunk`                                                                                                                                                                                         |
+| `assistant` `tool_use` block                                                     | `tool_call` (`toolCallId` = the block's id, title `<tool>: <command, path, pattern, URL or description>`, the ACP kind of the tool, status `in_progress`, `rawInput`). A `TodoWrite` call also sends a `plan` |
+| `user` `tool_result` block                                                       | `tool_call_update`: `completed`, or `failed` when `is_error`; its text as content, cut at 64 KiB                                                                                                              |
+| `user` text message                                                              | `user_message_chunk` when replaying; live, only a message neither this adapter posted (matched by its `uuid`) nor the launch prompt, so a message sent from the web UI still shows                            |
+| `system` `task_started` / `task_notification` of a tool call                     | `tool_call_update` of that call (`in_progress`; `completed` or `failed`)                                                                                                                                      |
+| `rate_limit_event`                                                               | `session_info_update` whose `_meta` carries the reading (below)                                                                                                                                               |
+| `result`                                                                         | ends the turn (§ Following a turn)                                                                                                                                                                            |
+| everything else (`system` bookkeeping, `env_manager_log`, other control traffic) | nothing                                                                                                                                                                                                       |
+
+**State and limits** use ACP's `session_info_update`: `title` is the session's title, `updatedAt` its `last_event_at`, and `_meta["agent.harbor"].cloud` holds `sessionId`, `url`, `account`, `state` (the CLD-AREQ2 state), `stateDetail`, `statusLine`, `branches` and `rateLimit` (`status`, `rateLimitType`, `resetsAt` and `windows`, each window's `utilization`, `resetsAt`, `status`). One is sent whenever any of them except `updatedAt` changes.
+
+### Following a turn
+
+Each read takes the events after the cursor, sends their updates, then reads the session and derives its state from the session and the rate-limit and control events read so far (`derive_state`). A transport error or a 5xx answer is retried at the next read; any other error fails the turn with its code. The turn ends:
+
+1. at a `result` event after the turn's own message: `max_turn_requests` for `error_max_turns`, otherwise `end_turn`; the response's `_meta["agent.harbor"].cloud` carries the state, `result` (the subtype) and `isError`;
+2. when the state is `waiting-limit`, `waiting-github` or `archived`: `end_turn`, the state in `_meta` (a limit's reset is in `rateLimit`; the follow-up after the reset stays the watcher's, CLD-AREQ11);
+3. when the state is `failed`: the request fails with `cloud_session_failed`;
+4. when the worker has shown activity in the turn and is then `idle` or `finished` for two consecutive reads without a `result`: `end_turn`;
+5. on `session/cancel`: `cancelled`.
+
+There is no time limit: a cloud turn may run for hours, and the client cancels when it wants to.
+
+### Permission requests
+
+A `can_use_tool` request that no `control_response` answers is asked once, oldest first, before the turn reads on. The policy is `ah cloud approve`'s ([§ Approvals](#approvals-ah-cloud-approve-cld-areq3-cld-areq11)), because the client answering is an approver like the operator at `ah cloud approve`:
+
+- The options are `deny` (`reject_once`) always, and `allow` (`allow_once`) only when a `[[cloud.approval.rules]]` entry allows the request. The tool call is the request's `tool_use_id` (else `permission-<request id>`), given the title and kind a `tool_call` gets, with the request's input; `_meta["agent.harbor"].cloud` names `requestId`, `toolName` and `allowRule` (or, without one, `allowRefused`).
+- An option that was not offered is a deny: an `allow` chosen without a rule is never posted as an allow.
+- A request an `auto` rule allows is answered by the adapter without asking, as the watcher answers it, by `ah-acp@<host>`.
+- The answer is posted and recorded by the same function as `ah cloud approve`: the `control_response`, and a `cloud.approval-answered` event in the watcher's log naming the approver (`--approver`, else `$USER@<host>`), the decision and the rule. A `tool_call_update` then reports the decision.
+- A cancelled request answers nothing; the session stays `waiting-approval` and the turn ends `cancelled`.
+- The repository-attach approval (`waiting-github`) is not asked: it is answered in the web UI, and the turn ends with that state.
+
+Answering an approval through the API is still **unverified live** (CLD-M2's check), as for `ah cloud approve`.
+
+### Cancelling
+
+`session/cancel` ends the turn at once and posts `{"type": "control_request", "request_id": "interrupt-<uuid>", "request": {"subtype": "interrupt"}}`, the stream-json control protocol's interrupt (the worker's `system/init` lists `interrupt` capabilities). **Unverified live**: whether a cloud worker stops on it is the live check's; a worker that ignores it finishes its turn, and the next prompt's turn shows what it did.
+
+### Errors
+
+A refusal or failure is a JSON-RPC error whose `data` is `{"code", "message"}` with the code of this spec (`no_preflight`, `preflight_failed`, `no_usable_account`, `account_waiting_limit`, `launch_failed`, `session_archived`, `login_expired`, `cloud_session_failed`, …). The JSON-RPC code is -32602 for a refused parameter (`no_repository`, `invalid_account`, `account_unknown`, `invalid_session_id`, `turn_in_progress`), -32000 (ACP's authentication required) for `login_missing` and `login_expired`, -32002 (ACP's resource not found) for `not_found` and `unknown_session`, and -32050 for everything else. A second `session/prompt` while a turn of the session runs is `turn_in_progress`.
+
+### Tests
+
+Real ACP on one side and the fixture API server on the other (`crates/ah-cli/tests/cloud_acp.rs`): the real `ah` binary as the adapter, a stateful fixture of the cloud-session API on 127.0.0.1 that answers posted events the way a worker does, and the fake `claude` of the launcher's tests. The ACP client is the SDK's `ClientSideConnection`, or `ah acp client` for the bridge test.
+
+| Test                                                           | Shows                                                                                                                                                                     |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `acp_session_new_launches_a_cloud_session_and_streams_updates` | `session/new` gates the account; the first prompt launches through the launcher and the turn's text, tool call, result and state arrive as updates                        |
+| `acp_prompt_posts_one_user_event`                              | a later prompt posts exactly one user event with its text, and that message is not echoed back                                                                            |
+| `acp_permission_request_round_trip`                            | a `can_use_tool` request becomes a permission request offering allow under a rule, and the allow is posted as the `control_response`; without a rule only deny is offered |
+| `acp_session_load_attaches_to_an_existing_cloud_session`       | load replays the history and a later prompt posts to that session                                                                                                         |
+| `acp_limit_event_surfaces_as_an_update`                        | a rejected `rate_limit_event` arrives as a `session_info_update` and the turn ends `waiting-limit`                                                                        |
+| `acp_client_bridge_drives_the_cloud_agent_end_to_end`          | `ah acp client --non-interactive` drives the adapter through a launch, a tool call, a permission request and the end of the turn                                          |
+
+### Live check (m1-mini, `cloud-accounts@cloud-mgr`)
+
+With a full login under a `<label>-cloud` account and a passing preflight on the canary repository: `ah acp client --non-interactive --acp-agent-cmd "ah-acp acp agent claude-web --account <label>-cloud --repo https://github.com/agent-harbor/ah-cloud-canary" --prompt "<task>"`, then a follow-up prompt through an SDK client, an approval, a cancel and an archive. It also settles the open points: the `control_response` and `interrupt` shapes, and the archive endpoint.
+
+## Design: WebUI chat providers as ACP agents (CLD-M14)
+
+How CLD-AREQ20 is built for the chat providers of `ah ask` (ChatGPT, Claude.ai, Gemini, Grok). The CLD-M14 driver wrote this section on 2026-12-10, after CLD-M13, behind the same agent core (`ah-provider-acp`).
+
+### Shape: `ah acp agent chat`
+
+```
+ah acp agent chat --service <chatgpt|claude|gemini|grok> [OPTIONS]
+
+OPTIONS:
+  --browser-profile <NAME>  The Agent Browser Profile (default: the best profile signed in to the
+                            service, as `ah ask` chooses)
+  --thinking <LEVEL>        The reasoning level of a session that names none (instant, think,
+                            xthink, deep-think)
+  --incognito               Temporary (no-memory, no-history) chats unless a session says otherwise
+  --turn-timeout <SECS>     The limit of one turn (default: 1200)
+```
+
+One ACP session is one provider conversation, and each `session/prompt` is one `ah ask` turn: the adapter runs the spawn, ready, `submitResearchBrief` and shutdown that `ah ask` runs against the Electron automation host (`submit_chat_turn` in `crates/ah-cli/src/cloud_coding.rs`, shared with `ah ask`), with the profile `ah ask`'s discovery chooses and the display session it ensures. The host's streamed `researchBriefEvent`s become `session/update`s as they arrive.
+
+| ACP              | Chat provider                                                                                                                                                                                                                                                                                         |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `initialize`     | `loadSession: false`; `_meta["agent.harbor"].providerSession.provider = "chat:<service>"`                                                                                                                                                                                                             |
+| `session/new`    | Resolves the profile (`no_profile` when none offers the service) and reads `_meta["agent.harbor"].chat`: `conversationId` (continue an existing conversation), `thinkingLevel`, `incognito`. Nothing is sent to the provider; a conversation is created by its first message. The id is `chat-<uuid>` |
+| `session/prompt` | One turn: the first creates the conversation, each later one continues it by the `conversationId` the previous turn answered. Ends `end_turn` with `_meta["agent.harbor"].chat = {service, conversationId, model}`, also sent as a `session_info_update`                                              |
+| `session/cancel` | Kills the turn's automation host (its process group) and ends the turn `cancelled`; the provider may still finish the answer in its own UI                                                                                                                                                            |
+| permissions      | none: a chat provider asks for no tool approval                                                                                                                                                                                                                                                       |
+
+`session/load` is not offered: replaying a conversation would mean reading its whole history through the page, which `ah ask` does not do per turn. A client continues a conversation by naming it in `session/new`, and the model keeps its own context.
+
+### Stream events as updates
+
+The events are the host's `ChatStreamEventJson` (`electron-app/src/main/browser-automation/adapters/types.ts`), read as JSON so an event kind the host adds later maps to nothing instead of failing the turn (`ah_provider_acp::chat`):
+
+| Event                                           | Update                                                                           |
+| ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| `text_delta`, `code_delta`, `artifact_delta`    | `agent_message_chunk`                                                            |
+| `code_block_start` / `code_block_end`           | an `agent_message_chunk` opening (with the language) or closing a Markdown fence |
+| `thinking_delta`                                | `agent_thought_chunk`                                                            |
+| `research_plan_created`, `research_step_update` | `plan` (the steps, each step's status)                                           |
+| `tool_call_start` / `tool_call_end`             | `tool_call` / `tool_call_update` (`completed`, or `failed` when not `success`)   |
+| `research_source`, `citation`                   | listed after the answer as `[n] <title> <url>` in one last chunk                 |
+| `image_generated`                               | a Markdown image in an `agent_message_chunk`                                     |
+| `completed`                                     | ends the turn                                                                    |
+| `failed`                                        | fails the request with the event's `errorCode` (lower case) or `chat_failed`     |
+
+A host that streams no text still answers with the whole reply, which is then sent as one chunk. A profile that is not signed in fails the turn with `not_authenticated` (ACP's authentication required); the adapter does not run `ah ask`'s interactive re-login, which needs an operator.
+
+### The first provider: ChatGPT
+
+ChatGPT's automation is the most complete today: the largest adapter, DOM-fixture tests of its answer and submit flows, deep research, and the reasoning-level selection. `webui_provider_acp_prompt_round_trip` (`crates/ah-cli/tests/chat_acp.rs`) drives the real `ah` adapter with an SDK client through two turns of a ChatGPT conversation, against a stand-in automation host (`AH_ELECTRON_PATH`) that replays a ChatGPT turn's stream: it checks the chunks, the code fences, the citation, the end of the turn, and that the second turn continues the first's conversation. **Open:** the milestone asks for recorded page fixtures, which would run the real host against recorded chatgpt.com pages. The host has no origin override for a provider (its adapters navigate to `https://chatgpt.com` itself), so that test needs one first; until then the host's page handling is covered by its own DOM-fixture tests and the adapter by the stand-in.
+
+The other providers need no adapter code: `--service claude|gemini|grok` takes the same path; each is enabled for use by a live round trip on m1-mini.
+
 ## Related documents
 
 - Milestones: [2026-11-19-Cloud-Sessions.milestones.org](../../milestones/2026-11-19-Cloud-Sessions.milestones.org)

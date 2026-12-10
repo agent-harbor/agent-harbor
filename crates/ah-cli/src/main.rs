@@ -716,7 +716,10 @@ async fn run() -> Result<()> {
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
-            if matches!(args.command, ah_cli::acp::AcpSubcommands::Client(_)) =>
+            if matches!(
+                args.command,
+                ah_cli::acp::AcpSubcommands::Client(_) | ah_cli::acp::AcpSubcommands::Agent(_)
+            ) =>
         {
             true
         }
@@ -933,6 +936,9 @@ async fn run() -> Result<()> {
                 server_args.apply_config_defaults(defaults).run().await
             }
             ah_cli::acp::AcpSubcommands::Client(client_args) => client_args.run().await,
+            ah_cli::acp::AcpSubcommands::Agent(agent_args) => {
+                agent_args.run(&config_result.config).await
+            }
         },
         Some(Commands::Config {
             subcommand: Some(ah_cli::config_commands::ConfigCommands::Reload { rest, subsystem }),

@@ -366,6 +366,126 @@ fn approval_event(
     })
 }
 
+/// How [`answer_approval`] answers a pending request.
+pub(super) enum Answer {
+    Allow,
+    /// `message` (default `Denied by <approver>`) is what the session reads.
+    Deny {
+        message: Option<String>,
+    },
+}
+
+/// A posted and recorded answer.
+pub(super) struct Answered {
+    pub(super) decision: &'static str,
+    /// `rule <n> (<repo>)` for an allow, `deny` for a deny.
+    pub(super) rule: String,
+    pub(super) sequence_num: Option<u64>,
+    pub(super) duplicate: bool,
+    /// The `cloud.approval-answered` event, already in the watcher's log.
+    pub(super) event: CloudEvent,
+}
+
+/// Why [`answer_approval`] answered nothing.
+#[derive(Debug)]
+pub(super) struct AnswerFailed {
+    /// `policy_refused`, `no_pending_approval`, `registry`, or the client's
+    /// error code.
+    pub(super) code: String,
+    pub(super) message: String,
+}
+
+/// The `[[cloud.approval.rules]]` entry that allows `pending` in `session`'s
+/// repository, by its label, or why none does (spec § Approvals, step 2),
+/// and whether it is an `auto` rule.
+pub(super) fn allow_rule(
+    rules: &[CloudApprovalRule],
+    session: &Session,
+    pending: &PendingAction,
+) -> Result<(String, bool), String> {
+    allowing_rule(
+        rules,
+        repository(session).as_deref(),
+        pending.tool_name.as_deref(),
+        pending.command.as_deref(),
+    )
+    .map(|r| (r.label(), r.rule.auto))
+}
+
+/// Answers `session`'s pending `can_use_tool` request `request_id` and
+/// records who answered what (spec § Approvals: `ah cloud approve`, steps 2
+/// to 4). A deny is always permitted; an allow needs a rule of `rules`, and
+/// echoes the request's input as `updatedInput`. Shared by `ah cloud
+/// approve` and the ACP adapter's permission answers.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn answer_approval(
+    client: &CloudClient,
+    registry: &Registry,
+    session: &Session,
+    pending: &PendingAction,
+    request_id: &str,
+    answer: Answer,
+    approver: &str,
+    rules: &[CloudApprovalRule],
+    automatic: bool,
+) -> Result<Answered, AnswerFailed> {
+    let failed = |code: &str, message: String| AnswerFailed {
+        code: code.to_owned(),
+        message,
+    };
+    let (decision, rule, answer) = match answer {
+        Answer::Deny { message } => {
+            let message = message.unwrap_or_else(|| format!("Denied by {approver}"));
+            ("deny", "deny".to_owned(), ApprovalAnswer::Deny { message })
+        }
+        Answer::Allow => {
+            let (rule, _) =
+                allow_rule(rules, session, pending).map_err(|r| failed("policy_refused", r))?;
+            let input = pending.input.clone().ok_or_else(|| {
+                failed(
+                    "no_pending_approval",
+                    "the request's input cannot be read, so it cannot be allowed exactly as asked"
+                        .to_owned(),
+                )
+            })?;
+            ("allow", rule, ApprovalAnswer::Allow { input })
+        }
+    };
+    let sent = client
+        .post_control_response(&session.id, request_id, &answer)
+        .await
+        .map_err(|e| failed(e.code(), e.to_string()))?;
+    let batch_id = registry
+        .get_local(&session.id)
+        .await
+        .map_err(|e| failed("registry", format!("the cloud-session registry: {e}")))?
+        .map(|r| r.batch_id)
+        .filter(|b| !b.is_empty());
+    let event = approval_event(
+        session,
+        pending,
+        decision,
+        approver,
+        &rule,
+        automatic,
+        sent.sequence_num,
+        batch_id,
+        now_ms(),
+    );
+    let new = new_event(&event, None).map_err(|e| failed(&e.code, e.message))?;
+    CloudWatchStore::new(registry.database().pool())
+        .commit_pass(registry.org_id(), &[], &[new], now_ms())
+        .await
+        .map_err(|e| failed("registry", format!("the cloud-session registry: {e}")))?;
+    Ok(Answered {
+        decision,
+        rule,
+        sequence_num: sent.sequence_num,
+        duplicate: sent.duplicate,
+        event,
+    })
+}
+
 /// Sends the limit follow-up when it is due, and records it on `row`.
 async fn limit_follow_up(
     client: &CloudClient,
@@ -953,58 +1073,19 @@ pub(super) async fn approve(ctx: &Ctx, args: &ApproveArgs) -> CmdResult<()> {
         let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
         format!("{user}@{}", host_name())
     });
-    let (decision, rule, answer) = if args.deny {
-        let message = args.message.clone().unwrap_or_else(|| format!("Denied by {approver}"));
-        ("deny", "deny".to_owned(), ApprovalAnswer::Deny { message })
+    let answer = if args.deny {
+        Answer::Deny {
+            message: args.message.clone(),
+        }
     } else {
-        let rule = allowing_rule(
-            &rules,
-            repository(&session).as_deref(),
-            pending.tool_name.as_deref(),
-            pending.command.as_deref(),
-        )
-        .map_err(|reason| CloudCommandFailed::new("policy_refused", reason, ctx.json))?;
-        let input = pending.input.clone().ok_or_else(|| {
-            not_pending(
-                "the request's input cannot be read, so it cannot be allowed exactly as asked"
-                    .to_owned(),
-            )
-        })?;
-        ("allow", rule.label(), ApprovalAnswer::Allow { input })
+        Answer::Allow
     };
-    let sent = client
-        .post_control_response(&args.id, request_id, &answer)
-        .await
-        .map_err(|e| ctx.fail_cloud(&e))?;
-
-    let batch_id = registry
-        .get_local(&args.id)
-        .await
-        .map_err(|e| ctx.fail_registry(&e))?
-        .map(|r| r.batch_id)
-        .filter(|b| !b.is_empty());
-    let event = approval_event(
-        &session,
-        pending,
-        decision,
-        &approver,
-        &rule,
-        false,
-        sent.sequence_num,
-        batch_id,
-        now_ms(),
-    );
-    let store = CloudWatchStore::new(registry.database().pool());
-    store
-        .commit_pass(
-            registry.org_id(),
-            &[],
-            &[new_event(&event, None)?],
-            now_ms(),
-        )
-        .await
-        .map_err(|e| ctx.fail_registry(&e.into()))?;
-
+    let answered = answer_approval(
+        &client, &registry, &session, pending, request_id, answer, &approver, &rules, false,
+    )
+    .await
+    .map_err(|f| CloudCommandFailed::new(&f.code, f.message, ctx.json))?;
+    let (decision, rule, event) = (answered.decision, answered.rule.clone(), &answered.event);
     let answer_json = json!({
         "session_id": args.id,
         "request_id": request_id,
@@ -1013,8 +1094,8 @@ pub(super) async fn approve(ctx: &Ctx, args: &ApproveArgs) -> CmdResult<()> {
         "rule": rule,
         "tool_name": pending.tool_name,
         "command": pending.command,
-        "sequence_num": sent.sequence_num,
-        "duplicate": sent.duplicate,
+        "sequence_num": answered.sequence_num,
+        "duplicate": answered.duplicate,
     });
     if ctx.json {
         return ctx.print_json(&answer_json);

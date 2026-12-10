@@ -10,6 +10,16 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 - **Server:** `ah server` (launched directly or via `ah acp --daemonize auto`) exposes ACP over Unix domain socket and stdio. It routes sessions to downstream ACP agents (`--acp-agent-cmd` / standard agents) and rewrites model lists with per-agent prefixes.
 - **Client tunnel:** `ah acp` is a thin stdio ↔ UDS/WebSocket tunnel used by IDEs/CLIs; it must keep stdout JSON-only and log to files.
+- **Provider sessions as ACP agents:** `ah acp agent <provider>` is an ACP **agent** on stdio that drives a provider's cloud or web session underneath ([§ Provider sessions as ACP agents](#provider-sessions-as-acp-agents)).
+
+### Provider sessions as ACP agents
+
+Agent Harbor wraps each provider's cloud or web session as an ACP agent ([Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) CLD-AREQ20): `session/new` prepares a provider session, `session/prompt` sends a user message, the provider's events stream back as `session/update`, and a pending provider approval becomes `session/request_permission`. Every ACP client (Agent Harbor's sessions, TUI and WebUI, `ah acp client`, an access point's `--acp-agent-cmd`, editors, scripts) then drives a cloud session as it drives a local agent.
+
+- **The adapters** are `ah acp agent claude-web` (Claude Code for web through the cloud-session API, [§ Design: cloud sessions as an ACP agent (CLD-M13)](3rd-Party-Agents/Claude-Code-Web.md#design-cloud-sessions-as-an-acp-agent-cld-m13)) and `ah acp agent chat --service <service>` (the WebUI chat providers of `ah ask`, [§ Design: WebUI chat providers as ACP agents (CLD-M14)](3rd-Party-Agents/Claude-Code-Web.md#design-webui-chat-providers-as-acp-agents-cld-m14)). Their stdout is JSON-RPC only and they log to files, as `ah acp client` does.
+- **Parameters** a client may pass are under `_meta["agent.harbor"]` ([ACP.extensions.md § Provider sessions](ACP.extensions.md#provider-sessions-_metaagentharborcloud)); state and usage-limit changes arrive as `session_info_update`s with `_meta["agent.harbor"]`.
+- **Credentials.** An adapter is Agent Harbor's own program, not a third-party agent: it starts no agent process and holds no login of its own. The provider account is chosen by the provider's own policy when the session is prepared (for Claude Code web, the account depletion policy and preflight gate of CLD-AREQ5 and CLD-AREQ10 at `session/new`), so [§ Credentials](#credentials)'s rule that selection precedes the work holds: nothing reaches the provider on an account that selection did not choose. An ACP client or access point that starts the adapter selects no account for it, as for any adapter that names no agent Agent Harbor knows.
+- **Lifetime.** An access point pools and retires an adapter as any other ([§ Adapter Process Lifetime](#adapter-process-lifetime)); the provider session outlives the adapter and is attached to again with `session/load` where the provider supports it.
 
 > **Daemon lifecycle (spawn / idle shutdown / discovery)** is shared with the
 > rest of the CLI under [Auto-Daemonization](Auto-Daemonization.md). The ACP

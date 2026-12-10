@@ -308,6 +308,8 @@ members = [
   # prompt, `[[prompt_fragments]]`) the CLI launchers and the REST server's
   # spawn paths share.
   "crates/ah-prompt-assembly",
+  # Provider cloud and web sessions as ACP agents (CLD-M13, CLD-M14)
+  "crates/ah-provider-acp",
   # Custody of the LLM proxy CA private keys (RLP-AREQ3)
   "crates/ah-proxy-ca-custody",
   # Recording and replay
@@ -712,6 +714,7 @@ ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-process-output = { path = "./crates/ah-process-output" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
 ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
+ah-provider-acp = { path = "./crates/ah-provider-acp" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-recovery-capability = { path = "./crates/ah-recovery-capability" }

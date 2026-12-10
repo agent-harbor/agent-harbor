@@ -2721,6 +2721,20 @@ impl ElectronRpcClient {
         stream_to_stderr: bool,
         timeout: Duration,
     ) -> Result<SubmitResearchBriefResponse> {
+        self.call_submit_research_brief_with(params, stream_to_stderr, timeout, &mut |_| {})
+    }
+
+    /// [`Self::call_submit_research_brief`], handing each streamed event
+    /// (`researchBriefEvent`'s `params.event`, a `ChatStreamEventJson`) to
+    /// `on_event` as JSON before it is formatted. `ah acp agent chat` maps
+    /// these to ACP updates (`ah_provider_acp::chat`).
+    pub(crate) fn call_submit_research_brief_with(
+        &mut self,
+        params: SubmitResearchBriefParams,
+        stream_to_stderr: bool,
+        timeout: Duration,
+        on_event: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<SubmitResearchBriefResponse> {
         let id = self.send_rpc_request("submitResearchBrief", serde_json::to_value(&params)?)?;
 
         let deadline = Instant::now() + timeout;
@@ -2757,6 +2771,9 @@ impl ElectronRpcClient {
                 match notification.method.as_str() {
                     "researchBriefEvent" => {
                         if let Some(params) = notification.params {
+                            if let Some(raw) = params.get("event") {
+                                on_event(raw);
+                            }
                             if let Ok(event) =
                                 serde_json::from_value::<ResearchBriefEvent>(params.clone())
                             {
@@ -3717,6 +3734,44 @@ fn query_chat_service_once(
     incognito: bool,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<SubmitResearchBriefResponse> {
+    submit_chat_turn(
+        question,
+        service,
+        profile_path,
+        timeout_secs,
+        stream,
+        deep_research,
+        thinking_level,
+        continuation,
+        browser_engine,
+        incognito,
+        display_session,
+        &mut |_| {},
+        &mut |_| {},
+    )
+}
+
+/// One chat turn through the automation host: spawn, ready, submit, collect,
+/// shut down. `on_spawn` is told the host's process id (its process group's
+/// id) once it runs, so a caller can end the turn by killing the group;
+/// `on_event` receives each streamed event as JSON. `ah ask` streams to
+/// stderr only; `ah acp agent chat` maps the events to ACP updates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_chat_turn(
+    question: &str,
+    service: ChatService,
+    profile_path: &std::path::Path,
+    timeout_secs: u64,
+    stream: bool,
+    deep_research: bool,
+    thinking_level: ah_config_types::ask::ThinkingLevel,
+    continuation: &ChatContinuation,
+    browser_engine: &crate::browser_engine::BrowserEngine,
+    incognito: bool,
+    display_session: &crate::display_session::DisplaySession,
+    on_spawn: &mut dyn FnMut(u32),
+    on_event: &mut dyn FnMut(&serde_json::Value),
+) -> Result<SubmitResearchBriefResponse> {
     // Resolve the engine directive up-front so a misconfigured `--browser`
     // (e.g. no managed chromium profile) fails fast before spawning Electron.
     let engine = engine_directive_for(browser_engine, profile_path)?;
@@ -3725,6 +3780,7 @@ fn query_chat_service_once(
         .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
 
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
+    on_spawn(client.process_id());
     let ready_timeout = Duration::from_secs(
         std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
             .ok()
@@ -3757,7 +3813,7 @@ fn query_chat_service_once(
     };
 
     let timeout = Duration::from_secs(timeout_secs);
-    let result = client.call_submit_research_brief(params, stream, timeout);
+    let result = client.call_submit_research_brief_with(params, stream, timeout, on_event);
 
     if let Err(e) = client.shutdown() {
         debug!(error = %e, "Error during Electron shutdown (non-fatal)");

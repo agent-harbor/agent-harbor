@@ -493,10 +493,10 @@ struct LaunchRequest<'a> {
 /// A launch that did not create a session: `refused` by a gate (exit 13) or
 /// `failed` on the host (exit 5).
 #[derive(Debug, Clone)]
-struct LaunchFailure {
-    code: &'static str,
-    message: String,
-    refused: bool,
+pub(super) struct LaunchFailure {
+    pub(super) code: &'static str,
+    pub(super) message: String,
+    pub(super) refused: bool,
 }
 
 impl LaunchFailure {
@@ -526,18 +526,18 @@ impl LaunchFailure {
 
 /// What a launch created.
 #[derive(Debug, Clone, Serialize)]
-struct Launched {
-    session_id: String,
-    url: String,
-    title: String,
-    account: String,
-    repo: String,
-    revision: String,
-    batch_id: String,
-    task_key: String,
-    host: String,
-    bundles: Vec<serde_json::Value>,
-    registry: Sharing,
+pub(super) struct Launched {
+    pub(super) session_id: String,
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) account: String,
+    pub(super) repo: String,
+    pub(super) revision: String,
+    pub(super) batch_id: String,
+    pub(super) task_key: String,
+    pub(super) host: String,
+    pub(super) bundles: Vec<serde_json::Value>,
+    pub(super) registry: Sharing,
 }
 
 /// One launch (spec § `ah cloud launch`, steps 3 to 6).
@@ -1022,14 +1022,6 @@ async fn account_input(
 
 type CmdResultInner<T> = Result<T, String>;
 
-fn registry_failure(ctx: &Ctx, error: &str) -> CloudCommandFailed {
-    CloudCommandFailed::new(
-        "registry",
-        format!("the cloud-session registry: {error}"),
-        ctx.json,
-    )
-}
-
 /// A probe session for `login`'s account, followed until a reading arrives.
 async fn probe(
     ctx: &Ctx,
@@ -1115,118 +1107,32 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
             ));
         }
     }
-    let s = settings(ctx)?;
-    let registry = ctx.registry().await?;
-    let logins = s.logins();
-    let poll = Duration::from_millis(args.poll_interval_ms);
-
-    let account = if args.account == "auto" {
-        let labels: Vec<String> = s.accounts.keys().cloned().collect();
-        if labels.is_empty() {
-            return Err(refuse(
-                ctx,
-                "no_accounts",
-                "no [cloud.accounts.<label>] is configured".to_owned(),
-            ));
-        }
-        let mut probed = false;
-        loop {
-            let mut inputs = Vec::new();
-            for label in &labels {
-                inputs.push(
-                    account_input(&s, &registry, label, &args.repos)
-                        .await
-                        .map_err(|e| registry_failure(ctx, &e))?,
-                );
-            }
-            match choose_account(&inputs, now_ms()) {
-                Decision::Chosen(label) => break label,
-                Decision::NoneUsable(reasons) => {
-                    let why: Vec<String> =
-                        reasons.iter().map(|(a, r)| format!("{a}: {}", r.describe())).collect();
-                    return Err(refuse(
-                        ctx,
-                        "no_usable_account",
-                        if why.is_empty() {
-                            "no account".to_owned()
-                        } else {
-                            why.join("; ")
-                        },
-                    ));
-                }
-                Decision::Refresh(stale) if !probed => {
-                    probed = true;
-                    for label in &stale {
-                        let login = logins
-                            .login(label)
-                            .map_err(|e| refuse(ctx, "probe_failed", e.to_string()))?;
-                        probe(ctx, &s, &registry, &login, poll)
-                            .await
-                            .map_err(|e| refuse(ctx, "probe_failed", format!("{label}: {e}")))?;
-                    }
-                }
-                Decision::Refresh(stale) => {
-                    return Err(refuse(
-                        ctx,
-                        "probe_failed",
-                        format!("still no fresh reading for {}", stale.join(", ")),
-                    ));
-                }
-            }
-        }
-    } else {
-        let label = args.account.clone();
-        if !is_account_label(&label) {
-            return Err(usage_error(
-                ctx,
-                format!("{label:?} is not an account label (or `auto`)"),
-            ));
-        }
-        if let Some(reason) =
-            registry.refresh_account(&label).await.map_err(|e| ctx.fail_registry(&e))?
-        {
-            tracing::warn!(%reason, "cloud launch: the hub's account records were not read");
-        }
-        let preflights = registry.preflights(&label).await.map_err(|e| ctx.fail_registry(&e))?;
-        if let Err(refusal) =
-            launch_gate(&preflights, &args.repos, now_ms(), s.preflight_max_age_ms)
-        {
-            return Err(refuse(ctx, refusal.code, refusal.message));
-        }
-        let input = account_input(&s, &registry, &label, &args.repos)
-            .await
-            .map_err(|e| registry_failure(ctx, &e))?;
-        if input.waiting_limit {
-            return Err(refuse(
-                ctx,
-                "account_waiting_limit",
-                format!("{label} is waiting on its usage limit"),
-            ));
-        }
-        label
-    };
-
-    // The chosen account passes the same gate.
-    let preflights = registry.preflights(&account).await.map_err(|e| ctx.fail_registry(&e))?;
-    if let Err(refusal) = launch_gate(&preflights, &args.repos, now_ms(), s.preflight_max_age_ms) {
-        return Err(refuse(ctx, refusal.code, refusal.message));
+    if args.account != "auto" && !is_account_label(&args.account) {
+        return Err(usage_error(
+            ctx,
+            format!("{:?} is not an account label (or `auto`)", args.account),
+        ));
     }
-    let login = logins.login(&account).map_err(|e| refuse(ctx, "no_login", e.to_string()))?;
-    let launched = launch_one(
-        &s,
-        &registry,
-        LaunchRequest {
-            login: &login,
-            repos: &args.repos,
-            prompt,
-            batch_id: args.batch.clone(),
-            task_key: args.task_key.clone(),
-            issue: args.issue.as_deref(),
-            revision: args.revision.as_deref(),
-            wait: !args.no_wait,
-        },
-    )
-    .await;
+    let launcher = Launcher::open(ctx).await?;
+    let poll = Duration::from_millis(args.poll_interval_ms);
+    let account = match launcher.select_account(ctx, &args.account, &args.repos, poll).await {
+        Ok(account) => account,
+        Err(failure) => return Err(launch_failed(ctx, failure)),
+    };
+    let launched = launcher
+        .launch(
+            &account,
+            LaunchSpec {
+                repos: &args.repos,
+                prompt,
+                batch_id: args.batch.clone(),
+                task_key: args.task_key.clone(),
+                issue: args.issue.as_deref(),
+                revision: args.revision.as_deref(),
+                wait: !args.no_wait,
+            },
+        )
+        .await;
     match launched {
         Ok(launched) => {
             if ctx.json {
@@ -1238,11 +1144,214 @@ pub(super) async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
                 ))
             }
         }
-        Err(failure) if failure.refused => Err(refuse(ctx, failure.code, failure.message)),
-        Err(failure) => Err(CloudCommandFailed::new(
-            failure.code,
-            failure.message,
-            ctx.json,
-        )),
+        Err(failure) => Err(launch_failed(ctx, failure)),
+    }
+}
+
+/// A refusal exits 13 with its code; any other failure exits with its own.
+fn launch_failed(ctx: &Ctx, failure: LaunchFailure) -> CloudCommandFailed {
+    if failure.refused {
+        refuse(ctx, failure.code, failure.message)
+    } else {
+        CloudCommandFailed::new(failure.code, failure.message, ctx.json)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The launcher, as `ah cloud launch` and the ACP adapter use it
+
+/// What one launch starts: the session's repositories (the first is the
+/// session's, the others get patch bundles), its first message and its
+/// registry facts.
+pub(super) struct LaunchSpec<'a> {
+    pub(super) repos: &'a [String],
+    pub(super) prompt: String,
+    pub(super) batch_id: String,
+    pub(super) task_key: String,
+    pub(super) issue: Option<&'a str>,
+    pub(super) revision: Option<&'a str>,
+    /// Wait for a launch slot and the spacing instead of refusing.
+    pub(super) wait: bool,
+}
+
+/// This host's launcher: the settings of `[cloud.*]` and the registry
+/// (spec § `ah cloud launch`). `ah cloud launch` makes one launch with it;
+/// the ACP adapter (§ Design: cloud sessions as an ACP agent) keeps one for
+/// its process and launches each session's first prompt through it.
+pub(super) struct Launcher {
+    s: Settings,
+    registry: Registry,
+    approval_rules: Vec<ah_config_types::cloud::CloudApprovalRule>,
+}
+
+impl Launcher {
+    pub(super) async fn open(ctx: &Ctx) -> CmdResult<Self> {
+        let config = super::registry::configured_cloud_section(&ctx.access.user_config_path)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| usage_error(ctx, format!("{e:#}")))?;
+        let approval_rules = config.approval.clone().map(|a| a.rules).unwrap_or_default();
+        Ok(Self {
+            s: Settings::from_config(ctx, config)?,
+            registry: ctx.registry().await?,
+            approval_rules,
+        })
+    }
+
+    pub(super) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub(super) fn host(&self) -> &str {
+        &self.s.host
+    }
+
+    /// The account to launch on (steps 1 and 2 of `ah cloud launch`):
+    /// `auto` asks the depletion policy, probing stale readings once; a named
+    /// account must pass the preflight gate and not wait on its limit.
+    pub(super) async fn select_account(
+        &self,
+        ctx: &Ctx,
+        requested: &str,
+        repos: &[String],
+        poll: Duration,
+    ) -> Result<String, LaunchFailure> {
+        let (s, registry) = (&self.s, &self.registry);
+        let registry_error = |e: String| {
+            LaunchFailure::failed("registry", format!("the cloud-session registry: {e}"))
+        };
+        let account = if requested == "auto" {
+            let labels: Vec<String> = s.accounts.keys().cloned().collect();
+            if labels.is_empty() {
+                return Err(LaunchFailure::refused(
+                    "no_accounts",
+                    "no [cloud.accounts.<label>] is configured",
+                ));
+            }
+            let logins = s.logins();
+            let mut probed = false;
+            loop {
+                let mut inputs = Vec::new();
+                for label in &labels {
+                    inputs.push(
+                        account_input(s, registry, label, repos).await.map_err(registry_error)?,
+                    );
+                }
+                match choose_account(&inputs, now_ms()) {
+                    Decision::Chosen(label) => break label,
+                    Decision::NoneUsable(reasons) => {
+                        let why: Vec<String> =
+                            reasons.iter().map(|(a, r)| format!("{a}: {}", r.describe())).collect();
+                        return Err(LaunchFailure::refused(
+                            "no_usable_account",
+                            if why.is_empty() {
+                                "no account".to_owned()
+                            } else {
+                                why.join("; ")
+                            },
+                        ));
+                    }
+                    Decision::Refresh(stale) if !probed => {
+                        probed = true;
+                        for label in &stale {
+                            let login = logins.login(label).map_err(|e| {
+                                LaunchFailure::refused("probe_failed", e.to_string())
+                            })?;
+                            probe(ctx, s, registry, &login, poll).await.map_err(|e| {
+                                LaunchFailure::refused("probe_failed", format!("{label}: {e}"))
+                            })?;
+                        }
+                    }
+                    Decision::Refresh(stale) => {
+                        return Err(LaunchFailure::refused(
+                            "probe_failed",
+                            format!("still no fresh reading for {}", stale.join(", ")),
+                        ));
+                    }
+                }
+            }
+        } else {
+            let label = requested.to_owned();
+            if !is_account_label(&label) {
+                return Err(LaunchFailure::refused(
+                    "invalid_account",
+                    format!("{label:?} is not an account label (or `auto`)"),
+                ));
+            }
+            if let Some(reason) = registry
+                .refresh_account(&label)
+                .await
+                .map_err(|e| registry_error(e.to_string()))?
+            {
+                tracing::warn!(%reason, "cloud launch: the hub's account records were not read");
+            }
+            let input = account_input(s, registry, &label, repos).await.map_err(registry_error)?;
+            self.gate(&label, repos).await?;
+            if input.waiting_limit {
+                return Err(LaunchFailure::refused(
+                    "account_waiting_limit",
+                    format!("{label} is waiting on its usage limit"),
+                ));
+            }
+            label
+        };
+        // The chosen account passes the same gate.
+        self.gate(&account, repos).await?;
+        Ok(account)
+    }
+
+    /// The preflight gate (step 2): a passing preflight of `account`, young
+    /// enough, that checked every repository.
+    async fn gate(&self, account: &str, repos: &[String]) -> Result<(), LaunchFailure> {
+        let preflights = self.registry.preflights(account).await.map_err(|e| {
+            LaunchFailure::failed("registry", format!("the cloud-session registry: {e}"))
+        })?;
+        launch_gate(&preflights, repos, now_ms(), self.s.preflight_max_age_ms)
+            .map(|_| ())
+            .map_err(|refusal| LaunchFailure::refused(refusal.code, refusal.message))
+    }
+
+    /// Launches one session on `account` (steps 2 to 6): the gate again
+    /// (time passed since the account was chosen), the account's login, the
+    /// host gate, the shared clone, the pty and the record.
+    pub(super) async fn launch(
+        &self,
+        account: &str,
+        spec: LaunchSpec<'_>,
+    ) -> Result<Launched, LaunchFailure> {
+        self.gate(account, spec.repos).await?;
+        let login = self
+            .s
+            .logins()
+            .login(account)
+            .map_err(|e| LaunchFailure::refused("no_login", e.to_string()))?;
+        launch_one(
+            &self.s,
+            &self.registry,
+            LaunchRequest {
+                login: &login,
+                repos: spec.repos,
+                prompt: spec.prompt,
+                batch_id: spec.batch_id,
+                task_key: spec.task_key,
+                issue: spec.issue,
+                revision: spec.revision,
+                wait: spec.wait,
+            },
+        )
+        .await
+    }
+
+    /// An API client with `account`'s own token (its config dir; never the
+    /// ambient `CLAUDE_CODE_OAUTH_TOKEN`).
+    pub(super) fn client(&self, ctx: &Ctx, account: &str) -> Result<CloudClient, CloudError> {
+        let login = self.s.logins().login(account).map_err(|e| CloudError::LoginMissing {
+            detail: e.to_string(),
+        })?;
+        client_of(ctx, &login)
+    }
+
+    /// The `[[cloud.approval.rules]]` of the user configuration.
+    pub(super) fn approval_rules(&self) -> &[ah_config_types::cloud::CloudApprovalRule] {
+        &self.approval_rules
     }
 }
