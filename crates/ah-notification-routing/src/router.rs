@@ -417,8 +417,8 @@ impl BasicNotificationRouter {
     /// `publish_and_await` and `publish_level_triggered`; returns the
     /// persisted notification in the state [`settled_state`] gives it:
     /// Completed / AwaitingResponse / Failed, or, for a notification that
-    /// `mirrors_condition`, a live `Delivering` (or `Routing` when no sink
-    /// was selected) until it is retracted or expires.
+    /// `mirrors_condition`, [`LIVE_CONDITION_STATE`] until it is retracted
+    /// or expires.
     async fn publish_inner(
         &self,
         body: NewNotification,
@@ -455,15 +455,12 @@ impl BasicNotificationRouter {
         // 3. Pick (sink, sink_config) pairs via the A.6 resolver + fanout selection.
         let pairs = self.select_sinks(&notif).await?;
         if pairs.is_empty() {
-            // A condition mirror stays live in `Routing`, so the source's
+            // `Failed`, or, for a condition mirror, live, so the source's
             // next pass finds it and tries again (`publish_level_triggered`)
             // instead of leaving one failed item per pass.
-            if !mirrors_condition {
-                self.store
-                    .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
-                    .await?;
-                notif.state = NotificationState::Failed;
-            }
+            let next_state = settled_state(notif.expect_response, false, mirrors_condition);
+            self.store.update_notification_state(&self.org_id, notif.id, next_state).await?;
+            notif.state = next_state;
             return Err(RouterError::NoSinkSelected(notif.id));
         }
 
@@ -627,9 +624,16 @@ impl BasicNotificationRouter {
 impl NotificationRouter for BasicNotificationRouter {
     async fn publish(&self, body: NewNotification) -> Result<Notification, RouterError> {
         // A level-triggered kind published under a correlation id mirrors
-        // its condition even when the source calls `publish` directly.
-        let mirrors_condition = mirrors_condition(&body);
-        self.publish_inner(body, mirrors_condition).await
+        // its condition even when the source calls `publish` directly: it
+        // is redirected to the in-place update, not refused
+        // (`specs/Notification-Routing.md` § "Level-triggered
+        // (condition-mirrored) notifications": a publish whose
+        // `correlation_id` matches a live notification is an in-place
+        // update, not a new delivery).
+        if mirrors_condition(&body) {
+            return Ok(self.publish_level_triggered(body).await?.notification);
+        }
+        self.publish_inner(body, false).await
     }
 
     async fn publish_and_await(
@@ -776,12 +780,9 @@ impl BasicNotificationRouter {
 
         let pairs = self.select_sinks(notif).await?;
         if pairs.is_empty() {
-            // A condition mirror stays live (see `publish_inner`).
-            if !mirrors_condition {
-                self.store
-                    .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
-                    .await?;
-            }
+            // `Failed`, or live for a condition mirror (see `publish_inner`).
+            let next_state = settled_state(notif.expect_response, false, mirrors_condition);
+            self.store.update_notification_state(&self.org_id, notif.id, next_state).await?;
             return Err(RouterError::NoSinkSelected(notif.id));
         }
         self.store
@@ -848,8 +849,9 @@ impl BasicNotificationRouter {
     ///
     /// The item stays live after delivery, whether or not it expects a
     /// response, until [`Self::retract_by_correlation`] retracts it or it
-    /// expires: one that expects no response stays `Delivering` rather than
-    /// `Completed`, and one no sink took stays live rather than `Failed`
+    /// expires: one that expects no response stays live
+    /// ([`LIVE_CONDITION_STATE`]) rather than `Completed`, and one no sink
+    /// took stays live rather than `Failed`
     /// (the decision in
     /// `issues/2026-12-08-a-level-triggered-notification-that-expects-no-response-is-recreated-on-every-pass.org`,
     /// now in `specs/Notification-Routing.md`).  A completed item would be
@@ -1006,7 +1008,7 @@ impl BasicNotificationRouter {
 /// when no sink took it.  A notification that mirrors a standing condition
 /// (`mirrors_condition`, see
 /// [`BasicNotificationRouter::publish_level_triggered`]) never settles in
-/// `Completed` or `Failed`: it stays `Delivering`, live, until its source
+/// `Completed` or `Failed`: it stays [`LIVE_CONDITION_STATE`] until its source
 /// retracts it or it expires (`specs/Notification-Routing.md`
 /// § "Level-triggered (condition-mirrored) notifications").
 fn settled_state(
@@ -1018,9 +1020,21 @@ fn settled_state(
         (true, true, _) => NotificationState::AwaitingResponse,
         (true, false, false) => NotificationState::Completed,
         (false, _, false) => NotificationState::Failed,
-        (_, _, true) => NotificationState::Delivering,
+        (_, _, true) => LIVE_CONDITION_STATE,
     }
 }
+
+/// The state a live condition mirror settles in after its deliveries ran,
+/// whether or not a sink took it and whether or not it expects a response.
+///
+/// `Delivering` is a stopgap: no state in `specs/Notification-Routing.md`
+/// § "Notification states" says "delivered, live, no response expected",
+/// and `delivering` there means in flight. A dedicated live state is
+/// proposed, awaiting its owner, in
+/// `issues/2026-12-10-a-live-level-triggered-notification-has-no-state-of-its-own.org`;
+/// adopting it changes this constant (plus the states table, the stored
+/// enum, the REST contract and the inbox label that record names).
+pub const LIVE_CONDITION_STATE: NotificationState = NotificationState::Delivering;
 
 /// Whether a plain publish of `body` mirrors a standing condition: a
 /// level-triggered kind ([`crate::model::NotificationKind::is_level_triggered`])
