@@ -50,6 +50,24 @@
   =-E 'not kind(lib) | test(/^server::tests::/)'=, so the AQ6 change
   (=b35f6468a0=) is not the cause.
 
+* Observed again (2026-12-10)
+
+  At =6f500b6726= (origin/agents), Linux x86_64, debug build, both tests fail
+  the same way for another task. The expected lists now name the AREQ ledger
+  refresher, but not ="call recorder"= (=server.rs= =CALL_RECORDER=), which
+  =f5d5c97288= ("feat(rest): record every call and list the call history")
+  made a dependency task of the server:
+
+  #+begin_example
+  server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop
+    assertion `left == right` failed: local Server::new must own exactly these dependency tasks
+      left: [..., "budget-pause coordinator", "call recorder", "dependency construction", ...]
+     right: [..., "budget-pause coordinator", "dependency construction", ...]
+  #+end_example
+
+  =branch_maintenance_worker_is_owned_and_aborted_with_server= fails the same
+  way. Found while landing MQ3, which does not touch =server.rs=.
+
 * Related
 
   The same class was recorded before for the history-retention task:
