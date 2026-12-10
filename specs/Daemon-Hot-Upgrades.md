@@ -981,6 +981,13 @@ there, and the source guard `every_daemon_start_path_is_a_listed_site` holds
 it). The mechanism is `ah_server::exec_handover`; the daemon's side is
 `crates/ah-cli/src/daemon/exec_in_place.rs`.
 
+A hub replica that shares its database with peers
+(`AH_COORDINATION_MODE=db-claimed`) is not handed over in place (approved by
+the operator on 2026-12-09, relayed by agent-upgrades). Its new build refuses the start before it
+touches the database, so the hand-over fails and the previous build keeps
+serving. Replicas upgrade by rolling restart
+([Durable-Execution-State-and-HA.md § FHA-AREQ4](Durable-Execution-State-and-HA.md#fha-areq4-a-hub-upgrade-is-a-rolling-restart-statusapproved-operator-2026-12-01)).
+
 1. **Target.** The grants survive only an in-place update of the signed app
    bundle, so a daemon that runs the bundle's own daemon binary
    (`<App>.app/Contents/Resources/cli/ah`, the program the LaunchAgent

@@ -350,6 +350,23 @@ impl<C: Clock> PreWarmer<C> {
             }
             // Stable warm key per (task, fire) so repeated ticks coalesce.
             let warm_key = format!("{}-{}", task.id, fire_at.timestamp());
+            // FHA-M8: claim the key durably first, so two pre-warmers (hub
+            // replicas overlapping across a lease handover) never both find
+            // no warm instance and create one each. A later tick finds the
+            // claim and skips without asking the cloud again.
+            let claims = ah_local_db::PrewarmClaimStore::new(&self.pool);
+            match claims.claim(&warm_key, &task.org_id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    warn!(
+                        scheduled_task_id = %task.id,
+                        error = %e,
+                        "M7: could not claim the warm key; skipping this tick"
+                    );
+                    continue;
+                }
+            }
             match self.warm_pool.warm(&task.org_id, &warm_key).await {
                 Ok(outcome) => {
                     if !outcome.newly_warmed {
@@ -380,6 +397,14 @@ impl<C: Clock> PreWarmer<C> {
                     });
                 }
                 Err(e) => {
+                    // Give the claim up so a later tick retries this fire.
+                    if let Err(release) = claims.release(&warm_key).await {
+                        warn!(
+                            scheduled_task_id = %task.id,
+                            error = %release,
+                            "M7: could not release the warm key after a failed warm"
+                        );
+                    }
                     // A warm failure is non-fatal: the session can still be
                     // launched on demand when the task fires; just log + move on.
                     warn!(
@@ -419,6 +444,7 @@ pub fn spawn_prewarmer<C: Clock + Send + Sync + 'static>(
     clock: C,
     config: PreWarmConfig,
     interval: Duration,
+    gate: crate::daemon::replica::SingletonGate,
 ) -> tokio::task::JoinHandle<()> {
     let prewarmer = PreWarmer::new(pool, warm_pool, clock, config);
     tokio::spawn(async move {
@@ -426,6 +452,10 @@ pub fn spawn_prewarmer<C: Clock + Send + Sync + 'static>(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            // FHA-M8 (G5): one hub replica at a time pre-warms.
+            if gate.held().is_none() {
+                continue;
+            }
             // A whole-tick failure (e.g. the scheduled-tasks query failed) is
             // non-fatal: log + continue so a transient DB hiccup never kills the
             // loop. Per-task warm failures are already swallowed inside `tick`.
@@ -456,6 +486,7 @@ pub fn spawn_prewarmer_with_system_clock(
     pool: AnyPool,
     warm_pool: Arc<dyn WarmPool>,
     config: PreWarmConfig,
+    gate: crate::daemon::replica::SingletonGate,
 ) -> tokio::task::JoinHandle<()> {
     spawn_prewarmer(
         pool,
@@ -463,6 +494,7 @@ pub fn spawn_prewarmer_with_system_clock(
         SystemClock,
         config,
         DEFAULT_PREWARM_TICK_INTERVAL,
+        gate,
     )
 }
 

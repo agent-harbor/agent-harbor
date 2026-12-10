@@ -43,6 +43,9 @@ enum SignIn {
 struct Scripted<'a> {
     provider: &'a Provider,
     sign_in: SignIn,
+    /// How many mints answer `ReauthRequired` before the consent page (the
+    /// live claude.ai sends a signed-in profile to `/login?reauth=1`).
+    reauth_mints: usize,
     calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
@@ -51,6 +54,7 @@ impl<'a> Scripted<'a> {
         Self {
             provider,
             sign_in,
+            reauth_mints: 0,
             calls: Arc::default(),
         }
     }
@@ -67,11 +71,20 @@ impl ReloginDriver for Scripted<'_> {
         request: &FullLoginRequest,
     ) -> Result<MintedFullLogin, FullLoginError> {
         self.calls.lock().unwrap().push("mint");
+        if self.reauth_mints > 0 {
+            self.reauth_mints -= 1;
+            return Err(FullLoginError::ReauthRequired(
+                "the sign-in page of the mock".to_string(),
+            ));
+        }
         mint_full_login(&mut HttpConsent::new(Behaviour::Honest), request).await
     }
 
-    async fn sign_in(&mut self, _force: bool) -> Result<SignInOutcome, SignInFailure> {
-        self.calls.lock().unwrap().push("sign-in");
+    async fn sign_in(&mut self, force: bool) -> Result<SignInOutcome, SignInFailure> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(if force { "sign-in-forced" } else { "sign-in" });
         match &self.sign_in {
             SignIn::As(account) => {
                 self.provider.sign_in(Some(account.clone()));
@@ -494,4 +507,39 @@ async fn concurrent_launchers_run_one_relogin() {
         read_relogin_attempts(&store.config, &held).await.email_sign_ins.len(),
         1
     );
+}
+
+/// A mint that meets the reauth page (`ReauthRequired`: the profile looks
+/// signed in, but the authorize page wants a fresh sign-in) forces the email
+/// sign-in, then mints again and stores the login. Falsifying mutation:
+/// passing `force = false` (or leaving `ReauthRequired` out of the match)
+/// fails the call sequence or the relogin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reauth_page_forces_the_email_sign_in_and_mints_again() {
+    let provider = Provider::start(Some(alice())).await;
+    let store = Store::new();
+    dead_held_login(&provider, &store).await;
+    let mut driver = Scripted::new(&provider, SignIn::As(alice()));
+    driver.reauth_mints = 1;
+    let report = relogin(&store.config, "work", &mut driver, &provider.request())
+        .await
+        .expect("the forced sign-in lets the second mint reach consent");
+    assert!(report.signed_in_by_email);
+    assert_eq!(driver.calls(), ["mint", "sign-in-forced", "mint"]);
+}
+
+/// A reauth page that is still there after the forced sign-in is not
+/// retried: the run ends as still signed out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reauth_page_after_the_sign_in_is_not_retried() {
+    let provider = Provider::start(Some(alice())).await;
+    let store = Store::new();
+    dead_held_login(&provider, &store).await;
+    let mut driver = Scripted::new(&provider, SignIn::As(alice()));
+    driver.reauth_mints = 2;
+    let error = relogin(&store.config, "work", &mut driver, &provider.request())
+        .await
+        .unwrap_err();
+    assert_eq!(error, ReloginError::StillSignedOut);
+    assert_eq!(driver.calls(), ["mint", "sign-in-forced", "mint"]);
 }

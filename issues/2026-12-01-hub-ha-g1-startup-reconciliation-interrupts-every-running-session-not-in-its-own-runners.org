@@ -17,6 +17,12 @@
 
   With two replicas on one database, restarting replica B leaves replica A's sessions running. A replica interrupts only sessions whose lease names its node, and adopts sessions whose owner's lease has expired (FHA-AREQ4, FHA-AREQ7).
 
+  A session is owned by the replica whose executor claimed it, which may not
+  be the replica that inserted it: any replica's executor may claim a queued
+  row. The recording aggregator's startup pass, which judges the sessions
+  with a recording in the replica's own directory (including the first
+  events of sessions it inserted), is limited to owned sessions too.
+
 * Plan
 
   [[file:../milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org][Hub-HA-On-PostgreSQL]], FHA-M8; requirements in

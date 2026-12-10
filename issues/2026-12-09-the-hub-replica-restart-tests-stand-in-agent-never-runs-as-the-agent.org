@@ -1,0 +1,64 @@
+#+TITLE: The hub replica restart test's stand-in agent never ran as the agent, so the test held no live agent
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor hub-ha-replica-wip after merging agents 8ad48898b090, 2026-12-09 (run on a Linux host with a user manager)
+  :area: crates/ah-cli/tests/hub_ha_replicas.rs (cluster_with_stand_in_agent), crates/ah-cli/src/agent/start.rs (the agent's sandbox), crates/ah-rest-server/src/executor/managed_launch.rs (the capability probe)
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (FHA-M8, a follow-up)
+  :resolved_by: hub-ha-replica-wip, the commit that adds this file
+  :END:
+
+* Observed
+
+  =hub_ha_replicas.rs= ran its sessions with a stand-in agent
+  (=AH_CLAUDE_BINARY=), a script under the test's =/tmp= root that ran
+  =exec sleep 300= whatever its arguments.
+
+  =ah claude= first runs the agent with =--version=, and the stand-in slept
+  through that. So the process that kept each session running was
+  =ah claude= waiting on that check, and the stand-in never ran as the
+  agent. After about 95 s =ah claude= gave up and started the agent in its
+  sandbox. That failed, so every session failed at about 95 s. The test
+  passed only because it finished its checks sooner. The runner's stderr
+  said:
+
+  #+begin_example
+  ah-claude-stdin-prompt: line 1: /tmp/ah-hubha-…/stand-in-claude: No such file or directory
+  Error: Failed to execute agent in sandbox
+  Caused by: Process execution failed: Child process exited with code 127
+  #+end_example
+
+  The agent's sandbox does not see the test's =/tmp= root.
+
+  Since agents added the launch's recovery-capability probe
+  (=managed_launch::probe_admission_capability=), which also runs
+  =--version=, each launch also waited out the probe's 15 s timeout after
+  the session's row was =running=. A replica restarted in that window
+  stopped launches still in flight. An adopted runner without an agent then
+  ended, and the session was =failed=.
+
+* Expected
+
+  FHA-M8's named test
+  =restarting_one_replica_leaves_the_others_sessions_running= (G1) shows
+  that one replica's restart leaves its peer's sessions running, and its own
+  sessions re-adopted or reconciled after the grace, with live agents. Until
+  now it showed this for runners and session ownership only.
+
+* Resolution
+
+  - The stand-in lives next to the test's log, outside =/tmp=, where the
+    sandbox sees it.
+  - It fails =--version= at once, so neither =ah claude= nor the capability
+    probe waits. The probe refuses the selection, so supervision is not
+    promised.
+  - It then runs as the session's agent.
+  - Before any replica restarts, the restart test waits until every
+    session's stand-in runs as an agent. It reads this from =/proc=: the
+    script's command line and the =AH_SESSION_ID= in its environment. So the
+    wait does not depend on where the runner was placed.
+
+  Left open: whether the agent sandbox's view of =/tmp= is as intended.
+  That belongs to the sandboxing specs, not to this test.
