@@ -293,6 +293,23 @@ describe('workspace index page', () => {
     );
   });
 
+  it('a truncated AREQ list of one names one AREQ', async () => {
+    const api = standInWorkspaceIndexApi();
+    renderPage('areqs', undefined, 'ws-agent-harbor', undefined, {
+      ...api,
+      listAreqs: async id => {
+        const list = await api.listAreqs(id);
+        // One outstanding AREQ, which the default filter shows.
+        const one = list.items.filter(a => a.status === 'planned').slice(0, 1);
+        return { ...list, items: one, truncated: true };
+      },
+    });
+    await waitFor(() => expect(rows().length).toBe(1));
+    expect(screen.getByTestId('workspace-index-count').textContent).toBe(
+      '1 AREQ in the first 5,000 spec files',
+    );
+  });
+
   it('an_untruncated_issue_list_shows_n_of_m_and_no_index_limit_notice', async () => {
     const api = standInWorkspaceIndexApi();
     renderPageWith({

@@ -62,9 +62,11 @@ function page(opts: PageOptions) {
       api: { ...standInWorkspaceIndexApi(), ...opts.api },
       navigate,
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
-      // The crumb names the page's workspace (WSI-47).
+      // The selection stays agent-harbor on every story; the crumb names the
+      // page's own workspace, so a story of another workspace's page shows the
+      // two differing (WSI-47, WSIX-AREQ8).
       workspaceSwitcher: createFakeWorkspaceSwitcher({
-        current: STORY_WORKSPACES.find(w => w.id === (opts.workspaceId ?? 'ws-agent-harbor'))!,
+        current: STORY_WORKSPACES.find(w => w.id === 'ws-agent-harbor')!,
       }),
       sidebar: createStandInWorkspaceSidebarServices({
         tree: createFixtureHomeApi(),

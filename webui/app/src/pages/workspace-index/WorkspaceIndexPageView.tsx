@@ -386,8 +386,10 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                   fallback={
                     <>
                       {shown().toLocaleString('en-US')}
-                      <span class="max-lg:sr-only"> AREQs</span> in{' '}
-                      <span class="max-lg:sr-only">the first </span>
+                      <span class="max-lg:sr-only">
+                        {' '}
+                        {shown() === 1 ? 'AREQ' : 'AREQs'}
+                      </span> in <span class="max-lg:sr-only">the first </span>
                       {INDEX_LIMIT.toLocaleString('en-US')} spec files
                     </>
                   }
