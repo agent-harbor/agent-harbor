@@ -250,8 +250,21 @@ string** (`program` + `argv[1..]`, shell-quoted canonically). Matching rules:
    matches within a single argument boundary by default; `**` matches across
    argument boundaries. (Implementation: `globset`.)
 3. The `program` is canonicalized (symlinks resolved, `$PATH` lookup performed
-   by the broker, not the agent) before matching, so `apt-get`,
-   `/usr/bin/apt-get`, and a symlinked alias all compare equal.
+   by the broker, not the agent; a relative path taken from the requester's
+   working directory, where the command runs) before matching, so `apt-get`,
+   `/usr/bin/apt-get`, and a symlinked alias all compare equal under an
+   absolute-path pattern. A bare name or relative path the broker cannot
+   resolve to a file matches no pattern.
+   A **bare-name** pattern (`apt-get *`) means the program of that name that a
+   root-controlled `$PATH` provides, not any file of that name. It matches only
+   a bare `argv[0]` (no `/`) whose broker `$PATH` lookup (first match, as
+   `execvp` and `sudo` pick) reaches the program solely through root-owned
+   objects nobody else can write: each directory looked in, each symlink
+   followed, and the file itself (a group- or world-writable directory counts
+   only when sticky). So `sudo ./apt-get`, `sudo bin/apt-get`,
+   `sudo /tmp/x/apt-get`, and a bare `apt-get` whose first `$PATH` match the
+   agent can write are not allowlisted by `apt-get *`; a program kept elsewhere
+   is pinned with an absolute-path pattern.
 4. Shell metacharacters in the _target_ argv (`;`, `|`, backticks, `$(...)`)
    cause a deny unless the matched pattern literally contains them — this stops
    `sudo sh -c 'allowed; rm -rf /'`.

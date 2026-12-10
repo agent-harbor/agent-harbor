@@ -212,33 +212,26 @@ impl SudoInvocation {
         self.command_with_program(&self.program.to_string_lossy())
     }
 
-    /// The basename form of the command string used for allowlist matching:
-    /// the program invoked *by name* (no directory) followed by its arguments,
-    /// shell-quoted the same way as [`canonical_command`](Self::canonical_command).
+    /// The bare-name form of the command string: `argv[0]` followed by its
+    /// arguments, shell-quoted the same way as
+    /// [`canonical_command`](Self::canonical_command). It exists only when
+    /// `argv[0]` is a bare program name (no path separator, not `.` or `..`),
+    /// i.e. a name found by a PATH lookup. `None` when `argv[0]` names a
+    /// location (`./apt-get`, `bin/apt-get`, `/tmp/x/apt-get`) or is missing:
+    /// such a program is the file at that location, whatever its file name.
     ///
-    /// This lets a bare-name allowlist pattern (e.g. `echo *`) match an
-    /// invocation whose `program` has been canonicalized to an absolute path
-    /// (e.g. `/nix/store/.../bin/echo hello`), since `globset`'s `*` does not
-    /// cross `/`.
+    /// Bare-name allowlist patterns (`apt-get *`) are matched against this
+    /// form, and only after the policy engine has checked that its own PATH
+    /// lookup of the name reaches this invocation's `program` through
+    /// root-controlled locations (`PolicyEngine::evaluate`).
     ///
-    /// The name is taken from `argv[0]` (the name the requester actually used),
-    /// not from the symlink-resolved `program`. On systems where a command is a
-    /// symlink to a multi-call binary (e.g. NixOS `echo` -> `coreutils`),
-    /// `program.file_name()` would be the multiplexer name (`coreutils`) and a
-    /// bare-name pattern (`echo *`) would never match; using `argv[0]`'s
-    /// basename preserves the invoked name. Falls back to `program`'s file name,
-    /// then to the full canonical string.
-    pub fn basename_command(&self) -> String {
-        let invoked = self
-            .argv
-            .first()
-            .map(PathBuf::from)
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-            .or_else(|| self.program.file_name().map(|s| s.to_string_lossy().into_owned()));
-        match invoked {
-            Some(name) => self.command_with_program(&name),
-            None => self.canonical_command(),
-        }
+    /// The name is `argv[0]` as the requester wrote it, not the file name of
+    /// the symlink-resolved `program`: where a command is a symlink to a
+    /// multi-call binary (NixOS `echo` -> `coreutils`), `program`'s file name
+    /// is the multiplexer's, and `echo *` would never match it.
+    pub fn basename_command(&self) -> Option<String> {
+        let name = self.argv.first().filter(|name| is_bare_program_name(name))?;
+        Some(self.command_with_program(name))
     }
 
     /// Shared command-string builder: `program_str` followed by `argv[1..]`,
@@ -251,6 +244,19 @@ impl SudoInvocation {
         }
         shlex::try_join(parts.iter().map(|s| s.as_str())).unwrap_or_else(|_| parts.join(" "))
     }
+}
+
+/// Whether `name` is a bare program name: one non-empty path component with
+/// no separator, and not `.` or `..`. `execvp(3)` and `sudo` look such a name
+/// up on PATH; any other `argv[0]` (`./x`, `bin/x`, `/abs/x`) names a file
+/// relative to the working directory or the root instead.
+pub(crate) fn is_bare_program_name(name: &str) -> bool {
+    let mut components = std::path::Path::new(name).components();
+    !name.chars().any(std::path::is_separator)
+        && matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
 }
 
 /// The scope at which a decision is persisted. Mirrors the sandbox
