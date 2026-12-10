@@ -172,6 +172,17 @@ fn a_roster_rotation_reaches_another_device_through_the_synced_roster() {
         log.context()
     );
 
+    let projection = b.seal_projection(&a_id, "launch-before-adoption", SECRET);
+    log.record(format!(
+        "B seals a projection under the old UMK: {:?}",
+        projection.as_ref().map(Vec::len)
+    ));
+    assert!(
+        matches!(projection, Err(VaultError::StaleUmkEpoch { .. })),
+        "a projection is sealed under the UMK too and must be refused as well; {}",
+        log.context()
+    );
+
     let adoption = b.adopt_device_roster(PASS_B).unwrap();
     log.record(format!("B adopts: {adoption:?}"));
     assert!(adoption.umk_rotated, "{}", log.context());
@@ -192,6 +203,7 @@ fn a_roster_rotation_reaches_another_device_through_the_synced_roster() {
         log.context()
     );
     b.seal_registry_credential("work", "gemini", SECRET).unwrap();
+    b.seal_projection(&a_id, "launch-after-adoption", SECRET).unwrap();
 
     // A fresh unlock reads the re-wrapped passphrase path.
     let b_dir = b.paths().vault_dir();

@@ -1122,7 +1122,7 @@ impl Vault {
             .ok_or_else(|| VaultError::DeviceNotFound(target_device.to_string()))?;
         let recipient = RecipientPublicKey::from_bytes(target.x25519_public);
         let id = projection_object_id(context);
-        let umk = self.unlocked()?.umk.clone();
+        let umk = self.umk_for_sealing()?;
         let inner = SealedObject::seal(id.clone(), &umk, plaintext)?;
         let inner_bytes = serde_json::to_vec(&inner)?;
         let dek = ah_vault_crypto::envelope::generate_dek();
