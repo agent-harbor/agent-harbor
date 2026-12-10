@@ -28,7 +28,6 @@ import {
   RESIZE_HANDLE_PX,
   SIDEBAR_MIN_WIDTH_PX,
   rightSidebarCrowded,
-  rightSidebarOverCentre,
   sidebarPresentation,
 } from '../../lib/shell-layout.js';
 import { barIconButtonClass } from './bar-icon-button.js';
@@ -68,16 +67,19 @@ export interface TaskDetailsShellProps {
    * Hides a sidebar, when the resizable shell closes one itself
    * (shell-layout.ts, WUI-SH-12): narrower than both sidebars and the centre
    * need, opening one sidebar hides the other; an overlay's close button or
-   * Escape hides it; and the window narrowing into the overlay width hides
-   * the sidebars that were beside the centre. Each is `'layout'`: the width,
+   * Escape hides it; the window narrowing into the overlay width hides
+   * the sidebars that were beside the centre; and a side-by-side width where
+   * an even split would crowd the centre hides the right sidebar
+   * (`rightSidebarCrowded`, TDP-18). Each is `'layout'`: the width,
    * not the user, closed it, so the page hides it without changing the
    * user's saved choice (`createShownSidebars`), which comes back with
    * `onSidebarsFit`.
    */
   onSidebarHide?: (side: 'left' | 'right', cause: 'layout') => void;
   /**
-   * The window widened back to where both sidebars fit beside the centre:
-   * the sidebars the width hid show again as the user left them.
+   * The window widened back to where both sidebars fit beside the centre,
+   * or, beside it, out of the crowded width: the sidebars the width hid show
+   * again as the user left them.
    */
   onSidebarsFit?: () => void;
   /** Each sidebar's name as a full-screen overlay (its dialog's name and title). */
@@ -510,22 +512,21 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
     leftVisible: props.layout.isTaskListVisible,
   });
   // Beside the centre, the right sidebar's room is crowded when an even split
-  // would leave the centre under its minimum: it starts collapsed there; and
-  // open where its minimum does not fit beside the centre, it overlays the
-  // centre at its minimum width, leaving the left sidebar as it is (TDP-18).
-  const crowded = () => presentation() === 'side-by-side' && rightSidebarCrowded(leftRoom());
-  const overCentre = () =>
-    props.layout.isFilesVisible &&
+  // would leave the centre under its minimum: the right sidebar starts
+  // collapsed there (TDP-18). Not while a sidebar is maximized, and not once
+  // a drag set the widths: the user's resized widths win (task-details.md § 3.1).
+  const crowded = () =>
     presentation() === 'side-by-side' &&
     !props.expanded &&
-    rightSidebarOverCentre(leftRoom());
+    rightDragged() === null &&
+    rightSidebarCrowded(leftRoom());
   const fitted = () =>
     fitSidebarWidths({
       width: width(),
       left: left(),
       right: right(),
       leftVisible: props.layout.isTaskListVisible,
-      rightVisible: props.layout.isFilesVisible && !overCentre(),
+      rightVisible: props.layout.isFilesVisible,
     });
   // The centre's minimum with the resize handles beside it (as fitSidebarWidths).
   const centreFloor = () =>
@@ -594,15 +595,21 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       },
     ),
   );
-  // Into a crowded width (on opening, or the window narrowing) the right
-  // sidebar collapses for the width; out of it, what the width hid shows again.
-  // Created after the presentation's effect, so it has the last word when both
-  // answer one resize. Opening the right sidebar while crowded keeps it open.
+  // Into a crowded width (the first measurement, or the window narrowing) the
+  // right sidebar collapses for the width; widened out of it while both
+  // sidebars still sit beside the centre, what the width hid shows again.
+  // Only the width moves it: the left sidebar's toggle or drag, and the right
+  // one opened while crowded, leave the right sidebar as the user set it.
+  // Leaving side-by-side is the presentation effect's (above).
+  let wasCrowded = false;
   createEffect(
-    on(crowded, (now, was) => {
+    on(width, () => {
+      const now = untrack(crowded);
+      const was = wasCrowded;
+      wasCrowded = now;
       if (now && !was && untrack(() => props.layout.isFilesVisible)) {
         props.onSidebarHide?.('right', 'layout');
-      } else if (!now && was) {
+      } else if (!now && was && untrack(presentation) === 'side-by-side') {
         props.onSidebarsFit?.();
       }
     }),
@@ -684,7 +691,6 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   });
   const sideStyle = (side: 'left' | 'right'): JSX.CSSProperties => {
     if (overlayMode()) return {};
-    if (side === 'right' && overCentre()) return { width: `${MIN_SIDEBAR}px` };
     const full = props.expanded === side;
     const hidden = props.expanded !== null && props.expanded !== undefined && !full;
     return {
@@ -701,9 +707,6 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
   const asideClass = (side: 'left' | 'right') => {
     if (overlaySide() === side) return 'absolute inset-0 z-30 flex';
     if (overlayMode()) return 'hidden';
-    // Over the centre's right edge, its own edge and shadow over the content.
-    if (side === 'right' && overCentre())
-      return 'absolute inset-y-0 right-0 z-20 flex border-l border-bdr shadow-lg';
     return 'flex flex-none';
   };
   // Shown as the overlay, the sidebar is a modal dialog named after it.
@@ -767,7 +770,7 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
       </section>
 
       <Show when={props.layout.isFilesVisible}>
-        <Show when={handles() && !overCentre()}>
+        <Show when={handles()}>
           <ResizeHandle
             side="right"
             value={right()}
@@ -788,7 +791,6 @@ function ResizableShell(props: TaskDetailsShellProps): JSX.Element {
           aria-modal={isOverlay('right') ? 'true' : undefined}
           aria-label={isOverlay('right') ? overlayLabel('right') : undefined}
           data-overlay={isOverlay('right') ? '' : undefined}
-          data-over-centre={overCentre() ? '' : undefined}
         >
           <Show when={overlaySide() === 'right'}>
             <OverlayBar

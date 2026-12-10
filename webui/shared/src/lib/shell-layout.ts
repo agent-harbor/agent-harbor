@@ -18,9 +18,9 @@
  * Beside the centre, the right sidebar's room is the shell less the left
  * sidebar: where an even split of it would leave the centre under
  * {@link CENTER_MIN_WIDTH_PX} the right sidebar starts collapsed
- * ({@link rightSidebarCrowded}), and where even its minimum does not fit
- * beside the centre it overlays the centre ({@link rightSidebarOverCentre};
- * task-details.md TDP-18).
+ * ({@link rightSidebarCrowded}; task-details.md TDP-18). Opened there, it
+ * sits beside the centre, which keeps its minimum (`fitSidebarWidths`), and
+ * never covers it (WebUI-Task-Details-Page.md TDP-AREQ10).
  */
 
 /** A sidebar's least width beside the centre (WUI-SH-5). */
@@ -64,18 +64,6 @@ export function rightSidebarCrowded(input: {
 }): boolean {
   const room = rightRoom(input);
   return room - Math.max(SIDEBAR_MIN_WIDTH_PX, Math.floor(room / 2)) < CENTER_MIN_WIDTH_PX;
-}
-
-/**
- * Whether the right sidebar, open, gets under its minimum beside a centre at
- * its minimum: it then overlays the centre at its minimum width (TDP-18).
- */
-export function rightSidebarOverCentre(input: {
-  width: number;
-  left: number;
-  leftVisible: boolean;
-}): boolean {
-  return rightRoom(input) - CENTER_MIN_WIDTH_PX < SIDEBAR_MIN_WIDTH_PX;
 }
 
 /**

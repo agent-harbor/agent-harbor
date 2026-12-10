@@ -19,6 +19,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { rightSidebarCrowded } from '@agent-harbor/webui-shared/lib/shell-layout';
 
 /** A unique log file for one test; its path goes in the assertion messages. */
 function writeTestLog(name: string, lines: string[]): string {
@@ -523,7 +524,11 @@ describe('TaskDetailsShell', () => {
         }
         afterEach(() => vi.unstubAllGlobals());
 
-        function renderChosen(px: number, chosen: { left: boolean; right: boolean }) {
+        function renderChosen(
+          px: number,
+          chosen: { left: boolean; right: boolean },
+          options: { expanded?: 'left' | 'right' } = {},
+        ) {
           const resize = drivenWidth(px);
           const [leftWant, setLeftWant] = createSignal(chosen.left);
           const [rightWant, setRightWant] = createSignal(chosen.right);
@@ -559,6 +564,7 @@ describe('TaskDetailsShell', () => {
                     initialFilesVisible: sidebars.right.shown(),
                   })
                 }
+                expanded={options.expanded ?? null}
                 onSidebarHide={sidebars.onSidebarHide}
                 onSidebarsFit={sidebars.onSidebarsFit}
                 taskList={<div />}
@@ -616,57 +622,171 @@ describe('TaskDetailsShell', () => {
             return el ? Number.parseFloat(el.style.width) : 0;
           };
           const left = px('task-details-task-list-panel');
-          const files = screen.queryByTestId('task-details-files-panel');
-          const over = files?.hasAttribute('data-over-centre') ?? false;
           const right = px('task-details-files-panel');
           const handles = screen.queryAllByRole('separator').length * 4;
-          return { left, right, over, centre: shell - left - (over ? 0 : right) - handles };
+          return { left, right, centre: shell - left - right - handles };
+        }
+        /** What the shell shows: each sidebar's state and an open full-screen overlay. */
+        function observed(sidebars: ReturnType<typeof renderChosen>['sidebars'], shell: number) {
+          const overlay = document.querySelector('[data-overlay]')?.getAttribute('data-testid');
+          return `width=${shell} left=${sidebars.left.shown()} right=${sidebars.right.shown()} overlay=${overlay ?? 'none'} drawn=${JSON.stringify(widths(shell))}`;
         }
 
         it('the_task_page_opens_with_the_right_sidebar_collapsed_at_900', () => {
-          const log = writeTestLog('right-collapsed-at-900', [
-            'shell=900 px, both sidebars chosen, no dragged widths; then 850 px; control 1280 px',
-            'expected=the right starts collapsed, opens beside a 360 px centre, overlays it below 220 px; at 1280 an even split',
-          ]);
+          const lines = [
+            'shell=900 px, both sidebars chosen, no dragged widths; then 850 px and 1280 px',
+            'expected=the right starts collapsed; opened, 244 px beside a 360 px centre; at 850 still beside it; at 1280 an even split',
+          ];
           const { resize, sidebars, saved } = renderChosen(900, { left: true, right: true });
+          lines.push(observed(sidebars, 900));
+          const log = writeTestLog('right-collapsed-at-900', lines);
           // The even split would leave the centre under 360 px: the right starts collapsed.
           expect(sidebars.right.shown(), log).toBe(false);
           expect(sidebars.left.shown(), log).toBe(true);
-          expect(widths(900).centre, log).toBeGreaterThanOrEqual(360);
+          expect(widths(900), log).toEqual({ left: 288, right: 0, centre: 608 });
           // Opened, it takes what the centre leaves above 360 px.
           sidebars.right.set(v => !v);
-          const open = widths(900);
-          expect(open.over, log).toBe(false);
-          expect(open.right, log).toBeGreaterThanOrEqual(220);
-          expect(open.centre, log).toBeGreaterThanOrEqual(360);
-          expect(open.left, log).toBe(288);
-          // Narrower, under 220 px beside the centre: it overlays the centre, the left untouched.
+          lines.push(observed(sidebars, 900));
+          expect(widths(900), writeTestLog('right-collapsed-at-900-open', lines)).toEqual({
+            left: 288,
+            right: 244,
+            centre: 360,
+          });
+          // Narrower, it stays beside the centre, which keeps its minimum: the
+          // left sidebar narrows, nothing covers the centre (TDP-AREQ10).
           resize(850);
-          const over = widths(850);
-          expect(over.over, log).toBe(true);
-          expect(over.right, log).toBe(220);
-          expect(over.left, log).toBe(288);
-          expect(over.centre, log).toBeGreaterThanOrEqual(360);
-          // Widened, it sits beside the centre again; only the user's opening was saved.
+          lines.push(observed(sidebars, 850));
+          const narrow = writeTestLog('right-collapsed-at-900-850', lines);
+          expect(sidebars.right.shown(), narrow).toBe(true);
+          expect(widths(850), narrow).toEqual({ left: 262, right: 220, centre: 360 });
+          // Widened, the even split; only the user's opening was saved.
           resize(1280);
-          expect(widths(1280).over, log).toBe(false);
-          expect(saved, log).toEqual(['right:true']);
+          lines.push(observed(sidebars, 1280), `saved=${JSON.stringify(saved)}`);
+          const wide = writeTestLog('right-collapsed-at-900-1280', lines);
+          const drawn = widths(1280);
+          expect(Math.abs(drawn.right - drawn.centre), wide).toBeLessThanOrEqual(1);
+          expect(saved, wide).toEqual(['right:true']);
         });
 
         it('at 1280 px opens both sidebars, the centre and the right sidebar equal (control)', () => {
           const { sidebars } = renderChosen(1280, { left: true, right: true });
-          expect([sidebars.left.shown(), sidebars.right.shown()]).toEqual([true, true]);
-          const { right, centre, over } = widths(1280);
-          expect(over).toBe(false);
-          expect(Math.abs(right - centre)).toBeLessThanOrEqual(1);
+          const log = writeTestLog('right-collapsed-control-1280', [observed(sidebars, 1280)]);
+          expect([sidebars.left.shown(), sidebars.right.shown()], log).toEqual([true, true]);
+          const { right, centre } = widths(1280);
+          expect(Math.abs(right - centre), log).toBeLessThanOrEqual(1);
+        });
+
+        it('the crowded width ends where the even split leaves the centre 360 px (1014 / 1015 px)', () => {
+          const lines = [
+            'left 288 px: the right room 1015 - 288 - 8 = 719, its even split 359 / 360',
+          ];
+          lines.push(
+            ...[1014, 1015].map(
+              w =>
+                `${w}: crowded=${rightSidebarCrowded({ width: w, left: 288, leftVisible: true })}`,
+            ),
+          );
+          const { sidebars } = renderChosen(1015, { left: true, right: true });
+          lines.push(observed(sidebars, 1015));
+          cleanup();
+          const narrower = renderChosen(1014, { left: true, right: true });
+          lines.push(observed(narrower.sidebars, 1014));
+          const log = writeTestLog('right-collapsed-boundary', lines);
+          expect(rightSidebarCrowded({ width: 1014, left: 288, leftVisible: true }), log).toBe(
+            true,
+          );
+          expect(rightSidebarCrowded({ width: 1015, left: 288, leftVisible: true }), log).toBe(
+            false,
+          );
+          // Without the left sidebar the right one has the room of the shell.
+          expect(rightSidebarCrowded({ width: 1014, left: 288, leftVisible: false }), log).toBe(
+            false,
+          );
+          expect(sidebars.right.shown(), log).toBe(true);
+          expect(narrower.sidebars.right.shown(), log).toBe(false);
         });
 
         it('a window widened past the crowded width shows the right sidebar the width hid', () => {
           const { resize, sidebars, saved } = renderChosen(900, { left: true, right: true });
-          expect(sidebars.right.shown()).toBe(false);
+          const lines = [observed(sidebars, 900)];
           resize(1280);
-          expect(sidebars.right.shown()).toBe(true);
-          expect(saved).toEqual([]);
+          lines.push(observed(sidebars, 1280), `saved=${JSON.stringify(saved)}`);
+          const log = writeTestLog('right-collapsed-widened', lines);
+          expect(lines[0], log).toContain('right=false');
+          expect(sidebars.right.shown(), log).toBe(true);
+          expect(saved, log).toEqual([]);
+        });
+
+        it('narrowing from the crowded width into the overlay width shows the page alone', () => {
+          const { resize, sidebars, saved } = renderChosen(950, { left: true, right: true });
+          const lines = [observed(sidebars, 950)];
+          resize(500);
+          lines.push(observed(sidebars, 500), `saved=${JSON.stringify(saved)}`);
+          const log = writeTestLog('right-collapsed-into-overlay', lines);
+          expect([sidebars.left.shown(), sidebars.right.shown()], log).toEqual([false, false]);
+          expect(document.querySelector('[data-overlay]'), log).toBeNull();
+          expect(saved, log).toEqual([]);
+        });
+
+        it('narrowing from the crowded width to one at a time keeps the left sidebar the user opened', () => {
+          const { resize, sidebars, saved } = renderChosen(950, { left: true, right: true });
+          // The user closes and reopens the left sidebar: it is the one shown last.
+          sidebars.left.set(false);
+          sidebars.left.set(true);
+          const lines = [observed(sidebars, 950)];
+          resize(700);
+          lines.push(observed(sidebars, 700), `saved=${JSON.stringify(saved)}`);
+          const log = writeTestLog('right-collapsed-one-at-a-time', lines);
+          expect([sidebars.left.shown(), sidebars.right.shown()], log).toEqual([true, false]);
+        });
+
+        it('a maximized right sidebar at a crowded width stays shown', () => {
+          const { sidebars } = renderChosen(
+            900,
+            { left: true, right: true },
+            { expanded: 'right' },
+          );
+          const panel = screen.queryByTestId('task-details-files-panel');
+          const log = writeTestLog('right-collapsed-maximized', [
+            observed(sidebars, 900),
+            `files width=${panel?.style.width ?? 'absent'}`,
+          ]);
+          expect(sidebars.right.shown(), log).toBe(true);
+          expect(panel?.style.width, log).toBe('100%');
+        });
+
+        it("the left sidebar's toggle and drag leave the right sidebar as the user set it", () => {
+          const { sidebars } = renderChosen(1000, { left: true, right: true });
+          const lines = [observed(sidebars, 1000)];
+          // Crowded: the right starts collapsed; the user opens it.
+          sidebars.right.set(true);
+          // Closing and reopening the left changes the right's room, not the window.
+          sidebars.left.set(false);
+          sidebars.left.set(true);
+          lines.push(observed(sidebars, 1000));
+          const handle = screen.getByTestId('task-details-left-resize-handle');
+          fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+          fireEvent.keyDown(handle, { key: 'ArrowLeft' });
+          fireEvent.keyDown(handle, { key: 'ArrowRight' });
+          fireEvent.keyDown(handle, { key: 'ArrowRight' });
+          fireEvent.keyDown(handle, { key: 'ArrowRight' });
+          lines.push(observed(sidebars, 1000));
+          const log = writeTestLog('right-collapsed-left-moves', lines);
+          expect(lines[0], log).toContain('right=false');
+          expect(sidebars.right.shown(), log).toBe(true);
+        });
+
+        it('a right sidebar the user resized stays open when the window narrows into the crowded width', () => {
+          const { resize, sidebars } = renderChosen(1280, { left: true, right: true });
+          const handle = screen.getByTestId('task-details-right-resize-handle');
+          // Narrower than the even split: the user's width.
+          for (let i = 0; i < 6; i += 1) fireEvent.keyDown(handle, { key: 'ArrowRight' });
+          const lines = [observed(sidebars, 1280)];
+          resize(1000);
+          lines.push(observed(sidebars, 1000));
+          const log = writeTestLog('right-collapsed-resized', lines);
+          expect(sidebars.right.shown(), log).toBe(true);
+          expect(widths(1000).centre, log).toBeGreaterThanOrEqual(360);
         });
 
         it("a toggle while the width hides a sidebar shows it, and the user's close is saved", () => {
