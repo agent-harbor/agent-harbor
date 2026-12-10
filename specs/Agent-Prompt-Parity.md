@@ -51,7 +51,7 @@ prompt (not counted).
 | Agent (`AgentSoftware`) | Question (single / multi / free text / preview)  | Permission / tool approval (once / always / deny) | Safety prompt                   | Plan approval         | Login and other dialogs    |      ✓ |      ◐ |       ✗ |
 | ----------------------- | ------------------------------------------------ | ------------------------------------------------- | ------------------------------- | --------------------- | -------------------------- | -----: | -----: | ------: |
 | `Codex`                 | R✓ S◐ W◐ D✓ C◐<br>E1 E2 E3 E5 RA-Codex           | R✗ S✗ W✗ D✗ C✗<br>E13g                            | R✗ S✗ W✗ D✗ C✗<br>E10           | R✓ S✗ W✗ D✗ C✗<br>E18 | R◐ S✗ W✗ D✗ C✗<br>E19      |      3 |      4 |      18 |
-| `Claude`                | R✓ S◐ W◐ D✓ C◐<br>E1 E2 E3 E4 E5 E6 E9 RA-Claude | R✓ S◐ W◐ D✓ C◐<br>E13a E2 E4 E5 E6                | R✓ S◐ W✗ D✗ C✗<br>E10 E11 E8 E5 | R✓ S✗ W✗ D✗ C✗<br>E18 | R✓ S✗ W✗ D✗ C✗<br>E19      |      7 |      7 |      11 |
+| `Claude`                | R✓ S◐ W◐ D✓ C◐<br>E1 E2 E3 E4 E5 E6 E9 RA-Claude | R✓ S◐ W◐ D✓ C◐<br>E13a E2 E4 E5 E6                | R✓ S◐ W✗ D◐ C✗<br>E10 E11 E8 E5 | R✓ S✗ W✗ D✗ C✗<br>E18 | R✓ S✗ W✗ D✗ C✗<br>E19      |      7 |      8 |      10 |
 | `Copilot`               | — (no such prompt)<br>E23                        | R✓ S✗ W✗ D◐ C◐<br>E13d E2 E5 E14                  | R✗ S✗ W✗ D✗ C✗<br>E10           | R✗ S✗ W✗ D✗ C✗<br>E18 | R✓ S✗ W✗ D✗ C✗<br>E19 E13d |      2 |      2 |      16 |
 | `Gemini`                | R✓ S◐ W◐ D✓ C◐<br>E1 E2 E5 RA-Gemini             | R✗ S✗ W✗ D✗ C✗<br>E13g                            | R✗ S✗ W✗ D✗ C✗<br>E10           | R✗ S✗ W✗ D✗ C✗<br>E18 | R✓ S✗ W✗ D✗ C✗<br>E19      |      3 |      3 |      19 |
 | `Opencode`              | R✗ S✗ W✗ D✗ C✗<br>E22                            | R✓ S✗ W✗ D◐ C◐<br>E13c E2 E5 RA-OpenCode          | R✗ S✗ W✗ D✗ C✗<br>E10           | R✗ S✗ W✗ D✗ C✗<br>E18 | R✗ S✗ W✗ D✗ C✗<br>E19      |      1 |      2 |      22 |
@@ -66,12 +66,12 @@ prompt (not counted).
 | `MinimaxCode`           | R✓ S◐ W◐ D◐ C◐<br>E1 E2 E5 E15                   | R✗ S✗ W✗ D✗ C✗<br>E13g                            | R✗ S✗ W✗ D✗ C✗<br>E10           | R✗ S✗ W✗ D✗ C✗<br>E18 | R✗ S✗ W✗ D✗ C✗<br>E19      |      1 |      4 |      20 |
 | `AntiGravity`           | — (no such prompt)<br>E23                        | R◐ S✗ W✗ D✗ C✗<br>E13h                            | R✗ S✗ W✗ D✗ C✗<br>E10           | R✗ S✗ W✗ D✗ C✗<br>E18 | R✗ S✗ W✗ D✗ C✗<br>E19      |      0 |      1 |      19 |
 | `Antigravity`           | R✗ S✗ W✗ D✗ C✗<br>E17                            | R✗ S✗ W✗ D✗ C✗<br>E17                             | R✗ S✗ W✗ D✗ C✗<br>E17           | R✗ S✗ W✗ D✗ C✗<br>E17 | R✗ S✗ W✗ D✗ C✗<br>E17      |      0 |      0 |      25 |
-| **All**                 |                                                  |                                                   |                                 |                       |                            | **26** | **42** | **312** |
+| **All**                 |                                                  |                                                   |                                 |                       |                            | **26** | **43** | **311** |
 
-Per agent, ✓ / ◐ / ✗ (of 25 checks; 20 where a kind is —): Claude 7 / 7 / 11; Codex
+Per agent, ✓ / ◐ / ✗ (of 25 checks; 20 where a kind is —): Claude 7 / 8 / 10; Codex
 3 / 4 / 18; Gemini 3 / 3 / 19; Qwen, Grok and Zcode 2 / 3 / 20; MinimaxCode 1 / 4 / 20;
 CursorCli and Amp 1 / 4 / 15; Copilot 2 / 2 / 16; Opencode and Goose 1 / 2 / 22; AntiGravity
-0 / 1 / 19; Muse, Cursor and Antigravity 0 / 0 / 25. All: 26 ✓, 42 ◐, 312 ✗.
+0 / 1 / 19; Muse, Cursor and Antigravity 0 / 0 / 25. All: 26 ✓, 43 ◐, 311 ✗.
 
 The WebUI column (W) is measured before this change. With it, the card draws everything the
 event carries, so W follows S: it becomes ✓ wherever the recorder fills the shape (see the
@@ -86,9 +86,9 @@ What the matrix says, in short:
   Goose) are read as a bare yes/no, so their "always" and "tell it what to do" options never
   reach the browser and cannot be chosen there (E13c, E13d, E13f). The WebUI drew a
   confirmation as a generic Approve / Reject, not as the agent's options (E5).
-- **Safety prompts** exist for Claude Code only, and the browser can answer none: the recorder
-  refuses every delivered answer to a parked safety prompt (E8). An unlanded branch lets it
-  take the refusal only (E8).
+- **Safety prompts** exist for Claude Code only. The recorder takes a person's answer to a parked
+  one, `Yes` included, but no real-agent test has seen it land, and the event does not carry the
+  prompt whole yet (E8, E11).
 - **Plan approvals** are recognized for Claude Code and Codex, and **login and other dialogs**
   for Claude Code, Codex, Gemini and Copilot, each with its kind; no event carries the kind or
   the plan yet (E18, E19).
@@ -127,11 +127,13 @@ What the matrix says, in short:
   when `deliver_answer_as` returns `false` (crates/ah-tui/src/record.rs l. 14610;
   crates/ah-tui/src/passthrough_control_bridge.rs l. 487). No `question_answer_refused` event
   exists.
-- **E8** — `deliver_answer_as` takes an answer only in `PipeState::Parked`; a safety prompt parks
-  as `PipeState::ParkedSafety`, and every delivered answer to it returns `false`
-  (native_tui_question_pipe.rs l. 987). Unlanded: ux-running-items 995515ae5f adds
-  `deliver_safety_refusal`, which takes only the refusing option ("A person who wants it to run
-  answers at the terminal").
+- **E8** — A parked safety prompt takes a delivered answer (`deliver_safety_answer`,
+  native_tui_question_pipe.rs): a person's `Yes` or `No` by label, option id or yes/no, logged
+  with the command and `answered_by` before it is typed, and confirmed when the prompt leaves the
+  screen; the Manager may refuse but not approve
+  ([Agent-Safety-Prompts.md § A person's answer from the browser](Agent-Safety-Prompts.md#a-persons-answer-from-the-browser)).
+  Tested against the captured 2.1.272 prompt in the pipe's tests; no real-agent round-trip, and
+  the route still reports a delivery as accepted before the agent took it (E6).
 - **E9** — A parked question that leaves the screen without a delivered answer emits
   `session_resumed` with the deliverer `unknown` (`settle_parked`, l. 882); the route's
   `held_question` and the WebUI's agent-question-lifecycle.ts close on it.

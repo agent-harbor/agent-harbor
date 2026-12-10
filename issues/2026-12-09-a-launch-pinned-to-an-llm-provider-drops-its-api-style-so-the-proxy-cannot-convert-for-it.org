@@ -1,0 +1,50 @@
+#+TITLE: A launch pinned to an [[llm-provider]] drops its api-style, so the proxy cannot convert for an agent of another type
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor =agents= at =12a15214308e=
+  :area: crates/ah-cli/src/common_agent_flags.rs (=resolve_llm_api_alias=); the capture wrapper's =--route HOST=URL[,backend=URL]= (crates/ah-cli/src/agent_launchers.rs, crates/llm-api-proxy/src/mitm.rs)
+  :END:
+
+* Observed
+
+  An =[[llm-provider]]= entry has a URL, a key reference, a model and an
+  =api-style= (=openai= or =anthropic=;
+  [[file:../specs/Configuration.md][Configuration.md]] § LLM Provider Presets).
+  A launch given =--llm-api <name>= resolves the entry in
+  =CommonAgentFlags::resolve_llm_api_alias=, which sets =llm_api= to the
+  entry's =base_url=, and fills =model= and =llm_api_key=. It never reads
+  =api_style=, so nothing after it knows the provider's type.
+
+  The capture wrapper is then given the endpoint as a route's upstream
+  (=--route HOST=URL[,backend=URL]=). Its custom backend only rewrites the
+  request's target URL (=custom_backend_routing_rewrites_absolute_form_targets=,
+  crates/llm-api-proxy/src/mitm.rs). Nothing converts the request between API
+  types on this route.
+
+  So an agent whose type differs from the provider's cannot reach it. For
+  example, Claude Code sends Anthropic Messages requests, and an inference
+  node that serves only OpenAI Chat Completions answers them with 404s or
+  errors.
+
+* Expected
+
+  The operator, 2026-12-09 (relayed by voice-mgr): "When the user wants a
+  specific provider URL to be used, it must also name the provider type
+  (OpenAI or Anthropic). We pass this information to the proxy, so the proxy
+  can reach this provider. The 3rd-party agent is told to use the proxy."
+
+  [[file:../specs/One-Shot-LLM-Calls.md][One-Shot-LLM-Calls.md]] § A configured provider as the proxy's upstream
+  (☐ Proposed) builds on this. The launch passes the provider's URL, type
+  and key to the proxy. The proxy forwards the agent's requests to it and
+  converts them where the two types differ. The converters already exist
+  (crates/llm-api-proxy/src/converters/).
+
+* Why it matters
+
+  A configured provider, such as an inference node, works today only with an
+  agent of the same API type. One-shot calls (strategy 4 and the
+  conversation-kind router) pin providers this way, and so does any user who
+  points an agent at their own endpoint.

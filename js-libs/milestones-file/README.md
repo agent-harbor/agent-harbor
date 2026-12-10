@@ -15,9 +15,12 @@ yarn add @agent-harbor/milestones-file
 Parsing runs the [`oq`](https://github.com/agent-harbor/oq) CLI as a
 subprocess: `oq query` reads the Org structure and `oq validate` checks it
 against `ah-lib/specs/milestones-file.schema.toml`, the schema `ah lint`
-uses. The Agent Harbor dev shell (`nix develop`) puts `oq` on `PATH`.
+uses. The Agent Harbor development environments put `oq` on `PATH`: the Nix
+dev shell (`nix develop`) on Linux and macOS, and the Reprobuild environment
+of `repro.nim` (`repro exec`, the shell of the `just` recipes) on Windows.
 Elsewhere, install it on `PATH`, set `AH_OQ_BIN` to the executable, or pass
-`oqPath` in the parse options; without one, parsing throws `OqNotFoundError`.
+`oqPath` in the parse options; `AH_OQ_BIN` and `oqPath` also override the
+`oq` on `PATH`. Without any of them, parsing throws `OqNotFoundError`.
 The schema is resolved through `AH_LIB_OVERLAY_DIR`, then `AH_LIB_DIR`, then
 the checkout's `ah-lib/`, or taken from the `schemaPath` option.
 

@@ -212,7 +212,13 @@ impl UpstreamBroker {
         let stream = client
             .open_event_stream_with_headers(&path, headers)
             .await
-            .map_err(|error| upstream_error(server, error))?;
+            .map_err(|error| upstream_error(server, error))?
+            // Counted on the server's connection until the relay drops it.
+            .holding(
+                self.pool()
+                    .open_streams()
+                    .open(server, crate::open_streams::UpstreamStreamKind::FleetEvents),
+            );
         let frames = futures_util::stream::unfold(stream, |mut stream| async move {
             loop {
                 match stream.next().await? {

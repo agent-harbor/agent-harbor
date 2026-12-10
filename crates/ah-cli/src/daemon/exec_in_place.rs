@@ -363,6 +363,17 @@ pub(crate) fn register_listener(role: ListenerRole, listener: &impl std::os::fd:
     }
 }
 
+/// Close the duplicates [`register_listener`] kept, when this daemon stops
+/// without an in-place exec (`ah_server::exec_handover::release_listeners`).
+#[cfg(unix)]
+pub(crate) fn release_listeners() {
+    ah_server::exec_handover::release_listeners();
+}
+
+/// Nothing is kept for an exec off Unix.
+#[cfg(not(unix))]
+pub(crate) fn release_listeners() {}
+
 /// Test hook of the image started as the new build
 /// (`ah_server::exec_handover::test_fault_before_ready`).
 ///

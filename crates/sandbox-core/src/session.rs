@@ -172,8 +172,16 @@ pub fn default_readable_paths() -> Vec<PathBuf> {
 /// nothing.
 ///
 /// Writable paths need no special treatment: a writable path inside a hidden
-/// entry is carried across the covering mount by the launcher.
-fn hidden_outside_readable(readable: &[PathBuf]) -> Result<Vec<PathBuf>> {
+/// entry is carried across the covering mount by the launcher. A launcher
+/// whose hidden paths are covered without that carrying (the
+/// `sandbox_fs::FilesystemConfig::hidden_paths` of a [`crate::Sandbox`])
+/// lists its writable paths among `readable`, which keeps them and their
+/// ancestors uncovered.
+///
+/// # Errors
+///
+/// A directory on the way to a readable path cannot be listed.
+pub fn hidden_outside_readable(readable: &[PathBuf]) -> Result<Vec<PathBuf>> {
     if readable.iter().any(|p| p == Path::new("/")) {
         return Ok(Vec::new());
     }

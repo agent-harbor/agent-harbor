@@ -887,7 +887,19 @@ Otherwise the phases are ordered around that step:
    (before anything slow, so a client that finds no PID file meanwhile sees a
    running daemon and does not start a second one), publishes the salvage-window extension (Phase 4b
    below), migrates the database, binds the advertised sockets, writes its PID
-   file (recording `serving`) and signals readiness. Only what accepting
+   file (recording `serving`) and signals readiness. A predecessor still
+   tearing its runtime down (step 3) may still hold its REST port. A
+   predecessor of this build does not: a daemon that stops without an
+   in-place exec closes every listening socket when its servers stop
+   (shutdown phase `rest-stop`), including the duplicates it keeps for an
+   exec, before it releases its PID file and instance lock. An older
+   predecessor kept those duplicates listening until its process exited. So
+   the successor retries that bind while it fails with "address in use" and the
+   predecessor's process still runs, for at most 30 s; a port in use with no
+   live predecessor is someone else's and fails the start at once. Binding
+   at once failed every hand-over of the 0.6.24 and 0.6.25 rollouts after
+   commit (issue
+   `2026-12-06-a-hand-overs-successor-exits-1-after-commit-and-leaves-no-trace-of-why`). Only what accepting
    connections needs is awaited before the PID file; per-session and
    per-ledger-row work (the local resource reconciler's startup passes) runs in
    the background ([Auto-Daemonization.md](Auto-Daemonization.md) § _Startup:

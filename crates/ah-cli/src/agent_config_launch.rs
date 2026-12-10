@@ -330,51 +330,6 @@ pub struct LaunchFacts<'a> {
     pub extensions: &'a [ResolvedExtension],
     /// The `ah` hook registrations run and the command execution shell.
     pub hook_runtime: HookRuntime,
-    /// Agent Harbor's session preamble, when the launch may carry it in the
-    /// agent's native instruction file instead of the first user turn
-    /// ([`SessionPreamble`]).
-    pub session_preamble: Option<SessionPreamble>,
-}
-
-/// Agent Harbor's session preamble of a launch whose agent has no
-/// system-prompt channel, split from the first user turn the launch composed
-/// (`specs/Configuration.md` § "System Prompt Modes & Delivery Channels").
-///
-/// When the instructions emitter places it in the agent's native
-/// instruction file ([`ah_agents::agent_config::LaunchFacts::session_preamble`]),
-/// [`apply_to_launch`] gives the agent `typed` alone as its first turn, so a
-/// prompt that is a command line (`/review src/lib.rs`) reaches the agent as
-/// that line. Otherwise the composed turn is left as it was.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionPreamble {
-    /// Everything the launch put in front of the prompt.
-    pub text: String,
-    /// The prompt as the user gave it.
-    pub typed: String,
-}
-
-impl SessionPreamble {
-    /// Split `composed`, a first user turn built by putting text in front of
-    /// `typed`, into that text and `typed`. `None` when `composed` does not
-    /// end with `typed` on a line of its own (something else rewrote the
-    /// prompt, so it is not split), when nothing is in front of it, or when
-    /// `typed` is blank.
-    ///
-    /// Every step that composes the turn only prepends: the prompt snapshot's
-    /// preamble and the sub-session reporting fragment (`"\n\n"`), the
-    /// notification section (placed after the system text, which is in
-    /// front), and the request broker's preambles (`"\n"`).
-    pub fn split(composed: &str, typed: &str) -> Option<Self> {
-        if typed.trim().is_empty() {
-            return None;
-        }
-        let front = composed.strip_suffix(typed)?.strip_suffix('\n')?;
-        let text = front.trim();
-        (!text.is_empty()).then(|| Self {
-            text: text.to_string(),
-            typed: typed.to_string(),
-        })
-    }
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
@@ -420,13 +375,6 @@ pub async fn apply_to_launch(
         // A flag only one launch mode takes (`mcode exec --max-steps`) is
         // reported unsupported in the other; the value never changes.
         non_interactive: Some(config.output_config.non_interactive || !config.interactive),
-        // Only for a launch whose delivery can write the file; a remote
-        // executor writes nothing, so its preamble stays in the first turn.
-        session_preamble: facts
-            .session_preamble
-            .as_ref()
-            .filter(|_| !facts.remote)
-            .map(|preamble| preamble.text.clone()),
     };
     let mut planned = plan_launch(
         facts.layers,
@@ -457,37 +405,26 @@ pub async fn apply_to_launch(
             .await;
         }
     }
-    let mut plan = planned.plan;
+    let plan = planned.plan;
     let report = if facts.remote {
         for_remote_executor(plan.report.clone())
     } else {
         plan.report.clone()
     };
-    // The session preamble travels in the instruction file only when the
-    // plan placed it there (never for a remote executor, see above).
-    let mut preamble_in_file = facts
-        .session_preamble
-        .as_ref()
-        .zip(plan.delivery.session_preamble_file.clone())
-        .filter(|_| !facts.remote);
-    if report.is_empty() && preamble_in_file.is_none() {
+    if report.is_empty() {
         return Ok(None);
     }
-    // The preamble is not an `agent-config` value: a launch that delivers it
-    // and nothing else has no report to show or record.
-    if !report.is_empty() {
-        if facts.show {
-            // `--show-agent-config` is the operator asking for the report on
-            // the terminal (specs/CLI/agent-config.md), not a diagnostic.
-            #[allow(clippy::disallowed_methods)]
-            {
-                eprint!("{}", report.render_text());
-            }
+    if facts.show {
+        // `--show-agent-config` is the operator asking for the report on the
+        // terminal (specs/CLI/agent-config.md), not a diagnostic.
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprint!("{}", report.render_text());
         }
-        record_report(&report, facts.session_id);
-        if let Some((socket, session_id)) = facts.event_channel {
-            emit_report_event(&report, socket, session_id).await;
-        }
+    }
+    record_report(&report, facts.session_id);
+    if let Some((socket, session_id)) = facts.event_channel {
+        emit_report_event(&report, socket, session_id).await;
     }
     if let Some(error) = required_failure(&report) {
         return Err(error);
@@ -495,68 +432,7 @@ pub async fn apply_to_launch(
     if facts.remote || !plan.delivery.affects_launch() {
         return Ok(None);
     }
-    let delivered = match plan.deliver() {
-        Ok(delivered) => delivered,
-        Err(error) => {
-            let error = anyhow::Error::new(error).context("delivering agent-config to the agent");
-            let Some((_, file)) = &preamble_in_file else {
-                return Err(error);
-            };
-            // The preamble must never cost the launch (specs/Configuration.md
-            // § "The session preamble of an `assembly` launch"): plan again
-            // without it. When that plan places no file at the preamble's
-            // path, the file existed only for the preamble, and the launch
-            // proceeds with the preamble in front of the first user turn,
-            // where `config.prompt` still has it. When the user's own
-            // instructions need the file too, their delivery fails as it did
-            // before the preamble moved into it.
-            let without_preamble = ah_agents::agent_config::LaunchFacts {
-                session_preamble: None,
-                ..launch.clone()
-            };
-            let fallback = plan_launch(
-                facts.layers,
-                facts.extensions,
-                &facts.target,
-                &context,
-                session,
-                db.as_ref(),
-                &without_preamble,
-                &facts.hook_runtime,
-            )
-            .await
-            .plan;
-            if fallback.delivery.files.iter().any(|planned| planned.path == *file) {
-                return Err(error);
-            }
-            tracing::warn!(
-                target: "ah::agent::agent_config",
-                file = %file.display(),
-                error = %format!("{error:#}"),
-                "could not deliver the session preamble in the agent's instruction file; it stays \
-                 in front of the first user turn"
-            );
-            preamble_in_file = None;
-            plan = fallback;
-            if !plan.delivery.affects_launch() {
-                return Ok(None);
-            }
-            plan.deliver().context("delivering agent-config to the agent")?
-        }
-    };
-    if let Some((preamble, file)) = preamble_in_file {
-        // The file now holds the preamble: the first user turn is exactly
-        // what the user typed (`hand_text_to_launch` below still puts any
-        // first-turn instructions in front of it, which a placed file never
-        // leaves).
-        tracing::info!(
-            target: "ah::agent::agent_config",
-            file = %file.display(),
-            "the session preamble travels in the agent's instruction file; the first user turn \
-             is the launch's prompt"
-        );
-        config.prompt = Some(preamble.typed.clone());
-    }
+    let delivered = plan.deliver().context("delivering agent-config to the agent")?;
     config.agent_config_args.extend(plan.launch_args().iter().cloned());
     // Session settings (SAC-M7): variables of the agent process, and the
     // configured default model when the launch names none.
@@ -686,9 +562,7 @@ impl start::AgentStartArgs {
                 .get(ah_config_types::agent_config::AGENT_CONFIG_SECTION)
                 .is_some()
         });
-        let session_preamble =
-            self.session_preamble_for_instruction_file(agent_software, config)?;
-        if !has_pieces && !has_section && session_preamble.is_none() {
+        if !has_pieces && !has_section {
             return Ok(None);
         }
         // A ZCode probe may open its GUI; its facet does not depend on the
@@ -712,52 +586,10 @@ impl start::AgentStartArgs {
                 layers: config_result.effective.layers(),
                 extensions,
                 hook_runtime: hook_runtime(&config_result),
-                session_preamble,
             },
             config,
         )
         .await
-    }
-
-    /// The session preamble this launch may carry in the agent's native
-    /// instruction file instead of the first user turn
-    /// (`specs/Configuration.md` § "System Prompt Modes & Delivery
-    /// Channels"): `Some` only for a launch that composed a first turn from
-    /// a prompt the user gave (a fresh or seeded launch, not a continuation,
-    /// not an empty start, whose preamble rides its first follow-up), of an
-    /// agent the session's system text has no channel on, in an Agent
-    /// Harbor-managed home on this host. Whether the file is usable is the
-    /// planner's (`apply_to_launch`).
-    ///
-    /// # Errors
-    ///
-    /// A prompt snapshot whose recorded delivery is unknown.
-    pub(crate) fn session_preamble_for_instruction_file(
-        &self,
-        agent: AgentSoftware,
-        config: &AgentLaunchConfig,
-    ) -> anyhow::Result<Option<SessionPreamble>> {
-        if !self.home_isolation.enabled()
-            || self.is_remote_executor_launch()
-            || !self.composes_first_turn()
-        {
-            return Ok(None);
-        }
-        let (Some(typed), Some(composed)) = (self.prompt.as_deref(), config.prompt.as_deref())
-        else {
-            return Ok(None);
-        };
-        let has_channel = match self.resolve_prompt_snapshot()? {
-            Some(snapshot) => {
-                snapshot.delivery_for(agent)?
-                    != ah_prompt_assembly::role::RolePromptDelivery::Assembly
-            }
-            None => agent.supports_append_system_prompt() || agent.supports_replace_system_prompt(),
-        };
-        if has_channel {
-            return Ok(None);
-        }
-        Ok(SessionPreamble::split(composed, typed))
     }
 }
 
@@ -983,30 +815,6 @@ mod tests {
             required_failure(&remote).is_some(),
             "a required item fails a remote launch"
         );
-    }
-
-    #[test]
-    fn a_composed_turn_splits_into_its_preamble_and_the_typed_prompt() {
-        let typed = "/review src/lib.rs";
-        let split =
-            SessionPreamble::split(&format!("BASE\n\nTASK\n\n{typed}"), typed).expect("a preamble");
-        assert_eq!(split.text, "BASE\n\nTASK");
-        assert_eq!(split.typed, typed);
-        // The broker's preambles join with one newline.
-        assert_eq!(
-            SessionPreamble::split(&format!("SUDO\n{typed}"), typed).map(|split| split.text),
-            Some("SUDO".to_string())
-        );
-        // Nothing in front, a rewritten prompt, a prompt glued to the text,
-        // and a blank prompt are not split.
-        assert_eq!(SessionPreamble::split(typed, typed), None);
-        assert_eq!(
-            SessionPreamble::split("BASE\n\nsomething else", typed),
-            None
-        );
-        assert_eq!(SessionPreamble::split(&format!("BASE{typed}"), typed), None);
-        assert_eq!(SessionPreamble::split("BASE\n\n", ""), None);
-        assert_eq!(SessionPreamble::split(&format!("\n\n{typed}"), typed), None);
     }
 
     #[test]

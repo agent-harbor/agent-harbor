@@ -8,7 +8,7 @@
 //!
 //! One resolver for both emitters: `inherit` (or absent) names no model; a
 //! tier (`fast`, `balanced`, `strongest`) resolves through
-//! `agent-config.model-tiers.<tier>.<agent>` (any `--agent` spelling of the
+//! `agent-config.model-tiers.<tier>.<agent>` (any configuration spelling of the
 //! agent; the defaults that ship in ah-lib are the lowest layer of it); a
 //! tier with no model for the agent is a `partial` loss and the item runs on
 //! the session's model; anything else is an exact model, passed through.
@@ -50,7 +50,7 @@ pub enum ModelChoice {
 }
 
 /// Resolve `model` for `agent`: `inherit` or absent, a tier through
-/// `agent-config.model-tiers.<tier>.<agent>` (any `--agent` spelling of the
+/// `agent-config.model-tiers.<tier>.<agent>` (any configuration spelling of the
 /// agent), or an exact model.
 pub fn resolve_model(
     model: Option<&str>,
@@ -63,9 +63,9 @@ pub fn resolve_model(
             .model_tiers
             .get(tier)
             .and_then(|per_agent| {
-                per_agent.iter().find(|(spelling, _)| {
-                    AgentSoftware::from_str_flexible(spelling).is_some_and(|named| named == agent)
-                })
+                per_agent
+                    .iter()
+                    .find(|(spelling, _)| applies_to(Some(std::slice::from_ref(*spelling)), agent))
             })
             .map_or_else(
                 || ModelChoice::UnmappedTier(tier.to_string()),
@@ -84,7 +84,7 @@ pub fn resolve_model(
 /// The `partial` loss of a tier with no model for `agent`; `runs` names what
 /// runs on the session's model instead ("the subagent", "the command").
 pub fn unmapped_tier_loss(tier: &str, agent: AgentSoftware, runs: &str) -> String {
-    let agent = agent.cli_arg();
+    let agent = ah_config_types::agent_config::agents::config_agent_name(agent);
     format!(
         "model: the `{tier}` tier has no model for {agent} \
          (agent-config.model-tiers.{tier}.{agent}); {runs} runs on the session's model"
@@ -159,7 +159,7 @@ mod tests {
         resolve_agent_config(&views, SessionPolicy::UNRESTRICTED, &NoConsent)
     }
 
-    /// `inherit`, a mapped tier (any `--agent` spelling), an unmapped tier
+    /// `inherit`, a mapped tier (any configuration spelling), an unmapped tier
     /// and an exact model; a higher layer's tier value wins.
     #[test]
     fn a_model_resolves_through_the_tiers() {

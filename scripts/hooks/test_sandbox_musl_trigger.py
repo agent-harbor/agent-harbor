@@ -192,5 +192,36 @@ class SandboxMuslTriggerTest(unittest.TestCase):
         self.assertIsNone(re.search(self.pattern, "crates/ah-cli/src/sandbox.rs"))
 
 
+def check_source(nix_text: str) -> str:
+    """The `src` the check is built from (nix/packages.nix)."""
+    start = nix_text.find(f"{CHECK_NAME} = ")
+    if start < 0:
+        raise AssertionError(f"no check {CHECK_NAME} in nix/packages.nix")
+    block = nix_text[start:]
+    block = block[: block.find("\n        };\n") + 1]
+    match = re.search(r"^\s*src = ([A-Za-z0-9_]+);", block, re.M)
+    if not match:
+        raise AssertionError(f"check {CHECK_NAME} has no plain `src = <name>;`")
+    return match.group(1)
+
+
+class SandboxMuslSourceTest(unittest.TestCase):
+    """The check builds from the Rust sources alone (specs/Agents-Branch-Gates.md
+    AGG-AREQ1): none of its crates embeds the WebUI bundle, and with the bundle
+    overlaid every WebUI landing rebuilt it behind a Yarn and Vite build.
+    scripts/test_sandbox_musl_source.py checks the same on the evaluated
+    derivation closure; this reads the Nix text, so it runs at every commit
+    that touches nix/packages.nix."""
+
+    def test_the_check_is_built_without_the_webui_bundle(self) -> None:
+        self.assertEqual(check_source((ROOT / "nix" / "packages.nix").read_text()), "rustWorkspaceSourceWithoutWebui")
+
+    def test_a_source_with_the_bundle_is_reported(self) -> None:
+        text = (ROOT / "nix" / "packages.nix").read_text()
+        mutated = text.replace("src = rustWorkspaceSourceWithoutWebui;", "src = rustWorkspaceSource;", 1)
+        self.assertNotEqual(mutated, text)
+        self.assertEqual(check_source(mutated), "rustWorkspaceSource")
+
+
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)

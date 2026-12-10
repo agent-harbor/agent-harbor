@@ -1386,13 +1386,6 @@
       falsifying_mutation: Dropping the guide pointer from `ah-lib/roles/fragments/session-capabilities-lite.md`: "roles/auditor/lite-prompt.md does not direct its reader to the Notifications guide (ah-lib/skills/agentic-development/Notifications.md)"
       file: crates/ah-prompt-assembly/src/role.rs
 
-* References
-
-  - [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]] — the channel, its sink, the default-deny delivery policy and the per-agent tiers.
-  - [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the router, `Sink` trait, routes, inbox state machine and escalation this builds on.
-  - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] — the escalation ladder and evidence bundle behind class 1.
-  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — lowest-layer-first with non-negotiable higher-layer coverage; the matrix dimensions M4 and M6 extend.
-
 ** M8: A fan-out run is a real parent session
    :PROPERTIES:
    :status: completed
@@ -3778,25 +3771,25 @@
       their reasons.
 
 *** Verification
-    - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
+    - test_name: cargo test -p ah-background-proc --lib test_crash_recovery_reaps_orphaned_taken_over_processes
       description: On Linux (`gpu-server-001`), `reap_orphaned_leases()` reaps both cgroup-contained processes and `setsid()` reparented orphans identified via `/proc/<pid>/environ` `AH_SESSION_ID` and `(pid, start_time)` lease seeds. The scene is what a `SIGKILL`ed recorder leaves: a lease whose owner is provably gone, a taken-over tree whose `setsid()` leaf ignores `SIGTERM`, a descendant that double-forked out to pid 1 carrying the session tag, and — new on Linux — a **second** taken-over tree reachable only through the cgroup the containment tier put it in, none of whose pids is a lease seed and none of whose processes carries the tag, so if `cgroup.kill` does not happen nothing else in the sweep can end it. Untouched: a live process whose pid a dead member recorded with a different start time, and another session's tagged orphan. The cgroup half is asserted only where the host actually delegates a cgroup of its own, probed the way the tier itself finds out (a directory created and removed under `/proc/self/cgroup`'s own); where it does not, the reason is logged and the other two recoveries still are. Beside it the rest of `taken_over_tests` ran for real here for the first time — all 18, where 14 had been failing
       status: passing
       falsifying_mutation: Disabling the cgroup backstop (`reap_cgroups`'s `std::fs::write(&kill, b"1")` replaced by an `Ok(())`): "the lease is reaped", left 0 right 1 — `incomplete: 1`, the cgroup-only tree still running and its directory still there. Separately, disabling the environment tag sweep (`reap_by_session_tag`'s `Ok(Some(value)) => value == session_id` → `false`): "the reparented process tagged with the crashed session must be reaped (pid …, stat=Some(\"S\"))". Separately, dropping the live root from `TreeContainment::members()` on Linux: "the perl tree did not reach three processes: [root's two descendants]", in this test and nine others. The fourth production defect this milestone found — the missing `guard.signal_members(libc::SIGKILL)` in the Linux `terminate()` — is **not** falsifiable here and is pinned by `the_walk_tier_alone_terminates_a_reparented_setsid_grandchild` instead: this test reaps through `lease.rs`'s own sweep, which has always signalled the remembered set itself, and every other termination test goes through `TreeContainment::contain`, whose `cgroup.kill` is an atomic backstop that hides a broken walk on a host that delegates a cgroup
       file: crates/ah-background-proc/src/manager.rs
 
-    - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
+    - test_name: cargo test -p ah-command-trace-server --lib test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
       description: On Linux (`gpu-server-001`), `AntiHaltingMonitor` runs `HangDiagnosticEngine` L0-L3 (`/proc/<pid>/wchan`, `syscall`, `sock_diag`) against `ah-hang-diag-fixtures` and persists a redacted `HangEvidenceBundle`. Each fixture's category is required on this host — `Interactive` 0.99, `DeadlockOrContention` 0.95, `BusyLoop` 0.50 — with the confidence a category reaches keyed to `LinuxStackSampler::can_sample`, the same predicate the engine keys L2's availability to, and the bundle required to record `L2 unavailable` where that predicate is false, so a broken L2 cannot hide behind a restricted host. The bundle is still the engine's and still redacted: no argv token, environment secret or output key survives into it. **Measured, not assumed:** 41 runs of this test on `gpu-server-001` during the review — 10 isolated, 25 isolated under all 24 cores saturated, 6 whole-package — of which 40 pass. The one failure concluded `Unknown` at 0% for `hang_busyloop_cpu` with L0's evidence reading only "No syscall or wchan information available": L0 read neither the process's state, its syscall, its wchan nor its stdin type, although L1 read three descriptors of the same pid a moment later and the other two fixtures in the same run were classified normally. That is a read of `/proc` failing where it should not, not a classification being wrong, and it is **not understood**; it did not reproduce in the 40 runs after it, including 25 with the machine fully loaded and 5 whole-package runs with the L0 evidence instrumented. Filed as `issues/2026-10-21-l0-intermittently-reads-nothing-from-proc-and-the-ladder-concludes-unknown.org`. For scale: the same test fails **6 runs of 6** on `origin/agents` on this host
       status: passing
       falsifying_mutation: Restoring the `stat`-based availability gate (`can_read_stack`'s `fs::read(&path).is_ok()` → `fs::metadata(&path).is_ok()`): "hang_busyloop_cpu: confidence 0.5 is below the documented 0.9" — L2 claims to be available, samples nothing and says nothing about it. Separately, restoring the confident `Unknown` (the `dominant_category == Unknown` branch of `aggregate_thread_classifications` **and** both engine guards — `merge_classifications`'s `Unknown` clause and `should_stop_on`'s category check — removed together, because either one alone masks the other): "hang_busyloop_cpu", left `Unknown` right `BusyLoop`, the ladder having stopped at L1. Each guard is pinned on its own too: `an_agreed_unknown_never_overrides_what_l0_read` (ah-hang-diag) for the L1 half, `a_confident_unknown_does_not_supersede_a_real_reading` and `a_named_reading_supersedes_an_earlier_unknown_however_confident` for the two directions of the merge, and `test_a_confident_unknown_does_not_stop_the_ladder` for the `should_stop_on` category check, which the review added because it had no mutation of its own
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
-    - test_name: the_stuck_command_scenarios_run_live
+    - test_name: cargo test -p acp-client-runs-scenario --test stuck_command_scenarios
       description: M12's recorded stuck-command suite, run on Linux (`cargo test -p acp-client-runs-scenario --test stuck_command_scenarios`): all 14 pass, and **seven** of the eight classifications are asserted here against six on `m4` — `Interactive` 0.95/0.99/1.00, `DeadlockOrContention` 0.95, `BusyLoop` 0.50, `Network` 0.90 and `FileIO` 0.95, the last of which was one of the two `m4` gated. `ResourceWait` is the one that is not, and its gate moved from "macOS cannot tell" to a reason that holds everywhere (`RESOURCE_WAIT_GATE`): a condition-variable wait is a futex wait and a futex says contention, measured `DeadlockOrContention` 0.95 here
       status: passing
       falsifying_mutation: Reverting the wchan map's named-pipe-open branch (`is_fifo_open_wait` removed, so `wait_for_partner` falls through to the generic pipe branch): "stuck_fifo: the live ladder classifies it as the scenario says", left `"Unknown"` right `"FileIO"`. The unit half is `a_fifo_open_with_no_partner_is_file_io`
       file: tests/anti-halting-recorded-harness/src/stuck_commands.rs
 
-    - test_name: test_no_event_while_the_ladder_is_escalating
+    - test_name: cargo test -p ah-notification-routing --test agent_session_anti_halting test_no_event_while_the_ladder_is_escalating
       description: The first of the two `ah-notification-routing` failures this milestone was asked to triage, and a real defect rather than a flake: the monitored `sleep 600` was **concluded stalled at L0**, so the queue got a `stall.concluded` where the test requires an escalation and a deadline extension. A progress-aware diagnosis had no progress check before L1 — L0 takes the first of the two samples a rate needs — and on Linux `sleep`'s `wchan` is a confident `WaitingForEvent`, so the ladder stopped there having never asked whether the command was working. (On `m4` L0 is not confident enough about the same process, which is why the defect was invisible there.) A progress-aware ladder now always reaches L1
       status: passing
       falsifying_mutation: Letting L0's confidence stop a progress-aware ladder again (`should_stop_on(…, !request.progress_aware)` after L0 → `should_stop(…)`): "extension 1: [Published(NotificationEvent { … kind: EventKind(\"stall.concluded\") … \"command pid N in session ses_agent is stalled: waiting for event (poll/epoll/select), concluded at L0 (quick) after 0s\" … })]"
@@ -4004,43 +3997,117 @@
    :END:
 
 *** Goal
-    A message whose sender the hub authenticated as a session by its session
-    credential arrives with its text inline, inside a frame that names the
-    sending session's id, name and host
-    (=specs/Agent-Notification-Channel.md= ANC-AREQ7, "A message from another
-    session carries its text inline", approved 2026-12-08 by ZK, and "The
-    channel is the primary route for messages between agents").
+    A message from a session, sent to the daemon that launched it on a
+    single-user server, is authenticated by that session's own capability
+    token. With an active channel it arrives as one =session.messaged= event
+    carrying its text inline, inside a frame naming the sending session's
+    id, name and host. Without a channel it is typed as a turn whose first
+    line is the agent tag. A message from an agent on another machine is not
+    authenticated as a session. Its client tags it as a claim, and it stays a
+    turn or a pointer.
+
+    Governing text, landed in 1b7c33f3914 (approved 2026-12-09 by ZK,
+    relayed by agent-upgrades):
+    - =specs/Agent-Notification-Channel.md= ANC-AREQ7: "A message from
+      another session carries its text inline" and "The fallback mimics the
+      fleet tooling";
+    - =specs/REST-Service/API.md= § Send Prompt to Existing Session, "A
+      session as the sender";
+    - =specs/Multi-Participant-Sessions.md= § Trust and Framing Summary.
 
     Today =authorize_prompt_from= refuses a sender kind the credential may
-    not assert, and the prompt route does not recognise a caller as a
-    session by that session's own credential. So the hub cannot yet
-    authenticate a sender as a session, and every channel message is a
-    pointer.
+    not assert, and neither the prompt route nor the messages route accepts
+    =AhSessionToken=. So no sender is authenticated as a session, and every
+    channel message is a pointer.
 
 *** Deliverables
-    - [ ] The session-credential authentication of a sender on the prompt
-      route. This is an authentication change: agent-upgrades reviews it
-      before any code lands.
-    - [ ] The inline frame: the sender's id, name and host as authenticated;
-      the text quoted as data (every line prefixed, control characters other
-      than newline and tab replaced, at most 4000 characters, then a note
-      naming the =follow_up= command); =trust: external=.
-    - [ ] Every other sender keeps the pointer, its summary naming the
-      authenticated identity or the role its credential vouched for.
+    Lands in two parts, as agreed with agent-upgrades: the prompt route,
+    then the messages route. Part 1 landed in 49490328b434 (cab0f2088520),
+    part 2 in b4539197ad3b (c397164f01af). Part 2 also fixed the relay
+    defect found in review: before the fleet relay and the direct relay,
+    the daemon applies the bounds and the claim tag (=relayed_from_session=).
+    The verification tests landed in 4c3735a4a715 (3ba0d186508c).
+    - [X] Part 1: =POST /api/v1/sessions/{id}/prompt= accepts
+      =Authorization: AhSessionToken= on a single-user server. The server
+      records the token's session as =fromSession=. It refuses with 400 a
+      body =from= beside the token, and a message to the sender itself. It
+      refuses an ended session's token with 401. A multi-tenant server
+      keeps refusing the token.
+    - [X] Part 2: the same for =POST /api/v1/sessions/{id}/messages=.
+    - [X] =ah session prompt= and =ah agent command message= present the
+      token when they run inside a session and send to the daemon that
+      launched it.
+    - [X] Rate bounds, from the server's configuration: per sender session
+      (default 30 a minute) and per target (default 60 a minute). Beyond
+      either, 429 with =Retry-After=, and no operation is recorded.
+    - [X] With an active channel: the inline frame. Its id, name and host
+      come from the server's record of the session. The text is quoted as
+      data: every line prefixed, control characters other than newline and
+      tab replaced, at most 4000 characters, then a note naming the
+      =follow_up= command. The event is =trust: external=.
+    - [X] Without a channel: the typed turn's first line is
+      =[agent message from <session name> (<host>) via Agent Harbor, not typed by the operator]=.
+      A peer agent asserted by a privileged credential is tagged the same
+      way, with =(host not reported)= unless the server records it. This
+      replaces the =[from: <session name> (agent)]= header. Names and hosts
+      are reduced to letters, digits, =.=, =_=, =-= and space.
+    - [X] Across machines (=AH_SESSION_ID= set, a server other than the
+      launching daemon): the client opens the message with
+      =[agent message from <session name> (<host>), as the sending client says; not typed by the operator]=.
+    - [X] Every other sender keeps the pointer, its summary naming the
+      authenticated identity or the role its credential vouched for. A
+      credential that may not assert a sender kind is taken as the person
+      it names, =x-ah-device-id= and a body =fromSession= notwithstanding.
+    - [X] Spec gap, before part 1 lands: when the multi-participant preamble
+      opens a peer agent's first message, the implementation puts the tag
+      both above the preamble and above the words. No spec states this yet.
+      State it in =specs/Multi-Participant-Sessions.md= § 1 (or say
+      otherwise). Stated by part 1's spec edit: the tag opens the text, then
+      the preamble and the join announcement, then the tag again and the
+      words.
 
 *** Verification
     - test_name: a_message_from_an_authenticated_session_arrives_inline_in_its_frame
-      file: crates/ah-rest-server/tests/
-      description: A session sends a message with its own session credential; the receiver's =ah agent notifications= stream carries one =session.messaged= event whose frame names the sender's id, name and host and quotes the text. A text containing a forged header or end marker stays inside the frame, prefixed. A text longer than 4000 characters is cut and ends with the =follow_up= note.
-      status: pending
+      file: crates/ah-rest-server/tests/session_sender.rs
+      description: A session sends a message with its own session token to its launching daemon. The receiver's =ah agent notifications= stream carries one =session.messaged= event whose frame names the sender's id, name and host from the server's record and quotes the text. A text containing a forged header or end marker stays inside the frame, prefixed. A text longer than 4000 characters is cut and ends with the =follow_up= note.
+      status: passing
+      vacuity_guard: One =session.messaged= event, and the text's first 4000 characters are present in it.
+      falsifying_mutation: Removing the line prefix fails it; removing the 4000-character cut fails it.
+    - test_name: a_session_message_without_a_channel_is_typed_under_the_agent_tag
+      file: crates/ah-rest-server/tests/session_sender.rs
+      description: The same message to a session with no active channel is typed as a turn whose first line is the agent tag. A sender name holding =]=, a newline or a control character comes out as =_= in the tag, and the tag stays one line. A human's prompt to the same session has no tag.
+      status: passing
+      negative_control: A human's prompt in the same test is typed with no tag.
+      falsifying_mutation: Removing the tag line fails it; removing the reduction of names and hosts fails it.
+    - test_name: a_session_token_cannot_send_as_another_session
+      file: crates/ah-rest-server/tests/session_sender.rs
+      description: A request with session A's token is recorded as from A, whatever it names. A body =from= beside the token gives 400, a message to itself gives 400, and an ended session's token gives 401. On a multi-tenant server the token is refused.
+      status: passing
+      vacuity_guard: It asserts the multi-tenant server's own refusal message, since a token for a session the hub does not hold is 401 anyway.
+      falsifying_mutation: Allowing a body =from= beside the token fails it; removing the multi-tenant refusal fails it.
     - test_name: a_user_credential_sender_is_a_person_and_its_prompt_is_typed
-      file: crates/ah-rest-server/tests/
-      description: =ah session prompt= run inside a session with its user's credential is taken as that person. Its prompt is typed as a turn, and no event carries its text.
-      status: pending
+      file: crates/ah-rest-server/tests/session_sender.rs
+      description: =ah session prompt= with a plain user credential, carrying =x-ah-device-id= and a body =fromSession=, is taken as that person. Its prompt is typed as a turn, and no event carries its text.
+      status: passing
+      negative_control: A claim-tagged text from a person is typed as written.
+      falsifying_mutation: Classing a person's delivery as an agent's fails it.
+    - test_name: a_cross_machine_agent_prompt_carries_the_client_tag
+      file: crates/ah-cli/tests/cross_machine_agent_prompt.rs
+      description: =ah session prompt= run inside a session against a server other than its launching daemon opens the text with the client tag, and the server types it as written.
+      status: passing
+      negative_control: A person's prompt from outside a session is sent untagged.
+      falsifying_mutation: Dropping the claim tag fails it.
+    - test_name: session_messages_past_either_rate_bound_get_429_and_record_nothing
+      file: crates/ah-rest-server/tests/session_sender.rs
+      description: Past the per-sender bound, and separately past the per-target bound across several senders, the answer is 429 with =Retry-After= and no operation exists.
+      status: passing
+      vacuity_guard: Three senders against one target, so the per-target bound is reached across senders.
+      falsifying_mutation: Turning off the per-sender bound fails it; turning off the per-target check fails it.
     - test_name: a_webhook_message_arrives_as_a_pointer
-      file: crates/ah-rest-server/tests/
+      file: crates/ah-rest-server/tests/session_sender.rs
       description: A message from a webhook or automation arrives as a pointer whose summary names the vouched role, with no word of its text in the event.
-      status: pending
+      status: passing
+      falsifying_mutation: Putting an automation's words inline fails it.
 
 ** M18: Diagnose sessions with no active channel
    :PROPERTIES:
@@ -4071,3 +4138,10 @@
       file: crates/ah-rest-server/tests/
       description: Of three live sessions (one with =ah agent notifications= attached, one on =native-hook= with a verified hook, one on TUI injection only), the diagnostic lists only the third. Telling it to start the channel makes it attach, and it drops off the list.
       status: pending
+
+* References
+
+  - [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]] — the channel, its sink, the default-deny delivery policy and the per-agent tiers.
+  - [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the router, `Sink` trait, routes, inbox state machine and escalation this builds on.
+  - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] — the escalation ladder and evidence bundle behind class 1.
+  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — lowest-layer-first with non-negotiable higher-layer coverage; the matrix dimensions M4 and M6 extend.

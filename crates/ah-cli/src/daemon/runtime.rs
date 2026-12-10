@@ -1711,6 +1711,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // could not see the first daemon's pid removed its PID file. A hot-upgrade
     // successor takes the lock after its predecessor drains (below).
     let is_upgrade_successor = upgrade_from.as_deref() == Some(pid_file_path.as_path());
+    // The predecessor a committed hand-over drains: its REST port is bound
+    // until it exits, so the REST bind below waits for it
+    // (`serve::bind_successor_rest_listener`).
+    let mut drained_predecessor: Option<u32> = None;
     // Names every step between here and the PID file in the log and, for a
     // committed hot-upgrade successor, in the hand-over record.
     let mut startup = StartupProgress::new();
@@ -1803,6 +1807,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // launchd-started successor of DMI-AREQ1 D6 hands over through
                 // the same steps (`upgrade::commit_and_drain`).
                 commit_and_drain(&handover, existing.pid, &pid_file_path).await?;
+                drained_predecessor = Some(existing.pid);
                 handover_failure_guard = Some(scopeguard::guard(
                     handover.clone(),
                     mark_handover_failed_after_commit as fn(SuccessorHandover),
@@ -2200,9 +2205,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             rest_port_pref,
         ) {
             Some(listener) => listener,
-            None => bind_rest_listener(rest_host, rest_port_pref)
-                .await
-                .context("binding REST listener for daemon-hosted server")?,
+            None => match (drained_predecessor, rest_port_pref) {
+                (Some(predecessor), Some(port)) => {
+                    super::serve::bind_successor_rest_listener(
+                        rest_host,
+                        port,
+                        predecessor,
+                        super::serve::SUCCESSOR_REST_PORT_WAIT,
+                    )
+                    .await
+                }
+                _ => bind_rest_listener(rest_host, rest_port_pref).await,
+            }
+            .context("binding REST listener for daemon-hosted server")?,
         };
         super::exec_in_place::register_listener(ListenerRole::Rest, &rest_listener);
         let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
@@ -5019,6 +5034,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if !rest_join_completed {
         rest_handle.abort();
         let _ = rest_handle.await;
+    }
+    // Unless this daemon execs in place, its sockets stop listening now, with
+    // their servers: the duplicates kept for an exec would hold them until the
+    // process exits, after the PID file and the instance lock are released,
+    // and a hand-over's successor binding the REST port then fails.
+    if exec_plan.is_none() {
+        super::exec_in_place::release_listeners();
     }
 
     watchdog.test_stall_if_requested(StallPoint::BeforePidRelease);
