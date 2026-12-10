@@ -29,6 +29,7 @@ use crate::router::{
     record_response,
 };
 use crate::sink::SinkRegistry;
+use crate::source_publish::OperatorCredential;
 use crate::store::{ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError};
 use axum::Json;
 use axum::Router;
@@ -51,7 +52,9 @@ pub struct TenantId(pub String);
 /// Identifier of the AH user making the request, when available.
 /// `None` in single-user mode or when the auth source doesn't expose a
 /// user id.  Required for tighter authorization on `User`-scoped
-/// routes; `Tenant`-scoped routes only need the tenant id.
+/// routes; writes to `Tenant` and `DelegatedAgent` routes additionally
+/// need the tenant-admin marker ([`OperatorCredential`]), see
+/// `authorize_route_mutation`.
 #[derive(Debug, Clone, Default)]
 pub struct CallingUser {
     pub user_id: Option<String>,
@@ -231,24 +234,37 @@ impl From<StoreError> for HandlerError {
 // Authorization helpers
 // ============================================================================
 
-/// Enforce CRUD authorization on a route body for the calling user.
+/// Enforce CRUD authorization on a route body for the calling user
+/// (`specs/Notification-Routing.md` § REST Surface, "Authorization").
 ///
 ///   * `User` scope: `owner_id` must equal the calling user id; in
 ///     single-user mode (no user id), all `User` routes are allowed
 ///     (back-compat with the existing single-user surface).
-///   * `Tenant` scope: any caller in the tenant may CRUD (admin gating
-///     lives at the middleware layer; A.1 doesn't introduce a new
-///     role).
-///   * `DelegatedAgent` scope: the calling user must own the delegated
-///     agent.  The full ownership check requires the Delegated-Agent
-///     layer; until then any caller in the tenant may CRUD (the spec
-///     notes the deeper check arrives with that layer).
+///   * `Tenant` scope: a tenant admin only. The tenant middleware checks
+///     no role, so the role is checked here: the REST server marks a
+///     caller whose membership role administers the tenant (and the
+///     person's UI credential) with [`OperatorCredential`]. A tenant-wide
+///     route reaches every member's notifications, so a plain member who
+///     could write one could send the whole tenant's 2FA prompts and draft
+///     approvals to a sink of their choice.
+///   * `DelegatedAgent` scope: the spec gives these to the AH user who owns
+///     the delegated agent. This crate cannot see that owner (it arrives
+///     with the Delegated-Agent layer), so until then they are a tenant
+///     admin's too: refusing the owner is safe, letting any member reroute
+///     another member's agent approvals is not.
+///   * Both of the above stay open on a single-user daemon without REST
+///     authentication (no calling user, no credential): the spec keeps that
+///     daemon's unauthenticated tenant-zero path, where "a local caller may
+///     write a route", and its only user owns the tenant.
 ///   * `BuiltInDefault` scope: NOT writable from REST — built-ins are
 ///     shipped in code (see A.3).
+///
+/// A refusal is the handlers' authorization failure, `403 forbidden`.
 fn authorize_route_mutation(
     scope: OwnerScope,
     owner_id: &str,
     caller: &CallingUser,
+    tenant_admin: Option<&OperatorCredential>,
 ) -> Result<(), HandlerError> {
     match scope {
         OwnerScope::User => {
@@ -262,10 +278,13 @@ fn authorize_route_mutation(
             Ok(())
         }
         OwnerScope::Tenant | OwnerScope::DelegatedAgent => {
-            // Tenant gate is enforced by the tenant middleware; deeper
-            // delegated-agent ownership check lands with the Delegated
-            // Agent layer.
-            Ok(())
+            if tenant_admin.is_some() || caller.user_id.is_none() {
+                return Ok(());
+            }
+            Err(HandlerError::Forbidden(format!(
+                "{} routes may be created, changed or deleted by a tenant admin only",
+                scope.as_str()
+            )))
         }
         OwnerScope::BuiltInDefault => Err(HandlerError::Forbidden(
             "BuiltInDefault routes are not writable via REST".to_string(),
@@ -288,6 +307,7 @@ pub struct ListRoutesQuery {
 async fn create_route(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    tenant_admin: Option<Extension<OperatorCredential>>,
     State(state): State<NotificationRoutesState>,
     Json(body): Json<NewNotificationRoute>,
 ) -> Result<(StatusCode, Json<NotificationRoute>), HandlerError> {
@@ -297,7 +317,12 @@ async fn create_route(
             "owner_id must not be empty".to_string(),
         ));
     }
-    authorize_route_mutation(body.owner_scope, &body.owner_id, &caller)?;
+    authorize_route_mutation(
+        body.owner_scope,
+        &body.owner_id,
+        &caller,
+        tenant_admin.as_deref(),
+    )?;
     let created = state.store.create_route(&tenant.0, body).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -336,6 +361,7 @@ async fn get_route(
 async fn update_route(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    tenant_admin: Option<Extension<OperatorCredential>>,
     State(state): State<NotificationRoutesState>,
     Path(id_str): Path<String>,
     Json(patch): Json<NotificationRoutePatch>,
@@ -353,7 +379,12 @@ async fn update_route(
         }
         Err(e) => return Err(HandlerError::from(e)),
     };
-    authorize_route_mutation(existing.owner_scope, &existing.owner_id, &caller)?;
+    authorize_route_mutation(
+        existing.owner_scope,
+        &existing.owner_id,
+        &caller,
+        tenant_admin.as_deref(),
+    )?;
     let updated = state.store.update_route(&tenant.0, id, patch).await?;
     Ok(Json(updated))
 }
@@ -361,6 +392,7 @@ async fn update_route(
 async fn delete_route(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    tenant_admin: Option<Extension<OperatorCredential>>,
     State(state): State<NotificationRoutesState>,
     Path(id_str): Path<String>,
 ) -> Result<StatusCode, HandlerError> {
@@ -375,7 +407,12 @@ async fn delete_route(
         }
         Err(e) => return Err(HandlerError::from(e)),
     };
-    authorize_route_mutation(existing.owner_scope, &existing.owner_id, &caller)?;
+    authorize_route_mutation(
+        existing.owner_scope,
+        &existing.owner_id,
+        &caller,
+        tenant_admin.as_deref(),
+    )?;
     state.store.delete_route(&tenant.0, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
