@@ -351,3 +351,48 @@ fn a_relay_cannot_feed_a_device_an_older_or_altered_roster() {
     );
     assert_eq!(adoption.umk_epoch, rotated.umk_epoch, "{}", log.context());
 }
+
+/// A device that missed a revocation goes on changing its roster at the old
+/// UMK epoch until its version passes the revoking device's. That roster
+/// still wraps the old UMK to every device and lists the revoked one; the
+/// revoking device must refuse it rather than adopt it and undo the
+/// revocation.
+#[test]
+fn a_roster_from_a_device_that_missed_the_revocation_cannot_undo_it() {
+    let log = TestLog::new("stale-branch");
+    let Fleet {
+        _dirs,
+        mut a,
+        mut b,
+        ..
+    } = fleet_with_c_revoked();
+    let held = a.read_devices().unwrap();
+    let b_id = b.read_this_device().unwrap().id;
+    let mut renames = 0;
+    while b.read_devices().unwrap().roster_version <= held.roster_version {
+        renames += 1;
+        b.rename_device(&b_id, &format!("device-b-{renames}")).unwrap();
+    }
+    let stale = synced(&b);
+    log.record(format!(
+        "A holds v{} epoch {}; B offers v{} epoch {} after {renames} renames",
+        held.roster_version, held.umk_epoch, stale.roster_version, stale.umk_epoch
+    ));
+    assert!(stale.umk_epoch < held.umk_epoch, "{}", log.context());
+
+    let refused = a.observe_device_roster(&stale);
+    log.record(format!("A observes B's stale roster: {refused:?}"));
+    assert!(
+        matches!(refused, Err(VaultError::RosterRefused(_))),
+        "a roster at an older UMK epoch must be refused; {}",
+        log.context()
+    );
+    let adoption = a.adopt_device_roster(PASS_A).unwrap();
+    assert_eq!(adoption.umk_epoch, held.umk_epoch, "{}", log.context());
+    assert_eq!(
+        a.read_devices().unwrap().roster_version,
+        held.roster_version,
+        "{}",
+        log.context()
+    );
+}

@@ -1469,6 +1469,16 @@ impl Vault {
                 held.roster_version
             )));
         }
+        // A later version does not make a roster a successor: a device that
+        // missed a revocation goes on advancing its own version at the old
+        // UMK epoch. Its roster wraps the old UMK to everyone and may still
+        // list the revoked device, so taking it would undo the rotation.
+        if offered.umk_epoch < held.umk_epoch {
+            return Err(VaultError::RosterRefused(format!(
+                "UMK epoch {} is older than epoch {} this host holds",
+                offered.umk_epoch, held.umk_epoch
+            )));
+        }
         Ok(())
     }
 
