@@ -18,6 +18,19 @@ defect the finding named.
     ``specs/Fleet-Balance/Compute-Remedies.md`` and the K3 step of
     ``specs/Executor-Enrollment.md`` follow it.
 
+(b) Kiosk DevTools: ``specs/Restricted-Sessions-and-Credential-Isolation.md``
+    locked the restricted browser with
+    ``DeveloperToolsAvailability=DisallowedForForceInstalledExtensions``, which
+    is value 0, Chrome's default, and leaves DevTools on for every web page.
+    The amendment ("Kiosk lock policy") names value 2,
+    ``DeveloperToolsDisallowed``, as a mandatory JSON integer with no
+    allowlist, and milestone M2 gains ``test_kiosk_policy_disallows_devtools``.
+    No code writes a Chrome policy yet, so the check also scans every file the
+    checkout tracks (``platform/`` aside, which is another repository): a
+    policy that gives ``DeveloperToolsAvailability`` any value but the integer
+    2, or fills ``DeveloperToolsAvailabilityAllowlist``, fails here the day it
+    is written.
+
 No mocks: the checks read the real tree. ``case_checks_catch_the_old_wording``
 runs the same checkers on the wording each amendment replaced, to show that each
 one fails on it. ``case_controls_find_their_anchors`` is the vacuity guard: the
@@ -35,7 +48,9 @@ commit as the spec: it holds the agreed wording, whatever that becomes.
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -45,6 +60,9 @@ ROOT = Path(__file__).resolve().parents[1]
 HUB_TRUST = "specs/Hub-Trust.md"
 COMPUTE_REMEDIES = "specs/Fleet-Balance/Compute-Remedies.md"
 EXECUTOR_ENROLLMENT = "specs/Executor-Enrollment.md"
+RESTRICTED_SESSIONS = "specs/Restricted-Sessions-and-Credential-Isolation.md"
+RESTRICTED_MILESTONES = "milestones/Restricted-Sessions-and-Credential-Isolation.milestones.org"
+THIS_FILE = "tests/security_spec_amendments_test.py"
 
 
 def read(root: Path, rel: str) -> str:
@@ -144,6 +162,122 @@ def case_hub_trust_binds_the_endorsed_key_to_the_attested_boot(root: Path) -> No
     assert not found, "\n  " + "\n  ".join(found)
 
 
+# -- (b) the kiosk lock disallows DevTools -------------------------------------
+
+# An assignment of the policy in any of the shapes a policy is written in:
+# `Name=2` (prose), `"Name": 2` (JSON), `Name: 2` (YAML), `"Name" = 2;` (Nix),
+# `/v Name /t REG_DWORD /d 2` (a Windows `reg add`). The value is what follows,
+# quoted or not, so the string "2" is caught as a string.
+DEVTOOLS_ASSIGNMENT = re.compile(
+    r"""DeveloperToolsAvailability["']?[ \t]*[:=][ \t]*(?P<value>"[^"\n]*"|'[^'\n]*'|[^\s,;)}\]`|]+)"""
+    r"""|DeveloperToolsAvailability["']?\s+/t\s+REG_DWORD\s+/d\s+(?P<reg>\S+)""")
+# A non-empty allowlist, in the JSON/YAML/Nix list shapes.
+DEVTOOLS_ALLOWLIST = re.compile(r"""DeveloperToolsAvailabilityAllowlist["']?\s*[:=]\s*\[\s*[^\]\s]""")
+
+
+def devtools_policy_violations(rel: str, text: str) -> list[str]:
+    """Each place in one file that sets DeveloperToolsAvailability to anything
+    but the integer 2, or fills its allowlist."""
+    found = []
+    for match in DEVTOOLS_ASSIGNMENT.finditer(text):
+        value = match.group("value") or match.group("reg")
+        if value not in ("2", "0x2", "0x00000002"):
+            line = text.count("\n", 0, match.start()) + 1
+            found.append(f"{rel}:{line}: DeveloperToolsAvailability is set to {value}; only the integer 2 "
+                         "(DeveloperToolsDisallowed) disables DevTools")
+    for match in DEVTOOLS_ALLOWLIST.finditer(text):
+        line = text.count("\n", 0, match.start()) + 1
+        found.append(f"{rel}:{line}: DeveloperToolsAvailabilityAllowlist has an entry; a URL on it gets DevTools back")
+    return found
+
+
+def tracked_files(root: Path) -> list[str]:
+    """The files of the checkout at ``root``: tracked ones and untracked ones
+    git does not ignore, so a policy file not yet added is read too."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            check=True, capture_output=True).stdout
+        return [name for name in out.decode("utf-8", "surrogateescape").split("\0") if name]
+    except (OSError, subprocess.CalledProcessError):
+        names = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "target", "node_modules", ".yarn")]
+            names += [os.path.relpath(os.path.join(dirpath, f), root) for f in filenames]
+        return names
+
+
+def tree_devtools_violations(root: Path) -> list[str]:
+    found = []
+    files = tracked_files(root)
+    assert len(files) > 1000, f"only {len(files)} files listed under {root}; the scan would prove nothing"
+    for rel in files:
+        if rel == THIS_FILE or rel.startswith("platform/"):
+            continue
+        try:
+            data = (root / rel).read_bytes()
+        except OSError:  # a deleted-but-tracked file, a dangling symlink
+            continue
+        if b"DeveloperToolsAvailability" in data:
+            found += devtools_policy_violations(rel, data.decode("utf-8", "replace"))
+    return found
+
+
+def kiosk_violations(spec: str, milestones: str) -> list[str]:
+    """What the kiosk amendment requires of the spec and of milestone M2."""
+    found = devtools_policy_violations(RESTRICTED_SESSIONS, spec)
+    found += devtools_policy_violations(RESTRICTED_MILESTONES, milestones)
+    kiosk = flat(section(spec, 'Restricted ("kiosk") session'))
+    if "DevTools disabled by the mandatory Chrome policy `DeveloperToolsAvailability=2` (`DeveloperToolsDisallowed`" not in kiosk:
+        found.append(f"{RESTRICTED_SESSIONS}: the kiosk lock does not name DeveloperToolsAvailability=2")
+    has_policy = re.search(r"^#### Kiosk lock policy\s*$", spec, re.MULTILINE)
+    if not has_policy:
+        found.append(f"{RESTRICTED_SESSIONS}: no 'Kiosk lock policy' section")
+    policy = flat(section(spec, "Kiosk lock policy")) if has_policy else ""
+    required = {
+        "the value table": r"\| `0` \| `DeveloperToolsDisallowedForForceInstalledExtensions` \| The default\..*"
+                           r"\| `1` \| `DeveloperToolsAllowed` \|.*\| `2` \| `DeveloperToolsDisallowed` \|",
+        "only 2 locks": r"Only `2` locks the kiosk",
+        "a mandatory JSON integer": r"\*\*The value is the JSON integer `2`\*\*, written as a mandatory policy",
+        "a string is ignored": r"A string such as `\"2\"` or an enum name is not an integer",
+        "the allowlist is unset": r"\*\*`DeveloperToolsAvailabilityAllowlist` is unset\.\*\*",
+        "view-source stays blocked": r"\*\*`view-source:\*` stays in `URLBlocklist`\.\*\*",
+        "no driving over DevTools-protocol inspection": r"\*\*Nothing drives the kiosk by inspecting its pages over the DevTools protocol\.\*\*",
+        "a wrong policy keeps the instance from starting": r"The browser domain refuses to start a restricted instance whose managed policy file does not hold these values",
+    }
+    for what, pattern in required.items():
+        if not re.search(pattern, policy):
+            found.append(f"{RESTRICTED_SESSIONS} Kiosk lock policy: missing: {what}")
+    for threat in range(1, 7):
+        if f"| KIOSK-T{threat} " not in spec:
+            found.append(f"{RESTRICTED_SESSIONS}: threat row KIOSK-T{threat} is missing")
+    for criterion in range(1, 4):
+        if f"**KIOSK-AC{criterion}.**" not in spec:
+            found.append(f"{RESTRICTED_SESSIONS}: acceptance criterion KIOSK-AC{criterion} is missing")
+    if "5. **Driving the kiosk without DevTools-protocol inspection**" not in spec:
+        found.append(f"{RESTRICTED_SESSIONS}: open question 5 (driving the kiosk) is missing")
+
+    m2 = re.search(r"^\*\* M2: Kiosk lockdown of the restricted browser\n(.*?)(?=^\*\* )", milestones,
+                   re.MULTILINE | re.DOTALL)
+    if not m2:
+        return found + [f"{RESTRICTED_MILESTONES}: no M2 kiosk milestone"]
+    if "- [ ] DevTools disabled by the mandatory policy `DeveloperToolsAvailability=2`" not in m2.group(1):
+        found.append(f"{RESTRICTED_MILESTONES}: M2 does not name DeveloperToolsAvailability=2")
+    if "- test_name: test_kiosk_policy_disallows_devtools" not in m2.group(1):
+        found.append(f"{RESTRICTED_MILESTONES}: M2 has no test_kiosk_policy_disallows_devtools")
+    return found
+
+
+def case_kiosk_lock_disallows_devtools(root: Path) -> None:
+    found = kiosk_violations(read(root, RESTRICTED_SESSIONS), read(root, RESTRICTED_MILESTONES))
+    assert not found, "\n  " + "\n  ".join(found)
+
+
+def case_no_file_gives_devtools_another_value(root: Path) -> None:
+    found = tree_devtools_violations(root)
+    assert not found, "\n  " + "\n  ".join(found)
+
+
 # -- guards -------------------------------------------------------------------
 
 
@@ -155,6 +289,8 @@ def case_controls_find_their_anchors(root: Path) -> None:
                     "## Verification by the daemon"),
         COMPUTE_REMEDIES: ("### Attestation",),
         EXECUTOR_ENROLLMENT: ("3. **K3**: the executor generates its key and sends a CSR, so the server",),
+        RESTRICTED_SESSIONS: ('### Restricted ("kiosk") session', "## Open questions"),
+        RESTRICTED_MILESTONES: ("** M2: Kiosk lockdown of the restricted browser",),
     }
     missing = [f"{rel}: {anchor!r}" for rel, wanted in anchors.items()
                for anchor in wanted if anchor not in read(root, rel)]
@@ -198,6 +334,48 @@ OLD_EXECUTOR_ENROLLMENT = """\
 """
 
 
+OLD_RESTRICTED_SESSIONS = """\
+### Restricted ("kiosk") session
+
+The restricted browser is additionally **kiosk-locked** so that _no sequence of
+clicks/keystrokes_ can reach a secret: DevTools disabled
+(`DeveloperToolsAvailability=DisallowedForForceInstalledExtensions`/off), URL
+blocklist for `javascript:`/`view-source:`/`chrome://`/`file:`, no extensions, no
+address-bar scripting, downloads routed to the broker path.
+
+## Security domains
+"""
+
+OLD_RESTRICTED_MILESTONES = """\
+** M2: Kiosk lockdown of the restricted browser
+*** Deliverables
+    - [ ] DevTools disabled; URL blocklist for `javascript:` / `view-source:` / `chrome://` / `file:`; no extensions
+*** Verification
+    - test_name: e2e_kiosk_no_clickpath_reveals_cookie
+      status: pending
+
+** M3: Egress broker + origin allowlist
+"""
+
+# Policy files as M2 might generate them, each with one defect the tree scan
+# must find, and the correct one it must pass.
+GENERATED_POLICIES = {
+    '{"DeveloperToolsAvailability": 0}': "set to 0",
+    '{"DeveloperToolsAvailability": 1}': "set to 1",
+    '{"DeveloperToolsAvailability": "2"}': 'set to "2"',
+    "DeveloperToolsAvailability: DisallowedForForceInstalledExtensions": "set to DisallowedForForceInstalledExtensions",
+    '{"DeveloperToolsAvailability": 2, "DeveloperToolsAvailabilityAllowlist": ["https://bank.example/*"]}':
+        "Allowlist has an entry",
+    'reg add HKLM\\Software\\Policies\\Google\\Chrome /v DeveloperToolsAvailability /t REG_DWORD /d 0': "set to 0",
+    'programs.chromium.extraOpts = { "DeveloperToolsAvailability" = 0; };': "set to 0",
+}
+GOOD_POLICIES = (
+    '{"DeveloperToolsAvailability": 2, "URLBlocklist": ["view-source:*"]}',
+    'programs.chromium.extraOpts = { "DeveloperToolsAvailability" = 2; };',
+    "The lock sets `DeveloperToolsAvailability=2`, with `DeveloperToolsAvailabilityAllowlist` unset.",
+)
+
+
 def case_checks_catch_the_old_wording(root: Path) -> None:
     """Falsification: every checker fails on the wording its amendment replaced,
     and on a single-line revert of the amendment's key sentence."""
@@ -225,6 +403,24 @@ def case_checks_catch_the_old_wording(root: Path) -> None:
             mutated, read(ROOT, COMPUTE_REMEDIES), read(ROOT, EXECUTOR_ENROLLMENT)
         ), f"mutation {what!r} was not caught"
 
+    old = kiosk_violations(OLD_RESTRICTED_SESSIONS, OLD_RESTRICTED_MILESTONES)
+    assert any("set to DisallowedForForceInstalledExtensions" in v for v in old), old
+    assert any("does not name DeveloperToolsAvailability=2" in v for v in old), old
+    assert any("test_kiosk_policy_disallows_devtools" in v for v in old), old
+    for policy, expected in GENERATED_POLICIES.items():
+        found = devtools_policy_violations("policy.json", policy)
+        assert any(expected in v for v in found), f"{policy!r} was not caught: {found}"
+    for policy in GOOD_POLICIES:
+        assert not devtools_policy_violations("policy.json", policy), f"{policy!r} was refused"
+    spec = read(ROOT, RESTRICTED_SESSIONS)
+    for good, bad in (("`DeveloperToolsAvailability=2` (`DeveloperToolsDisallowed`",
+                       "`DeveloperToolsAvailability=0` (`DeveloperToolsDisallowed`"),
+                      ("**`DeveloperToolsAvailabilityAllowlist` is unset.**",
+                       "**`DeveloperToolsAvailabilityAllowlist` may list the bank.**")):
+        assert good in spec, f"{good!r} is not in {RESTRICTED_SESSIONS}"
+        assert kiosk_violations(spec.replace(good, bad, 1), read(ROOT, RESTRICTED_MILESTONES)), \
+            f"mutation {bad!r} was not caught"
+
 
 def case_ci_runs_this_check(root: Path) -> None:
     justfile = read(root, "Justfile")
@@ -241,6 +437,8 @@ CASES = (
     case_controls_find_their_anchors,
     case_checks_catch_the_old_wording,
     case_hub_trust_binds_the_endorsed_key_to_the_attested_boot,
+    case_kiosk_lock_disallows_devtools,
+    case_no_file_gives_devtools_another_value,
     case_ci_runs_this_check,
 )
 
