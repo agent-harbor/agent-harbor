@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Queue the cloud tasks l10n-T6, l10n-T5 and l10n-T7 (they can start now); the operator answers D-L10N-2 to D-L10N-6 in specs/Localization.md; L10N.T8, L10N.T9 and L10N.F5 stay blocked until D-L10N-2 is answered.
+  :next_steps: Queue the cloud tasks l10n-T6 and l10n-T7 (they can start now), then l10n-T5 after T6; the owner answers D-L10N-2 to D-L10N-6 in specs/Localization.md; L10N.T8 and L10N.F5 stay blocked until D-L10N-2 is answered (B or C), and L10N.T9 until a later marketing-copy decision.
   :last_updated: 2026-12-10
   :current_milestone: L10N.T6
   :executive_summary: Plan for L10N-AREQ1 (English plus zh-Hans, ja, de, es, fr, pt-BR and bg; RTL-ready layouts). Nothing built yet; five decisions open, design written on their proposals.
@@ -21,8 +21,10 @@
   Deliverables that depend on one say so (=assumes D-L10N-4 A=). Before starting a
   milestone, its executor reads the decision blocks in the spec: if the operator chose
   another option and the spec has not been updated for it, the executor stops and
-  reports instead of building on the proposal. L10N.T8, L10N.T9 and L10N.F5 are
-  =blocked= because they exist only if D-L10N-2 puts them in scope now.
+  reports instead of building on the proposal. L10N.T8 and L10N.F5 are =blocked=
+  because they run only if D-L10N-2 puts the docs in scope now (B or C). L10N.T9 is
+  =blocked= under every option of D-L10N-2: B adds only the docs site, C only the CLIs on
+  top of it, so agent-harbor.com waits for a later marketing-copy decision.
 
   *Milestone IDs.* The IDs are =L10N.<task>=, matching the cloud task names
   (=l10n-T5= is =L10N.T5=). =L10N-T5= is not used because Agent Harbor's two
@@ -45,7 +47,7 @@
 | L10N.T5          | =l10n-T5=            | cloud | cloud container (Rust, leaf crate) | L10N.T6                         | planned |
 | L10N.T7          | =l10n-T7=            | cloud | cloud container (Node)          | —                                  | planned |
 | L10N.T8          | =l10n-T8=            | cloud | cloud container (Node)          | D-L10N-2 B or C                    | blocked |
-| L10N.T9          | =l10n-T9=            | cloud | cloud container (Node)          | D-L10N-2 putting the site in scope | blocked |
+| L10N.T9          | =l10n-T9=            | cloud | cloud container (Node)          | a later marketing-copy decision    | blocked |
 | L10N.T15a        | =l10n-T15a=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
 | L10N.T15b        | =l10n-T15b=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
 | L10N.T15c        | =l10n-T15c=          | cloud | cloud container (Node)          | L10N.T6                            | planned |
@@ -185,7 +187,8 @@
    :depends_on:
    :END:
 
-   Blocked on D-L10N-2: runs when the answer puts agent-harbor.com's copy in scope now.
+   Blocked under every option of D-L10N-2, none of which covers marketing copy: runs once
+   a later decision puts agent-harbor.com's copy in scope.
 
 *** Deliverables
     - [ ] The scheme of L10N.T8 applied to =apps/agent-harbor.com=, legal and privacy pages excluded from machine translation (assumes D-L10N-3 A).
