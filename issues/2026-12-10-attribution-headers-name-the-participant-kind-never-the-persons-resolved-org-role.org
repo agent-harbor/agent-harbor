@@ -1,0 +1,76 @@
+#+TITLE: Attribution headers name the participant kind, never the person's resolved org role, and a human reply is not marked as one
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 18049258 (read from source, not run)
+  :area: =crates/ah-rest-api-contract/src/types.rs= (=Participant::role_label=, =Participant::attribution_header=); =crates/ah-rest-api-contract/src/cross_agent_messaging.rs= (=human_reply_sender=)
+  :severity: medium
+  :END:
+
+* Observed
+
+  The role in a trusted header is a fixed function of the participant
+  kind:
+
+  #+begin_example
+  pub fn role_label(&self) -> Option<&'static str> {
+      match self.kind {
+          ParticipantKind::Owner => Some("owner"),
+          ParticipantKind::Collaborator => Some("guest"),
+          ParticipantKind::ChannelParticipant => Some("channel"),
+          ParticipantKind::PeerAgent => Some("agent"),
+          ParticipantKind::Manager | ParticipantKind::System => None,
+      }
+  }
+  #+end_example
+
+  =Participant= has no field for an org role, so a bound person's
+  configured role (=product-owner=, =sre=, …) never reaches the agent.
+  Every bound channel user is =[from: Name (channel)]=.
+
+  A human's reply to an agent's message is built by
+  =human_reply_sender= as a plain =ChannelParticipant= and renders the
+  same way. The e2e test asserts exactly that
+  (=crates/ah-rest-server/tests/cross_agent_human_m3.rs=:
+  =m.contains("[from: Dana (channel)]")=), with no role and no
+  =replying= marker.
+
+* Expected
+
+  [[file:../specs/Multi-Participant-Sessions.md][Multi-Participant-Sessions.md]] §"Authority and trust derive from
+  org context":
+
+  #+begin_quote
+  The attribution header carries the resolved *role* where one is known —
+  =[from: Maria (product-owner)]= — so the agent weights input by configured
+  authority, not by claimed titles.
+  #+end_quote
+
+  The same spec's §"Framing and trust", its "Trust and Framing Summary"
+  table ("Human replying to an agent's message … =[from: Dana (sre), replying]=")
+  and [[file:../specs/Cross-Agent-Messaging.md][Cross-Agent-Messaging.md]] all give a human reply as
+  =[from: Dana (sre), replying]=.
+
+* Evidence
+
+  Inferred from source at =agents= 18049258 (the symbols above), and
+  the =cross_agent_human_m3= test, which encodes the divergent header.
+
+  Test idea: a channel user bound to an org person with role
+  =product-owner= delivers a message. The spec expects the agent to
+  receive =[from: Maria (product-owner)]=; today it receives
+  =[from: Maria (channel)]=. Likewise a human reply should render
+  =[from: Dana (sre), replying]=.
+
+* Suggested direction
+
+  Carry the resolved org role (and a "reply" flag) on the participant
+  where Organizational Context resolves the binding, and let
+  =role_label= prefer it over the kind label. The kind label remains
+  the fallback for unbound or role-less senders.
+
+* Related
+
+  - =specs/Organizational-Context.md= (the binding chain that supplies
+    the role).
