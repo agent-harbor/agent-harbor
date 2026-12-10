@@ -875,8 +875,10 @@ start` it turns only the consumer off (logged with the key). A multi-tenant serv
 parsing, bounds and the runner flags); the daemon reads the `host` keys in `ah-cli`
 (`daemon::supervision_settings`) and hands them to each runner it starts as `ah agent record`
 flags (`ah-tui` `RecordArgs`); `supervision.launch` is read by `ah-cli`
-(`supervised_cli_launch`). Spec: Configuration.md § "`[supervision]` Section",
-Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26).
+(`supervised_cli_launch`); the four recovery keys are read by the daemon's supervisor, which
+hands them to no runner. Spec: Configuration.md § "`[supervision]` Section",
+Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26), §4 and SS-19
+(operator decisions 2026-12-09).
 
 Configuration keys:
 
@@ -896,10 +898,25 @@ Configuration keys:
 - `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
   after which rehydration removes an undelivered spool of a terminal session (manager
   decision 2026-11-26, not yet seen by the operator)
+- `supervision.recovery-max-attempts` (integer, default `3`; scope `host`; no flag) - Automatic
+  recovery attempts in a row before recovery is blocked (Agent-Session-Supervision.md SS-19),
+  1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09)
+- `supervision.recovery-backoff-initial` (duration, default `5s`; scope `host`; no flag) - The
+  delay after the first failed recovery attempt, doubled after each further one with full
+  jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the
+  defaults on 2026-12-09)
+- `supervision.recovery-backoff-max` (duration, default `5m`; scope `host`; no flag) - The cap on
+  the recovery backoff, and how long a recovered execution stays live before its attempt count
+  resets (SS-19), at least the initial delay and at most 1 h (bounds proposed by sup-recover;
+  the operator approved the defaults on 2026-12-09)
+- `supervision.reconcile-interval` (duration, default `30s`; scope `host`; no flag) - The
+  periodic supervisor pass (Agent-Session-Supervision.md §4), 5 s to 10 min
 
 Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
 bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
-runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch.
+runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch. The
+four recovery keys have no reader or test yet (milestone M5a,
+Agent-Session-Supervision.milestones.org deliverable 8).
 
 ### Fleet Configuration
 
