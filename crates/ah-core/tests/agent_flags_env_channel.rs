@@ -23,7 +23,9 @@
 //! * `tmux` records its arguments and runs the pane's command as tmux would
 //!   (`<shell> -c <command>`), synchronously;
 //! * `$SHELL` records its arguments, the `-c` string included, and runs
-//!   `/bin/sh` with them;
+//!   `/bin/sh` with them (`ah-mux`'s pane launcher runs the command with
+//!   `$SHELL -c` when the pane's environment is small, and `$SHELL -lc` when
+//!   it is large; each test pins one, [`EnvSize`]);
 //! * `ah` records its own `/proc/self/cmdline` each time it runs. As
 //!   `ah agent record … -- <command>` it runs the command, which inherits its
 //!   environment, as the real recorder does. As the launcher (`ah agent
@@ -73,35 +75,56 @@ const STALE_CHANNEL: &str = r#"{"v":1,"session":"agent-flags-stale-launch","vars
 
 const END_OF_INVOCATION: &str = "-- end of invocation --";
 
-/// Every environment variable a test sets, restored when it ends.
-const TOUCHED_VARS: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "HOME",
-    "SHELL",
-    "AH_BIN",
-    "AH_HOME",
-    "AH_SOCKET_DIR",
-    "TMUX",
-    CHANNEL_VAR,
-];
+/// A variable that puts a pane's environment above `ah-mux`'s inline limit
+/// whatever else the environment holds ([`EnvSize::Large`]).
+const FILLER_VAR: &str = "AH_AGENT_FLAGS_TEST_FILLER";
 
-/// Puts every variable in [`TOUCHED_VARS`] back as it was (or unset) on drop.
-struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
+/// Puts the whole process environment back as it was on drop: a test sets
+/// variables, and for a small pane environment it removes all the others.
+struct EnvRestore(Vec<(OsString, OsString)>);
 
 impl EnvRestore {
     fn capture() -> Self {
-        Self(TOUCHED_VARS.iter().map(|key| (*key, std::env::var_os(key))).collect())
+        Self(std::env::vars_os().collect())
     }
 }
 
 impl Drop for EnvRestore {
     fn drop(&mut self) {
-        for (key, value) in &self.0 {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
+        let before: std::collections::HashSet<&OsString> =
+            self.0.iter().map(|(key, _)| key).collect();
+        for (key, _) in std::env::vars_os().collect::<Vec<_>>() {
+            if !before.contains(&key) {
+                std::env::remove_var(&key);
             }
+        }
+        for (key, value) in &self.0 {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
+/// Which side of `ah-mux`'s inline limit the pane's environment is on
+/// (`TMUX_ENV_INLINE_LIMIT`, 1536 bytes counted as `-e KEY=VALUE` arguments,
+/// in `crates/ah-mux/src/tmux.rs`). Below it the pane's launcher runs the
+/// command as `$SHELL -c '<command>'`; above it as
+/// `$SHELL -lc '<restore the environment>; <command>'`. Each test pins its
+/// side, so what it covers does not depend on the environment it runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvSize {
+    /// The test process's environment is cleared to what the launch needs,
+    /// so the pane's is below the limit.
+    Small,
+    /// [`FILLER_VAR`] puts the pane's environment above the limit.
+    Large,
+}
+
+impl EnvSize {
+    /// The option the pane's `$SHELL` runs the command with.
+    fn shell_option(self) -> &'static str {
+        match self {
+            EnvSize::Small => "-c",
+            EnvSize::Large => "-lc",
         }
     }
 }
@@ -169,6 +192,7 @@ fn quote(value: &Path) -> String {
 /// environment pointed at it. Only for a `#[serial_test::serial(env)]` test.
 struct Sandbox {
     name: String,
+    size: EnvSize,
     root: tempfile::TempDir,
     tmp: PathBuf,
     out: PathBuf,
@@ -178,7 +202,7 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(name: &str) -> Self {
+    fn new(name: &str, size: EnvSize) -> Self {
         let env = EnvRestore::capture();
         let root = tempfile::Builder::new()
             .prefix("ah-core-agent-flags.")
@@ -281,9 +305,23 @@ exit 0
         }
 
         let mut path = vec![bin.clone()];
-        path.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
+        match size {
+            EnvSize::Small => {
+                // Only what the stand-ins need (`sh`, `tr`, `sed`, `cat`,
+                // `timeout`), and nothing for the pane's environment to pass
+                // on beyond what each test sets below.
+                path.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+                for (key, _) in std::env::vars_os().collect::<Vec<_>>() {
+                    std::env::remove_var(key);
+                }
+            }
+            EnvSize::Large => {
+                path.extend(std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                ));
+                std::env::set_var(FILLER_VAR, "x".repeat(2048));
+            }
+        }
         std::env::set_var("PATH", std::env::join_paths(path).expect("join PATH"));
         std::env::set_var("TMPDIR", &tmp);
         std::env::set_var("HOME", &home);
@@ -298,6 +336,7 @@ exit 0
 
         Self {
             name: name.to_string(),
+            size,
             root,
             tmp,
             out,
@@ -416,8 +455,14 @@ enum Placement {
 }
 
 /// Launch one task on `route` the way the TUI does, through the stand-ins.
-fn launch(test_name: &str, route: Route, record: bool, placement: Placement) -> Launch {
-    let sandbox = Sandbox::new(test_name);
+fn launch(
+    test_name: &str,
+    route: Route,
+    record: bool,
+    placement: Placement,
+    size: EnvSize,
+) -> Launch {
+    let sandbox = Sandbox::new(test_name, size);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -582,9 +627,12 @@ fn assert_values_travel_only_in_the_environment(launch: &Launch, route: Route) {
         sandbox.tmp.display()
     );
     let shell_args = sandbox.read("shell.args");
+    let option = sandbox.size.shell_option();
     assert!(
-        shell_args.lines().any(|arg| arg == "-c" || arg == "-lc"),
-        "control: the pane's command never ran through `$SHELL -c`; {log}"
+        shell_args.lines().any(|arg| arg == option),
+        "control: the pane's command never ran through `$SHELL {option}` (a {:?} \
+         environment); {log}",
+        sandbox.size
     );
     let launcher_args: Vec<String> =
         sandbox.read("launcher.args").lines().map(str::to_string).collect();
@@ -745,6 +793,7 @@ fn agent_flags_never_on_a_command_line_agent_start_recorded() {
         route,
         true,
         Placement::SplitPane,
+        EnvSize::Large,
     );
     assert!(
         launch.sandbox.read("ah.cmdline").lines().any(|line| line == "record"),
@@ -764,6 +813,7 @@ fn agent_flags_never_on_a_command_line_agent_start_unrecorded() {
         route,
         false,
         Placement::SplitPane,
+        EnvSize::Large,
     );
     assert_values_travel_only_in_the_environment(&launch, route);
 }
@@ -779,6 +829,7 @@ fn agent_flags_never_on_a_command_line_direct_launcher_recorded() {
         route,
         true,
         Placement::SplitPane,
+        EnvSize::Large,
     );
     assert_values_travel_only_in_the_environment(&launch, route);
 }
@@ -793,6 +844,7 @@ fn agent_flags_never_on_a_command_line_acp_client_recorded() {
         route,
         true,
         Placement::SplitPane,
+        EnvSize::Large,
     );
     assert_values_travel_only_in_the_environment(&launch, route);
 }
@@ -808,6 +860,7 @@ fn agent_flags_never_on_a_command_line_agent_start_in_a_window() {
         route,
         true,
         Placement::OpenWindow,
+        EnvSize::Large,
     );
     assert!(
         invocations(&launch.sandbox.read("tmux.args"))
@@ -815,6 +868,39 @@ fn agent_flags_never_on_a_command_line_agent_start_in_a_window() {
             .any(|invocation| invocation.contains(&"new-window")),
         "control: the pane was opened as a window; {}",
         launch.log
+    );
+    assert_values_travel_only_in_the_environment(&launch, route);
+}
+
+/// `ah agent start`, recorded, with a pane environment small enough for the
+/// pane's launcher to run the command as `$SHELL -c '<command>'`: the `-c`
+/// string holds the command, and no value.
+#[test]
+#[serial_test::serial(env)]
+fn agent_flags_never_on_a_command_line_agent_start_small_env() {
+    let route = Route::AgentStart;
+    let launch = launch(
+        "agent_flags_never_on_a_command_line_agent_start_small_env",
+        route,
+        true,
+        Placement::SplitPane,
+        EnvSize::Small,
+    );
+    assert_values_travel_only_in_the_environment(&launch, route);
+}
+
+/// A direct launcher (`ah codex`), not recorded, in a window of its own,
+/// with a small pane environment.
+#[test]
+#[serial_test::serial(env)]
+fn agent_flags_never_on_a_command_line_direct_launcher_in_a_window_small_env() {
+    let route = Route::DirectLauncher;
+    let launch = launch(
+        "agent_flags_never_on_a_command_line_direct_launcher_in_a_window_small_env",
+        route,
+        false,
+        Placement::OpenWindow,
+        EnvSize::Small,
     );
     assert_values_travel_only_in_the_environment(&launch, route);
 }
