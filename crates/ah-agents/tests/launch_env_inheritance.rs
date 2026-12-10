@@ -208,6 +208,13 @@ fn install_stub(directory: &Path, name: &str, recorded: &[&str], log: &TestLog) 
     .expect("install stub agent executable")
 }
 
+/// Whether a preload entry is Agent Harbor's command-trace shim, by its file
+/// name (`ah_command_trace_proto::shim_artifact`).
+fn is_command_trace_shim(entry: &str) -> bool {
+    let file = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
+    ah_command_trace_proto::shim_artifact::is_shim_file_name(file)
+}
+
 /// What every launch must deliver and withhold, whatever the agent.
 fn assert_cleared_environment(
     received: &BTreeMap<String, String>,
@@ -220,10 +227,9 @@ fn assert_cleared_environment(
         // A preload may come back as Agent Harbor's own command-trace shim
         // when the test runs under it (the shim re-injects itself into the
         // programs it sees started); nothing else may.
-        let foreign = if ah_agents::launch_env::PRELOAD_ENV.contains(&name) {
-            got.split(|c: char| c == ':' || c.is_whitespace()).any(|entry| {
-                !entry.is_empty() && !ah_agents::launch_env::is_agent_harbor_injection(entry)
-            })
+        let foreign = if name == "LD_PRELOAD" {
+            got.split(|c: char| c == ':' || c.is_whitespace())
+                .any(|entry| !entry.is_empty() && !is_command_trace_shim(entry))
         } else {
             !got.is_empty()
         };
