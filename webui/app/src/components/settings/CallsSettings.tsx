@@ -13,7 +13,11 @@
 import { Match, Show, Switch, createSignal, type JSX } from 'solid-js';
 
 import { apiClient } from '../../lib/api.js';
-import { createBrowserDeviceNameService } from '../../lib/voice/calls/api-services';
+import {
+  createBrowserDeviceNameService,
+  createBrowserLargeScreenService,
+} from '../../lib/voice/calls/api-services';
+import type { LargeScreenService } from '../../lib/voice/calls/large-screen-mode';
 import type { DeviceNameService } from '../../lib/voice/calls/device-name';
 
 import {
@@ -27,6 +31,8 @@ export interface CallsSettingsProps {
   notifications?: NotificationPermissionApi | undefined;
   /** "This device's name"; tests pass a fake. Absent: this browser's. */
   deviceName?: DeviceNameService | undefined;
+  /** Large-screen mode on this device; tests pass a fake. Absent: this browser's. */
+  largeScreen?: LargeScreenService | undefined;
 }
 
 export function CallsSettings(props: CallsSettingsProps): JSX.Element {
@@ -34,6 +40,7 @@ export function CallsSettings(props: CallsSettingsProps): JSX.Element {
     'notifications' in props ? props.notifications : browserNotificationApi(),
   );
   const deviceName = props.deviceName ?? createBrowserDeviceNameService(apiClient);
+  const largeScreen = props.largeScreen ?? createBrowserLargeScreenService(apiClient);
   const [name, setName] = createSignal(deviceName.current());
   const [saved, setSaved] = createSignal<'idle' | 'saving' | 'saved' | 'failed'>('idle');
   const saveName = async () => {
@@ -84,6 +91,22 @@ export function CallsSettings(props: CallsSettingsProps): JSX.Element {
             </p>
           </Match>
         </Switch>
+      </section>
+      <section class="space-y-2" data-testid="calls-large-screen">
+        <h3 class="text-base font-semibold">Large-screen mode</h3>
+        <p class="text-sm text-secondary">
+          Calls on this device are shown alone and in large type, for a TV or a monitor seen from
+          across a room.
+        </p>
+        <label class="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={largeScreen.enabled()}
+            onChange={event => void largeScreen.set(event.currentTarget.checked)}
+            data-testid="calls-large-screen-toggle"
+          />
+          On this device
+        </label>
       </section>
       <section class="space-y-2" data-testid="calls-device-name">
         <h3 class="text-base font-semibold">This device's name</h3>

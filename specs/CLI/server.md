@@ -533,7 +533,12 @@ ENVIRONMENT (REST authentication)
                               read at start: a change takes effect at
                               the next start (no live reload). An
                               empty directory still requires
-                              authentication.
+                              authentication. Each key file is held
+                              to AH_API_KEY_FILE's rule, and the
+                              directory must be its owner's alone
+                              (owned by the server's user or root);
+                              otherwise the server does not start
+                              (Self-Hosted-Fleet.md §3.3).
   AH_JWT_SECRET               HS256 session secret (see
                               `--server-token-key` for the default).
 
