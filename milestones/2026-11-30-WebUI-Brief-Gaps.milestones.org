@@ -175,19 +175,23 @@
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: passing 2026-12-10 7cae86b202 (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/components/activity-feed/__tests__/feed-authors.test.ts=, 6/6; now an =it=). Red first on 6b064060c5 with =it.fails= flipped: roles =[self, operator, self]=, expected =[self, operator, operator]=.
+      status: passing 2026-12-10 25597ef636 (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/components/activity-feed/__tests__/feed-authors.test.ts=, 10/10; first green on 7cae86b202, 6/6; now an =it=). Red first on 6b064060c5 with =it.fails= flipped: roles =[self, operator, self]=, expected =[self, operator, operator]=.
     - test_name: is not the viewer when the session's owner is another account; is named by its user name in a shared session; a placeholder name names nobody; a display name never makes a row the viewer's; the viewer's account id makes a row the viewer's whatever its name
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: An owner other than the viewer makes an unattributed input an =operator= (control: the viewer as owner, =self=); in a shared session an input with only a user name is that operator, one with ="native-session"= or ="you"= is Unknown, the Unknown rows share one colour apart from the named operators'; the viewer's display name with no or another account id is an =operator=; the viewer's account id is =self= whatever the name.
-      status: passing 2026-12-10 7cae86b202 (same run)
+      status: passing 2026-12-10 25597ef636 (10/10 in the file)
+    - test_name: with no viewer id, every account is another participant; reads account ids and the owner with their surrounding spaces trimmed; reads placeholder names in any case; an account id with one is named by its id; gives an Unknown author no id to show
+      file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
+      description: With no viewer id (no =self=, or a name only) the viewer's own account is an =operator= and an unattributed input "Unknown" (control: no account id anywhere is =self=); padded ids and owner match, a blank owner is none; ="Native-Session"=, ="You"= and ="user"= name nobody, while an account id with a placeholder name is named by the id; an Unknown author carries no =id=.
+      status: passing 2026-12-10 25597ef636 (on 7cae86b202's =feed-items.ts= the placeholder and Unknown-id tests failed: =":unknown"= was the author's id, ="user"= named an operator)
     - test_name: passes the session's owner to the feed: an unattributed input is not the viewer's (FST-1)
       file: webui/app/src/components/task-details/__tests__/ActivityFeed.test.tsx
       description: =ActivityFeed= with =self= and =owner=: an unattributed input's row is =data-author="operator"= when another account owns the session, =self= when the viewer does.
-      status: passing 2026-12-10 7cae86b202 (27/27 in the file)
+      status: passing 2026-12-10 25597ef636 (27/27 in the file)
 
 *** Implementation Details
     - =humanAuthor= decides by account id only: the viewer's id is =self=, another id an =operator=; with no id, =self= only while =hasOtherHuman= is false. =hasOtherHuman= reads the owner (=FeedOptions.owner=) and the =user_id= of every =user_input=; with no viewer id, every such account is another participant. It is computed once per =toFeedItems= call (=Context.otherHuman=).
-    - The recorders' placeholder names (=PLACEHOLDER_NAMES=, formerly =SELF_NAMES=: empty, ="you"=, ="native-session"=) name nobody: such an input in a shared session is "Unknown", initials =?=, all Unknown rows under one colour key (=:unknown=).
+    - The placeholder names recorders and bridges write (=PLACEHOLDER_NAMES=, formerly =SELF_NAMES=: empty, ="you"=, ="user"= (the ACP bridge), ="native-session"=; any case) name nobody: such an input in a shared session is "Unknown", initials =?=, with no =id=, its colour from one key (=:unknown=) through =operatorIndexOf=; an account id with a placeholder name is named by the id. A resume's =participant_id= is compared trimmed.
     - =ActivityFeed= passes its new =owner= prop to =toFeedItems= beside =self=.
     - On the synthetic authors fixture (=stories/fixtures/synthetic/authors-and-models.ts=) the self, operator and answered-by authors are the same before and after (checked with a throwaway probe; =gui-styles.test.ts= itself needs =ah= here).
 
@@ -197,6 +201,7 @@
 
 *** Outstanding Tasks
     - [x] Make the test above pass and change its =it.fails= to =it=.
+    - [ ] Not done (the review of 7cae86b202): =hasOtherHuman= does not count a =session_resumed= =participant_id= as a participant, since that field can hold a display name (=cross_agent_messaging.rs=); a sub-agent prompt that was not merged into its spawn is still a human row (=authorOf= checks the user category before the sub-agent call), as is an unmatched =<task-notification>= input.
     - [ ] No page passes =self= or =owner= to =ActivityFeed= yet: the WebUI's session data carries no owner account id and the task page does not hand the feed the signed-in account. Until it does, every =user_input= with an account id is an =operator= row and an unattributed one is =self= only in a session whose inputs carry no account id. Wiring both needs the session's owner in the REST session model (a spec and API decision).
     - [ ] Not run here (=ah= not on PATH): =gui-styles.test.ts= and =pipe-bytes.test.tsx= (their imports load an =ah-recording:= fixture), and the recorded fixtures' stories.
 
@@ -213,25 +218,26 @@
     - test_name: keeps every text token at 3:1 on the page in every theme
       file: webui/app/src/__tests__/theme-contrast.test.ts
       description: For every theme, the text of a dimmed row (each text token, or the dimmed rule's own colour, at the rule's opacity over =--surface-page=) is at least 3:1 on the page. Control: the file's other tests hold the undimmed tokens to 4.5:1.
-      status: passing 2026-12-10 9079830b5b (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/__tests__/theme-contrast.test.ts=, 107/107; now an =it=). Red first on a23216f90c, the =it.fails= flipped to =it= over the old rule: 26 token/theme pairs under 3:1 (light primary 2.92, daylight primary 2.75, solar-light primary 2.55, dusk primary 2.77; secondary or muted text in every theme).
+      status: passing 2026-12-10 3e155238d0 (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/__tests__/theme-contrast.test.ts=, 107/107; now an =it=). Red first on a23216f90c, the =it.fails= flipped to =it= over the old rule: 26 token/theme pairs under 3:1 (light primary 2.92, daylight primary 2.75, solar-light primary 2.55, dusk primary 2.77; secondary or muted text in every theme).
     - test_name: draws all of a dimmed row's text in --text-muted, over every other colour rule
       file: webui/app/src/__tests__/theme-contrast.test.ts
-      description: The 3:1 check reads the dimmed rule's own colour, which holds only when all of the row's text draws in it. Across every feed style sheet, a rule sets =color: var(--text-muted) !important= on everything in a dimmed row but its marks and avatars, on a production card marked =[data-card-type][data-dimmed]=, and on everything in that card but its avatar.
-      status: passing 2026-12-10 9079830b5b (on 35a1a1af89's style sheet it failed: "expected [] to deeply equal ArrayContaining", no such rule)
-    - test_name: fades only the graphics of a dimmed row, and its fills and guides to 45 %
+      description: The 3:1 check reads the dimmed rule's own colour, which holds only when all of the row's text draws in it. Across the feed's style sheets, a rule sets =color: var(--text-muted) !important= on everything in a dimmed row but its marks and avatars, and on their =::before= and =::after= glyphs but the question badge's; on a production card marked =[data-card-type][data-dimmed]=, and on everything in it but its avatar, pseudo-elements too. The question badge's glyph fades with its disc.
+      status: passing 2026-12-10 3e155238d0 (on 35a1a1af89's style sheet it failed: "expected [] to deeply equal ArrayContaining", no such rule)
+    - test_name: fades only the graphics of a dimmed row or card, and its fills, edges and guides to 45 %
       file: webui/app/src/__tests__/theme-contrast.test.ts
-      description: Every =opacity= under a =[data-dimmed]= selector in the feed's sheets is 0.45 and lands on a mark, an avatar or a dot. Every token the feed declares on =[data-activity-feed]= or =.af-feed= as a mix of a text token with transparent, and each token that aliases one, is redeclared in =.af[data-dimmed] > *= as an =--af-dim-*= token mixed at 45 % of it on the outermost dimmed row.
-      status: passing 2026-12-10 9079830b5b (on 35a1a1af89's style sheet it failed: "--af-hover in the row: expected undefined to be defined"; the pipeline panel's tokens were not redeclared either)
+      description: The feed's sheets are read in app.css's import order (the cascade's). Every =opacity= under a =[data-dimmed]= selector is 0.45 and lands on a mark, an avatar, a dot or the question badge. Every token the feed declares on =[data-activity-feed]= or =.af-feed= that resolves (through its alias chain) to a mix of a text token with transparent, and every Tailwind colour alias the card and feed components fill or edge with (=bg-*=, =border-*=; not the opaque surfaces), is redeclared for the children of a dimmed row or card as an =--af-dim-*= token mixed at 45 % of it on the outermost dimmed row or card.
+      status: passing 2026-12-10 3e155238d0 (on 35a1a1af89's style sheet it failed: "--af-hover in the row: expected undefined to be defined"; on the tree of 3e155238d0 with =--color-question-bg= or =--af-d-border= removed from the children's rule it failed naming that token)
     - test_name: applies dimmed styling when isDimmed is true
       file: webui/app/src/components/task-details/__tests__/ActivityCard.test.tsx, HarnessActivityCards.test.tsx (sub-agent, delegation, orchestration), cards/__tests__/PlanCard.test.tsx
       description: A dimmed card carries =data-dimmed= and no =opacity-*= class (these tests asserted =opacity-50= before, the fade FEED-40 forbids). Control: an undimmed card has no =data-dimmed=.
-      status: passing 2026-12-10 9079830b5b (on 35a1a1af89's card all five failed)
+      status: passing 2026-12-10 3e155238d0 (on 35a1a1af89's card all five failed)
 
 *** Implementation Details
-    - =.af[data-dimmed]= sets =color: var(--text-muted)= and no =opacity=. One rule sets =color: var(--text-muted) !important= on everything in the row but its marks and avatars (=:not(.af-mark, .af-mark *, [data-avatar], [data-avatar] *)=), and on a production card drawn as a row (=[data-card-type][data-dimmed]= and everything in it but its avatar). =!important= because the state overrides every colour rule inside the row: Tailwind's =text-*= utilities (their =--color-*= aliases resolve at =:root=), the feed's tokens resolved at =[data-activity-feed]= (row times, detail values, line numbers), syntax and status colours, and inline styles.
-    - Marks, avatars and status dots fade with =opacity: 0.45=.
-    - Fills, edges and guides fade to 45 % of their strength: the outermost dimmed row (=.af[data-dimmed]:not(.af[data-dimmed] .af)=) mixes =--af-dim-*= from the inherited =--af-surface=, =--af-surface-2=, =--af-edge=, =--af-hover=, =--af-guide=, the pipeline panel's =--af-pipe-panel-bg=, =--af-pipe-panel-edge= and =--af-pipe-hover=, and =--question-bg=, =--question-edge= and =--question-border= (a custom property cannot read its own inherited value); its children take them under the feed's names, the =--af-d-*= detail surfaces included. A nested dimmed row inherits the outer row's mixes, so nothing fades twice. The completion's hairline, drawn on the row itself, uses the faded edge. A bubble's author-coloured fill and edge are redeclared at 3.6 % and 14.4 % (45 % of 8 % and 32 %), a reply bubble's edge at 12.6 %; a question's bubble keeps the question's faded tokens.
-    - =ActivityCard= (the agent-question, plan, sub-agent and delegation cards the feed draws as rows) sets =data-dimmed= when dimmed instead of =opacity-50 grayscale-[30%]=, gives its avatar disc =data-avatar=, and draws its tint and edge at 45 % (=bg-surface-hover/9=, =border-bdr-interactive/45=).
+    - =.af[data-dimmed]= sets =color: var(--text-muted)= and no =opacity=. One rule sets =color: var(--text-muted) !important= on everything in the row but its marks and avatars, on their =::before= and =::after= glyphs but the question badge's, and on a production card drawn as a row (=[data-card-type][data-dimmed]=, everything in it but its avatar, pseudo-elements too). =!important= because the state overrides every colour rule inside the row: Tailwind's =text-*= utilities (=@theme= resolves their =--color-*= aliases at =:root=), the feed's tokens resolved at =[data-activity-feed]= (row times, detail values, line numbers), syntax and status colours, glyphs such as the question mark (=.af-qmark::before=), and inline styles.
+    - Marks, avatars, status dots and the question badge (=.af-question-label::before=, a disc and its glyph) fade with =opacity: 0.45=.
+    - Fills, edges and guides fade to 45 % of their strength. The outermost dimmed row or card (=:is(.af[data-dimmed], [data-card-type][data-dimmed]):not(:is(…) *)=) mixes =--af-dim-*= from the tokens it inherits (a custom property cannot read its own inherited value): the feed's (=--af-surface=, =-2=, =--af-edge=, =--af-hover=, =--af-guide=, the =--af-d-*= detail surfaces, the pipeline panel's), the question's, and the Tailwind colour aliases the cards and the feed's components fill and edge with (=--color-question-*=, =--color-status-*=, =--color-brand-primary=, =--color-surface-hover=, =--color-bdr*=, =--color-cmd-*=). The children of every dimmed row or card take them under the original names, so a card in a dimmed row, or a nested dimmed row, fades once. The opaque surfaces (=surface-page=, =-inset=, =-overlay=) stay opaque.
+    - The fills drawn on the row itself fade by their own rules: its hover tint and the completion's hairline. A dimmed card outside a dimmed row fades its own frame. A bubble's author-coloured fill and edge are redeclared at 3.6 % and 14.4 % (45 % of 8 % and 32 %), a reply bubble's edge at 12.6 %; a question's bubble keeps the question's faded tokens.
+    - =ActivityCard= sets =data-dimmed= when dimmed instead of =opacity-50 grayscale-[30%]=, and gives its avatar disc =data-avatar=; its frame classes are the undimmed ones, faded by the aliases.
 
 *** Key Source Files
     - webui/shared/src/components/activity-feed/activity-feed.css - =.af[data-dimmed]=.
@@ -241,6 +247,7 @@
 *** Outstanding Tasks
     - [x] Make the test above pass and change its =it.fails= to =it=.
     - [ ] Fleet only, not run here: the FEED-40 story captures (=components-taskdetails-activityfeed--*= with a pending fork) and the WebUI Playwright suites, to see the dimmed rows in each theme.
+    - [ ] Left as they are (the second review): fills mixed from =--text-primary= inside a rule rather than through a token (=.af-pipe-chip= and its tints, the code gutter's rule) are not faded; a disabled control's own =opacity= (=.af-choice:disabled=, =.af-d-action:disabled=) still multiplies the muted text, as disabled controls are exempt from contrast (WCAG 1.4.3).
     - [ ] Decision for the spec: FEED-40 says "their text is drawn in =--text-muted="; status words, links, syntax colours and a mention's author colour draw in it too, so a dimmed row keeps colour only in its marks, avatars, dots and fills (each faded).
 
 ** WBG-M8: An invitation opened under another account says so
@@ -321,18 +328,24 @@
    :END:
 
 *** Deliverables
-    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+    - [x] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
 
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
+      file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
       description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
-      status: pending
+      status: passing 2026-12-10 f4a0825b74 (=timeout 900 yarn workspace ah-webui-ssr-sidecar run test:run src/pages/workspace-index/__tests__/workspace-index-page.test.tsx=, 13/13). Red first on cf1a260fa7: "expected '45 of 60 issues' to be '45 of the first 5,000 indexed issues'".
+
+*** Implementation Details
+    - The view reads the active tab's list answer's =truncated=. When set, the count reads =N of the first 5,000 indexed issues= (or AREQs), and a one-line note (=role="note"=, =data-testid="workspace-index-truncated"=) under the toolbar says the index holds the first 5,000 files of that kind and the workspace's other ones are not indexed, so no filter can find them. =INDEX_FILE_LIMIT= (5,000) is the daemon index's limit (Agentic-Issue-Tracking.md, The Daemon's In-Memory Index).
 
 *** Key Source Files
     - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=) and the notices.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's page.
+    - [x] Write the test above first; it fails on today's page.
+    - [ ] The stand-in index has no truncated answer, so no story shows the notice; a =pages-workspaceindex--truncated= story needs one (workspace-index.md section 9). Not run here: the Storybook capture and the WebUI Playwright suites (fleet host).
+    - [ ] The limit is a constant in the view; the list answer does not carry it, so a daemon with another limit would be misnamed (a REST contract decision).
 
 ** WBG-M12: At 900 px the task page opens with the right sidebar collapsed
    :PROPERTIES:
