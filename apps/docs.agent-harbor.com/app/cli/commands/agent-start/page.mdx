@@ -48,13 +48,20 @@ ah agent start [OPTIONS]
 
 ## Sandbox Options
 
-| Option                      | Description                   | Default |
-| --------------------------- | ----------------------------- | ------- |
-| `--sandbox`                 | Enable sandbox mode           | false   |
-| `--sandbox-type <TYPE>`     | Type: local, devcontainer, vm | local   |
-| `--allow-network <BOOL>`    | Allow network access          | —       |
-| `--allow-containers <BOOL>` | Allow container access        | —       |
-| `--allow-kvm <BOOL>`        | Allow KVM access              | —       |
+The agent runs under the `local` sandbox profile unless a flag, an `AH_SANDBOX_*` variable
+or the configuration selects another. `ah agent start` takes every profile selection and
+override flag of [`ah sandbox`](/cli/commands/sandbox#profile-selection-flags); the common
+ones:
+
+| Option                      | Description                                               | Default |
+| --------------------------- | --------------------------------------------------------- | ------- |
+| `--sandbox-profile <NAME>`  | Run under the named profile                               | `local` |
+| `--no-sandbox`              | Run the agent on the host, without a sandbox              | —       |
+| `--print-sandbox-spec`      | Print the resolved sandbox spec and exit                  | —       |
+| `--allow-network <BOOL>`    | Allow unrestricted outbound network                       | `no`    |
+| `--allow-dynamic-domains`   | Let the agent request network hosts, each approved by you | —       |
+| `--allow-containers <BOOL>` | Allow rootless containers                                 | `yes`   |
+| `--allow-kvm <BOOL>`        | Request `/dev/kvm`                                        | `no`    |
 
 ## Filesystem Options
 
@@ -90,16 +97,16 @@ Non-interactive mode (single turn):
 ah agent start --agent claude --non-interactive --prompt "Fix typo"
 ```
 
-With sandbox enabled:
+Under a named sandbox profile:
 
 ```bash
-ah agent start --agent claude --sandbox --prompt "Run tests"
+ah agent start --agent claude --sandbox-profile default-tight --prompt "Run tests"
 ```
 
-With sandbox and network access:
+With network hosts approved as the agent asks for them:
 
 ```bash
-ah agent start --agent claude --sandbox --allow-network true --prompt "Install deps"
+ah agent start --agent claude --allow-dynamic-domains --prompt "Install deps"
 ```
 
 With MCP servers:

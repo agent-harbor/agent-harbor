@@ -1,0 +1,330 @@
+---
+title: ah sandbox
+description: Reference for ah sandbox, the command that runs any program under Agent Harbor's sandbox, with its selection and override flags, environment variables, configuration keys and exit codes.
+---
+
+# ah sandbox
+
+`ah sandbox` runs one command under the same sandbox Agent Harbor gives agents: a
+copy-on-write view of your workspace, hidden credential paths, no network unless
+allowed, and per-run resource limits. Use it to run builds and tests in isolation,
+locally or in CI, and to check what a sandbox allows before you hand it to an agent.
+
+This page is the reference. For how the sandbox works and what it protects, read
+[Sandboxing](/features/sandboxing) and the
+[Sandboxing Deep Dive & Threat Model](/features/sandboxing/threat-model).
+
+## Synopsis
+
+```text
+ah sandbox [OPTIONS] [--] <COMMAND> [ARGS...]
+```
+
+Everything after `--` is the command and its arguments. Put `--` before a command whose
+own flags could be read as `ah` flags.
+
+`ah sandbox` reduces its flags, the `AH_SANDBOX_*` environment variables and the layered
+configuration to one resolved sandbox spec, in this order of precedence:
+
+```text
+flags > AH_SANDBOX_* variables > --config file > repository config > user config > system config
+```
+
+The same flags, variables and configuration produce the same spec on every command that
+launches work: `ah sandbox`, `ah agent start`, the direct launchers (`ah claude`,
+`ah codex`, `ah goose` and the others) and `ah task create`. Print the spec a command
+would run under with `--print-sandbox-spec`.
+
+## Default behaviour
+
+With no selection flag, no `AH_SANDBOX_PROFILE` and no configured `sandbox.profile`,
+`ah sandbox` runs under the built-in `local` profile:
+
+| Setting              | Value under `local`                                                |
+| -------------------- | ------------------------------------------------------------------ |
+| Sandbox kind         | `local`: the operating system's own sandbox                        |
+| Filesystem mode      | `dynamic`                                                          |
+| Network              | `none`: loopback only                                              |
+| Host view            | `full`: the host tree, with sensitive paths hidden                 |
+| Rootless containers  | allowed                                                            |
+| Nested VMs           | allowed                                                            |
+| `/dev/kvm`           | not requested                                                      |
+| Debugging (`ptrace`) | allowed, for processes inside the sandbox                          |
+| Memory ceiling       | 80% of the host's memory (2 GiB when it cannot be measured)        |
+| Process limit        | 256 per available CPU, at least 1024                               |
+| CPU quota            | none (CPU is shared by weight, so an idle core is never held back) |
+| Private `/tmp`       | half of the memory ceiling                                         |
+
+The resource defaults are measured on the host that runs the command, from the CPUs and
+memory available to the launching process.
+
+## Profile selection flags
+
+| Flag                       | Description                                                                                                         |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `--sandbox-profile <NAME>` | Run under the named profile: a built-in or one defined in `[sandbox-profiles.<name>]`.                              |
+| `--sandbox[=<NAME>]`       | Same as `--sandbox-profile`. A bare `--sandbox` selects the default profile. The value takes `=`.                   |
+| `--no-sandbox`             | Same as `--sandbox-profile disabled`. Agent launches then run on the host; `ah sandbox` refuses it (below).         |
+| `--print-sandbox-spec`     | Print the resolved spec as canonical JSON on one line and exit `0`, without running anything; exit `2` on an error. |
+
+Naming two different profiles, or `--sandbox` with `--no-sandbox`, is refused with exit
+code `2`. `--print-sandbox-spec` answers before the backend checks the spec, so it can
+print a spec the backend would then refuse.
+
+### Built-in profiles
+
+| Name            | Definition                                                                                              | Overrides       |
+| --------------- | ------------------------------------------------------------------------------------------------------- | --------------- |
+| `local`         | `kind = "local"` with every `[sandbox]` default                                                         | any             |
+| `default-tight` | `kind = "local"`, `network = "none"`, `host-view = "system"`, `mode = "static"`, `allow-escape = false` | tighten-only    |
+| `disabled`      | `kind = "disabled"`: no sandbox                                                                         | any (no effect) |
+| `devcontainer`  | `kind = "devcontainer"`: a dev container                                                                | any             |
+| `vm`            | `kind = "vm"`: a virtual machine                                                                        | any             |
+
+`ah sandbox` runs `local` profiles and the profiles that extend them. Selecting a
+`disabled`, `devcontainer` or `vm` profile is refused with exit code `2`, naming the
+backend. Agent launches (`ah agent start`, `ah claude`, …) accept those kinds.
+
+Built-in names are reserved. To change one, define your own profile that `extends` it
+([Configuration keys](#configuration-keys)).
+
+## Override flags
+
+Each override flag replaces one field of the selected profile. A flag you do not pass
+keeps the profile's or the configuration's value. Under a `tighten-only` profile an
+override may only make the sandbox stricter; a widening override is refused with exit code
+`2` (`sandbox_override_widens_profile`).
+
+`<BOOL>` accepts `yes`/`no`, `true`/`false`, `1`/`0` and `y`/`n`. A repeatable flag
+replaces the whole list.
+
+| Flag                           | Type   | Default under `local`                | Description                                                                                                        |
+| ------------------------------ | ------ | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `--mode <dynamic\|static>`     | enum   | `dynamic`                            | Filesystem mode. `static` makes the host tree read-only outside the workspace. Alias: `--sandbox-mode`.            |
+| `--allow-network <BOOL>`       | bool   | `no`                                 | `yes` gives the sandbox unrestricted outbound access; `no` keeps it on loopback.                                   |
+| `--allow-containers <BOOL>`    | bool   | `yes`                                | Rootless container support (`/dev/fuse`). The host Docker socket is never exposed.                                 |
+| `--allow-vms <BOOL>`           | bool   | `yes`                                | Nested virtual machines with user-mode networking.                                                                 |
+| `--allow-kvm <BOOL>`           | bool   | `no`                                 | Request `/dev/kvm` for hardware-accelerated nested VMs (Linux). Implies `--allow-vms yes`.                         |
+| `--debug <BOOL>`               | bool   | `yes`                                | `ptrace` and debuggers, limited to processes inside the sandbox.                                                   |
+| `--no-escape`                  | flag   | `allow-escape = true`                | Sets `allow-escape = false`, which forbids the supervisor-mediated escape hatch. Accepted on Linux with no effect. |
+| `--mmap-exec-policy <POLICY>`  | enum   | `allow`                              | Executable memory mappings: `allow`, `deny-with-allowlist` or `deny`.                                              |
+| `--mmap-exec-allow <PATH>`     | path   | none                                 | Repeatable. Files allowed to be mapped executable under `deny-with-allowlist`.                                     |
+| `--mount-rw <PATH>`            | path   | none                                 | Repeatable. A host path the sandbox can write; writes persist on the host.                                         |
+| `--overlay <PATH>`             | path   | none                                 | Repeatable. A host path with a copy-on-write overlay; writes are discarded when the sandbox exits.                 |
+| `--blacklist <PATH>`           | path   | none                                 | Repeatable. A path hidden inside the sandbox, added to the built-in hidden set.                                    |
+| `--tmpfs-size <SIZE>`          | size   | half of the memory ceiling           | Size of the private `/tmp` (`256m`, `1G`). `0` turns `/tmp` isolation off.                                         |
+| `--pids-max <N>`               | number | 256 per available CPU, at least 1024 | Maximum number of processes and threads.                                                                           |
+| `--memory-max <SIZE>`          | size   | 80% of host memory                   | Hard memory ceiling. A process that exceeds it is killed by the kernel's OOM handling.                             |
+| `--memory-high <SIZE>`         | size   | none                                 | Memory watermark above which the kernel throttles and reclaims.                                                    |
+| `--cpu-max "<QUOTA> <PERIOD>"` | string | none                                 | CPU quota and period in microseconds. `"400000 100000"` is four CPUs' worth.                                       |
+
+Sizes take `k`, `m` and `g` suffixes.
+
+### Values a backend refuses
+
+A setting the selected backend cannot enforce is refused before anything starts, never
+ignored. The command exits `2` with an error that starts with `sandbox_field_not_enforced`
+and names the field and the value. The refusal applies however the value was set: a flag,
+an `AH_SANDBOX_*` variable, a configuration key or a profile.
+
+On Linux, the `local` backend refuses:
+
+- `--allow-containers no` and `--allow-vms no`;
+- `--debug no`;
+- a `--mmap-exec-policy` other than `allow`, and `--mmap-exec-allow`;
+- on `ah agent start` and the direct launchers only, a `--tmpfs-size` other than the
+  default (`ah sandbox` applies it).
+
+On macOS and Windows, the `local` backend also refuses an egress allowlist and a
+`host-view` other than `full`.
+
+## Options of ah sandbox only
+
+| Flag                            | Description                                                                                                                                      |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--branch <BRANCH_ID>`          | Run in an existing AgentHarborFS branch instead of a fresh one, so files persist across runs.                                                    |
+| `--agentharborfs-socket <PATH>` | Reuse a running AgentHarborFS daemon through its control socket.                                                                                 |
+| `--allow-nested-sandbox <BOOL>` | Linux. Let the command start its own `ah sandbox` inside this one, within this sandbox's limits. Default `no`.                                   |
+| `--session-id <ID>`             | Run the command as Agent Harbor session `<ID>`: it is exported as `AH_SESSION_ID`, so an `ah agent start` inside joins that session. Linux only. |
+
+The global `--fs-snapshots <PROVIDER>` flag selects the snapshot provider for the
+workspace: `auto`, `agentharborfs`, `git`, `zfs`, `btrfs` or `disable`.
+
+### Daemon sandbox jobs
+
+With these flags the command runs as a sandbox job of the local Agent Harbor daemon, which
+is started when it is not running. Output streams to your terminal and `ah sandbox` exits
+with the job's status. Ctrl-C destroys the job. A job always runs in `static` mode with the
+escape hatch disabled.
+
+| Flag                                  | Description                                                                                          |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `--via-daemon`                        | Run as a daemon sandbox job.                                                                         |
+| `--detach`                            | Like `--via-daemon`, but print the created job as JSON and return at once.                           |
+| `--ttl <SECONDS>`                     | Job lifetime; the job is destroyed when it elapses.                                                  |
+| `--job-name <NAME>`                   | Job name, unique among live jobs.                                                                    |
+| `--label <KEY=VALUE>`                 | Job label. Repeatable.                                                                               |
+| `--from-snapshot <STARTING_POINT_ID>` | Start the job's workspace as a writable branch of a prepared starting point. Implies `--via-daemon`. |
+
+A job refuses, with an error, the options that only make sense for an interactive
+in-process sandbox: `--mode dynamic`, `--allow-vms`, `--debug`, `--mmap-exec-policy`,
+`--mmap-exec-allow`, `--mount-rw`, `--overlay`, `--blacklist`, `--agentharborfs-socket`,
+`--branch`, and any profile other than `local`. `--from-snapshot` needs a snapshot
+provider that can branch (AgentHarborFS, ZFS or Btrfs).
+
+### Compatibility spellings
+
+These older spellings are still accepted. Each prints a warning that names its replacement.
+
+| Accepted                | Use instead                                        |
+| ----------------------- | -------------------------------------------------- |
+| `--type <KIND>`         | `--sandbox-profile <KIND>`                         |
+| `--sandbox-type <KIND>` | `--sandbox-profile <KIND>`                         |
+| `--sandbox none`        | `--no-sandbox`                                     |
+| `--seccomp <BOOL>`      | no effect; dynamic mode (`--mode dynamic`) sets it |
+
+## Environment variables
+
+Each variable sits below the flags and above every configuration layer. An empty variable
+counts as unset. Booleans take the same spellings as the flags.
+
+| Variable                        | Sets                         |
+| ------------------------------- | ---------------------------- |
+| `AH_SANDBOX_PROFILE`            | the profile to select        |
+| `AH_SANDBOX_MODE`               | `sandbox.mode`               |
+| `AH_SANDBOX_ALLOW_NETWORK`      | `sandbox.allow-network`      |
+| `AH_SANDBOX_CONTAINERS`         | `sandbox.containers`         |
+| `AH_SANDBOX_VM`                 | `sandbox.vm`                 |
+| `AH_SANDBOX_ALLOW_KVM`          | `sandbox.allow-kvm`          |
+| `AH_SANDBOX_DEBUG`              | `sandbox.debug`              |
+| `AH_SANDBOX_TMPFS_SIZE`         | `sandbox.tmpfs-size`         |
+| `AH_SANDBOX_LIMITS_PIDS_MAX`    | `sandbox.limits.pids-max`    |
+| `AH_SANDBOX_LIMITS_MEMORY_MAX`  | `sandbox.limits.memory-max`  |
+| `AH_SANDBOX_LIMITS_MEMORY_HIGH` | `sandbox.limits.memory-high` |
+| `AH_SANDBOX_LIMITS_CPU_MAX`     | `sandbox.limits.cpu-max`     |
+| `AH_SANDBOX_VIA_DAEMON`         | `1` is `--via-daemon`        |
+| `AH_SANDBOX_SESSION_ID`         | `--session-id`               |
+
+## Configuration keys
+
+### `[sandbox]`
+
+The `[sandbox]` table sets the defaults every launch starts from. A key the selected
+profile also sets is overridden by the profile.
+
+```toml
+[sandbox]
+profile = "local"            # the profile to select when no flag or variable selects one
+mode = "dynamic"             # dynamic | static
+allow-network = false
+containers = true
+vm = true
+allow-kvm = false
+debug = true
+allow-escape = true
+tmpfs-size = "4G"            # unset: half of limits.memory-max
+rw-paths = []                # writable host paths; writes persist
+overlay-paths = []           # copy-on-write paths; writes are discarded at exit
+blacklist-paths = []         # paths hidden inside the sandbox
+mmap-exec-policy = "allow"   # allow | deny-with-allowlist | deny
+mmap-exec-allowlist = []
+
+[sandbox.limits]
+pids-max = 4096              # unset: 256 per available CPU, at least 1024
+memory-max = "16G"           # unset: 80% of host memory
+memory-high = "12G"          # unset: none
+cpu-max = "800000 100000"    # unset: none
+```
+
+An unknown key in `[sandbox]` or `[sandbox.limits]` is a validation error.
+
+### `[sandbox-profiles.<name>]`
+
+A profile is a named set of the `[sandbox]` keys plus these fields:
+
+| Field                            | Values                                            | Default                 |
+| -------------------------------- | ------------------------------------------------- | ----------------------- |
+| `kind`                           | `local`, `devcontainer`, `vm` or `disabled`       | inherited, else `local` |
+| `extends`                        | another profile's name                            | none                    |
+| `overrides`                      | `any` or `tighten-only`                           | `tighten-only`          |
+| `network`                        | `none`, `allowlist` or `host`                     | `none`                  |
+| `egress-allowlist`               | host names, `*.suffix` patterns and CIDRs         | empty                   |
+| `host-view`                      | `full`, `system` or `none`                        | `full`                  |
+| `image`                          | the dev container image (`kind = "devcontainer"`) | backend default         |
+| `vm-orchestrator`, `vm-guest-os` | the VM backend (`kind = "vm"`)                    | backend default         |
+| `description`                    | free text shown in pickers                        | none                    |
+
+Inside a profile, `allow-network = true` is shorthand for `network = "host"` and `false`
+for `network = "none"`; setting both is an error. A non-empty `egress-allowlist` requires
+`network = "allowlist"`. `extends` chains are at most 8 links long and may not loop.
+
+```toml
+[sandbox-profiles.ci-tests]
+description = "Test runs that may fetch packages from the public registries"
+extends = "default-tight"
+network = "allowlist"
+egress-allowlist = ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]
+limits = { memory-max = "8G", pids-max = 4096 }
+```
+
+Profiles defined in several configuration layers merge field by field. A repository layer
+can define and select profiles, but it cannot use one to turn the sandbox off or widen
+`kind`, `network` or `host-view` beyond what the user and system layers allow.
+
+## Exit codes
+
+| Code | Meaning                                                                     |
+| ---- | --------------------------------------------------------------------------- |
+| `0`  | The command succeeded.                                                      |
+| `1`  | The sandbox could not be set up, or (Linux, in process) the command failed. |
+| `2`  | Invalid flags, or a refused profile selection, override or setting.         |
+
+How a failed command is reported depends on where it ran:
+
+- **Linux, in process.** `ah sandbox` exits `1` and prints the command's own exit status
+  on stderr.
+- **macOS, and daemon jobs (`--via-daemon`, `--detach`).** `ah sandbox` exits with the
+  command's status: `N` when the command exits with `N`, `128 + N` when signal `N` kills
+  it. `126` means the command cannot be executed in the sandbox, `127` that it is not in
+  the sandbox's filesystem view, and `137` (`SIGKILL`) usually that it exceeded its memory
+  ceiling.
+
+## Examples
+
+Run the test suite with the defaults (loopback-only network, host-relative limits):
+
+```bash
+ah sandbox -- cargo test
+```
+
+Build with a read-only host tree, network access and a 2 GiB memory ceiling:
+
+```bash
+ah sandbox --mode static --allow-network yes --memory-max 2G -- npm test
+```
+
+Run under the tight built-in profile, and print the spec it resolves to:
+
+```bash
+ah sandbox --sandbox-profile default-tight -- make test
+ah sandbox --sandbox-profile default-tight --pids-max 512 --print-sandbox-spec -- true
+```
+
+Keep a build cache writable on the host and run in an existing AgentHarborFS branch:
+
+```bash
+ah sandbox --branch br_01hz89k2 --mount-rw ./build_cache -- make release
+```
+
+Run as a daemon job with a lifetime and labels, for a CI runner pool:
+
+```bash
+ah sandbox --detach --ttl 3600 --job-name build-42 --label pool=ci -- make test
+```
+
+## Related pages
+
+- [Sandboxing](/features/sandboxing): what the sandbox does and how to choose a profile.
+- [Sandboxing Deep Dive & Threat Model](/features/sandboxing/threat-model): the mechanisms and their limits.
+- [Run agents in a sandbox](/guides/sandboxed-agents): Claude Code, Codex and Goose step by step.
+- [Sandbox troubleshooting](/guides/troubleshooting/sandboxing): containers, KVM and domain approvals.

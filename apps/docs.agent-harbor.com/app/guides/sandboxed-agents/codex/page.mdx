@@ -1,0 +1,117 @@
+---
+title: Run Codex Sandboxed
+description: Run OpenAI Codex inside an Agent Harbor sandbox with a chosen network posture, and check that the limits hold.
+---
+
+import { Callout, Steps } from 'nextra/components';
+
+# Run Codex Sandboxed
+
+This guide runs the Codex CLI under `ah codex` in the `local` sandbox, chooses what network
+it may reach, and checks the result from inside the session.
+
+## Prerequisites
+
+- `ah` installed, and `ah sandbox -- true` exits `0` on this host.
+- The Codex CLI installed and signed in on the host (`codex --version` prints a version).
+- A Git repository to work in.
+
+## Steps
+
+<Steps>
+
+### Check the spec
+
+From the repository, print the spec the launch would use:
+
+```bash
+ah codex --print-sandbox-spec
+```
+
+With no configuration the JSON shows the `local` profile with `"network":"none"`.
+
+### Choose the network posture
+
+On Linux, `ah codex` admits Codex's model endpoint through a filtering firewall even under
+`network = "none"`: `api.openai.com`, or the host of `OPENAI_BASE_URL`, `OPENAI_API_BASE`
+or `CODEX_API_BASE` when one of them is set. Every other host fails to resolve.
+
+If your Codex sign-in sends requests to a host other than these, Codex reports that it
+cannot reach its service. Add that host to an allowlist profile, or launch with
+`--allow-dynamic-domains` and approve it when Codex asks.
+
+| You want                                  | Launch with                                    |
+| ----------------------------------------- | ---------------------------------------------- |
+| The model endpoint only                   | nothing extra                                  |
+| The model endpoint plus hosts you approve | `--allow-dynamic-domains`                      |
+| The model endpoint plus a fixed list      | a profile with `network = "allowlist"` (below) |
+| Any host                                  | `--allow-network yes`                          |
+
+A fixed list for a Python project, in `.agents/config.toml`:
+
+```toml
+[sandbox-profiles.codex-pypi]
+extends = "local"
+network = "allowlist"
+egress-allowlist = ["pypi.org", "files.pythonhosted.org"]
+```
+
+### Start Codex
+
+```bash
+ah codex --sandbox-profile codex-pypi "add type hints to the parser module"
+```
+
+Codex's own flags go after `--`:
+
+```bash
+ah codex "fix the failing test" -- --search
+```
+
+### Check the limits
+
+From a shell in the session, or by asking Codex to run them:
+
+```bash
+cat /proc/self/cgroup
+getent hosts example.org || echo "blocked"
+```
+
+`getent` fails for a host outside the allowlist. Under `--allow-dynamic-domains`, Codex can
+ask for it with `ah agent request-domain --host example.org --reason "<why>"`, and the
+request waits in the session's approval queue until you decide.
+
+</Steps>
+
+## Codex's own sandbox and approval flags
+
+Codex has its own sandbox and approval settings. Agent Harbor reads them from the arguments
+after `--`, and treats these as a request to run without any sandbox:
+
+- `--full-auto`
+- `--sandbox danger-full-access` (or `-s danger-full-access`)
+- `-c sandbox_mode=danger-full-access`
+- `--dangerously-bypass-approvals-and-sandbox`
+
+<Callout type="warning">
+  Any of these turns off Agent Harbor's sandbox for that launch, as if you had passed
+  `--no-sandbox`. Naming a profile other than `disabled` alongside one is refused. Leave them out to
+  keep Codex inside the Agent Harbor sandbox.
+</Callout>
+
+## Writable caches outside the repository
+
+Under `--mode static` (or the `default-tight` profile) the host is read-only outside the
+workspace. Give a cache back its writes with `--mount-rw`:
+
+```bash
+ah codex --mode static --mount-rw ~/.cache/pip "run the test suite"
+```
+
+## Related pages
+
+- [Sandboxing](/features/sandboxing)
+- [Sandboxing deep dive and threat model](/features/sandboxing/threat-model)
+- [`ah codex`](/cli/commands/codex)
+- [`ah sandbox` reference](/cli/commands/sandbox)
+- [Sandbox troubleshooting](/guides/troubleshooting/sandboxing)

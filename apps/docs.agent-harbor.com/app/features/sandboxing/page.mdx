@@ -1,195 +1,216 @@
+---
+title: Sandboxing
+description: How Agent Harbor isolates agents and commands from your computer with sandbox profiles, filesystem modes, egress control and resource limits, and how to choose the right profile.
+---
+
 # Sandboxing
 
-Agent Harbor provides comprehensive sandbox isolation to ensure AI coding agents cannot harm your computer, access sensitive files, or interfere with each other.
+Agent Harbor runs every agent, and any command you choose, inside a sandbox that keeps it
+away from your credentials, your other files, your network and your machine's resources.
+The same sandbox is behind `ah claude` and the other direct launchers, `ah agent start`,
+`ah task create` and the standalone `ah sandbox` command.
 
-## Security Posture
+This page explains what the sandbox does and how to choose its settings. For the exact
+flags and keys see the [`ah sandbox` reference](/cli/commands/sandbox); for the mechanisms
+and their limits see the [Sandboxing Deep Dive & Threat Model](/features/sandboxing/threat-model).
 
-The sandbox is designed with a clear threat model: **agents execute potentially hostile code**. Defense-in-depth principles apply throughout:
+## What a sandbox does
 
-- No publicly known sandbox escapes
-- Least privilege everywhere
-- Host, secrets, and other tenants protected
+A sandboxed process sees your workspace and the tools on your machine in their usual
+places, so builds and tests work unchanged. Around that, the sandbox:
 
-## Sandbox Strategies
+- **hides credential stores**: `~/.ssh`, `~/.gnupg`, `~/.aws` and the other cloud
+  credential directories, and your keychain or keyrings. On Linux it also hides the
+  profiles of your web browsers, the local stores of mail and chat clients, and Agent
+  Harbor's own databases, keys and recordings;
+- **keeps the network closed** unless you allow it, and can open it to a list of hosts
+  instead of to everything;
+- **confines processes**: on Linux the sandbox's processes see each other, not yours, and
+  debugging stays inside the sandbox;
+- **limits resources** with a memory ceiling, a process limit and an optional CPU quota,
+  so a runaway build cannot take the machine down;
+- **leaves no residue**: its private `/tmp` and its overlays are discarded when it exits.
 
-Agent Harbor supports multiple sandboxing approaches:
+Agent Harbor's sandbox is its own, built on the operating system's isolation primitives. It
+does not wrap Docker, Bubblewrap or Firejail, and it does not need `sudo` to start.
 
-| Strategy                | Description                               | Use Case                    |
-| ----------------------- | ----------------------------------------- | --------------------------- |
-| **Local Sandbox**       | OS-native isolation (namespaces, seccomp) | Default for most users      |
-| **Docker Devcontainer** | Containerized environment                 | VS Code / devcontainer.json |
-| **Virtual Machine**     | Full VM isolation                         | Maximum security            |
-| **No Sandbox**          | Pre-sandboxed environment                 | Corporate VDI, Codespaces   |
+| Platform | Mechanism                                                                   |
+| -------- | --------------------------------------------------------------------------- |
+| Linux    | user, mount, PID, network and IPC namespaces; cgroups v2; seccomp; nftables |
+| macOS    | Seatbelt sandbox profiles                                                   |
+| Windows  | AppContainer and Job Objects                                                |
 
-## Filesystem Isolation
+## Run something in a sandbox
 
-### Read-Only Baseline
+Prepend `ah` to an agent you already use. The agent runs in the default sandbox:
 
-The host filesystem is treated as read-only:
+```bash
+ah claude "fix the failing tests"
+```
 
-- Agents see your project files but cannot modify them directly
-- All writes go to a copy-on-write overlay
-- Changes are discarded when the session ends (unless explicitly saved)
+Run any other command with `ah sandbox`:
 
-### Sensitive Areas Shielded
+```bash
+ah sandbox -- cargo test
+```
 
-By default, access to sensitive directories is blocked:
+Before you trust a configuration, print the sandbox it resolves to. Every launching
+command accepts `--print-sandbox-spec`:
 
-| Path               | Content            | Access  |
-| ------------------ | ------------------ | ------- |
-| `~/.ssh`           | SSH keys           | Blocked |
-| `~/.gnupg`         | GPG keys           | Blocked |
-| `~/.aws`           | AWS credentials    | Blocked |
-| `~/.config/gcloud` | GCloud credentials | Blocked |
-| `~/.azure`         | Azure credentials  | Blocked |
+```bash
+ah sandbox --sandbox-profile default-tight --print-sandbox-spec -- true
+```
 
-### Dynamic Read Allow-List
+## Sandbox profiles
 
-Two access control models are available:
+A **sandbox profile** is a named set of sandbox settings. Select one with
+`--sandbox-profile <NAME>` (or `--sandbox=<NAME>`) on any launching command, with the
+`AH_SANDBOX_PROFILE` variable, or with `sandbox.profile` in your configuration. With no
+selection every command uses the built-in `local` profile.
 
-**Default (Interactive Approval)**
+| Profile         | Use it for                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------- |
+| `local`         | Day-to-day agent work on your own code: the operating system's sandbox with the default settings. |
+| `default-tight` | Untrusted input: a read-only host tree reduced to the system runtime, and no network.             |
+| `devcontainer`  | Agent sessions in a dev container.                                                                |
+| `vm`            | Agent sessions in a virtual machine.                                                              |
+| `disabled`      | Environments that are already isolated (a dedicated VM, a CI runner). Same as `--no-sandbox`.     |
 
-- First access to a non-allowed path blocks until you approve or deny
-- Access can be granted without restarting the session
-- Choices can be saved to user, project, or organization config
-
-**Relaxed Mode (Blacklist)**
-
-- Read-only view with configurable blacklist for sensitive directories
-- Configurable set of writable overlays
-- No interactive gating
-
-### Writable Carve-Outs
-
-Package manager caches can be made writable for efficiency:
+Define your own profiles in configuration, starting from a built-in with `extends`:
 
 ```toml
-# .ah/config.toml
-[sandbox.writable_paths]
-paths = [
-  "~/.cargo/registry",
-  "~/.cache/pip",
-  "~/.npm/_cacache",
-  "~/.cache/go-build"
-]
+[sandbox-profiles.public-intake]
+description = "Agents reading untrusted issues and posts"
+extends = "default-tight"
+network = "allowlist"
+egress-allowlist = ["api.github.com", "*.githubusercontent.com"]
+limits = { memory-max = "4G", pids-max = 512 }
 ```
-
-## Process Isolation
-
-Agents see only their own session processes:
-
-- `ps`, `kill`, and similar commands only show session processes
-- No cross-tenant visibility
-- Debugging is supported within the sandbox
-
-## Network Isolation
-
-Network access is controlled per-session:
-
-| Setting                    | Behavior                                   |
-| -------------------------- | ------------------------------------------ |
-| **Default**                | Egress disabled, no inbound                |
-| **`--allow-network true`** | Egress enabled (opt-in)                    |
-| **Inbound**                | Never allowed unless explicitly configured |
-
-## Resource Governance
-
-Per-session limits prevent runaway builds/tests:
-
-| Resource | Control              |
-| -------- | -------------------- |
-| CPU      | Core limits          |
-| Memory   | Memory ceiling       |
-| PIDs     | Process count limit  |
-| I/O      | Bandwidth throttling |
-
-## Nested Virtualization
-
-Launching containers and VMs inside the sandbox is supported:
 
 ```bash
-# Allow container operations (Docker, Podman)
-ah agent start --agent claude --sandbox --allow-containers true --prompt "Build image"
-
-# Allow KVM/VM operations
-ah agent start --agent claude --sandbox --allow-kvm true --prompt "Test in VM"
+ah claude --sandbox-profile public-intake "triage the new issues"
 ```
 
-Note: These options enable controlled access without exposing host control sockets.
+A profile's `overrides` setting decides what a flag may change. Under `tighten-only` a
+flag may make the sandbox stricter, never looser, and a widening flag is refused.
+`default-tight` is `tighten-only`, and so is a profile of your own unless it sets
+`overrides = "any"` or extends a profile that does (`local` does). A repository's own configuration can define and select profiles, but it
+cannot use one to switch the sandbox off or to open the network wider than your user and
+system configuration allow.
 
-## Privilege Model
+## Filesystem modes
 
-- **No-sudo startup** — Privileged steps happen in short-lived helpers that drop privileges immediately
-- **Capabilities dropped** — Workloads run with minimal privileges
-- **Supervisor external** — The supervisor process stays outside the sandboxed context
+The `mode` setting (`--mode`) decides how much of the host tree the sandbox may change.
+Credential stores and Agent Harbor's own state are hidden in both modes.
 
-## Usage
+| Mode      | The host tree outside the workspace                                                        | Use it for                                              |
+| --------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
+| `static`  | Read-only. A write outside the workspace fails, or lands in a throw-away overlay (caches). | Any work you would not run unsupervised on your machine |
+| `dynamic` | Keeps your user's normal file permissions. The default of the `local` profile.             | Your own code, with an agent you supervise              |
 
-### Enable Sandbox
+The workspace (the whole repository, or the whole multi-repository workspace you launch in)
+is writable in both modes. To give the sandbox another writable path, pass `--mount-rw`;
+for a path whose writes should be thrown away at exit, pass `--overlay`; to hide a further
+path, pass `--blacklist`. On Linux, `host-view = "system"` or `"none"` in a profile also
+narrows what the sandbox can read.
+
+## Network access
+
+By default the sandbox has no outbound network: its processes reach their own loopback
+only. On Linux, an agent launched by Agent Harbor can still reach its own model provider:
+the launcher admits the agent's LLM endpoint through a filtering firewall, and nothing
+else.
+
+| You want                                      | Use                                                                   |
+| --------------------------------------------- | --------------------------------------------------------------------- |
+| No network                                    | the default (`network = "none"`)                                      |
+| A fixed list of hosts (Linux)                 | a profile with `network = "allowlist"` and `egress-allowlist = [...]` |
+| The agent asks for each new host, you approve | `--allow-dynamic-domains` on an agent launch                          |
+| Unrestricted outbound access                  | `--allow-network yes`                                                 |
+
+An allowlist entry can be a host name, a `*.suffix` pattern or a CIDR range. Host names are
+resolved inside the sandbox by a filtering DNS resolver, which admits only the listed
+names and follows their address changes. With `--allow-dynamic-domains`, an agent that
+needs a new host runs `ah agent request-domain --host <name> --reason <why>`; the request
+waits until you approve or deny it, and an approval opens exactly that host.
+[Sandbox troubleshooting](/guides/troubleshooting/sandboxing#a-host-does-not-resolve-inside-the-sandbox)
+shows the approval flow.
+
+## Containers and VMs inside the sandbox
+
+The host's Docker socket and the other root-run container and VM daemons are hidden in
+every profile, so a process in the sandbox cannot start a privileged container on your
+host. A runtime that runs as your own user can run inside the sandbox instead, within
+these limits on Linux:
+
+- The sandbox maps only your own user id. Rootless Podman runs images whose processes stay
+  root inside the container; an image whose entrypoint switches to another user fails.
+- The cgroup filesystem is read-only, so a nested runtime runs without cgroup management
+  (`podman run --cgroups=disabled`).
+- QEMU runs with user-mode networking. Request `/dev/kvm` for hardware acceleration with
+  `--allow-kvm yes`.
+
+[Sandbox troubleshooting](/guides/troubleshooting/sandboxing) covers containerised builds
+and KVM.
+
+## Resource limits
+
+Each sandbox runs under its own limits (a cgroup on Linux, a Job Object on Windows):
+
+| Limit           | Flag            | Default                              |
+| --------------- | --------------- | ------------------------------------ |
+| Memory ceiling  | `--memory-max`  | 80% of the host's memory             |
+| Memory throttle | `--memory-high` | none                                 |
+| Processes       | `--pids-max`    | 256 per available CPU, at least 1024 |
+| CPU quota       | `--cpu-max`     | none: CPU is shared by weight        |
+| Private `/tmp`  | `--tmpfs-size`  | half of the memory ceiling           |
+
+The defaults are measured on the host the sandbox runs on, so a build that fits on your
+machine is not slowed down by an arbitrary cap. A process that exceeds the memory ceiling
+is killed inside the sandbox; your desktop and editor are not.
+
+## Privileged commands
+
+An agent sometimes needs `sudo` (to install a system package, for example). The sandbox
+does not let a setuid program gain privileges. Instead, the sudo broker runs approved
+commands for the agent from a privileged context outside the sandbox, and audits each one:
 
 ```bash
-ah agent start --agent claude --sandbox --prompt "Run tests"
+ah claude --allowed-sudo-commands "apt-get install *" "install the build dependencies"
 ```
 
-### With Specific Sandbox Type
+`--allowed-sudo-commands` names the commands that run without asking; with
+`--allow-dynamic-sudo` the agent can request others through `ah agent request-sudo`, and
+each request waits for your approval.
 
-```bash
-# Local process sandbox (default)
-ah agent start --agent claude --sandbox --sandbox-type local --prompt "Run tests"
+## Running without a sandbox
 
-# Devcontainer
-ah agent start --agent claude --sandbox --sandbox-type devcontainer --prompt "Build"
+`--no-sandbox` (or the `disabled` profile) runs an agent on the host with no isolation. Use
+it only where the machine is itself the boundary, such as a throw-away VM. When you pass a
+direct launcher the agent's own permission-bypass flag (for example
+`ah claude --dangerously-skip-permissions`), Agent Harbor runs without its sandbox as well,
+and passes the flag on to the agent. Naming another profile next to such a flag is refused,
+so the two never disagree silently.
 
-# VM isolation
-ah agent start --agent claude --sandbox --sandbox-type vm --prompt "Run untrusted code"
-```
+## Platform support
 
-### With Network Access
+| Capability                          | Linux | macOS | Windows |
+| ----------------------------------- | ----- | ----- | ------- |
+| Hidden credential paths             | Yes   | Yes   | Yes     |
+| `static` and `dynamic` modes        | Yes   | Yes   | Yes     |
+| No network / unrestricted network   | Yes   | Yes   | Yes     |
+| Host allowlist and domain approvals | Yes   | No    | No      |
+| Memory, process and CPU limits      | Yes   | Yes   | Yes     |
+| `host-view` narrowing               | Yes   | No    | No      |
+| `/dev/kvm` for nested VMs           | Yes   | No    | No      |
 
-```bash
-ah agent start --agent claude --sandbox --allow-network true --prompt "Install dependencies"
-```
+A setting a platform cannot enforce is refused before anything starts, with an error that
+names it. It is never ignored.
 
-### With Container Access
+## Next steps
 
-```bash
-ah agent start --agent claude --sandbox --allow-containers true --prompt "Build Docker image"
-```
-
-## CLI Options
-
-| Flag                        | Description                           | Default |
-| --------------------------- | ------------------------------------- | ------- |
-| `--sandbox`                 | Enable sandbox mode                   | false   |
-| `--sandbox-type <TYPE>`     | Sandbox type: local, devcontainer, vm | local   |
-| `--allow-network <BOOL>`    | Allow network egress                  | false   |
-| `--allow-containers <BOOL>` | Allow container operations            | false   |
-| `--allow-kvm <BOOL>`        | Allow KVM/VM operations               | false   |
-
-## Platform Support
-
-| Feature              | Linux | macOS               | Windows |
-| -------------------- | ----- | ------------------- | ------- |
-| Filesystem isolation | Yes   | Yes                 | Yes     |
-| Process isolation    | Yes   | Via sandbox profile | Planned |
-| Network isolation    | Yes   | Planned             | Planned |
-| Resource governance  | Yes   | Planned             | Planned |
-| Container access     | Yes   | Yes                 | Yes     |
-| KVM access           | Yes   | No                  | No      |
-
-<Callout type="info">
-  The local process sandbox (`--sandbox-type local`) with full namespace isolation, seccomp
-  filtering, cgroup resource limits, and network isolation is currently **Linux-only**. On macOS and
-  Windows, filesystem isolation is provided by AgentHarborFS overlays, but process-level sandboxing
-  features are under development.
-</Callout>
-
-## Acceptance Criteria
-
-A properly configured sandbox:
-
-- Launches and tears down in seconds with no host residue
-- Prevents writes outside approved locations
-- Blocks secrets access without explicit approval
-- Allows debugging of in-session processes while hiding host processes
-- Makes internet/container/VM access a conscious, explicit action
+- [`ah sandbox` reference](/cli/commands/sandbox): every flag, variable, key and exit code.
+- [Sandboxing Deep Dive & Threat Model](/features/sandboxing/threat-model): what each layer protects against.
+- [Run agents in a sandbox](/guides/sandboxed-agents): Claude Code, Codex and Goose.
+- [Sandbox troubleshooting](/guides/troubleshooting/sandboxing): containerised builds, KVM and domain approvals.
+- [Secret Shielding](/features/secret-shielding): keep the secrets an agent does use out of its reach.

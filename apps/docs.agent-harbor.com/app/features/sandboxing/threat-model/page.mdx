@@ -1,0 +1,206 @@
+---
+title: Sandboxing Deep Dive & Threat Model
+description: What Agent Harbor's sandbox defends against, how dynamic interactive permissions, DNS-filtered egress and cgroups v2 limits protect the host, and what each layer leaves to you.
+---
+
+# Sandboxing Deep Dive & Threat Model
+
+This page explains how Agent Harbor's sandbox protects your machine from the agents and
+commands it runs: the threats it assumes, the mechanism behind each layer, and the limits
+of each. It describes the Linux sandbox, which enforces every layer below; the last
+section lists what differs on macOS and Windows.
+
+For the settings themselves see [Sandboxing](/features/sandboxing) and the
+[`ah sandbox` reference](/cli/commands/sandbox).
+
+## The threat model
+
+An agent runs code nobody reviewed before it ran: commands the model chose, build scripts
+and dependencies it downloaded, and anything a prompt injection talked it into. The
+sandbox treats that code as potentially hostile, and protects:
+
+| Asset                        | Threat                                                                           |
+| ---------------------------- | -------------------------------------------------------------------------------- |
+| Your credentials             | An agent reads `~/.ssh`, cloud keys or browser cookies and sends them somewhere. |
+| Your files                   | A mistaken or malicious command deletes or rewrites files outside the task.      |
+| Your network                 | Code exfiltrates source or secrets, or reaches services on your LAN or loopback. |
+| Your machine                 | A fork bomb or a runaway build exhausts memory, processes or CPU.                |
+| Other sessions and processes | Code inspects, signals or attaches a debugger to processes outside its session.  |
+
+It assumes a supported, patched kernel: a kernel vulnerability that escapes namespaces is
+out of scope. It also assumes that you read what you approve: an approval is a grant.
+
+## Layer 1: namespaces and the launch
+
+`ah sandbox` and the agent launchers start the workload through a short-lived setup helper
+that builds the sandbox before the workload's first instruction runs:
+
+- **User namespace.** The sandbox starts without `sudo`. Inside, the workload keeps your
+  real user and group IDs, so tools that check identity work unchanged.
+- **Mount namespace.** The workload gets its own view of the filesystem (layer 2).
+- **PID namespace.** The workload sees its own processes only, with its own `/proc`; `ps`
+  and `kill` reach nothing outside the sandbox. Debuggers work on processes inside.
+- **Network namespace.** The workload has its own network stack; it cannot bind your ports
+  or see your connections (layer 4).
+- **IPC namespace.** System V IPC and POSIX message queues are private.
+- **No new privileges.** The helper sets `no_new_privs` before it executes the workload, so
+  a setuid program such as `sudo` cannot gain privileges inside. If it cannot set it, the
+  launch is refused.
+
+The sandbox dies with the process that launched it: if the launcher is killed, the whole
+namespace goes with it.
+
+## Layer 2: the filesystem view
+
+The host tree appears at its usual paths, so compilers, package caches and configuration
+are where your tools expect them. Two rules hold in every mode:
+
+- **Hidden paths.** Credential stores (`~/.ssh`, `~/.gnupg`, cloud credential directories,
+  keyrings), the profiles of known web browsers, the local stores of mail and chat
+  clients, and Agent Harbor's own databases, keys, recordings and daemon sockets are
+  covered with an empty mount before the workload starts. A path that cannot be hidden
+  stops the launch. Add your own with `--blacklist` or `blacklist-paths`.
+- **Protected configuration.** Agent Harbor's configuration is read-only inside the
+  sandbox, so a workload cannot change the settings of a later launch.
+
+The workspace (your repository, or every repository of a multi-repository workspace) is
+writable. `/tmp` is a private, size-limited tmpfs discarded at exit.
+
+The filesystem **mode** decides the rest of the host tree:
+
+| Mode      | Outside the workspace                                                                                                                              |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static`  | Read-only, sealed so that a nested user namespace cannot remount it writable. Cache directories get an overlay whose writes are discarded at exit. |
+| `dynamic` | Your user's ordinary file permissions apply. This is the `local` profile's default.                                                                |
+
+Choose `static` (or the `default-tight` profile) for any work you would not run
+unsupervised on your machine. `host-view = "system"` narrows the readable tree further, to
+the system runtime, and `host-view = "none"` to the program runtime only (`/usr`, `/bin`,
+`/lib`, the Nix store).
+
+## Layer 3: dynamic interactive permissions
+
+A fixed sandbox forces a bad choice: deny what the agent did not declare up front, and it
+stops halfway; allow everything, and the sandbox protects nothing. Agent Harbor adds a
+third option. The agent can **ask** for one more capability while it runs, and the request
+waits until a person decides:
+
+| The agent needs      | Enable with               | The agent asks with                                    |
+| -------------------- | ------------------------- | ------------------------------------------------------ |
+| A network host       | `--allow-dynamic-domains` | `ah agent request-domain --host <name> --reason <why>` |
+| A privileged command | `--allow-dynamic-sudo`    | `ah agent request-sudo`                                |
+
+When a broker is enabled, Agent Harbor tells the agent how to ask in its prompt. Each
+request goes to the session's approval queue, which the TUI, the WebUI and the REST API all
+show. While it waits, the agent's command blocks; it does not fail and retry. An approval
+opens exactly what was asked for, for that session; a denial returns an error the agent
+can read.
+
+The design keeps the agent from approving itself:
+
+- **The requester is identified by the broker**, from the connection, not from anything the
+  agent says about itself.
+- **The grant channel is out of reach.** On approval, the broker sends the new host to the
+  sandbox's DNS resolver over a socket the launcher created before the workload started.
+  The workload never holds that socket, so it cannot send a grant of its own.
+- **Grants fail closed.** If a grant cannot be applied, the broker denies the request rather
+  than tell the agent a host is open when it is not.
+- **Privileged commands run outside the sandbox.** The sudo broker runs an approved command
+  from a privileged context and audits it; the setuid `sudo` inside the sandbox stays
+  powerless (layer 1). `--allowed-sudo-commands` pre-approves commands that match its
+  patterns, and they are audited too.
+
+`network.allow-dynamic-domains` is a security-critical configuration key: a repository's
+configuration may turn it off but cannot turn it on beyond what your user and system
+configuration allow.
+
+## Layer 4: DNS-filtered egress
+
+The sandbox's network namespace starts with loopback only. When the sandbox needs to reach
+any host, the launcher adds an unprivileged uplink (slirp4netns) and puts a firewall in
+front of it:
+
+1. An nftables `output` chain in the sandbox's namespace drops every packet by default.
+2. A filtering DNS resolver runs inside the namespace. It answers only for admitted names
+   (the profile's `egress-allowlist`, the agent's own LLM endpoint, and hosts granted
+   at runtime) and returns `NXDOMAIN` for every other name.
+3. Each answer it gives adds the resolved addresses to the firewall's allowed set, with a
+   timeout, so the set follows a CDN as its addresses change.
+4. CIDR entries of the allowlist are admitted as address ranges, without DNS.
+
+The uplink never reaches your host's loopback services in general. Agent Harbor opens
+individual loopback ports only for services the session needs, such as a local LLM proxy
+that is the agent's own endpoint and the daemon's authenticated session listener, and
+drops every other packet to the host.
+
+| Setting                                    | Egress                                                       |
+| ------------------------------------------ | ------------------------------------------------------------ |
+| `network = "none"` (default)               | Loopback; an agent's own LLM endpoint                        |
+| `network = "allowlist"`                    | The listed names and ranges, through the filter above        |
+| `--allow-dynamic-domains`                  | The above, plus each host you approve at runtime             |
+| `--allow-network yes` (`network = "host"`) | Unrestricted outbound; still no inbound and no host loopback |
+
+The filter works on names and addresses, not on encrypted traffic. A connection to an
+admitted address is allowed whatever TLS server name it sends, so admitting a host served
+from a shared CDN admits the CDN addresses it resolved to. Keep allowlists to hosts you
+would hand the agent's data to.
+
+## Layer 5: cgroups v2 resource limits
+
+Every sandbox runs in a fresh cgroup v2 scope that your user's systemd manager delegates to
+Agent Harbor (`Delegate=yes`). If delegation or a requested controller is unavailable, the
+launch is refused before the workload starts; it never runs unconstrained.
+
+| Control           | Setting              | Default                               | Effect                                                         |
+| ----------------- | -------------------- | ------------------------------------- | -------------------------------------------------------------- |
+| `pids.max`        | `limits.pids-max`    | 256 per available CPU, at least 1024  | Stops fork bombs; counts threads, so parallel builds fit.      |
+| `memory.max`      | `limits.memory-max`  | 80% of host memory (2 GiB if unknown) | The kernel kills inside the sandbox, not your desktop.         |
+| `memory.high`     | `limits.memory-high` | none                                  | Throttles and reclaims above the watermark.                    |
+| `memory.swap.max` | (fixed)              | `0`                                   | Swap cannot be used to step around the memory ceiling.         |
+| `cpu.max`         | `limits.cpu-max`     | none                                  | A hard quota, when you want one.                               |
+| `cpu.weight`      | (fixed)              | the scope's default weight            | Sessions share CPU in proportion while idle cores stay usable. |
+
+The private `/tmp` is charged to the same memory cgroup, so filling it hits `ENOSPC` at
+`tmpfs-size` before it becomes an out-of-memory kill. When the sandbox ends, its cgroup is
+killed as a whole, so no process it started survives it.
+
+## What the sandbox does not cover
+
+| Situation                                                          | What to do                                                            |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| `dynamic` mode leaves your files writable where you can write them | Use `--mode static` or `default-tight` for untrusted work.            |
+| `--allow-network yes` opens all outbound traffic                   | Prefer an allowlist profile or `--allow-dynamic-domains`.             |
+| Secrets inside the workspace or passed in the environment          | Keep them out, or use [Secret Shielding](/features/secret-shielding). |
+| A request you approve                                              | Read the host or command and the agent's reason before you approve.   |
+| `--no-sandbox`, the `disabled` profile, an agent's own bypass flag | Use them only on a machine that is itself disposable.                 |
+| Kernel vulnerabilities                                             | Keep the kernel patched.                                              |
+
+## macOS and Windows
+
+macOS uses Seatbelt profiles and Windows uses AppContainer and Job Objects. Both hide the
+credential paths, apply the filesystem modes and the memory, process and CPU limits, and
+offer no network or unrestricted network. They do not offer the egress allowlist, domain
+approvals or `host-view` narrowing. A profile that sets one of those is refused before
+launch, with `sandbox_field_not_enforced` and the field's name, rather than run with less
+isolation than it asks for.
+
+## A posture for untrusted input
+
+For an agent that reads issues, posts or other text written by strangers, combine the
+layers:
+
+```toml
+[sandbox-profiles.untrusted]
+description = "Agents that read untrusted input"
+extends = "default-tight"
+network = "allowlist"
+egress-allowlist = ["api.github.com"]
+limits = { memory-max = "4G", pids-max = 512 }
+```
+
+```bash
+ah claude --sandbox-profile untrusted --allow-dynamic-domains "triage the new issues"
+```
+
+`default-tight` makes the host tree read-only and narrows it to the system runtime; the
+allowlist admits one API; and any other host needs your approval.

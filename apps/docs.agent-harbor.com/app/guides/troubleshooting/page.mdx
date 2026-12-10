@@ -75,49 +75,27 @@ npm install -g @openai/codex              # Codex
 
 ## Sandbox Issues
 
-### "Permission denied" Errors
+[Sandbox troubleshooting](/guides/troubleshooting/sandboxing) has recipes for hosts that do
+not resolve, containerised builds, KVM, cgroup delegation and refused settings. Two common
+cases:
 
-The sandbox is blocking access to a required path.
+### "Permission denied" Writing Outside the Workspace
 
-**Solution:**
+Under `--mode static` (or the `default-tight` profile) the host is read-only outside the
+workspace. Make the path writable for the session:
 
 ```bash
-# Check what's being blocked
-ah health
-
-# Add path to writable list in config
-# .agents/config.toml
-[sandbox.writable_paths]
-paths = ["~/.cache/pip", "node_modules"]
-
-# Or disable sandbox for troubleshooting
-ah agent start --sandbox disabled --prompt "Debug task"
+ah claude --mode static --mount-rw ~/.cache/pip "install the dependencies"
 ```
 
-### Network Requests Failing in Sandbox
+### Network Requests Failing in the Sandbox
 
-Network is disabled by default in sandbox mode.
-
-**Solution:**
-
-```bash
-# Enable network access
-ah agent start --agent claude --sandbox local --allow-network true --prompt "Install dependencies"
-```
-
-### Sandbox Not Available on macOS
-
-System Integrity Protection may be blocking sandbox features.
-
-**Solution:**
+The sandbox has no outbound network by default. Approve hosts as the agent asks for them, or
+open the network for trusted input:
 
 ```bash
-# Check SIP status
-csrutil status
-
-# Some sandbox features require specific entitlements
-# Use less restrictive sandbox or VM-based isolation
-ah agent start --agent claude --sandbox vm --prompt "Task"
+ah claude --allow-dynamic-domains "install the dependencies"
+ah claude --allow-network yes "install the dependencies"
 ```
 
 ## Filesystem Snapshot Issues

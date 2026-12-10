@@ -1,0 +1,141 @@
+---
+title: Run Claude Code Sandboxed
+description: Run Claude Code inside an Agent Harbor sandbox with a chosen network posture, and check that the limits hold.
+---
+
+import { Callout, Steps } from 'nextra/components';
+
+# Run Claude Code Sandboxed
+
+This guide runs Claude Code under `ah claude` in the `local` sandbox, chooses what network
+it may reach, and checks the result from inside the session.
+
+## Prerequisites
+
+- `ah` installed, and `ah sandbox -- true` exits `0` on this host.
+- Claude Code installed and signed in on the host (`claude --version` prints a version
+  without starting onboarding).
+- A Git repository to work in.
+
+## Steps
+
+<Steps>
+
+### Check the spec
+
+From the repository, print the spec the launch would use:
+
+```bash
+ah claude --print-sandbox-spec
+```
+
+The output is one line of JSON. With no configuration it shows the `local` profile:
+`"network":"none"`, `"mode":"dynamic"` and the resource limits measured on this host. If it
+shows another profile, a `[sandbox]` section in your configuration or an
+`AH_SANDBOX_PROFILE` variable selected it.
+
+### Choose the network posture
+
+On Linux, `ah claude` admits Claude Code's model endpoint through a filtering firewall even
+under `network = "none"`: `api.anthropic.com`, or the host of `ANTHROPIC_BASE_URL` when you
+set it. Every other host fails to resolve. Pick one of these:
+
+| You want                                  | Launch with                                    |
+| ----------------------------------------- | ---------------------------------------------- |
+| The model endpoint only                   | nothing extra                                  |
+| The model endpoint plus hosts you approve | `--allow-dynamic-domains`                      |
+| The model endpoint plus a fixed list      | a profile with `network = "allowlist"` (below) |
+| Any host                                  | `--allow-network yes`                          |
+
+For a fixed list, add a profile to `.agents/config.toml` in the repository:
+
+```toml
+[sandbox-profiles.claude-npm]
+extends = "local"
+network = "allowlist"
+egress-allowlist = ["registry.npmjs.org", "*.github.com"]
+```
+
+### Start Claude Code
+
+Start an interactive session that may ask for new hosts:
+
+```bash
+ah claude --allow-dynamic-domains
+```
+
+Or start it with a prompt under the allowlist profile:
+
+```bash
+ah claude --sandbox-profile claude-npm "update the lint configuration and run the tests"
+```
+
+Claude Code's own flags go after `--`:
+
+```bash
+ah claude "summarise the open TODO comments" -- --model sonnet
+```
+
+### Check the limits
+
+From a shell in the session (or by asking Claude Code to run these), confirm what the
+sandbox allows:
+
+```bash
+cat /proc/self/cgroup
+getent hosts example.org || echo "blocked"
+```
+
+The first line names the session's own cgroup. `getent` fails for a host outside the
+allowlist. With `--allow-dynamic-domains`, Claude Code can ask for the host:
+
+```bash
+ah agent request-domain --host example.org --reason "fetch the API schema"
+```
+
+The request appears in the session's approval queue in the TUI and the WebUI, and the
+command waits until you approve or deny it.
+
+</Steps>
+
+## Writable caches outside the repository
+
+In the default `dynamic` mode, Claude Code can write wherever your user can. Under
+`--mode static` (or the `default-tight` profile) the host is read-only outside the
+workspace. Give a cache back its writes with `--mount-rw`:
+
+```bash
+ah claude --mode static --mount-rw ~/.npm "install the dependencies and run the tests"
+```
+
+## Privileged commands
+
+Claude Code does not get `sudo` by default. Approve fixed command patterns at launch, or let
+it ask:
+
+```bash
+ah claude --allowed-sudo-commands "apt-get install *" "install the build dependencies"
+ah claude --allow-dynamic-sudo
+```
+
+With either flag, `sudo` inside the session is a stand-in that sends the command to the
+sudo broker: a command matching a pattern runs at once, and under `--allow-dynamic-sudo`
+any other command waits for your approval in the same queue. Claude Code can also ask
+explicitly with `ah agent request-sudo --command <cmd> --reason <why>`.
+
+## Claude Code's permission bypass
+
+<Callout type="warning">
+  `ah claude --dangerously-skip-permissions`, or `--permission-mode bypassPermissions` after `--`,
+  turns off Agent Harbor's sandbox for that launch as well as Claude Code's permission prompts.
+  Naming any profile other than `disabled` alongside it is refused. Use it only on a host you are
+  prepared to give the agent.
+</Callout>
+
+## Related pages
+
+- [Sandboxing](/features/sandboxing)
+- [Sandboxing deep dive and threat model](/features/sandboxing/threat-model)
+- [`ah claude` and the direct launchers](/cli/commands/claude)
+- [`ah sandbox` reference](/cli/commands/sandbox)
+- [Sandbox troubleshooting](/guides/troubleshooting/sandboxing)

@@ -16,7 +16,7 @@ This is a shorthand for `ah agent start --agent codex`. All direct agent launche
 | `--prompt <TEXT>`     | Prompt text (alternative to positional)                  | --            |
 | `--acp`               | Launch in ACP mode (Codex, Claude, Opencode, Goose only) | false         |
 | `--non-interactive`   | Single-turn execution                                    | false         |
-| `--sandbox`           | Enable sandbox                                           | false         |
+| `--sandbox-profile`   | Sandbox profile ([`ah sandbox`](/cli/commands/sandbox))  | `local`       |
 | `--account <NAME>`    | Credential account                                       | --            |
 | `--cwd <PATH>`        | Working directory                                        | current dir   |
 | `--mcp-config <PATH>` | MCP configuration file                                   | --            |
@@ -47,8 +47,12 @@ This is a shorthand for `ah agent start --agent codex`. All direct agent launche
 Arguments after `--` are passed verbatim to the underlying agent CLI:
 
 ```bash
-ah codex "Fix the build" -- --full-auto
+ah codex "Fix the build" -- --search
 ```
+
+Codex's own `--full-auto`, `--sandbox danger-full-access` and
+`--dangerously-bypass-approvals-and-sandbox` also turn off Agent Harbor's sandbox for that
+launch. See [Run Codex sandboxed](/guides/sandboxed-agents/codex).
 
 ## Examples
 

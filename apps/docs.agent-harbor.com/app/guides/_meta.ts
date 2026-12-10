@@ -6,6 +6,7 @@
 export default {
   'agent-supervision': 'Using Agent Harbor from an AI Agent',
   workflows: 'Multi-Host & Fleet Workflows',
+  'sandboxed-agents': 'Running Agents in a Sandbox',
   'best-practices': 'Best Practices',
   troubleshooting: 'Troubleshooting',
 };

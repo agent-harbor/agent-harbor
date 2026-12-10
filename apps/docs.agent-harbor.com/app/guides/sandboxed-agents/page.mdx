@@ -1,0 +1,53 @@
+---
+title: Running Agents in a Sandbox
+description: Step-by-step guides for running Claude Code, Codex and Goose inside an Agent Harbor sandbox.
+---
+
+# Running Agents in a Sandbox
+
+These guides take one third-party coding agent each from a plain install to a sandboxed
+session you have checked. Every direct launcher (`ah claude`, `ah codex`, `ah goose` and
+the others) runs its agent under the `local` sandbox profile unless you say otherwise, so
+the steps are mostly about choosing how much network and filesystem access the agent gets,
+and confirming that it got no more.
+
+| Agent       | Guide                                                             |
+| ----------- | ----------------------------------------------------------------- |
+| Claude Code | [Run Claude Code sandboxed](/guides/sandboxed-agents/claude-code) |
+| Codex       | [Run Codex sandboxed](/guides/sandboxed-agents/codex)             |
+| Goose       | [Run Goose sandboxed](/guides/sandboxed-agents/goose)             |
+
+## Before you start
+
+- Install `ah` ([Installation](/getting-started/installation)) and check that the sandbox
+  works on your host:
+
+  ```bash
+  ah sandbox -- true
+  ```
+
+  The command exits `0` when the sandbox can start. If it fails, see
+  [Sandbox troubleshooting](/guides/troubleshooting/sandboxing).
+
+- Sign the agent in on the host first, outside any sandbox, so that its own onboarding
+  does not run inside the session.
+
+- Read [Sandboxing](/features/sandboxing) for what the profiles and override flags do. The
+  guides use them without explaining each one again.
+
+## The same pattern for every agent
+
+1. Print the spec the launch would use, without starting the agent:
+
+   ```bash
+   ah claude --print-sandbox-spec
+   ```
+
+2. Choose the network posture: the model provider only (the default on Linux), a fixed
+   allowlist, hosts you approve one at a time, or unrestricted.
+
+3. Start the agent, with its own flags after `--`.
+
+4. Check from inside the session that the limits hold.
+
+The agent guides follow these four steps with the details that differ per agent.

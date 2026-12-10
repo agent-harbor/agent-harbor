@@ -1,0 +1,96 @@
+---
+title: Run Goose Sandboxed
+description: Run Goose inside an Agent Harbor sandbox, admit its model provider, and check that the limits hold.
+---
+
+import { Callout, Steps } from 'nextra/components';
+
+# Run Goose Sandboxed
+
+This guide runs the Goose CLI under `ah goose` in the `local` sandbox, admits the model
+provider Goose is configured for, and checks the result from inside the session.
+
+## Prerequisites
+
+- `ah` installed, and `ah sandbox -- true` exits `0` on this host.
+- The Goose CLI installed and configured on the host: `goose configure` has chosen a
+  provider and stored its key, and `goose --version` prints a version.
+- A Git repository to work in.
+
+## Steps
+
+<Steps>
+
+### Check the spec
+
+From the repository, print the spec the launch would use:
+
+```bash
+ah goose --print-sandbox-spec
+```
+
+With no configuration the JSON shows the `local` profile with `"network":"none"`.
+
+### Admit the model provider
+
+On Linux, `ah goose` admits one model endpoint through a filtering firewall even under
+`network = "none"`. For Goose that is `api.openai.com`, or the host of a base-URL
+variable such as `OPENAI_BASE_URL` when your environment sets one.
+
+If `goose configure` chose any other provider, Goose cannot reach it until you admit its
+host. Put the provider's API host in an allowlist profile in `.agents/config.toml`; this
+one is for Anthropic:
+
+```toml
+[sandbox-profiles.goose-anthropic]
+extends = "local"
+network = "allowlist"
+egress-allowlist = ["api.anthropic.com"]
+```
+
+Add any other hosts the task needs, such as a package registry, to the same list. To decide
+host by host instead, launch with `--allow-dynamic-domains` and approve each request.
+
+### Start Goose
+
+```bash
+ah goose --sandbox-profile goose-anthropic "write unit tests for the date helpers"
+```
+
+Goose's own arguments go after `--`.
+
+### Check the limits
+
+From a shell in the session, or by asking Goose to run them:
+
+```bash
+cat /proc/self/cgroup
+getent hosts api.anthropic.com
+getent hosts example.org || echo "blocked"
+```
+
+The provider's host resolves and `example.org` does not.
+
+</Steps>
+
+## Goose extensions
+
+Goose extensions that call remote services need those services' hosts as well. List them in
+the profile's `egress-allowlist`, or approve them under `--allow-dynamic-domains`. An
+extension that starts a local process runs inside the same sandbox, with the same limits.
+
+## Running without the sandbox
+
+<Callout type="warning">
+  `ah goose --no-sandbox`, or a bypass flag such as `--yolo` or `--dangerously-allow-all`, runs
+  Goose on the host with your user's full access. Keep it for hosts you are prepared to give the
+  agent.
+</Callout>
+
+## Related pages
+
+- [Sandboxing](/features/sandboxing)
+- [Sandboxing deep dive and threat model](/features/sandboxing/threat-model)
+- [`ah claude` and the direct launchers](/cli/commands/claude)
+- [`ah sandbox` reference](/cli/commands/sandbox)
+- [Sandbox troubleshooting](/guides/troubleshooting/sandboxing)

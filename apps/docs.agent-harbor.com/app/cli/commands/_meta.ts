@@ -11,5 +11,6 @@ export default {
   session: 'ah session & session migrate',
   'spec-and-implement': 'ah ask / research / spec / plan / implement',
   review: 'ah review',
+  sandbox: 'ah sandbox',
   'enroll-and-servers': 'ah login / executors / server',
 };

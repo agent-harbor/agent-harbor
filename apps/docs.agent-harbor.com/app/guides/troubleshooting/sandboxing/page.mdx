@@ -1,0 +1,215 @@
+---
+title: Sandbox Troubleshooting
+description: Recipes for sandbox failures - containerised builds, KVM acceleration, egress domain approvals, cgroup delegation and refused settings.
+---
+
+import { Callout } from 'nextra/components';
+
+# Sandbox Troubleshooting
+
+Each recipe starts from what you see, names the cause, and gives the fix. Start with the
+spec the command would run under; most surprises are a profile or a variable you did not
+expect:
+
+```bash
+ah sandbox --print-sandbox-spec -- true
+```
+
+## A host does not resolve inside the sandbox
+
+**Symptom.** A tool in the sandbox fails with `Could not resolve host`,
+`getaddrinfo ENOTFOUND` or `Temporary failure in name resolution`.
+
+**Cause.** The sandbox resolves only the names its network policy admits. Under
+`network = "none"` that is nothing for `ah sandbox`, and the agent's model endpoint for an
+agent launch on Linux. Under `network = "allowlist"` it is the `egress-allowlist` entries
+as well. Every other name gets `NXDOMAIN`.
+
+**Fix.** Pick the narrowest option that covers the task:
+
+1. **Approve hosts as the agent asks for them.** Launch with `--allow-dynamic-domains`:
+
+   ```bash
+   ah claude --allow-dynamic-domains "upgrade the HTTP client and run the tests"
+   ```
+
+   When the agent needs a host, it runs:
+
+   ```bash
+   ah agent request-domain --host registry.npmjs.org --reason "install the upgraded package"
+   ```
+
+   The request appears in the session's approval queue in the TUI and the WebUI, with the
+   reason. The command waits until you decide, exits `0` when you approve, and the agent
+   then retries its connection. An approval admits that host and nothing else. A
+   `*.suffix` request admits every name under that suffix, so read it before you approve.
+
+2. **List the hosts in a profile** when they are known in advance:
+
+   ```toml
+   [sandbox-profiles.web-build]
+   extends = "local"
+   network = "allowlist"
+   egress-allowlist = ["registry.npmjs.org", "*.githubusercontent.com"]
+   ```
+
+   ```bash
+   ah sandbox --sandbox-profile web-build -- npm ci
+   ```
+
+3. **Open the network** with `--allow-network yes` when the task needs arbitrary hosts and
+   the input is trusted.
+
+### `request-domain` fails at once
+
+**Symptom.** `ah agent request-domain` prints
+`request-domain denied: AH_SUDO_SOCKET is not set; the request broker is not armed for this session`.
+
+**Cause.** The session was launched without `--allow-dynamic-domains`, so there is no
+request broker to ask.
+
+**Fix.** Start a new session with `--allow-dynamic-domains`, or add the host to an
+allowlist profile. A running session cannot arm the broker.
+
+### The name resolves but the connection fails
+
+**Cause.** The firewall admits the addresses the filtering resolver returned for an
+admitted name. A tool that connects to a literal IP address, or that resolves names through
+its own DNS-over-HTTPS client, never asks that resolver, so its address is not admitted.
+
+**Fix.** Configure the tool to use the system resolver. For a fixed address, add its range
+to the allowlist in CIDR form, such as `"203.0.113.0/24"`.
+
+## Containerised builds fail inside the sandbox
+
+**Symptom.** `docker build` or `docker compose` reports
+`Cannot connect to the Docker daemon`, or `podman` cannot reach its socket.
+
+**Cause.** The sandbox hides the host's Docker socket, the root-run Podman socket and the
+other container and VM daemons in every profile. Each is a way to start a privileged
+process on the host, outside the sandbox. `--allow-containers` does not change this.
+
+**Fix.** Choose where the build runs:
+
+- **Outside the agent's sandbox.** Build the image on the host or in CI, and give the agent
+  the result. This is the only route for images that need several user ids, systemd or
+  privileged containers.
+- **Rootless Podman inside the sandbox**, for images whose processes stay root inside the
+  container. The sandbox maps only your own user id, and its cgroup filesystem is
+  read-only, so run each container without cgroup management:
+
+  ```bash
+  ah sandbox -- podman run --cgroups=disabled --rm docker.io/library/alpine echo ok
+  ```
+
+  An image whose entrypoint switches to another user (many database and web server images
+  do) fails with `EINVAL` under the single mapping. Under `--mode static` Podman's storage
+  directory is read-only; make it writable for the session:
+
+  ```bash
+  ah sandbox --mode static --mount-rw ~/.local/share/containers -- \
+    podman run --cgroups=disabled --rm docker.io/library/alpine echo ok
+  ```
+
+  Pulling an image needs its registry hosts admitted, as in
+  [A host does not resolve inside the sandbox](#a-host-does-not-resolve-inside-the-sandbox).
+
+## KVM acceleration is not available
+
+**Symptom.** QEMU in the sandbox reports `Could not access KVM kernel module` or
+`failed to initialize kvm`, or falls back to software emulation and runs far slower.
+
+**Cause.** `/dev/kvm` is missing on the host, or your user cannot open it.
+
+**Fix.**
+
+1. Check the host, outside any sandbox:
+
+   ```bash
+   ls -l /dev/kvm
+   id -nG
+   ```
+
+   `/dev/kvm` must exist and belong to a group you are in (usually `kvm`). When it is
+   missing, enable virtualisation (VT-x or AMD-V) in the firmware and load the `kvm_intel`
+   or `kvm_amd` module. When the host is itself a virtual machine, its hypervisor must
+   offer nested virtualisation.
+
+2. Request KVM for the sandbox:
+
+   ```bash
+   ah sandbox --allow-kvm yes -- test -w /dev/kvm
+   ```
+
+   The command exits `0` when the sandbox can open the device. The same flag works on an
+   agent launch (`ah claude --allow-kvm yes`) and as `allow-kvm = true` in a profile.
+
+`--allow-kvm` applies to Linux hosts, where `/dev/kvm` lives.
+
+## The sandbox fails to start: cgroup delegation
+
+**Symptom.** `ah sandbox` stops before running the command with one of:
+
+- `cgroup enforcement requires an executable systemd-run and a running user systemd manager`
+- `failed to launch systemd-run for mandatory cgroup delegation`
+- `the host does not expose a unified cgroup v2 hierarchy`
+
+**Cause.** On Linux every sandbox runs in a cgroup v2 scope of its own, which your user's
+systemd manager creates and delegates. Without that scope the resource limits could not be
+enforced, so the sandbox refuses to start rather than run without them.
+
+**Fix.**
+
+- Check that your user manager runs: `systemctl --user status` must answer. In an SSH or CI
+  session with no login session behind it, enable lingering once with
+  `loginctl enable-linger "$USER"`.
+- Check that the host uses the unified cgroup v2 hierarchy: `stat -fc %T /sys/fs/cgroup`
+  prints `cgroup2fs`. On a host that still mounts cgroup v1, boot with
+  `systemd.unified_cgroup_hierarchy=1`.
+- A container without systemd cannot host the Linux sandbox. Run Agent Harbor on the host
+  or in a virtual machine instead.
+
+### A sandbox inside a sandbox
+
+**Symptom.** `ah sandbox`, run inside another Agent Harbor sandbox, reports
+`this process runs inside an Agent Harbor sandbox that does not allow nested sandboxes`.
+
+**Fix.** Start the outer sandbox with `--allow-nested-sandbox yes`. The inner sandbox then
+gets a delegated part of the outer one's cgroup, below the outer limits.
+
+### `slirp4netns` is missing
+
+**Symptom.** `Failed to spawn slirp4netns for internet access`.
+
+**Fix.** The sandbox uses `slirp4netns` for its uplink whenever it admits any host. Install
+it from your distribution (`apt install slirp4netns`, `dnf install slirp4netns`).
+
+## A setting is refused with `sandbox_field_not_enforced`
+
+**Symptom.** The command exits with code `2` before running anything, and prints a line
+such as:
+
+```text
+sandbox_field_not_enforced: `debug` [profile ci-tests] …
+```
+
+**Cause.** The spec asks for something the platform's sandbox cannot enforce. Agent Harbor
+refuses it rather than run a weaker sandbox than the spec says. On Linux this covers
+`--allow-containers no`, `--allow-vms no`, `--debug no`, an `--mmap-exec-policy` other
+than `allow`, and any `--mmap-exec-allow` entry. macOS and Windows also refuse an allowlist
+network and any `host-view` other than `full`.
+
+**Fix.** Remove the named setting from the profile or the command line, or run the work on
+a platform that enforces it. `--print-sandbox-spec` shows the resolved values.
+
+<Callout type="info">
+  Each refusal names the key and the profile that set it. Fix that profile rather than overriding
+  the key on every command line.
+</Callout>
+
+## Related pages
+
+- [Sandboxing](/features/sandboxing)
+- [Sandboxing deep dive and threat model](/features/sandboxing/threat-model)
+- [`ah sandbox` reference](/cli/commands/sandbox)
+- [Running agents in a sandbox](/guides/sandboxed-agents)
