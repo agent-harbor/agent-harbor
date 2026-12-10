@@ -594,7 +594,8 @@ steps 2-4 are complete, opens it by advancing `deletion_enabled`; a
 replica that starts while it is closed runs quarantine-only whatever its
 local configuration says.
 
-**The barrier row and its lifecycle (plan milestone M20).** The barrier is a
+**The barrier row and its lifecycle (plan milestone M20; approved by the operator (relayed
+by agent-upgrades), 2026-12-10, with its exclude and exit-code addenda).** The barrier is a
 `restore_barriers` row: `restore_id` (the key), `restored_horizon` (`latest`,
 or RFC-3339 UTC with microseconds, fixed width), `raised_at`,
 `inventory_progress` (one entry per provider account/region: inventoried,

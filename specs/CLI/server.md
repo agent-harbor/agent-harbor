@@ -1144,6 +1144,9 @@ ah server restore-barrier approve --restore-id <ID> --operator <NAME> [--note <T
 
 DESCRIPTION
 
+_Approved by the operator (relayed by agent-upgrades), 2026-12-10: this command,
+its exit codes, and `exclude`._
+
 The durable restore barrier of a hub on PostgreSQL
 ([Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md)
 § 3, "Database restore is a special, dangerous case", and "The barrier row and
