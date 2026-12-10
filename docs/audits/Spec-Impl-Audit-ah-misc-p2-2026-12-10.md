@@ -30,6 +30,10 @@ lead to one defect, so a count can be higher than the number of issues.
 | specs/FS-Snapshots/FS-Snapshots-Overview.md, lines 406-863 | 71 | 46 / 11 / 1 / 8 / 2 (6 already recorded, 1 not checked) | 3 |
 | specs/FS-Snapshots/Git-Based-Snapshots.md | 71 | 34 (+3 partial) / 25 / 6 / 8 / 3 (4 already recorded) | 3 |
 | specs/Formal/Agent-Session-Supervision/README.md | 63 | 54 / 2 / 1 / 4 / 1 | 1 |
+| specs/Nix-Devcontainer/Devcontainer-Design.md | ~85 | ~45 (+~12 partial) / 10 / 4 / 7 / 2 (~10 already recorded or planned) | 1 |
+| specs/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md | 30 | 8 (+4 partial) / 0 / 4 / 6 / 3 (5 deferred) | 1 |
+| specs/Nix-Devcontainer/Devcontainer-User-Setup.md | 31 | 19 / 9 / 1 / 4 / 0 (2 not gaps) | 1 |
+| specs/Nix-Devcontainer/Devcontainer-Test-Suite.md | 31 | 3 / 4 / 3 / 1 / 3 (~10 deferred, rest manual recipes) | 0 |
 
 ## Issues filed
 
@@ -44,6 +48,9 @@ lead to one defect, so a count can be higher than the number of issues.
 | 7 | `issues/2026-12-10-native-linux-packages-and-the-portable-tarball-ship-the-snapshots-daemon-without-the-agentharborfs-fuse-host-it-spawns.org` | DIFFERS | medium |
 | 8 | `issues/2026-12-10-check-snapshot-daemon-units-sh-always-fails-since-the-installer-stopped-restating-the-units-so-just-check-is-red-and-the-mount-namespace-guard-is-hidden.org` | DIFFERS | low-medium |
 | 9 | `issues/2026-12-10-the-supervision-formal-model-claims-to-check-eventual-terminal-confirmation-but-no-property-of-it-does.org` | MISSING | medium |
+| 10 | `issues/2026-12-10-the-reference-devcontainer-bind-mounts-the-hosts-agent-harbor-config-directory-read-write-so-code-in-the-container-can-rewrite-the-hosts-user-config.org` | DIFFERS, **security** | high |
+| 11 | `issues/2026-12-10-ah-repo-check-never-tries-healthcheck-sh-and-runs-the-containers-health-script-on-the-host-when-the-dev-containers-cli-is-missing.org` | MISSING + DIFFERS | medium |
+| 12 | `issues/2026-12-10-the-cache-guidelines-recommend-volumes-over-whole-cargo-m2-and-gradle-homes-which-hold-credentials-while-forbidding-credential-stores-as-caches.org` | CONTRADICTS, security, owner decision | low-medium |
 
 ## specs/FS-Snapshots/FS-Snapshots-Overview.md
 
@@ -182,6 +189,90 @@ Rust runtime's correspondence to the model's actions; the README claims no
 symbol-level mapping and the refinement map is planned
 (`milestones/Agent-Session-Supervision.milestones.org:3357`).
 
+## specs/Nix-Devcontainer/
+
+Checked against `.devcontainer/` (`devcontainer.json`, `Dockerfile`,
+`ah-healthcheck`, `scripts/`), `infra/devcontainer/reference/devcontainer.json`,
+`packaging/devcontainers/` (nixos-base, ubuntu-base, nix-on-ubuntu-base,
+agents-base and its hooks), `nix/sc28-devcontainer-images.nix`,
+`.ah/devcontainer-recipe.toml`, the container entrypoint and its tests,
+`crates/ah-cli/src/repo.rs` (`ah repo check`), `crates/ah-cli/src/health/`
+(`ah health --caches`), `crates/ah-cli/src/agent/devcontainer_session_launcher.rs`,
+`crates/ah-devcontainer/tests/reference_devcontainer.rs`, the Justfile and
+`milestones/Nix-Devcontainer/Devcontainer-Design.status.md`. The bulk of
+Devcontainer-Design.md § Requirements on a devcontainer definition (items 1-10:
+shared entrypoint, daemon as `agent`, store and socket modes, restart and
+give-up, no-new-privs, the unified launcher's options) is implemented as
+specified and covered by the shell, NixOS and Docker entrypoint tests.
+
+### Devcontainer-Design.md
+
+| Lines | Statement | Class | Record |
+|---|---|---|---|
+| 20, 154, 414 | Config mounts read-only | DIFFERS, security | issue 10 |
+| 18, 36, 132, 403 | Persistent volumes for `/nix` and the Nix DB. Family A's entrypoint lives in `/nix/store`, so a `/nix` volume would hide a new image's store; Family A declares none, the hybrid declares `/nix/store` without the DB, the repository's `devcontainer.json:62-81` has none (removed in 558716c74a), and the reference's image name is the deprecated hybrid alias | DIFFERS + CONTRADICTS | over the cap (medium-low) |
+| 102 | Agent CLI list shared with `aiCodingAgents`; Family B and the hybrid hand-copy theirs, the hybrid installs `nixpkgs#amp` (an editor, `nix/tools.nix:1318`), Family B lacks agy, mcode, grok, windsurf | DIFFERS | over the cap (low-medium) |
+| 80-91 | `BASE_FLAVOR=hybrid` yields a startable definition; its Layer 3 adds no `ah` or daemon, no `ah-enroll` sudoers rule, comments point to `vscode`, `devcontainer-recipe-hybrid.toml` does not exist | DIFFERS | over the cap (low) |
+| items 2, 3, 6, 10 | The OCI starting-point launcher (`DevcontainerOciImageLauncher`, wired at `dependencies.rs:6964`) passes no `--user root`, no marker / `AH_FS_SNAPSHOTS`, and publishes a port | DIFFERS | over the cap (low-medium, medium confidence) |
+| item 6 | With a carrier payload and no command, the entrypoint runs `ah server enrollment-agent` as root, not `ah-enroll` (`entrypoint:474-475`); the current launcher never takes this path | DIFFERS, security (low) | over the cap |
+| 104, 168-170 | netrc, gh `hosts.yml` and SSH bridges | MISSING | over the cap (low); status-line correction |
+| 413 | `ah health` checks Nix and gh/ssh readiness | MISSING | over the cap (low) |
+| 35 + Test-Suite 291-310 | Host store sharing via a `file://` substituter pointed at the raw `/nix/store` bind (`setup-nix-substituters.sh:16-20`), which has no binary-cache metadata | DIFFERS | over the cap (low) |
+| 38 | Thin entrypoint that sources the project devshell | MISSING | over the cap (low) |
+| 101-102 vs 60-80 | Layer 2.5 "FROM Nix base, installs CLIs using Nix" vs Family B without Nix | CONTRADICTS | over the cap (low) |
+| 11, 16, 34, 173, 405 | `docs/nix-devcontainer/` and `docs/agents/` | DIFFERS (dangling references) | over the cap (low) |
+| 29, item 6 | UID-1000 account in Family B and the hybrid makes VS Code skip the UID remap, so `agent` (605) cannot write the bind-mounted workspace | DIFFERS | over the cap (low-medium, medium confidence) |
+| 366 | Recipe `min_ah_version` is enforced; it is parsed and hashed, never checked | DIFFERS | over the cap (low); the refusal itself is `specs/Project-VM-Recipes.md:277` (ah-top) |
+| 68-71 | Both flavours ship the `ah-enrollment-daemon` unit and a tini entrypoint | DIFFERS (wording) | over the cap (low) |
+| 189-191 | Branching always works in a devcontainer | DIFFERS | existing: `issues/2026-11-21-a-container-wide-agentharborfs-daemon-cannot-serve-an-interpose-branch-of-a-checkout.org` |
+| 186-188, 200 | No provider for the session workspace by default; environment from marker or fallback | — | existing: `issues/2026-11-21-the-in-guest-dispatcher-maps-auto-to-agentharborfs-by-guest-os-instead-of-by-execution-environment.org`; planned WA3g |
+| item 5 | Entrypoint daemon on the persistent store, failure policy | IMPLEMENTED (fixed) | `issues/2026-11-21-the-devcontainer-entrypoints-run-the-agentharborfs-daemon-on-a-scratch-backstore-and-disagree-on-failures.org` |
+| 416-423 | Testing and CI; the broken `test-devcontainer-agentharborfs-entrypoint` recipe (`Justfile:698-700`) | — | existing: `issues/2026-12-01-just-test-devcontainer-agentharborfs-entrypoint-builds-checks-with-an-empty-system.org`; CI deferred (status file deliverable 5, M7, M8) |
+| item 6 | Passwordless sudo for `agent` | — | existing: `issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org` |
+
+### Devcontainer-Cache-Guidelines.md
+
+| Lines | Statement | Class | Record |
+|---|---|---|---|
+| 6, 29, 39, 63-64 | Whole `~/.cargo` / `~/.m2` / `~/.gradle` volumes vs no credential stores as caches; unscoped volume names | CONTRADICTS, security | issue 12 |
+| 11-12 | Ownership aligned with the non-root user. On the default nixos flavour no layer creates `~/.cargo`, `~/.npm`, `~/.cache/pnpm`, `~/.cache/pip`, `~/go/pkg/mod`, so the volume mount points come up root-owned and `sync-cargo-caches` fails (Family B pre-creates them, `ubuntu-base/Dockerfile:171-183`) | DIFFERS | over the cap (medium, medium confidence: rests on Docker volume semantics, not run) |
+| 51, 57 | Bazel/Buck2 caches under `/home/vscode`; the container user is `agent` | CONTRADICTS (with Devcontainer-Design.md item 6) | over the cap (low) |
+| 13, 52, 58 | Cache keys verified for OS/arch/toolchain; gate sharing on mismatch | MISSING | over the cap (low) |
+| 14 | Kill switch to disable cache sharing | MISSING | over the cap (low) |
+| 45, 67-70 | Size limits, hit/miss metrics | MISSING | over the cap (low) |
+| 21-59 (tests) | Per-manager tests | not filed: deferred (status file deliverable 5) | — |
+
+### Devcontainer-User-Setup.md
+
+The `AH_DEVCONTAINER_*` opt-in forwarding (`.devcontainer/devcontainer.json:83-98`)
+matches §§ Optional Credential Forwarding and Security Notes and has a static
+test.
+
+| Lines | Statement | Class | Record |
+|---|---|---|---|
+| 76-83 | Entrypoint locations and host-side fallbacks of `ah repo check` | MISSING + DIFFERS | issue 11 |
+| 82, 86-91 | `--json` always passed through `devcontainer exec`; exit codes 1 and 2 distinguished (`repo.rs:322-324, 374-379`) | DIFFERS | noted in issue 11 |
+| 91 | Exit 2 when the devshell or toolchain is missing; `.devcontainer/ah-healthcheck:126-151` exits 1 (2 only without nix or `flake.nix`) | DIFFERS | over the cap (low-medium) |
+| 108 | "flakes enabled" check; the script enables flakes itself first (`ah-healthcheck:27, 111`) | DIFFERS | over the cap (low) |
+| 116 | Stable, parseable JSON; only `"` and newline are escaped (`ah-healthcheck:83-84`) | DIFFERS | over the cap (low) |
+| 101 | `task-runner` details; from the devshell path it reports the shell banner (`ah-healthcheck:147`, `nix/devshell.nix:1088`) | DIFFERS | over the cap (low) |
+| 70 | "Restart the container if you update environment variables"; `containerEnv` is fixed at container creation, so a restart keeps the old (possibly revoked) tokens; a rebuild is needed | DIFFERS, security (low-medium) | over the cap |
+| 59 | The Nix store persists between rebuilds; no `/nix` volume since 558716c74a | DIFFERS | over the cap (see the Design `/nix` row) |
+| 21 | "The setup script can create a `~/.netrc`"; no script in the devcontainer does (only the repo-root `codex-setup`, never run there) | DIFFERS | over the cap (low) |
+
+### Devcontainer-Test-Suite.md
+
+| Lines | Statement | Class | Record |
+|---|---|---|---|
+| 330-370 | Scenario 8: a cache-compatibility script in the entrypoint gates mounts; `AW_CACHE_COMPAT_OVERRIDE`; `compat:` fields in `ah health --caches`. None exists | MISSING | over the cap (medium); status file marks M4 shipped without it |
+| 377-380 | `ah health --caches` prints the configured mounts; it lists existing well-known directories and misses the real binds `/nix/host-store`, `/host-cargo/registry` | DIFFERS | over the cap (low) |
+| 28-34 | Scenario 1 removes `ah-nix-store`-style volumes; the real names are `agent-harbor-*`, so the "cold" run is warm | DIFFERS | over the cap (medium-low) |
+| 38-60 | Scenario 1 works under `/work`, which `agent` cannot create and no volume holds | CONTRADICTS (internal) | over the cap (low) |
+| 183-190 | Scenario 5's secret scan matches the words `secret`/`token`, which every warm cargo registry contains | CONTRADICTS (internal) | over the cap (low) |
+| 236-271 | Bazel/Buck2 scenarios under `/home/vscode` | CONTRADICTS (with Devcontainer-Design.md) | over the cap (low) |
+| assumptions | Base-image names (`nix-base`) are stale | DIFFERS | over the cap (low) |
+| measurements, CI jobs | — | not filed: deferred (status file :83-85, M7/M8 pending :180-181) | — |
+
 ## Status-line corrections
 
 FS-Snapshots:
@@ -216,6 +307,27 @@ Formal:
   uses an unversioned `pkgs.jre_headless` (`nix/devshell.nix:256`). The same
   file's `:440` lists `scripts/windows-devenv` as the pinned Windows Java/TLA+
   scripts; they are gone.
+
+Nix-Devcontainer (`milestones/Nix-Devcontainer/Devcontainer-Design.status.md`):
+
+- M3 (`:176`, `:67-68`) "shipped": only the env allowlist exists; the
+  read-only mounts `:122` lists (`~/.netrc`, gh `hosts.yml`, `SSH_AUTH_SOCK`,
+  `known_hosts`) are absent.
+- M4 (`:72`, `:127`, `:177`): no nix-store volume, no maven/gradle/pipx,
+  sccache or ccache volumes; the listed M4 tests (`:129`) do not exist;
+  scenario 8's compatibility gating is not built.
+- M5 (`:135`, `:178`) "shipped": no golden-JSON test, no exit-2 test, no test
+  of the `devcontainer exec` or `just health`/`make health` paths; `:80` omits
+  the host-direct fallback (issue 11).
+- `:56-57` "All three variants align with `aiCodingAgents`": false for the
+  Ubuntu and legacy-hybrid variants.
+- M6 (`:60-66`, `:179`): the hook scripts are wired into no agent; no image
+  writes `~/.claude/settings.json`, and the scripts read environment variables
+  (`hooks/claude/on-tool-use.sh:29`) where Claude Code passes JSON on stdin.
+- `:174` (M1) and `:3`: the old `agent-harbor-nix-base` name and a stale path
+  with a space (`specs/Nix Devcontainer/`).
+- `.devcontainer/Dockerfile:81-89` and `.ah/devcontainer-recipe.toml:16,34`
+  still describe `ah-fs-snapshots-daemon` as the project's snapshot mechanism.
 
 ## Unspecified behaviour noticed
 
@@ -270,3 +382,81 @@ Formal:
 - An agent request with `requestedExpansion` that is never admitted leaves the
   operation in `requested` for the rest of the run (`tla:820`); the README says
   such requests are "rejected" and the model has no rejection state.
+
+Nix-Devcontainer:
+
+- The session launcher starts containers with `--network host` by default
+  (`devcontainer_session_launcher.rs:168-183`), and relays
+  `AH_DEVCONTAINER_EXTRA_ENV` verbatim (security-relevant, unstated).
+- The daemon, running as `agent`, inherits `AH_BOOTSTRAP_PAYLOAD_BASE64` (the
+  bootstrap JWT, single-use) from the entrypoint's environment.
+- `ah-emit-session-moment` appends tool inputs to a world-readable
+  `/tmp/ah-session-moments.jsonl` (latent: the hooks are unwired).
+- Family B keeps `SKIP_GPG_CHECK` and `APT_REPO_URL` as runtime `ENV`.
+- The repository devcontainer bind-mounts the whole host `/nix/store`
+  read-only into a container that receives forwarded tokens, and sets
+  Copilot auto-approve (`devcontainer.json:33-35, 65`).
+- `.devcontainer/ah-healthcheck` adds an `optional` field per check, ignores
+  unknown arguments, and evaluates `AH_HEALTHCHECK_MIN_FREE_GB` inside `(( ))`
+  (arithmetic expansion of a caller-controlled value).
+- Unset `AH_DEVCONTAINER_*` variables still define the in-container names as
+  empty strings.
+- pnpm's content store defaults to `~/.local/share/pnpm/store`, not the
+  `~/.cache/pnpm` the volume covers (medium confidence).
+
+## Questions for the owner
+
+1. Git automatic snapshots (issue 2): must a restore see git-ignored files? If
+   so, how are secrets kept out of the never-reclaimed shadow repository; if
+   not, should automatic snapshots use the provider default scope?
+2. Git provider design (issue 3): adopt the shipped design (no ref chain,
+   cache-dir shadows, no user configuration) in the spec, or build the
+   specified one? Is `git.includeUntracked` meant to be user-reachable?
+3. Cache guidelines (issue 12): persist whole `~/.cargo`/`~/.m2`/`~/.gradle`
+   homes, or only their cache subdirectories?
+4. Formal model (ledger, C3): does a fork child inherit its parent's approved
+   prerequisite by design? If so the README should say so; if not, the model
+   should start the child unapproved.
+5. FS-Snapshots: must the privileged snapshots daemon itself re-check the
+   "only an owned dataset" rule for retained ZFS snapshots, given that a
+   sandboxed process builds the plan?
+6. Should the reference devcontainer (issue 10) mount the config directory at
+   all, or only named credential files read-only?
+
+## Extra gaps over the caps
+
+Every row marked "over the cap" above is a DIFFERS, MISSING or CONTRADICTS
+finding not filed because of the 12-issue limit. The ones most worth filing
+next: scenario 8 cache-compatibility gating missing (Test-Suite 330-370,
+medium); root-owned cache volumes on the default nixos flavour (Cache
+Guidelines 11-12, medium, needs a run); the `/nix` volume statements that
+cannot hold with Family A (Design 18, 36, 132, 403; User-Setup 59); the OCI
+starting-point launcher skipping items 2, 3, 6, 10; the Git provider's missing
+in-progress-operation refusal (Git-Based 51, 190); the Formal duplicate-child
+control that cannot see a real re-creation (README 104); and the stale `ah gc
+zfs-snapshots` text (Overview 456-471).
+
+## Out-of-scope candidates
+
+| Finding | Owning group |
+|---|---|
+| `test_session_supervision_windows_atomic_tool_cache_publication` (`m0_baseline.rs:1258-1327`, `#[cfg(windows)]`) reads four `scripts/windows-devenv/*.ps1` files that no longer exist, so it fails on Windows | Agent-Session-Supervision milestones / Windows dev environment (ah-top) |
+| `specs/Agent-Session-Supervision.md:2867-2869` (§12.4) lists only the older five negative controls | ah-top (Agent-Session-Supervision.md) |
+| `specs/Agent-Session-Supervision.md:2819` (§12.3) requires `AuthorizedTerminalRequested ~> SessionTerminal` (context for issue 9) | ah-top |
+| Recipe `min_ah_version` driver refusal (`specs/Project-VM-Recipes.md:277`) | ah-top |
+| Devcontainer detection order and the `host` override (`specs/CLI-FS-Snapshot-Provider-Selection.md` § Inside a devcontainer) | ah-top |
+| `ah branch create --exec` confinement in an interpose branch (`issues/2026-11-20-a-second-process-cannot-be-bound-to-an-existing-agentharborfs-interpose-branch.org`) | ah-ahfs |
+| WinFsp path truth (`specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md`) | ah-ahfs |
+| Direct launchers' `in-place` working-copy default (`specs/CLI/direct-launchers.md:14`) and `ah review`'s default (`issues/2026-09-26-review-working-copy-default-documented-three-ways.org`) | ah-cli |
+| Windows interpose refused when named (`rest_branch_cmd.rs:1098-1110`; planned WA3d) | ah-top (Workspace-Repositories.md) |
+| The NixOS `services.agent-harbor` module socket settings (outside this repository) | Nix packaging / nixpkgs fork |
+
+## Not read, and why
+
+Everything in scope was read. Not verified at runtime (by rule: no builds or
+runs): TLC outcomes, Docker volume ownership and UID remapping, systemd's
+directory creation (issue 6 rests on its documented behaviour), package
+contents (issue 7 rests on the build scripts). Sections read but not audited
+in depth: FS-Snapshots-Overview § State Persistence Integration (425-433),
+§ Platform Strategies (522-531) and § Integration with Agent Time-Travel
+(518-520).

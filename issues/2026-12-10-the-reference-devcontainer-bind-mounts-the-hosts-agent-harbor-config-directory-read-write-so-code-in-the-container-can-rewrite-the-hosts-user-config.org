@@ -1,0 +1,82 @@
+#+TITLE: The reference devcontainer bind-mounts the host's agent-harbor config directory read-write, so code in the container can rewrite the host's user config
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, file reading; not run)
+  :area: infra/devcontainer/reference/devcontainer.json (=mounts=), crates/ah-devcontainer/tests/reference_devcontainer.rs (mount assertion)
+  :spec: specs/Nix-Devcontainer/Devcontainer-Design.md § Requirements, § Credential Propagation Framework, § Implementation Details; specs/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md § General Principles, § Security Considerations
+  :kind: differs (security)
+  :severity: high (container-to-host escalation: the host's user-scope config carries host-executed hooks and other security-critical keys)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/Nix-Devcontainer/Devcontainer-Design.md:20@e6e2e741a2= (§ Requirements):
+  "Keep secrets out of images; use runtime env/secrets and read‑only mounts;
+  be auditable."
+
+  =Devcontainer-Design.md:154@e6e2e741a2= (§ Credential Propagation Framework):
+  "Never bake secrets into images. Use runtime environment variables, forwarded
+  agents/sockets, and read‑only mounts of host config where safe."
+
+  =Devcontainer-Design.md:414@e6e2e741a2= (§ Implementation Details):
+  "Security: secrets via env or forwarded sockets; config mounts read‑only; no
+  tokens written to image layers."
+
+  =specs/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md:11@e6e2e741a2=: "use
+  bind mounts for read‑only configs when necessary." and =:64=: "Do not mount
+  credential stores (e.g., =~/.aws=) as caches; keep those separate and
+  read‑only."
+
+* Observed
+
+  =infra/devcontainer/reference/devcontainer.json:42-49@e6e2e741a2=:
+
+  #+begin_example
+  // 1. Bind mount: propagates host credentials (API keys, auth tokens) into
+  //    the container. ...
+  "mounts": [
+      "source=${localEnv:HOME}/.config/agent-harbor,target=/home/agent/.config/agent-harbor,type=bind,consistency=cached",
+  #+end_example
+
+  The bind has no =readonly= (compare the repository's own
+  =.devcontainer/devcontainer.json:65,69=, which marks its host binds
+  =readonly=). =~/.config/agent-harbor= is the host's user configuration
+  directory: the user file is =$HOME/.config/agent-harbor/config.toml=
+  (=specs/Configuration.md:22, 60, 386@e6e2e741a2=), the scope that may set the
+  security-critical keys — =agent-config.hooks=, =agent-config.permissions=,
+  =agent-config.env=, =agent-config.mcp-servers.<name>.command=, the agent
+  sandbox (=specs/Configuration.md:751-760@e6e2e741a2=). Any process in the
+  container (the agent, a dependency's install script) can therefore write
+  that file, and the next =ah= run on the host executes the injected hook
+  or MCP command as the host user, outside the container. The same mount also
+  lets the container overwrite or exfiltrate whatever credentials the comment
+  says it propagates.
+
+  The structural test only checks that the mount exists
+  (=crates/ah-devcontainer/tests/reference_devcontainer.rs:515-522@e6e2e741a2=,
+  =mount_contains_path(m, ".config/agent-harbor")=), not that it is read-only.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: the reference definition, opened
+    with the Dev Containers CLI (=devcontainer up --workspace-folder <dir with this devcontainer.json>=).
+  - Provocation: inside the container,
+    =printf '\n[agent-config]\n# probe\n' >> ~/.config/agent-harbor/config.toml=.
+  - Expected per spec: =Read-only file system=. Expected today: the write
+    succeeds and the host's =~/.config/agent-harbor/config.toml= now ends with
+    the probe line.
+  - Static regression test: extend =reference_devcontainer.rs= to require
+    every bind mount whose source is under =${localEnv:HOME}= to carry
+    =readonly= (=type=bind,...,readonly=). Platform: Linux/macOS (Docker).
+
+* Notes
+
+  A read-only bind still exposes every host credential in that directory to
+  the container; whether the reference should mount the whole directory or
+  only named credential files read-only is for the owner. The repository's
+  own devcontainer does not mount =~/.config/agent-harbor= and is not
+  affected.

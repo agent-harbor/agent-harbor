@@ -1,0 +1,83 @@
+#+TITLE: ah repo check never tries .devcontainer/healthcheck.sh, and runs the container's health script on the host when the Dev Containers CLI is missing
+
+* Issue
+  :PROPERTIES:
+  :status: provisional, needs a confirmation test
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e6e2e741a2 (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-cli/src/repo.rs (=run_repo_check=)
+  :spec: specs/Nix-Devcontainer/Devcontainer-User-Setup.md § Health Check Entrypoint (Contract)
+  :kind: differs
+  :severity: medium (a host-side run of an in-container check can report a devcontainer healthy that was never checked)
+  :source: 2026-12-10 spec-vs-implementation audit, cloud task audit-ah-misc-p2
+  :END:
+
+* Expected
+
+  =specs/Nix-Devcontainer/Devcontainer-User-Setup.md:76-83@e6e2e741a2= (§ Health
+  Check Entrypoint (Contract)):
+
+  #+begin_quote
+  - Entrypoint locations (first match wins):
+    - `.devcontainer/ah-healthcheck` (preferred)
+    - `.devcontainer/healthcheck.sh`
+
+  - Invocation (host side):
+    - If Dev Containers CLI is available, run inside the container workspace:
+      - `devcontainer exec --workspace-folder <repo-root> -- .devcontainer/ah-healthcheck --json`
+    - Otherwise, projects may provide `just health` or `make health` as fallbacks (host‑side). `ah repo check` can try these when the script is absent.
+  #+end_quote
+
+  The script checks the devcontainer (=nix=, the devshell, the task runner,
+  =git=, disk: =:107-113=); the host-side fallbacks are the project's own
+  =just health= / =make health=.
+
+* Observed
+
+  =run_repo_check= (=crates/ah-cli/src/repo.rs:289-380@e6e2e741a2=):
+
+  - Looks only at =<repo>/.devcontainer/ah-healthcheck=
+    (=repo.rs:295-296=, =healthcheck_exists = healthcheck.is_file()=);
+    =.devcontainer/healthcheck.sh= is never tried, so a project that provides
+    only the second location falls through to =just health= / =make health=
+    or to the error "no .devcontainer/ah-healthcheck found ... and no
+    Justfile/Makefile to fall back to" (=repo.rs:350-354=).
+  - When the script exists and the =devcontainer= CLI is not on =PATH=, it
+    runs the in-container script directly on the host
+    (=repo.rs:299-312=, =if args.host || !dc_cli_available=, label
+    =".devcontainer/ah-healthcheck (host-direct)"=) and reports its exit
+    status as the devcontainer's. The contract's "Otherwise" branch is the
+    project's =just health= / =make health=, not the container script on the
+    host. A host with =nix=, =just= and =git= installed passes every check
+    although no container was started, and a host without them fails with
+    the script's exit 2 "prerequisite missing" for a container that may be
+    fine.
+
+  The function's own doc comment (=repo.rs:270-287=) documents step 4
+  ("If present AND no devcontainer CLI is available, run the script directly
+  on the host as a fallback"), which the contract it cites does not contain.
+
+* Reproduction / test idea
+
+  - Repository: agent-harbor. Entry point: =ah repo check --path <repo>=.
+  - Provocation 1: a temporary repository with only
+    =.devcontainer/healthcheck.sh= (=#!/bin/sh\necho '{"passed":true,"checks":[]}'=,
+    executable) and no Justfile/Makefile. Expected per spec: the script runs.
+    Expected today: the "no .devcontainer/ah-healthcheck found" error.
+  - Provocation 2: =PATH= without =devcontainer=, a repository whose
+    =.devcontainer/ah-healthcheck= writes a marker file and exits 0, and a
+    =Justfile= with a =health= recipe that writes a different marker. Expected
+    per spec: the =just health= marker. Expected today: the script's marker,
+    on the host, and success.
+  - Test home: =crates/ah-cli/tests/= (integration, the =run_repo_check= path).
+    Platform: Linux, macOS.
+
+* Notes
+
+  Smaller differences from the same contract, recorded in the audit ledger
+  (=docs/audits/Spec-Impl-Audit-ah-misc-p2-2026-12-10.md=): the =devcontainer exec=
+  invocation passes =--json= only when the user asked for JSON
+  (=repo.rs:322-324=), and exit codes 1 and 2 collapse into one error; the
+  repository's own =.devcontainer/ah-healthcheck= exits 1, not 2, when the
+  devshell or toolchain is missing, enables flakes itself before testing
+  "flakes enabled", and escapes only quotes and newlines in its JSON.
