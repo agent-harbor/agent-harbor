@@ -1,0 +1,90 @@
+#+TITLE: Privileged-Session-Prerequisites forbids RunElevated on the snapshot daemon, while the implemented Sudo Broker is built on it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text and code are unchanged between the two; not run)
+  :area: specs/Privileged-Session-Prerequisites.md (§ BP-6, § 7.1); specs/Sandboxing/Sudo-Broker.md; specs/Sandboxing/Privileged-Daemon.md; =crates/ah-fs-snapshots-daemon/src/types.rs=; =crates/ah-sudo-broker/src/pty_exec.rs=
+  :spec: specs/Privileged-Session-Prerequisites.md § BP-6: Bootstrap privileged, then drop immediately
+  :kind: contradiction
+  :severity: medium
+  :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  - PSP § BP-6: "The filesystem daemon's public protocol remains limited to
+    filesystem and sandbox duties and MUST NOT expose =RunElevated=,
+    =RegisterDecisionToken=, or another generic command-execution request."
+  - PSP § 7.1: the test-substrate broker "MUST NOT recreate the filesystem
+    daemon's prohibited =RunElevated= request."
+  - Sudo-Broker.md (Status: Implemented): "Privileged execution
+    integration: =✓= (=crates/ah-fs-snapshots-daemon=)", and the preferred
+    backend: "the approved command is sent to =ah-fs-snapshots-daemon= —
+    which already runs as =root= — via a new =RunElevated= request ... and
+    runs the command as root".
+  - Privileged-Daemon.md lists =RegisterDecisionToken= as a request and
+    says "=RunElevated= also carries =run_as_uid=/=run_as_gid=. It is
+    authorised by its single-use decision token".
+  - Code: =crates/ah-fs-snapshots-daemon/src/types.rs=
+    =RegisterDecisionToken(DecisionTokenRegistration)= and
+    =RunElevated(RunElevatedRequest)=; =crates/ah-sudo-broker/src/pty_exec.rs=
+    (=run_via_daemon=) registers a token and sends =RunElevated=; tested by
+    =crates/ah-fs-snapshots-daemon/tests/run_elevated.rs=.
+  - =milestones/Agent-Session-Supervision.milestones.org= (lines 2893,
+    2896, 2972) assumes "Sudo Broker M9" removes =RunElevated= ("the removed
+    filesystem-daemon =RunElevated= request"), but Sudo-Broker's M9 is the
+    Windows broker binary and no plan removes the request.
+
+  PSP states as present fact ("remains limited") and as a MUST NOT what is
+  false of the spec'd and shipped daemon. Two specs give opposite rules for
+  one root daemon's protocol, and nobody has recorded which governs.
+
+  Trigger: whoever implements PSP's privileged-prerequisite executor either
+  removes =RunElevated= to satisfy PSP, breaking the Sudo Broker's
+  preferred backend, or keeps it, and PSP's acceptance invariant that the
+  filesystem daemon is not a generic command-execution surface fails on day
+  one (its §7.1 argument rests on the request being "prohibited").
+
+* Expected
+
+  Not specified which side governs. Proposed, for a named person to
+  decide: if =RunElevated= stays, PSP forbids only adding prerequisite
+  execution to the snapshot daemon and acknowledges the Sudo Broker path;
+  if it goes, Sudo-Broker.md and Privileged-Daemon.md mark the removal
+  =Proposed= with a plan that owns migrating =ah-sudo-broker=, and the
+  Agent-Session-Supervision milestone points at that plan instead of
+  Sudo-Broker M9.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agents 6f500b6726,
+  re-read at e7c6710207 (unchanged):
+  - specs/Privileged-Session-Prerequisites.md lines 286-290, 472-474.
+  - specs/Sandboxing/Sudo-Broker.md lines 11-13, 294-301.
+  - specs/Sandboxing/Privileged-Daemon.md lines 87, 92.
+  - =crates/ah-fs-snapshots-daemon/src/types.rs= lines 68, 76;
+    =crates/ah-sudo-broker/src/pty_exec.rs= lines 106-109 (=run_via_daemon=).
+  - =milestones/Agent-Session-Supervision.milestones.org= lines 2893, 2896, 2972 at e7c6710207;
+    =milestones/Sandboxing/Sudo-Broker.milestones.org= M9 (read from the
+    object store).
+  - An independent checker (separate sub-agent) upheld the finding and
+    added the dangling milestone reference; medium, a decision is needed.
+
+* Related
+
+  - issues/2026-11-25-elevation-decision-tokens-never-expire-so-an-abandoned-one-holds-the-snapshot-daemon-on-its-old-binary.org
+    (treats =RunElevated= as live; a different defect).
+  - issues/2026-12-10-privileged-session-prerequisites-gates-agent-harbor-sessions-on-the-per-worktree-test-snapshot-daemon.org
+    (another PSP BP-6 contradiction; a separate decision).
+
+* Confirmation
+
+  Not yet confirmed. A contradiction between texts; the demonstration is a
+  conformance test of whichever side the decision keeps. Today's state is
+  shown by the existing =crates/ah-fs-snapshots-daemon/tests/run_elevated.rs=
+  (the daemon accepts =RunElevated= with a registered token). A PSP
+  conformance test that sends =RunElevated= to the daemon and asserts a
+  rejection, as PSP's "MUST NOT expose" requires, fails on the current
+  code. Linux and macOS (the daemon's platforms).

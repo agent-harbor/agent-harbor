@@ -1,0 +1,94 @@
+#+TITLE: Privileged-Session-Prerequisites gates Agent Harbor sessions on the per-worktree test snapshot daemon, which sessions no longer use
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text is unchanged between the two; not run)
+  :area: specs/Privileged-Session-Prerequisites.md (§ Summary, § BP-6); specs/Configuration.md (=branch.ensure-privileged-session-prerequisites= example); =.agents/config.toml=
+  :spec: specs/FS-Snapshots/FS-Snapshots-Overview.md (the worktree's daemon is a test daemon, operator requirement 2026-11-17; decision 2026-11-23)
+  :kind: contradiction
+  :severity: medium
+  :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  - PSP § BP-6: "For Agent Harbor's own checkouts the filesystem snapshot
+    daemon is a *per-worktree* prerequisite, not a per-host one. While
+    developing Agent Harbor, every code path is rewired to a local instance
+    of the daemon built from the worktree ... whose bring-up command is
+    =just clean-restart-ah-fs-snapshots-daemon= (stop, recreate the test
+    filesystems, and start the worktree's daemon ...). Each worktree is its
+    own approval and readiness subject ... restoring N Agent Harbor sessions
+    after a reboot prepares N daemons." The Summary gives the same example.
+  - Configuration.md: "Example — Agent Harbor's own checkout declares its
+    per-worktree snapshot daemon", and =.agents/config.toml= (lines 195-219)
+    declares that entry with
+    =command = "just clean-restart-ah-fs-snapshots-daemon"=.
+  - FS-Snapshots-Overview.md: "*The worktree's daemon is a test daemon,
+    selected only by tests* (operator requirement of 2026-11-17 ...) ...
+    Every other use of =ah= inside the agent-harbor dev shell (an agent
+    session, =ah branch create=, =ah branch exec=) reaches the production
+    (system-wide or per-user) daemon." And: "*A missing production daemon
+    is reported, never replaced by the test daemon* (operator decision,
+    2026-11-23 ...)".
+
+  PSP (Draft, last updated 2026-10-18) rests on the premise the operator
+  reversed on 2026-11-17: sessions do not use the worktree daemon. The
+  entry gates sessions on a daemon they never talk to and declares nothing
+  for the production daemon they need, and its bring-up recreates the
+  shared ZFS test tree under every sibling worktree's daemon.
+
+  Trigger: after a reboot, a restore tool reconciles the entry for three
+  checkouts (=~/dotfiles/bin/ai-restore-sessions= does this today, per
+  issue 2026-10-23). Each =clean-restart= destroys and recreates the host-wide
+  test tree under the others, so their ready proofs go false; meanwhile the
+  production daemon the sessions need is neither checked nor started. An
+  implementation of PSP as written makes this product behaviour.
+
+* Expected
+
+  FS-Snapshots-Overview.md (operator requirement 2026-11-17, decision
+  2026-11-23) decides: sessions use the production daemon, and the
+  worktree daemon is for tests only. PSP § BP-6 and its Summary, the
+  Configuration.md example and =.agents/config.toml= should declare the
+  production snapshot daemon (readiness: a ping of the production socket)
+  as Agent Harbor's session prerequisite, with an idempotent,
+  non-destructive bring-up, and keep the worktree daemon a test-harness
+  concern.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agents 6f500b6726,
+  re-read at e7c6710207 (unchanged):
+  - specs/Privileged-Session-Prerequisites.md lines 13-16, 292-309.
+  - specs/Configuration.md line 5599 and the TOML at 5601-5617.
+  - =.agents/config.toml= lines 195-219 (read from the object store).
+  - specs/FS-Snapshots/FS-Snapshots-Overview.md lines 695, 708-715, 739-750.
+  - No plan or later text restores the per-worktree daemon for sessions
+    (searched Agent-Session-Supervision, Shared-Agent-Configuration, the
+    FS-Snapshots specs, =issues/= and the Agent-Session-Supervision
+    milestones).
+  - An independent checker (separate sub-agent) upheld the finding
+    unchanged; medium.
+
+* Related
+
+  - issues/2026-10-23-a-clean-restart-in-one-worktree-destroys-the-zfs-test-tree-every-other-worktree-is-using.org
+    (open; the cross-worktree destruction itself, measured).
+  - issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org
+    (decided 2026-11-23; the autostart).
+  - issues/2026-12-10-privileged-session-prerequisites-forbids-runelevated-on-the-snapshot-daemon-while-the-sudo-broker-is-built-on-it.org.
+  Neither earlier issue asks for PSP, Configuration.md or
+  =.agents/config.toml= to change.
+
+* Confirmation
+
+  Not yet confirmed. A contradiction between texts, plus a repository
+  config that follows the stale side. Demonstration once PSP's reconciler
+  exists: a config-resolution test (=crates/ah-config-types=) that loads
+  the repository's =.agents/config.toml= and asserts that the resolved
+  =ensure-privileged-session-prerequisites= entry's readiness command
+  probes the production daemon socket, not the worktree socket. It fails
+  on today's config. Linux and macOS.

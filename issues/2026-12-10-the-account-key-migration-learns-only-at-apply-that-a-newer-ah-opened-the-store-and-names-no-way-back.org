@@ -1,0 +1,110 @@
+#+TITLE: The account-key migration learns only at apply that a newer ah opened the store, and names no way back
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ e7c6710207 (spec deep review, read at 6f500b6726; the cited text and code are unchanged between the two; not run)
+  :area: specs/Chat-History-Account-Key-Migration.md (§3 prerequisites and steps 1, 7, 8; §11 =backup= and =apply=); =crates/ah-local-db/migrations/20261117000100_chat_history_sync_state_tenancy.up.sql=; =crates/ah-local-db/src/chat_history.rs= (=ensure_schema=)
+  :spec: specs/Chat-History-Account-Key-Migration.md § 3 The steps
+  :kind: gap
+  :severity: medium
+  :source: review-review-ah-p4, spec deep review of planned specs, 2026-12-10
+  :END:
+
+* Observed
+
+  - §3 Prerequisites: "Each store to migrate has been opened by an HBR7
+    phase 2 =ah= (=agents= =9ab4047412= or later, before HBR8). =apply= checks
+    this and refuses otherwise."
+  - Step 1: "keep the daemon from starting again until step 9", and in the
+    same step: "The daemon may run again once the copy exists, until step
+    8". Step 7: have the HBR8 build ready "without running either on the
+    store".
+  - §11 =apply= guard: ='the store is an email-keyed store (HBR7) that is
+    not migrated yet', NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name =
+    'chat_accounts') AND ...=, then =ALTER TABLE chat_sessions ADD COLUMN
+    account_key TEXT;= and =CREATE TABLE chat_accounts (= (no =IF NOT EXISTS=).
+  - Any open of =daemon.sqlite= by a build since 2026-11-17 runs the
+    numbered migrations (=connection.rs=, =run_sqlite_migrations=), and
+    =20261117000100_chat_history_sync_state_tenancy.up.sql= creates
+    =CREATE TABLE IF NOT EXISTS chat_accounts=. An open of the chat-history
+    store by a build since HBR8 also adds =chat_sessions.account_key=
+    (=chat_history.rs=, =ensure_schema=) and
+    =chat_backfill_cursors.last_account_key= (=chat_history/status.rs=).
+    The daemon is spawned on demand by any =ah= command
+    (Auto-Daemonization.md).
+  - =backup= checks =integrity_check= and five row counts; =inventory=,
+    =d1=-=d3=, =draft= and =check= read columns a newer open leaves in place
+    (=last_account_email=, =chat_account_rekeys=), so all of them succeed on
+    such a store. Only =apply= refuses. No step says what to do then: the
+    rollback restores the step-8 backup, which was taken from the already
+    touched file, and starting again at step 1 meets the same refusal.
+
+  Trigger: the workstation store is the operator's everyday
+  =daemon.sqlite=. A dotfiles pin bump installs a current =ah=, and any
+  =ah= command spawns the daemon, which opens the store. Weeks later the
+  operator does steps 1-7 (sign-ins, probes, D1-D5, the map) and at step
+  8 =apply= prints =FAILS: the store is an email-keyed store (HBR7) that is
+  not migrated yet=. Nothing is written, but the store stays email-keyed,
+  which HBR8 and later ignore, and the procedure offers no route forward
+  except a pre-upgrade backup that loses everything since.
+
+* Expected
+
+  The procedure states that =apply= refuses such a store, so the refusal
+  itself is specified. What is not specified is detecting it before the
+  operator's work in steps 2-7, and a recovery. Proposed: =backup= (step 1)
+  reports the store's state and stops early if =chat_accounts=,
+  =chat_sessions.account_key= or =last_account_key= exist (or the file is
+  SQLCipher); and either =apply= accepts what a newer open adds (an empty
+  =chat_accounts=, an all-NULL =account_key=) or the spec says only a
+  never-upgraded store qualifies and what is lost otherwise. State how to
+  keep the on-demand daemon from opening the store, and resolve step 1's
+  two statements about when the daemon may run. Extend the rehearsal to a
+  store a current build has opened.
+
+* Evidence
+
+  Inferred from reading; nothing was run. Read at agents 6f500b6726,
+  re-read at e7c6710207 (unchanged):
+  - specs/Chat-History-Account-Key-Migration.md lines 131-138
+    (prerequisites), 140-156 (step 1), 207-208 (step 7), 1005-1025
+    (=apply= guard and DDL).
+  - =crates/ah-local-db/migrations/20261117000100_chat_history_sync_state_tenancy.up.sql=
+    line 121; =crates/ah-local-db/src/connection.rs= line 2398;
+    =crates/ah-local-db/src/chat_history.rs= line 1633;
+    =crates/ah-local-db/src/chat_history/status.rs= line 42.
+  - specs/Auto-Daemonization.md lines 12-15.
+  - =crates/ah-cli/tests/chat_history_account_key_migration_e2e.rs= builds
+    its HBR7 store from =tests/fixtures/chat-history-hbr7-phase2-schema.sql=
+    without the numbered migrations, so it never covers a store touched
+    before =apply=.
+  - =milestones/2026-10-18-History-Backfill-Robustness.milestones.org=
+    (read from the object store), line 462: on 2026-10-21 an unidentified
+    newer =ah= migrated the executor's history database ("The writer was
+    not identified"), so the trigger has happened before.
+  - An independent checker (separate sub-agent) upheld the finding with
+    corrections applied here: two mechanisms of different reach (any
+    =daemon.sqlite= open since FSA12; chat-history opens since HBR8); the
+    refusal writes nothing, so the defect is late detection and no
+    recovery, not corruption; it rated it medium. The reviewer's further
+    claim about §8's blind-index wording was found settled by the code and
+    is left out.
+
+* Related
+
+  - The HBR8 milestone (above) owns the operator run.
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor. Extend
+  =crates/ah-cli/tests/chat_history_account_key_migration_e2e.rs=: build
+  the HBR7 phase 2 fixture store, then open it once through
+  =ah_local_db::Database::open= (the path the daemon takes), then run the
+  §11 script's =backup=, =inventory=, =draft=, =check= and =apply= on it.
+  Assert: (1) =chat_accounts= exists after the open; (2) =backup= through
+  =check= exit 0; (3) =apply= exits non-zero and prints
+  =FAILS: the store is an email-keyed store (HBR7) that is not migrated yet=.
+  Negative control: the same sequence without the =Database::open= step
+  migrates. Linux is enough (=sh= and =sqlite3=).
