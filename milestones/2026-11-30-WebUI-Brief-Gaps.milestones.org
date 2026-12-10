@@ -141,23 +141,27 @@
     - test_name: is not the viewer in a session another operator has joined
       file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: passing 2026-12-10 on 20f0587487 (vitest, =feed-authors.test.ts=: 5 passed; =src/components/activity-feed/=, =src/components/task-details/= and =conversation-events.test.ts=: every loadable test passed; type-check and lint exit 0). Before the fix, on the =feed-items.ts= of =agents= (re-run 2026-12-10), the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+      status: passing 2026-12-10 on 2e7ea2e141 (vitest, =feed-authors.test.ts=: 8 passed; =src/components/activity-feed/=, =src/components/task-details/= and =conversation-events.test.ts=: every loadable test passed; type-check and lint exit 0). Before the fix, on the =feed-items.ts= of =agents= (re-run 2026-12-10), the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
 
 *** Implementation Details
     - =humanAuthor=: an account id decides (the viewer's is =self=, any other an =operator=); without one, the row is =self= only while no participant but the viewer is known; otherwise an =operator= named by =user_name=, or "Unknown" with the initials =?= (one colour key for all unnamed rows). =SELF_NAMES= is gone: =you= and =native-session= are names like any other.
-    - The participants are =FeedOptions.owner= (the session owner's account id) and the =user_id= of every =user_input=; =ActivityFeed= passes an =owner= prop through. With the viewer unknown (no =self.id=), any participant id counts as another human.
-    - Added beside the Verification test: the owner as a participant (with its control), names never making a row =self= in a shared session, and an attributed row being =self= by account id only. On the =feed-items.ts= of =agents= the four fail.
+    - The participants are =FeedOptions.owner= (the session owner's account id), the =user_id= of every =user_input=, and the human roster entries the stream records (=participant= events of kind =owner=, =collaborator= or =channel_participant=, by =ah_user_id= or roster id; Multi-Participant-Sessions.md). Most production inputs carry no =user_id=, so the roster events are what tells a shared session apart.
+    - Owners are kept apart from the others: with the viewer's account id unknown the owner may be the viewer, so an owner alone does not make the session shared; with the viewer known and not the owner, or with =FeedOptions.guest= (=ActivityFeed='s =guest=, set by =SharedSessionView=, whose viewer opened the owner's link), it does. Other participants count whenever they are not the viewer.
+    - "Unknown" is keyed outside the id and name space (an empty key), so it shares no colour, run or lane with a person named or numbered =unknown=. A sub-agent's =user_input= is the sub-agent's, checked before the human author.
+    - A consequence of FST-1 as written: in a session with no known participant, every unattributed input reads You, two different =user_name=s included (before, a name outside =you= / =native-session= made an operator).
+    - Added beside the Verification test (which now holds its own control): the owner as a participant, names never making a row =self= in a shared session, an attributed row being =self= by account id only (the four fail on the =feed-items.ts= of =agents=), and, after review, a roster collaborator before they write, the owner on a shared link with and without =guest=, and Unknown kept apart from =unknown= (the three fail on 20f0587487).
     - The multi-author fixture (=authors-and-models=) still reads the viewer as You and the two other accounts as operators; its =native-session= notifications are not human rows.
     - Not run here: =gui-styles.test.ts=, =pipe-bytes.test.tsx=, =activity-feed-recordings.test.tsx= and =halts-popup-cross-surface.test.tsx= load fixtures recorded with =ah=, which is not on =PATH= in the cloud session.
 
 *** Key Source Files
     - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =humanParticipants=, =FeedOptions.owner=.
-    - webui/app/src/components/task-details/ActivityFeed.tsx - the =owner= prop.
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the =owner= and =guest= props.
+    - webui/app/src/components/task-details/SharedSessionView.tsx - sets =guest=.
     - webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts - the Verification test.
 
 *** Outstanding Tasks
     - [X] Make the test above pass and change its =it.fails= to =it=.
-    - [ ] Question for the spec owner: the REST =Session= serves no owner account id, and no page passes the viewer (=self=) or the owner to =ActivityFeed= yet, so in the app the participants are the inputs' account ids alone. Which field should carry the owner (and the viewer's account id) to the task page?
+    - [ ] Question for the spec owner: the task page passes neither the viewer (=self=) nor the owner to =ActivityFeed=. The owner is served by =GET /api/v1/sessions/{id}/participants= (a roster entry of kind =owner= with =ah_user_id=) but the REST =Session= carries no owner, and no response names the viewer's account id to the page. Should the task page read the roster for the owner, and where should the viewer's account id come from? Until then the page relies on the stream's =participant= events.
     - [ ] Run the =ah=-recorded feed suites named above on a fleet host.
 
 ** WBG-M7: Rows after a pending fork keep readable text
