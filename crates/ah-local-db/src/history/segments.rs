@@ -529,6 +529,15 @@ pub fn trigram_similarity(a: &str, b: &str) -> f32 {
 /// first ([`trigram_similarity`], at least [`MIN_SUGGESTION_SIMILARITY`]),
 /// ties by term, at most [`MAX_SUGGESTIONS`], never the word itself.
 pub fn suggestions_for(word: &str, terms: impl IntoIterator<Item = String>) -> Vec<String> {
+    ranked_suggestions(word, terms).into_iter().take(MAX_SUGGESTIONS).collect()
+}
+
+/// Every did-you-mean candidate among `terms` for `word`, in the order
+/// [`suggestions_for`] ranks them, not cut to [`MAX_SUGGESTIONS`]: a store
+/// takes the first [`MAX_SUGGESTIONS`] of them that an entry the search
+/// reads still holds, so a vocabulary word no such entry holds (a deleted
+/// session's, a chat's) neither is suggested nor takes a held word's place.
+pub fn ranked_suggestions(word: &str, terms: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut scored: Vec<(f32, String)> = terms
         .into_iter()
         .filter(|term| term != word)
@@ -541,7 +550,7 @@ pub fn suggestions_for(word: &str, terms: impl IntoIterator<Item = String>) -> V
             .then_with(|| a.1.cmp(&b.1))
     });
     scored.dedup_by(|a, b| a.1 == b.1);
-    scored.into_iter().take(MAX_SUGGESTIONS).map(|(_, term)| term).collect()
+    scored.into_iter().map(|(_, term)| term).collect()
 }
 
 #[cfg(test)]
@@ -777,6 +786,18 @@ mod tests {
         );
         assert!(suggestions_for("zzzz", terms.clone()).is_empty());
         assert!(!suggestions_for("heron", terms).contains(&"heron".to_string()));
+    }
+
+    #[test]
+    fn ranked_suggestions_are_every_candidate_in_the_suggestion_order() {
+        // Seven similar terms: the suggestions are the first five of the
+        // ranked candidates, so a store that skips the ones no entry holds
+        // still has the rest to offer.
+        let terms: Vec<String> = (1..=7).map(|n| format!("walrus{n}")).collect();
+        let ranked = ranked_suggestions("walrus", terms.clone());
+        assert_eq!(ranked.len(), 7);
+        assert_eq!(suggestions_for("walrus", terms), ranked[..MAX_SUGGESTIONS]);
+        assert!(ranked_suggestions("zzzz", ["walrus".to_string()]).is_empty());
     }
 
     #[test]

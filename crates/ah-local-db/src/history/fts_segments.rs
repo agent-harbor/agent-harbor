@@ -54,8 +54,8 @@ use sqlx::{AnyConnection, Row as _};
 use super::query::fts_string;
 use super::segments::{
     HistoryIndexFeatures, MAX_VOCABULARY_EXPANSION, SegmentRange, SegmentText, TextClass,
-    WORD_ROW_SEGMENT, WordProbe, render_segment, render_segment_words, suggestions_for, trigrams,
-    vocabulary_words, word_rowid,
+    WORD_ROW_SEGMENT, WordProbe, ranked_suggestions, render_segment, render_segment_words,
+    trigrams, vocabulary_words, word_rowid,
 };
 use crate::chat_history::session_index::IndexedTurnKind;
 use crate::chat_history::{ChatHistoryResult, ChatTurn};
@@ -506,8 +506,11 @@ pub(crate) async fn probe_expansion(
     }
 }
 
-/// Did-you-mean suggestions for `word` from the vocabulary of `org_id`: the
-/// terms sharing a trigram with it, ranked by similarity.
+/// Did-you-mean candidates for `word` from the vocabulary of `org_id`: the
+/// terms sharing a trigram with it, ranked by similarity and not cut
+/// ([`ranked_suggestions`]). The vocabulary only grows and holds the words
+/// of every source, so the session search keeps only the first terms a
+/// record it reads still holds (`fts_session_index::suggestions_for_unfound`).
 pub(crate) async fn suggestions(
     conn: &mut AnyConnection,
     org_id: &str,
@@ -532,7 +535,7 @@ pub(crate) async fn suggestions(
         .iter()
         .map(|row| row.try_get::<String, _>("term"))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(suggestions_for(word, terms))
+    Ok(ranked_suggestions(word, terms))
 }
 
 /// The records (any tenant) whose segments hold `trigram`, for the

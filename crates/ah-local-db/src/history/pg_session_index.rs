@@ -1119,11 +1119,37 @@ async fn tenant_holds(
     Ok(statement.fetch_optional(&mut *conn).await?.is_some())
 }
 
+/// Whether an entry of `org_id` still holds `word` as a word of its word
+/// index (a stemmed word of a segment row's vector, the lookup the search
+/// applies without `full-trigrams`; segment rows are deleted with their
+/// entry). The vocabulary (`history_index_words`) only grows, so a word in
+/// it may be held by no entry any more: a deleted session's.
+async fn entries_hold_word(
+    conn: &mut AnyConnection,
+    org_id: &str,
+    word: &str,
+) -> ChatHistoryResult<bool> {
+    let probe = segments::WordProbe {
+        word: word.to_string(),
+        part_phrase: None,
+    };
+    let predicate = ProbePredicate::of(HistoryIndexFeatures::WORDS_ONLY, &probe, &[]);
+    tenant_holds(conn, org_id, &predicate).await
+}
+
 /// Did-you-mean suggestions for the words of a query that the tenant holds
 /// nowhere (`vocabulary-trigrams`), as on SQLite
 /// (`fts_session_index::suggestions_for_unfound`): the words in order, a
 /// word no entry holds gets suggestions, and none after the point where the
 /// words so far share no entry.
+///
+/// A suggestion is a vocabulary word that an entry of the tenant still
+/// holds ([`entries_hold_word`]), so a word of a deleted session is never
+/// offered (issue
+/// `2026-12-10-session-search-did-you-mean-suggestions-name-words-from-chats-deleted-sessions-and-other-teams-sessions`).
+/// The entries are the tenant's, not the caller's: the search takes no
+/// caller, and a route that admits only some of the tenant's sessions
+/// (a team's) cuts the hits, not these words.
 async fn suggestions_for_unfound(
     conn: &mut AnyConnection,
     org_id: &str,
@@ -1135,7 +1161,12 @@ async fn suggestions_for_unfound(
         if !tenant_holds(conn, org_id, predicate).await? {
             if probe.has_trigrams() {
                 for term in suggestions_from_vocabulary(conn, org_id, &probe.word).await? {
-                    if !suggestions.contains(&term) {
+                    if suggestions.len() >= segments::MAX_SUGGESTIONS {
+                        break;
+                    }
+                    if !suggestions.contains(&term)
+                        && entries_hold_word(conn, org_id, &term).await?
+                    {
                         suggestions.push(term);
                     }
                 }
@@ -1283,9 +1314,10 @@ async fn vocabulary_expansion(
     rows.iter().map(|row| Ok(row.try_get::<String, _>("word")?)).collect()
 }
 
-/// Did-you-mean suggestions for `word` from the vocabulary of `org_id`: the
-/// words sharing a trigram with it, ranked by the shared similarity
-/// ([`segments::suggestions_for`]).
+/// Did-you-mean candidates for `word` from the vocabulary of `org_id`: the
+/// words sharing a trigram with it, ranked by the shared similarity and not
+/// cut ([`segments::ranked_suggestions`]); [`suggestions_for_unfound`]
+/// keeps the first held ones.
 async fn suggestions_from_vocabulary(
     conn: &mut AnyConnection,
     org_id: &str,
@@ -1313,7 +1345,7 @@ async fn suggestions_from_vocabulary(
         .iter()
         .map(|row| row.try_get::<String, _>("word"))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(segments::suggestions_for(word, terms))
+    Ok(segments::ranked_suggestions(word, terms))
 }
 
 /// `text` with `LIKE`'s wildcards and its escape character escaped

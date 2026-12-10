@@ -1,0 +1,347 @@
+#+TITLE: Session search did-you-mean suggestions name words from chats, deleted sessions and other teams' sessions
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :confirmed: 2026-12-10, on PostgreSQL 16 and SQLite (see Resolution)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-rest-server/src/handlers/session_search.rs (=search_sessions=, =SearchCoverage=); crates/ah-local-db/src/history/fts_segments.rs (=insert_segments=, =add_vocabulary=, =suggestions=); crates/ah-local-db/src/history/pg_session_index.rs (=suggestions_from_vocabulary=)
+  :spec: specs/Hub-Synced-Session-Search.md § "The =source:= key on the hub" ("Who sees chat hits"); specs/Encrypted-Chat-History-Database.md § "Index features are configurable"
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  SECURITY: a read of one data source discloses words of another, and of
+  sessions the caller may not address.
+
+  With the =vocabulary-trigrams= index feature on, =GET
+  /api/v1/search/sessions= returns =suggestions=. For the first query word
+  that no coding entry of the tenant holds, these are vocabulary words that
+  share a trigram with it (=suggestions_for_unfound=, then
+  =fts_segments::suggestions= or =suggestions_from_vocabulary=). The
+  vocabulary they are drawn from is wider than what the caller may read:
+
+  - *Other sources, SQLite.* =insert_segments= adds every segment's words
+    to =history_vocab= keyed by =org_id= alone, whatever the record's
+    source. Chat records (=llm-chat-history=, =record_source=) are indexed
+    through the same function (=index_record=, the rebuild batches). The
+    session search is a read of =session-history= only
+    (=SESSION_HISTORY_SOURCES=). Its lookup scope is =CODING_SOURCE=, so a
+    word that only a chat holds counts as unfound, and the suggestions for
+    it come from a vocabulary that holds the chats' words. A principal
+    admitted to =session-history= but not to =llm-chat-history= (a session
+    capability token that lists only the former) learns words of the
+    owner's chats.
+  - *Other teams, PostgreSQL.* =suggestions_from_vocabulary= reads
+    =history_index_words= for =(org_id, TENANT_WIDE_OWNER)=, which the
+    session index fills with the words of every coding session of the
+    organization. Hits are cut to the caller's team after ranking
+    (=addressable_sessions=). The suggestions are not, so a member of one
+    team gets words from another team's sessions.
+  - *Deleted sessions, both backends.* The vocabulary only grows, as the
+    module documentation says. Removing a record's segments leaves its
+    words in =history_vocab= and =history_index_words=, so a deleted
+    session's words are still suggested.
+
+  The hits are masked when the read masks (=mask_hit=). The suggestions are
+  copied into the response as the index returned them, in both the JSON
+  and the streamed form. The indexed text has secrets blanked
+  (=tokenize_words= and =blank_secrets=), so the exposure is the words
+  themselves: names, hosts, project terms.
+
+  Suggestions are offered only with =vocabulary-trigrams=, which is off by
+  default.
+
+* Expected
+
+  Hub-Synced-Session-Search.md § "The =source:= key on the hub", "Who sees
+  chat hits": "Chat hits are reads of the =llm-chat-history= source: the
+  principal must be admitted to it ... A principal that is not gets no chat
+  hit". The session search's text must not disclose a chat's words to a
+  principal that may not read chats.
+
+  Encrypted-Chat-History-Database.md, "Index features are configurable",
+  and the SQLite layout: the vocabulary "is kept per tenant, so a
+  suggestion never names another tenant's word". No spec states which
+  vocabulary the session search's suggestions may draw on beyond the
+  tenant: not the source, the team, the member, or whether a deleted
+  session's words remain. The isolation the hits get (source admission,
+  team admission, deletion) is not stated for the suggestions, and the code
+  does not give it to them.
+
+* Evidence
+
+  - crates/ah-rest-server/src/handlers/session_search.rs at agents
+    180492580f: line 241 (=SearchCoverage::of(&found)=), lines 270-274
+    (only the hits are masked), lines 300 and 452 (=suggestions:
+    coverage.suggestions=), lines 309-325 (=addressable_sessions=, team
+    filter after ranking).
+  - crates/ah-rest-server/src/data_auth.rs: line 105
+    (=SESSION_HISTORY_SOURCES = [SESSION_HISTORY_SOURCE]=), lines 507-508
+    (the search route's sources).
+  - crates/ah-local-db/src/history/fts_session_index.rs: lines 885-893
+    (scope =CODING_SOURCE=, suggestions with =vocabulary_trigrams=), lines
+    1012-1050 (=suggestions_for_unfound=, vocabulary by =scope.org_id=
+    only).
+  - crates/ah-local-db/src/history/fts_segments.rs: lines 28-35 ("kept per
+    tenant ... It only grows"), lines 112-117 (=history_vocab (org_id,
+    term)=, no source), lines 270-327 (=insert_segments=: vocabulary added
+    under =org_id= for any =source=), lines 384-403 (=add_vocabulary=),
+    lines 509-535 (=suggestions=: =WHERE org_id = ?=), lines 1196-1201
+    (=record_source=: chats are =llm-chat-history=), lines 1399-1425
+    (=index_record= for chat records).
+  - crates/ah-local-db/src/history/pg_session_index.rs: lines 360-374
+    (words inserted under =TENANT_WIDE_OWNER=), lines 1127-1152 and
+    1289-1307 (=suggestions_from_vocabulary=: =owner_user_id =
+    TENANT_WIDE_OWNER=).
+  - Absence: =rg 'DELETE FROM history_vocab' crates/ah-local-db/src= finds
+    nothing. =DELETE FROM history_index_words= appears only in
+    =history/measure.rs= (a measurement reset).
+  - specs/Hub-Synced-Session-Search.md: lines 1262-1267 ("Who sees chat
+    hits"). specs/Encrypted-Chat-History-Database.md: line 1667
+    (=vocabulary-trigrams= off by default), lines 2226-2230 and 2258-2262
+    (suggestions carried by the route, per-tenant vocabulary).
+
+* Related
+
+  - issues/2026-11-30-session-search-ranks-sessions-its-caller-may-not-address-so-other-teams-hits-push-the-callers-out.org
+    (the same post-ranking team filter, for hits and =truncated=).
+  - issues/2026-11-29-federated-search-fans-a-query-out-to-every-connected-executor-with-no-requester-or-scope-while-executors-can-serve-several-teams.org.
+
+* Confirmation
+
+  SQLite, single-user hub with =[history] index-features = ["words",
+  "full-trigrams", "vocabulary-trigrams"]=. Store one chat whose answer
+  holds the word =zanzibarite= and one coding session that does not.
+  Search with a session capability token that lists =session-history= and
+  not =llm-chat-history=, with =q=zanzibarit=. The response's =suggestions=
+  holds =zanzibarite=. The negative control is the same query with the
+  chat absent: no such suggestion.
+
+  PostgreSQL, multi-tenant: in one organization, team A's session holds
+  =quixotical= and team B's does not. A team-B member's search for
+  =quixotica= returns no hit, but =suggestions= holds =quixotical=.
+
+  Deletion: delete the only session that holds =quixotical= and repeat the
+  search. The suggestion is still returned.
+
+* Resolution 2026-12-10 (partial: deletion and chat words fixed, team scope open)
+
+  Security: search suggestions visibility.
+
+  Each part of Observed was reproduced as a test that failed at agents
+  3f2dea326c, on a real PostgreSQL 16 and on SQLCipher-keyed SQLite, before
+  any change:
+
+  - deleted sessions, both backends: after =delete_session_index= removes
+    the only entry holding =quixotical=, a search for =quixotikal= still
+    returns the suggestion =quixotical= (PostgreSQL and SQLite, with
+    =vocabulary-trigrams= alone; the test then also covers every feature);
+  - chats, SQLite: a chat of the tenant holds =zanzibarite=; the session
+    search for =zanzibarete= suggests =zanzibarite=;
+  - other teams, PostgreSQL: the test below. A team-B member's search, cut
+    to the sessions B may address as the route cuts it, has no hit but is
+    suggested =quixotical=, which only team A's session holds.
+
+  The fix is in =crates/ah-local-db= and offers a vocabulary word as a
+  suggestion only if an entry the search itself reads still holds it, by the
+  word lookup both backends use (a stemmed word of the word index, without
+  =full-trigrams='s substring rule): on PostgreSQL a segment row of the
+  tenant (=pg_session_index::entries_hold_word=; segment rows are deleted
+  with their entry), on SQLite a segment of the tenant /and of the coding
+  source/ (=fts_session_index::scope_holds_word=). The candidates are
+  ranked uncut (=segments::ranked_suggestions=), so a word that is no longer
+  held does not use up one of the five suggestion slots. This closes the
+  deleted-session part on both backends and the chat part on SQLite. No public
+  signature changed, and =ah-rest-server= is unchanged.
+
+  Delete-then-suggest pruning: the finding holds. The vocabulary
+  (=history_index_words=, =history_vocab=) is never pruned, and before the
+  fix a deleted session's words stayed suggestible. The fix makes them
+  unreachable through suggestions and does not delete the rows. A deleted
+  session's words therefore stay at rest in the vocabulary, as they did
+  before. Pruning them on SQLite needs the =history_vocab_subs= mirror kept
+  in step (its watermark assumes inserts only, and =history_vocab.id= is not
+  =AUTOINCREMENT=); that is left open below.
+
+  Residual: the check is a stemmed match, so a deleted word is still offered
+  while a live entry holds a word with the same stem (=quixotic= for
+  =quixotical= under porter). Both backends agree on it.
+
+  Tests: =crates/ah-local-db/tests/session_search_suggestion_scope.rs=
+  (=a_deleted_sessions_words_are_not_suggested_on_postgres=,
+  =..._on_sqlite=, =a_chats_words_are_not_suggested_to_the_session_search_on_sqlite=),
+  plus =segments::tests::ranked_suggestions_are_every_candidate_in_the_suggestion_order=.
+  Falsifying mutation, run once: replacing the PostgreSQL held check with
+  =true= turns the PostgreSQL test red with ="quixotikal" suggests
+  "quixotical"=.
+
+** Open: the team scope (not fixed; needs a signature change)
+
+   The ah-local-db search does not filter its results by the caller at all.
+   =SessionIndexStore::rank_session_index(conn, org_id, query)= takes the
+   tenant only. =SessionIndexQuery= is ={query, agent, limit}=, and the
+   transaction is =begin_tenant_tx(org_id)=, with no member and no team. The
+   team cut is =addressable_sessions= in =ah-rest-server=, applied to the
+   hits after ranking. Scoping the suggestions to the caller's team needs
+   the team (or the set of sessions the caller may address) to reach the
+   index: a field on =SessionIndexQuery= or a parameter of the trait
+   method. Both change the public API and need the route to pass the team.
+   The task said to stop and report rather than make that change, so this
+   is left for a decision (see Decisions).
+
+   The test that shows it stays here, as a patch (it is red at
+   3f2dea326c and with the fix above, since the index cannot know the
+   caller). To run it, extract the block, =git apply= it, and run it with
+   =DATABASE_URL= set:
+
+   #+begin_src diff
+diff --git a/crates/ah-local-db/tests/session_search_suggestion_team_scope_pg.rs b/crates/ah-local-db/tests/session_search_suggestion_team_scope_pg.rs
+new file mode 100644
+index 000000000..d5b62bfa8
+--- /dev/null
++++ b/crates/ah-local-db/tests/session_search_suggestion_team_scope_pg.rs
+@@ -0,0 +1,128 @@
++// Copyright 2026 Schelling Point Labs Inc
++// SPDX-License-Identifier: AGPL-3.0-only
++
++//! SECURITY (kept as a patch in its issue, not in the tree): the coding-session
++//! search's did-you-mean suggestions name words of another team's sessions
++//! (`issues/2026-12-10-session-search-did-you-mean-suggestions-name-words-from-chats-deleted-sessions-and-other-teams-sessions.org`).
++//!
++//! One organization, two teams. User A (team A) has the session
++//! `s-team-a`, which alone holds `quixotical`; user B (team B) has
++//! `s-team-b`. B searches for the misspelling `quixotikal` the way
++//! `GET /api/v1/search/sessions` does: `rank_session_index` for the
++//! organization, then the hits cut to the sessions B may address (B's
++//! team's: `addressable_sessions` in `ah-rest-server`). B gets no hit, as it
++//! should, but the suggestions, which the route copies as they are, name
++//! `quixotical`. The index's API takes no caller, team or member, so it
++//! cannot scope them; this test stays red until it does.
++//!
++//! Mocks and fixtures as in `session_search_suggestion_scope`: an unsigned
++//! tenant-transaction context over a real PostgreSQL (`DATABASE_URL`).
++
++use ah_local_db::connection::{PoolConfig, PostgresConfig, SslMode};
++use ah_local_db::history::{HistoryIndexFeatures, PgSessionIndex, SessionIndexStore};
++use ah_local_db::{
++    Database, IndexedTurnKind, SessionIndexDocument, SessionIndexEntry, SessionIndexMetadata,
++    SessionIndexQuery,
++};
++
++#[derive(Debug)]
++struct UnsignedTenantContext;
++
++#[async_trait::async_trait]
++impl ah_local_db::connection::TenantTransactionContext for UnsignedTenantContext {
++    async fn establish(
++        &self,
++        _tx: &mut sqlx::Transaction<'_, sqlx::Any>,
++        _org_id: &str,
++    ) -> Result<(), sqlx::Error> {
++        Ok(())
++    }
++}
++
++fn doc(org: &str, session: &str, text: &str, seq: i64) -> SessionIndexDocument {
++    SessionIndexDocument {
++        org_id: org.to_string(),
++        session_id: session.to_string(),
++        metadata: SessionIndexMetadata {
++            title: format!("Fixture {session}"),
++            agent: "codex".to_string(),
++            created_at: "2026-10-01T10:00:00Z".to_string(),
++            updated_at: format!("2026-10-0{seq}T11:00:00Z"),
++            ..SessionIndexMetadata::default()
++        },
++        entries: vec![SessionIndexEntry {
++            event_idx: Some(1),
++            kind: IndexedTurnKind::UserMessage,
++            text: text.to_string(),
++            created_at: None,
++        }],
++        urls: Vec::new(),
++        source_seq: seq,
++    }
++}
++
++#[tokio::test]
++async fn a_member_of_one_team_is_not_suggested_another_teams_words_on_postgres() {
++    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must name a PostgreSQL database");
++    let config = PostgresConfig {
++        pool: PoolConfig {
++            min_connections: 1,
++            max_connections: 4,
++            connect_timeout: 10,
++            ..Default::default()
++        },
++        ssl_mode: SslMode::Prefer,
++        require_ssl: false,
++        ..Default::default()
++    };
++    let pg = Database::open_postgres(&url, &config)
++        .await
++        .expect("open and migrate PostgreSQL")
++        .with_tenant_transaction_context(std::sync::Arc::new(UnsignedTenantContext));
++    let org = uuid::Uuid::new_v4().to_string();
++    let index = PgSessionIndex::with_features(HistoryIndexFeatures {
++        vocabulary_trigrams: true,
++        ..HistoryIndexFeatures::WORDS_ONLY
++    });
++    let mut conn = pg.pool().acquire().await.expect("conn");
++    // User A's private session (team A) and user B's (team B).
++    for entry in [
++        doc(&org, "s-team-a", "draft the quixotical release notes", 3),
++        doc(&org, "s-team-b", "feed the lanternfish in the tank", 4),
++    ] {
++        index.replace_session_index(&mut conn, &entry).await.expect("index");
++    }
++    let addressable_by_b = ["s-team-b"];
++    let search = |q: &str| SessionIndexQuery {
++        query: q.to_string(),
++        agent: None,
++        limit: 20,
++    };
++    // B's search, as the route runs it.
++    let found = index
++        .rank_session_index(&mut conn, &org, &search("quixotikal"))
++        .await
++        .expect("search");
++    let b_hits: Vec<&str> = found
++        .hits
++        .iter()
++        .map(|hit| hit.session_id.as_str())
++        .filter(|id| addressable_by_b.contains(id))
++        .collect();
++    assert!(b_hits.is_empty(), "B gets no hit: {b_hits:?}");
++    // The control: B's own word is suggested to B.
++    let own = index
++        .rank_session_index(&mut conn, &org, &search("lanternfesh"))
++        .await
++        .expect("search");
++    assert!(
++        own.suggestions.iter().any(|word| word == "lanternfish"),
++        "B is suggested its own session's word: {:?}",
++        own.suggestions
++    );
++    assert!(
++        !found.suggestions.iter().any(|word| word == "quixotical"),
++        "a team-B member is suggested `quixotical`, a word only team A's session holds: {:?}",
++        found.suggestions
++    );
++}
+   #+end_src
+
+** Decisions
+
+   - The team scope: add the caller's team to =SessionIndexQuery= (the
+     index then joins =sessions.team_id=, as =existing_session_ids_for_team=
+     does) or keep one vocabulary per team? Or drop suggestions on routes
+     that admit only part of the tenant?
+   - Pruning at rest: delete a word from the vocabulary when its last
+     holder is removed (needs the SQLite trigram mirror kept in step), or
+     accept the unreachable rows until a rebuild?

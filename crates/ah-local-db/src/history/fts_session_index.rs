@@ -889,7 +889,7 @@ impl Fts5HistoryStore {
             agent: query.agent.as_deref(),
         };
         let suggestions = if features.vocabulary_trigrams {
-            suggestions_for_unfound(&mut conn, &scope, &probes, &rows).await?
+            suggestions_for_unfound(&mut conn, &scope, &probes, &rows, previous).await?
         } else {
             Vec::new()
         };
@@ -1009,11 +1009,22 @@ impl Fts5HistoryStore {
 /// each word's records in turn: the words are taken in order, a word no
 /// entry of the tenant holds gets suggestions, and the words after the
 /// point where the words so far share no entry get none.
+///
+/// A suggestion is a vocabulary word that a record of the search's scope
+/// (its tenant and the coding source) still holds ([`scope_holds_word`]).
+/// The vocabulary is kept per tenant, holds the words of the tenant's chats
+/// as well as its coding sessions', and only grows, so without this a
+/// session search would name a word only a chat holds, or only a deleted
+/// session held (issue
+/// `2026-12-10-session-search-did-you-mean-suggestions-name-words-from-chats-deleted-sessions-and-other-teams-sessions`).
+/// `previous`: a segment-format upgrade is in progress
+/// ([`fts_lookup::probe_rows`]).
 async fn suggestions_for_unfound(
     conn: &mut AnyConnection,
     scope: &fts_lookup::LookupScope<'_>,
     probes: &[segments::WordProbe],
     rows: &[fts_lookup::ProbeRows],
+    previous: bool,
 ) -> ChatHistoryResult<Vec<String>> {
     // The agent filter applies to the ranking, not to whether a word is held.
     let unscoped = fts_lookup::LookupScope {
@@ -1025,7 +1036,12 @@ async fn suggestions_for_unfound(
         if !fts_lookup::scope_holds_any(conn, &unscoped, probe_rows).await? {
             if probe.has_trigrams() {
                 for term in fts_segments::suggestions(conn, scope.org_id, &probe.word).await? {
-                    if !suggestions.contains(&term) {
+                    if suggestions.len() >= segments::MAX_SUGGESTIONS {
+                        break;
+                    }
+                    if !suggestions.contains(&term)
+                        && scope_holds_word(conn, &unscoped, &term, previous).await?
+                    {
                         suggestions.push(term);
                     }
                 }
@@ -1048,6 +1064,31 @@ async fn suggestions_for_unfound(
     }
     suggestions.truncate(segments::MAX_SUGGESTIONS);
     Ok(suggestions)
+}
+
+/// Whether a record of `scope` still holds `word` as a word of the word
+/// table (FTS5's stemmed match, the lookup the search applies without
+/// `full-trigrams`), in the current segment format or, with `previous`,
+/// the previous one.
+async fn scope_holds_word(
+    conn: &mut AnyConnection,
+    scope: &fts_lookup::LookupScope<'_>,
+    word: &str,
+    previous: bool,
+) -> ChatHistoryResult<bool> {
+    let probe = segments::WordProbe {
+        word: word.to_string(),
+        part_phrase: None,
+    };
+    let rows = fts_lookup::probe_rows(
+        conn,
+        HistoryIndexFeatures::WORDS_ONLY,
+        &probe,
+        &[],
+        previous,
+    )
+    .await?;
+    fts_lookup::scope_holds_any(conn, scope, &rows).await
 }
 
 /// How long a rebuild in batches leaves the writer free between two batches
