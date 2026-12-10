@@ -1,0 +1,111 @@
+#+TITLE: A store path emptied by a failed move-aside classifies absent, so the next open creates an empty store
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec reading; not run)
+  :area: specs/Local-State-Recovery.md, specs/Local-State-Classes.md
+  :spec: specs/Local-State-Recovery.md § Creating a store, § The move-aside procedure; specs/Local-State-Classes.md § Classes, § Behaviour by class; specs/Local-State-Isolation.md DBISO-AREQ5
+  :kind: contradiction
+  :severity: high
+  :source: review-ah-p3, spec deep review of the planned Local-State specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading; nothing was run. Lines are at agents 85225edc19.
+
+  Recovery § The move-aside procedure promises that a failure keeps the store
+  unavailable: "If any step fails, the original is put back (or, after step
+  3, left complete in quarantine with the reason) and no new store is left at
+  the path, so the store stays unavailable and the message says where the
+  original is." (Local-State-Recovery.md:96-98)
+
+  Nothing makes it stay unavailable after the run that failed:
+  - Step 3 has moved the original, with its =-wal= and =-shm=, into
+    =quarantine/<ts>-<name>/= (:77-80). The path is now empty.
+  - =absent= is "no file at the store's location, or a file without any
+    table" (Local-State-Classes.md:53). Its owner behaviour is "create it"
+    (:71). Classification reads no marker, and does not read the
+    quarantine's =REASON.json=.
+  - "A crash before the rename leaves only the temporary file, which the next
+    creation removes." (Local-State-Recovery.md:49-50)
+  - A plain creation imports nothing. Only a creation "called from the
+    move-aside procedure" imports from its staging copy (:44-45).
+
+  So after a failure or a crash in step 4 (the import, which can take minutes
+  on a large file), the next =ah= or daemon start finds no file. It
+  classifies the store =absent= and creates an empty store at the path. The
+  store is then =current=, with no import record and no reset notice.
+
+  DBISO-AREQ5 forbids this outcome: "The build never puts another database in
+  its place: not one at another path, not one of another channel, and not a
+  rebuilt one, with one exception." The exception is the lineage reset, and
+  only because "the original is kept and imported, and it is reported loudly"
+  (Local-State-Isolation.md:198-204). An empty store meets neither condition.
+  The M4 test stops before the next open: "a failure injected after the move
+  leaves the original complete in quarantine and no store at the path"
+  (milestones/2026-10-24-Local-State-Isolation.milestones.org:318).
+
+* Expected
+
+  Not specified. Proposed: an unfinished move-aside is durable and visible to
+  classification. Before step 3, the procedure writes a marker beside the
+  store (for example =<store>.move-aside=, naming the quarantine directory
+  and the staging copy), and removes it after step 5. An open that finds the
+  marker never classifies the path =absent=. It resumes step 4 from the
+  staging copy, or keeps the store unavailable with the message that names
+  the quarantine. Local-State-Classes defines =absent= as "no file and no
+  unfinished move-aside".
+
+* Evidence
+
+  Inferred from reading specs/Local-State-Recovery.md,
+  specs/Local-State-Classes.md, specs/Local-State-Isolation.md and the DBISO
+  milestone file at agents 85225edc19. Nothing was run. None of the cited
+  text had changed at agents e7c6710207.
+
+  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  finding and changed it as follows:
+  - DBISO-AREQ5's exception clause is quoted in full.
+  - A second claim was dropped: that a =daemon.sqlite= holding only the
+    notification-routing tables fits no class. Isolation:420 makes it
+    =unrecognized=.
+  - Severity stays =high= because of the related SQLCipher finding: on an
+    encrypted host, step 4's import fails every time with today's openers.
+    Without that finding, a step-4 crash would be a rare path, at =medium=.
+
+* Related
+
+  - =issues/2026-12-10-the-local-state-reset-repair-and-import-procedures-ignore-the-sqlcipher-key-that-encrypts-daemon-sqlite.org=:
+    makes step 4 fail on encrypted fleet hosts.
+
+* Confirmation
+
+  Not yet confirmed. The move-aside procedure is not implemented, so no
+  program shows the behaviour yet. The independent reading above stands in
+  for the test until the owner accepts an expectation.
+
+  Once it exists, a test in crates/ah-local-db runs on Linux and macOS:
+  1. Reset a =retired= store with a fault injected after step 3 (a failing
+     import), or kill the process during step 4.
+  2. Open the store again with the same build.
+  3. Assert the store is unavailable, or the reset is resumed: no empty
+     =current= store at the path, and the message names the quarantine
+     directory.
+  Control: the same reset without the fault imports the original, and the
+  reopen finds it =current= with an import record.
+
+* Decision needed
+
+  What does an open do when it finds an empty store path left by an
+  unfinished move-aside? Possible answers:
+  - Resume the import from the staging copy (the proposal under * Expected).
+  - Keep the store unavailable until =ah db import= or =ah db repair= is
+    run.
+  - Treat it as =absent=, as today's text reads. That contradicts
+    DBISO-AREQ5 and Recovery:96-98.
+  The spec owner decides. The answer changes Local-State-Classes (the
+  definition of =absent=), Local-State-Recovery (the marker and its
+  lifetime) and the M4 test.

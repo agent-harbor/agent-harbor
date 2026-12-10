@@ -1,0 +1,126 @@
+#+TITLE: The Local-State specs both advise and refuse a dev build's ah db repair of an unstamped store reached through an override
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec reading; not run)
+  :area: specs/Local-State-Recovery.md § Repair; specs/Local-State-Messages.md § Reset deferred; specs/Local-State-Channels.md § Sharing release state; specs/CLI/db.md § Local databases
+  :spec: specs/Local-State-Classes.md § Behaviour by class; specs/Local-State-Recovery.md § Repair; specs/Local-State-Messages.md § Reset deferred; specs/Local-State-Channels.md § Overrides, § Sharing release state; specs/CLI/db.md; DBISO-AREQ1
+  :kind: contradiction
+  :severity: medium
+  :source: review-ah-p3, spec deep review of the planned Local-State specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading; nothing was run. Lines are at agents 85225edc19.
+
+  A dev build that an override (=AH_HOME=, =AH_DAEMON_DB_PATH=) leads to an
+  unstamped pre-flatten store does not reset it automatically
+  (Local-State-Channels.md:403-405; Local-State-Classes.md:72, 86-90). That
+  much agrees. The texts then advise and refuse the same repair:
+
+  - *Advised.* Local-State-Classes.md:86-90: the store "is unavailable with
+    the reset-deferred message until a release build opens it or the operator
+    runs =ah db repair=". The message's second line is "=ah: a dev build does
+    not reset a store it reached through AH_HOME; run a release build, or: ah
+    db repair --store state=" (Local-State-Messages.md:80-82). And Recovery
+    § Repair: "For a =retired= store it is the lineage reset, run on request;
+    that is how a dev build resets an unstamped pre-flatten file it reached
+    through an override." (Local-State-Recovery.md:172-174)
+  - *Refused.* The same § Repair: "It refuses a store owned by another
+    channel." (:172). CLI/db.md:31-33: both commands "refuse, with exit code
+    4, a target store owned by another channel". Ownership: "an unstamped
+    store [is owned] by the channel whose default location it is at"
+    (Local-State-Channels.md:417-418).
+
+  What follows depends on where the store is:
+  - *At the release default location* (on macOS the state and data roots
+    are both =~/Library/Application Support/agent-harbor/=): the store is
+    owned by =release=. A consistent implementation refuses the repair the
+    message suggests, with exit 4. The advice is wrong.
+  - *At no channel's default location* (for example a fleet hub run under
+    its own =AH_HOME=): the store has no owner by location, so nothing
+    refuses the repair the message invites. The repair creates the new store
+    with "| =channel= | channel of the build that created it"
+    (Local-State-Classes.md:28), which is =dev=, and possibly with
+    unreleased migrations. The release build then classifies the store
+    =unrecognized=: "a stamp of another store kind or checkout (or of another
+    channel when the build is not sharing)" (Local-State-Classes.md:58). It
+    cannot repair it either, because it is "owned by another channel"
+    (Recovery:172). That is the lock-out DBISO-AREQ1 exists to prevent, and
+    the risk Local-State-Classes.md:87-88 names ("that file may belong to
+    release state and the dev build's schema may include unreleased
+    migrations").
+
+  The planned M3 test checks only the deferral: "given an unstamped
+  pre-flatten file, it defers the reset with the message naming =ah db
+  repair=" (milestones/2026-10-24-Local-State-Isolation.milestones.org:268).
+
+* Expected
+
+  One rule for a dev build's =ah db repair= of an unstamped store reached
+  through an override, stated in Recovery § Repair, with the message and
+  CLI/db.md following it. Not specified which. Proposed: the dev build never
+  resets or repairs a store it reached through an override unless the store
+  carries a =dev= stamp of its own checkout. The reset-deferred line for
+  the override case says only "run a release build". Separately, the specs
+  say how a release build recovers a store at a release location that
+  carries another channel's stamp.
+
+* Evidence
+
+  Inferred from reading specs/Local-State-Classes.md,
+  specs/Local-State-Recovery.md, specs/Local-State-Messages.md,
+  specs/Local-State-Channels.md, specs/CLI/db.md and the DBISO milestone
+  file at agents 85225edc19. Nothing was run. None of the cited text had
+  changed at agents e7c6710207.
+
+  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  finding and changed it as follows:
+  - "three outcomes" became two conflicts. Channels:401-405 applies the
+    override refusal only to stamped stores and sends unstamped ones to the
+    Classes rules, which the M3 test matches;
+  - the trigger at no channel's default location was added, which needs no
+    divergent implementation;
+  - severity lowered from high to medium: the lock-out needs a dev build
+    pointed at release state before a release build has reset it.
+
+* Related
+
+  - =issues/2026-10-26-a-dev-build-of-an-unpushed-branch-migrated-a-fleet-hosts-release-database-with-a-colliding-version.org=:
+    the incident whose repeat the Local-State specs exist to prevent.
+
+* Confirmation
+
+  Not yet confirmed. =ah db repair= and the lineage reset are not
+  implemented. The independent reading above stands in for the test until
+  the owner decides.
+
+  A documentation lint could detect the text conflict today. While Recovery
+  § Repair says that an =ah db repair= by a dev build resets an unstamped
+  override store, the message text must not name it for that case. The
+  lint fails while both statements stand and passes under either
+  resolution.
+
+  Once the commands exist, a CLI test in crates/ah-cli runs on Linux:
+  1. Under =AH_HOME= at a directory that is no channel's default location,
+     place an unstamped pre-flatten =state.db=.
+  2. Run the dev build's =ah db repair --store state=.
+  3. Assert that it refuses, or that a release build can still open or
+     repair the result.
+
+* Decision needed
+
+  May a dev build's =ah db repair= reset an unstamped pre-flatten store that
+  it reached through an override?
+  - No (the proposal): Recovery:173-174 and the message's repair advice are
+    removed.
+  - Yes: ownership by location and CLI/db.md:31-33 gain an exception. The
+    new store must then carry a stamp the release build accepts, and the
+    texts must say which.
+  The order of authority does not settle it, because the conflicting texts
+  are siblings at the same level. The spec owner decides. The answer changes
+  Local-State-Recovery, Local-State-Messages, Local-State-Classes:86-90,
+  CLI/db.md and the M3 test.

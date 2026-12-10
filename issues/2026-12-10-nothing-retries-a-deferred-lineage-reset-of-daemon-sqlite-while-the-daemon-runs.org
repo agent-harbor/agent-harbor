@@ -1,0 +1,134 @@
+#+TITLE: Nothing retries a deferred lineage reset of daemon.sqlite while the daemon runs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 85225edc19 (spec deep review, spec and code reading; not run)
+  :area: specs/Local-State-Recovery.md, specs/Local-State-Classes.md, specs/Local-State-Messages.md, specs/Daemon-Hot-Upgrades.md
+  :spec: specs/Local-State-Recovery.md § The lineage reset; specs/Local-State-Classes.md § Behaviour by class, § Unavailable stores; specs/Local-State-Messages.md § Reset deferred; specs/Daemon-Hot-Upgrades.md § Current implementation: signal-based hand-over, § In-place hand-over (macOS)
+  :kind: gap
+  :severity: high
+  :source: review-ah-p3, spec deep review of the planned Local-State specs, 2026-12-10
+  :END:
+
+* Observed
+
+  Found by reading; nothing was run. Lines are at agents 85225edc19.
+
+  A =retired= =daemon.sqlite= is "reset by the first owner build that opens
+  it: the daemon for =daemon.sqlite=" (Local-State-Recovery.md:111-112). The
+  move-aside's step 1 needs an exclusive lock, and "If another process holds
+  the file, change nothing and report it held" (:64-71). The reset is then
+  deferred: "When step 1 finds the file held (a pre-flatten process still
+  running against it) ... the store is unavailable for this run with the
+  reset-deferred message, and the next open tries again" (:132-137). See
+  also Local-State-Classes.md:91-92, and Local-State-Messages.md:78: "it is
+  reset on the next open after that process exits".
+
+  A deferral is the expected case, not a rare one:
+  - Recovery itself names "a pre-flatten process still running against it"
+    (:133).
+  - Any open connection blocks the lock: "A connection to a WAL database
+    holds a shared lock on the file for as long as it is open, even when
+    idle. So an open recorder, CLI or viewer makes the lock fail"
+    (Encrypted-Chat-History-Database.md:3448-3450).
+  - On macOS the in-place hand-over's new image "opens its databases without
+    migrating them" and at commit "applies the owed migrations under each
+    database's migration lock" while its own pools are open
+    (Daemon-Hot-Upgrades.md:1228-1229, 1250).
+  - With the signal-based hand-over, the successor proceeds once the
+    predecessor "has removed its PID file and released its instance lock (it
+    may then still be tearing its runtime down ...)" (:864-865). Whether the
+    predecessor's pools are closed by then is not stated.
+
+  What happens after a deferral is not stated anywhere:
+  - Classification runs "on every open" (Local-State-Classes.md:47).
+  - The daemon classifies at start. Each subsystem on an unavailable store
+    "reports itself unavailable in the daemon's state report, and every
+    request that needs it fails with =StoreError::Unavailable="
+    (Local-State-Classes.md:112-116).
+  - No text says when a running daemon tries the deferred reset again, or
+    how its unavailable subsystems come back.
+  - Daemon-Hot-Upgrades.md never mentions the lineage reset.
+  - The daemon is a long-lived process, so "the next open" may be its next
+    start.
+
+  The behaviour table adds an ambiguity. It resets any =retired= store "for
+  any owner build ... automatically" (Local-State-Classes.md:72), but
+  Recovery gives =daemon.sqlite='s reset to the daemon alone. CLI launch
+  paths open =daemon.sqlite= in-process: =LaunchAccountAffinity::open=
+  calls =Database::open_sqlite_path_with_migration_lock_wait=
+  (crates/ah-cli/src/agent/session_affinity.rs:85). Those paths must now fail
+  on an unavailable store (Local-State-Classes.md:119-120). If a CLI
+  process may not reset, every launch fails while the reset waits. If it
+  may, launch commands run the move-aside, against Recovery.
+
+* Expected
+
+  Not specified. Proposed: Local-State-Recovery states
+  - which processes may reset =daemon.sqlite=. If only the daemon may, a CLI
+    open of a =retired= daemon database neither resets it nor fails the
+    launch: it asks or waits for the daemon.
+  - that a daemon with a deferred reset tries again while it runs (when the
+    holder exits, on a timer, or on the first request that needs the store),
+    and keeps no connection of its own that blocks the retry. Once the reset
+    succeeds, its unavailable subsystems become available without a restart.
+  - how the reset composes with both hand-over paths. For example, the
+    successor resets only after the predecessor process has exited, and the
+    macOS in-place image closes its pools before an owed reset.
+  Daemon-Hot-Upgrades.md links to that text.
+
+* Evidence
+
+  Inferred from reading specs/Local-State-*.md,
+  specs/Daemon-Hot-Upgrades.md, specs/Encrypted-Chat-History-Database.md and
+  crates/ah-cli at agents 85225edc19. Nothing was run. None of the cited text
+  had changed at agents e7c6710207.
+
+  Checked by an independent reader (Opus, 2026-12-10), which upheld the
+  finding and changed it as follows:
+  - kind =gap=;
+  - a claim was dropped: that the daemon "opens the file once, at start".
+    =runtime.rs:1312= is the start-time keying open, which is closed again,
+    and the daemon opens the file at about 30 sites
+    (Encrypted-Chat-History-Database.md:3469-3470). The gap is that no text
+    ties those opens to a retry;
+  - other holders (Recovery:133, Encrypted-Chat-History-Database.md:3448)
+    lead as the reason a deferral is expected. The predecessor's teardown is
+    kept as plausible only.
+
+* Related
+
+  - =issues/2026-12-10-the-local-state-reset-repair-and-import-procedures-ignore-the-sqlcipher-key-that-encrypts-daemon-sqlite.org=
+  - =issues/2026-12-10-a-store-path-emptied-by-a-failed-move-aside-classifies-absent-so-the-next-open-creates-an-empty-store.org=
+
+* Confirmation
+
+  Not yet confirmed. The lineage reset is not implemented. The independent
+  reading above stands in for the test until the owner accepts an
+  expectation.
+
+  Once the reset exists, a daemon integration test in crates/ah-cli runs on
+  Linux, and on macOS for the in-place path:
+  1. Start a post-flatten daemon against a =retired= =daemon.sqlite= that a
+     second process holds open with one idle WAL connection.
+  2. Assert the reset is deferred and the store is reported unavailable.
+  3. Close the holder.
+  4. Without restarting the daemon, assert within a bounded time that the
+     reset has run, an import record exists, and a session list succeeds.
+  Control: the same start with no holder resets at once.
+  A second case runs the reset across a hot-upgrade hand-over.
+
+* Decision needed
+
+  Who may reset =daemon.sqlite=, and when does a running daemon retry a
+  deferred reset? The two specs disagree:
+  - Recovery: the daemon only (:111-112).
+  - Classes: any owner build (:72).
+  Neither defines a retry within a running process. The order of authority
+  does not settle it: these are sibling design documents, and DBISO-AREQ17
+  asks only for a loud, once-per-lineage reset. The spec owner decides. The
+  answer changes Local-State-Recovery, Local-State-Classes (behaviour table
+  and § Unavailable stores), Local-State-Messages (the "next open" line),
+  Daemon-Hot-Upgrades and the DBISO M4 tests.
