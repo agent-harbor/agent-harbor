@@ -279,8 +279,16 @@ export interface FeedLink {
 }
 
 export interface FeedOptions {
-  /** The viewer: user inputs with this id or name are `self` (FST-1). */
+  /**
+   * The viewer: user inputs with this account id are `self` (FST-1). The
+   * name is the label of the viewer's avatar; it never makes a row `self`.
+   */
   self?: { id?: string; name?: string };
+  /**
+   * The account id of the session's owner, one of its human participants
+   * with the authors of its user inputs (FST-1).
+   */
+  owner?: string;
   /** Strip this prefix from paths; detected from the events when absent. */
   workspaceRoot?: string;
   /** Present a finished session (no running rows). Default false (as the stories' sessions are). */
@@ -301,7 +309,10 @@ type AnyEvent = Record<string, unknown>;
 const str = (value: unknown): string => (typeof value === 'string' ? value : '');
 const NO_EXIT_CODE = 4294967295;
 
-/** The user names the recorders give the session's own operator. */
+/**
+ * The user names the recorders give the session's own operator: placeholders,
+ * not names, so a row carrying one is labelled as unnamed (FST-1).
+ */
 const SELF_NAMES = new Set(['', 'you', 'native-session']);
 
 function toolArgs(event: AnyEvent): Record<string, unknown> {
@@ -988,6 +999,11 @@ interface Context {
   events: AnyEvent[];
   root: string;
   self: { id?: string; name?: string };
+  /**
+   * The session's human participants by account id: its owner and the
+   * authors of its user inputs (FST-1).
+   */
+  participants: ReadonlySet<string>;
   /** Session model at each event, sub-agent events left out. */
   models: string[];
   /** Operator identity → colour index (FST-4), filled in transcript order. */
@@ -1028,18 +1044,48 @@ function subagentModels(events: readonly AnyEvent[]): Map<string, string> {
   return out;
 }
 
+/** The account ids of the session's human participants (FST-1). */
+function sessionParticipants(events: readonly AnyEvent[], owner: string | undefined): Set<string> {
+  const out = new Set<string>();
+  const ownerId = (owner ?? '').trim();
+  if (ownerId) out.add(ownerId);
+  for (const event of events) {
+    if (str(event['type']) !== 'user_input') continue;
+    const userId = str(event['user_id']).trim();
+    if (userId) out.add(userId);
+  }
+  return out;
+}
+
+/** True when the session has a human participant other than the viewer. */
+function hasOtherParticipant(ctx: Context): boolean {
+  for (const id of ctx.participants) if (id !== ctx.self.id) return true;
+  return false;
+}
+
+/** The author of an input no one is named on: "Unknown", initials `?` (FST-1). */
+const UNKNOWN_OPERATOR_ID = '';
+
+/**
+ * A user input's author (FST-1): the viewer by account id; another account
+ * id is an operator; no account id is the viewer only while the session has
+ * no other human participant, and otherwise an operator named by its user
+ * name, or "Unknown". A display name never makes a row the viewer's.
+ */
 function humanAuthor(event: AnyEvent, ctx: Context): FeedAuthor {
   const userId = str(event['user_id']).trim();
-  const userName = str(event['user_name']).trim();
+  const rawName = str(event['user_name']).trim();
+  const userName = SELF_NAMES.has(rawName.toLowerCase()) ? '' : rawName;
   const isSelf =
-    (ctx.self.id !== undefined && userId === ctx.self.id) ||
-    (ctx.self.name !== undefined && userName === ctx.self.name) ||
-    (!userId && SELF_NAMES.has(userName.toLowerCase()));
+    (ctx.self.id !== undefined && ctx.self.id !== '' && userId === ctx.self.id) ||
+    (!userId && !hasOtherParticipant(ctx));
   if (isSelf) {
     return { role: 'self', name: 'You', initials: initialsOf(ctx.self.name ?? 'You') };
   }
-  const id = userId || userName;
-  return operatorAuthor(id, userName || userId, ctx);
+  if (!userId && !userName) {
+    return { ...operatorAuthor(UNKNOWN_OPERATOR_ID, 'Unknown', ctx), initials: '?' };
+  }
+  return operatorAuthor(userId || userName, userName || userId, ctx);
 }
 
 function operatorAuthor(id: string, name: string, ctx: Context): FeedAuthor {
@@ -1382,6 +1428,7 @@ export function toFeedItems(
     events: list,
     root: opts.workspaceRoot ?? detectWorkspaceRoot(list),
     self: opts.self ?? {},
+    participants: sessionParticipants(list, opts.owner),
     models: sessionModels(list),
     operatorIndex: new Map(),
     subagentModels: subagentModels(list),

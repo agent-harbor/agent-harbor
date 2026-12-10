@@ -4,14 +4,11 @@
  *
  * A feed row's human author (activity-feed-gui.md FST-1): a `user_input` is
  * the viewer's (`self`) by the viewer's account id; one with no account id is
- * the viewer's only while the session has no other human participant, and
- * otherwise an `operator` row, named "Unknown" when it carries no name. A
- * missing name is never proof that the viewer wrote it (FEED-5).
- *
- * The shared-session case is `it.fails`: today's `humanAuthor` reads an empty
- * `user_name` as the viewer's (WBG-M6 in
- * milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org). The fix flips it to
- * `it`.
+ * the viewer's only while the session has no other human participant (its
+ * owner and the authors of its inputs), and otherwise an `operator` row,
+ * named "Unknown" when it carries no name. A missing name, a recorder's
+ * placeholder name or the viewer's display name is never proof that the
+ * viewer wrote it (FEED-5).
  */
 
 import { describe, expect, it } from 'vitest';
@@ -38,9 +35,10 @@ function userInput(seconds: number, content: string, who: Record<string, unknown
 }
 
 /** The human rows of the feed, in order. */
-function humanRows(events: unknown[]): FeedItem[] {
+function humanRows(events: unknown[], owner?: string): FeedItem[] {
   const rows: FeedItem[] = [];
-  walkItems(toFeedItems(events, DEFAULT_VERBOSITY, { self: SELF }), item => {
+  const opts = { self: SELF, ...(owner === undefined ? {} : { owner }) };
+  walkItems(toFeedItems(events, DEFAULT_VERBOSITY, opts), item => {
     if (item.author.role === 'self' || item.author.role === 'operator') rows.push(item);
   });
   return rows;
@@ -52,7 +50,7 @@ describe('the author of an unattributed message (FST-1)', () => {
     expect(rows.map(row => row.author.role)).toEqual(['self', 'self']);
   });
 
-  it.fails('is not the viewer in a session another operator has joined', () => {
+  it('is not the viewer in a session another operator has joined', () => {
     const rows = humanRows([
       userInput(0, 'Run the tests', { user_id: SELF.id, user_name: SELF.name }),
       userInput(5, 'Use the staging database', ALICE),
@@ -60,5 +58,51 @@ describe('the author of an unattributed message (FST-1)', () => {
     ]);
     expect(rows.map(row => row.author.role)).toEqual(['self', 'operator', 'operator']);
     expect(rows[2]!.author.name).toBe('Unknown');
+    expect(rows[2]!.author.initials).toBe('?');
+  });
+
+  it('names an unattributed operator by its user name when it has one', () => {
+    const rows = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Skip the slow suite', { user_name: 'Dana Kim' }),
+    ]);
+    expect(rows.map(row => [row.author.role, row.author.name])).toEqual([
+      ['operator', 'Alice Moreau'],
+      ['operator', 'Dana Kim'],
+    ]);
+  });
+
+  it("reads a recorder's placeholder name as no name in a shared session", () => {
+    const rows = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Skip the slow suite', { user_name: 'native-session' }),
+      userInput(10, 'And the linter', { user_name: 'You' }),
+    ]);
+    expect(rows.map(row => [row.author.role, row.author.name])).toEqual([
+      ['operator', 'Alice Moreau'],
+      ['operator', 'Unknown'],
+      ['operator', 'Unknown'],
+    ]);
+  });
+
+  it("never makes a row the viewer's by the viewer's display name alone", () => {
+    const rows = humanRows([
+      userInput(0, 'Use the staging database', ALICE),
+      userInput(5, 'Skip the slow suite', { user_id: 'acct-other-99', user_name: SELF.name }),
+      userInput(10, 'Run the tests', { user_name: SELF.name }),
+    ]);
+    expect(rows.map(row => row.author.role)).toEqual(['operator', 'operator', 'operator']);
+    expect(rows[2]!.author.name).toBe(SELF.name);
+  });
+
+  it("counts the session's owner as a participant", () => {
+    // Another person owns the session: an unattributed input is not the viewer's.
+    const shared = humanRows([userInput(0, 'Run the tests')], ALICE.user_id);
+    expect(shared.map(row => [row.author.role, row.author.name])).toEqual([
+      ['operator', 'Unknown'],
+    ]);
+    // The viewer owns it and no one else has written: it is.
+    const own = humanRows([userInput(0, 'Run the tests')], SELF.id);
+    expect(own.map(row => row.author.role)).toEqual(['self']);
   });
 });
