@@ -1,0 +1,55 @@
+#+TITLE: The hosted platform has no browser sign-out route, so the invite page's "Sign in as" and =ah logout= cannot end a session
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0bd84ae1f, platform 863cec96bb (2026-12-07), branch =claude/wbg-m8-invite-another-account-a651zq= (685cd79c4)
+  :area: =platform/crates/ah-platform-api/src/lib.rs= (=auth_router=), =js-libs/rest-client/src/client.ts= (=signOutBrowser=), =crates/ah-cli/src/logout.rs= (=best_effort_remote_signout=)
+  :severity: medium (on a hosted deployment the invitation page's account switch, auth.md AUTH-46, always stops at "Could not sign out of <address>")
+  :END:
+
+* Observed
+
+  =auth_router= in =ah-platform-api= mounts sign-up, sign-in, refresh,
+  password reset, email verification, invitations, OAuth, device flow and
+  2FA routes, and no route that ends a browser session. Two clients call
+  one anyway, on different paths:
+
+  - The WebUI invitation page (WBG-M8): "Sign in as <invited email>" calls
+    the rest-client's =signOutBrowser=, =POST /api/v1/auth/logout= with the
+    session cookie and the =X-CSRF-Token= header, =redirect: 'manual'=. It
+    treats a 2xx, a 3xx (or the browser's opaque redirect) and a 401 as
+    signed out. Only ah-rest-server's hosted fixture router
+    (=crates/ah-rest-server/src/server.rs=, mounted when
+    =local_identity_fixtures_enabled=; handler =hosted_platform::logout=)
+    serves that path: it checks the CSRF header, deletes the session and
+    answers 303 clearing =__Host-ah_session= and =__Host-ah_csrf=.
+  - =ah logout= calls =POST /api/v1/auth/signout= with a JSON body
+    ={"refreshToken": …}= and treats any failure as "not confirmed"; its
+    comment says the platform does not implement the endpoint yet.
+
+  On a deployment served by =ah-platform-api= both calls answer 404. The
+  invitation page then stays and says it could not sign out (it never shows
+  sign-in over a live session), so the switch cannot complete.
+
+* Expected
+
+  One sign-out route on =ah-platform-api= that both clients use:
+
+  - for the browser: ends the cookie session named by =__Host-ah_session=
+    (CSRF-checked as every cookie mutation), clears both cookies, and
+    answers 2xx or a redirect; a request without a live session answers
+    2xx or 401;
+  - for the CLI: revokes the refresh token in the body.
+
+  The WebUI expects =POST /api/v1/auth/logout= (the path the fixture
+  router already serves). If the platform picks =/api/v1/auth/signout=
+  instead, move =signOutBrowser= and the fixture router to it in the same
+  change, so the three agree on one path.
+
+* Notes
+
+  Found while driving WBG-M8 (=milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org=);
+  recorded there as an open question under Outstanding Tasks. The page's
+  tests run over stand-in services; the rest-client's =signOutBrowser= is
+  covered by =js-libs/rest-client/src/client.test.ts= with a mocked fetch.
