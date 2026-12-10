@@ -272,6 +272,11 @@ impl SessionRunner {
             agent_env_vars: self.config.telemetry.env_pair().into_iter().collect(),
         };
 
+        // Capture the test command before the agent is launched: the agent can
+        // edit AGENTS.md, and verification runs the command it named at the start.
+        let test_command = verification::read_test_command(&self.config.workspace_dir)
+            .context("Failed to read the test command from AGENTS.md")?;
+
         info!(session_id = %session_id, "Creating ACP agent session");
 
         // Create and start session
@@ -321,7 +326,7 @@ impl SessionRunner {
         // Run verification
         let verification_results = if matches!(completion_reason, CompletionReason::Normal) {
             info!("Running automatic verification");
-            match self.run_verification() {
+            match self.run_verification(test_command) {
                 Ok(results) => {
                     info!(
                         tests_passed = results.tests_passed,
@@ -471,9 +476,10 @@ impl SessionRunner {
         }
     }
 
-    /// Run verification on the workspace.
-    fn run_verification(&self) -> Result<VerificationResults> {
-        let verifier = verification::Verifier::new(&self.config.workspace_dir);
+    /// Run verification on the workspace with the test command captured
+    /// before the agent was launched.
+    fn run_verification(&self, test_command: Option<String>) -> Result<VerificationResults> {
+        let verifier = verification::Verifier::new(&self.config.workspace_dir, test_command);
         verifier.verify()
     }
 

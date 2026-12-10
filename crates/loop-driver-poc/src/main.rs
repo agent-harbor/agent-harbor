@@ -434,10 +434,11 @@ async fn run_from_task_prompt(args: &Args, task: &str, agent: &AgentConfig) -> R
     // Print summary
     print_summary(&exit_status, &verification_results, false, false);
 
-    // Exit with appropriate code
+    // Exit with appropriate code. Tests that did not run (no verification
+    // results, or results whose tests were not run) are not passed.
     let exit_code = match exit_status.completion_reason {
         CompletionReason::Normal
-            if verification_results.as_ref().map(|r| r.tests_passed).unwrap_or(true) =>
+            if verification_results.as_ref().map(|r| r.tests_passed).unwrap_or(false) =>
         {
             0
         }
@@ -651,10 +652,11 @@ async fn run_from_status_file(
         result.milestone_completed,
     );
 
-    // Exit with appropriate code
+    // Exit with appropriate code. Tests that did not run (no verification
+    // results, or results whose tests were not run) are not passed.
     let exit_code = match result.exit_status.completion_reason {
         CompletionReason::Normal
-            if result.verification.as_ref().map(|r| r.tests_passed).unwrap_or(true)
+            if result.verification.as_ref().map(|r| r.tests_passed).unwrap_or(false)
                 && result.status_file_updated =>
         {
             0
@@ -702,6 +704,11 @@ async fn run_agent_session(
         task_manager_socket: None,
         agent_env_vars: Vec::new(),
     };
+
+    // Capture the test command before the agent is launched: the agent can
+    // edit AGENTS.md, and verification runs the command it named at the start.
+    let test_command = verification::read_test_command(&args.workspace)
+        .context("Failed to read the test command from AGENTS.md")?;
 
     info!(session_id = %session_id, "Creating ACP agent session");
 
@@ -752,7 +759,7 @@ async fn run_agent_session(
     // Run verification
     let verification_results = if matches!(completion_reason, CompletionReason::Normal) {
         info!("Running automatic verification");
-        match run_verification(&args.workspace) {
+        match run_verification(&args.workspace, test_command) {
             Ok(results) => {
                 info!(
                     tests_passed = results.tests_passed,
@@ -873,9 +880,13 @@ fn process_event(event: &SessionEvent, evidence: &mut EvidenceCollector) -> bool
     }
 }
 
-/// Run verification on the workspace.
-fn run_verification(workspace: &Path) -> Result<verification::VerificationResults> {
-    let verifier = Verifier::new(workspace);
+/// Run verification on the workspace with the test command captured before
+/// the agent was launched.
+fn run_verification(
+    workspace: &Path,
+    test_command: Option<String>,
+) -> Result<verification::VerificationResults> {
+    let verifier = Verifier::new(workspace, test_command);
     verifier.verify()
 }
 
@@ -907,7 +918,11 @@ fn print_summary(
 
     if let Some(results) = verification_results {
         println!("VERIFICATION RESULTS:");
-        println!("  Tests passed: {}", results.tests_passed);
+        if results.tests_run {
+            println!("  Tests passed: {}", results.tests_passed);
+        } else {
+            println!("  Tests passed: false (not run: no test command in AGENTS.md at the start)");
+        }
         println!("  Expected files exist: {}", results.expected_files_exist);
         println!("  Status file valid: {}", results.status_file_valid);
 

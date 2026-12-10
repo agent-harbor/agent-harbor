@@ -745,10 +745,16 @@ impl EvidenceCollector {
         summary.push_str("\n## Review Checklist\n\n");
 
         if let Some(results) = verification_results {
-            summary.push_str(&format!(
-                "- [{}] Tests passed\n",
-                if results.tests_passed { "x" } else { " " }
-            ));
+            if results.tests_run {
+                summary.push_str(&format!(
+                    "- [{}] Tests passed\n",
+                    if results.tests_passed { "x" } else { " " }
+                ));
+            } else {
+                summary.push_str(
+                    "- [ ] Tests passed (not run: no test command in AGENTS.md at the start)\n",
+                );
+            }
             summary.push_str(&format!(
                 "- [{}] Expected files exist\n",
                 if results.expected_files_exist {
