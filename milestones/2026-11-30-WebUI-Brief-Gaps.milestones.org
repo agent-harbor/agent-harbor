@@ -178,26 +178,49 @@
    :END:
 
 *** Deliverables
-    - [ ] The invite-accept page compares the signed-in account's email with the invitation's and, when they differ, shows both and offers "Sign in as <invited email>", which signs out and returns to the invitation with its token ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-46).
-    - [ ] An acceptance the server refuses because of the account shows the same state instead of a generic error.
-    - [ ] Its story, =pages-auth-inviteaccept--another-account=.
+    - [X] The invite-accept page compares the signed-in account's email with the invitation's and, when they differ, shows both and offers "Sign in as <invited email>", which signs out and returns to the invitation with its token ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-46).
+    - [X] An acceptance the server refuses because of the account shows the same state instead of a generic error.
+    - [X] Its story, =pages-auth-inviteaccept--another-account=.
     - [ ] The card names the organization, the inviter, the role and the invited email from =GET /api/v1/auth/invite/:token= ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-40), in both invite pages (=InviteAcceptView.tsx= here and the platform's =src/auth/InviteAcceptPage.tsx=). The platform's =InvitationDetailsResponse= (=crates/ah-platform-api/src/invitation_handlers.rs=) returns organization, role and email today; it gains the inviter's display name.
     - [ ] Both invite pages show AUTH-43's state for a token the server answers with 404 (a revoked invitation's) and AUTH-47's for an invitation whose =status= is =accepted=, each without an accept action ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-43, AUTH-47).
 
 *** Verification
     - test_name: an_invitation_for_another_email_offers_to_switch_account
+      file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
       description: Invitation details for alice@example.com while signed in as bob@example.com; the VM exposes the mismatch with both emails and a switch action whose target keeps the token. Control: signed in as alice@example.com, Accept invitation is the primary action.
-      status: pending
+      status: passing 2026-12-10 on 3cbd78e63 (=yarn workspace ah-webui-ssr-sidecar run test:run src/pages/auth/__tests__/=); failing on agents 0bd84ae1f before the change (=vm.load is not a function=: no account-mismatch state)
     - test_name: an_invitation_names_its_organization_inviter_and_role
+      file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
       description: Invitation details for Acme Corp, role Member, inviter Jane Smith, email alice@example.com; the card shows all four before the accept action. Control: an expired invitation shows the expired state, a 404 the invalid-link state and an accepted invitation the already-accepted state, none with an accept action.
-      status: pending
+      status: passing 2026-12-10 on 3cbd78e63 for the open repository's page (=InviteAcceptView=); failing on agents 0bd84ae1f before the change (heading "Join an organization", no details). The platform's =InviteAcceptPage.tsx= is not covered (left open below)
+    - test_name: a_refused_acceptance_under_another_account_shows_the_switch_state
+      file: webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx
+      description: The account is unknown at load; the server refuses Accept and the account is then bob@example.com: the VM shows the mismatch state with the switch action. Control: a refusal while signed in as alice@example.com stays the server's error.
+      status: passing 2026-12-10 on 3cbd78e63; failing on agents 0bd84ae1f before the change
+
+*** Implementation Details
+    - The VM (=createInviteAcceptPageVM=) gains =load=, called by =InviteAcceptPageView= on mount: it reads the invitation (=services.invitationDetails=, =GET /api/v1/auth/invite/:token=) and the signed-in address (=services.signedInEmail=, =GET /api/v1/user/me=) together. Its states are =loading= (details skeleton, AUTH-41), =idle= / =submitting= (AUTH-40 card and Accept), =other-account= / =switching= (AUTH-46), =invalid= (no token or 404, AUTH-43), =expired= (AUTH-44), =accepted= (AUTH-47), =error=, =success=. =primaryAction= is =accept=, =switch-account= or none.
+    - Addresses compare case-insensitively after trimming. A pending invitation whose address differs from a known signed-in one is =other-account=; signed out (or unknown) keeps Accept, since the server accepts for the invited address.
+    - "Sign in as <invited email>" calls =services.signOut= (rest-client =signOutBrowser=, =POST /api/v1/auth/logout= with the CSRF header and =redirect: 'manual'=) and then loads =/auth/login?invite=<token>= with =window.location.replace= (the route's =leave=), so the app keeps nothing of the account it left and sign-in returns to the invitation. A sign-out the server does not confirm keeps the page and says so, as the sign-out page does.
+    - A refused acceptance re-reads the signed-in address; when the details are known and the address is another one, the page shows =other-account= instead of the server's reason (the server today accepts by the invitation's address and has no account refusal of its own, so this covers an account changed since load or unknown at load).
+    - =lookUpInvitation= (=pages/auth/invitation-details.ts=) maps 404 to =not-found=, 410 to =expired=, any other failure or a payload missing the organization, email, role or a known status to =unavailable= (the page then offers Accept without details). The inviter is drawn when the server sends =inviterName=; without it the card reads "You've been invited to join <organization> as <role>".
+    - Stories: =DetailsLoading=, =RefusedAcceptance=, =RevokedInvitation=, =AlreadyAccepted= and =AnotherAccount= (=pages-auth-inviteaccept--another-account=) are new; =ExpiredInvitation= now shows the expired state at load, without pressing Accept.
 
 *** Key Source Files
-    - webui/app/src/pages/auth/invite-accept-page-vm.ts - =signInHref=, the page's states.
-    - webui/shared/src/components/sign-in/InviteAcceptView.tsx - the card.
+    - webui/app/src/pages/auth/invite-accept-page-vm.ts - the page's states, =load=, =accept=, =switchAccount=, =switchAccountHref=.
+    - webui/app/src/pages/auth/invitation-details.ts - the invitation lookup and its parsing, address comparison, the role label.
+    - webui/app/src/pages/auth/services.ts, live-services.ts - =invitationDetails=, =signedInEmail=, =signOut=.
+    - webui/app/src/stand-ins/auth.ts - the stand-in invitation, signed-in address and sign-out.
+    - webui/shared/src/components/sign-in/InviteAcceptView.tsx - the card and each state.
+    - webui/app/src/stories/auth/InviteAcceptPage.stories.tsx - the page's stories.
+    - js-libs/rest-client/src/client.ts, types.ts - =getInvitationDetails=, =signOutBrowser=, =InvitationDetailsResponse=.
+    - webui/app/src/pages/auth/__tests__/invite-accept-page.test.tsx, invitation-details.test.ts - the tests.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's VM, which has no account-mismatch state.
+    - [X] Write the test above first; it fails on today's VM, which has no account-mismatch state.
+    - [ ] Platform half (platform repository, not done in this change): =src/auth/InviteAcceptPage.tsx= names the organization, inviter, role and email and shows the 404 and accepted states; =InvitationDetailsResponse= (=crates/ah-platform-api/src/invitation_handlers.rs=) gains the inviter's display name (=inviterName=). The open page already draws =inviterName= when present.
+    - [ ] The WebUI Playwright/e2e suites and the Storybook screenshot captures of the new stories (they need the served stack), and =src/stories/__tests__/auth-stories.test.tsx=, which needs =ah= for its recordings: run on a fleet host.
+    - [ ] Question for the owner: which endpoint ends a hosted browser session? The page calls =POST /api/v1/auth/logout=, which ah-rest-server's hosted-platform routes serve; ah-platform-api has no browser sign-out route (=ah logout= notes that =/api/v1/auth/signout= is not implemented). Where it is absent, "Sign in as" reports that it could not sign out instead of showing sign-in over a live session. auth.md AUTH-46 says "signs out" without naming the route.
 
 ** WBG-M9: The leaderboard sorts, filters by task type, and tells a failed read from an empty one
    :PROPERTIES:
