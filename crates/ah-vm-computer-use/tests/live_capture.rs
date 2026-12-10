@@ -35,6 +35,8 @@ fn live_capture_when_configured() {
             si.name,
             fb.rgba.len()
         );
+        // Which of the advertised encodings (ZRLE, then Raw) the server chose.
+        eprintln!("live capture encodings: {}", client.last_update_encodings());
         return;
     }
 
@@ -44,7 +46,10 @@ fn live_capture_when_configured() {
         let mut tart_vnc = tart::run_vnc(&vm).expect("tart run --vnc-experimental");
         let capture = (|| {
             let mut client = VncClient::connect(&tart_vnc.url)?;
-            client.capture_framebuffer()
+            let fb = client.capture_framebuffer()?;
+            // Which of the advertised encodings (ZRLE, then Raw) the server chose.
+            eprintln!("live capture encodings: {}", client.last_update_encodings());
+            Ok::<_, ah_vm_computer_use::RfbError>(fb)
         })();
         // Always try to stop the VM we started, regardless of capture outcome.
         let _ = tart_vnc.child.kill();

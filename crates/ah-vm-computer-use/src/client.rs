@@ -11,7 +11,7 @@ use crate::error::{Result, RfbError};
 use crate::input::{self, InputEvent, MouseButton};
 use crate::rfb::{
     self, CLIENT_ENCODINGS, Framebuffer, FramebufferDecoder, PixelFormat, SECURITY_VNC_AUTH,
-    ServerInit,
+    ServerInit, UpdateEncodings,
 };
 use crate::url::VncUrl;
 use std::io::{Read, Write};
@@ -136,6 +136,13 @@ impl<S: Read + Write> VncClient<S> {
         self.decoder
             .read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)?;
         Ok(fb)
+    }
+
+    /// The encodings the server used for the rectangles of the last captured
+    /// update (see [`UpdateEncodings`]): how to see whether a server chose
+    /// ZRLE or fell back to Raw.
+    pub fn last_update_encodings(&self) -> UpdateEncodings {
+        self.decoder.last_update_encodings()
     }
 
     /// Encode an input sequence onto the stream, in order, and flush.
@@ -323,6 +330,10 @@ mod tests {
         assert_eq!(
             client.capture_framebuffer().unwrap().rgba,
             vec![0, 0, 255, 255]
+        );
+        assert_eq!(
+            client.last_update_encodings(),
+            UpdateEncodings { raw: 0, zrle: 1 }
         );
     }
 

@@ -503,6 +503,23 @@ fn read_rect_header<R: Read>(r: &mut R) -> Result<RectHeader> {
     })
 }
 
+/// How many rectangles of one `FramebufferUpdate` the server sent in each
+/// encoding. RFB has the server choose an encoding per rectangle from the
+/// client's list, so this is how a client sees which one a server uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpdateEncodings {
+    /// Rectangles in Raw.
+    pub raw: u16,
+    /// Rectangles in ZRLE.
+    pub zrle: u16,
+}
+
+impl std::fmt::Display for UpdateEncodings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ZRLE {} rects, Raw {} rects", self.zrle, self.raw)
+    }
+}
+
 /// Decodes the `FramebufferUpdate` messages of **one connection**.
 ///
 /// It holds the state an encoding keeps between rectangles: ZRLE's zlib
@@ -517,6 +534,7 @@ fn read_rect_header<R: Read>(r: &mut R) -> Result<RectHeader> {
 #[derive(Debug)]
 pub struct FramebufferDecoder {
     zrle: zrle::ZrleDecoder,
+    last_update: UpdateEncodings,
 }
 
 impl Default for FramebufferDecoder {
@@ -530,7 +548,15 @@ impl FramebufferDecoder {
     pub fn new() -> Self {
         FramebufferDecoder {
             zrle: zrle::ZrleDecoder::new(),
+            last_update: UpdateEncodings::default(),
         }
+    }
+
+    /// The encodings of the rectangles in the most recent update this decoder
+    /// read (all zero before the first, and counting only the rectangles read
+    /// before an error).
+    pub fn last_update_encodings(&self) -> UpdateEncodings {
+        self.last_update
     }
 
     /// Read a `FramebufferUpdate` message and apply every rectangle into `fb`,
@@ -550,6 +576,7 @@ impl FramebufferDecoder {
         let num_rects = read_u16(r)?;
         let area_limit = MAX_UPDATE_AREA_FACTOR * u64::from(fb.width) * u64::from(fb.height);
         let mut area = 0u64;
+        self.last_update = UpdateEncodings::default();
         for _ in 0..num_rects {
             let header = read_rect_header(r)?;
             // An encoding the client never advertised (a pseudo-encoding's
@@ -566,8 +593,14 @@ impl FramebufferDecoder {
                 )));
             }
             match encoding {
-                Encoding::Raw => decode_raw_rect(r, pf, &header, fb)?,
-                Encoding::Zrle => self.zrle.decode_rect(r, pf, &header, fb)?,
+                Encoding::Raw => {
+                    self.last_update.raw += 1;
+                    decode_raw_rect(r, pf, &header, fb)?;
+                }
+                Encoding::Zrle => {
+                    self.last_update.zrle += 1;
+                    self.zrle.decode_rect(r, pf, &header, fb)?;
+                }
             }
         }
         Ok(num_rects)
@@ -966,6 +999,40 @@ mod tests {
             wire.extend_from_slice(&v.to_be_bytes());
         }
         wire.extend_from_slice(&encoding.to_be_bytes());
+    }
+
+    /// The decoder reports how many rectangles of the last update the server
+    /// sent in each encoding, so a live run can show which one it chose.
+    #[test]
+    fn last_update_counts_rectangles_per_encoding() {
+        use super::zrle::wire;
+        let pf = PixelFormat::rgba_32();
+        let mut dec = FramebufferDecoder::new();
+        assert_eq!(dec.last_update_encodings(), UpdateEncodings::default());
+        // A ZRLE rect at (0,0) and a Raw rect at (1,0) in one update.
+        let mut msg = wire::update(&[(0, 0, 1, 1, wire::stored(true, &[1, 0, 0, 255]))]);
+        msg[3] = 2;
+        rect_header(&mut msg, 1, 0, 1, 1, 0);
+        msg.extend_from_slice(&[0, 0, 255, 0]);
+        let mut fb = Framebuffer::new(2, 1);
+        dec.read_framebuffer_update(&mut Cursor::new(msg), &pf, &mut fb).unwrap();
+        assert_eq!(
+            dec.last_update_encodings(),
+            UpdateEncodings { raw: 1, zrle: 1 }
+        );
+        // The next update replaces the counts rather than adding to them.
+        let mut raw_only = vec![0u8, 0, 0, 1];
+        rect_header(&mut raw_only, 0, 0, 2, 1, 0);
+        raw_only.extend_from_slice(&[0u8; 8]);
+        dec.read_framebuffer_update(&mut Cursor::new(raw_only), &pf, &mut fb).unwrap();
+        assert_eq!(
+            dec.last_update_encodings(),
+            UpdateEncodings { raw: 1, zrle: 0 }
+        );
+        assert_eq!(
+            UpdateEncodings { raw: 1, zrle: 2 }.to_string(),
+            "ZRLE 2 rects, Raw 1 rects"
+        );
     }
 
     /// RFC 6143 §7.6 lets a server send SetColourMapEntries (1), Bell (2) and
