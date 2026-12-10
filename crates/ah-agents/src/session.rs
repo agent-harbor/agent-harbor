@@ -322,4 +322,108 @@ mod tests {
             outside_marker
         );
     }
+
+    /// Lists the entry paths of a session archive, with `./` prefixes
+    /// dropped, so a test can assert what an export carries.
+    fn archive_entry_paths(archive_path: &Path) -> Vec<std::path::PathBuf> {
+        let mut archive = Archive::new(GzDecoder::new(File::open(archive_path).unwrap()));
+        archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .components()
+                    .filter(|c| !matches!(c, Component::CurDir))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Adapter contract (how-to-add-support-for-new-agents.md § 5.2): an
+    /// export leaves out every file `credential_paths()` names. Claude's
+    /// list names `.claude/.credentials.json`, and its export archives
+    /// `~/.claude`, so the archive must not hold `.credentials.json`,
+    /// while it still holds the session state beside it.
+    #[cfg(feature = "claude")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn claude_session_export_leaves_out_credential_files() {
+        use crate::claude::ClaudeAgent;
+        use crate::traits::AgentExecutor;
+
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let config_dir = home.join(".claude");
+        fs::create_dir_all(config_dir.join("projects")).unwrap();
+        write(config_dir.join(".credentials.json"), r#"{"secret":"home"}"#).unwrap();
+        write(config_dir.join("projects/session.jsonl"), "{}\n").unwrap();
+
+        let agent = ClaudeAgent::new();
+        assert!(
+            agent.credential_paths().contains(&std::path::PathBuf::from(".claude/.credentials.json")),
+            "test premise: Claude names .claude/.credentials.json as a credential path"
+        );
+        let archive_path = agent.export_session(home).await.unwrap();
+
+        let entries = archive_entry_paths(&archive_path);
+        assert!(
+            entries.contains(&std::path::PathBuf::from("projects/session.jsonl")),
+            "export must still carry the session state; entries: {entries:?}"
+        );
+        assert!(
+            !entries.contains(&std::path::PathBuf::from(".credentials.json")),
+            "export must leave out the credential file; entries: {entries:?}"
+        );
+    }
+
+    /// Adapter contract (§ 5.2): an import refuses an entry at a path
+    /// `credential_paths()` names, so an archive cannot replace the
+    /// session's credential. The import fails and the credential the
+    /// destination already holds is unchanged.
+    #[cfg(feature = "claude")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn claude_session_import_refuses_credential_files() {
+        use crate::claude::ClaudeAgent;
+        use crate::traits::AgentExecutor;
+        use tar::Header;
+
+        let temp = TempDir::new().unwrap();
+        let archive_path = temp.path().join("claude-session.tar.gz");
+        {
+            let encoder =
+                GzEncoder::new(File::create(&archive_path).unwrap(), Compression::default());
+            let mut tar = Builder::new(encoder);
+            for (name, payload) in [
+                ("./.credentials.json", &br#"{"secret":"from-archive"}"#[..]),
+                ("./projects/session.jsonl", &b"{}\n"[..]),
+            ] {
+                let mut header = Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o600);
+                header.set_cksum();
+                tar.append_data(&mut header, name, payload).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        let home = temp.path().join("home");
+        let credential = home.join(".claude/.credentials.json");
+        fs::create_dir_all(credential.parent().unwrap()).unwrap();
+        write(&credential, r#"{"secret":"original"}"#).unwrap();
+
+        let result = ClaudeAgent::new().import_session(&archive_path, &home).await;
+        assert!(
+            result.is_err(),
+            "import must refuse an archive that holds a credential file"
+        );
+        assert_eq!(
+            fs::read_to_string(&credential).unwrap(),
+            r#"{"secret":"original"}"#,
+            "the destination's credential must be unchanged"
+        );
+    }
 }
