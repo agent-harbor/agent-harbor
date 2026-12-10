@@ -1,0 +1,61 @@
+#+TITLE: FM6 plans the answering-timeline knobs with shapes Agent-Question-Automation has since replaced (`--auto-draft on|off`, `--drafter`, `[manager_agent.autonomy]`)
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org, specs/Agent-Question-Automation.md
+  :kind: stale
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Question-Automation.md vs milestones FM6
+  :END:
+
+* Observed
+  =specs/Agent-Question-Automation.md= § "The answering timeline" (☐ Proposed),
+  lines 530-562@0abed1535a:
+  - "The operator removed the =manager.drafter= choice between a
+    campaign-manager fork and a fresh agent (approved 2026-11-27 by ZK
+    (ah-manager-questions q2))."
+  - Table: =manager.auto-draft= — =--auto-draft <comma-set>= / =AH_AUTO_DRAFT=,
+    "category set, as =auto-answer=", default "engine-derived" (=all= under
+    agent-harbor/manager-harness, =none= under native);
+    =manager.time-to-prepare-draft= — "duration or =off=", default =1m=;
+    =manager.time-to-answer= — "duration, =off=, or =auto=".
+
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= FM6
+  deliverable, line 1794@0abed1535a: "Add =--auto-draft <on|off>=,
+  =--time-to-prepare-draft <duration|auto>= ..., =--time-to-answer
+  <duration|auto>=, and =--drafter <campaign-manager|fresh-agent>= to
+  =crates/ah-cli/src/common_agent_flags.rs= and =[manager_agent.autonomy]=
+  config ..., where =--auto-draft= defaults to =on= for Manager-driven
+  campaigns and =off= for standalone CLI launches." Line 1786 also names
+  =--drafter=.
+
+  Nothing is implemented yet (=rg -l 'auto-draft|time-to-prepare-draft|timeToPrepareDraft' crates js-libs=
+  finds only prompt text in =ah-manager-agent/src/decision/{situation,prompt}.rs=),
+  so the planned work will be built from the milestone's shapes.
+
+* Expected
+  FM6 builds what the spec specifies: =auto-draft= as a category set under
+  =[manager]= with an engine-derived default, no =--drafter=,
+  =time-to-prepare-draft= accepting a duration or =off= (not =auto=), and
+  =time-to-answer= also accepting =off=.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the AQA section
+  and FM6 (lines 1786-1800) of the milestones file; searched =issues/= for
+  =auto-draft= and =drafter= (no hit).
+
+* Suggested direction
+  Update the FM6 deliverable text to the spec (the spec carries the later
+  operator decision of 2026-11-27).
+
+* Related
+  specs/Manager-Agent.md (FM-AREQ8, the answering timeline), specs/Configuration.md
+  (line ~2541 =auto-draft = ["all"]=), milestones/2026-11-27-AH-Manager-Questions.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Document check: grep FM6 for =--drafter= and
+  =<on|off>=; expected none after the fix. When FM6 lands, a CLI parse test in
+  =crates/ah-cli= that =--auto-draft questions,feedback= parses and
+  =--auto-draft on= is refused, and that =[manager] auto-draft= is read.

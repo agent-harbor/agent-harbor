@@ -1,0 +1,72 @@
+#+TITLE: A `confirm: true` answer to a held permission gate may choose "allow always", which Agent-Question-Automation forbids and REST API.md allows
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Question-Automation.md, specs/REST-Service/API.md, crates/ah-rest-server/src/handlers/session_question_answer.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Question-Automation.md vs ah-rest-server session_question_answer
+  :END:
+
+* Observed
+  =specs/Agent-Question-Automation.md= § "Answering a permission gate", rule 3,
+  lines 377-381@0abed1535a: "an answer whose first word is an approval ...
+  approves it once: it selects the =allow_once= option. An approval never
+  selects =allow_always=, which grants more than this gate, unless the answer
+  names it (rule 1), so at a gate that offers no =allow_once= it falls to
+  rule 4" (rule 4: "releases nothing ... the gate stays open for the
+  operator"). AQA-AREQ1, line 667: for a permission gate "=confirm= and the
+  chosen option [are] mapped by § Answering a permission gate
+  (=gate_option_for=)".
+
+  =specs/REST-Service/API.md= proposed amendment of 2026-11-30 under
+  § "Answer a held question", lines 6238-6241@0abed1535a: "=true= chooses the
+  gate's =allow_once= option, or else another option that allows ... An
+  approval never chooses =allow_always= ahead of =allow_once=." So at a gate
+  with no =allow_once= a =confirm: true= chooses =allow_always=.
+
+  The code follows API.md, not AQA:
+  =crates/ah-rest-server/src/handlers/session_question_answer.rs= =answer_text=
+  lines 103-124@0abed1535a picks =AllowOnce=, else any option whose kind
+  =allows()= (so =AllowAlways=); with no permission kinds at all it picks the
+  first option for =true= and the second option for =false=. Its unit test
+  =an_approval_never_picks_allow_always_ahead_of_allow_once= asserts a gate
+  offering only "Always" is answered "Always". It does not call
+  =blocking_question_bridge::gate_option_for= (which, by =verdict_option=,
+  never returns =AllowAlways= for an approval).
+
+  API.md line ~7771 says =ah inbox approve= uses this route with =confirm=,
+  including under a Manager token, so the same path carries Manager
+  approvals, which AQA rule 3 is written for.
+
+* Expected
+  One rule. Per AQA (the owner of the gate mapping): a bare approval never
+  grants =allow_always=; at a gate without =allow_once= it is refused
+  (AQA-AREQ2 =answer_not_recognized=) and the gate stays open.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the AQA and
+  API.md sections cited, =session_question_answer.rs= (whole file),
+  =blocking_question_bridge.rs= lines 205-310 (=answer_selection=,
+  =gate_option_for=, =verdict_option=).
+
+* Suggested direction
+  Either map =confirm= through =gate_option_for= (fail closed, as AQA says)
+  and amend API.md, or amend AQA rule 3 to allow the fallback for an
+  explicit =confirm= by a person while keeping it closed for Manager answers.
+  Failing closed is the safer choice; a person who wants "always" can name
+  that option by id (AQA-AREQ4).
+
+* Related
+  issues/2026-11-24-a-persons-answer-to-a-held-question-from-the-webui-is-never-delivered.org
+  (open; its plan says gate answers go "via =gate_option_for=");
+  issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org (resolved).
+
+* Confirmation
+  Not yet confirmed. Unit test in =session_question_answer.rs= tests: options
+  =[{id:"a", label:"Always", permission: allow_always}, {id:"r", label:"Reject", permission: reject_once}]=,
+  answer ={"confirm": true}=. Expected per AQA: =answer_text= returns =Err=
+  (route answers =accepted: false=, =answer_not_recognized=); actual: ="Always"=.
+  Exact comparison; any platform.

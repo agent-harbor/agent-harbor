@@ -1,0 +1,51 @@
+#+TITLE: Agent-Request-Fixtures and agent-requests/README.md name the wrong file for the agent_archive_dir_for change-point resolver
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Request-Fixtures.md, agent-requests/README.md, tests/e2e-tests/acp-client-runs-scenario/src/version_matrix.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Request-Fixtures.md vs tests/e2e-tests/acp-client-runs-scenario
+  :END:
+
+* Observed
+  =specs/Agent-Request-Fixtures.md= § "Change-point corpus model (rolling window)",
+  "Resolution" bullet (lines 164-170@0abed1535a): "The record-arm resolver
+  =agent_archive_dir_for=
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs=)
+  implements this against the chronological Nix window order."
+  =agent-requests/README.md= lines 53-55@0abed1535a say the same.
+
+  Code: =pub fn agent_archive_dir_for= is defined in
+  =tests/e2e-tests/acp-client-runs-scenario/src/version_matrix.rs= line 545@0abed1535a,
+  with the window logic in =resolve_change_point= (line 524).
+  =session_file_ahr_agreement.rs= only imports and calls it
+  (=use acp_client_runs_scenario::version_matrix::{ResolvedAgentLaunch, agent_archive_dir_for};=
+  at line 45; calls at lines 5934, 5953, 6050). Search:
+  =rg -n 'fn agent_archive_dir_for' tests/ crates/ -g '*.rs'= finds only version_matrix.rs.
+
+* Expected
+  The spec and the fixture README should point readers to the definition
+  (=src/version_matrix.rs=, =agent_archive_dir_for= / =resolve_change_point=), not
+  to a caller.
+
+* Evidence
+  Inferred by reading at 0abed1535a. Nothing was run. Read: the spec section,
+  agent-requests/README.md, version_matrix.rs lines 520-575, and the =rg= results
+  above.
+
+* Suggested direction
+  Change both references to
+  =tests/e2e-tests/acp-client-runs-scenario/src/version_matrix.rs=. This changes
+  only documentation.
+
+* Related
+  issues/2026-11-30-the-agent-archive-coverage-gate-passes-versions-whose-tool-schema-was-never-captured-by-resolving-them-to-an-older-archive.org (same section, different defect).
+
+* Confirmation
+  Not yet confirmed. Test idea: in a doc-path check, for each "=<symbol>= (=<path>=)"
+  pair in specs/Agent-Request-Fixtures.md, assert that =rg -n "fn <symbol>\b" <path>=
+  matches. Expected: a match. Actual: no match for =agent_archive_dir_for= in
+  =session_file_ahr_agreement.rs=. Exact match, any platform.

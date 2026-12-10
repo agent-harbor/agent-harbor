@@ -1,0 +1,47 @@
+#+TITLE: Breakage-Ingestion-API § Placement says the client feature adds uuid, § Implementation and Cargo.toml say it does not
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Breakage-Ingestion-API.md, crates/ah-breakage-report/Cargo.toml
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Breakage-Ingestion-API.md vs crates/ah-breakage-report
+  :END:
+
+* Observed
+  =specs/Breakage-Ingestion-API.md= § Placement (lines 269-270@0abed1535a): "The
+  =client= feature adds =reqwest=, =tokio=, =uuid= and the outbox."
+
+  The same spec's § Implementation (lines 2396-2400@0abed1535a): "The feature adds the
+  optional dependencies =ah-config-types=, =reqwest=, =tokio= and =rand= and nothing
+  else; =uuid= was not needed, since the installation id is the service's to draw".
+
+  =crates/ah-breakage-report/Cargo.toml= line 30@0abed1535a:
+  =client = ["dep:ah-config-types", "dep:rand", "dep:reqwest", "dep:tokio"]=. No
+  =uuid= dependency (=rg -n uuid crates/ah-breakage-report/Cargo.toml= finds nothing).
+  =tests/dependency_closure.rs= pins this split.
+
+* Expected
+  One statement of the =client= feature's dependency set. The code and § Implementation
+  agree (=ah-config-types=, =rand=, =reqwest=, =tokio=). § Placement still has the
+  pre-BI5 plan.
+
+* Evidence
+  Inferred by reading at 0abed1535a. Nothing was run. Read: the two spec passages and
+  crates/ah-breakage-report/Cargo.toml.
+
+* Suggested direction
+  Update § Placement to name =ah-config-types=, =rand=, =reqwest= and =tokio=, or point
+  it to § Implementation. This changes only the spec.
+
+* Related
+  milestones/2026-10-23-Breakage-Ingestion-API.milestones.org BI5.
+
+* Confirmation
+  Not yet confirmed. Test idea: extend =crates/ah-breakage-report/tests/dependency_closure.rs=
+  with a check that reads the spec's § Placement sentence and compares the named crates
+  with the =client= feature's =dep:= list in Cargo.toml. Expected: equal sets. Actual:
+  the spec names =uuid= and omits =ah-config-types= and =rand=. Exact set comparison,
+  any platform.

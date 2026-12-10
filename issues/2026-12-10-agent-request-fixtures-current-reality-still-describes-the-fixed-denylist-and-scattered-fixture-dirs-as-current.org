@@ -1,0 +1,71 @@
+#+TITLE: Agent-Request-Fixtures § "Current Reality" still describes the fixed four-field denylist and the scattered fixture directories as current
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Request-Fixtures.md, crates/llm-api-proxy/src/scenario/mod.rs, agent-requests/
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Request-Fixtures.md vs crates/llm-api-proxy (scenario fixtures)
+  :END:
+
+* Observed
+  =specs/Agent-Request-Fixtures.md= § "Current Reality (what exists, and the flaw)"
+  (lines 42-67@0abed1535a) describes, in the present tense:
+
+  - "Captured requests live under multiple =agent-requests/= roots — e.g.
+    =crates/llm-api-proxy/agent-requests/...=, =crates/ah-tui/agent-requests/...=, a
+    top-level =agent-requests/codex/*/request.json=, and
+    =tests/e2e-tests/acp-client-runs-scenario/agent-requests/...=" (lines 44-48);
+  - "=save_agent_request= ... (≈=:932-1023=) ... writes only if the parsed existing
+    file differs (=existing_value == stable_content= at ≈=:1006=)" (lines 50-55);
+  - "The only normalization is a 4-field denylist
+    =MASKED_REQUEST_FIELDS = [messages, metadata, max_tokens, stream]= (≈=:903-911=)
+    ... the =system= prompt is not masked ... Net: the fixture is rewritten
+    constantly" (lines 56-63);
+  - "=save_agent_request= simply does not use them today" (line 67).
+
+  The code at 0abed1535a is the fixed state the spec's § Design describes:
+
+  - =crates/llm-api-proxy/src/scenario/mod.rs=: =canonical_tool_definitions=
+    (line 1502), =canonicalize_json_value= (line 1300, =STRIPPED_TOOL_FIELDS =
+    ["cache_control"]= at 1291), =write_tool_definitions_fixture= (line 1544, compares
+    the canonicalized tool set and rewrites iff it differs), =agent_requests_base_dir=
+    (line 1642), =save_agent_request= at line 2660 (not ≈932).
+  - =rg -n 'MASKED_REQUEST_FIELDS|stable_content' crates/llm-api-proxy/src= finds
+    nothing.
+  - =find . -type d -name agent-requests= (excluding =target=, =node_modules=) finds
+    only the repo-level =./agent-requests=; the per-crate and e2e roots are gone.
+  - =DeclaredTools::from_request_payload=, =tool_entry_name= and
+    =canonical_capability_name= are at =tool_profiles.rs= lines 3867, 4039 and 4181,
+    not ≈2409/2421/2504.
+
+  =milestones/Agent-Request-Fixtures.milestones.org= records M0-M2 as completed
+  ("Initiative complete") and M0's deliverable as "replacing the 4-field denylist +
+  full-body equality in =save_agent_request=".
+
+* Expected
+  Per the spec's own § Design ("A fixture is the canonicalized tool definitions",
+  "Consolidated storage & capture"), which the code implements, the spec should
+  describe that state as current. The section titled "Current Reality" describes a
+  state that the completed M0/M1 milestones removed.
+
+* Evidence
+  Inferred by reading at 0abed1535a. Nothing was run. Read: the spec,
+  =crates/llm-api-proxy/src/scenario/mod.rs= (lines 1280-1680, 2660),
+  =crates/llm-api-proxy/src/scenario/tool_profiles.rs= (function locations),
+  =agent-requests/=, the milestones file.
+
+* Suggested direction
+  Rename the section to "History (before M0/M1)" or rewrite it in the past tense,
+  and drop or update the stale ≈line references. This changes only the spec text.
+
+* Related
+  specs/Agent-Request-Fixtures.md § Design; milestones/Agent-Request-Fixtures.milestones.org M0, M1.
+
+* Confirmation
+  Not yet confirmed. Test idea: a doc-lint check in the spec-link checker that every
+  backticked Rust identifier the spec names in present tense (=MASKED_REQUEST_FIELDS=,
+  =stable_content=) resolves with =rg -w= under =crates/llm-api-proxy/src=. Expected:
+  resolves. Actual: no match. One assertion per identifier, exact match, any platform.
