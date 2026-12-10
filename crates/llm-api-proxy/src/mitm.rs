@@ -5818,11 +5818,30 @@ pub(crate) fn ensure_route_origin(route: &MitmRoute, upstream_url: &reqwest::Url
     Ok(())
 }
 
+/// The path of a request target as the provider receives it, the path every
+/// endpoint decision (inference, backend support, Responses) is made on.
+///
+/// [`upstream_url`] resolves the target's dot segments (`.`, `..` and their
+/// percent-encoded spellings such as `%2e`) before the request is sent, so
+/// they are resolved here too: an origin-form target (what every agent sends)
+/// is resolved against a placeholder origin, by the same WHATWG URL rules
+/// (<https://url.spec.whatwg.org/#path-state>, RFC 3986 §5.2.4). Trailing
+/// slashes are dropped, since `/v1/messages/.` resolves to `/v1/messages/`.
+/// Judged on the raw spelling, `POST /v1/messages/.` was not inference and
+/// skipped secret shielding and the spend gate while the provider answered
+/// it (issue 2026-11-15, `specs/Active-Proxy.md` § "Transformation ordering
+/// with secret shielding", `specs/Spend-Circuit-Breakers.md` § "Boundary 1").
 fn request_path(target: &str) -> String {
-    reqwest::Url::parse(target)
-        .ok()
+    let resolved = reqwest::Url::parse(target)
+        .or_else(|_| {
+            reqwest::Url::parse("http://request-path.invalid/").and_then(|base| base.join(target))
+        })
         .map(|url| url.path().to_string())
-        .unwrap_or_else(|| target.split('?').next().unwrap_or(target).to_string())
+        .unwrap_or_else(|_| target.split('?').next().unwrap_or(target).to_string());
+    match resolved.trim_end_matches('/') {
+        "" => "/".to_string(),
+        path => path.to_string(),
+    }
 }
 
 /// Provider control-plane calls that a deterministic backend must answer before
@@ -13755,6 +13774,364 @@ data: [DONE]
         }
         // Corrupt stream fails to decode (so strict can fail closed).
         assert!(BodyCodec::Gzip.decode(b"\x00\x01not a gzip stream").is_none());
+    }
+
+    /// Spellings of `POST /v1/messages` with dot segments, literal and
+    /// percent-encoded. Each resolves (RFC 3986 §5.2.4; WHATWG URL path
+    /// parsing, <https://url.spec.whatwg.org/#single-dot-path-segment>) to
+    /// `/v1/messages` or `/v1/messages/`, and the MITM forwards each to the
+    /// provider at that resolved path, so each is an inference request.
+    const DOT_SEGMENT_MESSAGES_TARGETS: &[&str] = &[
+        "/v1/messages/.",
+        "/v1/messages/./",
+        "/v1/messages/x/..",
+        "/v1/./messages",
+        "/v1/x/../messages",
+        "/v1/messages/%2e",
+        "/v1/messages/%2E/",
+        "/v1/%2e/messages",
+        "/v1/x/%2e%2e/messages",
+        "/v1/x/.%2E/messages",
+        "/v1/messages/x/%2e%2E",
+    ];
+
+    /// `request_path` resolves every dot-segment spelling to the path the
+    /// provider receives, keeps distinct paths distinct, and drops the query.
+    #[test]
+    fn mitm_request_path_resolves_dot_segments() {
+        for target in DOT_SEGMENT_MESSAGES_TARGETS {
+            assert_eq!(request_path(target), "/v1/messages", "{target}");
+            assert!(
+                is_known_llm_inference_endpoint(DOT_SEGMENT_HOST, "POST", target),
+                "{target}"
+            );
+        }
+        assert_eq!(request_path("/v1/messages?beta=true"), "/v1/messages");
+        assert_eq!(
+            request_path("https://api.anthropic.com/v1/./messages?beta=true"),
+            "/v1/messages"
+        );
+        assert_eq!(
+            request_path("/v1/messages/count_tokens/."),
+            "/v1/messages/count_tokens"
+        );
+        assert!(!is_known_llm_inference_endpoint(
+            DOT_SEGMENT_HOST,
+            "POST",
+            "/v1/messages/count_tokens/."
+        ));
+        assert_eq!(request_path("/"), "/");
+        assert_eq!(request_path("/.."), "/");
+    }
+
+    /// The origin every dot-segment test request names.
+    const DOT_SEGMENT_HOST: &str = "api.anthropic.com";
+
+    /// A plain-HTTP provider stand-in: answers every request `200` with a
+    /// small JSON body and keeps each request's target and body.
+    async fn start_recording_backend() -> (String, Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+        let url = format!("http://{}", listener.local_addr().expect("backend addr"));
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let sink = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    let body_start = loop {
+                        let n = stream.read(&mut chunk).await.expect("read backend head");
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head_text = String::from_utf8_lossy(&head[..body_start]).to_string();
+                    let target = head_text
+                        .split(' ')
+                        .nth(1)
+                        .expect("a request line with a target")
+                        .to_string();
+                    let content_length: usize = head_text
+                        .split("\r\n")
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    let mut body = head[body_start..].to_vec();
+                    while body.len() < content_length {
+                        let n = stream.read(&mut chunk).await.expect("read backend body");
+                        assert!(n > 0, "backend EOF inside request body");
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    sink.lock().expect("backend record lock").push((target, body));
+                    let response_body = br#"{"ok":true}"#;
+                    let response_head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        response_body.len()
+                    );
+                    let _ = stream.write_all(response_head.as_bytes()).await;
+                    let _ = stream.write_all(response_body).await;
+                });
+            }
+        });
+        (url, received)
+    }
+
+    /// `context` routing [`DOT_SEGMENT_HOST`] to `backend_url`.
+    fn routed_to(mut context: MitmProxyContext, backend_url: &str) -> MitmProxyContext {
+        context.routes = Arc::new(HashMap::from([(
+            DOT_SEGMENT_HOST.to_string(),
+            MitmRoute {
+                upstream_base_url: backend_url.to_string(),
+                custom_backend_base_url: None,
+            },
+        )]));
+        context
+    }
+
+    /// The HTTP versions the MITM serves an agent over.
+    #[derive(Debug, Clone, Copy)]
+    enum AgentTransport {
+        Http11,
+        Http2,
+    }
+
+    /// Send `POST <target>` with `body` to the MITM over `transport`, and
+    /// return the status the agent receives.
+    async fn mitm_post_status(
+        context: MitmProxyContext,
+        transport: AgentTransport,
+        target: &str,
+        body: &[u8],
+    ) -> u16 {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        match transport {
+            AgentTransport::Http11 => {
+                let server = tokio::spawn(async move {
+                    let mut server_io = server_io;
+                    handle_http11_connection(&mut server_io, context).await
+                });
+                let mut client_io = client_io;
+                let head = format!(
+                    "POST {target} HTTP/1.1\r\nhost: {DOT_SEGMENT_HOST}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                client_io.write_all(head.as_bytes()).await.expect("write request head");
+                client_io.write_all(body).await.expect("write request body");
+                let mut reply = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    client_io.read_to_end(&mut reply),
+                )
+                .await
+                .expect("HTTP/1.1 exchange timed out")
+                .expect("read HTTP/1.1 reply");
+                tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                    .await
+                    .expect("HTTP/1.1 server timed out")
+                    .expect("HTTP/1.1 server panicked")
+                    .expect("HTTP/1.1 server failed");
+                let reply = String::from_utf8_lossy(&reply);
+                reply
+                    .split(' ')
+                    .nth(1)
+                    .and_then(|status| status.parse().ok())
+                    .unwrap_or_else(|| panic!("no HTTP/1.1 status line in {reply:?}"))
+            }
+            AgentTransport::Http2 => {
+                let server = tokio::spawn(async move {
+                    let mut server_io = server_io;
+                    handle_h2_connection(&mut server_io, context).await
+                });
+                let body = Bytes::copy_from_slice(body);
+                let uri = format!("https://{DOT_SEGMENT_HOST}{target}");
+                let exchange = async move {
+                    let (mut send_request, connection) =
+                        h2::client::handshake(client_io).await.expect("h2 client handshake");
+                    tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    let request = http::Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(())
+                        .expect("build h2 request");
+                    let (response_future, mut send_stream) =
+                        send_request.send_request(request, false).expect("h2 send request head");
+                    send_stream.send_data(body, true).expect("h2 send request body");
+                    let response = response_future.await.expect("h2 response head");
+                    let status = response.status().as_u16();
+                    let mut response_body = response.into_body();
+                    while let Some(chunk) = response_body.data().await {
+                        chunk.expect("h2 read response body");
+                    }
+                    status
+                };
+                let status = tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
+                    .await
+                    .expect("h2 exchange timed out");
+                server.abort();
+                status
+            }
+        }
+    }
+
+    /// Issue 2026-11-15 (the MITM judged an inference endpoint on the raw
+    /// target): a dot-segment spelling of `POST /v1/messages` reaches the
+    /// provider at its resolved path, so its body must be shielded there as
+    /// `/v1/messages`'s is (`specs/Active-Proxy.md` § "Transformation
+    /// ordering with secret shielding"), over HTTP/1.1 and HTTP/2. A
+    /// non-inference path is relayed as sent, which shows that the
+    /// placeholder seen upstream is the shield's work.
+    #[tokio::test]
+    async fn mitm_shields_a_dot_segment_inference_target_over_http11_and_h2() {
+        let mut log = TestLog::new("mitm_shields_a_dot_segment_inference_target");
+        let secret = "dot-segment-shield-secret-7Q2x";
+        let body = format!(
+            r#"{{"model":"claude-sonnet-5-5","max_tokens":8,"messages":[{{"role":"user","content":"use {secret}"}}]}}"#
+        );
+        let (backend_url, received) = start_recording_backend().await;
+        let context = routed_to(
+            shield_context_with_runtime(runtime_with_secret(SecretShieldMode::On, secret)),
+            &backend_url,
+        );
+
+        let shielded_upstream = |target: &str, transport: AgentTransport| {
+            let context = context.clone();
+            let received = Arc::clone(&received);
+            let body = body.clone();
+            let target = target.to_string();
+            async move {
+                received.lock().expect("backend record lock").clear();
+                let status = mitm_post_status(context, transport, &target, body.as_bytes()).await;
+                let records = received.lock().expect("backend record lock").clone();
+                assert_eq!(
+                    status, 200,
+                    "{transport:?} {target}: forwarded and answered"
+                );
+                assert_eq!(
+                    records.len(),
+                    1,
+                    "{transport:?} {target}: one upstream request"
+                );
+                let (upstream_target, upstream_body) = &records[0];
+                let upstream_body = String::from_utf8_lossy(upstream_body).to_string();
+                (upstream_target.clone(), upstream_body)
+            }
+        };
+
+        for transport in [AgentTransport::Http11, AgentTransport::Http2] {
+            // A path that is not inference is relayed unshielded.
+            let (_, relayed) = shielded_upstream("/v1/models", transport).await;
+            assert!(
+                relayed.contains(secret),
+                "{transport:?}: a non-inference body is relayed as sent"
+            );
+
+            for target in
+                std::iter::once("/v1/messages").chain(DOT_SEGMENT_MESSAGES_TARGETS.iter().copied())
+            {
+                let (upstream_target, relayed) = shielded_upstream(target, transport).await;
+                log.record(&format!("{transport:?} {target}"), &upstream_target);
+                assert!(
+                    upstream_target.trim_end_matches('/') == "/v1/messages",
+                    "{transport:?} {target}: the provider receives the resolved path, got {upstream_target}"
+                );
+                assert!(
+                    !relayed.contains(secret),
+                    "{transport:?} {target}: the secret reached the provider unshielded: {relayed}"
+                );
+                assert!(
+                    relayed.contains("[AH_TKN_"),
+                    "{transport:?} {target}: the provider receives the placeholder: {relayed}"
+                );
+            }
+        }
+    }
+
+    /// Issue 2026-11-15: a dot-segment spelling of `POST /v1/messages` meets
+    /// the spend gate as `/v1/messages` does (`specs/Spend-Circuit-Breakers.md`
+    /// § "Boundary 1"): under an exhausted (zero) cap it is refused with 429
+    /// and nothing reaches the provider, over HTTP/1.1 and HTTP/2. A
+    /// non-inference path is forwarded, which shows that the refusal is the
+    /// gate's admission of an inference turn.
+    #[tokio::test]
+    async fn mitm_spend_gate_admits_a_dot_segment_inference_target_over_http11_and_h2() {
+        use ah_domain_types::spend::{SpendScopeKind, SpendWindowKind};
+        use ah_llm_cost::{PriceTable, SpendEnforcerPolicy, SpendLimit};
+        use ah_local_db::{Database, PoolConfig, SpendTurnScopes};
+
+        let mut log = TestLog::new("mitm_spend_gate_admits_a_dot_segment_inference_target");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database =
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &PoolConfig::default())
+                .await
+                .expect("the spend ledger opens and migrates");
+        let gate = ah_spend_gate::SpendGate::new(
+            database.pool().clone(),
+            Arc::new(PriceTable::builtin().expect("price table")),
+            SpendEnforcerPolicy::default(),
+            vec![SpendLimit {
+                scope_kind: SpendScopeKind::Role,
+                scope_id: "implementer".to_string(),
+                window: SpendWindowKind::PerBranch,
+                usd_microdollars: Some(0),
+                tokens: None,
+                soft_warn_percent: 80,
+                hard_limit_percent: 100,
+            }],
+            SpendTurnScopes {
+                org_id: "org-dot-segment".to_string(),
+                team_id: None,
+                campaign_id: None,
+                session_id: "ses-dot-segment".to_string(),
+                role: "implementer".to_string(),
+            },
+        );
+        let (backend_url, received) = start_recording_backend().await;
+        let context = routed_to(
+            MitmProxyContext {
+                spend_gate: Some(Arc::new(gate)),
+                ..plain_context()
+            },
+            &backend_url,
+        );
+        let body =
+            br#"{"model":"claude-sonnet-5-5","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+
+        for transport in [AgentTransport::Http11, AgentTransport::Http2] {
+            received.lock().expect("backend record lock").clear();
+            let status = mitm_post_status(context.clone(), transport, "/v1/models", body).await;
+            assert_eq!(
+                status, 200,
+                "{transport:?}: a non-inference path is not gated"
+            );
+            assert_eq!(received.lock().expect("backend record lock").len(), 1);
+
+            for target in
+                std::iter::once("/v1/messages").chain(DOT_SEGMENT_MESSAGES_TARGETS.iter().copied())
+            {
+                received.lock().expect("backend record lock").clear();
+                let status = mitm_post_status(context.clone(), transport, target, body).await;
+                log.record(&format!("{transport:?} {target}"), &status);
+                assert_eq!(
+                    status, 429,
+                    "{transport:?} {target}: refused by the spend gate"
+                );
+                assert!(
+                    received.lock().expect("backend record lock").is_empty(),
+                    "{transport:?} {target}: nothing reaches the provider"
+                );
+            }
+        }
     }
 
     fn shield_context_with_runtime(
