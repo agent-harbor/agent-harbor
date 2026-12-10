@@ -530,3 +530,4 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's page, which portals the handle chip, the upgrade badges and the selects.
+    - [ ] Not started in the 2026-12-10 run. STAT-3 and TDP-AREQ21 move the sessions to the progress popup (TDP-AREQ19), whose rows navigate between the task's sessions, but say nothing of the Fork select (the diff of the session or of one of its forks), which has no other place on the page; and the session select focuses a session in place where the popup's rows navigate. Where the Fork select goes is a spec decision. The upgrade badges are also the agent-upgrades lanes' work on the same page.
