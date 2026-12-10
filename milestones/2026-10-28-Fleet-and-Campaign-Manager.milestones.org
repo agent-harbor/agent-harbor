@@ -4391,7 +4391,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       approval: pending
 
 *** Deliverables
-    - [ ] Slice 0: a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
+    - [x] Slice 0 (=notes/fm27-slice0-acp-client-probe.md=): a read-only probe of what Zed shows for an ACP v2 =subagent_update=, a =resource_link= and an available command. Also how far our ACP 0.4 fork is from v2.
     - [ ] Slice 1: the fused stream (=GET /manager/conversations/{id}/events=). It covers turns, lineage frames and each serving session's events without the server's prompts, and is resumable by frame id.
     - [ ] Slice 2: the turn router. One function decides sticky or fresh fork and starts the distillation session. The REST turn route calls it. The sticky path is built.
     - [ ] Slice 3: the WebUI conversation page and the TUI chat read the fused stream (FM18, FM19). The conversation gets its sessionId, served at =/sessions/{id}/events=.
